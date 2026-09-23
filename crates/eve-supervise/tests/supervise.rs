@@ -169,6 +169,29 @@ fn hang_call_hits_deadline_and_kills() {
 }
 
 #[test]
+fn call_write_obeys_deadline_when_child_stops_draining_stdin() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-nowrite"), &bin, &args("no-read-call"))
+        .unwrap();
+    let err = supervised
+        .call(
+            &pid("p-nowrite"),
+            "tool/echo",
+            &vec![b'x'; 512 * 1024],
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SuperviseError::CallTimeout { .. }),
+        "write must be bounded: {err:?}"
+    );
+    assert!(!supervised.is_running(&pid("p-nowrite")));
+    supervised.shutdown_all();
+}
+
+#[test]
 fn malformed_output_kills_and_reports() {
     let bin = fixture();
     let mut supervised = supervisor();

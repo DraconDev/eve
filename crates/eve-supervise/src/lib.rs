@@ -17,6 +17,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub mod cancel;
@@ -579,23 +580,29 @@ impl Supervisor {
         running.next_call += 1;
         let id = format!("c-{}", running.next_call);
         let line = call_line(plugin, method, params, &id)?;
-        // A dead child surfaces on write as a broken pipe: report the
-        // exit, not the pipe. EPIPE evidences death, so reap blocking
-        // for the true status.
-        // The guard drops before error handling so the borrow of
-        // `running` never crosses the `&self` calls below.
-        let write_result = if let Some(stdin) = running.stdin.as_ref() {
-            let mut stdin = lock(stdin);
-            stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| stdin.flush())
-        } else {
-            Ok(())
-        };
-        if let Err(error) = write_result {
-            if error.kind() == std::io::ErrorKind::BrokenPipe {
+        let started = Instant::now();
+        // A pipe write can block after the child stops draining stdin.
+        // Run it behind the same deadline as response waiting so a
+        // misbehaving child cannot defeat the call bound. On timeout the
+        // child is killed below, which closes the pipe and releases the
+        // writer thread.
+        let write_result = write_request(running.stdin.as_ref(), line.into_bytes(), deadline);
+        match write_result {
+            RequestWrite::TimedOut => {
+                let stderr = running.stderr_snapshot();
+                let _ = self.remove_and_reap(plugin);
+                return Err(SuperviseError::CallTimeout {
+                    plugin: plugin.clone(),
+                    id,
+                    after: deadline,
+                    stderr,
+                });
+            }
+            RequestWrite::Complete(Err(error))
+                if error.kind() == std::io::ErrorKind::BrokenPipe =>
+            {
                 let status = RunningChild::reap(&running.proc_);
-                let stderr = self.dead_stderr(plugin);
+                let stderr = running.stderr_snapshot();
                 self.reap_removed(plugin);
                 return Err(SuperviseError::ExitedDuringCall {
                     plugin: plugin.clone(),
@@ -604,13 +611,33 @@ impl Supervisor {
                     stderr,
                 });
             }
-            return Err(SuperviseError::CallIo {
+            RequestWrite::Complete(Err(error)) => {
+                // A partial frame poisons correlation. Retire the
+                // connection even for non-EPIPE errors; never reuse a
+                // stdin stream after an indeterminate write.
+                let _ = self.remove_and_reap(plugin);
+                return Err(SuperviseError::CallIo {
+                    plugin: plugin.clone(),
+                    id,
+                    reason: error.to_string(),
+                });
+            }
+            RequestWrite::Complete(Ok(())) => {}
+        }
+        let remaining = deadline
+            .checked_sub(started.elapsed())
+            .unwrap_or(Duration::ZERO);
+        if remaining.is_zero() {
+            let stderr = running.stderr_snapshot();
+            let _ = self.remove_and_reap(plugin);
+            return Err(SuperviseError::CallTimeout {
                 plugin: plugin.clone(),
                 id,
-                reason: error.to_string(),
+                after: deadline,
+                stderr,
             });
         }
-        match await_response(running, &id, deadline) {
+        match await_response(running, &id, remaining, deadline) {
             CallEvent::Correlated(outcome) => self.settle_call(plugin, id, outcome),
             CallEvent::PluginFailure(failure) => Ok(Err(failure)),
             CallEvent::Fatal(error) => {
@@ -1067,6 +1094,11 @@ fn call_line(
 
 /// One pump outcome for a call wait. Borrow-free so the supervisor can
 /// mutate (kill, reap, remove) while settling.
+enum RequestWrite {
+    Complete(std::io::Result<()>),
+    TimedOut,
+}
+
 enum CallEvent {
     Correlated(Result<Vec<u8>, RpcError>),
     PluginFailure(CallFailure),
@@ -1081,19 +1113,61 @@ enum FatalCall {
     Exited { id: String, status: Option<i32> },
 }
 
+/// Performs a bounded pipe write. A dedicated thread keeps the
+/// supervisor's deadline enforceable even when the OS pipe is full;
+/// killing the child on timeout closes the pipe and lets the thread
+/// finish without retaining a reusable, partially framed connection.
+fn write_request(
+    stdin: Option<&Arc<Mutex<ChildStdin>>>,
+    bytes: Vec<u8>,
+    deadline: Duration,
+) -> RequestWrite {
+    let Some(stdin) = stdin else {
+        return RequestWrite::Complete(Ok(()));
+    };
+    let stdin = Arc::clone(stdin);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("eve-request-writer".to_string())
+        .spawn(move || {
+            let result = {
+                let mut guard = lock(&stdin);
+                guard.write_all(&bytes).and_then(|()| guard.flush())
+            };
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return RequestWrite::Complete(Err(std::io::Error::other(
+            "request writer thread could not start",
+        )));
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(result) => RequestWrite::Complete(result),
+        Err(mpsc::RecvTimeoutError::Timeout) => RequestWrite::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => RequestWrite::Complete(Err(
+            std::io::Error::other("request writer thread disconnected"),
+        )),
+    }
+}
+
 /// Drains pump messages until the correlated response arrives or the
 /// wait fails. Advisory events are ignored; a response for any other
 /// id, an unexpected kind, a decoder fault on a live child, EOF, a
 /// dropped pump, or the deadline itself are all fatal to the
 /// connection. A fault on an already-exited child reports the exit.
-fn await_response(running: &mut RunningChild, id: &str, deadline: Duration) -> CallEvent {
+fn await_response(
+    running: &mut RunningChild,
+    id: &str,
+    deadline: Duration,
+    reported_deadline: Duration,
+) -> CallEvent {
     let started = Instant::now();
     loop {
         let elapsed = started.elapsed();
         if elapsed >= deadline {
             return CallEvent::Fatal(FatalCall::Timeout {
                 id: id.to_string(),
-                after: deadline,
+                after: reported_deadline,
             });
         }
         match running.frames.recv_timeout(deadline - elapsed) {
@@ -1157,7 +1231,7 @@ fn await_response(running: &mut RunningChild, id: &str, deadline: Duration) -> C
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 return CallEvent::Fatal(FatalCall::Timeout {
                     id: id.to_string(),
-                    after: deadline,
+                    after: reported_deadline,
                 });
             }
         }

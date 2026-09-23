@@ -88,6 +88,12 @@ fn main() {
             let _protocol = serve_handshake(&mut input, &mut out);
             std::thread::park();
         }
+        // Complete the handshake, then stop draining stdin. A large
+        // request can fill the pipe and exercise the host write deadline.
+        "no-read-call" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            std::thread::park();
+        }
         // One garbage line, then park so the kill path is exercised.
         "garbage" => {
             out.write_all(b"this is not json\n")
