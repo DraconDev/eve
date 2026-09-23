@@ -18,7 +18,7 @@
 - [x] FIX: P1: fullscreen TUI discards mouse-wheel events instead of forwarding them to ChatView (crates/eve-cli/src/main.rs:1587-1592,crates/eve-tui/src/term.rs:52-56,crates/eve-tui/src/chat.rs:712-720) — fixed in 67af6441
 - [x] FIX: P1: Esc exits the session while an approval is pending instead of reaching approval handling (crates/eve-cli/src/main.rs:1593-1596,crates/eve-cli/src/session.rs:1509-1512) — fixed in 67af6441
 - [x] FIX: P1: rejected mentions and slash commands are journaled despite documented nothing-journaled behavior (crates/eve-cli/src/session.rs:1566-1580,1933-1965) — fixed in 67af6441
-- [x] FIX: P1: frontend event-kind contract omits the implemented usage kind (crates/eve-frontend/src/lib.rs:160-182,docs/design/frontend-host-v0.md:51-55) — fixed in 67af6441
+- [x] FIX: P1: frontend event-kind contract omits the implemented usage kind (crates/eve-frontend/src/lib.rs:160-182,docs/design/frontend-host-v0.md:51-55) — fixed in 6e8ab11
 - [x] FIX: P1: provider conformance accepts any successful cancel acknowledgement without checking cancelled=true (crates/eve-conformance/src/lib.rs:858-860) — fixed in 67af6441
 - [x] FIX: P1: provider conformance event validation is substring-based and accepts malformed or duplicate JSON (crates/eve-conformance/src/lib.rs:904-928) — fixed in 67af6441
 - [x] FIX: P2: unknown-method conformance accepts any -32601 error without checking unknown_method (crates/eve-conformance/src/lib.rs:385-403) — fixed in 67af6441
