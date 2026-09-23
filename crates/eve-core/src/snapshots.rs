@@ -263,10 +263,18 @@ impl SnapshotStore {
         let publish = self.publish_reserved(&tmp, &bytes, state.covered.get());
         match publish {
             Ok(()) => {
+                // Convert the reservation while the previous snapshot is
+                // still intact. If quota refresh fails, roll back the new
+                // file and release the reservation; no old snapshot has
+                // been deleted and the caller still sees the prior state.
+                let replaced_snapshot_cost = self
+                    .snapshot_files()
+                    .filter(|path| path != &self.snap_path(state.covered.get()))
+                    .filter_map(|path| fs::metadata(path).ok())
+                    .map(|meta| accounted_len(meta.len()))
+                    .sum::<u64>();
                 self.supersede(state.covered.get());
-                // One refresh captures both the new file (now disk truth)
-                // and the deleted olds; the reservation converts to usage.
-                ledger.settle(accounted_len(file_len))?;
+                ledger.settle_publication(accounted_len(file_len), replaced_snapshot_cost);
                 Ok(PublishOutcome::Published {
                     covered: state.covered,
                 })
@@ -309,6 +317,18 @@ impl SnapshotStore {
         fs::rename(tmp, self.snap_path(covered))?;
         crate::lock::sync_parent(tmp)?;
         Ok(())
+    }
+
+    fn snapshot_files(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        fs::read_dir(&self.dir)
+            .into_iter()
+            .flat_map(|entries| entries.flatten())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("snap-") && name.ends_with(".snap"))
+            })
     }
 
     /// Deletes superseded `.snap` files, keeping only `covered`. Crash

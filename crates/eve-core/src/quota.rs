@@ -188,6 +188,20 @@ impl QuotaLedger {
         Ok(())
     }
 
+    /// Settles a publication whose complete filesystem transition has
+    /// already succeeded. Snapshot publication knows exactly which old
+    /// snapshot cost it removed and the accounted size it added; avoiding
+    /// a second recursive scan means no fallible quota operation can run
+    /// after the new snapshot becomes visible.
+    pub fn settle_publication(&mut self, reservation: u64, replaced_snapshot_cost: u64) {
+        self.usage.snapshots = self
+            .usage
+            .snapshots
+            .saturating_sub(replaced_snapshot_cost)
+            .saturating_add(reservation);
+        self.reserved = self.reserved.saturating_sub(reservation);
+    }
+
     /// Releases a reservation without I/O (rejected or failed admission).
     pub fn release(&mut self, reservation: u64) {
         self.reserved = self.reserved.saturating_sub(reservation);
