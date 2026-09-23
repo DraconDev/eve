@@ -10,7 +10,7 @@
 - [x] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73) — fixed in eb25465
 - [x] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15) — fixed in eb25465
 - [x] FIX: P1: nested WASM and starter builds omit --locked, allowing lockfile drift (crates/eve-plugin-wasm/build.rs:22-32,templates/plugin-rust/test.sh:16) — fixed in 67af6441
-- [x] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18) — fixed in be7a621
+- [x] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18) — fixed in effe9787 and be7a621
 - [x] FIX: P1: eight crate manifests omit rust-version metadata despite the 1.95 policy (crates/eve-conformance/Cargo.toml:1-9,crates/eve-plugin-wasm/Cargo.toml:1-20) — fixed in 67af6441
 - [x] FIX: P1: starter test wrappers reject their documented relative defaults (templates/plugin-rust/test.sh:11-15,templates/plugin-typescript/test.sh:11-15) — fixed in 265263e4
 - [x] FIX: P2: generated site and alpha-readiness evidence is stale relative to current docs and notices (dist/site.sh:15-22,docs/release/alpha-readiness.md:24,67-68) — fixed in eb25465
