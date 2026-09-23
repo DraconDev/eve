@@ -27,13 +27,18 @@ never required.
 ## Path scoping (not a sandbox)
 
 - The plugin takes one absolute root argv. Every `path` must be
-  absolute; the parent chain is canonicalized (symlinks resolved)
-  and must stay under the root, else `outside-root`.
+  absolute and is reduced to a relative path under the root.
+- On Linux, operations open relative to a held root directory with
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` and perform
+  writes/renames relative to the opened parent directory. This closes
+  component-swap and symlink redirection races for the supported host.
+  Other platforms retain the conservative path-based implementation
+  and must not be described as race-free.
 - Symlinks inside the root that resolve outside are refused, not
   followed. Non-UTF8 names are refused.
-- This is path scoping, **not a sandbox**: check-then-act races,
-  hardlink tricks, and a hostile root owner are out of scope. Never
-  describe it as a sandbox or containment boundary.
+- This is path scoping, **not a sandbox**: hardlink tricks and a
+  hostile root owner remain out of scope. Never describe it as a
+  sandbox or containment boundary.
 
 ## Errors (plugin `RpcError` codes)
 
