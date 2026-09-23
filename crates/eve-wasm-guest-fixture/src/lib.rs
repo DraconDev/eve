@@ -9,6 +9,8 @@
 //! the embedded WIT metadata the host componentizes) comes from
 //! `wit-bindgen` against `eve-plugin-wasm/wit/plugin.wit`.
 
+#![allow(unsafe_code)]
+
 use wit_bindgen::generate;
 
 generate!({

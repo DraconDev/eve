@@ -15,9 +15,8 @@
 //! Script exhaustion yields `idle` forever. `eve/cancel`
 //! notifications and `provider/cancel` calls both arm the
 //! cancelled flag; the next poll then finishes `cancelled`.
-//! The cancel ack reports whether the notify arrived first
-//! (it shares the stdin pipe with calls, so FIFO order makes
-//! this deterministic).
+//! The provider/cancel acknowledgement is the exact v0 success
+//! object `{"cancelled":true}`.
 
 use eve_plugin_api::{
     decode_frame, encode_frame, Frame, FrameKind, Payload, PluginProtocol, RpcError,
@@ -34,7 +33,6 @@ struct Fixture {
     polls: u64,
     die_after: Option<u64>,
     big_event: bool,
-    saw_notify: bool,
     cancelled: bool,
 }
 
@@ -82,7 +80,7 @@ impl Fixture {
 
     fn cancel(&mut self) -> Vec<u8> {
         self.cancelled = true;
-        wire::cancel_ack(self.saw_notify)
+        wire::cancel_ack()
     }
 }
 
@@ -174,7 +172,6 @@ fn main() {
         polls: 0,
         die_after,
         big_event,
-        saw_notify: false,
         cancelled: false,
     };
     // Synchronous handshake (no calls exist before it).
@@ -207,7 +204,6 @@ fn main() {
                 _ => reply(&mut out, id, Err(RpcError::unknown_method())),
             },
             Payload::Event { name, .. } if name == "eve/cancel" => {
-                fixture.saw_notify = true;
                 fixture.cancelled = true;
             }
             Payload::Event { .. } => {}

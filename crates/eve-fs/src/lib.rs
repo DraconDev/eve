@@ -2,8 +2,9 @@
 //! `fs/list`, `fs/write`, `fs/edit` over one scoped root.
 //!
 //! Path scoping is NOT a sandbox: absolute paths are resolved
-//! (symlinks followed) and must stay under the root, but
-//! check-then-act races and a hostile root owner are out of scope.
+//! (symlinks followed) and must stay under the root. Linux uses a
+//! held root descriptor with `openat2` to close component-swap
+//! races; hardlinks and a hostile root owner remain out of scope.
 //! See `docs/design/fs-plugin-v0.md`.
 
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};

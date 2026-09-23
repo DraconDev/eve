@@ -477,8 +477,8 @@ pub fn run_end_event() -> Vec<u8> {
     "{\"event\":\"run_end\"}".as_bytes().to_vec()
 }
 
-pub fn cancel_ack(saw_notify: bool) -> Vec<u8> {
-    format!("{{\"cancelled\":{saw_notify}}}").into_bytes()
+pub fn cancel_ack() -> Vec<u8> {
+    b"{\"cancelled\":true}".to_vec()
 }
 
 #[cfg(test)]
@@ -555,7 +555,6 @@ mod tests {
         assert!(parse_script(b"{\"event\":\"finish\",\"reason\":\"soon\"}").is_err());
         // The cancel ack is a fixed-shape bool object (asserted as
         // raw bytes; the flat parser has no bool values).
-        assert_eq!(cancel_ack(true), b"{\"cancelled\":true}");
-        assert_eq!(cancel_ack(false), b"{\"cancelled\":false}");
+        assert_eq!(cancel_ack(), b"{\"cancelled\":true}");
     }
 }

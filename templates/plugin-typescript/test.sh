@@ -5,7 +5,7 @@
 # tool/wait, oversize-echo kill, provider walk with cancel close.
 # (--stubborn is NOT passed: it only passes against a binary that
 # ignores EOF. Expect 9 passed.)
-# Usage: ./test.sh [path/to/eve-conformance]
+# Usage: ./test.sh [ABSOLUTE_PATH_TO_eve-conformance]
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 conf=${1:-"$PWD/../../target/debug/eve-conformance"}

@@ -240,9 +240,10 @@ impl SnapshotStore {
 
     /// Publishes `state` all-or-nothing: oversize payloads skip before any
     /// I/O; otherwise the scratch reservation precedes creation, the bytes
-    /// are verified by read-back before the atomic rename, and any failure
-    /// discards the scratch, releases the reservation, and leaves the
-    /// prior snapshot and the journal untouched.
+    /// are verified by read-back before the atomic rename, and failures
+    /// discard the scratch and release the reservation. Once the new
+    /// file is visible, quota settlement is deterministic and cannot
+    /// turn a successful publication into an error.
     pub fn publish(
         &self,
         state: &CoreResumeState,
@@ -263,10 +264,9 @@ impl SnapshotStore {
         let publish = self.publish_reserved(&tmp, &bytes, state.covered.get());
         match publish {
             Ok(()) => {
-                // Convert the reservation while the previous snapshot is
-                // still intact. If quota refresh fails, roll back the new
-                // file and release the reservation; no old snapshot has
-                // been deleted and the caller still sees the prior state.
+                // The new file is already durable. Account for the
+                // exact old snapshot cost before superseding it; the
+                // reservation conversion itself is infallible.
                 let replaced_snapshot_cost = self
                     .snapshot_files()
                     .filter(|path| path != &self.snap_path(state.covered.get()))

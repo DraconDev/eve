@@ -24,7 +24,6 @@ members = [
     "crates/eve-install",
     "crates/eve-commands",
     "crates/eve-plugin-wasm",
-    "crates/eve-wasm-guest-fixture",
     "crates/eve-fixture-frontend",
     "crates/eve-templates",
     "crates/eve-community",
@@ -36,6 +35,7 @@ members = [
     "crates/eve-share",
     "crates/eve-eval",
 ]
+exclude = ["crates/eve-wasm-guest-fixture"]
 
 [workspace.package]
 version = "0.1.0"
