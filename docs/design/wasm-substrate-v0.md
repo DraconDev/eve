@@ -104,10 +104,13 @@ Rules:
 2. **Grants are manifest-declared and operator-approved**, on the
    same surface as build-script approval: declared in
    `eve-plugin.json`, approved out of band, recorded on disk.
-3. **Budgets are enforced by the engine, not the guest**: fuel per
-   invocation, epoch deadline per call, memory limiter per store.
-   Exhaustion yields typed errors, and blocked-host-call
-   cancellation keeps the EVE-42 semantics (bounded, documented).
+3. **Budgets are enforced by the engine, not the guest**: finite fuel
+   for component instantiation/start code, fresh fuel per invocation,
+   epoch deadline per call, and a memory limiter per store. Fuel is
+   the unconditional start-code bound; epoch ticks provide only
+   cooperative cancellation once a guest exists. Exhaustion yields
+   typed errors, and blocked-host-call cancellation keeps the EVE-42
+   semantics (bounded, documented).
 4. **Supply chain is pinned**: component bytes are sha256-hashed
    install artifacts; host (`wasmtime`, `wit-bindgen`) versions are
    Cargo.lock pins plus vendored sources. A version bump is a
@@ -130,7 +133,7 @@ granted, and approved.
 | Env / clock / random | ambient | no import: cannot link |
 | Host log | stderr / JSON-RPC channel | single `host-log` import, 16 KiB cap, oversize truncated pre-format |
 | Unlisted method | unavailable / Unknown | `DeniedCapability` before the guest runs |
-| Runaway CPU | supervision timeout kills process | fuel + epoch trap into typed errors |
+| Runaway CPU | supervision timeout kills process | finite instantiation fuel + per-call fuel/epoch trap into typed errors |
 | Memory blowup | OS OOM / RSS pressure | store limiter denies growth into `OutOfMemory` |
 | Cancellation | SIGKILL, outcome-unknown | epoch `Interrupt` into `Cancelled` |
 | Invalid artifact | manifest/checksum refusal | `BadComponent` at load (bytes) or spawn (imports/exports) |
@@ -156,8 +159,9 @@ Rules:
 
 Entry: wasmtime + wit-bindgen pins in `Cargo.lock` and `vendor/`;
 new `eve-plugin-wasm` crate skeleton behind existing traits.
-Exit: fixture conformance, denied-capability refusal, fuel
-exhaustion, cancellation via epoch, and store-reclamation tests
-green; subprocess support untouched and first-class.
+Exit: fixture conformance, denied-capability refusal, bounded
+instantiation/start fuel, per-call fuel exhaustion, cancellation via
+epoch, and store-reclamation tests green; subprocess support
+untouched and first-class.
 Non-goals: TS/Python guests, WASI filesystem/network grants,
 registry or distribution work.

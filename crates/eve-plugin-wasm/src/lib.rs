@@ -49,6 +49,15 @@ pub struct WasmLimits {
     pub fuel_per_call: u64,
     /// Epoch ticks beyond current before the deadline trap fires.
     pub epoch_ticks: u64,
+    /// Fuel available to component start code during instantiation.
+    /// This is a separate lifecycle budget because instantiation runs
+    /// before a guest handle exists and therefore before cancellation
+    /// can be attached.
+    pub fuel_per_instantiation: u64,
+    /// Epoch ticks available to component start code during
+    /// instantiation. Fuel is the unconditional bound; this is a
+    /// cooperative cancellation bound only.
+    pub epoch_ticks_per_instantiation: u64,
     /// Max inbound param bytes; larger calls are refused pre-entry.
     pub max_param_bytes: usize,
     /// Max outbound result bytes; larger results are refused.
@@ -64,6 +73,8 @@ impl Default for WasmLimits {
         Self {
             fuel_per_call: 1 << 24,
             epoch_ticks: 1 << 20,
+            fuel_per_instantiation: 1 << 24,
+            epoch_ticks_per_instantiation: 1 << 20,
             max_param_bytes: 1 << 16,
             max_result_bytes: 1 << 16,
             max_log_bytes: 1 << 14,
@@ -285,23 +296,43 @@ impl WasmHost {
             },
         );
         store.limiter(|state| state);
-        store.limiter(|state| state);
-        // Instantiation runs guest code (start function), so it gets
-        // an ample one-off budget; per-call budgets apply at `call`.
-        // The deadline is mirror-sized: instantiation must survive
-        // any number of prior cancels without overflowing.
+        // Instantiation executes component start code before a guest
+        // handle exists. Give it a finite, explicit lifecycle budget;
+        // otherwise a start-section loop can consume CPU forever.
         store
-            .set_fuel(u64::MAX)
+            .set_fuel(self.limits.fuel_per_instantiation)
             .map_err(|e| WasmError::BadComponent(e.to_string()))?;
         let epoch = self.epoch.load(Ordering::SeqCst);
-        store.set_epoch_deadline(safe_deadline(epoch, u64::MAX));
+        store.set_epoch_deadline(safe_deadline(
+            epoch,
+            self.limits.epoch_ticks_per_instantiation,
+        ));
         let guest = Guest::instantiate(&mut store, &self.component, &linker)
-            .map_err(|e| WasmError::BadComponent(e.to_string()))?;
+            .map_err(|error| self.classify_spawn_error(&mut store, error))?;
         Ok(WasmGuest {
             host: self,
             store,
             guest,
         })
+    }
+
+    fn classify_spawn_error(
+        &self,
+        store: &mut Store<GuestState>,
+        error: wasmtime::Error,
+    ) -> WasmError {
+        if error.downcast_ref::<Trap>() == Some(&Trap::OutOfFuel)
+            || store.get_fuel().is_ok_and(|left| left == 0)
+        {
+            return WasmError::FuelExhausted;
+        }
+        if error.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+            return WasmError::Cancelled;
+        }
+        if let Some((requested, cap)) = store.data().oom {
+            return WasmError::OutOfMemory { requested, cap };
+        }
+        WasmError::BadComponent(error.to_string())
     }
 }
 

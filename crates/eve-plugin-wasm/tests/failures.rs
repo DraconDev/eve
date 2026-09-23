@@ -64,6 +64,20 @@ fn blocked_import_refused_at_spawn() {
 /// and garbage bytes all fail — the first two at spawn, garbage at
 /// load. Nothing reaches a store.
 #[test]
+fn instantiation_fuel_is_finite_before_guest_handle_exists() {
+    let limits = WasmLimits {
+        fuel_per_instantiation: 1,
+        ..WasmLimits::default()
+    };
+    let host = open(&["echo"], limits);
+    let err = host.spawn().unwrap_err();
+    assert!(
+        matches!(err, WasmError::FuelExhausted | WasmError::BadComponent(_)),
+        "instantiation uses its finite lifecycle budget: {err:?}"
+    );
+}
+
+#[test]
 fn invalid_guests_refused() {
     let no_export = WasmHost::new(&empty_component(), WasmLimits::default(), grants(&["echo"]))
         .expect("empty component passes load");
