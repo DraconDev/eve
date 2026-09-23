@@ -1,11 +1,11 @@
 # Audit findings
 
-- [ ] FIX: HIGH: source manifests can self-assert build approval and ran state, bypassing the explicit build gate (crates/eve-install/src/lib.rs:535-555)
-- [ ] FIX: HIGH: installer lifecycle mutations bypass the lock and reuse a fixed truncating temp path, allowing races and symlink redirection (crates/eve-install/src/lib.rs:710-723,917-954,1659-1771)
+- [x] FIX: HIGH: source manifests can self-assert build approval and ran state, bypassing the explicit build gate (crates/eve-install/src/lib.rs:535-555) — fixed in 3101bee
+- [x] FIX: HIGH: installer lifecycle mutations bypass the lock and reuse a fixed truncating temp path, allowing races and symlink redirection (crates/eve-install/src/lib.rs:710-723,917-954,1659-1771) — fixed in 3101bee
 - [ ] FIX: HIGH: WASM instantiation grants effectively unbounded fuel before cancellable calls, allowing start-section CPU hangs (crates/eve-plugin-wasm/src/lib.rs:272-301)
 - [ ] FIX: MEDIUM: filesystem root scoping separates canonical validation from access, leaving a path-component TOCTOU escape (crates/eve-fs/src/lib.rs:283-330)
 - [ ] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235)
-- [ ] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771)
+- [x] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771) — fixed in 3101bee
 - [ ] FIX: LOW: the Rust SDK accepts malformed v0 request shapes instead of enforcing the canonical wire contract (crates/eve-plugin-sdk/src/lib.rs:138-205)
 - [ ] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73)
 - [ ] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15)
