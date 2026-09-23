@@ -56,6 +56,7 @@ fleet.db
 fleet_run_latest.json
 fleet_scheduler_latest.json
 fleet_scheduler_state.json
+gen/
 global_recipes.json
 keys/master.age
 learnings.json
@@ -128,6 +129,4 @@ web/games/wip/football-forever/docs/audit/
 !rust-toolchain.toml
 !rustfmt.toml
 !state/events/*.jsonl
-# Large files (auto-added by dracon-sync)
-gen/
 # --- END DRACON MANAGED BLOCK ---
