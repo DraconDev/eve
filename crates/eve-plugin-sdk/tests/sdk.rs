@@ -79,11 +79,26 @@ fn unknown_method_answers_correlated_error() {
 
 #[test]
 fn notify_without_id_calls_on_notify_and_replies_nothing() {
-    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\"}\n";
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\",\"params\":{\"data\":\"\"}}\n";
     let (code, out, handler) = drive(&format!("{HANDSHAKE}{note}"));
     assert_eq!(code, 0);
     assert_eq!(out, HANDSHAKE_REPLY);
     assert_eq!(handler.notified, vec!["eve/cancel".to_string()]);
+}
+
+#[test]
+fn strict_parser_rejects_duplicate_nested_and_trailing_shapes() {
+    let cases = [
+        "{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\",\"params\":{\"data\":\"\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\",\"params\":{\"data\":\"\"},\"x\":{\"method\":\"a\",\"method\":\"b\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\",\"params\":{\"data\":\"\"}} {\"x\":1}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"eve/cancel\",\"params\":{\"data\":\"\"},\"result\":{}}\n",
+    ];
+    for input in cases {
+        let (code, out, _) = drive(&format!("{HANDSHAKE}{input}"));
+        assert_eq!(code, 64, "malformed shape must fail: {input}");
+        assert_eq!(out, HANDSHAKE_REPLY);
+    }
 }
 
 #[test]

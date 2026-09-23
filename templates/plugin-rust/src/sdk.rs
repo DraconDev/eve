@@ -14,15 +14,17 @@
 //! settles the id through [`Plugin::reply_error`] / [`reply`]), or
 //! [`Action::Abort`] to fail fast like a malformed frame would.
 //!
-//! JSON input is scanned minimally (host ids/methods are printable
-//! ASCII without quote/backslash per the v0 profile; base64 params
-//! carry no escapes), and output is built by interpolation over
-//! values the plugin itself controls, so no JSON parser is needed.
+//! Input is parsed as bounded JSON before dispatch. The parser rejects
+//! duplicate object members, trailing data, invalid Unicode escapes,
+//! and excessive nesting; the v0 profile then requires the exact
+//! method/params/id/data shape. This prevents nested text or duplicate
+//! keys from being mistaken for top-level protocol fields.
 //!
 //! This file is the single source of truth for the Rust starter
 //! template: `templates/plugin-rust/src/sdk.rs` must stay
 //! byte-identical (enforced by `tests/sync.rs`).
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 pub const PROTOCOL: &str = "0.1.0";
@@ -41,8 +43,9 @@ pub struct Call {
 
 impl Call {
     pub fn data(&self) -> Option<Vec<u8>> {
-        let data = field(&self.frame, "data")?;
-        decode64(data.as_bytes())
+        let value = parse_json(&self.frame).ok()?;
+        let object = object(value).ok()?;
+        data(object.get("params").cloned()?).ok()
     }
 }
 
@@ -107,13 +110,316 @@ pub fn run_on<R: Read, W: Write>(input: R, output: W, handler: &mut impl Handler
     run_inner(input, output, handler)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+struct JsonReader<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), ()> {
+        self.ws();
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u16, ()> {
+        let mut value = 0u16;
+        for _ in 0..4 {
+            let byte = self.peek().ok_or(())?;
+            self.pos += 1;
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return Err(()),
+            };
+            value = value * 16 + u16::from(digit);
+        }
+        Ok(value)
+    }
+
+    fn string(&mut self) -> Result<String, ()> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let byte = self.peek().ok_or(())?;
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escape = self.peek().ok_or(())?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.hex4()?;
+                            let scalar = if (0xd800..=0xdbff).contains(&first) {
+                                if !self.text[self.pos..].starts_with("\\u") {
+                                    return Err(());
+                                }
+                                self.pos += 2;
+                                let second = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err(());
+                                }
+                                0x1_0000
+                                    + ((u32::from(first) - 0xd800) << 10)
+                                    + (u32::from(second) - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                return Err(());
+                            } else {
+                                u32::from(first)
+                            };
+                            out.push(char::from_u32(scalar).ok_or(())?);
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                0x00..=0x1f => return Err(()),
+                _ => {
+                    let ch = self.text[self.pos - 1..].chars().next().ok_or(())?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8() - 1;
+                }
+            }
+        }
+    }
+
+    fn number(&mut self) -> Result<JsonValue, ()> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let before = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if before == self.pos {
+                return Err(());
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let before = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if before == self.pos {
+                return Err(());
+            }
+        }
+        Ok(JsonValue::Number(self.text[start..self.pos].to_string()))
+    }
+
+    fn value(&mut self, depth: usize) -> Result<JsonValue, ()> {
+        if depth >= 32 {
+            return Err(());
+        }
+        self.ws();
+        match self.peek().ok_or(())? {
+            b'"' => Ok(JsonValue::String(self.string()?)),
+            b'{' => {
+                self.pos += 1;
+                let mut members = BTreeMap::new();
+                self.ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(members));
+                }
+                loop {
+                    let key = self.string()?;
+                    self.expect(b':')?;
+                    let value = self.value(depth + 1)?;
+                    if members.insert(key, value).is_some() {
+                        return Err(());
+                    }
+                    self.ws();
+                    match self.peek() {
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(JsonValue::Object(members));
+                        }
+                        Some(b',') => self.pos += 1,
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut values = Vec::new();
+                self.ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(values));
+                }
+                loop {
+                    values.push(self.value(depth + 1)?);
+                    self.ws();
+                    match self.peek() {
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(JsonValue::Array(values));
+                        }
+                        Some(b',') => self.pos += 1,
+                        _ => return Err(()),
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => self.number(),
+            b't' if self.text[self.pos..].starts_with("true") => {
+                self.pos += 4;
+                Ok(JsonValue::Bool(true))
+            }
+            b'f' if self.text[self.pos..].starts_with("false") => {
+                self.pos += 5;
+                Ok(JsonValue::Bool(false))
+            }
+            b'n' if self.text[self.pos..].starts_with("null") => {
+                self.pos += 4;
+                Ok(JsonValue::Null)
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Result<JsonValue, ()> {
+    let mut reader = JsonReader { text, pos: 0 };
+    let value = reader.value(0)?;
+    reader.ws();
+    if reader.pos != text.len() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn object(value: JsonValue) -> Result<BTreeMap<String, JsonValue>, ()> {
+    match value {
+        JsonValue::Object(members) => Ok(members),
+        _ => Err(()),
+    }
+}
+
+fn string(value: &JsonValue) -> Result<String, ()> {
+    match value {
+        JsonValue::String(text) => Ok(text.clone()),
+        _ => Err(()),
+    }
+}
+
+fn token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| (32..=126).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+fn data(value: JsonValue) -> Result<Vec<u8>, ()> {
+    let mut members = object(value)?;
+    if members.contains_key("protocol") {
+        return Err(());
+    }
+    let encoded = string(&members.remove("data").ok_or(())?)?;
+    decode64(encoded.as_bytes()).ok_or(())
+}
+
+enum Incoming {
+    Handshake { id: String },
+    Message { id: Option<String>, method: String },
+}
+
+fn incoming(text: &str, handshaked: bool) -> Result<Incoming, ()> {
+    let members = object(parse_json(text)?)?;
+    if string(members.get("jsonrpc").ok_or(())?)? != "2.0" {
+        return Err(());
+    }
+    let method_value = members.get("method").ok_or(())?;
+    let method = string(method_value)?;
+    if members.contains_key("result") || members.contains_key("error") {
+        return Err(());
+    }
+    let id = match members.get("id") {
+        None => None,
+        Some(value) => {
+            let id = string(value)?;
+            if !token(&id) {
+                return Err(());
+            }
+            Some(id)
+        }
+    };
+    let params = members.get("params").ok_or(())?.clone();
+    if method == "eve/handshake" {
+        if handshaked {
+            return Err(());
+        }
+        let id = id.ok_or(())?;
+        let params = object(params)?;
+        if params.contains_key("data") || string(params.get("protocol").ok_or(())?)? != PROTOCOL {
+            return Err(());
+        }
+        return Ok(Incoming::Handshake { id });
+    }
+    if !handshaked || method == "eve/handshake" || !token(&method) {
+        return Err(());
+    }
+    let _ = data(params)?;
+    Ok(Incoming::Message { id, method })
+}
+
 fn run_inner<R: Read, W: Write>(mut input: R, output: W, handler: &mut impl Handler<W>) -> i32 {
     let mut plug = Plugin { out: output };
     let mut handshaked = false;
     let mut line = Vec::new();
     loop {
         line.clear();
-        // Bounded line read: one byte past the cap detects oversize.
         let mut taken = 0usize;
         loop {
             let mut byte = [0u8; 1];
@@ -133,10 +439,10 @@ fn run_inner<R: Read, W: Write>(mut input: R, output: W, handler: &mut impl Hand
             }
         }
         if line.is_empty() {
-            return 0; // EOF.
+            return 0;
         }
         if !line.ends_with(b"\n") {
-            return 64; // EOF mid-line: unterminated frame.
+            return 64;
         }
         line.pop();
         if line.last() == Some(&b'\r') {
@@ -152,172 +458,37 @@ fn run_inner<R: Read, W: Write>(mut input: R, output: W, handler: &mut impl Hand
             Ok(text) => text,
             Err(_) => return 64,
         };
-        if !is_object(text) {
-            return 64;
-        }
-        if field(text, "jsonrpc").as_deref() != Some("2.0") {
-            return 64;
-        }
-        let method = field(text, "method");
-        let id = field(text, "id");
-
-        if method.as_deref() == Some("eve/handshake") {
-            let Some(id) = id else { return 64 };
-            if handshaked {
-                return 64;
+        match incoming(text, handshaked) {
+            Ok(Incoming::Handshake { id }) => {
+                handshaked = true;
+                plug.emit(&format!(
+                    "{{\"id\":\"{id}\",\"jsonrpc\":\"2.0\",\"result\":{{\"protocol\":\"{PROTOCOL}\"}}}}"
+                ));
             }
-            match field(text, "protocol").as_deref() {
-                Some(PROTOCOL) => {}
-                _ => return 64,
-            }
-            if has_key(text, "data") {
-                return 64;
-            }
-            handshaked = true;
-            plug.emit(&format!(
-                "{{\"id\":\"{id}\",\"jsonrpc\":\"2.0\",\"result\":{{\"protocol\":\"{PROTOCOL}\"}}}}"
-            ));
-            continue;
-        }
-        if !handshaked {
-            return 64;
-        }
-        let Some(method) = method else {
-            continue; // Not a host request; ignore.
-        };
-        let Some(id) = id else {
-            handler.on_notify(&mut plug, &method);
-            continue;
-        };
-        let call = Call {
-            id,
-            method,
-            frame: text.to_string(),
-        };
-        match handler.on_call(&mut plug, &call) {
-            Action::Reply(raw) => plug.reply(&call.id, &raw),
-            Action::Error(code, message) => plug.reply_error(&call.id, code, &message),
-            Action::Deferred => {}
-            Action::Abort(code) => return code,
-        }
-    }
-}
-
-/// True when the trimmed text is a `{...}` object (host frames only).
-fn is_object(text: &str) -> bool {
-    let body = text.trim();
-    body.starts_with('{') && body.ends_with('}')
-}
-
-/// Minimal top-level string-field scan: finds `"key"` then `:` then a
-/// JSON string, honouring backslash escapes in the value. Returns the
-/// unescaped value. Host-sent ids/methods/protocols carry no escapes,
-/// but this stays correct when they do.
-fn field(src: &str, key: &str) -> Option<String> {
-    let bytes = src.as_bytes();
-    let needle = format!("\"{key}\"");
-    let mut search = 0;
-    while let Some(found) = find_sub(bytes, needle.as_bytes(), search) {
-        let mut pos = found + needle.len();
-        pos = skip_ws(bytes, pos);
-        if bytes.get(pos) != Some(&b':') {
-            search = pos;
-            continue;
-        }
-        pos = skip_ws(bytes, pos + 1);
-        if bytes.get(pos) != Some(&b'"') {
-            return None; // Present but not a string (params/result/error/id-null).
-        }
-        return Some(read_quoted(bytes, pos));
-    }
-    None
-}
-
-/// True when a `"key"` member name appears anywhere (used to reject a
-/// `data` member inside handshake params).
-fn has_key(src: &str, key: &str) -> bool {
-    find_sub(src.as_bytes(), format!("\"{key}\"").as_bytes(), 0).is_some()
-}
-
-fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
-        return None;
-    }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|pos| from + pos)
-}
-
-fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
-        pos += 1;
-    }
-    pos
-}
-
-/// Reads a `"`-opened JSON string at `pos` (the opening quote),
-/// resolving `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`.
-/// Stops at the closing quote; malformed input yields what parsed.
-fn read_quoted(bytes: &[u8], pos: usize) -> String {
-    let mut out = Vec::new();
-    let mut i = pos + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => break,
-            b'\\' => {
-                i += 1;
-                match bytes.get(i) {
-                    Some(b'"') => out.push(b'"'),
-                    Some(b'\\') => out.push(b'\\'),
-                    Some(b'/') => out.push(b'/'),
-                    Some(b'b') => out.push(8),
-                    Some(b'f') => out.push(12),
-                    Some(b'n') => out.push(b'\n'),
-                    Some(b'r') => out.push(b'\r'),
-                    Some(b't') => out.push(b'\t'),
-                    Some(b'u') => {
-                        let mut code: u32 = 0;
-                        let mut ok = true;
-                        for k in 1..=4 {
-                            match bytes.get(i + k) {
-                                Some(c) if c.is_ascii_hexdigit() => {
-                                    code = code * 16 + (*c as char).to_digit(16).unwrap_or(0);
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok {
-                            i += 4;
-                            match char::from_u32(code) {
-                                Some(c) => {
-                                    let mut buf = [0u8; 4];
-                                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                                }
-                                None => return String::from_utf8_lossy(&out).into_owned(),
-                            }
-                        } else {
-                            return String::from_utf8_lossy(&out).into_owned();
-                        }
-                    }
-                    _ => return String::from_utf8_lossy(&out).into_owned(),
+            Ok(Incoming::Message { id, method }) => {
+                let Some(id) = id else {
+                    handler.on_notify(&mut plug, &method);
+                    continue;
+                };
+                let call = Call {
+                    id,
+                    method,
+                    frame: text.to_string(),
+                };
+                match handler.on_call(&mut plug, &call) {
+                    Action::Reply(raw) => plug.reply(&call.id, &raw),
+                    Action::Error(code, message) => plug.reply_error(&call.id, code, &message),
+                    Action::Deferred => {}
+                    Action::Abort(code) => return code,
                 }
-                i += 1;
             }
-            c => {
-                out.push(c);
-                i += 1;
-            }
+            Err(()) => return 64,
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    find_sub(hay, needle, 0).is_some()
+    !needle.is_empty() && hay.windows(needle.len()).any(|window| window == needle)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -361,9 +532,6 @@ pub fn decode64(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() {
         return Some(Vec::new());
     }
-    // NOTE: `usize::is_multiple_of` (1.87) is deliberately not used:
-    // this file is shared byte-identical with the standalone starter
-    // template, whose MSRV floor is 1.95.
     #[allow(clippy::manual_is_multiple_of)]
     if input.len() % 4 != 0 {
         return None;
@@ -399,7 +567,6 @@ pub fn decode64(input: &[u8]) -> Option<Vec<u8>> {
             out.push(triple as u8);
         }
     }
-    // Round-trip: non-canonical inputs (bad padding bits) fail.
     if encode64(&out).as_bytes() != input {
         return None;
     }
