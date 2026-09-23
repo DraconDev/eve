@@ -32,4 +32,4 @@
 - [x] FIX: MEDIUM: advertised read-only replay opens journals writable and performs syncs (crates/eve-core/src/segments.rs:263-318,crates/eve-core/src/journal.rs:759-823) — fixed in c368cd0
 - [x] FIX: MEDIUM: snapshot publication can report failure after replacing the prior snapshot (crates/eve-core/src/snapshots.rs:263-334,crates/eve-core/src/quota.rs:127-144) — fixed in 8b96485
 - [x] FIX: P1: parallel M2 gate tests can inherit an Installer flock descriptor across a fixture-MCP fork, causing intermittent install Locked failures in the workspace test gate (crates/eve-m0/tests/m2_gate.rs:45-102) — fixed in 0ecbcb63
-- [ ] FIX: P1: the default 120-second per-gate deadline is below the bounded full-workspace suite's observed runtime under load, so verify.sh can fail with status=124 while tests are still progressing (scripts/verify.sh:5,docs/development.md:39)
+- [x] FIX: P1: the default 120-second per-gate deadline is below the bounded full-workspace suite's observed runtime under load, so verify.sh can fail with status=124 while tests are still progressing (scripts/verify.sh:5,docs/development.md:39) — fixed in c43519b
