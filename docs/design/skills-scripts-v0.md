@@ -40,7 +40,11 @@ portable; the executable bit is required at run time on Unix.
   bytes; the first 4 KiB of stderr are kept for diagnostics.
 - Exit 0 succeeds. Any other exit fails with the code and stderr
   excerpt attached. Past the deadline (default 30 s, cap 600 s) the
-  child is killed and the call fails as a timeout.
+  child is killed and the call fails as a timeout. On Unix the script
+  runs in its own process group and timeout cleanup kills that ordinary
+  descendant group before reaping the direct child; a descendant that
+  deliberately creates a new session can still escape, so this is not
+  a sandbox.
 - Descendants that outlive the child holding its pipes open cannot
   hang the caller: pipes drain with a short reap grace, and the
   result is then marked truncated with partial output.
