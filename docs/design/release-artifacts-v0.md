@@ -7,8 +7,8 @@ build machine. `cargo install` remains a supported channel.
 
 ## Channels
 
-1. **Native tarball** (`dist/package.sh`): `cargo build --locked`
-   of `eve-cli`, packed as
+1. **Native tarball** (`dist/package.sh`): `cargo build --locked
+   --offline` of `eve-cli`, packed as
    `eve-<version>-<target>.tar.gz` with `bin/eve`,
    `THIRD-PARTY-NOTICES`, `README`, and a `manifest.json`
    recording version, target triple, toolchain, and source state.
@@ -19,8 +19,8 @@ build machine. `cargo install` remains a supported channel.
    platform-independent; one bundle serves all targets.
 3. **`cargo install` channel** (retained): documented and
    smoke-tested —
-   `cargo install --locked --path crates/eve-cli`. Same binary,
-   no tarball.
+   `cargo install --locked --offline --path crates/eve-cli`.
+   Same binary, no tarball.
 
 ## Integrity
 
@@ -45,7 +45,8 @@ shipping a silent gap.
 
 - Pinned toolchain (`rust-toolchain.toml`, currently 1.97.1),
   vendored sources (`.cargo/config.toml`
-  `replace-with = vendored-sources`), `--locked` builds.
+  `replace-with = vendored-sources`), `--locked --offline`
+  builds.
 - Tarballs are deterministic: `tar --sort-name
   --mtime="@$SOURCE_DATE_EPOCH"` (default epoch = `Cargo.lock`
   mtime), fixed owner/group. `dist/README.md` holds the
@@ -78,8 +79,8 @@ extending this table — never editing the table by hand.
    (`\0asm` + component version bytes).
 4. `THIRD-PARTY-NOTICES` is non-empty and covers the vendored
    closure count.
-5. `cargo install --locked --debug --path crates/eve-cli
-   --root <tmp>` succeeds and the installed `eve --version`
+5. `cargo install --locked --offline --debug --path
+   crates/eve-cli --root <tmp>` succeeds and the installed `eve --version`
    matches (cargo channel retained).
 6. No network access: scripts never fetch, upload, or publish.
 
