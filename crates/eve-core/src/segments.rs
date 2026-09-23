@@ -301,21 +301,19 @@ pub fn replay_session_dir(
                 error.into()
             }
         };
-        let mut journal = Journal::reopen_file_continuing(&path, prev).map_err(torn_as_pending)?;
-        journal
-            .replay_continuing(prev, |item| {
-                if let ReplayItem::Record(record) = item {
-                    let event = record.event();
-                    if event.session != *session {
-                        foreign = true;
-                    }
-                    top = Some(event.sequence);
+        Journal::replay_file_readonly(&path, prev, |item| {
+            if let ReplayItem::Record(record) = item {
+                let event = record.event();
+                if event.session != *session {
+                    foreign = true;
                 }
-                if keep_going && !foreign {
-                    keep_going = visit(item);
-                }
-            })
-            .map_err(torn_as_pending)?;
+                top = Some(event.sequence);
+            }
+            if keep_going && !foreign {
+                keep_going = visit(item);
+            }
+        })
+        .map_err(torn_as_pending)?;
         if foreign {
             return Err(WriterError::Journal(JournalError::ForeignSession));
         }

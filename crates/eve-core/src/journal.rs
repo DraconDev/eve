@@ -438,8 +438,26 @@ impl<S: JournalStorage> Journal<S> {
     /// `prev_high` instead of starting at 1. Intra-file density is still
     /// enforced from that base. Refuses a terminal predecessor.
     pub fn reopen_continuing(
+        storage: S,
+        prev_high: Option<Sequence>,
+    ) -> Result<Self, JournalError> {
+        Self::reopen_continuing_inner(storage, prev_high, true)
+    }
+
+    /// Reopens and scans without flushing or syncing. This is the
+    /// read-only path used by frontend replay; callers must provide a
+    /// storage adapter that has exclusive read ownership.
+    fn reopen_continuing_readonly(
+        storage: S,
+        prev_high: Option<Sequence>,
+    ) -> Result<Self, JournalError> {
+        Self::reopen_continuing_inner(storage, prev_high, false)
+    }
+
+    fn reopen_continuing_inner(
         mut storage: S,
         prev_high: Option<Sequence>,
+        sync: bool,
     ) -> Result<Self, JournalError> {
         if prev_high.is_some_and(|high| high.is_terminal()) {
             return Err(JournalError::SequenceExhausted);
@@ -451,8 +469,10 @@ impl<S: JournalStorage> Journal<S> {
         while let Some(record) = next_record(&mut storage, &session, high_water)? {
             high_water = Some(record.event.sequence);
         }
-        storage.flush()?;
-        storage.sync_all()?;
+        if sync {
+            storage.flush()?;
+            storage.sync_all()?;
+        }
         Ok(Self {
             storage,
             session,
@@ -796,6 +816,21 @@ impl Journal<File> {
     /// durable receipts for a file the namespace may not survive a crash.
     pub fn reopen_file(path: &Path) -> Result<Self, JournalError> {
         Self::reopen_file_continuing(path, None)
+    }
+
+    /// Replays a journal file through a read-only descriptor. It does not
+    /// open for write, repair, flush, or sync; recovery evidence is read and
+    /// emitted but never altered.
+    pub fn replay_file_readonly(
+        path: &Path,
+        prev_high: Option<Sequence>,
+        visit: impl FnMut(ReplayItem<'_>),
+    ) -> Result<(), JournalError> {
+        let history = load_evidence(path)?;
+        let storage = File::open(path)?;
+        let mut journal = Self::reopen_continuing_readonly(storage, prev_high)?;
+        journal.recovery_history = history;
+        journal.replay_continuing(prev_high, visit)
     }
 
     /// Reads only a journal file's header session (EVE-35 navigation
