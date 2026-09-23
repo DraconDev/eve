@@ -13,7 +13,13 @@ printf '[package]\nname="eve-gate-fixture"\nversion="0.0.0"\nedition="2021"\nrus
 printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
 (cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
 # A clean fixture must pass first, so missing tools cannot masquerade as success.
-"$timer" --kill-after=5s 660s bash "$work/scripts/verify.sh"
+# Unset the override so this also pins the documented default deadline.
+env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 660s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
+grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
+    cat "$work/clean.log"
+    echo 'clean fixture did not use the 600-second default test deadline' >&2
+    exit 1
+}
 expect_failure() {
     local gate=$1 expected=$2 marker=$3 status=0
     "$timer" --kill-after=5s 130s bash "$work/scripts/verify.sh" "$gate" > "$work/result.log" 2>&1 || status=$?

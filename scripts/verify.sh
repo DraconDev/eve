@@ -2,7 +2,11 @@
 # Shared local/CI gates. No pipelines: preserve the failing command's status.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-seconds=${EVE_GATE_TIMEOUT_SECONDS:-120}
+# The workspace suite includes process, MCP, and soak integration
+# tests. Under shared-host load it can legitimately run for several
+# minutes, so the default remains bounded but is not shorter than the
+# documented full-gate envelope. Callers may lower it for focused runs.
+seconds=${EVE_GATE_TIMEOUT_SECONDS:-600}
 if [[ ! $seconds =~ ^[1-9][0-9]{0,2}$ ]] || (( seconds > 600 )); then
     echo 'EVE_GATE_TIMEOUT_SECONDS must be an integer from 1 to 600' >&2
     exit 2

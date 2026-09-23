@@ -36,9 +36,13 @@ root, independent of the caller's working directory. `verify.sh` defaults to all
 five gates in order: `fmt`, `check`, `clippy`, `test`, `msrv`; a single selector is
 also accepted. It prints each result and exits on the first failure with that
 command's status, without piping output through commands that mask failures.
-All Cargo invocations have a 120-second deadline plus 5-second forced-kill grace.
-`EVE_GATE_TIMEOUT_SECONDS=1..600` overrides the per-gate deadline, never disables it;
-adjust the outer deadline accordingly. GNU timeout terminates the ordinary process
+All Cargo invocations have a 600-second default deadline plus 5-second
+forced-kill grace. The workspace suite includes process, MCP, and soak
+integration tests and can legitimately run for several minutes under
+shared-host load; focused runs may override the deadline.
+`EVE_GATE_TIMEOUT_SECONDS=1..600` overrides the per-gate deadline, never
+disables it; adjust the outer deadline accordingly. GNU timeout terminates
+the ordinary process
 group (including the parked negative-test child), not just the Cargo parent.
 Detached/session-escaping processes are not supported fixtures or a sandbox claim.
 An ordinary deadline exits 124; forced-kill escalation can exit 137. Invalid input
