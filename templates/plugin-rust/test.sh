@@ -8,7 +8,7 @@
 # Usage: ./test.sh [ABSOLUTE_PATH_TO_eve-conformance]
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-conf=${1:-../../target/debug/eve-conformance}
+conf=${1:-"$PWD/../../target/debug/eve-conformance"}
 if [[ $conf != /* ]]; then
     echo "pass the ABSOLUTE path to the eve-conformance binary" >&2
     exit 2
