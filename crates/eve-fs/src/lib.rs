@@ -10,7 +10,7 @@ use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescripto
 use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
 use eve_plugin_api::RpcError;
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Default per-read byte cap (also the default `limit`).
@@ -627,7 +627,10 @@ fn op_write(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     #[cfg(target_os = "linux")]
     ScopedRoot::open(root)?.place_atomic(&relative, content.as_bytes())?;
     #[cfg(not(target_os = "linux"))]
-    place_atomic(&scope_path(root, params.get_str("path")?)?, content.as_bytes())?;
+    place_atomic(
+        &scope_path(root, params.get_str("path")?)?,
+        content.as_bytes(),
+    )?;
     Ok(format!("wrote {} bytes", content.len()).into_bytes())
 }
 
