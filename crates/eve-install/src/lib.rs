@@ -13,10 +13,11 @@ use eve_provider::{parse_json, JVal};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 mod cargo_manifest;
@@ -385,21 +386,78 @@ fn clean_relpath(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn sync_dir(path: &Path) {
+    let _ = sync_dir_checked(path);
+}
+
+fn sync_dir_checked(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        if let Ok(dir) = File::open(path) {
-            let _ = dir.sync_all();
-        }
+        File::open(path)?.sync_all()
     }
     #[cfg(not(unix))]
     {
         let _ = path;
+        Ok(())
+    }
+}
+
+/// Writes a sibling scratch file with O_EXCL, syncs it, renames it
+/// into place, and syncs the containing directory. Unique names plus
+/// create_new prevent concurrent writers and planted symlinks.
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    for _ in 0..32 {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.tmp.{}.{}", std::process::id(), sequence));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, path)?;
+            sync_dir_checked(parent)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique atomic scratch file",
+    ))
+}
+
+fn acquire_install_lock(dir: &Path) -> Result<SessionLock, InstallError> {
+    match SessionLock::acquire(dir.join(LOCK_NAME)) {
+        Ok(lock) => Ok(lock),
+        Err(LockError::Held(owner)) => Err(InstallError::Locked {
+            holder: match owner {
+                Some(o) => format!("pid {} (boot {})", o.pid, o.boot_id),
+                None => "unknown holder".to_string(),
+            },
+        }),
+        Err(e) => Err(InstallError::Io(format!("lock: {e}"))),
     }
 }
 
 fn parse_manifest(name: &str, bytes: &[u8]) -> Result<Manifest, InstallError> {
-    parse_manifest_inner(name, bytes, true)
+    parse_manifest_inner(name, bytes, true, true)
+}
+
+fn parse_source_manifest(name: &str, bytes: &[u8]) -> Result<Manifest, InstallError> {
+    parse_manifest_inner(name, bytes, true, false)
 }
 
 /// Reads and validates `eve-plugin.json` bytes without a claimed
@@ -420,7 +478,7 @@ pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, InstallError> {
         .get("name")
         .and_then(JVal::as_str)
         .unwrap_or("<unknown>");
-    parse_manifest_inner(name, bytes, !cargo_built_entry(&value))
+    parse_manifest_inner(name, bytes, !cargo_built_entry(&value), false)
 }
 
 /// True when a manifest value declares a cargo-built entry
@@ -448,6 +506,7 @@ fn parse_manifest_inner(
     name: &str,
     bytes: &[u8],
     require_entry: bool,
+    trust_installed_state: bool,
 ) -> Result<Manifest, InstallError> {
     let bad = |reason: &str| InstallError::Manifest {
         name: name.to_string(),
@@ -528,16 +587,16 @@ fn parse_manifest_inner(
             if script.is_empty() || script.len() > 8192 {
                 return Err(bad("bad build.script"));
             }
-            // Install-time truth: a stored hash (written by a
-            // previous install) wins over recomputation, so
-            // post-install script edits void approval instead of
-            // silently re-baselining it. Fresh source manifests
-            // carry no stored hash — the source itself is
-            // operator-trusted — and get a computed one.
-            let stored = spec
-                .get("script_sha256")
-                .and_then(JVal::as_str)
-                .unwrap_or("");
+            // Only an already-installed manifest may carry durable
+            // approval state. Fresh source manifests are untrusted
+            // input: recompute their hash and always start pending.
+            let stored = if trust_installed_state {
+                spec.get("script_sha256")
+                    .and_then(JVal::as_str)
+                    .unwrap_or("")
+            } else {
+                ""
+            };
             let script_sha256 =
                 if stored.len() == 64 && stored.bytes().all(|b| b.is_ascii_hexdigit()) {
                     stored.to_ascii_lowercase()
@@ -546,8 +605,9 @@ fn parse_manifest_inner(
                     hasher.update(script.as_bytes());
                     hex_bytes(&hasher.finalize())
                 };
-            let approved = matches!(spec.get("approved"), Some(JVal::Bool(true)));
-            let ran = matches!(spec.get("ran"), Some(JVal::Bool(true)));
+            let approved =
+                trust_installed_state && matches!(spec.get("approved"), Some(JVal::Bool(true)));
+            let ran = trust_installed_state && matches!(spec.get("ran"), Some(JVal::Bool(true)));
             Some(BuildSpec {
                 script: script.to_string(),
                 script_sha256,
@@ -619,6 +679,7 @@ impl Installer {
         fs::create_dir_all(dir).map_err(io)?;
         fs::create_dir_all(dir.join(STAGING_DIR)).map_err(io)?;
         fs::create_dir_all(dir.join(BACKUP_DIR)).map_err(io)?;
+        let _guard = acquire_install_lock(dir)?;
         let mut report = RecoveryReport::default();
         // Staging: the lock is free (we hold no lock yet and any
         // crashed owner is gone), so every intent dir is dead.
@@ -679,16 +740,7 @@ impl Installer {
     }
 
     fn lock(&self) -> Result<SessionLock, InstallError> {
-        match SessionLock::acquire(self.dir.join(LOCK_NAME)) {
-            Ok(lock) => Ok(lock),
-            Err(LockError::Held(owner)) => Err(InstallError::Locked {
-                holder: match owner {
-                    Some(o) => format!("pid {} (boot {})", o.pid, o.boot_id),
-                    None => "unknown holder".to_string(),
-                },
-            }),
-            Err(e) => Err(InstallError::Io(format!("lock: {e}"))),
-        }
+        acquire_install_lock(&self.dir)
     }
 
     fn installed_manifest(&self, name: &str) -> Option<Manifest> {
@@ -713,14 +765,8 @@ impl Installer {
             body.push_str(name);
             body.push('\n');
         }
-        let tmp = self.dir.join(format!("{ENABLED_NAME}.tmp"));
-        fs::write(&tmp, body.as_bytes()).map_err(|e| self.io("write enabled tmp", e))?;
-        File::open(&tmp)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| self.io("fsync enabled tmp", e))?;
-        fs::rename(&tmp, self.dir.join(ENABLED_NAME)).map_err(|e| self.io("commit enabled", e))?;
-        sync_dir(&self.dir);
-        Ok(())
+        atomic_write(&self.dir.join(ENABLED_NAME), body.as_bytes())
+            .map_err(|e| self.io("commit enabled", e))
     }
 
     /// Install from an absolute existing source dir holding
@@ -857,7 +903,7 @@ impl Installer {
                 reason: "manifest past 64 KiB".to_string(),
             });
         }
-        let manifest = parse_manifest(name, &manifest_bytes)?;
+        let manifest = parse_source_manifest(name, &manifest_bytes)?;
         if manifest.name != name {
             let _ = fs::remove_dir_all(&scratch);
             return Err(InstallError::Manifest {
@@ -898,9 +944,9 @@ impl Installer {
         }
         let manifest = match parse_json(&manifest_bytes) {
             Ok(value) if cargo_built_entry(&value) => {
-                parse_manifest_inner(name, &manifest_bytes, false)
+                parse_manifest_inner(name, &manifest_bytes, false, false)
             }
-            _ => parse_manifest(name, &manifest_bytes),
+            _ => parse_source_manifest(name, &manifest_bytes),
         }?;
         if manifest.name != name {
             return Err(InstallError::Manifest {
@@ -925,10 +971,11 @@ impl Installer {
                 reason: format!("pin version {version:?} is not X.Y.Z"),
             });
         }
+        let _guard = self.lock()?;
         let pins = self.dir.join(PINS_DIR);
         fs::create_dir_all(&pins).map_err(|e| self.io("create pins", e))?;
-        fs::write(pins.join(name), format!("{version}\n")).map_err(|e| self.io("write pin", e))?;
-        sync_dir(&pins);
+        atomic_write(&pins.join(name), format!("{version}\n").as_bytes())
+            .map_err(|e| self.io("write pin", e))?;
         Ok(())
     }
 
@@ -938,6 +985,7 @@ impl Installer {
             name: name.to_string(),
             reason: format!("bad name: {e}"),
         })?;
+        let _guard = self.lock()?;
         let path = self.dir.join(PINS_DIR).join(name);
         if path.exists() {
             fs::remove_file(&path).map_err(|e| self.io("remove pin", e))?;
@@ -1262,7 +1310,7 @@ impl Installer {
         }
         // The built binary does not exist yet, so the entry check
         // waits until after the build.
-        let mut manifest = parse_manifest_inner(name, &manifest_bytes, false)?;
+        let mut manifest = parse_manifest_inner(name, &manifest_bytes, false, false)?;
         if manifest.name != name {
             return Err(InstallError::Manifest {
                 name: name.to_string(),
@@ -1657,6 +1705,7 @@ impl Installer {
     /// Approval is per install: any script change voids it
     /// (`BuildDenied`) until re-install + re-approval.
     pub fn approve_build(&mut self, name: &str) -> Result<Vec<u8>, InstallError> {
+        let _guard = self.lock()?;
         let manifest =
             self.installed_manifest(name)
                 .ok_or_else(|| InstallError::UnknownPlugin {
@@ -1695,15 +1744,11 @@ impl Installer {
             spec.approved = true;
             spec.ran = true;
         }
-        let tmp = self.dir.join(name).join(format!("{MANIFEST_NAME}.tmp"));
-        fs::write(&tmp, render_manifest(&updated).as_bytes())
-            .map_err(|e| self.io("write approved manifest", e))?;
-        File::open(&tmp)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| self.io("fsync approved manifest", e))?;
-        fs::rename(&tmp, self.dir.join(name).join(MANIFEST_NAME))
-            .map_err(|e| self.io("commit approved manifest", e))?;
-        sync_dir(&self.dir.join(name));
+        atomic_write(
+            &self.dir.join(name).join(MANIFEST_NAME),
+            render_manifest(&updated).as_bytes(),
+        )
+        .map_err(|e| self.io("commit approved manifest", e))?;
         Ok(output)
     }
 
@@ -1711,6 +1756,7 @@ impl Installer {
     /// (declared script, not approved+built) with an actionable
     /// error. Idempotent.
     pub fn enable(&mut self, name: &str) -> Result<EnableOutcome, InstallError> {
+        let _guard = self.lock()?;
         let manifest =
             self.installed_manifest(name)
                 .ok_or_else(|| InstallError::UnknownPlugin {
@@ -1735,6 +1781,7 @@ impl Installer {
     /// `Already`; unknown names are `UnknownPlugin` (typos must
     /// not silently pass).
     pub fn disable(&mut self, name: &str) -> Result<DisableOutcome, InstallError> {
+        let _guard = self.lock()?;
         if self.installed_manifest(name).is_none() {
             return Err(InstallError::UnknownPlugin {
                 name: name.to_string(),
@@ -1752,19 +1799,29 @@ impl Installer {
     /// successfully. Enabled plugins are disabled first, in the
     /// same atomic `enabled` rewrite.
     pub fn remove(&mut self, name: &str) -> Result<RemoveOutcome, InstallError> {
+        let _guard = self.lock()?;
         let current = self.dir.join(name);
+        let backup = self.dir.join(BACKUP_DIR).join(name);
         let existed = current.exists();
         if !existed {
-            // Still scrub a stray enabled entry (convergent).
+            // Still scrub a stray enabled entry and retained backup.
             let mut set = self.enabled_set();
             if set.remove(name) {
                 self.write_enabled(&set)?;
+            }
+            if backup.exists() {
+                fs::remove_dir_all(&backup).map_err(|e| self.io("remove retained backup", e))?;
+                sync_dir(&self.dir.join(BACKUP_DIR));
             }
             return Ok(RemoveOutcome::Absent);
         }
         let mut set = self.enabled_set();
         if set.remove(name) {
             self.write_enabled(&set)?;
+        }
+        if backup.exists() {
+            fs::remove_dir_all(&backup).map_err(|e| self.io("remove retained backup", e))?;
+            sync_dir(&self.dir.join(BACKUP_DIR));
         }
         fs::remove_dir_all(&current).map_err(|e| self.io("remove tree", e))?;
         sync_dir(&self.dir);
