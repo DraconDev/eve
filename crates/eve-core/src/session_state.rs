@@ -23,8 +23,10 @@
 //! atomic tmp-write plus read-back plus rename, so a killed writer
 //! leaves at most a swept `.tmp` leftover, never a torn state file.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// State framing version. A bump means old files fail the version check
 /// and callers fall back to defaults (never migrated in place).
@@ -39,7 +41,7 @@ pub const MAX_STATE_STRING_BYTES: usize = 256;
 /// Per-list cap: per-tool overrides and session grants each.
 pub const MAX_STATE_ENTRIES: usize = 256;
 const MAGIC: &[u8; 8] = b"EVESESS1";
-const TMP_SUFFIX: &str = ".tmp";
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resumable UI choices. All strings are opaque to core; empty means
 /// "unset" for the optionals, and `approval_default` should be one of
@@ -290,21 +292,49 @@ fn state_path(root: &Path) -> std::path::PathBuf {
     root.join(SESSION_STATE_FILENAME)
 }
 
-/// Atomically saves the state under the session root: tmp write plus
-/// read-back plus rename. A killed save leaves at most a `.tmp`
-/// leftover (swept as crash residue), never a torn state file.
+/// Atomically saves the state under the session root: exclusive
+/// scratch write, read-back, file sync, rename, and parent-directory
+/// sync. A killed save leaves only a uniquely named scratch file,
+/// never a torn state file or a redirectable fixed pathname.
 pub fn save(root: &Path, state: &SessionState) -> Result<(), SessionStateError> {
     let bytes = encode(state)?;
     let path = state_path(root);
-    let tmp = path.with_extension(format!("cache{TMP_SUFFIX}"));
-    fs::write(&tmp, &bytes).map_err(|error| SessionStateError::Io(error.to_string()))?;
-    let back = fs::read(&tmp).map_err(|error| SessionStateError::Io(error.to_string()))?;
-    if back != bytes {
-        let _ = fs::remove_file(&tmp);
-        return Err(SessionStateError::Io("read-back mismatch".to_string()));
+    let parent = root.to_path_buf();
+    for _ in 0..32 {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{SESSION_STATE_FILENAME}.tmp.{}.{}",
+            std::process::id(),
+            sequence
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(SessionStateError::Io(error.to_string())),
+        };
+        let result = (|| {
+            file.write_all(&bytes)
+                .map_err(|error| SessionStateError::Io(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| SessionStateError::Io(error.to_string()))?;
+            drop(file);
+            let back = fs::read(&tmp).map_err(|error| SessionStateError::Io(error.to_string()))?;
+            if back != bytes {
+                return Err(SessionStateError::Io("read-back mismatch".to_string()));
+            }
+            fs::rename(&tmp, &path).map_err(|error| SessionStateError::Io(error.to_string()))?;
+            File::open(&parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| SessionStateError::Io(error.to_string()))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
     }
-    fs::rename(&tmp, &path).map_err(|error| SessionStateError::Io(error.to_string()))?;
-    Ok(())
+    Err(SessionStateError::Io(
+        "could not allocate a unique state scratch file".to_string(),
+    ))
 }
 
 /// Loads the state, if any. Missing file is `Ok(None)` (fresh

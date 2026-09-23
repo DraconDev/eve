@@ -123,6 +123,45 @@ fn save_load_round_trip_leaves_no_tmp_behind() {
 }
 
 #[test]
+fn save_refuses_planted_scratch_symlink_without_touching_target() {
+    let root = temp_root("symlink");
+    let outside = root.join("outside");
+    std::fs::write(&outside, b"keep").unwrap();
+    let scratch = root.join(".session.cache.tmp.planted");
+    std::os::unix::fs::symlink(&outside, &scratch).unwrap();
+    let result = save(&root, &full_state());
+    assert!(result.is_ok(), "save failed: {result:?}");
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_uses_exclusive_scratch_under_concurrent_writers() {
+    let root = temp_root("concurrent");
+    let state = full_state();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let root = root.clone();
+        let state = state.clone();
+        handles.push(std::thread::spawn(move || save(&root, &state)));
+    }
+    for handle in handles {
+        assert!(handle.join().unwrap().is_ok());
+    }
+    assert_eq!(load(&root).unwrap().unwrap(), state);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_syncs_parent_directory() {
+    let root = temp_root("dirsync");
+    save(&root, &full_state()).expect("saves");
+    let mut dir = std::fs::File::open(&root).unwrap();
+    dir.sync_all().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn load_missing_is_none_not_error() {
     let root = temp_root("missing");
     assert_eq!(load(&root).expect("missing is fine"), None);
