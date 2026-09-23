@@ -15,16 +15,16 @@
 - [x] FIX: P1: starter test wrappers reject their documented relative defaults (templates/plugin-rust/test.sh:11-15,templates/plugin-typescript/test.sh:11-15) — fixed in 265263e4
 - [x] FIX: P2: generated site and alpha-readiness evidence is stale relative to current docs and notices (dist/site.sh:15-22,docs/release/alpha-readiness.md:24,67-68) — fixed in eb25465
 - [x] FIX: P2: macOS operator prerequisites omit GNU tools required by release helpers (dist/package.sh:19,21,56,78,dist/smoke.sh:20,47-50,dist/runners/OPERATORS.md:21-25) — fixed in eb25465
-- [ ] FIX: P1: fullscreen TUI discards mouse-wheel events instead of forwarding them to ChatView (crates/eve-cli/src/main.rs:1587-1592,crates/eve-tui/src/term.rs:52-56,crates/eve-tui/src/chat.rs:712-720)
-- [ ] FIX: P1: Esc exits the session while an approval is pending instead of reaching approval handling (crates/eve-cli/src/main.rs:1593-1596,crates/eve-cli/src/session.rs:1509-1512)
-- [ ] FIX: P1: rejected mentions and slash commands are journaled despite documented nothing-journaled behavior (crates/eve-cli/src/session.rs:1566-1580,1933-1965)
-- [ ] FIX: P1: frontend event-kind contract omits the implemented usage kind (crates/eve-frontend/src/lib.rs:160-182,docs/design/frontend-host-v0.md:51-55)
-- [ ] FIX: P1: provider conformance accepts any successful cancel acknowledgement without checking cancelled=true (crates/eve-conformance/src/lib.rs:858-860)
-- [ ] FIX: P1: provider conformance event validation is substring-based and accepts malformed or duplicate JSON (crates/eve-conformance/src/lib.rs:904-928)
-- [ ] FIX: P2: unknown-method conformance accepts any -32601 error without checking unknown_method (crates/eve-conformance/src/lib.rs:385-403)
-- [ ] FIX: P2: TUI letter navigation prevents typing prompts beginning with k, j, g, or G (crates/eve-tui/src/chat.rs:693-709,crates/eve-cli/src/session.rs:1529-1538)
-- [ ] FIX: P2: community guide gate checks token presence rather than the claimed quoted contract (crates/eve-community/tests/guide.rs:37-125)
-- [ ] FIX: P2: roadmap status contradicts itself about EVE-52 being both done and active (docs/roadmap.md:9-14,43-48)
+- [x] FIX: P1: fullscreen TUI discards mouse-wheel events instead of forwarding them to ChatView (crates/eve-cli/src/main.rs:1587-1592,crates/eve-tui/src/term.rs:52-56,crates/eve-tui/src/chat.rs:712-720) — fixed in 67af6441
+- [x] FIX: P1: Esc exits the session while an approval is pending instead of reaching approval handling (crates/eve-cli/src/main.rs:1593-1596,crates/eve-cli/src/session.rs:1509-1512) — fixed in 67af6441
+- [x] FIX: P1: rejected mentions and slash commands are journaled despite documented nothing-journaled behavior (crates/eve-cli/src/session.rs:1566-1580,1933-1965) — fixed in 67af6441
+- [x] FIX: P1: frontend event-kind contract omits the implemented usage kind (crates/eve-frontend/src/lib.rs:160-182,docs/design/frontend-host-v0.md:51-55) — fixed in 67af6441
+- [x] FIX: P1: provider conformance accepts any successful cancel acknowledgement without checking cancelled=true (crates/eve-conformance/src/lib.rs:858-860) — fixed in 67af6441
+- [x] FIX: P1: provider conformance event validation is substring-based and accepts malformed or duplicate JSON (crates/eve-conformance/src/lib.rs:904-928) — fixed in 67af6441
+- [x] FIX: P2: unknown-method conformance accepts any -32601 error without checking unknown_method (crates/eve-conformance/src/lib.rs:385-403) — fixed in 67af6441
+- [x] FIX: P2: TUI letter navigation prevents typing prompts beginning with k, j, g, or G (crates/eve-tui/src/chat.rs:693-709,crates/eve-cli/src/session.rs:1529-1538) — fixed in 67af6441
+- [x] FIX: P2: community guide gate checks token presence rather than the claimed quoted contract (crates/eve-community/tests/guide.rs:37-125) — fixed in 67af6441
+- [x] FIX: P2: roadmap status contradicts itself about EVE-52 being both done and active (docs/roadmap.md:9-14,43-48) — fixed in 67af6441
 - [x] FIX: HIGH: session-state publication uses a fixed fs::write temp path without O_EXCL or durability syncs (crates/eve-core/src/session_state.rs:293-306) — fixed in 03f096f
 - [x] FIX: HIGH: supervision call deadline starts after a potentially blocking request write, and partial non-BrokenPipe writes leave child framing poisoned (crates/eve-supervise/src/lib.rs:570-598) — fixed in cb199d0
 - [x] FIX: MEDIUM: LoopConfig max_turns=0 still admits provider work instead of enforcing zero turns (crates/eve-loop/src/lib.rs:254-266,401-433,549-635) — fixed in 3f8e02c
