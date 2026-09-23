@@ -10,7 +10,7 @@
 - [x] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73) — fixed in eb25465
 - [x] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15) — fixed in eb25465
 - [x] FIX: P1: nested WASM and starter builds omit --locked, allowing lockfile drift (crates/eve-plugin-wasm/build.rs:22-32,templates/plugin-rust/test.sh:16) — fixed in 67af6441
-- [x] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18) — fixed in 67af6441
+- [x] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18) — fixed in be7a621
 - [x] FIX: P1: eight crate manifests omit rust-version metadata despite the 1.95 policy (crates/eve-conformance/Cargo.toml:1-9,crates/eve-plugin-wasm/Cargo.toml:1-20) — fixed in 67af6441
 - [x] FIX: P1: starter test wrappers reject their documented relative defaults (templates/plugin-rust/test.sh:11-15,templates/plugin-typescript/test.sh:11-15) — fixed in 265263e4
 - [x] FIX: P2: generated site and alpha-readiness evidence is stale relative to current docs and notices (dist/site.sh:15-22,docs/release/alpha-readiness.md:24,67-68) — fixed in eb25465
@@ -19,7 +19,7 @@
 - [x] FIX: P1: Esc exits the session while an approval is pending instead of reaching approval handling (crates/eve-cli/src/main.rs:1593-1596,crates/eve-cli/src/session.rs:1509-1512) — fixed in 67af6441
 - [x] FIX: P1: rejected mentions and slash commands are journaled despite documented nothing-journaled behavior (crates/eve-cli/src/session.rs:1566-1580,1933-1965) — fixed in 67af6441
 - [x] FIX: P1: frontend event-kind contract omits the implemented usage kind (crates/eve-frontend/src/lib.rs:160-182,docs/design/frontend-host-v0.md:51-55) — fixed in 6e8ab11
-- [x] FIX: P1: provider conformance accepts any successful cancel acknowledgement without checking cancelled=true (crates/eve-conformance/src/lib.rs:858-860) — fixed in 67af6441
+- [x] FIX: P1: provider conformance accepts any successful cancel acknowledgement without checking cancelled=true (crates/eve-conformance/src/lib.rs:858-860) — fixed in be7a621
 - [x] FIX: P1: provider conformance event validation is substring-based and accepts malformed or duplicate JSON (crates/eve-conformance/src/lib.rs:904-928) — fixed in 67af6441
 - [x] FIX: P2: unknown-method conformance accepts any -32601 error without checking unknown_method (crates/eve-conformance/src/lib.rs:385-403) — fixed in 67af6441
 - [x] FIX: P2: TUI letter navigation prevents typing prompts beginning with k, j, g, or G (crates/eve-tui/src/chat.rs:693-709,crates/eve-cli/src/session.rs:1529-1538) — fixed in 67af6441
