@@ -1508,6 +1508,11 @@ impl ChatSession {
     pub(crate) fn handle_event(&mut self, event: &Event, draw: &mut dyn FnMut(&ChatView)) -> bool {
         if self.pending_tool.is_some() {
             if let Event::Key(key) = event {
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    return true;
+                }
                 self.answer_pending(*key);
                 draw(&self.view);
             }
