@@ -156,7 +156,7 @@ fn save_uses_exclusive_scratch_under_concurrent_writers() {
 fn save_syncs_parent_directory() {
     let root = temp_root("dirsync");
     save(&root, &full_state()).expect("saves");
-    let mut dir = std::fs::File::open(&root).unwrap();
+    let dir = std::fs::File::open(&root).unwrap();
     dir.sync_all().unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -526,9 +526,8 @@ fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
         if !directory.metadata().map_err(io)?.is_dir() {
             return Err(wrong_type("not-a-dir"));
         }
-        let mut entries =
-            rustix::fs::Dir::read_from(&directory).map_err(|error| io(error.into()))?;
-        while let Some(entry) = entries.next() {
+        let entries = rustix::fs::Dir::read_from(&directory).map_err(|error| io(error.into()))?;
+        for entry in entries {
             let entry = entry.map_err(|error| io(error.into()))?;
             let name = std::str::from_utf8(entry.file_name().to_bytes()).map_err(|_| {
                 io(std::io::Error::new(
