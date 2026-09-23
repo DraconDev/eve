@@ -25,7 +25,7 @@
 - [ ] FIX: P2: TUI letter navigation prevents typing prompts beginning with k, j, g, or G (crates/eve-tui/src/chat.rs:693-709,crates/eve-cli/src/session.rs:1529-1538)
 - [ ] FIX: P2: community guide gate checks token presence rather than the claimed quoted contract (crates/eve-community/tests/guide.rs:37-125)
 - [ ] FIX: P2: roadmap status contradicts itself about EVE-52 being both done and active (docs/roadmap.md:9-14,43-48)
-- [ ] FIX: HIGH: session-state publication uses a fixed fs::write temp path without O_EXCL or durability syncs (crates/eve-core/src/session_state.rs:293-306)
+- [x] FIX: HIGH: session-state publication uses a fixed fs::write temp path without O_EXCL or durability syncs (crates/eve-core/src/session_state.rs:293-306) — fixed in 03f096f
 - [ ] FIX: HIGH: supervision call deadline starts after a potentially blocking request write, and partial non-BrokenPipe writes leave child framing poisoned (crates/eve-supervise/src/lib.rs:570-598)
 - [ ] FIX: MEDIUM: LoopConfig max_turns=0 still admits provider work instead of enforcing zero turns (crates/eve-loop/src/lib.rs:254-266,401-433,549-635)
 - [ ] FIX: MEDIUM: compaction coverage accepts forgeable custom payloads without loop-plugin provenance (crates/eve-loop/src/lib.rs:435-453,945-990,1049-1065)
