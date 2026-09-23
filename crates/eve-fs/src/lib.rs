@@ -536,7 +536,9 @@ fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
                     "non-utf8-name",
                 ))
             })?;
-            names.push(name.to_string());
+            if name != "." && name != ".." {
+                names.push(name.to_string());
+            }
             if names.len() > MAX_LIST_ENTRIES {
                 return Err(too_large(format!("over {MAX_LIST_ENTRIES} entries")));
             }
