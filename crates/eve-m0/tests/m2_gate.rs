@@ -28,8 +28,8 @@ use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
-/// The M2 cases intentionally run under the normal parallel test
-/// harness, but this binary also starts a real fixture-MCP child. A
+/// The M2 cases use the normal test harness, but this binary also
+/// starts a real fixture-MCP child. A
 /// `fork` performed by one test thread can inherit the Installer's
 /// `flock` descriptor while another test is between `open` and its
 /// first mutation. The child retains the inherited open-file
