@@ -30,4 +30,4 @@
 - [x] FIX: MEDIUM: LoopConfig max_turns=0 still admits provider work instead of enforcing zero turns (crates/eve-loop/src/lib.rs:254-266,401-433,549-635) — fixed in 3f8e02c
 - [x] FIX: MEDIUM: compaction coverage accepts forgeable custom payloads without loop-plugin provenance (crates/eve-loop/src/lib.rs:435-453,945-990,1049-1065) — fixed in 3f8e02c
 - [x] FIX: MEDIUM: advertised read-only replay opens journals writable and performs syncs (crates/eve-core/src/segments.rs:263-318,crates/eve-core/src/journal.rs:759-823) — fixed in c368cd0
-- [ ] FIX: MEDIUM: snapshot publication can report failure after replacing the prior snapshot (crates/eve-core/src/snapshots.rs:263-334,crates/eve-core/src/quota.rs:127-144)
+- [x] FIX: MEDIUM: snapshot publication can report failure after replacing the prior snapshot (crates/eve-core/src/snapshots.rs:263-334,crates/eve-core/src/quota.rs:127-144) — fixed in 8b96485
