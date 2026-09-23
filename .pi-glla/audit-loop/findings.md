@@ -4,7 +4,7 @@
 - [x] FIX: HIGH: installer lifecycle mutations bypass the lock and reuse a fixed truncating temp path, allowing races and symlink redirection (crates/eve-install/src/lib.rs:710-723,917-954,1659-1771) — fixed in 3101bee
 - [x] FIX: HIGH: WASM instantiation grants effectively unbounded fuel before cancellable calls, allowing start-section CPU hangs (crates/eve-plugin-wasm/src/lib.rs:272-301) — fixed in 1be15c9
 - [ ] FIX: MEDIUM: filesystem root scoping separates canonical validation from access, leaving a path-component TOCTOU escape (crates/eve-fs/src/lib.rs:283-330)
-- [ ] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235)
+- [x] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235) — fixed in 2c8c6f0a
 - [x] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771) — fixed in 3101bee
 - [x] FIX: LOW: the Rust SDK accepts malformed v0 request shapes instead of enforcing the canonical wire contract (crates/eve-plugin-sdk/src/lib.rs:138-205) — fixed in 07b1216
 - [ ] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73)
