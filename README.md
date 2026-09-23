@@ -26,9 +26,9 @@ dependency graph is checked on every change to these manifests.
 
 - `rust-toolchain.toml` pins the exact stable toolchain (currently `1.97.1`)
   used by the local quality gates.
-- `rust-version = "1.75"` in `[workspace.package]` is the MSRV floor; the
-  workspace is verified to compile on 1.75 in addition to the pinned toolchain.
-- `rustfmt` uses edition-2021 defaults (`rustfmt.toml`); clippy MSRV is 1.75
+- `rust-version = "1.95"` in `[workspace.package]` is the MSRV floor; the
+  workspace is verified to compile on 1.95 in addition to the pinned toolchain.
+- `rustfmt` uses edition-2021 defaults (`rustfmt.toml`); clippy MSRV is 1.95
   (`clippy.toml`).
 
 ## Local quality gates

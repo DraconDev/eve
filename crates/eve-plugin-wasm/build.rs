@@ -25,6 +25,7 @@ fn main() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(cargo);
     cmd.arg("build")
+        .arg("--locked")
         .arg("--release")
         .arg("--target")
         .arg("wasm32-unknown-unknown")

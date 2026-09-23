@@ -440,6 +440,7 @@ dependencies = [
  "eve-plugin-api",
  "eve-supervise",
  "libc",
+ "rustix 1.1.5",
 ]
 
 [[package]]
@@ -611,6 +612,7 @@ dependencies = [
  "eve-plugin-api",
  "eve-provider",
  "libc",
+ "rustix 1.1.5",
 ]
 
 [[package]]

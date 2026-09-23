@@ -5,13 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
-[lints.rust]
-# Inherits the workspace table except `unsafe_code`: stdio servers
-# run as group leaders so timeout/crash cleanup can SIGKILL the
-# whole group (the audited eve-bash pattern: setsid + killpg only).
-missing_debug_implementations = "warn"
+[lints]
+workspace = true
+
+[package.metadata.eve-audit]
+unsafe-exception = "setsid/killpg are isolated in the stdio process-group cleanup path"
 
 [dependencies]
+rustix = { version = "1.1.5", features = ["process"] }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-provider = { path = "../eve-provider" }
 libc = "0.2"

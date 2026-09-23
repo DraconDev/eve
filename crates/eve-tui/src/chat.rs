@@ -656,11 +656,10 @@ impl ChatView {
     }
 
     /// Map one terminal event onto view navigation. Pure (no I/O):
-    /// arrows and paging always navigate, the wheel scrolls, and
-    /// letter shortcuts (`k`/`j`/`g`/`G`) fire only with an empty
-    /// input draft so typing never scrolls. Returns whether anything
-    /// changed (the driver redraws only then). Text entry itself
-    /// stays with the driver's input path, never here.
+    /// arrows and paging always navigate and the wheel scrolls.
+    /// Bare letters remain text input; callers that want vi-style
+    /// navigation can map an explicit modifier before calling here.
+    /// Returns whether anything changed (the driver redraws only then).
     pub fn handle_event(&mut self, event: &Event, view_height: u16) -> bool {
         let page = view_height.max(1);
         match event {
@@ -686,23 +685,6 @@ impl ChatView {
                     true
                 }
                 KeyCode::End => {
-                    let pinned = self.scrollback == 0;
-                    self.stick_to_bottom();
-                    !pinned
-                }
-                KeyCode::Char('k') if self.input.is_empty() => {
-                    self.scroll_up(1);
-                    true
-                }
-                KeyCode::Char('j') if self.input.is_empty() => {
-                    self.scroll_down(1);
-                    true
-                }
-                KeyCode::Char('g') if self.input.is_empty() => {
-                    self.scroll_up(u16::MAX);
-                    true
-                }
-                KeyCode::Char('G') if self.input.is_empty() => {
                     let pinned = self.scrollback == 0;
                     self.stick_to_bottom();
                     !pinned
@@ -763,6 +745,10 @@ impl ChatView {
                 let name = event.call.as_deref().unwrap_or("?");
                 self.set_tool(name, ToolStatus::Done);
             }
+            "usage" => self.lines.push(ChatLine {
+                role: Role::System,
+                text: format!("usage: {text}"),
+            }),
             "custom" => {
                 // User-prompt notes journaled under the loop's
                 // user-note schema project back as user lines so a

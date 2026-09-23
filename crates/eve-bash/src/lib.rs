@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
+use rustix::process::{kill_process_group, Pid, Signal};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
 /// Shell binary: absolute path only, never resolved via `PATH`.
@@ -389,10 +391,8 @@ struct Shared {
 /// is fine; the return is informational only.
 #[cfg(unix)]
 fn kill_group(pid: u32) {
-    // Negative pid targets the group. Only `unsafe` in the crate:
-    // async-signal-safe kill on a known pgid, no allocation.
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    if let Some(pid) = Pid::from_raw(pid as i32) {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
@@ -446,17 +446,9 @@ pub fn run_command(
     }
     #[cfg(unix)]
     {
-        // SAFETY: setsid is async-signal-safe and takes no pointers;
-        // the child-only branch either becomes a group leader or
-        // fails spawn with the errno preserved.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        // The child becomes its own process group without an
+        // application-level unsafe block.
+        cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(io)?;
     let pid = child.id();

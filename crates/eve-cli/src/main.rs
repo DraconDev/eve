@@ -1506,7 +1506,7 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
 
 fn run_chat(root: &Path) {
     use eve_tui::term::TerminalGuard;
-    use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use ratatui::crossterm::event::{self, Event};
     use ratatui::{backend::CrosstermBackend, Terminal};
 
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
@@ -1587,22 +1587,17 @@ fn run_chat(root: &Path) {
         if !event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
             continue;
         }
-        let Event::Key(key) = event::read().unwrap_or(Event::FocusGained) else {
-            continue;
-        };
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            break;
-        }
-        chat.handle_key(key, &mut |view| {
+        let input = event::read().unwrap_or(Event::FocusGained);
+        if chat.handle_event(&input, &mut |view| {
             terminal
                 .draw(|frame| view.render(frame))
                 .unwrap_or_else(|error| {
                     eprintln!("draw failed: {error}");
                     std::process::exit(1);
                 });
-        });
+        }) {
+            break;
+        }
     }
 }
 

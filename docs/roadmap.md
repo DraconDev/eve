@@ -42,7 +42,7 @@ closing the chat gap.
 
 ## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)
 
-- **EVE-52 (active): provider auth + model catalog.** Key storage
+- **EVE-52 (done): provider auth + model catalog.** Key storage
   with tight permissions, `eve login/logout/models`, per-provider
   model list on the OpenAI HTTP/SSE bones. Keys never in logs.
 - **EVE-53: real chat completions.** Streaming POST, SSE parsing

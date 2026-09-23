@@ -11,6 +11,9 @@
 //!   over the 64 KiB host call budget — must kill).
 //! - `wrong-id`: every reply carries an uncorrelated id.
 //! - `error-always`: every `tool/*` call fails `-32000`.
+//! - `provider-false-ack`: provider cancel returns false.
+//! - `provider-nested-event`: event name occurs only in a nested value.
+//! - `provider-trailing-event`: event object has trailing JSON.
 use eve_plugin_api::{decode_frame, encode_frame, Frame, FrameKind, Payload, PluginProtocol};
 use std::io::{BufRead, Read, Write};
 
@@ -36,6 +39,18 @@ fn write_frame(out: &mut impl Write, frame: &Frame) {
     out.write_all(line.as_bytes())
         .expect("fixture writes frame");
     out.flush().expect("fixture flushes frame");
+}
+
+fn reply_ok(out: &mut impl Write, id: String, body: Vec<u8>) {
+    let frame = Frame::new(
+        FrameKind::Response,
+        Payload::Result {
+            id,
+            outcome: Ok(body),
+        },
+    )
+    .expect("reply fits the wire cap");
+    write_frame(out, &frame);
 }
 
 fn error_reply(out: &mut impl Write, id: String, code: i32, message: &str) {
@@ -188,6 +203,37 @@ fn main() {
                 )
                 .expect("reply fits");
                 write_frame(&mut out, &reply);
+            }
+        }
+        "provider-false-ack" | "provider-nested-event" | "provider-trailing-event" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            let mut first = true;
+            loop {
+                let Some(line) = read_line(&mut input, "provider call") else {
+                    std::process::exit(0);
+                };
+                let frame = decode_frame(&line).expect("provider call decodes");
+                let Payload::Call { id, method, .. } = frame.payload else {
+                    std::process::exit(64);
+                };
+                let body = match (method.as_str(), first) {
+                    ("provider/poll", true) => {
+                        first = false;
+                        match mode.as_str() {
+                            "provider-nested-event" => {
+                                br#"{"data":{"event":"text"},"other":1}"#.to_vec()
+                            }
+                            "provider-trailing-event" => {
+                                br#"{"event":"text"} {"event":"text"}"#.to_vec()
+                            }
+                            _ => br#"{"event":"text"}"#.to_vec(),
+                        }
+                    }
+                    ("provider/poll", false) => br#"{"event":"finish","reason":"stop"}"#.to_vec(),
+                    ("provider/cancel", _) => br#"{"cancelled":false}"#.to_vec(),
+                    _ => br#"{"event":"idle"}"#.to_vec(),
+                };
+                reply_ok(&mut out, id, body);
             }
         }
         "error-always" => {

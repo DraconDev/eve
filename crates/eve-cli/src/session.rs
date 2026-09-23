@@ -9,7 +9,7 @@
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::PolicyRule;
 use eve_tui::chat::{ChatView, Role};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -1502,6 +1502,39 @@ impl ChatSession {
         .map_err(|error| format!("compaction attach failed: {error}"))
     }
 
+    /// Routes one terminal event. Returns true when the fullscreen
+    /// driver should quit. Approval prompts own the keyboard first;
+    /// mouse events still reach the view's scrollback handler.
+    pub(crate) fn handle_event(&mut self, event: &Event, draw: &mut dyn FnMut(&ChatView)) -> bool {
+        if self.pending_tool.is_some() {
+            if let Event::Key(key) = event {
+                self.answer_pending(*key);
+                draw(&self.view);
+            }
+            return false;
+        }
+        match event {
+            Event::Key(key)
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)) =>
+            {
+                true
+            }
+            Event::Key(key) => {
+                self.handle_key(*key, draw);
+                false
+            }
+            Event::Mouse(_) => {
+                if self.view.handle_event(event, 24) {
+                    draw(&self.view);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// One keystroke through the same path the fullscreen loop uses.
     /// `draw` repaints the view (the loop passes the terminal draw;
     /// tests pass a no-op).
@@ -1564,13 +1597,20 @@ impl ChatSession {
     }
 
     pub(crate) fn submit(&mut self, text: &str, draw: &mut dyn FnMut(&ChatView)) {
-        if !self.journal_prompt(text) {
-            return;
-        }
         if let Some(command) = text.strip_prefix('!') {
+            if command.trim().is_empty() {
+                self.view
+                    .show_error("empty escape: `!command` runs a shell command");
+                return;
+            }
+            if !self.journal_prompt(text) {
+                return;
+            }
             self.submit_shell(text, command);
             return;
         }
+        // Validate mentions before recording the user note. Refused
+        // input must not become durable transcript history.
         let expanded = match expand_mentions(text) {
             Ok(expanded) => expanded,
             Err(error) => {
@@ -1578,6 +1618,9 @@ impl ChatSession {
                 return;
             }
         };
+        if !self.journal_prompt(text) {
+            return;
+        }
         self.refresh_project_docs();
         self.view.push_user(text);
         for mention in &expanded.mentions {
@@ -1931,9 +1974,9 @@ impl ChatSession {
     }
 
     fn run_slash(&mut self, line: &str) {
-        if !self.journal_prompt(line) {
-            return;
-        }
+        // Slash input is a control-plane action, not a user-note
+        // event. Unknown and malformed commands must not leave a
+        // durable note behind.
         let mut parts = line[1..].split_whitespace();
         match parts.next().unwrap_or("") {
             "" => self.view.push_system(

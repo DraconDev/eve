@@ -101,27 +101,24 @@ fn guide_quotes_exact_wire_frames() {
 #[test]
 fn guide_states_exact_limits_and_codes() {
     let text = guide();
-    for token in [
-        "\"0.1.0\"",
-        "1048576",
-        "65536",
-        "-32601",
-        "-32002",
-        "-32603",
-        "unknown_method",
-        "call_output_limit",
-        "invalid_handler_output",
-        "MAX_FRAME_BYTES",
-        "manifest_version",
-        "ChecksumMismatch",
-        "BuildPending",
-        "BuildDenied",
-    ] {
-        assert!(text.contains(token), "guide states {token}");
+    let exact_claims = [
+        "(`MAX_FRAME_BYTES = 1048576` including LF)",
+        "Per-call success payload: 65,536 decoded bytes",
+        "| -32601 | `unknown_method` | Valid call, unsupported method. Ordinary; child stays alive. |",
+        "| -32002 | `call_output_limit` | Success bytes exceeded 65536; never truncated, child reaped. |",
+        "Build scripts run **only** after explicit `approve_build(name)`",
+        "changed after approval voids it (`BuildDenied`, re-approval needed).",
+    ];
+    for claim in exact_claims {
+        assert!(text.contains(claim), "guide states exact claim: {claim}");
     }
     assert!(
         !text.to_lowercase().contains("security certif") || text.contains("No certification"),
         "no certification language without the disclaimer"
+    );
+    assert!(
+        text.contains("eve plugin add ./echo-tool --name echo-tool"),
+        "guide keeps the exact install command"
     );
 }
 

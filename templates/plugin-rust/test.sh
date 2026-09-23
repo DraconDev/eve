@@ -13,7 +13,7 @@ if [[ $conf != /* ]]; then
     echo "pass the ABSOLUTE path to the eve-conformance binary" >&2
     exit 2
 fi
-cargo build --offline
+cargo build --offline --locked
 big_params=$(python3 -c 'print("{\"msg\":\"" + "x"*70000 + "\"}")')
 "$conf" --protocol --lifecycle \
     --tool tool/echo --params '{"msg":"hi"}' --expect-ok '{"msg":"hi"}' \

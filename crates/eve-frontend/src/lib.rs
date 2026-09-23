@@ -158,8 +158,9 @@ impl core::fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 /// One durable fact projected for frontends. `kind` is exactly one of
-/// `"message" | "call-admitted" | "call-settled" | "custom" |
-/// "recovered-tail"` — pinned by the schema test. Scripted bytes can
+/// `"message" | "call-admitted" | "call-settled" | "usage" |
+/// `"custom" | "recovered-tail"` — pinned by the schema test.
+/// Scripted bytes can
 /// never elect `custom` or `recovered-tail`: the tag comes from the
 /// journaled envelope kind, and recovery notices are host-synthesized.
 #[derive(Debug, Clone, PartialEq, Eq)]

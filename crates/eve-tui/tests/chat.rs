@@ -569,14 +569,13 @@ fn keyboard_and_wheel_navigate_without_a_tty() {
         .iter()
         .any(|row| row.contains("line 50")));
     assert!(view.handle_event(&wheel(MouseEventKind::ScrollDown), 7));
-    // Letter shortcuts work with an empty draft only.
-    assert!(view.handle_event(&key(KeyCode::Char('g')), 7));
-    let terminal = draw(&view, 30, 10);
-    assert!(all_text(&terminal).iter().any(|row| row.contains("line 1")));
-    view.insert_char('x');
+    // Bare letters are text input, not navigation shortcuts.
+    assert!(!view.handle_event(&key(KeyCode::Char('g')), 7));
+    view.insert_char('g');
+    assert_eq!(view.input(), "g");
+    view.take_input();
     assert!(!view.handle_event(&key(KeyCode::Char('j')), 7));
     assert!(!view.handle_event(&key(KeyCode::Char('k')), 7));
-    assert_eq!(view.input(), "x");
     // Anything else is a no-op: no redraw scheduled.
     assert!(!view.handle_event(&key(KeyCode::Enter), 7));
     assert!(!view.handle_event(&key(KeyCode::Char('q')), 7));
@@ -638,17 +637,18 @@ fn copy_text_is_plain_ordered_and_complete() {
 #[test]
 fn headless_parity_events_project_losslessly_in_order() {
     // The same contract kinds the headless TranscriptReducer folds
-    // (message, call-admitted, call-settled, custom) plus the view's
-    // gap/unknown wordings: every payload lands in copy_text in
+    // (message, call-admitted, call-settled, usage, custom) plus the
+    // view's gap/unknown wordings: every payload lands in copy_text in
     // consumed order, nothing dropped or reordered.
     let mut view = ChatView::new();
     for (sequence, kind, call, payload) in [
         (1u64, "message", None, "hello **world**"),
         (2, "call-admitted", Some("c-1"), ""),
         (3, "call-settled", Some("c-1"), ""),
-        (4, "custom", None, "note=7"),
+        (4, "usage", None, "tokens=7"),
+        (5, "custom", None, "note=7"),
         (0, "recovered-tail", None, "dropped=9"),
-        (5, "future-kind", None, "zzz"),
+        (6, "future-kind", None, "zzz"),
     ] {
         view.apply_event(&FrontendEvent {
             sequence,
@@ -658,13 +658,14 @@ fn headless_parity_events_project_losslessly_in_order() {
         });
     }
     let copied = view.copy_text();
-    let (hello, note, gap, unknown) = (
+    let (hello, usage, note, gap, unknown) = (
         copied.find("hello **world**").unwrap(),
+        copied.find("usage: tokens=7").unwrap(),
         copied.find("custom: note=7").unwrap(),
         copied.find("recovered history gap (dropped=9)").unwrap(),
         copied.find("unknown kind future-kind: zzz").unwrap(),
     );
-    assert!(hello < note && note < gap && gap < unknown);
+    assert!(hello < usage && usage < note && note < gap && gap < unknown);
     assert!(copied.contains("tools:\nc-1 done\n"));
 }
 

@@ -385,13 +385,17 @@ fn run_check(
             let outcome = supervisor.call(&id, UNKNOWN_METHOD, b"{}", config.call_deadline);
             supervisor.shutdown_plugin(&id);
             match outcome {
-                Ok(Err(failure)) if failure.code == -32601 => pass(
-                    &name,
-                    &format!(
-                        "correlated -32601 ({})",
-                        preview(failure.message.as_bytes())
-                    ),
-                ),
+                Ok(Err(failure))
+                    if failure.code == -32601 && failure.message == "unknown_method" =>
+                {
+                    pass(
+                        &name,
+                        &format!(
+                            "correlated -32601 ({})",
+                            preview(failure.message.as_bytes())
+                        ),
+                    )
+                }
                 Ok(Err(failure)) => fail(
                     &name,
                     "error -32601 unknown_method",
@@ -444,7 +448,9 @@ fn run_check(
                 );
             }
             match outcome {
-                Ok(Err(failure)) if failure.code == -32601 => {
+                Ok(Err(failure))
+                    if failure.code == -32601 && failure.message == "unknown_method" =>
+                {
                     pass(&name, "unknown notify ignored; next call still correlates")
                 }
                 Ok(Err(failure)) => fail(
@@ -856,7 +862,7 @@ fn run_provider(
         }
     }
     let ack = supervisor.call(&id, "provider/cancel", b"{}", config.call_deadline);
-    let acked = matches!(ack, Ok(Ok(_)));
+    let acked = matches!(ack, Ok(Ok(body)) if provider_cancel_ack(&body));
     let outcome = supervisor.call(
         &id,
         "provider/poll",
@@ -901,29 +907,195 @@ fn run_provider(
     }
 }
 
-/// Extracts the `"event"` member from a provider event object
-/// with a minimal string scan (independent re-statement of the
-/// wire shape: no plugin code is imported).
-fn event_kind(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(body).ok()?.trim_start();
-    if !text.starts_with('{') {
+fn provider_cancel_ack(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let text = text.trim();
+    text == "{\"cancelled\":true}"
+}
+
+fn json_string_at(bytes: &[u8], text: &str, start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
         return None;
     }
-    let key = text.find("\"event\"")?;
-    let rest = text[key + 7..].trim_start();
-    let value = rest.strip_prefix(':')?.trim_start();
-    let body = value.strip_prefix('"')?;
-    let mut kind = String::new();
-    let mut chars = body.chars();
+    let mut pos = start + 1;
+    let mut value = String::new();
     loop {
-        match chars.next()? {
-            '"' => break,
-            '\\' => kind.push(chars.next()?),
-            c => kind.push(c),
+        let byte = *bytes.get(pos)?;
+        pos += 1;
+        match byte {
+            b'"' => return Some((value, pos)),
+            b'\\' => {
+                let escaped = *bytes.get(pos)?;
+                pos += 1;
+                match escaped {
+                    b'"' => value.push('"'),
+                    b'\\' => value.push('\\'),
+                    b'/' => value.push('/'),
+                    b'b' => value.push('\u{8}'),
+                    b'f' => value.push('\u{c}'),
+                    b'n' => value.push('\n'),
+                    b'r' => value.push('\r'),
+                    b't' => value.push('\t'),
+                    b'u' => return None,
+                    _ => return None,
+                }
+            }
+            0..=0x1f => return None,
+            _ => {
+                let ch = text[pos - 1..].chars().next()?;
+                value.push(ch);
+                pos += ch.len_utf8() - 1;
+            }
         }
     }
-    if kind.is_empty() {
+}
+
+fn skip_json_space(bytes: &[u8], mut pos: usize) -> usize {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_json_value(bytes: &[u8], text: &str, start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => json_string_at(bytes, text, start).map(|(_, end)| end),
+        b'{' | b'[' => {
+            let mut pos = start + 1;
+            let mut object_depth = 0usize;
+            let mut array_depth = 0usize;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'"' => {
+                        pos = json_string_at(bytes, text, pos)?.1;
+                        continue;
+                    }
+                    b'{' => object_depth += 1,
+                    b'[' => array_depth += 1,
+                    b'}' => {
+                        if first == b'[' || array_depth != 0 {
+                            return None;
+                        }
+                        if object_depth == 0 {
+                            return None;
+                        }
+                        object_depth -= 1;
+                        if object_depth == 0 && array_depth == 0 {
+                            return Some(pos + 1);
+                        }
+                    }
+                    b']' => {
+                        if first == b'{' || object_depth != 0 {
+                            return None;
+                        }
+                        if array_depth == 0 {
+                            return None;
+                        }
+                        array_depth -= 1;
+                        if object_depth == 0 && array_depth == 0 {
+                            return Some(pos + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            None
+        }
+        b't' if text[start..].starts_with("true") => Some(start + 4),
+        b'f' if text[start..].starts_with("false") => Some(start + 5),
+        b'n' if text[start..].starts_with("null") => Some(start + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut pos = start;
+            if bytes[pos] == b'-' {
+                pos += 1;
+            }
+            while matches!(
+                bytes.get(pos),
+                Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            ) {
+                pos += 1;
+            }
+            (pos > start).then_some(pos)
+        }
+        _ => None,
+    }
+}
+
+/// Returns a top-level string member and rejects duplicate members or
+/// a non-string value for the requested key. Nested values are skipped
+/// as complete JSON values, so nested `"event"` text cannot impersonate
+/// a top-level provider field.
+fn json_string_member(text: &str, key: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
         return None;
     }
-    Some(kind)
+    let mut pos = 1usize;
+    let mut found: Option<String> = None;
+    let mut expect_key = true;
+    loop {
+        pos = skip_json_space(bytes, pos);
+        if bytes.get(pos) == Some(&b'}') {
+            return if skip_json_space(bytes, pos + 1) == bytes.len() {
+                found
+            } else {
+                None
+            };
+        }
+        if !expect_key {
+            return None;
+        }
+        let (name, end) = json_string_at(bytes, text, pos)?;
+        pos = skip_json_space(bytes, end);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos = skip_json_space(bytes, pos + 1);
+        let value_start = pos;
+        if name == key {
+            if found.is_some() || bytes.get(pos) != Some(&b'"') {
+                return None;
+            }
+            let (value, end) = json_string_at(bytes, text, pos)?;
+            found = Some(value);
+            pos = end;
+        } else {
+            pos = skip_json_value(bytes, text, value_start)?;
+        }
+        pos = skip_json_space(bytes, pos);
+        match bytes.get(pos) {
+            Some(b',') => {
+                pos += 1;
+                expect_key = true;
+            }
+            Some(b'}') => {
+                return if skip_json_space(bytes, pos + 1) == bytes.len() {
+                    found
+                } else {
+                    None
+                };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Extracts the top-level `"event"` member from a complete provider
+/// event object. The runner still keeps this parser independent of
+/// plugin code, but it now rejects trailing bytes and duplicate event
+/// members instead of accepting the first substring it can see.
+fn event_kind(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    if !text.starts_with('{') || !text.ends_with('}') {
+        return None;
+    }
+    let value = json_string_member(text, "event")?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(value)
 }

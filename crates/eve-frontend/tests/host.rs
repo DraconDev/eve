@@ -196,7 +196,8 @@ fn wire_tags_are_pinned() {
     for (seq, kind, call) in [
         (2, EventKind::CallAdmitted, Some("c-1")),
         (3, EventKind::CallSettled, Some("c-1")),
-        (4, EventKind::Custom, None),
+        (4, EventKind::Usage, None),
+        (5, EventKind::Custom, None),
     ] {
         let event = envelope(seq, kind, call, b"x".to_vec());
         w.append(&encode_envelope(&event).into_bytes()).unwrap();
@@ -210,7 +211,13 @@ fn wire_tags_are_pinned() {
     let kinds: Vec<&str> = replay.events.iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,
-        vec!["message", "call-admitted", "call-settled", "custom"]
+        vec![
+            "message",
+            "call-admitted",
+            "call-settled",
+            "usage",
+            "custom"
+        ]
     );
     assert_eq!(replay.events[1].call.as_deref(), Some("c-1"));
 }

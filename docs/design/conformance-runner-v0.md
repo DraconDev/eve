@@ -69,11 +69,13 @@ remember an early notify (either pipe interleaving settles
 cooperatively — the EVE-16 `cancel-ack` proof).
 `ProviderCase { polls: u32, terminal: String }`: each poll
 sends `{"now_ms":<n>}` and requires a success reply whose
-JSON object carries `"event"` in
-`{text,tool_call,finish,usage,idle,run_end}`; the last poll
-must carry `"kind":"finish"` (the terminal re-statement is
-caller-chosen); then `provider/cancel` acks and the next
-poll finishes `cancelled`.
+JSON object carries one top-level string `"event"` in
+`{text,tool_call,finish,usage,idle,run_end}`; duplicate members,
+nested lookalikes, malformed JSON, and trailing values fail. The
+last poll must carry `"event":"finish"` (the terminal
+re-statement is caller-chosen); then `provider/cancel` must answer
+exactly `{"cancelled":true}` and the next poll finishes
+`cancelled`.
 ## Check catalog (v0)
 
 Protocol (binary-agnostic): `handshake-ok` (version

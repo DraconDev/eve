@@ -80,6 +80,35 @@ fn good_cancel_settles_cooperatively() {
 }
 
 #[test]
+fn provider_contract_rejects_false_cancel_ack() {
+    let report = Suite::new(RunnerConfig::default())
+        .providers(vec![ProviderCase {
+            polls: 2,
+            terminal_event: "finish".to_string(),
+        }])
+        .run(&broken("provider-false-ack", &[]));
+    let detail = only_failure(&report, "provider poll");
+    assert!(detail.contains("cancel ack"), "names ack: {detail}");
+}
+
+#[test]
+fn provider_contract_rejects_malformed_and_nested_event_objects() {
+    for mode in ["provider-nested-event", "provider-trailing-event"] {
+        let report = Suite::new(RunnerConfig::default())
+            .providers(vec![ProviderCase {
+                polls: 1,
+                terminal_event: "text".to_string(),
+            }])
+            .run(&broken(mode, &[]));
+        let detail = only_failure(&report, "provider poll");
+        assert!(
+            detail.contains("event object") || detail.contains("known provider event"),
+            "names event validation: {detail}"
+        );
+    }
+}
+
+#[test]
 fn good_provider_walks_and_closes() {
     let report = Suite::new(RunnerConfig::default())
         .providers(vec![ProviderCase {

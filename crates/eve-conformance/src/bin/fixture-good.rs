@@ -130,7 +130,6 @@ fn main() {
             serve_handshake(&mut input, &mut out);
             let mut polls: u64 = 0;
             let mut cancelled = false;
-            let mut saw_notify = false;
             loop {
                 let Some(line) = read_line(&mut input, "fixture reads call") else {
                     std::process::exit(0);
@@ -175,12 +174,7 @@ fn main() {
                         }
                         "provider/cancel" => {
                             cancelled = true;
-                            let body = if saw_notify {
-                                "{\"cancelled\":true}"
-                            } else {
-                                "{\"cancelled\":false}"
-                            };
-                            reply_ok(&mut out, id, body.as_bytes().to_vec());
+                            reply_ok(&mut out, id, br#"{"cancelled":true}"#.to_vec());
                         }
                         _ => {
                             let frame = Frame::new(
@@ -195,7 +189,6 @@ fn main() {
                         }
                     },
                     Payload::Event { name, .. } if name == "eve/cancel" => {
-                        saw_notify = true;
                         cancelled = true;
                     }
                     Payload::Event { .. } => {}

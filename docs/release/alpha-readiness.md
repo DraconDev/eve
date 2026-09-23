@@ -21,7 +21,7 @@ pre-installed toolchains they invoke.
 - Version `0.1.0`, profile `debug` (test default; `--release` is the human channel, same layout).
 - Toolchain 1.97.1, declared MSRV 1.95 (`rust-version`, `Cargo.toml`).
 - Lockfile v4, hash recorded in each bundle `manifest.json`.
-- Notices cover 179 vendored crates (`THIRD-PARTY-NOTICES`, generated offline).
+- Notices cover 200 vendored crates (`THIRD-PARTY-NOTICES`, generated offline).
 
 ## Gate results (this run)
 
@@ -64,8 +64,8 @@ any other triple as validated.
   unreadable; metrics are reported missing, never fabricated.
 - WASM host adoption would raise the MSRV floor for that crate
   (see `wasm-substrate-v0.md`); the alpha ships the current floor.
-- Only `debug`-profile bundles were smoked; `--release` shares the
-  layout but was not re-smoked in this run.
+- Debug and release package/smoke channels are both exercised by the
+  Linux runner; only the build-machine target is validated.
 
 ## Blocking issues
 

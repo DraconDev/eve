@@ -2,6 +2,7 @@
 name = "eve-wasm-guest-fixture"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [lib]
@@ -10,9 +11,11 @@ crate-type = ["cdylib"]
 [dependencies]
 wit-bindgen = "0.62"
 
-# Mirrors workspace lints except for the scoped exception below:
-# generated `export!` CABI shims require unsafe by construction;
+# Generated `export!` CABI shims require unsafe by construction;
 # first-party guest logic itself uses none.
 [lints.rust]
 unsafe_code = "allow"
 missing_debug_implementations = "warn"
+
+[package.metadata.eve-audit]
+unsafe-exception = "wit-bindgen export shims require generated unsafe code"

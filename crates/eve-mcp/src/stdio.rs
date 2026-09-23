@@ -7,6 +7,7 @@ use super::{
     head_line, refuse_line, McpError, MAX_MCP_LINE_BYTES, MAX_NOTICES_PER_OP, MAX_STDERR_TAIL_BYTES,
 };
 use eve_provider::{esc, parse_json, JVal};
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -67,18 +68,7 @@ impl StdioConn {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         {
-            // SAFETY: setsid is async-signal-safe and takes no
-            // pointers; the child-only branch either becomes a
-            // group leader or fails spawn with errno preserved
-            // (the audited eve-bash pattern).
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|error| {
             McpError::Transport(format!("stdio {server}: spawn {binary:?} failed: {error}"))
@@ -312,10 +302,8 @@ impl Drop for StdioConn {
 /// `Child` handle reap covers the leader everywhere.
 #[cfg(unix)]
 fn kill_group(pid: u32) {
-    // SAFETY: async-signal-safe kill on a known pgid, no
-    // allocation (the audited eve-bash pattern).
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    if let Some(pid) = Pid::from_raw(pid as i32) {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
