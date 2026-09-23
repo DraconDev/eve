@@ -25,7 +25,7 @@
 use super::{relative_is_normal, Skill, SkillError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -200,16 +200,21 @@ pub fn run_skill_tool(
             return Err(SkillError::NotExecutable { path: script });
         }
     }
-    let mut child = Command::new(&script)
+    let mut command = Command::new(&script);
+    command
         .current_dir(&skill_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| SkillError::Io {
-            path: script.clone(),
-            detail: error.to_string(),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| SkillError::Io {
+        path: script.clone(),
+        detail: error.to_string(),
+    })?;
     // Params in, then close stdin for a clean EOF. A broken pipe
     // means the child already exited; the wait below reports it.
     if let Some(mut stdin) = child.stdin.take() {
@@ -227,7 +232,7 @@ pub fn run_skill_tool(
             Some(status) => break status,
             None => {
                 if started.elapsed() > timeout {
-                    let _ = child.kill();
+                    terminate_script(&mut child);
                     let _ = child.wait();
                     return Err(SkillError::TimedOut {
                         path: script,
@@ -277,6 +282,21 @@ pub fn run_skill_tool(
         exit_code: code,
         truncated,
     })
+}
+
+#[cfg(unix)]
+fn terminate_script(child: &mut Child) {
+    use rustix::process::{kill_process_group, Pid, Signal};
+    if let Some(pid) = Pid::from_raw(child.id() as i32) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    } else {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_script(child: &mut Child) {
+    let _ = child.kill();
 }
 
 /// Reads one pipe fully on a thread, posting `(is_stdout, bytes)`.

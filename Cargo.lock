@@ -676,6 +676,7 @@ version = "0.1.0"
 dependencies = [
  "eve-core",
  "eve-plugin-api",
+ "rustix 1.1.5",
 ]
 
 [[package]]
