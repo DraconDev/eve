@@ -7,14 +7,14 @@
 - [x] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235) — fixed in 2c8c6f0a
 - [x] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771) — fixed in 3101bee
 - [x] FIX: LOW: the Rust SDK accepts malformed v0 request shapes instead of enforcing the canonical wire contract (crates/eve-plugin-sdk/src/lib.rs:138-205) — fixed in 07b1216
-- [ ] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73)
-- [ ] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15)
-- [ ] FIX: P1: nested WASM and starter builds omit --locked, allowing lockfile drift (crates/eve-plugin-wasm/build.rs:22-32,templates/plugin-rust/test.sh:16)
-- [ ] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18)
-- [ ] FIX: P1: eight crate manifests omit rust-version metadata despite the 1.95 policy (crates/eve-conformance/Cargo.toml:1-9,crates/eve-plugin-wasm/Cargo.toml:1-20)
-- [ ] FIX: P1: starter test wrappers reject their documented relative defaults (templates/plugin-rust/test.sh:11-15,templates/plugin-typescript/test.sh:11-15)
-- [ ] FIX: P2: generated site and alpha-readiness evidence is stale relative to current docs and notices (dist/site.sh:15-22,docs/release/alpha-readiness.md:24,67-68)
-- [ ] FIX: P2: macOS operator prerequisites omit GNU tools required by release helpers (dist/package.sh:19,21,56,78,dist/smoke.sh:20,47-50,dist/runners/OPERATORS.md:21-25)
+- [x] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73) — fixed in eb25465
+- [x] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15) — fixed in eb25465
+- [x] FIX: P1: nested WASM and starter builds omit --locked, allowing lockfile drift (crates/eve-plugin-wasm/build.rs:22-32,templates/plugin-rust/test.sh:16) — fixed in 67af6441
+- [x] FIX: P1: three crates define local lints without inheriting workspace lints (crates/eve-bash/Cargo.toml:7-10,crates/eve-mcp/Cargo.toml:8-12,crates/eve-wasm-guest-fixture/Cargo.toml:13-18) — fixed in 67af6441
+- [x] FIX: P1: eight crate manifests omit rust-version metadata despite the 1.95 policy (crates/eve-conformance/Cargo.toml:1-9,crates/eve-plugin-wasm/Cargo.toml:1-20) — fixed in 67af6441
+- [x] FIX: P1: starter test wrappers reject their documented relative defaults (templates/plugin-rust/test.sh:11-15,templates/plugin-typescript/test.sh:11-15) — fixed in 265263e4
+- [x] FIX: P2: generated site and alpha-readiness evidence is stale relative to current docs and notices (dist/site.sh:15-22,docs/release/alpha-readiness.md:24,67-68) — fixed in eb25465
+- [x] FIX: P2: macOS operator prerequisites omit GNU tools required by release helpers (dist/package.sh:19,21,56,78,dist/smoke.sh:20,47-50,dist/runners/OPERATORS.md:21-25) — fixed in eb25465
 - [ ] FIX: P1: fullscreen TUI discards mouse-wheel events instead of forwarding them to ChatView (crates/eve-cli/src/main.rs:1587-1592,crates/eve-tui/src/term.rs:52-56,crates/eve-tui/src/chat.rs:712-720)
 - [ ] FIX: P1: Esc exits the session while an approval is pending instead of reaching approval handling (crates/eve-cli/src/main.rs:1593-1596,crates/eve-cli/src/session.rs:1509-1512)
 - [ ] FIX: P1: rejected mentions and slash commands are journaled despite documented nothing-journaled behavior (crates/eve-cli/src/session.rs:1566-1580,1933-1965)
