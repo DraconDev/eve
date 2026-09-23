@@ -536,6 +536,7 @@ dependencies = [
  "eve-core",
  "eve-plugin-api",
  "eve-supervise",
+ "rustix 1.1.5",
 ]
 
 [[package]]

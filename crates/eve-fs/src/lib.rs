@@ -330,8 +330,155 @@ pub fn scope_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
     Ok(resolved)
 }
 
+#[cfg(target_os = "linux")]
+fn syscall_error(error: rustix::io::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error.raw_os_error())
+}
+
+#[cfg(target_os = "linux")]
+fn scoped_error(error: rustix::io::Errno, path: &Path) -> RpcError {
+    let raw = error.raw_os_error();
+    if raw == 18 || raw == 40 {
+        return outside_root();
+    }
+    let error = syscall_error(error);
+    if error.kind() == std::io::ErrorKind::NotFound {
+        not_found(path.display().to_string())
+    } else {
+        io(error)
+    }
+}
+
+/// A Linux capability root: every path operation is relative to this
+/// held directory descriptor. `openat2` prevents component swaps and
+/// symlink/magic-link escapes without trusting a second pathname check.
+#[cfg(target_os = "linux")]
+struct ScopedRoot {
+    file: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedRoot {
+    fn open(root: &Path) -> Result<Self, RpcError> {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| scoped_error(error, root))?;
+        Ok(Self {
+            file: std::fs::File::from(fd),
+        })
+    }
+
+    fn open_existing(&self, relative: &Path) -> Result<std::fs::File, RpcError> {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        let fd = openat2(
+            &self.file,
+            relative,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|error| scoped_error(error, relative))?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    fn open_parent(&self, relative: &Path) -> Result<(std::fs::File, String), RpcError> {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        let parent = relative.parent().unwrap_or_else(|| Path::new("."));
+        let name = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .ok_or_else(outside_root)?
+            .to_string();
+        let fd = openat2(
+            &self.file,
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|error| scoped_error(error, parent))?;
+        Ok((std::fs::File::from(fd), name))
+    }
+
+    fn place_atomic(&self, relative: &Path, bytes: &[u8]) -> Result<(), RpcError> {
+        use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+        let (parent, name) = self.open_parent(relative)?;
+        let pid = std::process::id();
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp = format!(".eve-fs-{pid}-{sequence}.tmp");
+            let fd = match openat(
+                &parent,
+                &temp,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(fd) => fd,
+                Err(error) if error == rustix::io::Errno::EXIST => continue,
+                Err(error) => return Err(scoped_error(error, relative)),
+            };
+            let mut file = std::fs::File::from(fd);
+            let result = (|| -> Result<(), RpcError> {
+                file.write_all(bytes).map_err(io)?;
+                file.sync_all().map_err(io)?;
+                drop(file);
+                renameat(&parent, &temp, &parent, &name)
+                    .map_err(|error| scoped_error(error, relative))?;
+                parent.sync_all().map_err(io)
+            })();
+            if result.is_err() {
+                let _ = unlinkat(&parent, &temp, AtFlags::empty());
+            }
+            return result;
+        }
+        Err(io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temp file contention",
+        )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_scoped_file(root: &Path, relative: &Path) -> Result<std::fs::File, RpcError> {
+    ScopedRoot::open(root)?.open_existing(relative)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_scoped_file(root: &Path, relative: &Path) -> Result<std::fs::File, RpcError> {
+    let path = scope_path(root, &relative.to_string_lossy())?;
+    std::fs::File::open(path).map_err(io)
+}
+
+fn relative_scoped_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
+    let canonical_root = std::fs::canonicalize(root).map_err(io)?;
+    let candidate = Path::new(path);
+    if !candidate.is_absolute() {
+        return Err(outside_root());
+    }
+    let relative = candidate
+        .strip_prefix(&canonical_root)
+        .map_err(|_| outside_root())?;
+    let mut clean = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            _ => return Err(outside_root()),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        clean.push(".");
+    }
+    Ok(clean)
+}
+
 fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
-    let path = scope_path(root, params.get_str("path")?)?;
+    let relative = relative_scoped_path(root, params.get_str("path")?)?;
     let offset = params.get_int("offset", 0)?;
     let limit = params.get_int("limit", MAX_READ_BYTES as i64)?;
     if offset < 0 || limit < 0 {
@@ -340,9 +487,10 @@ fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if limit as u64 > MAX_READ_BYTES as u64 {
         return Err(too_large(format!("limit over {MAX_READ_BYTES}")));
     }
-    let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+    let mut file = open_scoped_file(root, &relative)?;
+    let meta = file.metadata().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            not_found(path.display().to_string())
+            not_found(relative.display().to_string())
         } else {
             io(error)
         }
@@ -357,7 +505,6 @@ fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if offset as u64 > len {
         return Err(too_large("offset past end of file"));
     }
-    let mut file = std::fs::File::open(&path).map_err(io)?;
     file.seek(SeekFrom::Start(offset as u64)).map_err(io)?;
     let mut window = Vec::new();
     file.take(limit as u64)
@@ -367,7 +514,34 @@ fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
 }
 
 fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
-    let path = scope_path(root, params.get_str("path")?)?;
+    let requested = params.get_str("path")?;
+    let relative = relative_scoped_path(root, requested)?;
+    let mut names: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let directory = open_scoped_file(root, &relative)?;
+        if !directory.metadata().map_err(io)?.is_dir() {
+            return Err(wrong_type("not-a-dir"));
+        }
+        let mut entries =
+            rustix::fs::Dir::read_from(&directory).map_err(|error| io(error.into()))?;
+        while let Some(entry) = entries.next() {
+            let entry = entry.map_err(|error| io(error.into()))?;
+            let name = std::str::from_utf8(entry.file_name().to_bytes()).map_err(|_| {
+                io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "non-utf8-name",
+                ))
+            })?;
+            names.push(name.to_string());
+            if names.len() > MAX_LIST_ENTRIES {
+                return Err(too_large(format!("over {MAX_LIST_ENTRIES} entries")));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let path = scope_path(root, requested)?;
+    #[cfg(not(target_os = "linux"))]
     if !path.is_dir() {
         return Err(if path.exists() {
             wrong_type("not-a-dir")
@@ -375,7 +549,7 @@ fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
             not_found(path.display().to_string())
         });
     }
-    let mut names: Vec<String> = Vec::new();
+    #[cfg(not(target_os = "linux"))]
     for entry in std::fs::read_dir(&path).map_err(io)? {
         let entry = entry.map_err(io)?;
         let name = entry.file_name().into_string().map_err(|_| {
@@ -445,17 +619,20 @@ fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
 }
 
 fn op_write(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
-    let path = scope_path(root, params.get_str("path")?)?;
+    let relative = relative_scoped_path(root, params.get_str("path")?)?;
     let content = params.get_str("content")?;
     if content.len() > MAX_WRITE_BYTES {
         return Err(too_large(format!("content over {MAX_WRITE_BYTES}")));
     }
-    place_atomic(&path, content.as_bytes())?;
+    #[cfg(target_os = "linux")]
+    ScopedRoot::open(root)?.place_atomic(&relative, content.as_bytes())?;
+    #[cfg(not(target_os = "linux"))]
+    place_atomic(&scope_path(root, params.get_str("path")?)?, content.as_bytes())?;
     Ok(format!("wrote {} bytes", content.len()).into_bytes())
 }
 
 fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
-    let path = scope_path(root, params.get_str("path")?)?;
+    let relative = relative_scoped_path(root, params.get_str("path")?)?;
     let expected = params.get_str("expected")?;
     let replacement = params.get_str("replacement")?;
     if expected.is_empty() {
@@ -464,9 +641,10 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if replacement.len() > MAX_WRITE_BYTES {
         return Err(too_large(format!("replacement over {MAX_WRITE_BYTES}")));
     }
-    let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+    let mut source_file = open_scoped_file(root, &relative)?;
+    let meta = source_file.metadata().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            not_found(path.display().to_string())
+            not_found(relative.display().to_string())
         } else {
             io(error)
         }
@@ -480,7 +658,8 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
     if meta.len() > MAX_WRITE_BYTES as u64 {
         return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
     }
-    let bytes = std::fs::read(&path).map_err(io)?;
+    let mut bytes = Vec::new();
+    source_file.read_to_end(&mut bytes).map_err(io)?;
     let needle = expected.as_bytes();
     let mut matches = Vec::new();
     let mut from = 0;
@@ -508,7 +687,10 @@ fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
             if next.len() > MAX_WRITE_BYTES {
                 return Err(too_large(format!("edited file over {MAX_WRITE_BYTES}")));
             }
-            place_atomic(&path, &next)?;
+            #[cfg(target_os = "linux")]
+            ScopedRoot::open(root)?.place_atomic(&relative, &next)?;
+            #[cfg(not(target_os = "linux"))]
+            place_atomic(&scope_path(root, params.get_str("path")?)?, &next)?;
             Ok(b"replaced 1 occurrence".to_vec())
         }
     }
