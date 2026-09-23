@@ -49,8 +49,8 @@ contract, and the contract never names a rendering library.
   `after` projected to `FrontendEvent { sequence, kind, call,
   payload }`, capped at `MAX_REPLAY_EVENTS = 4096` with
   `truncated: true` past the cap. Kind tags are exactly
-  `"message" | "call-admitted" | "call-settled" | "custom" |
-  "recovered-tail"`; scripted bytes can never elect `custom` or
+  `"message" | "call-admitted" | "call-settled" | "usage" |
+  "custom" | "recovered-tail"`; scripted bytes can never elect `custom` or
   `recovered-tail` (kind comes from the journaled envelope, and
   recovery notices are host-synthesized).
 - `Session::catch_up(reducer)` (needs `History`) and
