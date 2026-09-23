@@ -387,7 +387,10 @@ impl ScopedRoot {
 
     fn open_parent(&self, relative: &Path) -> Result<(std::fs::File, String), RpcError> {
         use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
-        let parent = relative.parent().unwrap_or_else(|| Path::new("."));
+        let parent = relative
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let name = relative
             .file_name()
             .and_then(|name| name.to_str())
@@ -578,6 +581,7 @@ const MAX_TEMP_ATTEMPTS: u64 = 100;
 /// `create_new` (`O_EXCL`): a pre-planted symlink or file errors
 /// instead of hijacking the write, and the process id in the name
 /// keeps concurrent plugins from sharing counter space.
+#[cfg(not(target_os = "linux"))]
 fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
     let parent = path
         .parent()
