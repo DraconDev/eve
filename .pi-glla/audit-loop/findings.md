@@ -2,7 +2,7 @@
 
 - [x] FIX: HIGH: source manifests can self-assert build approval and ran state, bypassing the explicit build gate (crates/eve-install/src/lib.rs:535-555) — fixed in 3101bee
 - [x] FIX: HIGH: installer lifecycle mutations bypass the lock and reuse a fixed truncating temp path, allowing races and symlink redirection (crates/eve-install/src/lib.rs:710-723,917-954,1659-1771) — fixed in 3101bee
-- [ ] FIX: HIGH: WASM instantiation grants effectively unbounded fuel before cancellable calls, allowing start-section CPU hangs (crates/eve-plugin-wasm/src/lib.rs:272-301)
+- [x] FIX: HIGH: WASM instantiation grants effectively unbounded fuel before cancellable calls, allowing start-section CPU hangs (crates/eve-plugin-wasm/src/lib.rs:272-301) — fixed in 1be15c9
 - [ ] FIX: MEDIUM: filesystem root scoping separates canonical validation from access, leaving a path-component TOCTOU escape (crates/eve-fs/src/lib.rs:283-330)
 - [ ] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235)
 - [x] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771) — fixed in 3101bee
