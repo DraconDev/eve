@@ -31,3 +31,4 @@
 - [x] FIX: MEDIUM: compaction coverage accepts forgeable custom payloads without loop-plugin provenance (crates/eve-loop/src/lib.rs:435-453,945-990,1049-1065) — fixed in 3f8e02c
 - [x] FIX: MEDIUM: advertised read-only replay opens journals writable and performs syncs (crates/eve-core/src/segments.rs:263-318,crates/eve-core/src/journal.rs:759-823) — fixed in c368cd0
 - [x] FIX: MEDIUM: snapshot publication can report failure after replacing the prior snapshot (crates/eve-core/src/snapshots.rs:263-334,crates/eve-core/src/quota.rs:127-144) — fixed in 8b96485
+- [ ] FIX: P1: parallel M2 gate tests can inherit an Installer flock descriptor across a fixture-MCP fork, causing intermittent install Locked failures in the workspace test gate (crates/eve-m0/tests/m2_gate.rs:45-102)
