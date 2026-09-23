@@ -445,7 +445,11 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.writer.replay(|item| {
             if let ReplayItem::Record(record) = item {
                 let event = record.event();
-                if event.kind == EventKind::Custom {
+                let loop_owned = event
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.as_str() == LOOP_PLUGIN);
+                if event.kind == EventKind::Custom && loop_owned {
                     if let Some(last) = parse_compact_last(&event.payload) {
                         if covered_through.is_none_or(|high: Sequence| last.get() > high.get()) {
                             covered_through = Some(last);
@@ -555,6 +559,10 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let mut turn_dirty = false;
         if self.cancelled() {
             report.outcome = Some(RunOutcome::Cancelled);
+            return Ok(report);
+        }
+        if self.config.max_turns == 0 {
+            report.outcome = Some(RunOutcome::TurnLimit);
             return Ok(report);
         }
         loop {

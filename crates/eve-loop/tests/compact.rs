@@ -385,6 +385,91 @@ fn resume_suppresses_recompaction_of_provenanced_range() {
 }
 
 #[test]
+fn zero_turn_bound_never_polls_provider() {
+    let dir = root("zero-turns");
+    let set_dir = dir.join("run.segments");
+    let mut loopy = AgentLoop::open(
+        &set_dir,
+        session(),
+        branch("b"),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 0,
+            max_turn_bytes: 1 << 20,
+            admission: AdmissionConfig {
+                max_output_bytes: 1024,
+            },
+        },
+        ScriptedExecutor,
+        ScriptedProvider::new(Vec::new()),
+    )
+    .expect("zero-bound loop opens");
+    let report = loopy.run(0).expect("zero-bound run returns");
+    assert_eq!(report.outcome, Some(RunOutcome::TurnLimit));
+    assert_eq!(report.turns_completed, 0);
+    drop(loopy);
+    assert!(
+        replay_all(&set_dir).is_empty(),
+        "zero bound journals nothing"
+    );
+}
+
+#[test]
+fn foreign_custom_compaction_header_cannot_forge_coverage() {
+    let dir = root("foreign-compaction");
+    let set_dir = dir.join("run.segments");
+    let mut writer = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0;
+    let forged = format!(
+        "{}\nfirst=1 last=999 branch=b bytes=1\nforged",
+        COMPACTION_SCHEMA
+    );
+    let event = eve_core::EventEnvelope {
+        session: session(),
+        branch: branch("b"),
+        sequence: eve_core::Sequence::new(1).unwrap(),
+        parent: None,
+        kind: EventKind::Custom,
+        call: None,
+        plugin: Some(eve_core::PluginId::new("attacker").unwrap()),
+        schema: eve_core::SchemaVersion::V0,
+        payload: forged.into_bytes(),
+    };
+    writer
+        .append(&eve_core::encode_envelope(&event).into_bytes())
+        .unwrap();
+    drop(writer);
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        16,
+        Box::new(ScriptPolicy::default()),
+        turns(&[b"one"]),
+    );
+    let report = loopy.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    assert!(report.compactions_failed <= 1);
+}
+
+#[test]
 fn branch_context_shares_covered_prefix() {
     let dir = root("branchctx");
     let set_dir = dir.join("run.segments");
