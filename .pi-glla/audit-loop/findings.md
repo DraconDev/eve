@@ -6,7 +6,7 @@
 - [ ] FIX: MEDIUM: filesystem root scoping separates canonical validation from access, leaving a path-component TOCTOU escape (crates/eve-fs/src/lib.rs:283-330)
 - [ ] FIX: MEDIUM: timed-out skills kill only the direct child and can leave ambient-authority descendants running (crates/eve-skills/src/script.rs:220-235)
 - [x] FIX: MEDIUM: removing a plugin leaves a retained upgrade backup that open/recovery can resurrect (crates/eve-install/src/lib.rs:1754-1771) — fixed in 3101bee
-- [ ] FIX: LOW: the Rust SDK accepts malformed v0 request shapes instead of enforcing the canonical wire contract (crates/eve-plugin-sdk/src/lib.rs:138-205)
+- [x] FIX: LOW: the Rust SDK accepts malformed v0 request shapes instead of enforcing the canonical wire contract (crates/eve-plugin-sdk/src/lib.rs:138-205) — fixed in 07b1216
 - [ ] FIX: BLOCKER: release packaging stamps every native and WASM artifact as validated without target validation evidence (dist/package.sh:45-73)
 - [ ] FIX: BLOCKER: release, smoke, and soak helpers are not consistently cwd-safe, offline, or profile-correct (dist/package.sh:23-31,dist/smoke.sh:55-57,dist/soak-8h.sh:9-15)
 - [ ] FIX: P1: nested WASM and starter builds omit --locked, allowing lockfile drift (crates/eve-plugin-wasm/build.rs:22-32,templates/plugin-rust/test.sh:16)
