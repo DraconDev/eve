@@ -1,0 +1,517 @@
+//! Provider matrix fixtures: every vendor shape streams a chat
+//! turn and lists models against a loopback mock that asserts the
+//! exact wire shape (path, auth header, body fields, SSE dialect).
+//! Plus the TLS story: an `https://` loopback fixture with a
+//! checked-in test root proves the vendored handshake end to end.
+//! No paid APIs, no user credentials, no wall-clock sleeps.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use eve_provider::{
+    default_base_url, shape_for_provider, ApiShape, CancelFlag, ChatMessage, ChatRequest, ChatRole,
+    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError,
+};
+
+const API_KEY: &str = "test-key-that-must-never-leak";
+const RECV_BOUND: Duration = Duration::from_secs(10);
+
+fn cert_path() -> String {
+    format!(
+        "{}/tests/data/loopback-cert.pem",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn key_path() -> String {
+    format!("{}/tests/data/loopback-key.pem", env!("CARGO_MANIFEST_DIR"))
+}
+
+struct Mock {
+    base_url: String,
+    request: mpsc::Receiver<String>,
+}
+
+/// Serves one connection: captures the full raw request (head +
+/// body), then runs `respond` with the head and the live stream.
+fn serve(respond: impl FnOnce(String, &mut TcpStream) + Send + 'static) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+    let port = listener.local_addr().expect("mock has addr").port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("mock accepts");
+        stream
+            .set_read_timeout(Some(RECV_BOUND))
+            .expect("mock timeout");
+        let mut head = Vec::new();
+        let mut piece = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut piece).expect("mock reads head");
+            assert!(n > 0, "client closed before sending head");
+            head.extend_from_slice(&piece[..n]);
+            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                let mut body = head.split_off(i + 4);
+                let head_text = String::from_utf8(head).expect("head is ASCII");
+                let length = content_length(&head_text);
+                while body.len() < length {
+                    let n = stream.read(&mut piece).expect("mock reads body");
+                    assert!(n > 0, "client closed mid-body");
+                    body.extend_from_slice(&piece[..n]);
+                }
+                let raw = head_text.clone() + &String::from_utf8(body).expect("body is UTF-8");
+                tx.send(raw).expect("harness receives");
+                respond(head_text, &mut stream);
+                return;
+            }
+        }
+    });
+    Mock {
+        base_url: format!("http://127.0.0.1:{port}"),
+        request: rx,
+    }
+}
+
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .filter_map(|line| {
+            line.to_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .next()
+        .unwrap_or(0)
+}
+
+fn request() -> ChatRequest {
+    ChatRequest {
+        model: String::new(), // config model applies
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "be brief".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+            },
+        ],
+        tools: Vec::new(),
+    }
+}
+
+fn collect(
+    adapter: &OpenAiAdapter,
+    request: &ChatRequest,
+) -> (Vec<Chunk>, Result<FinishReason, ProviderError>) {
+    let mut chunks = Vec::new();
+    let outcome = adapter.stream(request, &CancelFlag::new(), &mut |chunk| chunks.push(chunk));
+    (chunks, outcome)
+}
+
+fn text_of(chunks: &[Chunk]) -> String {
+    chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            Chunk::Text(fragment) => Some(fragment.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn shaped(base: &Mock, provider: &str, prefix: &str) -> OpenAiAdapter {
+    let url = format!("{}{}", base.base_url, prefix);
+    OpenAiAdapter::with_shape(
+        &ProviderConfig::new(&url, API_KEY, "mock-model"),
+        shape_for_provider(provider),
+    )
+    .expect("mock config binds")
+}
+
+fn sse_response(chunks: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chunks}",
+        chunks.len()
+    )
+    .into_bytes()
+}
+
+fn json_response(doc: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{doc}",
+        doc.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn provider_names_map_to_shapes() {
+    assert_eq!(shape_for_provider("openai"), ApiShape::OpenAi);
+    assert_eq!(shape_for_provider("deepseek"), ApiShape::OpenAi);
+    assert_eq!(shape_for_provider("xai"), ApiShape::OpenAi);
+    assert_eq!(shape_for_provider("grok"), ApiShape::OpenAi);
+    assert_eq!(shape_for_provider("X-AI"), ApiShape::OpenAi);
+    assert_eq!(shape_for_provider("anthropic"), ApiShape::Anthropic);
+    assert_eq!(shape_for_provider("gemini"), ApiShape::Gemini);
+    assert_eq!(shape_for_provider("google"), ApiShape::Gemini);
+    // Unknown names are OpenAI-compatible custom endpoints, never
+    // an error: the matrix degrades to the common shape loudly
+    // only when the wire itself disagrees.
+    assert_eq!(shape_for_provider("my-proxy"), ApiShape::OpenAi);
+}
+
+#[test]
+fn default_base_urls_are_documented_https() {
+    assert_eq!(
+        default_base_url("openai"),
+        Some("https://api.openai.com/v1")
+    );
+    assert_eq!(
+        default_base_url("anthropic"),
+        Some("https://api.anthropic.com")
+    );
+    assert_eq!(
+        default_base_url("deepseek"),
+        Some("https://api.deepseek.com/v1")
+    );
+    assert_eq!(default_base_url("xai"), Some("https://api.x.ai/v1"));
+    assert_eq!(default_base_url("grok"), Some("https://api.x.ai/v1"));
+    assert_eq!(
+        default_base_url("gemini"),
+        Some("https://generativelanguage.googleapis.com")
+    );
+    assert_eq!(default_base_url("my-proxy"), None);
+}
+
+#[test]
+fn openai_shape_chat_and_models() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello, \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "openai", "/v1");
+    assert_eq!(adapter.shape(), ApiShape::OpenAi);
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    assert_eq!(text_of(&chunks), "Hello, ");
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("Authorization: Bearer test-key-that-must-never-leak\r\n"),
+        "got {raw:?}"
+    );
+    assert!(raw.contains("\"stream\":true"), "got {raw:?}");
+
+    let doc = r#"{"data":[{"id":"gpt-4o-mini"},{"id":"o3"}]}"#;
+    let mock = serve(move |_, stream| {
+        stream.write_all(&json_response(doc)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "openai", "/v1");
+    let ids: Vec<String> = adapter
+        .list_models()
+        .expect("lists")
+        .into_iter()
+        .map(|model| model.id)
+        .collect();
+    assert_eq!(ids, vec!["gpt-4o-mini".to_string(), "o3".to_string()]);
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("GET /v1/models HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+}
+
+#[test]
+fn deepseek_and_xai_ride_the_openai_shape() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    for (provider, prefix) in [("deepseek", "/v1"), ("xai", "/v1")] {
+        let mock = serve(move |_, stream| {
+            stream.write_all(&sse_response(sse)).unwrap();
+            stream.flush().unwrap();
+        });
+        let adapter = shaped(&mock, provider, prefix);
+        let (chunks, outcome) = collect(&adapter, &request());
+        assert_eq!(outcome, Ok(FinishReason::Stop), "{provider}");
+        assert_eq!(text_of(&chunks), "hi", "{provider}");
+        let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+        assert!(
+            raw.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+            "{provider}: got {raw:?}"
+        );
+        assert!(
+            raw.contains("Authorization: Bearer "),
+            "{provider}: got {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_shape_chat_and_models() {
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello, \"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    assert_eq!(text_of(&chunks), "Hello, world");
+    assert!(
+        chunks.iter().any(|chunk| matches!(
+            chunk,
+            Chunk::Usage(usage)
+                if usage.prompt_tokens == 3 && usage.completion_tokens == 5
+        )),
+        "usage mapped, got {chunks:?}"
+    );
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("POST /v1/messages HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("x-api-key: test-key-that-must-never-leak\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("anthropic-version: 2023-06-01\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        !raw.contains("Authorization: Bearer"),
+        "bearer leaks: {raw:?}"
+    );
+    assert!(raw.contains("\"max_tokens\":4096"), "got {raw:?}");
+    assert!(raw.contains("\"system\":\"be brief\""), "got {raw:?}");
+
+    let doc = r#"{"data":[{"id":"claude-sonnet-4-6"},{"type":"model","id":"claude-haiku-4-5"}]}"#;
+    let mock = serve(move |_, stream| {
+        stream.write_all(&json_response(doc)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let ids: Vec<String> = adapter
+        .list_models()
+        .expect("lists")
+        .into_iter()
+        .map(|model| model.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "claude-sonnet-4-6".to_string(),
+            "claude-haiku-4-5".to_string()
+        ]
+    );
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("GET /v1/models HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("x-api-key: test-key-that-must-never-leak\r\n"),
+        "got {raw:?}"
+    );
+}
+
+#[test]
+fn gemini_shape_chat_and_models() {
+    let sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello, \"}],\"role\":\"model\"}}]}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":8}}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "gemini", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    // No `[DONE]`: close after `finishReason` ends the turn.
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    assert_eq!(text_of(&chunks), "Hello, world");
+    assert!(
+        chunks.iter().any(|chunk| matches!(
+            chunk,
+            Chunk::Usage(usage)
+                if usage.prompt_tokens == 3
+                    && usage.completion_tokens == 5
+                    && usage.total_tokens == 8
+        )),
+        "usage mapped, got {chunks:?}"
+    );
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with(
+            "POST /v1beta/models/mock-model:streamGenerateContent?alt=sse HTTP/1.1\r\n"
+        ),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("x-goog-api-key: test-key-that-must-never-leak\r\n"),
+        "got {raw:?}"
+    );
+    assert!(
+        raw.contains("\"system_instruction\":{\"parts\":[{\"text\":\"be brief\"}]}"),
+        "got {raw:?}"
+    );
+
+    let doc = r#"{"models":[{"name":"models/gemini-2.0-flash"},{"name":"models/gemini-1.5-pro"}]}"#;
+    let mock = serve(move |_, stream| {
+        stream.write_all(&json_response(doc)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "gemini", "");
+    let ids: Vec<String> = adapter
+        .list_models()
+        .expect("lists")
+        .into_iter()
+        .map(|model| model.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["gemini-2.0-flash".to_string(), "gemini-1.5-pro".to_string()]
+    );
+    let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("GET /v1beta/models HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+}
+
+#[test]
+fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
+    use eve_provider::{ChatRequest, ChatRole, ToolDef};
+    let shape = shape_for_provider("anthropic");
+    let with_tools = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![eve_provider::ChatMessage {
+            role: ChatRole::User,
+            content: "hi".to_string(),
+        }],
+        tools: vec![ToolDef {
+            name: "t".to_string(),
+            description: "d".to_string(),
+            parameters_json: "{}".to_string(),
+        }],
+    };
+    assert!(shape.chat_body("m", &with_tools).is_err());
+    let shape = shape_for_provider("gemini");
+    assert!(shape.chat_body("m", &with_tools).is_err());
+    assert!(shape.chat_path("", "../escape").is_err());
+    assert!(shape.chat_path("", "ok-model_1.2").is_ok());
+    // Empty turns are refused before any socket opens.
+    let empty = ChatRequest {
+        model: "m".to_string(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+    };
+    assert!(shape_for_provider("anthropic")
+        .chat_body("m", &empty)
+        .is_err());
+    assert!(shape_for_provider("gemini").chat_body("m", &empty).is_err());
+}
+
+/// `https://` loopback with the checked-in test root: the vendored
+/// TLS stack handshakes, verifies the IP SAN, and streams SSE over
+/// the encrypted socket. The key/cert are test-only fixtures.
+#[test]
+fn https_loopback_streams_with_test_root() {
+    std::env::set_var("EVE_TLS_EXTRA_ROOTS", cert_path());
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"secure\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base_url, request_rx) = serve_tls(sse_response(sse).to_vec());
+    let adapter = OpenAiAdapter::new(&ProviderConfig::new(&base_url, API_KEY, "mock-model"))
+        .expect("https binds");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    assert_eq!(text_of(&chunks), "secure");
+    let raw = request_rx.recv_timeout(RECV_BOUND).expect("request sent");
+    assert!(
+        raw.starts_with("POST /chat/completions HTTP/1.1\r\n"),
+        "got {raw:?}"
+    );
+}
+
+/// `https://` against a plain-`http` mock fails the handshake as
+/// `Transport` (retryable upstream), never as a framing verdict and
+/// never by sending plaintext secrets past the ClientHello.
+#[test]
+fn https_against_plain_mock_fails_transport() {
+    let mock = serve(move |_, stream| {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let url = mock.base_url.replacen("http://", "https://", 1);
+    let adapter =
+        OpenAiAdapter::new(&ProviderConfig::new(&url, API_KEY, "mock-model")).expect("https binds");
+    let (_, outcome) = collect(&adapter, &request());
+    assert!(
+        matches!(outcome, Err(ProviderError::Transport(_))),
+        "got {outcome:?}"
+    );
+}
+
+/// TLS fixture: `TcpListener` upgraded with a rustls server using
+/// the checked-in loopback cert. Reads one HTTP request head, then
+/// serves canned bytes over the encrypted socket.
+fn serve_tls(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
+    let cert_pem = std::fs::read(cert_path()).expect("test cert");
+    let key_pem = std::fs::read(key_path()).expect("test key");
+    let certs: Vec<rustls::pki_types::CertificateDer> =
+        rustls_pemfile::certs(&mut cert_pem.as_slice())
+            .collect::<Result<_, _>>()
+            .expect("cert parses");
+    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
+        .expect("key parses")
+        .expect("key present");
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server config");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+    let port = listener.local_addr().expect("mock has addr").port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("mock accepts");
+        stream
+            .set_read_timeout(Some(RECV_BOUND))
+            .expect("mock timeout");
+        let connection =
+            rustls::ServerConnection::new(std::sync::Arc::new(config)).expect("server connection");
+        let mut tls = rustls::StreamOwned::new(connection, stream);
+        let mut head = Vec::new();
+        let mut piece = [0u8; 1024];
+        loop {
+            let n = tls.read(&mut piece).expect("mock reads head");
+            assert!(n > 0, "client closed before sending head");
+            head.extend_from_slice(&piece[..n]);
+            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_text = String::from_utf8(head[..i].to_vec()).expect("head is ASCII");
+                tx.send(head_text).expect("harness receives");
+                tls.write_all(&response).expect("mock writes");
+                tls.flush().expect("mock flushes");
+                return;
+            }
+        }
+    });
+    (format!("https://127.0.0.1:{port}"), rx)
+}

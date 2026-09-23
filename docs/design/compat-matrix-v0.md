@@ -1,0 +1,74 @@
+# Version stability: v0 to v1 (EVE-39)
+
+## What "v1" means
+
+v1 is the v0 wire formats **declared stable**, with explicit version
+constants and a previous-version acceptance policy on every surface.
+There is no wire-format break: v0-to-v1 is a label promotion plus
+negotiation, so every v0 fixture keeps passing unchanged. Anything
+outside the matrix below is refused fast with a named error — never
+a silent hang, never a silent downgrade.
+
+## Compatibility matrix
+
+| Surface | v0 identifier | v1 identifier | v1 reader accepts | Otherwise |
+| --- | --- | --- | --- | --- |
+| Core journal schema | `SchemaVersion` 0.1 | `SchemaVersion::V1` 1.0 | v0 and v1 records (same shape; promotion, no migration) | `VersionMismatch`-style refusal; v0 reader accepts v0 only |
+| Core minor revisions | 1.x | 1.y | same major, candidate minor ≤ reader minor | newer minor or other major refused |
+| Plugin protocol | `"0.1.0"` | `"1.0.0"` | handshake reply `"0.1.0"` or `"1.0.0"`; negotiated version recorded | `FrameError::VersionMismatch`, connection terminal |
+| Plugin manifest | absent `manifest_version` | `"manifest_version": 1` | absent (v0) or `1`, same shape | any other value refused explicitly |
+| Provider wire | implicit v0 (no version field) | same | exact struct match; unknown fields, duplicates, bad values fail | refused by the wire validator |
+| MCP | protocolVersion `2025-03-26` | same (external spec, pinned) | exact echo only | negotiate fails, no calls issued |
+| Frontend contract | — | `CONTRACT_VERSION = 1` | exact match; unknown capability tags fail the hello | `Version`/`Capability` refusal, no session |
+
+## Capability negotiation (explicit on every surface)
+
+- Plugin: handshake carries the protocol string both ways; the host
+  records the negotiated version and gates calls on a completed
+  handshake. Unknown methods return `unknown_method`, never silence.
+- Provider: contributions declare provider names and shapes up
+  front; `UnknownProvider` is refused before any spawn or call.
+- MCP: `initialize` negotiates the pinned version, then the server's
+  `capabilities` decide which families may be called; unknown tools
+  fail in `execute` without a round trip when the name is unmapped.
+- Frontend: `want` lists capability tags; unknown tags fail the
+  hello. No defaulted kinds, no assumed versions.
+
+## No silent hangs
+
+Every wait has a deadline: provider `poll_deadline` /
+`cancel_deadline`, MCP `handshake_deadline` / `op_deadline`,
+supervision call deadlines with terminate-after-drain, and framed
+reads with byte limits. Unknown operations resolve to typed errors
+inside those bounds — this is covered by fixtures, not by review.
+
+## Migration notes (v0 → v1, operator view)
+
+1. Nothing stored changes shape: journals, segments, and manifests
+   written by v0 readers load under v1 readers untouched.
+2. Plugin authors may keep speaking `"0.1.0"` indefinitely; speaking
+   `"1.0.0"` is accepted and means the same framing. A future
+   breaking wire change would introduce `"2.0.0"` and refuse older
+   versions explicitly — never silently.
+3. Manifests without `manifest_version` remain valid v0 manifests.
+   Authors may add `"manifest_version": 1` to opt into the explicit
+   label; validation is otherwise identical.
+4. The frontend contract is already at version 1; its exact-match
+   rule is unchanged.
+5. MCP tracks the pinned external spec; a pin bump is a deliberate
+   code change with its own migration note, not an automatic follow.
+
+## Parameterized conformance
+
+Each surface carries a version-parameterized fixture matrix, not a
+handful of one-off tests:
+
+- core: `(reader ∈ {V0, V1, 1.2-style}) × (record ∈ {V0, V1, other})`
+  → accept/refuse per the table.
+- plugin framing: handshake `protocol ∈ {"0.1.0", "1.0.0", "9.9.9"}`
+  → accept/accept/refuse; unknown method → `unknown_method` error.
+- install manifest: `manifest_version ∈ {absent, 1, 2}` →
+  accept/accept/refuse.
+- MCP/provider/frontend: existing negotiate/refuse/unknown-tag
+  fixtures are the matrix rows; this spec adds the missing unknown-op
+  refusal legs where absent.

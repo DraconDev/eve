@@ -1,0 +1,19 @@
+[package]
+name = "eve-echo-tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+# Standalone template: never a member of the Eve workspace.
+[workspace]
+
+# Eve plugin identity: `eve plugin add --cargo` derives
+# `eve-plugin.json` from this section (entry defaults to the built
+# binary, never listed).
+[package.metadata.eve]
+binary = "eve-echo-tool"
+files = ["README.md", "rust-toolchain.toml"]
+
+[profile.dev]
+opt-level = 0

@@ -1,0 +1,80 @@
+# Git plugin v0 (`eve-git`)
+
+First-party subprocess plugin for read-only repository
+inspection through the production plugin protocol. Three methods
+— `git/status`, `git/diff`, `git/log` — all bounded, all
+structured, none capable of changing identity, branches, or
+remote state: the plugin only ever runs `status`, `diff`, and
+`log` and never passes config-writing flags.
+
+## Invocation
+
+`eve-git <absolute-git-binary>`: the git path is an argv, never
+resolved via `PATH` inside the plugin (tests locate it through
+`PATH`; production hosts pin it). Every call takes an absolute
+`repo` path to an existing directory; anything else is refused
+before any process spawns.
+
+Every spawn sets `GIT_OPTIONAL_LOCKS=0` (status never refreshes
+the index), `GIT_TERMINAL_PROMPT=0` (never prompts for
+credentials), and passes `--no-pager`. Stdin is `/dev/null`.
+
+## Methods
+
+`git/status {repo} -> header + porcelain body`
+
+- Runs `git status --porcelain=v1 -z --untracked-files=all
+  --branch`, NUL-split and re-emitted newline-delimited.
+- First line is a header:
+  `branch=<name|detached> upstream=<name|none> ahead=N behind=M
+  conflicts=N`, where `conflicts` counts unmerged (`U`-bearing)
+  entries. Rename entries keep porcelain's `old -> new` shape.
+- Body capped at `MAX_OUTPUT_BYTES = 32768`; past the cap the
+  call succeeds with the capped prefix plus a trailing
+  `\n[eve-git: output truncated at 32768 bytes]\n` marker.
+
+`git/diff {repo, staged?, path?} -> unified diff`
+
+- Runs `git diff --no-color --no-ext-diff [--cached] [-- path]`.
+  `staged` defaults false; `path`, when given, is one literal
+  pathspec (no globbing performed by the plugin).
+- Same 32768-byte cap and truncation marker.
+
+`git/log {repo, limit?} -> oneline list`
+
+- Runs `git log --format=%H %s -n <limit>`, `limit` default 20,
+  range `1..=100`. One `OID subject` line per commit; same cap
+  and marker (a single huge subject can trip it).
+
+## Errors
+
+| Code   | Meaning                                              |
+| ------ | ---------------------------------------------------- |
+| -32601 | unknown method                                       |
+| -32602 | malformed params (relative repo, bad limit, bad flag)|
+| -32010 | not-found (repo missing) / not-a-repo (no git dir)   |
+| -32013 | too-large (param over its bound)                     |
+| -32015 | io (spawn/kill/reap failure)                         |
+| -32020 | git-failed (`git failed(N): <token-safe head>`)      |
+| -32021 | timeout (child killed, bounded reap)                 |
+
+Exit diagnostics reuse the `eve-bash` lesson: stderr heads are
+sanitized to the frame token alphabet, because raw newlines fail
+`Frame::validate` and surface as `-32603`.
+
+## What this is not
+
+- Not a sandbox and not a mutator: read-only verbs only; the
+  approval gate is the boundary. Workdir-scoped reads still run
+  with the plugin's uid.
+- No commit/hash/branch/remote commands in v0 (`log` shows OIDs
+  but takes no revisions; `diff` takes no revisions; there is no
+  `show`, `checkout`, `fetch`, or `push`).
+- No cancellation events in v0: every git verb completes inside
+  the call deadline (default 30 s); supervisor-escalated kill
+  remains the backstop. The objective's fixture list needs no
+  cancel semantic.
+- Tests build only temporary repositories under `temp_dir` with
+  repo-local test identity (`-c` flags on the fixture commands,
+  never `--global`) and assert `HEAD`, branch, remotes, and
+  global config are unchanged by plugin calls.

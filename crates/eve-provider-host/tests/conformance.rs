@@ -1,0 +1,617 @@
+//! Provider-over-subprocess conformance: the six published
+//! fixtures. Every test drives a real supervised subprocess
+//! (handshake, framed calls, notify, reaping) through the public
+//! driver; no sleeps, only bounded reap watches.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use eve_core::ids::PluginId;
+use eve_core::quota::QuotaConfig;
+use eve_core::segments::SegmentConfig;
+use eve_core::{BranchId, SessionId};
+use eve_loop::{
+    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, ToolError, ToolExecutor,
+};
+use eve_plugin_api::approval::{ApprovalPolicy, PolicyRule, ToolCatalog};
+use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
+use eve_provider_host::wire;
+use eve_provider_host::{DriverError, PollConfig, ResolveError, SubprocessProvider, TurnOutcome};
+use eve_supervise::{SuperviseConfig, Supervisor};
+
+fn binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fixture-provider"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-provider-host-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn pid(name: &str) -> PluginId {
+    PluginId::new(name).unwrap()
+}
+
+#[derive(Debug)]
+struct NullHandle;
+impl Disposable for NullHandle {
+    fn describe(&self) -> String {
+        "null".to_string()
+    }
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Spawns the fixture with `flags` as argv, registers `name` as a
+/// committed `Provider` contribution, and returns the live pieces.
+/// The driver is built per-test (it borrows the supervisor).
+fn launch(
+    dir: &Path,
+    name: &str,
+    script: &[String],
+    flags: &[String],
+) -> (Supervisor, Registry, PluginId) {
+    let script_path = dir.join("script.jsonl");
+    std::fs::write(&script_path, script.join("\n")).unwrap();
+    let mut supervisor = Supervisor::new(SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_millis(200),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::from_millis(10),
+        restart_max: Duration::from_millis(50),
+    });
+    let plugin = pid(name);
+    let mut args = vec![script_path.to_string_lossy().to_string()];
+    args.extend(flags.iter().cloned());
+    supervisor
+        .spawn_supervised(plugin.clone(), &binary(), &args)
+        .expect("fixture spawns");
+    let registry = registered(name);
+    (supervisor, registry, plugin)
+}
+
+fn registered(owner: &str) -> Registry {
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(
+            pid(owner),
+            vec![Contribution {
+                kind: ContributionKind::Provider,
+                name: "scripted-provider".to_string(),
+            }],
+        )
+        .expect("provider shape stages");
+    let activators: Vec<Activator> = (0..staged.manifest().contributions.len())
+        .map(|_| {
+            let activator: Activator =
+                Box::new(move || Ok(Box::new(NullHandle) as Box<dyn Disposable>));
+            activator
+        })
+        .collect();
+    registry.activate(staged, activators).expect("commits");
+    registry
+}
+
+fn config() -> PollConfig {
+    PollConfig {
+        poll_deadline: Duration::from_secs(5),
+        cancel_deadline: Duration::from_secs(5),
+        max_idle_polls: 50,
+    }
+}
+
+fn text_line(body: &str) -> String {
+    format!("{{\"event\":\"text\",\"data\":{body:?}}}")
+}
+
+#[test]
+fn unregistered_provider_refuses_before_spawn() {
+    let mut supervisor = Supervisor::new(SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_millis(200),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::from_millis(10),
+        restart_max: Duration::from_millis(50),
+    });
+    let registry = Registry::new();
+    let error = SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+        .expect_err("no contribution refuses");
+    assert_eq!(
+        error,
+        ResolveError::UnknownProvider("scripted-provider".to_string())
+    );
+}
+
+#[test]
+fn streams_scripted_turn() {
+    let dir = scratch("stream");
+    let script = vec![
+        text_line("hello "),
+        text_line("world"),
+        "{\"event\":\"tool_call\",\"id\":\"c1\",\"name\":\"fs_read\",\"args\":\"{}\"}".to_string(),
+        "{\"event\":\"usage\",\"prompt\":3,\"completion\":5,\"total\":8}".to_string(),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+        "{\"event\":\"run_end\"}".to_string(),
+    ];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-stream", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(
+        provider.poll(7),
+        ProviderEvent::TextChunk(b"hello ".to_vec())
+    );
+    assert_eq!(
+        provider.poll(8),
+        ProviderEvent::TextChunk(b"world".to_vec())
+    );
+    assert_eq!(
+        provider.poll(9),
+        ProviderEvent::ToolCall {
+            id: "c1".to_string(),
+            name: "fs_read".to_string(),
+            args: b"{}".to_vec(),
+        }
+    );
+    // Usage is transparent: the next poll skips it to the finish.
+    assert_eq!(provider.poll(10), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    assert_eq!(
+        provider.usage(),
+        eve_provider_host::UsageCounters {
+            prompt: 3,
+            completion: 5,
+            total: 8,
+        }
+    );
+    assert_eq!(
+        provider.last_finish(),
+        Some(eve_provider_host::wire::FinishReason::Stop)
+    );
+    assert!(provider.take_error().is_none());
+    // The stream stays open past a bare finish: the next poll
+    // reaches the plugin and returns the run end.
+    assert_eq!(provider.poll(11), ProviderEvent::RunEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    // After `run_end` the driver drains without plugin calls.
+    assert_eq!(provider.poll(12), ProviderEvent::TurnEnd);
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn provider_drives_agent_loop_unchanged() {
+    let plug_dir = scratch("loop-plug");
+    let script = vec![
+        text_line("done"),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+        "{\"event\":\"run_end\"}".to_string(),
+    ];
+    let (mut supervisor, registry, _plugin) = launch(&plug_dir, "p-loop", &script, &[]);
+    let provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    struct NullExecutor;
+    impl ToolExecutor for NullExecutor {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            panic!("no tools in this script, called {name}")
+        }
+    }
+    // The quota ledger scans the PARENT of the segments dir, so
+    // the session root lives in its own scratch dir, far from the
+    // plugin script file.
+    let session_root = scratch("loop-session");
+    let set_dir = session_root.join("run.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let mut agent_loop = AgentLoop::open(
+        &set_dir,
+        SessionId::new("s-provider-loop").unwrap(),
+        BranchId::new("b").unwrap(),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        ToolCatalog::build(&Registry::new(), vec![]).expect("empty catalog"),
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 4,
+            max_turn_bytes: 1 << 20,
+            admission: eve_core::segments::AdmissionConfig {
+                max_output_bytes: 1 << 16,
+            },
+        },
+        NullExecutor,
+        provider,
+    )
+    .expect("loop opens");
+    let report = agent_loop.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::Completed));
+    assert_eq!(report.turns_completed, 1);
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn mid_stream_cancel_ends_turn_cancelled() {
+    let dir = scratch("cancel");
+    let script = vec![
+        text_line("a"),
+        text_line("b"),
+        text_line("c-never"),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+    ];
+    let (mut supervisor, registry, plugin) = launch(&dir, "p-cancel", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"a".to_vec()));
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"b".to_vec()));
+    provider.cancel();
+    // Drain: nothing further leaks after cancel.
+    for _ in 0..4 {
+        assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    }
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Cancelled);
+    assert!(provider.take_error().is_none());
+    drop(provider);
+    // The plugin observed BOTH channels: the notify (FIFO before
+    // the call on the shared pipe) and the deterministic call.
+    let ack = supervisor
+        .call(&plugin, "provider/cancel", b"{}", Duration::from_secs(5))
+        .expect("plugin alive")
+        .expect("cancel acks");
+    assert_eq!(ack, b"{\"cancelled\":true}");
+    // And the stream itself latched cancelled.
+    let next = supervisor
+        .call(
+            &plugin,
+            "provider/poll",
+            b"{\"now_ms\":1}",
+            Duration::from_secs(5),
+        )
+        .expect("plugin alive")
+        .expect("poll answers");
+    assert_eq!(
+        wire::parse_event(&next).expect("parses"),
+        wire::WireEvent::Finish(wire::FinishReason::Cancelled)
+    );
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn transport_death_ends_turn_unknown() {
+    let dir = scratch("death");
+    let script = vec![
+        text_line("a"),
+        text_line("b"),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+    ];
+    let (mut supervisor, registry, plugin) =
+        launch(&dir, "p-death", &script, &["die-after=2".to_string()]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"a".to_vec()));
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"b".to_vec()));
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
+    let error = provider.take_error().expect("death latches");
+    match error {
+        // Genuine exit(1)-without-reply: stdout EOF maps to
+        // ExitedDuringCall, pinned exactly (no disjunction).
+        DriverError::Transport(head) => assert!(
+            head.contains("ExitedDuringCall"),
+            "death surfaces, got: {head}"
+        ),
+        other => panic!("death is transport, got: {other}"),
+    }
+    // No phantom finish: the driver holds no terminal reason.
+    assert_eq!(provider.last_finish(), None);
+    assert!(!supervisor.is_running(&plugin));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn exhaustion_without_finish_is_unknown() {
+    let dir = scratch("exhaust");
+    let script = vec![text_line("only")];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-exhaust", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"only".to_vec()));
+    // The idle budget (50) burns with no sleeps: scripted idles
+    // answer instantly, then the liveness bound fires.
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
+    assert_eq!(provider.take_error(), Some(DriverError::Stalled));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn finish_and_usage_reported() {
+    let dir = scratch("usage");
+    let script = vec![
+        "{\"event\":\"usage\",\"prompt\":1,\"completion\":2,\"total\":3}".to_string(),
+        "{\"event\":\"usage\",\"prompt\":10,\"completion\":20,\"total\":30}".to_string(),
+        "{\"event\":\"finish\",\"reason\":\"length\"}".to_string(),
+    ];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-usage", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    assert_eq!(
+        provider.usage(),
+        eve_provider_host::UsageCounters {
+            prompt: 11,
+            completion: 22,
+            total: 33,
+        }
+    );
+    assert_eq!(provider.last_finish(), Some(wire::FinishReason::Length));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn backpressure_bounds_host_memory() {
+    let dir = scratch("backpressure");
+    let mut script: Vec<String> = (0..200).map(|i| text_line(&format!("e-{i}"))).collect();
+    script.push("{\"event\":\"finish\",\"reason\":\"tool_calls\"}".to_string());
+    let (mut supervisor, registry, plugin) = launch(&dir, "p-back", &script, &[]);
+    {
+        let mut provider =
+            SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+                .expect("registered");
+        // Five pulls consume exactly five events; the host holds at
+        // most one event at a time (pull, never push).
+        for i in 0..5 {
+            assert_eq!(
+                provider.poll(0),
+                ProviderEvent::TextChunk(format!("e-{i}").into_bytes())
+            );
+        }
+    }
+    // A fresh driver resumes the same stream (driver holds no
+    // stream state); the rest drains intact, in order, no loss.
+    assert!(supervisor.is_running(&plugin));
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    let mut rest = 0;
+    for _ in 0..300 {
+        match provider.poll(0) {
+            ProviderEvent::TextChunk(_) => rest += 1,
+            ProviderEvent::TurnEnd => break,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(rest, 195);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    assert_eq!(provider.last_finish(), Some(wire::FinishReason::ToolCalls));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn oversize_event_refuses_without_phantom_finish() {
+    let dir = scratch("oversize");
+    let (mut supervisor, registry, plugin) = launch(
+        &dir,
+        "p-big",
+        &["{\"event\":\"idle\"}".to_string()],
+        &["big".to_string()],
+    );
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
+    let error = provider.take_error().expect("budget latches");
+    match error {
+        DriverError::Transport(head) => assert!(
+            head.contains("CallOutputLimit"),
+            "budget refusal surfaces, got: {head}"
+        ),
+        other => panic!("oversize is transport, got: {other}"),
+    }
+    assert_eq!(provider.last_finish(), None);
+    // The over-budget child is gone; the supervisor stays healthy.
+    assert!(!supervisor.is_running(&plugin));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn provider_sent_finish_cancelled_is_complete() {
+    // Cancelled-exclusivity, converse: a provider-sent
+    // `finish/cancelled` with NO driver cancel() is a clean
+    // Complete (the provider ended the turn itself).
+    let dir = scratch("self-cancel");
+    let script = vec![
+        text_line("a"),
+        "{\"event\":\"finish\",\"reason\":\"cancelled\"}".to_string(),
+    ];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-selfcancel", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"a".to_vec()));
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    assert_eq!(provider.last_finish(), Some(wire::FinishReason::Cancelled));
+    assert!(provider.take_error().is_none());
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn usage_frames_do_not_burn_idle_budget() {
+    // 60 productive usage frames under an idle budget of 50 must
+    // NOT stall: only idle/empty frames burn the budget.
+    let dir = scratch("usage-idle");
+    let mut script: Vec<String> = (0..60)
+        .map(|i| format!("{{\"event\":\"usage\",\"prompt\":{i},\"completion\":1,\"total\":1}}"))
+        .collect();
+    script.push("{\"event\":\"finish\",\"reason\":\"stop\"}".to_string());
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-usageidle", &script, &[]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    assert_eq!(
+        provider.usage(),
+        eve_provider_host::UsageCounters {
+            prompt: (0..60).sum(),
+            completion: 60,
+            total: 60,
+        }
+    );
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn second_turn_failure_reports_unknown() {
+    // Per-turn outcome: a clean first turn must not mask a
+    // second turn's transport death.
+    let dir = scratch("second-death");
+    let script = vec![
+        text_line("a"),
+        "{\"event\":\"finish\",\"reason\":\"stop\"}".to_string(),
+    ];
+    let (mut supervisor, registry, plugin) =
+        launch(&dir, "p-seconddeath", &script, &["die-after=2".to_string()]);
+    let mut provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"a".to_vec()));
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Complete);
+    // The next poll starts a new turn (outcome resets), then the
+    // plugin dies mid-turn: Unknown with a latched error.
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
+    assert!(provider.take_error().is_some());
+    // The last seen finish is still the first turn's.
+    assert_eq!(provider.last_finish(), Some(wire::FinishReason::Stop));
+    assert!(!supervisor.is_running(&plugin));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn provider_death_through_loop_journals_completed_until_turn_limit() {
+    // Known v0 limitation, pinned: the `Provider` trait has no
+    // error signal, so a driver-failure `TurnEnd` is
+    // indistinguishable from a clean one at the loop layer. The
+    // failed turns journal as `Completed` and the drained
+    // `TurnEnd`s repeat until `TurnLimit`. Hosts MUST consult
+    // the driver's `turn_outcome()`/`take_error()` side-channel;
+    // the journal alone cannot tell a failed provider turn from
+    // a clean one.
+    let plug_dir = scratch("loop-death-plug");
+    let script = vec![text_line("x")];
+    let (mut supervisor, registry, _plugin) = launch(
+        &plug_dir,
+        "p-loopdeath",
+        &script,
+        &["die-after=1".to_string()],
+    );
+    let provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    struct NullExecutor;
+    impl ToolExecutor for NullExecutor {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            panic!("no tools in this script, called {name}")
+        }
+    }
+    let session_root = scratch("loop-death-session");
+    let set_dir = session_root.join("run.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let mut agent_loop = AgentLoop::open(
+        &set_dir,
+        SessionId::new("s-provider-loop-death").unwrap(),
+        BranchId::new("b").unwrap(),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        ToolCatalog::build(&Registry::new(), vec![]).expect("empty catalog"),
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 3,
+            max_turn_bytes: 1 << 20,
+            admission: eve_core::segments::AdmissionConfig {
+                max_output_bytes: 1 << 16,
+            },
+        },
+        NullExecutor,
+        provider,
+    )
+    .expect("loop opens");
+    let report = agent_loop.run(0).expect("run completes");
+    // Bounded but misleading: three journaled turns, all marked
+    // completed, ending at the turn limit — never Completed.
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::TurnLimit));
+    assert_eq!(report.turns_completed, 3);
+    supervisor.shutdown_all();
+}
+
+/// The shared conformance suite runs the scripted fixture:
+/// protocol + clean shutdown + a two-poll walk ending in
+/// `finish`. Driver semantics stay in the tests above; the
+/// suite pins the wire the driver depends on.
+#[test]
+fn shared_conformance_suite() {
+    use eve_conformance::{PluginTarget, ProviderCase, Suite};
+    let dir = std::env::temp_dir().join(format!(
+        "eve-conform-suite-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.jsonl");
+    std::fs::write(
+        &script,
+        "{\"event\":\"text\",\"data\":\"hello\"}\n{\"event\":\"finish\",\"reason\":\"stop\"}\n",
+    )
+    .unwrap();
+    let target = PluginTarget::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_fixture-provider")),
+        vec![script.to_string_lossy().to_string()],
+    );
+    let report = Suite::new(Default::default())
+        .protocol()
+        .lifecycle()
+        .providers(vec![ProviderCase {
+            polls: 2,
+            terminal_event: "finish".to_string(),
+        }])
+        .run(&target);
+    assert_eq!(report.failed(), 0, "{}", report.render(&target));
+}

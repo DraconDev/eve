@@ -1,0 +1,746 @@
+//! Layered configuration and secret handling (EVE-31).
+//!
+//! Config files hold non-secret settings only: `section.key = value`
+//! lines merged across default, user, project and session layers.
+//! Credentials live in the environment and are referenced by name,
+//! so library code never holds key material. Nothing in any layer
+//! can cause a plugin binary to execute: repo-suggested plugins
+//! resolve to disabled unless the user layer allowlists them, and
+//! the plugin binary directory always comes from the user layer.
+
+pub mod credentials;
+pub mod discover;
+pub mod trust;
+
+/// Env override for the user config file location.
+pub const CONFIG_FILE_ENV: &str = "EVE_CONFIG_FILE";
+
+/// Resolves the user config file: explicit env override, else
+/// `$HOME/.config/eve/config`. A missing file means defaults;
+/// callers treat anything else unreadable as fail-closed defaults
+/// with a notice, never a refusal to start.
+pub fn default_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os(CONFIG_FILE_ENV) {
+        return PathBuf::from(path);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => Path::new(&home).join(".config").join("eve").join("config"),
+        None => PathBuf::from("~/.config/eve/config"),
+    }
+}
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Files larger than this are refused before parsing.
+pub const MAX_CONFIG_BYTES: u64 = 32768;
+/// Loopback placeholder: never a real endpoint by accident.
+pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:1/";
+/// Default connect/send deadline in milliseconds.
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// Default idle-read deadline in milliseconds.
+pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30_000;
+/// Upper bound for the idle-read deadline (mirrors `eve-provider`).
+pub const MAX_IDLE_TIMEOUT_MS: u64 = 300_000;
+/// Upper bound for the connect/send deadline in milliseconds.
+pub const MAX_CONNECT_TIMEOUT_MS: u64 = 300_000;
+/// Default per-session storage budget: 1 GiB.
+pub const DEFAULT_QUOTA_BYTES: u64 = 1_073_741_824;
+/// Smallest accepted per-session storage budget: 1 MiB.
+pub const MIN_QUOTA_BYTES: u64 = 1_048_576;
+
+/// Precedence of one configuration layer, lowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LayerKind {
+    Default,
+    User,
+    Project,
+    Session,
+}
+
+/// One parsed `section.key = value` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Dotted key, e.g. `provider.model`.
+    pub key: String,
+    /// Raw value with surrounding whitespace trimmed.
+    pub value: String,
+    /// 1-based line number in the source file (0 for session sets).
+    pub line: u32,
+}
+
+/// Configuration failure. Every variant renders with the file path
+/// (and line, when the failure is line-specific) so a broken file
+/// is actionable without a second tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    TooLarge {
+        path: PathBuf,
+        bytes: u64,
+    },
+    MalformedLine {
+        path: PathBuf,
+        line: u32,
+    },
+    DuplicateKey {
+        path: PathBuf,
+        key: String,
+        line: u32,
+    },
+    UnknownKey {
+        path: PathBuf,
+        key: String,
+        line: u32,
+    },
+    InvalidValue {
+        path: PathBuf,
+        key: String,
+        /// 1-based source line when the value came from a file layer.
+        line: Option<u32>,
+        reason: String,
+    },
+    MissingCredential {
+        key: String,
+        var: String,
+    },
+    UnsafePermissions {
+        path: PathBuf,
+        mode: u32,
+    },
+    PluginDisabled {
+        name: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io { path, message } => {
+                write!(f, "config {}: io error: {}", path.display(), message)
+            }
+            ConfigError::TooLarge { path, bytes } => write!(
+                f,
+                "config {}: file is {} bytes, limit is {}",
+                path.display(),
+                bytes,
+                MAX_CONFIG_BYTES
+            ),
+            ConfigError::MalformedLine { path, line } => write!(
+                f,
+                "config {}:{}: expected `section.key = value`, `#` comment, or blank line",
+                path.display(),
+                line
+            ),
+            ConfigError::DuplicateKey { path, key, line } => write!(
+                f,
+                "config {}:{}: duplicate key `{}`",
+                path.display(),
+                line,
+                key
+            ),
+            ConfigError::UnknownKey { path, key, line } => {
+                let hint = if is_secret_like(key) {
+                    ". secrets are never stored in config files; use the `<name>_env` form to reference an environment variable"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "config {}:{}: unknown key `{}`{}",
+                    path.display(),
+                    line,
+                    key,
+                    hint
+                )
+            }
+            ConfigError::InvalidValue { path, key, line, reason } => match line {
+                Some(line) => write!(
+                    f,
+                    "config {}:{}: invalid value for `{}`: {}",
+                    path.display(),
+                    line,
+                    key,
+                    reason
+                ),
+                None => write!(
+                    f,
+                    "config {}: invalid value for `{}`: {}",
+                    path.display(),
+                    key,
+                    reason
+                ),
+            },
+            ConfigError::MissingCredential { key, var } => write!(
+                f,
+                "config: `{}` references environment variable `${}`, which is unset or empty",
+                key, var
+            ),
+            ConfigError::UnsafePermissions { path, mode } => write!(
+                f,
+                "config {}: permissions {:o} are too open; config files must not be group/other-readable or writable",
+                path.display(),
+                mode
+            ),
+            ConfigError::PluginDisabled { name } => write!(
+                f,
+                "plugin `{}` is suggested by a project/session layer but not allowlisted in the user layer; add it to the user `plugins.allow` to enable",
+                name
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Keys ending in one of these segments can never appear in a
+/// config file; they are rejected as unknown with a hint. The
+/// `<name>_env` reference forms are the legitimate way to name
+/// credentials and are always allowed.
+fn is_secret_like(key: &str) -> bool {
+    let last = key.rsplit('.').next().unwrap_or(key);
+    if last.ends_with("_env") {
+        return false;
+    }
+    ["api_key", "secret", "token", "password"]
+        .iter()
+        .any(|suffix| last == *suffix || last.ends_with(&format!("_{suffix}")))
+}
+
+/// The documented key set. Anything else is [`ConfigError::UnknownKey`].
+fn is_known_key(key: &str) -> bool {
+    matches!(
+        key,
+        "provider.base_url"
+            | "provider.model"
+            | "provider.api_key_env"
+            | "provider.connect_timeout_ms"
+            | "provider.idle_timeout_ms"
+            | "plugins.allow"
+            | "plugins.dir"
+            | "policy.destructive_ask"
+            | "session.quota_bytes"
+    )
+}
+
+/// Strictly parse one layer's text. Unknown keys, duplicates and
+/// malformed lines are errors carrying the 1-based line number.
+pub fn parse_layer(text: &str, path: &Path) -> Result<Vec<Entry>, ConfigError> {
+    let mut entries = Vec::new();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = (index + 1) as u32;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            return Err(ConfigError::MalformedLine {
+                path: path.to_path_buf(),
+                line,
+            });
+        };
+        let key = trimmed[..eq].trim().to_string();
+        let value = trimmed[eq + 1..].trim().to_string();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err(ConfigError::MalformedLine {
+                path: path.to_path_buf(),
+                line,
+            });
+        }
+        if !is_known_key(&key) || is_secret_like(&key) {
+            return Err(ConfigError::UnknownKey {
+                path: path.to_path_buf(),
+                key,
+                line,
+            });
+        }
+        if entries.iter().any(|entry: &Entry| entry.key == key) {
+            return Err(ConfigError::DuplicateKey {
+                path: path.to_path_buf(),
+                key,
+                line,
+            });
+        }
+        entries.push(Entry { key, value, line });
+    }
+    Ok(entries)
+}
+
+/// Merged multi-layer configuration. Per-key merge: a higher layer
+/// replaces the whole value; layers never delete keys.
+#[derive(Debug, Clone)]
+pub struct Config {
+    values: HashMap<String, (String, LayerKind, u32)>,
+    /// Path the user layer was loaded from, for error context.
+    user_path: Option<PathBuf>,
+    /// Path the project layer was loaded from, for error context.
+    project_path: Option<PathBuf>,
+    /// Snapshot of the user layer's `plugins.allow`: per-key merge
+    /// would let a project layer overwrite this evidence, so the
+    /// trust decision always reads the snapshot, never the merge.
+    user_allow: Vec<String>,
+    /// Snapshot of the user layer's `plugins.dir`, same reason.
+    user_dir: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut config = Config {
+            values: HashMap::new(),
+            user_path: None,
+            project_path: None,
+            user_allow: Vec::new(),
+            user_dir: None,
+        };
+        config.values.insert(
+            "provider.base_url".to_string(),
+            (DEFAULT_BASE_URL.to_string(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "provider.model".to_string(),
+            (String::new(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "provider.api_key_env".to_string(),
+            (String::new(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "provider.connect_timeout_ms".to_string(),
+            (
+                DEFAULT_CONNECT_TIMEOUT_MS.to_string(),
+                LayerKind::Default,
+                0,
+            ),
+        );
+        config.values.insert(
+            "provider.idle_timeout_ms".to_string(),
+            (DEFAULT_IDLE_TIMEOUT_MS.to_string(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "plugins.allow".to_string(),
+            (String::new(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "plugins.dir".to_string(),
+            (String::new(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "session.quota_bytes".to_string(),
+            (DEFAULT_QUOTA_BYTES.to_string(), LayerKind::Default, 0),
+        );
+        config.values.insert(
+            "policy.destructive_ask".to_string(),
+            ("true".to_string(), LayerKind::Default, 0),
+        );
+        config
+    }
+}
+
+impl Config {
+    /// Merge one parsed layer. Entries must come from
+    /// [`parse_layer`] so every key is known; callers pass the
+    /// layer kind explicitly so precedence is visible.
+    pub fn apply_layer(&mut self, entries: Vec<Entry>, kind: LayerKind) {
+        for entry in entries {
+            if kind == LayerKind::User {
+                match entry.key.as_str() {
+                    "plugins.allow" => self.user_allow = split_names(&entry.value),
+                    "plugins.dir" if !entry.value.is_empty() => {
+                        self.user_dir = Some(entry.value.clone())
+                    }
+                    "plugins.dir" => self.user_dir = None,
+                    _ => {}
+                }
+            }
+            self.values
+                .insert(entry.key, (entry.value, kind, entry.line));
+        }
+    }
+
+    /// Session-layer override for one run. The key must be known;
+    /// the value is validated at [`Config::resolve`].
+    pub fn set_session(&mut self, key: &str, value: &str) -> Result<(), ConfigError> {
+        if !is_known_key(key) || is_secret_like(key) {
+            return Err(ConfigError::UnknownKey {
+                path: PathBuf::from("<session>"),
+                key: key.to_string(),
+                line: 0,
+            });
+        }
+        self.values
+            .insert(key.to_string(), (value.to_string(), LayerKind::Session, 0));
+        Ok(())
+    }
+
+    /// Raw merged value for one known key, with its source layer.
+    pub fn get(&self, key: &str) -> Option<(&str, LayerKind)> {
+        self.values
+            .get(key)
+            .map(|(value, kind, _)| (value.as_str(), *kind))
+    }
+
+    /// Load one file layer. A missing file means an empty layer;
+    /// anything else unreadable, oversize, mis-permissioned or
+    /// malformed is an error. Unix group/other access bits refuse
+    /// the file before parsing.
+    pub fn load(&mut self, path: &Path, kind: LayerKind) -> Result<(), ConfigError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        if (bytes.len() as u64) > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge {
+                path: path.to_path_buf(),
+                bytes: bytes.len() as u64,
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map_err(|error| ConfigError::Io {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                })?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ConfigError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    mode,
+                });
+            }
+        }
+        let text = String::from_utf8(bytes).map_err(|error| ConfigError::InvalidValue {
+            path: path.to_path_buf(),
+            key: "<file>".to_string(),
+            line: None,
+            reason: format!("file is not valid UTF-8: {error}"),
+        })?;
+        let entries = parse_layer(&text, path)?;
+        match kind {
+            LayerKind::User => self.user_path = Some(path.to_path_buf()),
+            LayerKind::Project => self.project_path = Some(path.to_path_buf()),
+            _ => {}
+        }
+        self.apply_layer(entries, kind);
+        Ok(())
+    }
+
+    fn err_path(&self, kind: LayerKind) -> PathBuf {
+        match kind {
+            LayerKind::User => self
+                .user_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("<user>")),
+            LayerKind::Project => self
+                .project_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("<project>")),
+            LayerKind::Session => PathBuf::from("<session>"),
+            LayerKind::Default => PathBuf::from("<default>"),
+        }
+    }
+
+    fn raw(&self, key: &str) -> (String, LayerKind) {
+        let (value, kind, _) = self.triple(key);
+        (value, kind)
+    }
+
+    fn triple(&self, key: &str) -> (String, LayerKind, u32) {
+        match self.values.get(key) {
+            Some((value, kind, line)) => (value.clone(), *kind, *line),
+            None => (String::new(), LayerKind::Default, 0),
+        }
+    }
+
+    /// `InvalidValue` for one known key, carrying the source path
+    /// and 1-based file line when the value came from a file layer
+    /// (line 0 means default or session layer: no line rendered).
+    fn invalid(&self, key: &str, reason: String) -> ConfigError {
+        let (_, kind, line) = self.triple(key);
+        ConfigError::InvalidValue {
+            path: self.err_path(kind),
+            key: key.to_string(),
+            line: if line == 0 { None } else { Some(line) },
+            reason,
+        }
+    }
+
+    fn parse_u64(&self, key: &str) -> Result<(u64, LayerKind), ConfigError> {
+        let (text, kind) = self.raw(key);
+        text.parse::<u64>().map(|n| (n, kind)).map_err(|_| {
+            let reason = format!("expected a non-negative integer, got `{text}`");
+            self.invalid(key, reason)
+        })
+    }
+
+    /// Validate every value and resolve cross-layer rules. Returns
+    /// the effective configuration with republication-safe types.
+    /// The resolved value holds the credential's environment
+    /// variable *name*, never the secret itself.
+    pub fn resolve(&self) -> Result<EffectiveConfig, ConfigError> {
+        let (base_url, _) = self.raw("provider.base_url");
+        if let Err(reason) = check_base_url(&base_url) {
+            return Err(self.invalid("provider.base_url", reason));
+        }
+        let (model, _) = self.raw("provider.model");
+        if model.is_empty() {
+            return Err(self.invalid(
+                "provider.model",
+                "must be set before a provider can be resolved".to_string(),
+            ));
+        }
+        let (connect_timeout_ms, _) = self.parse_u64("provider.connect_timeout_ms")?;
+        if connect_timeout_ms == 0 || connect_timeout_ms > MAX_CONNECT_TIMEOUT_MS {
+            return Err(self.invalid(
+                "provider.connect_timeout_ms",
+                format!("must be within 1..={MAX_CONNECT_TIMEOUT_MS}"),
+            ));
+        }
+        let (idle_timeout_ms, _) = self.parse_u64("provider.idle_timeout_ms")?;
+        if idle_timeout_ms == 0 || idle_timeout_ms > MAX_IDLE_TIMEOUT_MS {
+            return Err(self.invalid(
+                "provider.idle_timeout_ms",
+                format!("must be within 1..={MAX_IDLE_TIMEOUT_MS}"),
+            ));
+        }
+        let (flag, _) = self.raw("policy.destructive_ask");
+        let destructive_ask = match flag.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                return Err(self.invalid(
+                    "policy.destructive_ask",
+                    "must be `true` or `false`".to_string(),
+                ));
+            }
+        };
+        let (quota_bytes, _) = self.parse_u64("session.quota_bytes")?;
+        if quota_bytes < MIN_QUOTA_BYTES {
+            return Err(self.invalid(
+                "session.quota_bytes",
+                format!("must be at least {MIN_QUOTA_BYTES}"),
+            ));
+        }
+        let (dir, _) = self.raw("plugins.dir");
+        if !dir.is_empty() && !Path::new(&dir).is_absolute() {
+            return Err(self.invalid("plugins.dir", "must be an absolute path".to_string()));
+        }
+        let (api_key_env, _) = self.raw("provider.api_key_env");
+        if api_key_env.is_empty() {
+            return Err(ConfigError::MissingCredential {
+                key: "provider.api_key_env".to_string(),
+                var: "<unset>".to_string(),
+            });
+        }
+        // No-auto-exec: the effective binary directory always comes
+        // from the user-layer snapshot; project/session suggestions
+        // are dropped even though they win the per-key merge.
+        let plugins_dir = self.user_dir.clone();
+        // No-auto-exec: project/session allowlist entries count only
+        // when the user-layer snapshot allowlists the same name.
+        let user_set = &self.user_allow;
+        let (merged_allow, _) = self.raw("plugins.allow");
+        let mut plugins_allow = Vec::new();
+        for name in split_names(&merged_allow) {
+            if user_set.iter().any(|allowed| allowed == &name) && !plugins_allow.contains(&name) {
+                plugins_allow.push(name);
+            }
+        }
+        Ok(EffectiveConfig {
+            base_url,
+            model,
+            api_key_env,
+            connect_timeout_ms,
+            idle_timeout_ms,
+            plugins_allow,
+            plugins_dir,
+            quota_bytes,
+            destructive_ask,
+        })
+    }
+
+    /// Names of project/session-suggested plugins that resolved to
+    /// disabled for lack of user-layer allowlisting. Useful for
+    /// actionable diagnostics alongside [`ConfigError::PluginDisabled`].
+    pub fn disabled_suggestions(&self) -> Vec<String> {
+        let user_set = &self.user_allow;
+        let (merged_allow, _) = self.raw("plugins.allow");
+        let mut disabled = Vec::new();
+        for name in split_names(&merged_allow) {
+            if !user_set.iter().any(|allowed| allowed == &name) && !disabled.contains(&name) {
+                disabled.push(name);
+            }
+        }
+        disabled
+    }
+
+    /// Require one suggested plugin to be enabled. Returns
+    /// [`ConfigError::PluginDisabled`] with the user-layer fix when
+    /// the name was suggested by a lower-trust layer only.
+    /// Require one suggested plugin to be enabled. Underlying
+    /// resolution failures propagate unchanged so the real error
+    /// (not a misleading allowlisting hint) is reported; only a
+    /// cleanly resolved but unallowlisted name yields
+    /// [`ConfigError::PluginDisabled`].
+    pub fn require_plugin(&self, name: &str) -> Result<(), ConfigError> {
+        let effective = self.resolve()?;
+        if effective.plugins_allow.iter().any(|n| n == name) {
+            Ok(())
+        } else {
+            Err(ConfigError::PluginDisabled {
+                name: name.to_string(),
+            })
+        }
+    }
+
+    /// One-line summary safe for logs: every layer, key and value
+    /// except secrets (config files hold none by construction).
+    pub fn redacted_summary(&self) -> String {
+        let mut keys: Vec<&String> = self.values.keys().collect();
+        keys.sort();
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                let (value, kind, _) = &self.values[*key];
+                format!("{key}={value}@{kind:?}")
+            })
+            .collect();
+        format!("config [{}]", parts.join(" "))
+    }
+}
+
+/// Refuse everything `eve-provider` refuses: non-HTTP schemes,
+/// empty URLs/hosts, and IPv6 literals (out of scope for v0).
+/// Mirrors `parse_target` so bad endpoints fail at the config
+/// gate, not mid-request. `https://` is accepted since EVE-54
+/// (vendored rustls upgrades the socket at connect).
+fn check_base_url(base_url: &str) -> Result<(), String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+        .ok_or_else(|| "must start with `http://` or `https://`".to_string())?;
+    if rest.is_empty() {
+        return Err("must not be an empty URL".to_string());
+    }
+    let authority = match rest.find('/') {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    if authority.is_empty() {
+        return Err("must name a host".to_string());
+    }
+    if authority.starts_with('[') {
+        return Err("IPv6 literals are unsupported in v0".to_string());
+    }
+    Ok(())
+}
+
+/// Split a comma-separated name list, trimming whitespace and
+/// dropping empties.
+fn split_names(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Validated effective configuration. Holds the credential's
+/// environment variable *name*; the host reads the secret itself
+/// and moves it straight into the provider, so journals and logs
+/// only ever see `<redacted>` or the variable name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveConfig {
+    /// `http://` provider base URL.
+    pub base_url: String,
+    /// Non-empty model id.
+    pub model: String,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: String,
+    /// Connect/send deadline in milliseconds.
+    pub connect_timeout_ms: u64,
+    /// Idle-read deadline in milliseconds, clamped to
+    /// [`MAX_IDLE_TIMEOUT_MS`].
+    pub idle_timeout_ms: u64,
+    /// Enabled plugin names: merged allowlist minus suggestions
+    /// the user layer did not allowlist.
+    pub plugins_allow: Vec<String>,
+    /// Plugin binary directory from the user layer only.
+    pub plugins_dir: Option<String>,
+    /// Per-session storage budget in bytes.
+    pub quota_bytes: u64,
+    /// Shell calls prompt even under the Allow default (the one
+    /// gate YOLO keeps): arbitrary commands are the destructive
+    /// vector no static list can enumerate.
+    pub destructive_ask: bool,
+}
+
+impl EffectiveConfig {
+    /// Environment variable name holding the API key. The host
+    /// reads it; this crate never does, so library code never
+    /// holds key material.
+    pub fn secret_env_var(&self) -> &str {
+        &self.api_key_env
+    }
+
+    /// Check credential presence through a caller-supplied lookup
+    /// (the host passes `|name| std::env::var(name).ok()`). Keeps
+    /// this crate environment-free and fixture-friendly while
+    /// failing closed with [`ConfigError::MissingCredential`].
+    pub fn check_credentials(
+        &self,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), ConfigError> {
+        match lookup(&self.api_key_env) {
+            Some(secret) if !secret.is_empty() => Ok(()),
+            _ => Err(ConfigError::MissingCredential {
+                key: "provider.api_key_env".to_string(),
+                var: self.api_key_env.clone(),
+            }),
+        }
+    }
+
+    /// One-line summary safe for logs (no key material: only the
+    /// variable *name* appears).
+    pub fn redacted_summary(&self) -> String {
+        format!(
+            "base_url={} model={} api_key_env=${} connect_timeout_ms={} idle_timeout_ms={} plugins=[{}] plugins_dir={} quota_bytes={}",
+            self.base_url,
+            self.model,
+            self.api_key_env,
+            self.connect_timeout_ms,
+            self.idle_timeout_ms,
+            self.plugins_allow.join(","),
+            self.plugins_dir.as_deref().unwrap_or("<unset>"),
+            self.quota_bytes,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_like_keys_rejected_with_hint() {
+        let error = parse_layer("provider.api_key = hunter2\n", Path::new("c")).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("unknown key"), "{text}");
+        assert!(text.contains("_env"), "{text}");
+    }
+}

@@ -1,0 +1,112 @@
+# Lossless segment rollover v0 — EVE-10
+
+Companion to `session-journal-v0.md` (EVE-08) and `session-writer-v0.md`
+(EVE-09). This milestone adds size-triggered rollover without deleting
+authoritative history, plus incremental indexes and bounded replay. Same
+lossless policy: acknowledged facts are never retired, rewritten, or
+re-encoded by rollover; saturation is reported, not solved by deletion.
+Quota accounting over the retained segments is EVE-11. No real session data
+is touched; tests use fixture directories only.
+
+## Segment set layout
+
+One segment set per session is a directory chosen by the host (e.g.
+`<name>.segments/`). Inside it, sealed and active segments are files named
+`seg-{index:06}.evej` with dense `index` starting at 1 (`seg-000001.evej`,
+`seg-000002.evej`, …). There is no manifest file: the dense numeric order IS
+the manifest, so there is no second source of truth to reconcile after a
+crash. Gaps in the numeric order refuse to open (missing history is a visible
+error, never a silent skip). Unknown files in the directory are ignored only
+if they do not match the `seg-*.evej` pattern; lock (`*.lock`) and recovery
+(`*.recovery`) sidecars live next to their segment, never inside another
+segment's bytes.
+
+Each segment is a complete self-validating journal file in the EVE-08/EVE-09
+framing: magic `EVEJ`, u32 BE format version, u16 session header, optional v2
+metadata region, then u32-BE-length-delimited original envelope bytes. Every
+segment repeats the session ID, format version, and writer metadata, so any
+segment opened alone still validates ownership and mode. All segments in a
+set must carry the same session, the same format version, and byte-identical
+v2 writer metadata; a mismatch fails the open visibly (`ForeignSession`,
+`FormatVersion`, or writer `ModeMismatch`/`InvalidMetadata`) rather than
+replaying a mixed history.
+
+Sequences are session-wide, so a continuation segment's first record does not
+start at 1. The journal's density check is therefore base-relative: creation,
+open, recovery planning, and replay all take the predecessor top as their
+starting expectation (the start-at-1 forms delegate with no predecessor).
+Intra-file density is still enforced from that base, and a terminal
+predecessor refuses. Single-file behavior is unchanged.
+
+No segment is ever deleted, truncated (except EVE-09 torn-tail repair of the
+active tail), renamed, or rewritten by rollover. Sealed segments are
+read-only by convention: once sealed, only `reopen`/`replay` touches them.
+
+## Rollover boundary rule
+
+Rollover is size-triggered and frame-atomic. The set is configured with
+`max_segment_bytes: u64` (floor 64: room for a header plus a minimal frame;
+creation rejects smaller values). Before an append that would
+make the active segment exceed `max_segment_bytes`, the writer seals the
+active segment (flush + `sync_all` + parent-dir sync, exactly the EVE-08
+namespace rule) and creates the next index with `create_new` (header file-sync
++ parent-dir sync before exposure, the EVE-09 facade rule). The pending frame
+goes wholly into the new segment; frames are never split across segments. An
+empty head never triggers rollover — only the trailing segment may be empty,
+so sealing an empty head would brick the set; an oversized first frame is
+admitted whole into the current head.
+
+Sequences stay dense and session-wide across the boundary: the first sequence
+of segment N+1 is exactly one past the last sequence of segment N. The first
+segment starts at 1. Rollover never resets, skips, or reuses a sequence. A
+crash between seal and create leaves a sealed prefix plus no next segment;
+recovery reopens the sealed prefix and creates the next segment on the next
+append. A crash after `create_new` but before the first frame leaves an empty
+trailing segment (header only); open accepts it as the active head and the
+next append continues there — it is not deleted.
+
+## Incremental index (no whole-history reads)
+
+Opening a set builds an in-memory index `Vec<SegmentSummary>` with one entry
+per segment: `{ index, base_sequence: Option<Sequence>, count: u64,
+bytes: u64 }`. The builder scans each segment by reading its header plus
+per-frame u32 lengths only (bounded 1..=1_048_576 reads, exactly the journal
+framing walk), never `read_to_string` and never retaining whole envelopes.
+An empty trailing segment contributes `base_sequence: None, count: 0`. The
+builder validates dense cross-segment sequences from the frame walk itself;
+it does not trust filenames for anything but order.
+
+`read_to_string`, `read`-to-end of a whole segment, and any API that
+materializes the full history are forbidden in segment code. The replay path
+holds at most one bounded raw frame plus its decoded envelope at a time.
+
+## Bounded replay
+
+Replay is an incremental pull iterator over the indexed set in
+(index, file-offset) order, yielding the same `ReplayItem::Record` /
+`RecoveredTail` stream as a single journal, with per-segment recovery tails
+emitted at their segment boundary position (a torn tail can only exist in the
+active head under the single-writer lock, but history loaded from any
+segment's sidecar is still surfaced rather than dropped). Consumers may stop
+early: iteration opens segment files lazily in order and opens no further
+segment files after the consumer returns `false` (the in-progress segment
+drains without invoking the visitor). There is no `collect`-all API on the segment reader;
+callers that need owned history perform their own explicitly bounded
+collection.
+
+Cross-segment reconstruction is byte-exact: concatenating the per-segment
+record byte streams in index order equals the single-journal byte stream for
+the same admission order. The regression suite asserts this by replaying a
+multi-segment set and a single journal built from the same envelopes and
+comparing raw bytes plus sequences.
+
+## Version gate
+
+Incompatible record versions fail visibly at open and during replay, never by
+skipping. Unknown journal format versions refuse with `FormatVersion`;
+envelope decode/schema failures refuse with the existing `Envelope` /
+`MissingPlugin` typed errors, naming the offending segment index. A set whose
+segments disagree on format version or writer metadata refuses to open even
+if each segment is individually well-formed. There is no migration, upgrade,
+or downgrade in this milestone; a version bump is a new error, not a silent
+reinterpretation.

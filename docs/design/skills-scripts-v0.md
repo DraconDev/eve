@@ -1,0 +1,64 @@
+# Declarative script plugins (skills `run`, v0)
+
+## Scope
+
+Skill tools stay descriptors by default. A tool that declares a `run:`
+frontmatter field additionally names an executable script inside its
+own skill directory, and `eve-skills::run_skill_tool` executes it.
+No build step, no registry import, no new manifest shape: the same
+`SkillTool` the approval catalog already projects, now with an
+executor. Implementation: `crates/eve-skills/src/script.rs`.
+
+## Declaration
+
+In `tools/<name>.md` frontmatter (or a structured `tools:` item in
+`SKILL.md`):
+
+```md
+---
+name: summarize
+description: Summarize release notes.
+run: summarize.sh
+---
+```
+
+`run` is a relative normal path (`summarize.sh`,
+`scripts/summarize.sh`): never absolute, never containing `..` or
+backslashes, at most 128 bytes. It resolves under the skill
+directory. Symlinks are refused; the target must be a regular file
+at parse time (missing or swapped targets are malformed skills or
+runtime errors, never silent mis-execution). Parse-time checks are
+portable; the executable bit is required at run time on Unix.
+
+## Execution contract
+
+- Working directory is the skill directory. The environment is
+  inherited: process env, including secrets, is visible to scripts
+  by construction. Operators who run untrusted skills accept this.
+- Params arrive as UTF-8 JSON on stdin (at most 1 MiB).
+- Stdout (at most 1 MiB, matching the v0 frame cap) is the result
+  bytes; the first 4 KiB of stderr are kept for diagnostics.
+- Exit 0 succeeds. Any other exit fails with the code and stderr
+  excerpt attached. Past the deadline (default 30 s, cap 600 s) the
+  child is killed and the call fails as a timeout.
+- Descendants that outlive the child holding its pipes open cannot
+  hang the caller: pipes drain with a short reap grace, and the
+  result is then marked truncated with partial output.
+
+## CLI
+
+```sh
+eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]
+```
+
+Result bytes go to stdout verbatim (they need not be UTF-8);
+diagnostics go to stderr. Exit 0 on success, 1 on script failure,
+2 on usage errors.
+
+## Non-goals
+
+- Long-running or interactive scripts (the deadline always applies).
+- Windows script execution semantics (direct spawn needs a
+  host-executable file; document the gap rather than emulating it).
+- Approval grants: `allowed-tools` metadata and the approval catalog
+  are unchanged; this crate adds execution, not authorization.

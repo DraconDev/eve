@@ -1,0 +1,95 @@
+# Provider matrix + TLS (EVE-54)
+
+One transport, one auth shape, per-vendor wire shaping. Every
+provider rides the same TCP+TLS socket and the same credential
+plumbing (one key per provider from the 0600 store, touching only
+header bytes at send time, redacted everywhere else). What differs
+is the wire shape, selected by provider name at `login`/`models`/
+chat time (`eve_provider::shape_for_provider`).
+
+## Shapes
+
+| Provider | Shape | Auth | Chat | Models |
+| --- | --- | --- | --- | --- |
+| OpenAI | OpenAi | `Authorization: Bearer` | `POST {p}/chat/completions`, `stream:true` | `GET {p}/models`, `data[].id` |
+| DeepSeek | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
+| xAI Grok (`xai`, `grok`) | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
+| Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens: 4096`, `stream:true` | `GET {p}/v1/models`, `data[].id` |
+| Gemini | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
+| anything else | OpenAi | Bearer | OpenAI-compatible custom endpoint | `data[].id` |
+
+Unknown names fall back to the OpenAI-compatible shape (custom
+endpoints and proxies), never an error — the wire disagrees
+loudly if the guess is wrong.
+
+## Request shaping notes
+
+- Anthropic: `system` role messages fold into the top-level
+  `system` string; `user`/`assistant` roles pass through
+  (`tool` maps to `user`); at least one non-system message is
+  required. `max_tokens` is the documented v0 constant
+  `ANTHROPIC_DEFAULT_MAX_TOKENS = 4096`.
+- Gemini: roles map `user`→`user`, `assistant`→`model`;
+  `system` messages become `system_instruction`. The model id is
+  path-embedded and validated to `[A-Za-z0-9._-]` (≤128 chars)
+  so it can never escape the path.
+- v0 text-turn scope: advertising tools to Anthropic/Gemini is a
+  loud `Protocol` error, never a silent drop. Anthropic
+  `input_json` deltas and Gemini `functionCall` parts are
+  ignored by the parsers (documented, not surfaced as text).
+
+## SSE dialects and terminal conditions
+
+- OpenAI-family: `data:` JSON (`delta.content`,
+  `finish_reason`, `usage`), `data: [DONE]` ends the turn;
+  `event:`/`id:`/`retry:` lines ignored.
+- Anthropic: typed events dispatched on the last `event:`
+  value — `content_block_delta` (`text_delta.text` → text),
+  `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
+  `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
+  `usage.input/output_tokens` → `Usage` with total 0, never
+  recomputed), `message_stop` ends the turn (cancel wins ties,
+  matching `[DONE]`).
+- Gemini: `data:` JSON (`candidates[0].content.parts[].text`;
+  `finishReason`: `STOP`→`Stop`, `MAX_TOKENS`→`Length`, anything
+  else → `Protocol`; `usageMetadata` maps directly). No
+  terminal marker: close after the finish reason ends the turn
+  (exact-length and close-delimited tails both honor this);
+  close without a finish reason is `Transport` truncation.
+
+## Default endpoints
+
+`eve login <provider>` without a base URL stores no URL; `eve
+models` and chat fall back to the documented `https://`
+defaults: `api.openai.com/v1`, `api.anthropic.com`,
+`api.deepseek.com/v1`, `api.x.ai/v1`, and
+`generativelanguage.googleapis.com`. Fixtures and custom
+endpoints override with an explicit `http(s)://` URL.
+
+## TLS story
+
+- `https://` (default port 443) upgrades the connected socket
+  with rustls 0.23: Mozilla roots via `webpki-roots`, SNI from
+  the host, hostname/IP verification enforced. The handshake
+  runs through the socket's configured timeouts, so no separate
+  deadline is needed; handshake failure is `Transport`.
+- `EVE_TLS_EXTRA_ROOTS` (PEM file path) adds trust roots for
+  loopback fixtures and operator MITM proxies; unparsable
+  entries are ignored, never fatal.
+- Offline builds: rustls + roots are vendored (`vendor/`, 21
+  new crates). The crypto provider needs a C toolchain at build
+  time (documented constraint, same class as the MSRV floor).
+- Test proof: `crates/eve-provider/tests/data/loopback-cert.pem`
+  (self-signed end-entity, `CA:FALSE`, SAN `IP:127.0.0.1` +
+  `DNS:localhost`) with its key; the `https_loopback` test
+  streams SSE over the encrypted socket trusting only that
+  root, and `https_against_plain_mock` proves a plaintext peer
+  fails closed as `Transport`.
+
+## v0 limits (unchanged or new)
+
+- No client certs, no custom cipher policy, no proxy
+  (`CONNECT`) support, no IPv6 literals.
+- Anthropic/Gemini tool calling is out of scope (loud refusal).
+- Per-model chat input budgets still follow the EVE-53 table;
+  server-side context windows are not modeled.

@@ -1,0 +1,107 @@
+# Provider contracts + OpenAI-compatible adapter (v0)
+
+## Surface
+
+New host-side crate `eve-provider` (library only — no subprocess,
+no binary). Two layers:
+
+1. **Contracts** (`provider.rs`): `ChatRequest` (model, messages,
+   tools?, `stream_options.include_usage` always on), `Chunk`
+   (`Text`, `ToolCallDelta`, `Usage`, `Finish`), `FinishReason`
+   (`Stop`, `Length`, `ToolCalls` — cancellation reports
+   `ProviderError::Cancelled`, never a finish reason), `Usage`
+   (`prompt_tokens`, `completion_tokens`, `total_tokens`),
+   `ProviderError` (`Transport`, `Timeout`, `Status`,
+   `Protocol`, `Cancelled`), `CancelFlag` (atomic bool,
+   cloneable, checked between reads), `ProviderConfig`
+   (`base_url` http-only, `api_key`, `model`, timeouts).
+2. **OpenAI adapter** (`openai.rs`): `POST {base}/chat/completions`
+   with `stream: true`, Bearer auth, SSE response parsed
+   incrementally into `Chunk`s delivered to a caller callback.
+   Implements no `eve-loop` trait in v0 (loop wiring is M1);
+   the chunk vocabulary is designed to map 1:1 onto
+   `ProviderEvent` (`Text`→`TextChunk`, assembled
+   `ToolCallDelta`s→`ToolCall`, `Finish`→`TurnEnd`).
+
+## Non-goals (v0)
+
+- ~~`https://` refused loudly~~ — superseded by EVE-54 (see
+  `provider-matrix-v0.md`): rustls + Mozilla roots are vendored,
+  `https://` upgrades the socket at connect with SNI and
+  hostname/IP verification, and an `https://` loopback fixture
+  with a checked-in test root proves it offline. Non-HTTP
+  schemes, empty hosts, and IPv6 literals are still refused.
+- No retries, no backoff: `429/5xx` surface as `Status` with a
+  token-safe body head. Retry policy is M1.
+- No non-streaming fallback: `stream: true` always; the mock
+  proves the streaming path.
+- `[DONE]` terminates the stream and the adapter returns
+  without inspecting trailing bytes (post-terminator bytes are
+  transport padding, not protocol — strictness there would
+  demand unbounded reads on close-delimited bodies).
+
+## HTTP subset (std only, no client deps)
+
+- `TcpStream` to `127.0.0.1`-or-`localhost`-or-any `http://`
+  host (tests use loopback; non-loopback is allowed but
+  documented as operator choice), `Content-Length` request,
+  response accepts `Content-Length`, `Transfer-Encoding:
+  chunked`, or close-delimited bodies.
+- Caps: `MAX_RESPONSE_BYTES = 1 MiB` total, `MAX_LINE_BYTES =
+  64 KiB` per SSE line, connect+send deadline and idle-read
+  deadline from config (default 30 s / 300 s max).
+- Header parsing: status line `HTTP/1.x NNN`; anything else is
+  `Protocol`. Non-2xx → drain bounded body head → `Status`
+  (oversize error bodies truncate to the head cap; the status
+  is never lost to an error page).
+
+## SSE mapping
+
+- Lines starting `data:`: `{...}` parsed as a chat chunk
+  (`choices[0].delta.content` → `Text`,
+  `delta.tool_calls[]` (`index`,`id`,`function.name`,
+  `function.arguments` fragments) → `ToolCallDelta`,
+  `choices[0].finish_reason` → `Finish` (`stop`→`Stop`,
+  `length`→`Length`, `tool_calls`→`ToolCalls`, anything else →
+  `Protocol`)); top-level `usage` → `Usage`.
+- `data: [DONE]` → end of stream; stream ending without it is
+  `Protocol` ("truncated stream"). Blank lines ignored; lines
+  without a colon ignored; `event:`/`id:`/`retry:` lines
+  ignored (forward-compat).
+- Incremental parser owns a byte buffer; unit tests feed it
+  split at every boundary (deterministic segmentation proof —
+  no sleeps anywhere).
+
+## Cancellation
+
+`CancelFlag` (`Arc<AtomicBool>`, `Clone`): callback (or another
+thread) sets it; the read loop checks after every chunk
+delivery and after every read → `ProviderError::Cancelled`.
+Socket drop closes the connection so a blocked mock reader
+sees EOF promptly. Cancel wins over finish: a flag set before
+`[DONE]` is consumed reports `Cancelled` even if the tail is
+already buffered.
+
+## Redaction
+
+`ProviderConfig` has a manual `Debug` impl printing
+`api_key: "<redacted>"`; the key touches only the
+`Authorization: Bearer …` header bytes built at send time.
+Test asserts `format!("{:?}", config)` never contains the key.
+`Clone` is derived (it copies the key in memory but prints
+nothing); `Display` is not implemented
+(deliberately — no accidental logging surface).
+
+## Error taxonomy
+
+- `Transport(String)`: refused/connect/IO, token-safe head.
+- `Timeout`: connect/send/idle deadline exceeded.
+- `Status { code: u16, head: String }`: non-2xx with bounded
+  body head (covers 401/429/5xx + mocks).
+- `Protocol(String)`: bad status line, bad headers, bad JSON,
+  unknown finish reason, clean `[DONE]` without a finish reason,
+  oversize line/body. Truncation (EOF without the terminal
+  marker) is `Transport` since EVE-53 — retryable, never a
+  framing verdict.
+- `Cancelled`: cancel flag observed. Never retried by the
+  adapter; the caller decides.

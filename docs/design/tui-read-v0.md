@@ -1,0 +1,84 @@
+# TUI read path v0 (`eve-tui`, EVE-34)
+
+Readable sessions: bounded markdown, windowed transcript, keyboard/mouse
+navigation, copy-friendly export, explicit permission/error states. Pixels
+only — no journal, lock, quota, provider, or dispatch state, per
+`tui-chat-v0.md`. Headless parity is projection parity: the same event
+stream projected into `ChatView` must carry the same facts, in order, as
+the headless `TranscriptReducer` consumes — asserted, not folklore.
+
+## Markdown subset (assistant lines only)
+
+Single pass, O(chars), no nesting, no allocation beyond the cleaned
+string plus style runs. Markers inside `` `code` `` are literal; an
+unclosed marker renders literally (never swallows the line). `_` is
+always literal (snake_case stays intact); only `*` italicizes.
+
+| Syntax | Renders as |
+|---|---|
+| `# text`, `## text` (line start) | bold heading line, markers stripped |
+| `**bold**` | bold run |
+| `*italic*` | italic run |
+| `` `code` `` | code run (distinct color), contents literal |
+| ` ``` ` fence lines | fence markers hidden; fenced rows literal |
+| `- item` (line start) | bullet row, marker kept |
+| `> quote` (line start) | dimmed prefix run |
+
+Bounds: fences pair **within one `ChatLine`** — an unclosed fence is
+literal text, so windowed rendering never needs cross-line fence state.
+User/system lines render plain (never interpreted).
+
+## Windowed transcript (never materializes)
+
+`render` must not build styled rows for the whole transcript. A
+width-keyed wrap-count cache (`Vec<u32>` per line + total, interior
+mutable, reconciled in `render`) locates the visible window with integer
+math; only intersecting lines are wrapped into styled rows and the loop
+breaks once the viewport is full. Allocation per frame is O(viewport),
+never O(transcript). `transcript_rows(width)` exposes the cached total
+for gates. Lines are append-only, so the cache only ever extends —
+except on width change, which rebuilds once per resize.
+
+## Navigation (pure event mapping, no I/O)
+
+`handle_event(&Event, view_height) -> bool` maps input to view actions
+and reports whether a redraw is needed:
+
+- `Up` / `k` → 1 row up; `Down` / `j` → 1 row down
+- `PageUp` / `PageDown` → `view_height` rows
+- `Home` / `g` → top (`scroll_up(u16::MAX)`); `End` / `G` → re-stick
+- Mouse wheel up/down → 3 rows; all else → no-op (`false`)
+- Any `push_*` / `append_chunk` / `apply_event` re-sticks (unchanged)
+
+The production guard enables mouse capture alongside raw mode and
+releases it in teardown (best-effort, idempotent).
+
+## Copy-friendly export
+
+`copy_text()` returns the whole transcript as plain `tag + raw source
+text` lines (markdown source, never styles or borders), then a `tools:`
+section of `name status` rows, then any banner/permission line. What the
+operator copies is what the model said — no wrap artifacts, no ANSI.
+
+## Permission and error states
+
+Errors and cancels keep their banner line (`error: …`, `cancelled …`).
+Tool permission is a distinct owned region above the banner:
+
+```text
+y allow / n deny: allow shell "rm -rf /tmp/x"?
+```
+
+The hint leads so narrow widths clip detail, never the actionable
+words. `show_permission(tool, detail)` / `clear_permission()`; only one prompt
+at a time (a second replaces the first — the driver serializes
+approvals). Priority under pressure: input > permission > banner >
+tools > transcript.
+
+## Gates (no TTY anywhere)
+
+Long-transcript render (tens of thousands of lines: latest pinned,
+scrolled window exact, top reachable), resize matrix incl. degenerate,
+Unicode widths/cursor, headless projection parity (same events → same
+ordered facts in `copy_text`), guard restoration, `clippy`/`fmt`, and
+repeated default-parallel runs.

@@ -1,0 +1,651 @@
+//! `eve-install` lifecycle against local fixtures only: no network,
+//! no registry, no ambient script execution. Every install source is
+//! an explicitly requested local path (or a local-path git remote
+//! standing in for the operator-named URL). Repo-local `-c`
+//! identity flags only; `--global` never appears.
+
+use eve_core::lock::SessionLock;
+use eve_install::{
+    DisableOutcome, EnableOutcome, InstallError, InstallOpts, InstallOutcome, Installer,
+    RemoveOutcome,
+};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes every test in this binary. Rationale: the install
+/// lock is an `flock` advisory lock, and `flock` locks live on the
+/// open file description — a sibling thread's `fork` (git clone,
+/// build script) inherits the holder's fd, so the holder's `close`
+/// does not release the lock until the child `exec`s. Parallel
+/// tests therefore see phantom `Locked` errors on their own
+/// private dirs. Production never forks while holding the install
+/// lock (git fetch runs pre-lock, builds run unlocked), so the
+/// suite — not the product — is where serialization belongs.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn workspace(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-install-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Writes `files` plus a matching `eve-plugin.json` into a fresh
+/// absolute source dir. `build` is an optional shell script: fresh
+/// source manifests carry no stored hash and no approval.
+fn make_source(
+    root: &Path,
+    name: &str,
+    version: &str,
+    files: &[(&str, &str)],
+    build: Option<&str>,
+) -> PathBuf {
+    let dir = root.join(format!("src-{name}-{version}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut entries = String::new();
+    for (index, (rel, body)) in files.iter().enumerate() {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body.as_bytes()).unwrap();
+        if index > 0 {
+            entries.push(',');
+        }
+        entries.push_str(&format!(
+            "{{\"path\":{},\"sha256\":\"{}\"}}",
+            esc(rel),
+            sha256_hex(body.as_bytes())
+        ));
+    }
+    let manifest = if let Some(script) = build {
+        format!(
+            "{{\"name\":{},\"version\":{},\"entry\":{},\"files\":[{entries}],\"build\":{{\"script\":{}}}}}",
+            esc(name),
+            esc(version),
+            esc(files[0].0),
+            esc(script)
+        )
+    } else {
+        format!(
+            "{{\"name\":{},\"version\":{},\"entry\":{},\"files\":[{entries}]}}",
+            esc(name),
+            esc(version),
+            esc(files[0].0)
+        )
+    };
+    std::fs::write(dir.join("eve-plugin.json"), manifest.as_bytes()).unwrap();
+    dir
+}
+
+fn opts(replace: bool) -> InstallOpts {
+    InstallOpts {
+        replace,
+        fail_after_files: None,
+    }
+}
+
+fn open(dir: &Path) -> Installer {
+    let (installer, report) = Installer::open(dir).expect("open works");
+    assert!(report.discarded_staging.is_empty());
+    assert!(report.restored_from_backup.is_empty());
+    assert!(report.dropped_backup.is_empty());
+    installer
+}
+
+/// Test-harness PATH lookup (the installer itself takes an
+/// absolute git binary and never searches).
+fn git_binary() -> PathBuf {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("git binary not on PATH");
+}
+
+fn git_fixture(git: &Path, repo: &Path, args: &[&str]) -> String {
+    let mut full = vec![
+        "-c",
+        "user.name=eve-test",
+        "-c",
+        "user.email=eve-test@example.com",
+    ];
+    full.extend_from_slice(args);
+    let out = std::process::Command::new(git)
+        .args(&full)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("fixture git runs");
+    assert!(
+        out.status.success(),
+        "fixture {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Commits a plugin source tree into a fixture repo; returns the
+/// repo path and the pinned full commit hash.
+fn init_plugin_repo(
+    git: &Path,
+    root: &Path,
+    name: &str,
+    version: &str,
+    files: &[(&str, &str)],
+) -> (PathBuf, String) {
+    let repo = root.join(format!("repo-{name}"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git_fixture(git, &repo, &["init", "-b", "main", "-q"]);
+    let source = make_source(root, name, version, files, None);
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        let dest = repo.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), &dest).unwrap();
+        }
+    }
+    git_fixture(git, &repo, &["add", "-A"]);
+    git_fixture(git, &repo, &["commit", "-qm", "plugin"]);
+    let head = git_fixture(git, &repo, &["rev-parse", "HEAD"]);
+    assert_eq!(head.len(), 40);
+    (repo, head)
+}
+
+fn copy_dir(src: &Path, dest: &Path) {
+    std::fs::create_dir_all(dest).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dest.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn local_install_enable_disable_status_list() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("lifecycle");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_source(&root, "alpha", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+
+    assert_eq!(
+        installer.install_local("alpha", &source, &opts(false)),
+        Ok(InstallOutcome::Installed {
+            version: "0.1.0".to_string()
+        })
+    );
+    // Reinstalling identical content is idempotent.
+    assert_eq!(
+        installer.install_local("alpha", &source, &opts(false)),
+        Ok(InstallOutcome::AlreadyCurrent {
+            version: "0.1.0".to_string()
+        })
+    );
+
+    let status = installer.status("alpha").unwrap();
+    assert_eq!(status.version, "0.1.0");
+    assert!(!status.enabled);
+    assert!(!status.build_pending);
+
+    assert_eq!(installer.enable("alpha"), Ok(EnableOutcome::Enabled));
+    assert_eq!(installer.enable("alpha"), Ok(EnableOutcome::Already));
+    assert!(installer.status("alpha").unwrap().enabled);
+
+    let listed = installer.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "alpha");
+
+    assert_eq!(installer.disable("alpha"), Ok(DisableOutcome::Disabled));
+    assert_eq!(installer.disable("alpha"), Ok(DisableOutcome::Already));
+    assert!(!installer.status("alpha").unwrap().enabled);
+
+    assert!(matches!(
+        installer.enable("ghost"),
+        Err(InstallError::UnknownPlugin { .. })
+    ));
+    assert!(matches!(
+        installer.disable("ghost"),
+        Err(InstallError::UnknownPlugin { .. })
+    ));
+    assert!(matches!(
+        installer.status("ghost"),
+        Err(InstallError::UnknownPlugin { .. })
+    ));
+}
+
+#[test]
+fn conflict_requires_explicit_replace() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("conflict");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let v1 = make_source(&root, "beta", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+    let v2 = make_source(&root, "beta", "0.2.0", &[("bin/tool", "tool v2\n")], None);
+
+    installer.install_local("beta", &v1, &opts(false)).unwrap();
+    let err = installer
+        .install_local("beta", &v2, &opts(false))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::Conflict { ref name, .. } if name == "beta"),
+        "unexpected: {err:?}"
+    );
+    // Failed swap leaves the old tree byte-identical.
+    assert_eq!(
+        std::fs::read(plugins.join("beta/bin/tool")).unwrap(),
+        b"tool v1\n"
+    );
+
+    assert_eq!(
+        installer.install_local("beta", &v2, &opts(true)),
+        Ok(InstallOutcome::Replaced {
+            old_version: "0.1.0".to_string(),
+            version: "0.2.0".to_string(),
+        })
+    );
+    assert_eq!(
+        std::fs::read(plugins.join("beta/bin/tool")).unwrap(),
+        b"tool v2\n"
+    );
+}
+
+#[test]
+fn checksum_mismatch_aborts_and_keeps_old_tree() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("checksum");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let v1 = make_source(&root, "gamma", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+    installer.install_local("gamma", &v1, &opts(false)).unwrap();
+
+    // Corrupt the source after the manifest was written: the
+    // staged copy must fail verification, never commit.
+    let v2 = make_source(&root, "gamma", "0.2.0", &[("bin/tool", "tool v2\n")], None);
+    std::fs::write(v2.join("bin/tool"), "tampered\n").unwrap();
+    let err = installer
+        .install_local("gamma", &v2, &opts(true))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::ChecksumMismatch { ref name, ref path }
+            if name == "gamma" && path == "bin/tool"),
+        "unexpected: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(plugins.join("gamma/bin/tool")).unwrap(),
+        b"tool v1\n"
+    );
+    assert_eq!(installer.status("gamma").unwrap().version, "0.1.0");
+    assert!(!plugins.join(".staging/gamma").exists());
+}
+
+#[test]
+fn interrupted_install_resolves_to_old_tree() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("interrupted");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let v1 = make_source(
+        &root,
+        "delta",
+        "0.1.0",
+        &[("bin/tool", "tool v1\n"), ("lib/help.txt", "help\n")],
+        None,
+    );
+    installer.install_local("delta", &v1, &opts(false)).unwrap();
+
+    let v2 = make_source(
+        &root,
+        "delta",
+        "0.2.0",
+        &[("bin/tool", "tool v2\n"), ("lib/help.txt", "help v2\n")],
+        None,
+    );
+    let err = installer
+        .install_local(
+            "delta",
+            &v2,
+            &InstallOpts {
+                replace: true,
+                fail_after_files: Some(0),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io(_)), "unexpected: {err:?}");
+    // The previous tree is untouched and still enabled-able.
+    assert_eq!(
+        std::fs::read(plugins.join("delta/bin/tool")).unwrap(),
+        b"tool v1\n"
+    );
+    assert_eq!(installer.status("delta").unwrap().version, "0.1.0");
+    // The failed attempt cleaned its own staging; reopen is quiet.
+    let (mut reopened, report) = Installer::open(&plugins).unwrap();
+    assert!(report.discarded_staging.is_empty());
+    assert!(report.restored_from_backup.is_empty());
+    // Retry after the interruption commits cleanly.
+    assert_eq!(
+        reopened.install_local("delta", &v2, &opts(true)),
+        Ok(InstallOutcome::Replaced {
+            old_version: "0.1.0".to_string(),
+            version: "0.2.0".to_string(),
+        })
+    );
+}
+
+#[test]
+fn recovery_sweep_reports_every_leftover() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("recovery");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let v1 = make_source(&root, "eps", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+    installer.install_local("eps", &v1, &opts(false)).unwrap();
+    drop(installer);
+
+    // Orphan intent-marked staging (crashed before commit).
+    let orphan = plugins.join(".staging/eps.99999");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("install.intent"), "{}").unwrap();
+    // Stale fetch scratch without intent (killed during clone).
+    let stale_fetch = plugins.join(".staging/.gitfetch-eps.99998");
+    std::fs::create_dir_all(&stale_fetch).unwrap();
+    // Committed-but-unswept backup beside a valid current.
+    copy_dir(&plugins.join("eps"), &plugins.join(".backup/eps"));
+
+    let (_, report) = Installer::open(&plugins).unwrap();
+    assert!(report.discarded_staging.contains(&"eps.99999".to_string()));
+    assert!(report
+        .discarded_staging
+        .contains(&".gitfetch-eps.99998".to_string()));
+    assert_eq!(report.dropped_backup, vec!["eps".to_string()]);
+    assert!(report.restored_from_backup.is_empty());
+
+    // Crash between the commit renames: backup holds the old tree,
+    // current is gone. Reopen must restore it (reported).
+    let v2 = make_source(&root, "eps", "0.2.0", &[("bin/tool", "tool v2\n")], None);
+    let mut installer = open(&plugins);
+    installer.install_local("eps", &v2, &opts(true)).unwrap();
+    drop(installer);
+    std::fs::rename(plugins.join("eps"), plugins.join(".backup/eps")).unwrap();
+    let (reopened, report) = Installer::open(&plugins).unwrap();
+    assert_eq!(report.restored_from_backup, vec!["eps".to_string()]);
+    assert_eq!(reopened.status("eps").unwrap().version, "0.2.0");
+}
+
+#[test]
+fn idempotent_remove_disables_first() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("remove");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+
+    assert_eq!(installer.remove("zeta"), Ok(RemoveOutcome::Absent));
+    // Convergent: a stray enabled entry for an absent plugin
+    // scrubs clean and still reports Absent.
+    assert_eq!(installer.remove("zeta"), Ok(RemoveOutcome::Absent));
+
+    let source = make_source(&root, "zeta", "0.1.0", &[("bin/tool", "tool\n")], None);
+    installer
+        .install_local("zeta", &source, &opts(false))
+        .unwrap();
+    installer.enable("zeta").unwrap();
+    assert_eq!(installer.remove("zeta"), Ok(RemoveOutcome::Removed));
+    assert!(!plugins.join("zeta").exists());
+    assert!(matches!(
+        installer.status("zeta"),
+        Err(InstallError::UnknownPlugin { .. })
+    ));
+    assert!(installer.list().is_empty());
+    assert_eq!(installer.remove("zeta"), Ok(RemoveOutcome::Absent));
+}
+
+#[test]
+fn build_script_needs_explicit_approval() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("approval");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_source(
+        &root,
+        "eta",
+        "0.1.0",
+        &[("bin/tool", "tool\n")],
+        Some("touch build.marker"),
+    );
+    installer
+        .install_local("eta", &source, &opts(false))
+        .unwrap();
+
+    // Declared but unapproved: installed yet inert.
+    assert!(installer.status("eta").unwrap().build_pending);
+    let err = installer.enable("eta").unwrap_err();
+    assert!(
+        matches!(err, InstallError::BuildPending { ref name } if name == "eta"),
+        "unexpected: {err:?}"
+    );
+    assert!(!plugins.join("eta/build.marker").exists());
+
+    installer.approve_build("eta").unwrap();
+    assert!(plugins.join("eta/build.marker").exists());
+    assert!(!installer.status("eta").unwrap().build_pending);
+    assert_eq!(installer.enable("eta"), Ok(EnableOutcome::Enabled));
+    // Approval survives reopen.
+    let (mut reopened, _) = Installer::open(&plugins).unwrap();
+    assert!(!reopened.status("eta").unwrap().build_pending);
+    // Second approval is a no-op success.
+    reopened.approve_build("eta").unwrap();
+
+    // Tampering with the installed script voids the approval:
+    // the stored hash no longer matches, so re-approval is
+    // refused until re-install.
+    let manifest_path = plugins.join("eta/eve-plugin.json");
+    let raw = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(raw.contains("touch build.marker"));
+    std::fs::write(
+        &manifest_path,
+        raw.replacen("touch build.marker", "touch build.marker2", 1),
+    )
+    .unwrap();
+    let err = reopened.approve_build("eta").unwrap_err();
+    assert!(
+        matches!(err, InstallError::BuildDenied { ref name } if name == "eta"),
+        "unexpected: {err:?}"
+    );
+}
+
+#[test]
+fn ambient_lifecycle_scripts_never_run() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("ambient");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    // Decoy lifecycle names ride along as inert hashed data.
+    // Each would drop a marker if anything ever executed it.
+    let source = make_source(
+        &root,
+        "theta",
+        "0.1.0",
+        &[
+            ("bin/tool", "tool\n"),
+            ("postinstall.sh", "#!/bin/sh\ntouch PWNED_POSTINSTALL\n"),
+            (".hooks/run.sh", "#!/bin/sh\ntouch PWNED_HOOK\n"),
+        ],
+        None,
+    );
+    installer
+        .install_local("theta", &source, &opts(false))
+        .unwrap();
+    installer.enable("theta").unwrap();
+
+    let installed = plugins.join("theta");
+    assert!(installed.join("postinstall.sh").is_file());
+    assert!(installed.join(".hooks/run.sh").is_file());
+    assert!(!installed.join("PWNED_POSTINSTALL").exists());
+    assert!(!installed.join("PWNED_HOOK").exists());
+    assert!(!installed.join("bin/PWNED_POSTINSTALL").exists());
+}
+
+#[test]
+fn git_source_installs_at_pinned_commit() {
+    let _serial = SERIAL.lock().unwrap();
+    let git = git_binary();
+    let root = workspace("gitsource");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let (repo, head) = init_plugin_repo(
+        &git,
+        &root,
+        "iota",
+        "0.3.0",
+        &[("bin/tool", "tool from git\n")],
+    );
+
+    assert_eq!(
+        installer.install_git("iota", &repo.to_string_lossy(), &head, &git, &opts(false)),
+        Ok(InstallOutcome::Installed {
+            version: "0.3.0".to_string()
+        })
+    );
+    assert_eq!(
+        std::fs::read(plugins.join("iota/bin/tool")).unwrap(),
+        b"tool from git\n"
+    );
+    // The clone scratch never enters the install tree.
+    assert!(!plugins.join("iota/.git").exists());
+    assert_eq!(installer.enable("iota"), Ok(EnableOutcome::Enabled));
+
+    // A branch name is not a pin.
+    let err = installer
+        .install_git("iota", &repo.to_string_lossy(), "main", &git, &opts(true))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::Git { .. }),
+        "unexpected: {err:?}"
+    );
+    // A well-formed but unknown object name fails at checkout.
+    let err = installer
+        .install_git(
+            "iota",
+            &repo.to_string_lossy(),
+            &"0".repeat(40),
+            &git,
+            &opts(true),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::Git { .. }),
+        "unexpected: {err:?}"
+    );
+}
+
+#[test]
+fn lock_contention_fails_fast() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("lock");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_source(&root, "kappa", "0.1.0", &[("bin/tool", "tool\n")], None);
+
+    let _held = SessionLock::acquire(plugins.join(".install.lock")).expect("test holds lock");
+    let err = installer
+        .install_local("kappa", &source, &opts(false))
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::Locked { .. }),
+        "unexpected: {err:?}"
+    );
+    drop(_held);
+
+    assert_eq!(
+        installer.install_local("kappa", &source, &opts(false)),
+        Ok(InstallOutcome::Installed {
+            version: "0.1.0".to_string()
+        })
+    );
+}
+
+/// Manifest schema labels: absent (v0) and `1` (v1) install with the
+/// same shape; any other label is refused explicitly, never guessed
+/// (see `docs/design/compat-matrix-v0.md`).
+#[test]
+fn manifest_version_matrix() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("manifest-version");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    for (label, raw, accepted) in [
+        ("v0-absent", None, true),
+        ("v1-explicit", Some("1"), true),
+        ("v2-future", Some("2"), false),
+        ("v0-string", Some("\"1\""), false),
+    ] {
+        let name = format!("mv-{label}");
+        let source = make_source(&root, &name, "0.1.0", &[("bin/tool", "tool\n")], None);
+        if let Some(n) = raw {
+            let path = source.join("eve-plugin.json");
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                &path,
+                text.replacen("{", &format!("{{\"manifest_version\":{n},"), 1),
+            )
+            .unwrap();
+        }
+        let outcome = installer.install_local(&name, &source, &opts(false));
+        if accepted {
+            assert_eq!(
+                outcome,
+                Ok(InstallOutcome::Installed {
+                    version: "0.1.0".to_string()
+                }),
+                "label {label:?} installs"
+            );
+        } else {
+            let err = outcome.unwrap_err();
+            assert!(
+                matches!(err, InstallError::Manifest { ref reason, .. } if reason.contains("manifest_version")),
+                "label {label:?} refused explicitly: {err:?}"
+            );
+        }
+    }
+}

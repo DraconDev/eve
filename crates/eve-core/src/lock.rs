@@ -1,0 +1,237 @@
+//! Kernel advisory locking on a persistent companion inode. Never unlink,
+//! rename, or replace the lock file: doing so creates split-brain locks.
+//! PID/boot/heartbeat are diagnostics only; only the kernel grants ownership.
+//! Trusted local paths and cooperating writers are required.
+use fs2::FileExt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const RECORD_LEN: usize = 36;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockOwner {
+    pub pid: u32,
+    pub boot_id: u64,
+    pub heartbeat_nanos: u64,
+    pub owner_hint: u64,
+}
+#[derive(Debug)]
+pub enum LockError {
+    /// Metadata is best-effort only while another process holds the mutex.
+    Held(Option<LockOwner>),
+    Corrupt(Vec<u8>),
+    Io(io::Error),
+    Poisoned,
+}
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(owner) => write!(f, "session kernel lock held: {owner:?}"),
+            Self::Corrupt(_) => f.write_str("corrupt owner record; manual reconciliation required"),
+            Self::Io(e) => write!(f, "session lock I/O: {e}"),
+            Self::Poisoned => f.write_str("session lock metadata writer poisoned"),
+        }
+    }
+}
+impl std::error::Error for LockError {}
+impl From<io::Error> for LockError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+fn owner_bytes(owner: &LockOwner) -> [u8; RECORD_LEN] {
+    let mut bytes = [0; RECORD_LEN];
+    bytes[..4].copy_from_slice(&owner.pid.to_le_bytes());
+    bytes[4..12].copy_from_slice(&owner.boot_id.to_le_bytes());
+    bytes[12..20].copy_from_slice(&owner.heartbeat_nanos.to_le_bytes());
+    bytes[20..28].copy_from_slice(&owner.owner_hint.to_le_bytes());
+    bytes[28..].copy_from_slice(b"EVELOCK\x01");
+    bytes
+}
+fn read_owner(file: &mut File) -> Result<Option<LockOwner>, LockError> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    // Bound even corrupt/malicious metadata; never read an arbitrary file whole.
+    file.take((RECORD_LEN + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() != RECORD_LEN || &bytes[28..] != b"EVELOCK\x01" {
+        return Err(LockError::Corrupt(bytes));
+    }
+    Ok(Some(LockOwner {
+        pid: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
+        boot_id: u64::from_le_bytes(bytes[4..12].try_into().expect("eight bytes")),
+        heartbeat_nanos: u64::from_le_bytes(bytes[12..20].try_into().expect("eight bytes")),
+        owner_hint: u64::from_le_bytes(bytes[20..28].try_into().expect("eight bytes")),
+    }))
+}
+fn boot_fingerprint() -> u64 {
+    std::fs::read("/proc/sys/kernel/random/boot_id").map_or(0, |bytes| {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+        })
+    })
+}
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?
+    .sync_all()
+}
+fn write_owner(file: &mut File, owner: &LockOwner) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&owner_bytes(owner))?;
+    file.set_len(RECORD_LEN as u64)?;
+    file.flush()?;
+    file.sync_all()
+}
+/// Closing the owned descriptor releases the kernel lock, including on crash.
+/// The persistent inode and diagnostic record remain; no Drop unlink race.
+#[derive(Debug)]
+pub struct SessionLock {
+    file: File,
+    owner: LockOwner,
+    replaced: Option<LockOwner>,
+    poisoned: bool,
+}
+impl SessionLock {
+    pub fn acquire(path: PathBuf) -> Result<Self, LockError> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(LockError::Held(read_owner(&mut file).ok().flatten()));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        // Even a dead PID never authorizes takeover of a held kernel lock.
+        // Conversely stale same-boot metadata cannot prevent crash recovery.
+        let replaced = read_owner(&mut file)?;
+        let owner = LockOwner {
+            pid: std::process::id(),
+            boot_id: boot_fingerprint(),
+            heartbeat_nanos: 0,
+            owner_hint: u64::from(std::process::id()),
+        };
+        write_owner(&mut file, &owner)?;
+        sync_parent(&path)?;
+        Ok(Self {
+            file,
+            owner,
+            replaced,
+            poisoned: false,
+        })
+    }
+    pub fn owner(&self) -> &LockOwner {
+        &self.owner
+    }
+    pub fn replaced_owner(&self) -> Option<&LockOwner> {
+        self.replaced.as_ref()
+    }
+    /// Explicit renewal operation, driven by the host clock; no sleeping
+    /// thread and no timeout grants ownership. Failure keeps the lock held.
+    pub fn renew(&mut self, heartbeat_nanos: u64) -> Result<(), LockError> {
+        if self.poisoned {
+            return Err(LockError::Poisoned);
+        }
+        self.poisoned = true;
+        let mut owner = self.owner.clone();
+        owner.heartbeat_nanos = heartbeat_nanos;
+        write_owner(&mut self.file, &owner)?;
+        self.owner = owner;
+        self.poisoned = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("eve09-kernel-lock-{}-{tag}", std::process::id()))
+    }
+    #[test]
+    fn second_writer_refused_and_heartbeat_round_trips_exactly() {
+        let path = path("heartbeat");
+        let mut guard = SessionLock::acquire(path.clone()).unwrap();
+        guard.renew(0x0102_0304_0506_0708).unwrap();
+        match SessionLock::acquire(path.clone()) {
+            Err(LockError::Held(Some(owner))) => assert_eq!(&owner, guard.owner()),
+            other => panic!("expected held: {other:?}"),
+        }
+        drop(guard);
+        assert!(path.exists());
+        let guard = SessionLock::acquire(path.clone()).unwrap();
+        assert_eq!(
+            guard.replaced_owner().unwrap().heartbeat_nanos,
+            0x0102_0304_0506_0708
+        );
+        drop(guard);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn stale_identity_never_overrides_live_kernel_lock() {
+        let path = path("stale");
+        let guard = SessionLock::acquire(path.clone()).unwrap();
+        let stale = LockOwner {
+            pid: u32::MAX,
+            boot_id: 0,
+            heartbeat_nanos: 0,
+            owner_hint: u64::MAX,
+        };
+        let mut fixture = OpenOptions::new().write(true).open(&path).unwrap();
+        write_owner(&mut fixture, &stale).unwrap();
+        assert!(matches!(
+            SessionLock::acquire(path.clone()),
+            Err(LockError::Held(_))
+        ));
+        drop(guard);
+        let successor = SessionLock::acquire(path.clone()).unwrap();
+        assert_eq!(successor.replaced_owner(), Some(&stale));
+        drop(successor);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn corrupt_metadata_is_bounded_and_preserved() {
+        let path = path("corrupt");
+        std::fs::write(&path, [7; 1000]).unwrap();
+        match SessionLock::acquire(path.clone()) {
+            Err(LockError::Corrupt(bytes)) => assert_eq!(bytes.len(), RECORD_LEN + 1),
+            other => panic!("expected corrupt: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), [7; 1000]);
+        std::fs::remove_file(path).unwrap();
+    }
+    // Child exits without running destructors; OS descriptor release is the
+    // only mechanism that can make the parent's subsequent acquisition work.
+    #[test]
+    fn crash_child() {
+        let Some(path) = std::env::var_os("EVE09_LOCK_CRASH_FIXTURE") else {
+            return;
+        };
+        let _guard = SessionLock::acquire(PathBuf::from(path)).unwrap();
+        std::process::exit(0);
+    }
+    #[test]
+    fn process_exit_releases_lock_without_unlink_or_pid_guessing() {
+        let path = path("process-crash");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lock::tests::crash_child"])
+            .env("EVE09_LOCK_CRASH_FIXTURE", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let guard = SessionLock::acquire(path.clone()).unwrap();
+        assert_ne!(guard.replaced_owner().unwrap().pid, std::process::id());
+        drop(guard);
+        std::fs::remove_file(path).unwrap();
+    }
+}

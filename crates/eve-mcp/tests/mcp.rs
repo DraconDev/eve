@@ -1,0 +1,707 @@
+//! `eve-mcp` integration tests: stdio fixture servers plus
+//! in-process HTTP servers. Explicit ops, no sleeps for
+//! synchronization (the only delays are client deadlines and one
+//! bounded slow-server scenario); parallel-safe temp receipts.
+
+use eve_core::ids::PluginId;
+use eve_mcp::{
+    contribution, descriptor, mapped_name, McpClient, McpConfig, McpError, McpTool, ServerCaps,
+};
+use eve_plugin_api::approval::{ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog};
+use eve_plugin_api::registry::{Disposable, Registry};
+use eve_provider::JVal;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable path");
+    let bin = exe
+        .parent()
+        .expect("deps dir")
+        .parent()
+        .expect("profile dir")
+        .join(name);
+    assert!(bin.is_file(), "sibling binary built: {}", bin.display());
+    bin
+}
+
+fn quick() -> McpConfig {
+    McpConfig {
+        handshake_deadline: Duration::from_secs(5),
+        op_deadline: Duration::from_secs(5),
+    }
+}
+
+fn spawn_fixture(mode: &str, receipt: Option<&std::path::Path>) -> McpClient {
+    let bin = sibling_bin("fixture-mcp");
+    let bin_str = bin.to_str().expect("utf8 fixture path");
+    let receipt_str;
+    let args: Vec<&str> = match receipt {
+        Some(path) => {
+            receipt_str = path.to_str().expect("utf8 receipt path").to_string();
+            vec![mode, "--receipt", &receipt_str]
+        }
+        None => vec![mode],
+    };
+    // borrow dance: keep owned strings alive
+    let mode_owned = mode.to_string();
+    let _ = &mode_owned;
+    McpClient::spawn_stdio("fx", bin_str, &args, quick()).expect("fixture spawns")
+}
+
+fn temp_receipt(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!("eve-mcp-{tag}-{}-{nanos}", std::process::id()))
+}
+
+fn receipt_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn stdio_negotiate_lists_maps() {
+    let mut client = spawn_fixture("good", None);
+    let caps = client.negotiate().expect("handshake");
+    assert_eq!(
+        caps,
+        ServerCaps {
+            tools: true,
+            resources: true,
+            prompts: true,
+        }
+    );
+    let tools = client.list_tools().expect("tools/list");
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["echo", "fail", "slow"]);
+
+    let echo = tools.iter().find(|t| t.name == "echo").unwrap();
+    assert_eq!(mapped_name("fx", &echo.name), "mcp/fx/echo");
+    let desc = descriptor("fx", echo);
+    assert_eq!(desc.name, "mcp/fx/echo");
+    let required: Vec<(&str, _)> = desc
+        .params
+        .required
+        .iter()
+        .map(|f| (f.name.as_str(), f.kind))
+        .collect();
+    assert!(
+        required
+            .iter()
+            .any(|(n, k)| *n == "text" && *k == eve_plugin_api::approval::ParamKind::String),
+        "{required:?}"
+    );
+    assert!(
+        desc.params
+            .optional
+            .iter()
+            .any(|f| f.name == "count" && f.kind == eve_plugin_api::approval::ParamKind::Integer),
+        "optional={:?}",
+        desc.params.optional
+    );
+    let contrib = contribution("fx", echo);
+    assert_eq!(contrib.name, "mcp/fx/echo");
+
+    let resources = client.list_resources().expect("resources/list");
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].uri, "mcp://fixture/note");
+    let prompts = client.list_prompts().expect("prompts/list");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].name, "greet");
+    client.shutdown();
+}
+
+#[test]
+fn stdio_call_execute_and_server_error() {
+    let mut client = spawn_fixture("good", None);
+    client.negotiate().expect("handshake");
+    client.list_tools().expect("list");
+    let out = client
+        .call_tool("echo", "{\"text\":\"hi\"}")
+        .expect("echo answers");
+    assert_eq!(out, b"hi");
+    // Host path: mapped name, verified against this client.
+    let out = client
+        .execute("mcp/fx/echo", "{\"text\":\"yo\"}")
+        .expect("mapped execute");
+    assert_eq!(out, b"yo");
+    // Wrong server prefix never dispatches.
+    let error = client.execute("mcp/other/echo", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // Malformed mapped name never dispatches.
+    let error = client.execute("mcp/fx/", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // Non-object args never dispatch.
+    let error = client.call_tool("echo", "[1]").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // Server errors surface code + head.
+    let error = client.call_tool("fail", "{}").unwrap_err();
+    assert_eq!(
+        error,
+        McpError::Server {
+            code: -32000,
+            message: "boom".to_string(),
+        },
+        "{error}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn stdio_resource_and_prompt_reads() {
+    let mut client = spawn_fixture("good", None);
+    client.negotiate().expect("handshake");
+    let body = client
+        .read_resource("mcp://fixture/note")
+        .expect("resource read");
+    assert_eq!(body, b"resource-body");
+    let rendered = client.get_prompt("greet", "{}").expect("prompt get");
+    assert!(rendered.windows(5).any(|w| w == b"hello"), "{rendered:?}");
+    client.shutdown();
+}
+
+#[derive(Debug)]
+struct NullDisposable;
+impl Disposable for NullDisposable {
+    fn describe(&self) -> String {
+        "test null".to_string()
+    }
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Denial is Eve-side: a `Deny` rule on the mapped name refuses at
+/// the gate and the fixture's receipt file proves the server was
+/// never contacted.
+#[test]
+fn denial_is_eve_side_and_contacts_nothing() {
+    let receipt = temp_receipt("deny");
+    let mut client = spawn_fixture("good", Some(&receipt));
+    client.negotiate().expect("handshake");
+    let tools = client.list_tools().expect("list");
+    let echo = tools.iter().find(|t| t.name == "echo").unwrap();
+
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(
+            PluginId::new("p-mcp").unwrap(),
+            vec![contribution("fx", echo)],
+        )
+        .expect("stage mapped tool");
+    registry
+        .activate(
+            staged,
+            vec![
+                Box::new(|| Ok(Box::new(NullDisposable) as Box<dyn Disposable>))
+                    as Box<dyn FnOnce() -> Result<Box<dyn Disposable>, String>>,
+            ],
+        )
+        .expect("activate");
+    let catalog =
+        ToolCatalog::build(&registry, vec![descriptor("fx", echo)]).expect("catalog builds");
+    let policy = ApprovalPolicy::new(PolicyRule::Allow)
+        .with_rule("mcp/fx/echo".to_string(), PolicyRule::Deny);
+    let mut gate = ApprovalGate::headless(catalog, policy);
+    let denied = gate.check("mcp/fx/echo", b"{\"text\":\"hi\"}");
+    assert!(denied.is_err(), "deny rule refuses before dispatch");
+
+    // The server saw initialize + tools/list, but no tools/call.
+    let lines = receipt_lines(&receipt);
+    assert!(
+        lines.iter().all(|line| !line.starts_with("call ")),
+        "denied tool never reached the server: {lines:?}"
+    );
+    std::fs::remove_file(&receipt).ok();
+    client.shutdown();
+}
+
+#[test]
+fn stdio_rejects_wrong_version() {
+    let mut client = spawn_fixture("bad-version", None);
+    let error = client.negotiate().unwrap_err();
+    match error {
+        McpError::Negotiate(detail) => {
+            assert!(detail.contains("1999-01-01"), "{detail}");
+            assert!(detail.contains("2025-03-26"), "{detail}");
+        }
+        other => panic!("expected Negotiate, got {other}"),
+    }
+}
+
+#[test]
+fn stdio_timeout_settles_unknown_and_never_replays() {
+    let receipt = temp_receipt("slow");
+    let bin = sibling_bin("fixture-mcp");
+    let mut client = McpClient::spawn_stdio(
+        "fx",
+        bin.to_str().unwrap(),
+        &["slow", "--receipt", receipt.to_str().unwrap()],
+        McpConfig {
+            handshake_deadline: Duration::from_secs(5),
+            op_deadline: Duration::from_millis(300),
+        },
+    )
+    .expect("fixture spawns");
+    client.negotiate().expect("handshake");
+    client.list_tools().expect("list");
+    // The server parks instead of answering: the deadline fires.
+    let error = client.call_tool("slow", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Timeout(_)), "{error}");
+    // Exactly one write went out: one receipt line.
+    assert_eq!(receipt_lines(&receipt).len(), 1);
+    // The transport is poisoned: no retry, no reconnect, and the
+    // second call cannot deliver either.
+    let error = client.call_tool("slow", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+    assert_eq!(receipt_lines(&receipt).len(), 1);
+    std::fs::remove_file(&receipt).ok();
+}
+
+#[test]
+fn stdio_crash_mid_session_is_transport_death() {
+    // Two requests served (initialize + tools/list), then exit(1).
+    let mut client = spawn_fixture("die-after=2", None);
+    client.negotiate().expect("handshake");
+    client.list_tools().expect("list served before crash");
+    let error = client.call_tool("echo", "{\"text\":\"x\"}").unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+}
+
+#[test]
+fn stdio_death_before_reply_is_transport() {
+    // No reply at all: the awaiting handshake sees EOF.
+    let mut client = spawn_fixture("die-on-init", None);
+    let error = client.negotiate().unwrap_err();
+    assert!(
+        matches!(error, McpError::Transport(_)),
+        "death before reply is transport death, never a half-handshake: {error}"
+    );
+}
+
+#[test]
+fn stdio_garbage_is_protocol_death() {
+    let mut client = spawn_fixture("garbage", None);
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // Poisoned: the next op cannot proceed either.
+    let error = client.list_tools().unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+}
+
+#[test]
+fn stdio_oversize_line_is_protocol_death() {
+    let mut client = spawn_fixture("oversize", None);
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(
+        matches!(error, McpError::Protocol(_)),
+        "300KB line must fail closed: {error}"
+    );
+}
+
+/// Server→client authority probes are refused inline while the
+/// awaiting op still completes: `ping` gets `{}`, sampling/roots
+/// get `-32601`. The receipt file records the fixture's view.
+#[test]
+fn stdio_server_authority_probes_are_refused_inline() {
+    let receipt = temp_receipt("probe");
+    let mut client = spawn_fixture("probe", Some(&receipt));
+    client.negotiate().expect("handshake");
+    let tools = client.list_tools().expect("list completes past probes");
+    assert!(tools.iter().any(|t| t.name == "echo"));
+    let lines = receipt_lines(&receipt);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let ping = lines
+        .iter()
+        .find(|l| l.contains("srv-0"))
+        .expect("ping log");
+    assert!(ping.contains("\"result\":{}"), "{ping}");
+    for probe in ["srv-1", "srv-2"] {
+        let line = lines.iter().find(|l| l.contains(probe)).expect("probe log");
+        assert!(line.contains("-32601"), "{line}");
+        assert!(!line.contains("\"result\""), "{line}");
+    }
+    std::fs::remove_file(&receipt).ok();
+    client.shutdown();
+}
+
+#[test]
+fn mapping_schema_is_lossy_but_exact_at_name_level() {
+    // Unknown/compound JSON Schema types degrade to String; the
+    // server stays the authoritative validator.
+    let tool = McpTool {
+        name: "weird".to_string(),
+        description: String::new(),
+        schema: match eve_provider::parse_json(
+            b"{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\"},\"o\":{\"type\":\"object\"},\"u\":{}},\"required\":[\"a\"]}",
+        ) {
+            Ok(value) => value,
+            Err(error) => panic!("fixture schema parses: {error}"),
+        },
+    };
+    let desc = descriptor("s", &tool);
+    assert_eq!(desc.name, "mcp/s/weird");
+    assert_eq!(desc.params.required.len(), 1);
+    assert_eq!(
+        desc.params.required[0].kind,
+        eve_plugin_api::approval::ParamKind::String
+    );
+    assert_eq!(desc.params.optional.len(), 2);
+    // Missing inputSchema means no params at all.
+    let bare = McpTool {
+        name: "bare".to_string(),
+        description: String::new(),
+        schema: JVal::Obj(Vec::new()),
+    };
+    let desc = descriptor("s", &bare);
+    assert!(desc.params.required.is_empty());
+    assert!(desc.params.optional.is_empty());
+}
+
+// ---- Streamable-HTTP fixtures (in-process, loopback only) ----
+
+/// Minimal scripted HTTP server: reads one request, checks the
+/// session header when `expect_session` is set, writes `reply`,
+/// optionally repeats. Returns the base URL and a log of request
+/// targets the server saw.
+fn serve_http(
+    replies: Vec<HttpReply>,
+    expect_session: Option<String>,
+) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback bind");
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (log_sender, log) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in replies {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read head + declared body.
+            loop {
+                let Ok(n) = stream.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(i) = find_split(&raw) {
+                    let head = String::from_utf8_lossy(&raw[..i]).to_string();
+                    let body_len = content_length(&head);
+                    if raw.len() >= i + 4 + body_len {
+                        break;
+                    }
+                }
+                if raw.len() > 1024 * 1024 {
+                    return;
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).to_string();
+            let split = find_split(&raw).unwrap_or(text.len());
+            let head = text[..split.min(text.len())].to_string();
+            let body = if split + 4 <= raw.len() {
+                String::from_utf8_lossy(&raw[split + 4..]).to_string()
+            } else {
+                String::new()
+            };
+            let session = header_value(&head, "mcp-session-id");
+            log_sender
+                .send(format!(
+                    "session={session:?} expect={expect_session:?} body={}",
+                    snip(&body, 200)
+                ))
+                .ok();
+            if let Some(expected) = &expect_session {
+                if session.as_deref() != Some(expected.as_str()) {
+                    let denied = "HTTP/1.1 400 bad session\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    stream.write_all(denied.as_bytes()).ok();
+                    continue;
+                }
+            }
+            match reply {
+                HttpReply::Once(text) => {
+                    stream.write_all(text.as_bytes()).ok();
+                }
+                HttpReply::Hang => {
+                    // Never answer: the client deadline must fire.
+                    std::thread::park();
+                }
+                HttpReply::Die => {
+                    return;
+                }
+            }
+        }
+    });
+    (url, log)
+}
+
+enum HttpReply {
+    Once(String),
+    Hang,
+    Die,
+}
+
+fn find_split(raw: &[u8]) -> Option<usize> {
+    raw.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn content_length(head: &str) -> usize {
+    header_value(head, "content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    for line in head.lines().skip(1) {
+        if line.to_ascii_lowercase().starts_with(&format!("{name}:")) {
+            return Some(line[name.len() + 1..].trim().to_string());
+        }
+    }
+    None
+}
+
+fn snip(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn json_ok(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn init_ok() -> String {
+    json_ok("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"h\",\"version\":\"0\"}}}")
+}
+
+fn init_no_caps() -> String {
+    json_ok("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"serverInfo\":{\"name\":\"h\",\"version\":\"0\"}}}")
+}
+
+fn init_session() -> String {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"h\",\"version\":\"0\"}}}";
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nMCP-Session-Id: sess-1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn http_negotiate_call_and_session_resend() {
+    let (url, log) = serve_http(
+        vec![
+            HttpReply::Once(init_session()),
+            HttpReply::Once("HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()),
+            HttpReply::Once(json_ok("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}]}}")),
+            HttpReply::Once(json_ok("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http-hi\"}]}}")),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let tools = client.list_tools().expect("list");
+    assert_eq!(tools.len(), 1);
+    let out = client.call_tool("echo", "{}").expect("call");
+    assert_eq!(out, b"http-hi");
+    // The server saw the session id resent after initialize.
+    let seen: Vec<String> = log.try_iter().collect();
+    assert!(seen.len() >= 4, "{seen:?}");
+    assert!(
+        seen[2].contains("session=Some(\"sess-1\")"),
+        "session resent: {seen:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn http_sse_stream_refuses_server_requests() {
+    let probe = "{\"jsonrpc\":\"2.0\",\"id\":\"srv-9\",\"method\":\"sampling/createMessage\",\"params\":{}}";
+    let answer = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"sse-hi\"}]}}";
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {probe}\n\ndata: {answer}\n\n"
+    );
+    // initialize, initialized-note, call stream, refusal POST.
+    let (url, log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(sse),
+            HttpReply::Once(json_ok(
+                "{\"jsonrpc\":\"2.0\",\"id\":\"srv-9\",\"result\":{}}",
+            )),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    // NOTE: no list_tools here — the scripted server queues the
+    // SSE stream as the next reply, and negotiate already set the
+    // tools cap from `initialize`.
+    let out = client.call_tool("echo", "{}").expect("sse call");
+    assert_eq!(out, b"sse-hi");
+    let seen: Vec<String> = log.try_iter().collect();
+    let refusal = seen
+        .iter()
+        .find(|l| l.contains("srv-9"))
+        .expect("refusal POST: {seen:?}");
+    assert!(refusal.contains("-32601"), "{refusal}");
+    client.shutdown();
+}
+
+/// A server offering no families: tool/resource/prompt ops fail
+/// client-side as `Protocol` without touching the transport (no
+/// third request reaches the server).
+#[test]
+fn http_unoffered_family_is_protocol_without_io() {
+    let (url, log) = serve_http(
+        vec![
+            HttpReply::Once(init_no_caps()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(
+        matches!(error, McpError::Protocol(_)),
+        "un-offered tools fail before I/O: {error}"
+    );
+    let error = client.call_tool("echo", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    let error = client.read_resource("mcp://h/x").unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    // Only initialize + initialized-note arrived; nothing else.
+    let seen: Vec<String> = log.try_iter().collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    client.shutdown();
+}
+
+#[test]
+fn http_202_without_result_is_protocol_error() {
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(matches!(error, McpError::Protocol(_)), "{error}");
+    client.shutdown();
+}
+
+#[test]
+fn http_slow_server_times_out_without_replay() {
+    let (url, log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Hang,
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http(
+        "h",
+        &url,
+        McpConfig {
+            handshake_deadline: Duration::from_secs(5),
+            op_deadline: Duration::from_millis(300),
+        },
+    )
+    .expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.call_tool("echo", "{}").unwrap_err();
+    assert!(matches!(error, McpError::Timeout(_)), "{error}");
+    // One POST went out for the call: hang received it, no second
+    // attempt follows (the client's next op would open a new POST,
+    // but this client never retries the failed call itself).
+    let seen: Vec<String> = log.try_iter().collect();
+    let calls = seen.iter().filter(|l| l.contains("tools/call")).count();
+    assert_eq!(calls, 1, "{seen:?}");
+    client.shutdown();
+}
+
+#[test]
+fn http_transport_death_is_transport_error() {
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Die,
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+    client.shutdown();
+}
+
+#[test]
+fn http_status_errors_surface_code_and_head() {
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(
+                "HTTP/1.1 500 boom\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+            ),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.list_tools().unwrap_err();
+    assert!(
+        matches!(error, McpError::Server { code: 500, .. }),
+        "{error}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn http_refuses_non_http_urls() {
+    assert!(McpClient::connect_http("h", "https://127.0.0.1:1/", quick()).is_err());
+    assert!(McpClient::connect_http("h", "http://[::1]:80/", quick()).is_err());
+    assert!(McpClient::connect_http("h", "http:///mcp", quick()).is_err());
+}

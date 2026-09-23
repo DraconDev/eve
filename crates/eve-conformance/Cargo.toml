@@ -1,0 +1,14 @@
+[package]
+name = "eve-conformance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Black-box plugin conformance runner: protocol, lifecycle, tool and provider checks against local binaries"
+
+[lints]
+workspace = true
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-supervise = { path = "../eve-supervise" }

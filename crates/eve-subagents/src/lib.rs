@@ -1,0 +1,1413 @@
+//! Journaled subagent handoffs (EVE-63).
+//!
+//! A parent owns [`HandoffCoordinator`].  Spawning a child writes the
+//! request before execution, opens a different child session, and gives the
+//! runner only a bounded [`FreshContext`].  The runner is an event stream, so
+//! the coordinator can enforce output, turn, tool-call, and event limits
+//! before accepting a result.  Review receives a separate
+//! [`FreshReviewContext`]; parent history and the child's private journal are
+//! deliberately not part of that type.
+//!
+//! The coordinator is an orchestration contract, not a process sandbox.  A
+//! host chooses the [`ChildSpawner`] implementation and should put the
+//! runner in the same sandbox/trust class as any other tool execution.
+
+use eve_core::quota::QuotaConfig;
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::writer::{WriteMode, WriterError};
+use eve_core::{
+    encode_envelope, BranchId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
+    SessionId,
+};
+use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Custom-envelope schema for all durable handoff facts.
+pub const HANDOFF_SCHEMA: &str = "eve/subagent-handoff-v0";
+/// Provenance stamped on handoff envelopes.
+pub const PLUGIN_ID: &str = "eve-subagents";
+/// Host-visible methods represented by this orchestration capability.
+pub const METHODS: [&str; 2] = ["subagent/spawn", "subagent/review"];
+/// Maximum task/context input accepted by one handoff.
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Maximum review prompt accepted by one handoff.
+pub const MAX_REVIEW_PROMPT_BYTES: usize = 16 * 1024;
+/// Maximum combined child output and terminal summary retained in a
+/// completion record. Hex encoding leaves room under [`MAX_RECORD_BYTES`].
+pub const MAX_OUTPUT_BYTES: usize = 96 * 1024;
+/// Maximum review decision bytes retained by one handoff.
+pub const MAX_REVIEW_BYTES: usize = 96 * 1024;
+/// Maximum reason stored for a failed child or review.
+pub const MAX_REASON_BYTES: usize = 512;
+/// Maximum encoded custom record. The default budgets are substantially
+/// smaller; this cap prevents a caller-selected budget from making one
+/// journal fact unbounded.
+pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+
+/// Default segment/quota settings for a handoff journal. Hosts may provide a
+/// stricter quota when the parent session has a finite storage budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalConfig {
+    /// Maximum bytes in one journal segment.
+    pub max_segment_bytes: u64,
+    /// All-files quota for the journal root.
+    pub quota_bytes: u64,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            max_segment_bytes: 1 << 20,
+            quota_bytes: u64::MAX,
+        }
+    }
+}
+
+impl JournalConfig {
+    fn segment(self) -> SegmentConfig {
+        SegmentConfig {
+            max_segment_bytes: self.max_segment_bytes,
+        }
+    }
+
+    fn quota(self) -> QuotaConfig {
+        QuotaConfig {
+            budget_bytes: self.quota_bytes,
+        }
+    }
+}
+
+/// Bounds applied independently to one child handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffBudget {
+    /// Combined task and supplied context bytes.
+    pub max_input_bytes: u32,
+    /// Bytes emitted by `Output` events plus the completion summary.
+    pub max_output_bytes: u32,
+    /// Number of completed child turns.
+    pub max_turns: u32,
+    /// Number of child tool-call events.
+    pub max_tool_calls: u32,
+    /// Number of child stream events, including the terminal event.
+    pub max_events: u32,
+    /// Maximum review summary bytes.
+    pub max_review_bytes: u32,
+}
+
+impl Default for HandoffBudget {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024,
+            max_output_bytes: 16 * 1024,
+            max_turns: 8,
+            max_tool_calls: 16,
+            max_events: 128,
+            max_review_bytes: 8 * 1024,
+        }
+    }
+}
+
+impl HandoffBudget {
+    fn validate(self) -> Result<Self, HandoffError> {
+        if self.max_input_bytes == 0 || self.max_events == 0 {
+            return Err(HandoffError::Invalid(
+                "input and event bounds must be non-zero",
+            ));
+        }
+        if usize::try_from(self.max_input_bytes).unwrap_or(usize::MAX) > MAX_INPUT_BYTES {
+            return Err(HandoffError::Invalid("input bound exceeds handoff cap"));
+        }
+        if usize::try_from(self.max_output_bytes).unwrap_or(usize::MAX) > MAX_OUTPUT_BYTES {
+            return Err(HandoffError::Invalid("output bound exceeds handoff cap"));
+        }
+        if usize::try_from(self.max_review_bytes).unwrap_or(usize::MAX) > MAX_REVIEW_BYTES {
+            return Err(HandoffError::Invalid("review bound exceeds handoff cap"));
+        }
+        Ok(self)
+    }
+}
+
+/// Request written to the parent before a child is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffRequest {
+    /// New durable identity for the child session.
+    pub child_session: SessionId,
+    /// Branch used by the child journal.
+    pub child_branch: BranchId,
+    /// The child task. It is the only task instruction in the fresh context.
+    pub task: Vec<u8>,
+    /// Optional bounded facts supplied explicitly by the parent.
+    pub context: Vec<u8>,
+    /// Prompt used later by the independent reviewer.
+    pub review_prompt: Vec<u8>,
+    /// Child/reviewer bounds.
+    pub budget: HandoffBudget,
+}
+
+impl HandoffRequest {
+    /// Validates identity separation and all byte budgets without touching a
+    /// journal or invoking a runner.
+    pub fn validate(&self, parent: &SessionId) -> Result<(), HandoffError> {
+        if &self.child_session == parent {
+            return Err(HandoffError::Invalid(
+                "child must have a fresh session identity",
+            ));
+        }
+        self.budget.validate()?;
+        let input = self
+            .task
+            .len()
+            .checked_add(self.context.len())
+            .ok_or(HandoffError::Invalid("input length overflow"))?;
+        if input > usize::try_from(self.budget.max_input_bytes).unwrap_or(usize::MAX) {
+            return Err(HandoffError::BudgetExceeded {
+                what: "input",
+                used: input as u64,
+                limit: u64::from(self.budget.max_input_bytes),
+            });
+        }
+        if input > MAX_INPUT_BYTES {
+            return Err(HandoffError::Invalid("input exceeds handoff cap"));
+        }
+        if self.review_prompt.len() > MAX_REVIEW_PROMPT_BYTES {
+            return Err(HandoffError::Invalid("review prompt exceeds handoff cap"));
+        }
+        Ok(())
+    }
+}
+
+/// Context passed to a newly spawned child. There is no parent journal,
+/// parent transcript, or ambient context field in this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshContext {
+    /// Explicit task bytes from [`HandoffRequest`].
+    pub task: Vec<u8>,
+    /// Explicit bounded context bytes from [`HandoffRequest`].
+    pub context: Vec<u8>,
+}
+
+/// Context passed to a fresh reviewer. The reviewer sees the child result and
+/// the explicit review prompt, but never receives a coordinator or journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshReviewContext {
+    /// Child being reviewed.
+    pub child_session: SessionId,
+    /// Original child task, for criteria alignment.
+    pub task: Vec<u8>,
+    /// Child output collected under its output bound.
+    pub output: Vec<u8>,
+    /// Child's bounded terminal summary.
+    pub summary: Vec<u8>,
+    /// Explicit review instruction.
+    pub prompt: Vec<u8>,
+}
+
+/// Events emitted by a child runtime. The coordinator owns all counters;
+/// runners cannot extend a bound by reporting a fabricated final count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildEvent {
+    /// Append bytes to the bounded child output.
+    Output(Vec<u8>),
+    /// Mark one completed child turn.
+    TurnComplete,
+    /// Mark one tool call requested by the child.
+    ToolCall,
+    /// Finish successfully with a bounded summary.
+    Complete { summary: Vec<u8> },
+}
+
+/// Error returned by a child runtime before it produces a completion event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildError {
+    /// Bounded human-readable reason; it is also journaled on failure.
+    pub reason: String,
+}
+
+impl ChildError {
+    /// Creates a runtime error. Journal serialization truncates it to the
+    /// documented reason cap.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Produces one fresh child stream for a handoff.
+pub trait ChildSpawner {
+    /// The caller receives only the explicit fresh context and budget.
+    fn spawn(
+        &mut self,
+        context: FreshContext,
+        budget: HandoffBudget,
+    ) -> Result<Box<dyn ChildRuntime>, ChildError>;
+}
+
+/// Pull-based child runtime. Pulling is deliberate: the coordinator checks
+/// every event before retaining bytes or accepting counters.
+pub trait ChildRuntime {
+    /// Returns the next bounded event; a runtime error is terminal.
+    fn next_event(&mut self) -> Result<ChildEvent, ChildError>;
+}
+
+/// A successful, bounded child result retained for review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildResult {
+    /// Child identity.
+    pub child_session: SessionId,
+    /// Original task, copied for a fresh reviewer.
+    pub task: Vec<u8>,
+    /// Collected output.
+    pub output: Vec<u8>,
+    /// Terminal summary.
+    pub summary: Vec<u8>,
+    /// Counted completed turns.
+    pub turns: u32,
+    /// Counted tool calls.
+    pub tool_calls: u32,
+    /// Counted stream events.
+    pub events: u32,
+    /// Prompt reserved for review.
+    pub review_prompt: Vec<u8>,
+    /// Same bounds used by spawn; review uses `max_review_bytes`.
+    pub budget: HandoffBudget,
+}
+
+/// Reviewer decision returned from a fresh review context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDecision {
+    /// Whether the reviewer accepts the child result.
+    pub approved: bool,
+    /// Bounded review rationale.
+    pub summary: Vec<u8>,
+}
+
+/// Independent review implementation. Hosts should construct a fresh
+/// reviewer instance per call; the context itself contains no prior state.
+pub trait FreshReviewer {
+    /// Reviews only the supplied fresh context.
+    fn review(&mut self, context: FreshReviewContext) -> Result<ReviewDecision, ChildError>;
+}
+
+/// Durable lifecycle record written to a parent or child journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffRecord {
+    /// Parent accepted and durably recorded a child request.
+    Spawned {
+        child_session: SessionId,
+        task: Vec<u8>,
+        context: Vec<u8>,
+        budget: HandoffBudget,
+    },
+    /// Child journal opened with the parent's identity as provenance.
+    ChildStarted {
+        child_session: SessionId,
+        parent_session: SessionId,
+    },
+    /// Child produced a bounded terminal result.
+    ChildCompleted {
+        child_session: SessionId,
+        output: Vec<u8>,
+        summary: Vec<u8>,
+        turns: u32,
+        tool_calls: u32,
+        events: u32,
+    },
+    /// Spawn/child/review failed after its preceding lifecycle fact.
+    Failed {
+        child_session: SessionId,
+        stage: FailureStage,
+        reason: String,
+    },
+    /// Parent began a review with the explicit prompt.
+    ReviewStarted {
+        child_session: SessionId,
+        prompt: Vec<u8>,
+    },
+    /// Parent durably recorded the review decision.
+    ReviewCompleted {
+        child_session: SessionId,
+        approved: bool,
+        summary: Vec<u8>,
+    },
+}
+
+/// Lifecycle stage attached to a failed handoff record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureStage {
+    Spawn,
+    Child,
+    Review,
+}
+
+impl FailureStage {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Spawn => "spawn",
+            Self::Child => "child",
+            Self::Review => "review",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "spawn" => Some(Self::Spawn),
+            "child" => Some(Self::Child),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
+/// Journal adapter that writes committed custom envelopes for one session.
+#[derive(Debug)]
+pub struct HandoffJournal {
+    writer: LockedSegmentWriter,
+    session: SessionId,
+    branch: BranchId,
+    parent: Option<Sequence>,
+}
+
+impl HandoffJournal {
+    /// Opens or recovers a journal. Every record is committed individually,
+    /// so a crash cannot make a reported handoff appear durable prematurely.
+    pub fn open(
+        dir: &Path,
+        session: SessionId,
+        branch: BranchId,
+        config: JournalConfig,
+    ) -> Result<Self, HandoffError> {
+        let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            dir,
+            session.clone(),
+            WriteMode::Strict,
+            config.segment(),
+            config.quota(),
+        )
+        .map_err(HandoffError::Journal)?;
+        let parent = writer.high_water();
+        Ok(Self {
+            writer,
+            session,
+            branch,
+            parent,
+        })
+    }
+
+    /// Session identity owned by this journal.
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// Appends and commits one typed handoff lifecycle fact.
+    pub fn append(&mut self, record: &HandoffRecord) -> Result<Sequence, HandoffError> {
+        let payload = encode_record(record)?;
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(HandoffError::Invalid("handoff record exceeds cap"));
+        }
+        let sequence = match self.parent {
+            Some(parent) => parent
+                .next()
+                .map_err(|_| HandoffError::Invalid("journal sequence exhausted"))?,
+            None => Sequence::FIRST,
+        };
+        let mut tagged = HANDOFF_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(&payload);
+        let event = EventEnvelope {
+            session: self.session.clone(),
+            branch: self.branch.clone(),
+            sequence,
+            parent: self.parent,
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(PluginId::new(PLUGIN_ID).expect("static plugin id")),
+            schema: SchemaVersion::V0,
+            payload: tagged,
+        };
+        self.writer
+            .append(encode_envelope(&event).as_bytes())
+            .map_err(HandoffError::Journal)?;
+        self.writer.commit().map_err(HandoffError::Journal)?;
+        self.parent = Some(sequence);
+        Ok(sequence)
+    }
+
+    /// Replays all recognized handoff records in durable order.
+    pub fn records(&mut self) -> Result<Vec<HandoffRecord>, HandoffError> {
+        let mut records = Vec::new();
+        let mut malformed = None;
+        self.writer
+            .replay(|item| {
+                if let eve_core::journal::ReplayItem::Record(record) = item {
+                    let event = record.event();
+                    if event.kind == EventKind::Custom
+                        && event
+                            .plugin
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == PLUGIN_ID)
+                    {
+                        let Some(body) = event.payload.strip_prefix(HANDOFF_SCHEMA.as_bytes())
+                        else {
+                            malformed = Some(HandoffError::Corrupt("unknown handoff schema"));
+                            return false;
+                        };
+                        let Some(body) = body.strip_prefix(b"\n") else {
+                            malformed = Some(HandoffError::Corrupt("missing handoff body"));
+                            return false;
+                        };
+                        match decode_record(body) {
+                            Some(record) => records.push(record),
+                            None => {
+                                malformed = Some(HandoffError::Corrupt("invalid handoff body"));
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .map_err(HandoffError::Journal)?;
+        malformed.map_or(Ok(records), Err)
+    }
+}
+
+/// Parent-side handoff coordinator. It owns the parent journal and opens a
+/// distinct child journal for each spawn, preventing a child from silently
+/// appending to the parent's sequence or inheriting its transcript.
+#[derive(Debug)]
+pub struct HandoffCoordinator {
+    parent: HandoffJournal,
+    child_config: JournalConfig,
+}
+
+impl HandoffCoordinator {
+    /// Creates a coordinator around an already-open parent session.
+    pub fn new(parent: HandoffJournal, child_config: JournalConfig) -> Self {
+        Self {
+            parent,
+            child_config,
+        }
+    }
+
+    /// Parent journal identity.
+    pub fn parent_session(&self) -> &SessionId {
+        self.parent.session()
+    }
+
+    /// Durable parent records, useful for audit/replay views.
+    pub fn parent_records(&mut self) -> Result<Vec<HandoffRecord>, HandoffError> {
+        self.parent.records()
+    }
+
+    /// Spawns one fresh child stream and returns its bounded result.
+    pub fn spawn<S: ChildSpawner>(
+        &mut self,
+        child_dir: &Path,
+        request: HandoffRequest,
+        spawner: &mut S,
+    ) -> Result<ChildResult, HandoffError> {
+        request.validate(self.parent.session())?;
+        self.parent.append(&HandoffRecord::Spawned {
+            child_session: request.child_session.clone(),
+            task: request.task.clone(),
+            context: request.context.clone(),
+            budget: request.budget,
+        })?;
+
+        let mut child = match HandoffJournal::open(
+            child_dir,
+            request.child_session.clone(),
+            request.child_branch.clone(),
+            self.child_config,
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                self.record_parent_failure(&request.child_session, FailureStage::Spawn, &error)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = child.append(&HandoffRecord::ChildStarted {
+            child_session: request.child_session.clone(),
+            parent_session: self.parent.session().clone(),
+        }) {
+            self.record_parent_failure(&request.child_session, FailureStage::Spawn, &error)?;
+            return Err(error);
+        }
+
+        let context = FreshContext {
+            task: request.task.clone(),
+            context: request.context.clone(),
+        };
+        let mut runtime = match spawner.spawn(context, request.budget) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let error = HandoffError::Child(bounded_string(&error.reason, MAX_REASON_BYTES));
+                self.record_child_failure(
+                    &mut child,
+                    &request.child_session,
+                    FailureStage::Child,
+                    &error,
+                )?;
+                return Err(error);
+            }
+        };
+
+        let mut output = Vec::new();
+        let mut turns = 0u32;
+        let mut tool_calls = 0u32;
+        let mut events = 0u32;
+        loop {
+            events = events.saturating_add(1);
+            if events > request.budget.max_events {
+                let error = HandoffError::BudgetExceeded {
+                    what: "events",
+                    used: u64::from(events),
+                    limit: u64::from(request.budget.max_events),
+                };
+                self.record_child_failure(
+                    &mut child,
+                    &request.child_session,
+                    FailureStage::Child,
+                    &error,
+                )?;
+                return Err(error);
+            }
+            let event = match runtime.next_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    let error =
+                        HandoffError::Child(bounded_string(&error.reason, MAX_REASON_BYTES));
+                    self.record_child_failure(
+                        &mut child,
+                        &request.child_session,
+                        FailureStage::Child,
+                        &error,
+                    )?;
+                    return Err(error);
+                }
+            };
+            match event {
+                ChildEvent::Output(bytes) => {
+                    let next = output.len().checked_add(bytes.len()).ok_or_else(|| {
+                        HandoffError::BudgetExceeded {
+                            what: "output",
+                            used: u64::MAX,
+                            limit: u64::from(request.budget.max_output_bytes),
+                        }
+                    })?;
+                    if next > usize::try_from(request.budget.max_output_bytes).unwrap_or(usize::MAX)
+                    {
+                        let error = HandoffError::BudgetExceeded {
+                            what: "output",
+                            used: next as u64,
+                            limit: u64::from(request.budget.max_output_bytes),
+                        };
+                        self.record_child_failure(
+                            &mut child,
+                            &request.child_session,
+                            FailureStage::Child,
+                            &error,
+                        )?;
+                        return Err(error);
+                    }
+                    output.extend_from_slice(&bytes);
+                }
+                ChildEvent::TurnComplete => {
+                    turns = turns.saturating_add(1);
+                    if turns > request.budget.max_turns {
+                        let error = HandoffError::BudgetExceeded {
+                            what: "turns",
+                            used: u64::from(turns),
+                            limit: u64::from(request.budget.max_turns),
+                        };
+                        self.record_child_failure(
+                            &mut child,
+                            &request.child_session,
+                            FailureStage::Child,
+                            &error,
+                        )?;
+                        return Err(error);
+                    }
+                }
+                ChildEvent::ToolCall => {
+                    tool_calls = tool_calls.saturating_add(1);
+                    if tool_calls > request.budget.max_tool_calls {
+                        let error = HandoffError::BudgetExceeded {
+                            what: "tool calls",
+                            used: u64::from(tool_calls),
+                            limit: u64::from(request.budget.max_tool_calls),
+                        };
+                        self.record_child_failure(
+                            &mut child,
+                            &request.child_session,
+                            FailureStage::Child,
+                            &error,
+                        )?;
+                        return Err(error);
+                    }
+                }
+                ChildEvent::Complete { summary: bytes } => {
+                    let next = output.len().checked_add(bytes.len()).ok_or_else(|| {
+                        HandoffError::BudgetExceeded {
+                            what: "output",
+                            used: u64::MAX,
+                            limit: u64::from(request.budget.max_output_bytes),
+                        }
+                    })?;
+                    if next > usize::try_from(request.budget.max_output_bytes).unwrap_or(usize::MAX)
+                    {
+                        let error = HandoffError::BudgetExceeded {
+                            what: "output",
+                            used: next as u64,
+                            limit: u64::from(request.budget.max_output_bytes),
+                        };
+                        self.record_child_failure(
+                            &mut child,
+                            &request.child_session,
+                            FailureStage::Child,
+                            &error,
+                        )?;
+                        return Err(error);
+                    }
+                    let summary = bytes;
+                    let result = ChildResult {
+                        child_session: request.child_session.clone(),
+                        task: request.task.clone(),
+                        output,
+                        summary,
+                        turns,
+                        tool_calls,
+                        events,
+                        review_prompt: request.review_prompt.clone(),
+                        budget: request.budget,
+                    };
+                    let completed = HandoffRecord::ChildCompleted {
+                        child_session: result.child_session.clone(),
+                        output: result.output.clone(),
+                        summary: result.summary.clone(),
+                        turns: result.turns,
+                        tool_calls: result.tool_calls,
+                        events: result.events,
+                    };
+                    child.append(&completed)?;
+                    self.parent.append(&completed)?;
+                    return Ok(result);
+                }
+            }
+        }
+    }
+
+    /// Reviews a completed result through a fresh-context reviewer and
+    /// journals both the prompt and the terminal decision.
+    pub fn review<R: FreshReviewer>(
+        &mut self,
+        result: &ChildResult,
+        reviewer: &mut R,
+    ) -> Result<ReviewDecision, HandoffError> {
+        if result.review_prompt.len() > MAX_REVIEW_PROMPT_BYTES {
+            return Err(HandoffError::Invalid("review prompt exceeds handoff cap"));
+        }
+        self.parent.append(&HandoffRecord::ReviewStarted {
+            child_session: result.child_session.clone(),
+            prompt: result.review_prompt.clone(),
+        })?;
+        let context = FreshReviewContext {
+            child_session: result.child_session.clone(),
+            task: result.task.clone(),
+            output: result.output.clone(),
+            summary: result.summary.clone(),
+            prompt: result.review_prompt.clone(),
+        };
+        let decision = match reviewer.review(context) {
+            Ok(decision) => decision,
+            Err(error) => {
+                let error = HandoffError::Review(bounded_string(&error.reason, MAX_REASON_BYTES));
+                self.record_parent_failure(&result.child_session, FailureStage::Review, &error)?;
+                return Err(error);
+            }
+        };
+        if decision.summary.len()
+            > usize::try_from(result.budget.max_review_bytes).unwrap_or(usize::MAX)
+        {
+            let error = HandoffError::BudgetExceeded {
+                what: "review",
+                used: decision.summary.len() as u64,
+                limit: u64::from(result.budget.max_review_bytes),
+            };
+            self.record_parent_failure(&result.child_session, FailureStage::Review, &error)?;
+            return Err(error);
+        }
+        self.parent.append(&HandoffRecord::ReviewCompleted {
+            child_session: result.child_session.clone(),
+            approved: decision.approved,
+            summary: decision.summary.clone(),
+        })?;
+        Ok(decision)
+    }
+
+    fn record_parent_failure(
+        &mut self,
+        child: &SessionId,
+        stage: FailureStage,
+        error: &HandoffError,
+    ) -> Result<(), HandoffError> {
+        self.parent.append(&HandoffRecord::Failed {
+            child_session: child.clone(),
+            stage,
+            reason: bounded_string(&error.to_string(), MAX_REASON_BYTES),
+        })?;
+        Ok(())
+    }
+
+    fn record_child_failure(
+        &mut self,
+        child: &mut HandoffJournal,
+        child_id: &SessionId,
+        stage: FailureStage,
+        error: &HandoffError,
+    ) -> Result<(), HandoffError> {
+        let child_result = child.append(&HandoffRecord::Failed {
+            child_session: child_id.clone(),
+            stage,
+            reason: bounded_string(&error.to_string(), MAX_REASON_BYTES),
+        });
+        let parent_result = self.record_parent_failure(child_id, stage, error);
+        parent_result?;
+        child_result.map(|_| ())
+    }
+}
+
+/// Errors from validation, bounded execution, and journal persistence.
+#[derive(Debug)]
+pub enum HandoffError {
+    /// Invalid request or configuration.
+    Invalid(&'static str),
+    /// A measured value crossed a declared bound.
+    BudgetExceeded {
+        what: &'static str,
+        used: u64,
+        limit: u64,
+    },
+    /// Child runtime failed before completion.
+    Child(String),
+    /// Reviewer failed before recording a decision.
+    Review(String),
+    /// The durable journal refused an append/open/replay.
+    Journal(WriterError),
+    /// A recognized handoff envelope was malformed.
+    Corrupt(&'static str),
+}
+
+impl core::fmt::Display for HandoffError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Invalid(message) => write!(f, "invalid handoff: {message}"),
+            Self::BudgetExceeded { what, used, limit } => {
+                write!(f, "handoff {what} bound exceeded: {used} > {limit}")
+            }
+            Self::Child(reason) => write!(f, "child failed: {reason}"),
+            Self::Review(reason) => write!(f, "review failed: {reason}"),
+            Self::Journal(error) => write!(f, "handoff journal: {error}"),
+            Self::Corrupt(message) => write!(f, "corrupt handoff record: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for HandoffError {}
+
+fn bounded_string(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)? as u8;
+        let low = (pair[1] as char).to_digit(16)? as u8;
+        out.push((high << 4) | low);
+    }
+    Some(out)
+}
+
+fn fields(record: &HandoffRecord) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    match record {
+        HandoffRecord::Spawned {
+            child_session,
+            task,
+            context,
+            budget,
+        } => {
+            out.push(("kind", "spawned".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("task", hex(task)));
+            out.push(("context", hex(context)));
+            budget_fields(&mut out, *budget);
+        }
+        HandoffRecord::ChildStarted {
+            child_session,
+            parent_session,
+        } => {
+            out.push(("kind", "child-started".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("parent", hex(parent_session.as_str().as_bytes())));
+        }
+        HandoffRecord::ChildCompleted {
+            child_session,
+            output,
+            summary,
+            turns,
+            tool_calls,
+            events,
+        } => {
+            out.push(("kind", "child-completed".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("output", hex(output)));
+            out.push(("summary", hex(summary)));
+            out.push(("turns", turns.to_string()));
+            out.push(("tools", tool_calls.to_string()));
+            out.push(("events", events.to_string()));
+        }
+        HandoffRecord::Failed {
+            child_session,
+            stage,
+            reason,
+        } => {
+            out.push(("kind", "failed".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("stage", stage.word().to_string()));
+            out.push(("reason", hex(reason.as_bytes())));
+        }
+        HandoffRecord::ReviewStarted {
+            child_session,
+            prompt,
+        } => {
+            out.push(("kind", "review-started".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("prompt", hex(prompt)));
+        }
+        HandoffRecord::ReviewCompleted {
+            child_session,
+            approved,
+            summary,
+        } => {
+            out.push(("kind", "review-completed".to_string()));
+            out.push(("child", hex(child_session.as_str().as_bytes())));
+            out.push(("approved", if *approved { "1" } else { "0" }.to_string()));
+            out.push(("summary", hex(summary)));
+        }
+    }
+    out
+}
+
+fn budget_fields(out: &mut Vec<(&'static str, String)>, budget: HandoffBudget) {
+    out.push(("input_max", budget.max_input_bytes.to_string()));
+    out.push(("output_max", budget.max_output_bytes.to_string()));
+    out.push(("turns_max", budget.max_turns.to_string()));
+    out.push(("tools_max", budget.max_tool_calls.to_string()));
+    out.push(("events_max", budget.max_events.to_string()));
+    out.push(("review_max", budget.max_review_bytes.to_string()));
+}
+
+fn encode_record(record: &HandoffRecord) -> Result<Vec<u8>, HandoffError> {
+    let mut text = String::from("v=1");
+    for (key, value) in fields(record) {
+        text.push(' ');
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&value);
+    }
+    let bytes = text.into_bytes();
+    if bytes.len() > MAX_RECORD_BYTES {
+        Err(HandoffError::Invalid("handoff record exceeds cap"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn parse_map(body: &[u8]) -> Option<BTreeMap<&str, &str>> {
+    let text = core::str::from_utf8(body).ok()?;
+    let mut map = BTreeMap::new();
+    for field in text.split_whitespace() {
+        let (key, value) = field.split_once('=')?;
+        if map.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn id(map: &BTreeMap<&str, &str>, key: &str) -> Option<SessionId> {
+    SessionId::new(String::from_utf8(unhex(map.get(key).copied()?)?).ok()?).ok()
+}
+
+fn bytes(map: &BTreeMap<&str, &str>, key: &str) -> Option<Vec<u8>> {
+    unhex(map.get(key).copied()?)
+}
+
+fn number<T: core::str::FromStr>(map: &BTreeMap<&str, &str>, key: &str) -> Option<T> {
+    map.get(key)?.parse().ok()
+}
+
+fn decode_record(body: &[u8]) -> Option<HandoffRecord> {
+    let map = parse_map(body)?;
+    if map.get("v")? != &"1" {
+        return None;
+    }
+    match *map.get("kind")? {
+        "spawned" => Some(HandoffRecord::Spawned {
+            child_session: id(&map, "child")?,
+            task: bytes(&map, "task")?,
+            context: bytes(&map, "context")?,
+            budget: HandoffBudget {
+                max_input_bytes: number(&map, "input_max")?,
+                max_output_bytes: number(&map, "output_max")?,
+                max_turns: number(&map, "turns_max")?,
+                max_tool_calls: number(&map, "tools_max")?,
+                max_events: number(&map, "events_max")?,
+                max_review_bytes: number(&map, "review_max")?,
+            },
+        }),
+        "child-started" => Some(HandoffRecord::ChildStarted {
+            child_session: id(&map, "child")?,
+            parent_session: id(&map, "parent")?,
+        }),
+        "child-completed" => Some(HandoffRecord::ChildCompleted {
+            child_session: id(&map, "child")?,
+            output: bytes(&map, "output")?,
+            summary: bytes(&map, "summary")?,
+            turns: number(&map, "turns")?,
+            tool_calls: number(&map, "tools")?,
+            events: number(&map, "events")?,
+        }),
+        "failed" => Some(HandoffRecord::Failed {
+            child_session: id(&map, "child")?,
+            stage: FailureStage::parse(map.get("stage")?)?,
+            reason: String::from_utf8(bytes(&map, "reason")?).ok()?,
+        }),
+        "review-started" => Some(HandoffRecord::ReviewStarted {
+            child_session: id(&map, "child")?,
+            prompt: bytes(&map, "prompt")?,
+        }),
+        "review-completed" => Some(HandoffRecord::ReviewCompleted {
+            child_session: id(&map, "child")?,
+            approved: match *map.get("approved")? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+            summary: bytes(&map, "summary")?,
+        }),
+        _ => None,
+    }
+}
+
+/// Registry metadata used by hosts that expose orchestration as a plugin
+/// capability. Execution remains host-owned because the runner and reviewer
+/// must be supplied by the parent session.
+pub fn manifest() -> PluginManifest {
+    PluginManifest {
+        id: PluginId::new(PLUGIN_ID).expect("static plugin id"),
+        contributions: METHODS
+            .iter()
+            .map(|name| Contribution {
+                kind: ContributionKind::Tool,
+                name: name.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Approval descriptors for the two host-side orchestration operations.
+pub fn descriptors() -> Vec<ToolDescriptor> {
+    fn field(name: &str, kind: ParamKind) -> ParamField {
+        ParamField {
+            name: name.to_string(),
+            kind,
+        }
+    }
+    vec![
+        ToolDescriptor {
+            name: METHODS[0].to_string(),
+            description: "spawn a bounded child session with an explicit handoff".to_string(),
+            params: ParamSchema {
+                required: vec![field("task", ParamKind::String)],
+                optional: vec![
+                    field("context", ParamKind::String),
+                    field("review", ParamKind::String),
+                ],
+            },
+        },
+        ToolDescriptor {
+            name: METHODS[1].to_string(),
+            description: "review one child result in a fresh context".to_string(),
+            params: ParamSchema {
+                required: vec![field("child", ParamKind::String)],
+                optional: vec![field("prompt", ParamKind::String)],
+            },
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn temp(name: &str) -> PathBuf {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("eve-subagents-{name}-{id}"));
+        fs::remove_dir_all(&path).ok();
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn id(raw: &str) -> SessionId {
+        SessionId::new(raw).unwrap()
+    }
+
+    fn branch(raw: &str) -> BranchId {
+        BranchId::new(raw).unwrap()
+    }
+
+    fn request() -> HandoffRequest {
+        HandoffRequest {
+            child_session: id("child-1"),
+            child_branch: branch("main"),
+            task: b"inspect the patch".to_vec(),
+            context: b"only these facts".to_vec(),
+            review_prompt: b"reject missing evidence".to_vec(),
+            budget: HandoffBudget::default(),
+        }
+    }
+
+    #[derive(Debug)]
+    struct Runtime {
+        events: VecDeque<Result<ChildEvent, ChildError>>,
+    }
+
+    impl ChildRuntime for Runtime {
+        fn next_event(&mut self) -> Result<ChildEvent, ChildError> {
+            self.events
+                .pop_front()
+                .unwrap_or_else(|| Err(ChildError::new("stream ended without completion")))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Spawner {
+        seen: Option<FreshContext>,
+        events: VecDeque<Result<ChildEvent, ChildError>>,
+    }
+
+    impl ChildSpawner for Spawner {
+        fn spawn(
+            &mut self,
+            context: FreshContext,
+            _budget: HandoffBudget,
+        ) -> Result<Box<dyn ChildRuntime>, ChildError> {
+            self.seen = Some(context);
+            Ok(Box::new(Runtime {
+                events: self.events.clone(),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Reviewer {
+        seen: Option<FreshReviewContext>,
+    }
+
+    impl FreshReviewer for Reviewer {
+        fn review(&mut self, context: FreshReviewContext) -> Result<ReviewDecision, ChildError> {
+            self.seen = Some(context);
+            Ok(ReviewDecision {
+                approved: true,
+                summary: b"evidence present".to_vec(),
+            })
+        }
+    }
+
+    fn coordinator(root: &Path) -> HandoffCoordinator {
+        let parent = HandoffJournal::open(
+            &root.join("parent"),
+            id("parent-1"),
+            branch("main"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        HandoffCoordinator::new(parent, JournalConfig::default())
+    }
+
+    #[test]
+    fn spawn_bounds_stream_and_journals_both_sides() {
+        let root = temp("spawn");
+        let mut coordinator = coordinator(&root);
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::from([
+                Ok(ChildEvent::Output(b"answer".to_vec())),
+                Ok(ChildEvent::ToolCall),
+                Ok(ChildEvent::TurnComplete),
+                Ok(ChildEvent::Complete {
+                    summary: b"summary".to_vec(),
+                }),
+            ]),
+        };
+        let result = coordinator
+            .spawn(&root.join("child"), request(), &mut spawner)
+            .unwrap();
+        assert_eq!(result.output, b"answer");
+        assert_eq!(result.events, 4);
+        assert_eq!(spawner.seen.as_ref().unwrap().task, b"inspect the patch");
+        assert_eq!(spawner.seen.as_ref().unwrap().context, b"only these facts");
+
+        let parent = coordinator.parent_records().unwrap();
+        assert!(matches!(parent[0], HandoffRecord::Spawned { .. }));
+        assert!(matches!(parent[1], HandoffRecord::ChildCompleted { .. }));
+        let mut child = HandoffJournal::open(
+            &root.join("child"),
+            id("child-1"),
+            branch("main"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        let child_records = child.records().unwrap();
+        assert!(matches!(
+            child_records[0],
+            HandoffRecord::ChildStarted { .. }
+        ));
+        assert!(matches!(
+            child_records[1],
+            HandoffRecord::ChildCompleted { .. }
+        ));
+        drop(child);
+        drop(coordinator);
+        let mut reopened_parent = HandoffJournal::open(
+            &root.join("parent"),
+            id("parent-1"),
+            branch("main"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(reopened_parent.records().unwrap().len(), 2);
+        drop(reopened_parent);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_is_fresh_and_journaled() {
+        let root = temp("review");
+        let mut coordinator = coordinator(&root);
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::from([Ok(ChildEvent::Complete {
+                summary: b"child proof".to_vec(),
+            })]),
+        };
+        let result = coordinator
+            .spawn(&root.join("child"), request(), &mut spawner)
+            .unwrap();
+        let mut reviewer = Reviewer { seen: None };
+        let decision = coordinator.review(&result, &mut reviewer).unwrap();
+        assert!(decision.approved);
+        let context = reviewer.seen.unwrap();
+        assert_eq!(context.prompt, b"reject missing evidence");
+        assert_eq!(context.output, b"");
+        assert_eq!(context.summary, b"child proof");
+        let records = coordinator.parent_records().unwrap();
+        assert!(matches!(records[2], HandoffRecord::ReviewStarted { .. }));
+        assert!(matches!(records[3], HandoffRecord::ReviewCompleted { .. }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn output_bound_fails_closed_and_records_failure() {
+        let root = temp("bound");
+        let mut coordinator = coordinator(&root);
+        let mut req = request();
+        req.budget.max_output_bytes = 3;
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::from([Ok(ChildEvent::Output(b"four".to_vec()))]),
+        };
+        let error = coordinator
+            .spawn(&root.join("child"), req, &mut spawner)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            HandoffError::BudgetExceeded { what: "output", .. }
+        ));
+        let records = coordinator.parent_records().unwrap();
+        assert!(matches!(
+            records[1],
+            HandoffRecord::Failed {
+                stage: FailureStage::Child,
+                ..
+            }
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_child_counter_is_enforced_before_completion() {
+        type BoundCase = (
+            &'static str,
+            fn(&mut HandoffBudget),
+            Vec<Result<ChildEvent, ChildError>>,
+        );
+        let cases: [BoundCase; 3] = [
+            (
+                "turns",
+                |budget: &mut HandoffBudget| budget.max_turns = 0,
+                vec![Ok(ChildEvent::TurnComplete)],
+            ),
+            (
+                "tool calls",
+                |budget: &mut HandoffBudget| budget.max_tool_calls = 0,
+                vec![Ok(ChildEvent::ToolCall)],
+            ),
+            (
+                "events",
+                |budget: &mut HandoffBudget| budget.max_events = 1,
+                vec![
+                    Ok(ChildEvent::Output(Vec::new())),
+                    Ok(ChildEvent::Complete {
+                        summary: Vec::new(),
+                    }),
+                ],
+            ),
+        ];
+        for (what, tune, events) in cases {
+            let root = temp(what.replace(' ', "-").as_str());
+            let mut coordinator = coordinator(&root);
+            let mut req = request();
+            tune(&mut req.budget);
+            let mut spawner = Spawner {
+                seen: None,
+                events: events.into(),
+            };
+            let error = coordinator
+                .spawn(&root.join("child"), req, &mut spawner)
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                HandoffError::BudgetExceeded { what: actual, .. } if actual == what
+            ));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[derive(Debug)]
+    struct LongReviewer;
+
+    impl FreshReviewer for LongReviewer {
+        fn review(&mut self, _context: FreshReviewContext) -> Result<ReviewDecision, ChildError> {
+            Ok(ReviewDecision {
+                approved: true,
+                summary: b"too long".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn review_bound_records_a_failed_review() {
+        let root = temp("review-bound");
+        let mut coordinator = coordinator(&root);
+        let mut req = request();
+        req.budget.max_review_bytes = 2;
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::from([Ok(ChildEvent::Complete {
+                summary: b"ok".to_vec(),
+            })]),
+        };
+        let result = coordinator
+            .spawn(&root.join("child"), req, &mut spawner)
+            .unwrap();
+        let error = coordinator.review(&result, &mut LongReviewer).unwrap_err();
+        assert!(matches!(
+            error,
+            HandoffError::BudgetExceeded { what: "review", .. }
+        ));
+        let records = coordinator.parent_records().unwrap();
+        assert!(matches!(
+            records.last(),
+            Some(HandoffRecord::Failed {
+                stage: FailureStage::Review,
+                ..
+            })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn request_rejects_parent_identity_and_oversized_input_before_journal() {
+        let root = temp("invalid");
+        let mut coordinator = coordinator(&root);
+        let mut req = request();
+        req.child_session = id("parent-1");
+        let mut spawner = Spawner {
+            seen: None,
+            events: VecDeque::new(),
+        };
+        assert!(matches!(
+            coordinator.spawn(&root.join("child"), req, &mut spawner),
+            Err(HandoffError::Invalid(
+                "child must have a fresh session identity"
+            ))
+        ));
+        assert!(coordinator.parent_records().unwrap().is_empty());
+
+        let mut req = request();
+        req.task = vec![b'x'; 65 * 1024];
+        assert!(matches!(
+            coordinator.spawn(&root.join("child"), req, &mut spawner),
+            Err(HandoffError::BudgetExceeded { what: "input", .. })
+        ));
+        assert!(coordinator.parent_records().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wire_records_round_trip_without_free_text_delimiter_risk() {
+        let record = HandoffRecord::Spawned {
+            child_session: id("child with spaces"),
+            task: b"a=b\nbytes".to_vec(),
+            context: vec![0, 1, 255],
+            budget: HandoffBudget::default(),
+        };
+        let encoded = encode_record(&record).unwrap();
+        assert_eq!(decode_record(&encoded), Some(record));
+    }
+
+    #[test]
+    fn manifest_exposes_both_host_operations() {
+        let manifest = manifest();
+        assert_eq!(manifest.id.as_str(), PLUGIN_ID);
+        assert_eq!(manifest.contributions.len(), 2);
+        assert_eq!(descriptors().len(), 2);
+    }
+}

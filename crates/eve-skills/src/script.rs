@@ -1,0 +1,525 @@
+//! Declarative script plugins (direction plan, Unit 3).
+//!
+//! A skill tool with a `run:` frontmatter field names an executable
+//! script inside its own skill directory. [`run_skill_tool`] executes
+//! it: params JSON on stdin, result bytes on stdout, diagnostics on
+//! stderr, bounded time and output. No build step, no registry import,
+//! no new manifest shape — the same `SkillTool` the catalog already
+//! projects, now with an executor.
+//!
+//! Contract (normative; also `docs/design/skills-scripts-v0.md`):
+//!
+//! - `run` is a relative normal path (`a/b.sh`, never absolute or
+//!   `..`) resolving under the skill directory. Symlinks are refused.
+//! - The script runs with its working directory set to the skill
+//!   directory and an inherited environment (operators: process env,
+//!   including secrets, is visible to scripts by construction).
+//! - Params arrive as UTF-8 JSON on stdin; stdout (up to
+//!   [`MAX_SCRIPT_OUTPUT_BYTES`]) is the result. Exit 0 succeeds;
+//!   any other exit fails with the stderr excerpt attached.
+//! - The child is killed past `timeout` (capped by
+//!   [`MAX_SCRIPT_TIMEOUT_SECS`]). Descendants that outlive the child
+//!   holding its pipes open cannot block the caller past a short
+//!   reap grace; the result is then marked [`ScriptResult::truncated`].
+
+use super::{relative_is_normal, Skill, SkillError};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Largest params document accepted on stdin.
+pub const MAX_SCRIPT_INPUT_BYTES: usize = 1 << 20;
+/// Largest script stdout accepted (matches the v0 frame cap).
+pub const MAX_SCRIPT_OUTPUT_BYTES: usize = 1 << 20;
+/// Largest stderr excerpt kept for diagnostics.
+pub const MAX_SCRIPT_STDERR_BYTES: usize = 4096;
+/// Longest caller deadline accepted, in seconds.
+pub const MAX_SCRIPT_TIMEOUT_SECS: u64 = 600;
+/// Caller deadline when none is given, in seconds.
+pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 30;
+/// Grace to drain pipes after the child is gone before giving up and
+/// marking the result truncated (orphaned descendants holding pipes).
+const REAP_GRACE: Duration = Duration::from_secs(5);
+/// Poll interval while waiting for the child.
+const WAIT_POLL: Duration = Duration::from_millis(5);
+/// Largest `run:` reference in bytes.
+pub const MAX_RUN_REF_BYTES: usize = 128;
+
+/// Successful script execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptResult {
+    /// Raw stdout bytes (up to [`MAX_SCRIPT_OUTPUT_BYTES`]).
+    pub output: Vec<u8>,
+    /// UTF-8-lossy stderr excerpt (up to [`MAX_SCRIPT_STDERR_BYTES`]).
+    pub stderr: String,
+    /// Process exit code (0 by construction here).
+    pub exit_code: i32,
+    /// True when pipe readers were abandoned (descendants outlived
+    /// the child holding its pipes); `output`/`stderr` are partial.
+    pub truncated: bool,
+}
+
+/// Validates a `run:` frontmatter value: non-empty, short, relative,
+/// all-normal components. Existence and file kind are checked against
+/// the skill directory at parse time, executability at run time.
+pub fn validate_run_ref(path: &Path, run: &str) -> Result<PathBuf, SkillError> {
+    let run = run.trim();
+    if run.is_empty() || run.len() > MAX_RUN_REF_BYTES {
+        return Err(SkillError::InvalidTool {
+            path: path.to_path_buf(),
+            reason: format!("`run` must be 1..={MAX_RUN_REF_BYTES} bytes"),
+        });
+    }
+    // Backslash is a separator on Windows and a valid filename byte
+    // on Unix; refusing it keeps refs portable and unambiguous.
+    if run.contains('\\') {
+        return Err(SkillError::InvalidTool {
+            path: path.to_path_buf(),
+            reason: format!("`run` {run:?} must not contain backslashes"),
+        });
+    }
+    let relative = PathBuf::from(run);
+    if !relative_is_normal(&relative) {
+        return Err(SkillError::InvalidTool {
+            path: path.to_path_buf(),
+            reason: format!("`run` {run:?} must be a relative normal path"),
+        });
+    }
+    Ok(relative)
+}
+
+/// Checks every declared `run` target exists as a non-symlink regular
+/// file under the skill directory. Called by the skill parser after
+/// collecting tools, so missing scripts are malformed skills, not
+/// runtime surprises.
+pub fn validate_run_targets(
+    skill_dir: &Path,
+    tools: &[super::SkillTool],
+) -> Result<(), SkillError> {
+    for tool in tools {
+        let Some(run) = tool.run.as_ref() else {
+            continue;
+        };
+        let target = skill_dir.join(run);
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(SkillError::Symlink { path: target });
+            }
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(SkillError::InvalidTool {
+                    path: tool.source.clone(),
+                    reason: format!("`run` target {} is not a file", target.display()),
+                });
+            }
+            Err(_) => {
+                return Err(SkillError::InvalidTool {
+                    path: tool.source.clone(),
+                    reason: format!("`run` target {} does not exist", target.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Executes one declared tool. Params go to stdin as JSON; stdout is
+/// the result. Exit 0 succeeds, anything else fails, the deadline
+/// kills.
+pub fn run_skill_tool(
+    skill: &Skill,
+    tool_name: &str,
+    params_json: &str,
+    timeout: Duration,
+) -> Result<ScriptResult, SkillError> {
+    if timeout.is_zero() || timeout > Duration::from_secs(MAX_SCRIPT_TIMEOUT_SECS) {
+        return Err(SkillError::InvalidTool {
+            path: skill.source.clone(),
+            reason: format!("timeout must be 1..={MAX_SCRIPT_TIMEOUT_SECS}s"),
+        });
+    }
+    if params_json.len() > MAX_SCRIPT_INPUT_BYTES {
+        return Err(SkillError::TooLarge {
+            path: skill.source.clone(),
+            limit: MAX_SCRIPT_INPUT_BYTES,
+        });
+    }
+    let tool = skill
+        .tools
+        .iter()
+        .find(|tool| tool.name == tool_name)
+        .ok_or_else(|| SkillError::InvalidTool {
+            path: skill.source.clone(),
+            reason: format!("unknown tool {tool_name:?}"),
+        })?;
+    let Some(run) = tool.run.as_ref() else {
+        return Err(SkillError::InvalidTool {
+            path: tool.source.clone(),
+            reason: format!("tool {tool_name:?} declares no `run` script"),
+        });
+    };
+    // Absolute paths throughout: `Command` may resolve a relative
+    // program against the child's working directory (posix_spawn
+    // semantics) instead of ours, so relative skill roots would
+    // otherwise mis-resolve the script.
+    let skill_dir = std::fs::canonicalize(&skill.source).map_err(|error| SkillError::Io {
+        path: skill.source.clone(),
+        detail: error.to_string(),
+    })?;
+    let script = skill_dir.join(run);
+    // Re-check kind at run time: the directory may have changed since
+    // discovery (TOCTOU is inherent here; this narrows the window and
+    // turns swaps into errors instead of silent mis-execution).
+    match std::fs::symlink_metadata(&script) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(SkillError::Symlink { path: script });
+        }
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(SkillError::InvalidTool {
+                path: tool.source.clone(),
+                reason: format!("`run` target {} is not a file", script.display()),
+            });
+        }
+        Err(error) => {
+            return Err(SkillError::Io {
+                path: script,
+                detail: error.to_string(),
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = std::fs::metadata(&script)
+            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if !executable {
+            return Err(SkillError::NotExecutable { path: script });
+        }
+    }
+    let mut child = Command::new(&script)
+        .current_dir(&skill_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| SkillError::Io {
+            path: script.clone(),
+            detail: error.to_string(),
+        })?;
+    // Params in, then close stdin for a clean EOF. A broken pipe
+    // means the child already exited; the wait below reports it.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(params_json.as_bytes());
+    }
+    let (sender, receiver) = mpsc::channel();
+    spawn_drain(child.stdout.take(), MAX_SCRIPT_OUTPUT_BYTES, sender.clone());
+    spawn_drain(child.stderr.take(), MAX_SCRIPT_STDERR_BYTES, sender);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|error| SkillError::Io {
+            path: script.clone(),
+            detail: error.to_string(),
+        })? {
+            Some(status) => break status,
+            None => {
+                if started.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SkillError::TimedOut {
+                        path: script,
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+                std::thread::sleep(WAIT_POLL);
+            }
+        }
+    };
+    // Drain with grace: orphaned descendants holding pipes open mark
+    // the result truncated instead of hanging the caller.
+    let mut output = Vec::new();
+    let mut stderr = Vec::new();
+    let mut truncated = false;
+    for _ in 0..2 {
+        match receiver.recv_timeout(REAP_GRACE) {
+            Ok((is_stdout, mut bytes)) => {
+                if is_stdout {
+                    output.append(&mut bytes);
+                } else {
+                    stderr.append(&mut bytes);
+                }
+            }
+            Err(_) => {
+                truncated = true;
+            }
+        }
+    }
+    let code = status.code().unwrap_or(-1);
+    if code != 0 {
+        return Err(SkillError::ScriptFailed {
+            path: script,
+            code,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        });
+    }
+    if output.len() > MAX_SCRIPT_OUTPUT_BYTES {
+        return Err(SkillError::TooLarge {
+            path: script,
+            limit: MAX_SCRIPT_OUTPUT_BYTES,
+        });
+    }
+    Ok(ScriptResult {
+        output,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        exit_code: code,
+        truncated,
+    })
+}
+
+/// Reads one pipe fully on a thread, posting `(is_stdout, bytes)`.
+/// Output stops at `cap + 1` so oversize is detectable, not fatal.
+fn spawn_drain(
+    pipe: Option<impl Read + Send + 'static>,
+    cap: usize,
+    sender: mpsc::Sender<(bool, Vec<u8>)>,
+) {
+    let is_stdout = cap == MAX_SCRIPT_OUTPUT_BYTES;
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let room = (cap + 1).saturating_sub(bytes.len());
+                        bytes.extend_from_slice(&chunk[..read.min(room)]);
+                        if bytes.len() > cap {
+                            // Keep draining so the child never blocks
+                            // on a full pipe; the caller reports
+                            // oversize from the length.
+                            let mut sink = [0u8; 8192];
+                            while pipe.read(&mut sink).map(|n| n > 0).unwrap_or(false) {}
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = sender.send((is_stdout, bytes));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{parse_skill_dir, SkillCatalog};
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("eve-script-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn skill_dir(name: &str, skill_md: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = scratch(name);
+        let dir = root.join("scope/my-skill");
+        std::fs::create_dir_all(&dir).expect("skill dir");
+        std::fs::write(dir.join("SKILL.md"), skill_md).expect("manifest");
+        for (rel, body) in files {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent");
+            }
+            std::fs::write(&path, body).expect("resource");
+        }
+        dir
+    }
+
+    const ECHO_MD: &str = "---\nname: my-skill\ndescription: Script skill.\n---\nDo things.\n";
+    const ECHO_TOOL: &str =
+        "---\nname: echo\ndescription: Echo params.\nrun: echo.sh\n---\nEchoes.\n";
+
+    #[test]
+    fn run_ref_validation_rejects_escapes() {
+        let path = Path::new("t.md");
+        assert!(validate_run_ref(path, "echo.sh").is_ok());
+        assert!(validate_run_ref(path, "scripts/echo.sh").is_ok());
+        for bad in ["", "/abs.sh", "../up.sh", "a/../../b.sh", "C:\\win.sh"] {
+            assert!(validate_run_ref(path, bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_run_ref(path, &"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn parse_accepts_run_and_rejects_missing_script() {
+        let dir = skill_dir(
+            "parse-run",
+            ECHO_MD,
+            &[("tools/echo.md", ECHO_TOOL), ("echo.sh", "#!/bin/sh\n")],
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+        assert_eq!(skill.tools[0].run.as_deref(), Some(Path::new("echo.sh")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+
+        let missing = skill_dir("parse-missing", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        let error = parse_skill_dir(&missing).expect_err("missing script");
+        assert!(matches!(error, SkillError::InvalidTool { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(missing.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn parse_rejects_absolute_run_target() {
+        let bad_tool = "---\nname: echo\ndescription: Echo.\nrun: /bin/echo\n---\n";
+        let dir = skill_dir("parse-abs", ECHO_MD, &[("tools/echo.md", bad_tool)]);
+        assert!(parse_skill_dir(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn inline_tools_accept_run() {
+        let md = "---\nname: inline-skill\ndescription: Inline.\ntools:\n  - name: upper\n    description: Uppercase.\n    run: upper.sh\n---\nDo.\n";
+        let dir = skill_dir("parse-inline", md, &[("upper.sh", "#!/bin/sh\n")]);
+        let skill = parse_skill_dir(&dir).expect("parses");
+        assert_eq!(skill.tools[0].run.as_deref(), Some(Path::new("upper.sh")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// Script execution tests need a real process spawn: Unix-only,
+    /// matching the runner's executable-bit contract.
+    #[cfg(unix)]
+    fn executable(dir: &Path, rel: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(rel);
+        std::fs::write(&path, body).expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_echoes_params_from_stdin() {
+        let dir = skill_dir("run-echo", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\ncat\n");
+        let report = SkillCatalog::discover(&[dir.parent().unwrap()]).expect("discovers");
+        let skill = report.index.get("my-skill").expect("skill");
+        let result = run_skill_tool(skill, "echo", "{\"msg\":\"hi\"}", Duration::from_secs(10))
+            .expect("runs");
+        assert_eq!(result.output, b"{\"msg\":\"hi\"}");
+        assert_eq!(result.exit_code, 0);
+        assert!(!result.truncated);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_failure_carries_exit_and_stderr() {
+        let dir = skill_dir("run-fail", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\necho boom >&2\nexit 3\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let error =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10)).expect_err("fails");
+        match error {
+            SkillError::ScriptFailed { code, stderr, .. } => {
+                assert_eq!(code, 3);
+                assert!(stderr.contains("boom"), "{stderr}");
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_timeout_kills_and_reports() {
+        let dir = skill_dir("run-timeout", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\nsleep 30\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let error =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(2)).expect_err("times out");
+        assert!(matches!(error, SkillError::TimedOut { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_oversize_output_is_refused() {
+        let dir = skill_dir("run-big", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\nhead -c 2000000 /dev/zero\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let error =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(15)).expect_err("too large");
+        assert!(matches!(error, SkillError::TooLarge { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_must_be_executable_and_known() {
+        let dir = skill_dir(
+            "run-exec",
+            ECHO_MD,
+            &[
+                ("tools/echo.md", ECHO_TOOL),
+                ("echo.sh", "#!/bin/sh\ncat\n"),
+            ],
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let error =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10)).expect_err("not exec");
+        assert!(matches!(error, SkillError::NotExecutable { .. }), "{error}");
+        let missing = run_skill_tool(&skill, "nope", "{}", Duration::from_secs(10)).expect_err("x");
+        assert!(
+            matches!(missing, SkillError::InvalidTool { .. }),
+            "{missing}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// Relative skill roots must work: the runner canonicalizes
+    /// before spawn (posix_spawn would otherwise resolve the script
+    /// against the child's working directory). Uses a path relative
+    /// to the test process working directory (the package root).
+    #[cfg(unix)]
+    #[test]
+    fn relative_skill_root_runs() {
+        let anchor = PathBuf::from("target/eve-relative-skill-test");
+        let _ = std::fs::remove_dir_all(&anchor);
+        let dir = anchor.join("scope/rel-skill");
+        std::fs::create_dir_all(&dir).expect("skill dir");
+        std::fs::write(dir.join("SKILL.md"), ECHO_MD).expect("manifest");
+        std::fs::create_dir_all(dir.join("tools")).expect("tools dir");
+        std::fs::write(dir.join("tools/echo.md"), ECHO_TOOL).expect("tool");
+        executable(&dir, "echo.sh", "#!/bin/sh\ncat\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        assert!(!skill.source.is_absolute(), "relative stays relative");
+        let result = run_skill_tool(&skill, "echo", "{\"r\":1}", Duration::from_secs(10))
+            .expect("runs with relative root");
+        assert_eq!(result.output, b"{\"r\":1}");
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_skill_keeps_runnable_scripts() {
+        use super::super::{InstallOptions, SkillInstaller};
+        let source = skill_dir("install-src", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&source, "echo.sh", "#!/bin/sh\ncat\n");
+        let root = scratch("install-root");
+        let installed = SkillInstaller::new(&root)
+            .install_local(&source, InstallOptions { replace: false })
+            .expect("installs");
+        let skill = parse_skill_dir(&installed.destination).expect("parses");
+        let result = run_skill_tool(&skill, "echo", "{\"ok\":true}", Duration::from_secs(10))
+            .expect("runs after install");
+        assert_eq!(result.output, b"{\"ok\":true}");
+        let _ = std::fs::remove_dir_all(source.parent().unwrap().parent().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

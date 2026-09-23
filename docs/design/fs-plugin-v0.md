@@ -1,0 +1,57 @@
+//! Filesystem plugin contract (EVE-23): `eve-fs` operations,
+//! schemas, path/symlink/stale-edit semantics, and limits.
+
+# Filesystem plugin v0 (`eve-fs`)
+
+First-party subprocess plugin over `eve-plugin-api` v0. Speaks the
+production framing/handshake/call protocol; params are strict JSON
+objects with string/integer values only (bounded by the wire frame
+cap; the plugin parses without third-party dependencies; `\b`/`\f`
+escapes are accepted per JSON).
+
+## Operations
+
+| Method | Params | Effect | Bounds |
+| --- | --- | --- | --- |
+| `fs/read` | `path`, `offset?` (int, default 0), `limit?` (int, default 32768) | Returns the byte range as output | `limit ≤ 32768`; `offset` within file; output under the 64 KiB call cap |
+| `fs/list` | `path` | Returns newline-joined entry names (sorted, no `.`/`..`) | ≤ 1024 entries; names only, never recursive |
+| `fs/write` | `path`, `content` | Creates or replaces the whole file | `content ≤ 65536` bytes; parent must exist; never creates parent dirs |
+| `fs/edit` | `path`, `expected`, `replacement` | Replaces the single occurrence of `expected` | `expected` non-empty, exactly one occurrence or conflict; atomic via temp+rename |
+
+`fs/edit` is the exact-edit primitive: zero occurrences means the
+file changed underneath the caller (stale edit → conflict error, no
+write); more than one occurrence means ambiguous (no write — the
+caller must narrow `expected`). Whole-file `expected` is allowed but
+never required.
+
+## Path scoping (not a sandbox)
+
+- The plugin takes one absolute root argv. Every `path` must be
+  absolute; the parent chain is canonicalized (symlinks resolved)
+  and must stay under the root, else `outside-root`.
+- Symlinks inside the root that resolve outside are refused, not
+  followed. Non-UTF8 names are refused.
+- This is path scoping, **not a sandbox**: check-then-act races,
+  hardlink tricks, and a hostile root owner are out of scope. Never
+  describe it as a sandbox or containment boundary.
+
+## Errors (plugin `RpcError` codes)
+
+| Code | Meaning |
+| --- | --- |
+| -32010 | `not-found`: path (or edit parent) missing |
+| -32011 | `outside-root`: escapes the root after resolution |
+| -32012 | `conflict`: stale (0 occurrences) or ambiguous (>1) edit |
+| -32013 | `too-large`: over a bound above |
+| -32014 | `not-a-file` / `not-a-dir`: wrong file type |
+| -32015 | `io`: OS failure (permission, full disk, ...) with message |
+| standard | `unknown_method`, malformed params, output cap (protocol) |
+
+## Approval shape
+
+Catalog descriptors: `fs/read`, `fs/list`, `fs/write`, `fs/edit`
+(all Tool). `path` required string everywhere; `offset`/`limit`
+optional integers; `content`/`expected`/`replacement` required
+strings. Hosts wire their own allow/ask/deny policy over these
+names — denial happens before dispatch, so a denied write leaves
+the file untouched (covered by test).

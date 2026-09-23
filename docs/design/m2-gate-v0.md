@@ -1,0 +1,46 @@
+# M2 alpha gate (EVE-38)
+
+## Carried coverage (no new unit tests needed)
+
+| M2 acceptance | Coverage |
+| --- | --- |
+| Local/pinned install lifecycle | `eve-install/tests/install.rs` (12): interruption, conflicts, checksums, idempotent removal, build approval, no ambient scripts, pinned git, lock contention, recovery sweep |
+| Markdown/viewport/input + headless parity | `eve-tui/tests/chat.rs` (26) + `eve-frontend` parity legs in M1-D |
+| Commands/prompts + resume/list + branches | `eve-commands/tests/discover.rs` (8+2), `eve-core/tests/segments.rs` listing (3), `eve-loop/tests/nav.rs` (2), `eve-cli/tests/nav.rs` (3) |
+| Bounded context + compaction | `eve-core` context units (3), `eve-loop/tests/compact.rs` (6) |
+| Config precedence/secrets/redaction | `eve-config/tests/config.rs` |
+| MCP negotiation/permission/timeout | `eve-mcp/tests/mcp.rs` (fixture-mcp stdio server) |
+| M1 mocked coding session + parity | `eve-m0/tests/m1_gate.rs` unmodified |
+
+## Integration deltas (EVE-38 work)
+
+All new tests live in `crates/eve-m0/tests/m2_gate.rs`, use one
+clean temporary profile per test (installer store, plugin source,
+config file, session segments — nothing shared, nothing touching
+the real home), and drive the REAL `fixture-mcp` sibling binary.
+No sleeps; every wait is a client deadline.
+
+1. **M2-A install + configure** (`install_and_configure_clean_profile`):
+   local plugin install into the profile store, enable, status, then
+   a 0600 user-layer config allowlisting the same name; the gate
+   asserts lifecycle state and effective config agree.
+2. **M2-B session + MCP + resume**
+   (`mocked_session_calls_mcp_tool_and_resumes`): the scripted
+   provider calls `mcp/fx/echo` through the negotiated registry path
+   (contribution + descriptor from live `list_tools`); the echo
+   settles with durable output; reopen continues numbering and the
+   five-fact history replays dense.
+3. **M2-C parity** (`headless_and_tui_agree_on_alpha_session`):
+   `HeadlessRunner` replay drives `ChatView`; session text, tool
+   standing, and turn marker surface in the view and in the
+   `TestBackend` render.
+4. **Evidence report** `docs/design/reviews/eve38-evidence/`:
+   disposition table separating tested behavior, portability gaps,
+   and deferred features.
+
+## Non-goals
+
+No real network, no paid providers, no real user repositories, no
+`--global` git identity, no executed plugin binaries (the fixture
+plugin is installed and enabled, never run — execution belongs to
+the supervision/conformance gates).

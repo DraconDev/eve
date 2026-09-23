@@ -1,0 +1,99 @@
+# Commands, prompt assets and session navigation v0 (EVE-35)
+
+Declarative slash-commands (`/name args`) resolve to prompt-asset text.
+Assets are data: discovery reads files, resolution substitutes text, and
+nothing in this item executes plugins, shells, or models. Storage
+invariants stay core-owned: listing scans through core's segment-header
+readers, and resume reopens through the existing
+`create_or_recover`/`AgentLoop::open` path — never hand-parsed bytes.
+
+## Asset format (one file per command, `<name>.md`, ≤ 64 KiB)
+
+```md
+# review
+> Review the working diff for correctness.
+---
+Look at {args} and report issues in priority order.
+```
+
+- Line 1 must be `# <name>` where `<name>` matches the file stem and
+  the command-name rules (lowercase ASCII alnum + `-`, 1..=64 chars).
+- Optional `> description` lines (each ≤ 256 chars) follow.
+- A `---` separator ends the header; the remainder is the prompt body.
+- `{args}` in the body expands to the invocation's argument text
+  (verbatim, no quoting or shell interpretation). Unknown `{...}`
+  tokens are left literal — never an error, never executed.
+- No frontmatter, no YAML, no includes, no directives: anything beyond
+  the shape above is body text, not behavior.
+
+## Discovery and collisions (`eve-commands`)
+
+`CommandIndex::discover(dirs)` takes explicit operator-named
+directories only — no ambient search, no `$PATH`, no recursion into
+nested dirs (one level: `<dir>/*.md`). Per file: oversize, bad name,
+stem/name mismatch, missing separator, empty body → typed
+`AssetError` naming the file and the reason.
+
+- Same name + byte-identical body in two dirs → deduped (first dir
+  wins, recorded as `shadowed_identical` — convergent, not an error).
+- Same name + different body → `Collision` naming both files; the
+  index keeps the first and reports every collision. There is no
+  merge and no precedence magic beyond first-dir-wins.
+- Resolution `resolve("/name rest")` requires the `/` prefix and a
+  known name; unknown names and bare words are typed errors, never
+  prefix-guessed. `apply` returns the expanded prompt string.
+
+Discovery opens no subprocess and imports no plugin code: the
+no-implicit-execution fixture asserts resolution output while a
+decoy executable asset sits undiscovered (wrong extension) and
+unexecuted.
+
+## Session navigation (explicit resume/list flows)
+
+- `resume` = reopen what exists: `AgentLoop::open` (or
+  `LockedSegmentWriter::create_or_recover`) on an existing session
+  dir replays first — provider polling never precedes persistence —
+  and continues turn numbering (`next_turn`) with `parent` set to the
+  recovered high-water mark. Restart navigation fixtures assert:
+  run → drop → reopen reports the same `next_turn` continuation and
+  the second run's first event parents onto the first run's tail.
+- `list` = read-only core scan: `sessions_in_dir` reads segment
+  headers only (no session lock, no quota ledger), returning distinct
+  session ids in sorted order. Foreign/corrupt files are skipped with
+  a count, never fatal, never interpreted. The CLI prints one id per
+  line plus the skip count to stderr.
+- CLI surface: `eve list <segments-dir>` and
+  `eve resume --headless <root> <session-id>` (the latter reopens the
+  existing session through the same scripted loop as `run` and fails
+  when the session has no history — resuming nothing is an error, not
+  a fresh session in disguise).
+
+## Branch semantics (as implemented, not as wished)
+
+Envelopes carry `branch: BranchId` plus `parent: Option<Sequence>`
+(session-wide ancestry, absent at root). v0 enforcement is narrow and
+explicit:
+
+- The writer binds every appended event to the session it was opened
+  with; cross-session events fail loudly (`replay_session_dir`
+  rejects them rather than leaking across).
+- `AgentLoop::open` binds one branch for the process lifetime; every
+  event it journals carries that branch with `parent` chaining onto
+  the previous sequence (recovered high-water at open, then the last
+  ack). Replay returns session-wide sequence order across branches —
+  branches are labels with ancestry, not isolated logs.
+- There is no branch creation, deletion, or merge API in v0, and no
+  validation that a branch's parents stay on-branch: a host may
+  resume a session under a new branch id, in which case the new
+  branch's root parents onto the old branch's tail (documented fork
+  pattern, asserted by fixture). Anything stronger is a later item.
+
+## Gates (no network, no paid calls)
+
+Discovery/collision/malformed-asset fixtures, restart-navigation
+fixtures (numbering + parentage across reopen), branch fork-pattern
+fixture, no-implicit-execution fixture, CLI `list`/`resume` fixtures
+over scripted sessions, plus the workspace-wide EVE-03 gates
+(`fmt --check`, `check --workspace`, `clippy --workspace
+--all-targets -- -D warnings`, `test --workspace`) and repeated
+default-parallel runs.

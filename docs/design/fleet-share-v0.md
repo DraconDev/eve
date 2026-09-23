@@ -1,0 +1,63 @@
+# EVE-69 — Headless fleet mode + signed catalog sharing (no registry)
+
+## Goal
+
+Many sessions run under one observer, and operators exchange tool
+catalogs as signed files with signatures verified — still no central
+registry, no network, no new vendored dependencies.
+
+## Fleet (`eve-fleet`)
+
+One `Fleet` owns N headless sessions; one `FleetObserver` sees them
+all. Each session runs on its own thread with its own root dir (own
+journal, own kernel lock — sessions never share state), a scripted
+provider, and an echo executor. The observer collects `SessionReport`s
+over an mpsc channel:
+
+- `Fleet::spawn(spec)` returns `(FleetHandle, FleetObserver)`.
+  The handle joins threads; the observer `poll()`s available reports
+  while running and `drain()`s at the end.
+- `SessionReport { session, turns_completed, calls_settled,
+  calls_failed, calls_denied, outcome }` mirrors the loop's
+  `RunReport` plus the session name — pixels never enter: fleet mode
+  is headless by construction.
+- Bounds: `MAX_SESSIONS = 64` per fleet, per-session `max_turns` from
+  the spec, one provider script cloned per session. A session that
+  fails to open journals nothing and reports `OpenFailed` — one bad
+  session never wedges the observer.
+
+## Signed catalogs (`eve-share`)
+
+Operators export a `ToolCatalog` to a file, hand it to another
+operator out of band, and the importer verifies before merging —
+trust lives in a local `TrustSet` of public keys, never a registry.
+
+- Keys: Ed25519 via `aws-lc-rs` (already vendored through
+  `eve-provider`'s rustls provider; no new vendoring). Private keys
+  stay PKCS#8 with the operator; public keys are raw 32-byte files.
+- Envelope (hand-rolled LE codec, same discipline as
+  `session_state`): magic `EVESHR01`, version u16 (=1), key id
+  (first 8 bytes of sha256(pubkey)), issued/expires u64 seconds,
+  entry count u32, entries sorted by tool name, 64-byte signature
+  over all preceding bytes.
+- Entry encoding: tool name, description, owning plugin id,
+  required/optional params (name + `ParamKind` tag byte each), all
+  u16-length-prefixed. Caps: 256 entries, 4KiB per entry, 1MiB total.
+- `TrustSet::verify(envelope, now_secs)` authenticates before
+  interpreting: bad magic/version, unknown signer, then signature
+  over the body — only after the signature passes do lifetime shape,
+  expiry (`now >= expires`, 300s issued-skew allowed), and entry
+  decode run. Any tamper in the signed bytes reports `BadSignature`,
+  never a content error over untrusted bytes. A verified envelope yields
+  `Vec<(ToolDescriptor, PluginId)>`; the caller merges through the
+  normal `ToolCatalog::build` path, so imported descriptors face the
+  same validation as local ones. Same name + identical descriptor
+  dedupes; same name + different descriptor refuses the import.
+- Expiry is mandatory (`expires > issued`, max 366 days out) — a
+  stolen catalog file is a bounded weapon.
+
+## What this does NOT do
+
+No discovery, no revocation lists, no key rotation protocol: removing
+a pubkey from the local trust file is the revocation story. No TUI
+surface: fleet status renders as text rows for operators who ask.

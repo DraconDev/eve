@@ -1,0 +1,132 @@
+# Eve roadmap: from alpha to Codex/Pi parity and beyond
+
+Standing rule: **take aggressively from the best, reimplement cleanly.**
+Ideas, protocols, and UX patterns are fair game; verbatim code is not —
+check licenses before porting, and keep every take behind Eve's own
+contracts and gates. When Codex, Pi, or anyone else ships something
+better, the response is a roadmap row and a conformance test, not envy.
+
+Status: alpha verified on `x86_64-unknown-linux-gnu` (see
+`docs/release/alpha-readiness.md`). EVE-01–EVE-52 done: durable
+journal core, subprocess plugin protocol + conformance, fixture
+frontend parity, starter templates, community guide, observability,
+bounded soak harness, local packaging + smoke, provider auth +
+model catalog.
+
+## Where Eve stands vs the field (honest, Sept 2026)
+
+- **Codex (Rust) — the pace car.** Ahead on everything a daily
+driver touches: multi-provider auth, model switching, streaming
+render, slash commands, approvals UX, `exec` mode for CI,
+sandboxing, project docs. Eve's answers: EVE-53–EVE-62 close
+the chat gap one contract at a time; Eve's edge to build is
+the durable journal underneath (every turn replayable, every
+byte budgeted) — Codex can't reconstruct what it didn't record.
+- **Pi (this harness) — the orchestration bar.** Subagents,
+skills, hooks, checkpoints, long-run supervision. Eve's
+plugin protocol + conformance rig is arguably *stricter* than
+Pi's extension story; what's missing is the agent layer on top
+(EVE-63–EVE-70). Take the patterns (bounded handoffs,
+frontmatter skill manifests, fresh-context review),
+reimplement the loaders.
+- **DeepSeek / Grok harnesses — model shops.** They compete on
+weights and price behind thin clients. Lesson, not threat:
+providers are interchangeable commodities, so Eve must make
+swapping one a config change, not a migration (EVE-54 matrix
++ EVE-76 evals pin behavior per model).
+- **Eve's unfair advantages to press:** the journal (replay,
+audit, resume for free), the conformance culture (fixture
+frontends, negative gates), offline-first std-only builds.
+Nobody else can `replay` a Tuesday. Double down there while
+closing the chat gap.
+
+## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)
+
+- **EVE-52 (active): provider auth + model catalog.** Key storage
+  with tight permissions, `eve login/logout/models`, per-provider
+  model list on the OpenAI HTTP/SSE bones. Keys never in logs.
+- **EVE-53: real chat completions.** Streaming POST, SSE parsing
+  into the TUI renderer, retries with backoff, timeouts, per-model
+  context budgets. Manual-key first, catalog-driven right after.
+- **EVE-54: provider matrix.** OpenAI-compatible base + Anthropic,
+  DeepSeek, xAI (Grok), Gemini mappings. Take: Codex's provider
+  table approach — one auth shape, per-provider request shaping.
+- **EVE-55: cost/latency ledger.** Per-call usage records in the
+  session journal; `eve usage` summary. Needed before agents can
+  spend money unattended.
+
+## Phase 2 — Chat parity with Codex (EVE-56–EVE-62)
+
+- Slash commands (`/model`, `/compact`, `/resume`, `/diff`,
+  `/undo`), `@`-file mentions, `!` shell escapes.
+- Streaming markdown cells, diff view for edits, approval prompts
+  wired to the existing Allow/Ask/Deny policy (the policy exists —
+  take Codex's *presentation*, keep Eve's *semantics*).
+- Model switcher fed by the EVE-52 catalog, project docs
+  (`AGENTS.md`-style context files), checkpoint/restore of session
+  state, non-interactive `exec` mode for CI (take: `codex exec`).
+- Sandboxing ladder for tool execution (take the shape, adapt the
+  mechanism to Linux namespaces/containers).
+
+## Phase 3 — Orchestration depth vs Pi (EVE-63–EVE-70)
+
+- Subagents with bounded handoffs and fresh-context review.
+- Skills system (EVE-64 implemented in `eve-skills`: directory-scoped
+  capabilities, bounded frontmatter manifests, local atomic install,
+  and approval-catalog projection).
+- EVE-65 implemented: session lifecycle hooks and a bounded,
+  session-owned background task manager (see
+  `docs/design/hooks-tasks-v0.md`); MCP client remains next (the
+  `fixture-mcp` bones exist).
+- Session persistence + resume across restarts, goal ledger
+  import (what Pi's GLLA does for long runs — Eve's journal is the
+  natural substrate).
+
+## Phase 4 — Ecosystem (EVE-71–EVE-76)
+
+- Plugin SDK polish per language, WASM tools stable, signed
+  catalog sharing between operators (still no central registry).
+- Headless fleet mode: many sessions, one observer.
+- Evals: recorded-fixture regression per provider/model so a
+  model swap can't silently regress behavior.
+
+## Phase 5 — Beta exit (EVE-77–EVE-80)
+
+- Cross-platform runners (aarch64 Linux, macOS, Windows) with the
+  same smoke contract; the 8-hour soak for real; docs site;
+  `cargo install eve` as the headline channel.
+
+## Phase 6 — Plugin program follow-ups (EVE-81+)
+
+Decided in the plugin-loadout program (`docs/design/plugin-loadout-v0.md`,
+Units 1–11 shipped): the v0 ABI is frozen with SDK-first authoring, the
+default loadout is core + fs/bash/git/provider/skills/TUI behind the
+public ABI, safety is YOLO with the shell gate + project trust, and the
+core is hardened (workspace lints, O_EXCL placement, bounded reads,
+0600-atomic secret stores, 1.95 MSRV). Left for owners:
+
+- **EVE-81: Eve license.** Required before any upstream borrowing
+  beyond ideas — and before any distribution beyond local builds.
+- **EVE-82: WASM authoring tier.** SDK-shaped guest authoring over
+  the proven v0 semantics (fuel/memory/allowlist caps exist in
+  `eve-plugin-wasm`; the minutes-to-working story does not).
+- **EVE-83: trust for repo-local skills, templates, and community
+  plugins.** Project trust currently gates foreign docs; the same
+  ask/always/never decision should cover the other
+  prompt-injection vectors Pi actually gates.
+- **EVE-84: recursive discovery.** `AGENTS.md` per subdirectory and
+  glob includes, arriving with sandbox scoping (deferred by
+  `docs/design/project-docs-v0.md`).
+- **EVE-85: destructive classification beyond shell.** The gate
+  pins `tool/shell` only; file/network destructive sets need
+  per-tool policy UX that survives the YOLO default.
+- **EVE-86: LSP/DAP tools.** Backlog item only — needs design +
+  conformance before any implementation.
+- Guardrail (standing): any registry/index/upload work stays out
+  of scope and needs separate authorization; review each row
+  against the non-goals below.
+
+## Non-goals (standing)
+
+No hosted registry, no security certification claims, no silent
+auto-update, no analytics/telemetry without explicit opt-in.

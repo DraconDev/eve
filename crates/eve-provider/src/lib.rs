@@ -1,0 +1,25 @@
+//! Provider contracts and the OpenAI-compatible streaming adapter.
+
+mod cost;
+mod json;
+mod openai;
+mod provider;
+mod shapes;
+
+pub use cost::{
+    cost_estimate_usd_micro, overlay_price, parse_overlay, OverlayRate, PricingOverlay,
+    PRICING_OVERLAY_VERSION, PRICING_VERSION,
+};
+pub use json::{esc, parse as parse_json, parse_floats as parse_json_floats, JVal, JsonError};
+pub use openai::{
+    http_get, http_post_form, parse_models, HttpResponse, ModelInfo, OpenAiAdapter, SseParser,
+    MAX_HEADER_BYTES, MAX_HTTP_BODY_BYTES, MAX_LINE_BYTES, MAX_MODELS_BODY_BYTES,
+    MAX_MODELS_LISTED, MAX_RESPONSE_BYTES,
+};
+pub use provider::{
+    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, ProviderConfig,
+    ProviderError, ToolDef, Usage, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT, MAX_IDLE_TIMEOUT,
+};
+pub use shapes::{
+    default_base_url, shape_for_provider, ApiShape, SseStreamState, ANTHROPIC_DEFAULT_MAX_TOKENS,
+};

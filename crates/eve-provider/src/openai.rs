@@ -1,0 +1,990 @@
+//! Streaming adapter over std TCP (+ vendored rustls for `https://`).
+//!
+//! One transport serves the whole provider matrix (`crate::shapes`):
+//! per-shape auth headers, chat paths/bodies, models documents, and
+//! SSE line/terminal semantics over a shared socket+framing core.
+//! v0 tests run fully offline against loopback mocks (plain and
+//! TLS with a checked-in test root).
+
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use crate::provider::{
+    CancelFlag, ChatRequest, Chunk, FinishReason, ProviderConfig, ProviderError, MAX_IDLE_TIMEOUT,
+};
+use crate::shapes::{ApiShape, SseStreamState};
+
+/// Total response body ceiling (headers excluded).
+pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
+/// One SSE line ceiling (the `[DONE]` marker excluded from spirit
+/// but not from the check — anything that long is corrupt).
+pub const MAX_LINE_BYTES: usize = 64 << 10;
+/// Response header block ceiling.
+pub const MAX_HEADER_BYTES: usize = 16 << 10;
+/// Non-2xx body head kept for diagnostics.
+pub const MAX_STATUS_BODY_HEAD: usize = 2048;
+/// `GET /models` body ceiling: ids are short, catalogs are not huge.
+pub const MAX_MODELS_BODY_BYTES: usize = 64 << 10;
+/// Cap on listed model ids (catalogs beyond this are truncated).
+pub const MAX_MODELS_LISTED: usize = 1024;
+
+/// One catalog entry from `GET {base}/models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// Opaque model id, e.g. `gpt-4o-mini`.
+    pub id: String,
+}
+
+/// Parses an OpenAI-style models document (`{"data": [{"id": …}]}`)
+/// into ids. Kept as the compatibility entry point; the matrix
+/// parses through [`ApiShape::parse_models`].
+pub fn parse_models(body: &[u8]) -> Result<Vec<ModelInfo>, ProviderError> {
+    ApiShape::OpenAi.parse_models(body)
+}
+
+/// Parsed `http(s)://host[:port][/prefix]` target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    host: String,
+    port: u16,
+    prefix: String,
+    /// True for `https://`: the socket is upgraded with rustls.
+    tls: bool,
+}
+
+fn parse_target(base_url: &str) -> Result<Target, ProviderError> {
+    let (rest, tls) = match base_url.strip_prefix("http://") {
+        Some(rest) => (rest, false),
+        None => match base_url.strip_prefix("https://") {
+            Some(rest) => (rest, true),
+            None => {
+                return Err(ProviderError::Transport(format!(
+                    "base URL must start with http:// or https://, got {base_url:?}"
+                )));
+            }
+        },
+    };
+    if rest.is_empty() {
+        return Err(ProviderError::Transport(
+            "empty http:// base URL".to_string(),
+        ));
+    }
+    let (authority, prefix) = match rest.find('/') {
+        // Trailing slashes are stripped so `{prefix}/models` never
+        // doubles into `//models` for slash-terminated base URLs.
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(ProviderError::Transport("missing host".to_string()));
+    }
+    // Last colon splits host/port; a bare host defaults to 80.
+    // IPv6 literals are out of scope for v0 (loopback tests use
+    // 127.0.0.1) and refused loudly rather than misparsed.
+    if authority.starts_with('[') {
+        return Err(ProviderError::Transport(
+            "IPv6 literals are unsupported in v0".to_string(),
+        ));
+    }
+    let (host, port) = match authority.rfind(':') {
+        Some(i) => {
+            let port: u16 = authority[i + 1..]
+                .parse()
+                .map_err(|_| ProviderError::Transport(format!("bad port in {authority:?}")))?;
+            (&authority[..i], port)
+        }
+        // Scheme defaults: 80 for plain, 443 for TLS.
+        None => (authority, if tls { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(ProviderError::Transport("missing host".to_string()));
+    }
+    Ok(Target {
+        host: host.to_string(),
+        port,
+        prefix,
+        tls,
+    })
+}
+
+/// Token-safe head: printable ASCII kept, `"`/`\` neutralized so the
+/// string can never break JSON framing, everything else a space.
+fn token_clean(head: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for ch in head.chars() {
+        if out.len() >= cap {
+            break;
+        }
+        match ch {
+            '"' => out.push('\''),
+            '\\' => out.push('/'),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn transport(detail: &str) -> ProviderError {
+    ProviderError::Transport(token_clean(detail, 200))
+}
+
+fn io_error(error: std::io::Error) -> ProviderError {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        ProviderError::Timeout
+    } else {
+        transport(&error.to_string())
+    }
+}
+
+fn tls_error(error: impl std::fmt::Display) -> ProviderError {
+    transport(&error.to_string())
+}
+
+/// Connected socket: plain TCP, or TCP upgraded with rustls.
+/// Both halves implement `Read`+`Write`, so the framing core
+/// above never knows which one it reads.
+enum Stream {
+    Plain(TcpStream),
+    // Boxed: the TLS session state is ~1 KiB; boxing keeps `Conn`
+    // small while the `Read`+`Write` impls stay uniform.
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(stream) => stream.read(buf),
+            Stream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(stream) => stream.write(buf),
+            Stream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(stream) => stream.flush(),
+            Stream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Trust roots: the Mozilla bundle plus operator/test extras from
+/// `EVE_TLS_EXTRA_ROOTS` (a PEM file path; missing or unparsable
+/// entries are ignored so one bad cert never kills the bundle).
+fn tls_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(path) = std::env::var("EVE_TLS_EXTRA_ROOTS") {
+        if let Ok(bytes) = std::fs::read(&path) {
+            let mut cursor = std::io::Cursor::new(bytes);
+            while let Ok(Some(der)) = rustls_pemfile::read_one(&mut cursor) {
+                if let rustls_pemfile::Item::X509Certificate(der) = der {
+                    let _ = roots.add(der);
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Upgrades a connected TCP socket to TLS for `host` (SNI +
+/// hostname/IP verification via rustls; DNS names and IP SANs
+/// both verify — loopback fixtures use an IP-SAN test cert).
+fn tls_upgrade(
+    stream: TcpStream,
+    host: &str,
+) -> Result<Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>, ProviderError> {
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(tls_roots())
+        .with_no_client_auth();
+    let name: rustls::pki_types::ServerName = host
+        .to_owned()
+        .try_into()
+        .map_err(|_| ProviderError::Transport(format!("bad TLS host: {host:?}")))?;
+    let connection =
+        rustls::ClientConnection::new(std::sync::Arc::new(config), name).map_err(tls_error)?;
+    Ok(Box::new(rustls::StreamOwned::new(connection, stream)))
+}
+
+/// Adapter bound to one `http(s)://` endpoint, model, credential,
+/// and wire shape. `Debug` redacts the key by construction.
+#[derive(Clone)]
+pub struct OpenAiAdapter {
+    target: Target,
+    api_key: String,
+    model: String,
+    shape: ApiShape,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+}
+
+impl OpenAiAdapter {
+    /// Binds config to a target with the OpenAI-compatible shape.
+    /// Refuses empty hosts and empty models loudly; clamps idle
+    /// timeout to the ceiling.
+    pub fn new(config: &ProviderConfig) -> Result<Self, ProviderError> {
+        Self::with_shape(config, ApiShape::OpenAi)
+    }
+
+    /// Binds config to a target with an explicit matrix shape
+    /// ([`crate::shape_for_provider`] maps names to shapes).
+    pub fn with_shape(config: &ProviderConfig, shape: ApiShape) -> Result<Self, ProviderError> {
+        let target = parse_target(&config.base_url)?;
+        if config.model.is_empty() {
+            return Err(ProviderError::Transport("empty model".to_string()));
+        }
+        Ok(OpenAiAdapter {
+            target,
+            api_key: config.api_key.clone(),
+            model: config.model.clone(),
+            shape,
+            connect_timeout: config.connect_timeout,
+            idle_timeout: config.idle_timeout.min(MAX_IDLE_TIMEOUT),
+        })
+    }
+
+    /// The wire shape this adapter speaks.
+    pub fn shape(&self) -> ApiShape {
+        self.shape
+    }
+
+    /// Streams one chat request, delivering chunks to `on_chunk`
+    /// and returning the terminal finish reason. `request.model`
+    /// overrides the config model when non-empty.
+    pub fn stream(
+        &self,
+        request: &ChatRequest,
+        cancel: &CancelFlag,
+        on_chunk: &mut dyn FnMut(Chunk),
+    ) -> Result<FinishReason, ProviderError> {
+        let model = self.model_for(request)?.to_string();
+        let body = self.shape.chat_body(&model, request)?;
+        let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
+        self.send(&mut stream, &model, &body)?;
+        let mut conn = Conn::new(stream);
+        let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
+        if !(200..300).contains(&code) {
+            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            return Err(ProviderError::Status { code, head });
+        }
+        self.read_sse(&mut conn, chunked, content_length, cancel, on_chunk)
+    }
+
+    /// Lists models via the shape's models path and auth. The body
+    /// is capped at [`MAX_MODELS_BODY_BYTES`]; non-2xx responses
+    /// surface as `Status` with a scrubbed head.
+    pub fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
+        // The key touches only these header bytes, built here and
+        // never logged or stored elsewhere.
+        let head = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\n{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            self.shape.models_path(&self.target.prefix),
+            self.target.host,
+            self.shape.auth_headers(&self.api_key, &self.target.host)
+        );
+        stream.write_all(head.as_bytes()).map_err(io_error)?;
+        stream.flush().map_err(io_error)?;
+        let mut conn = Conn::new(stream);
+        let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
+        if !(200..300).contains(&code) {
+            let head = Self::read_error_body(&mut conn, chunked, content_length)?;
+            return Err(ProviderError::Status { code, head });
+        }
+        let body = Self::read_body_bytes(
+            &mut conn,
+            chunked,
+            content_length,
+            MAX_MODELS_BODY_BYTES,
+            false,
+        )?;
+        self.shape.parse_models(&body)
+    }
+
+    fn model_for<'a>(&'a self, request: &'a ChatRequest) -> Result<&'a str, ProviderError> {
+        if request.model.is_empty() {
+            Ok(&self.model)
+        } else {
+            Ok(request.model.as_str())
+        }
+    }
+
+    fn connect(
+        target: &Target,
+        connect_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Result<Stream, ProviderError> {
+        let addrs = (target.host.as_str(), target.port)
+            .to_socket_addrs()
+            .map_err(|e| transport(&e.to_string()))?;
+        let mut last = transport("no addresses resolved");
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, connect_timeout) {
+                Ok(stream) => {
+                    stream
+                        .set_read_timeout(Some(idle_timeout))
+                        .map_err(io_error)?;
+                    stream
+                        .set_write_timeout(Some(connect_timeout))
+                        .map_err(io_error)?;
+                    if !target.tls {
+                        return Ok(Stream::Plain(stream));
+                    }
+                    // TLS upgrade on the connected socket. The
+                    // handshake is driven by the first reads/writes
+                    // through `StreamOwned`, so the socket timeouts
+                    // above bound it — no separate deadline needed.
+                    match tls_upgrade(stream, &target.host) {
+                        Ok(tls) => return Ok(Stream::Tls(tls)),
+                        Err(error) => last = error,
+                    }
+                }
+                Err(e) => last = io_error(e),
+            }
+        }
+        Err(last)
+    }
+
+    fn send(&self, stream: &mut Stream, model: &str, body: &str) -> Result<(), ProviderError> {
+        let path = self.shape.chat_path(&self.target.prefix, model)?;
+        // The key touches only these header bytes, built here and
+        // never logged or stored elsewhere.
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {}\r\n{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.target.host,
+            self.shape.auth_headers(&self.api_key, &self.target.host),
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).map_err(io_error)?;
+        stream.write_all(body.as_bytes()).map_err(io_error)?;
+        stream.flush().map_err(io_error)
+    }
+
+    fn read_exact_capped(
+        conn: &mut Conn,
+        buf: &mut Vec<u8>,
+        mut need: usize,
+        cap: usize,
+        truncate: bool,
+    ) -> Result<(), ProviderError> {
+        while need > 0 {
+            let piece = conn.take_exact(need.min(8192))?;
+            let room = cap.saturating_sub(buf.len());
+            if !truncate && piece.len() > room {
+                return Err(ProviderError::Protocol(format!(
+                    "response exceeds {cap} bytes"
+                )));
+            }
+            // Truncating mode keeps a prefix and drains the rest:
+            // error bodies stay diagnostic, never fatal.
+            buf.extend_from_slice(&piece[..room.min(piece.len())]);
+            need -= piece.len();
+        }
+        Ok(())
+    }
+
+    /// Reads until `needle` appears; returns bytes before it.
+    /// Over-read bytes stay buffered in the connection.
+    fn read_until(conn: &mut Conn, needle: &[u8], cap: usize) -> Result<Vec<u8>, ProviderError> {
+        let mut buf = Vec::new();
+        loop {
+            // Search before capping: a short line followed by
+            // coalesced payload legitimately exceeds the cap with
+            // the terminator at the front.
+            if let Some(i) = find_subslice(&buf, needle) {
+                let head = buf[..i].to_vec();
+                conn.push_back(&buf[i + needle.len()..]);
+                return Ok(head);
+            }
+            if buf.len() > cap {
+                let sample = String::from_utf8_lossy(&buf[..buf.len().min(64)]).into_owned();
+                return Err(ProviderError::Protocol(format!(
+                    "header exceeds {cap} bytes, sample: {sample:?} buf_len={}",
+                    buf.len()
+                )));
+            }
+            match conn.read_piece(1024)? {
+                Some(piece) => buf.extend_from_slice(&piece),
+                None => {
+                    // Peer vanished mid-response: transport failure,
+                    // retryable — never a framing verdict.
+                    return Err(transport("connection closed mid-headers"));
+                }
+            }
+        }
+    }
+
+    fn read_headers(conn: &mut Conn) -> Result<(u16, bool, Option<usize>), ProviderError> {
+        let raw = Self::read_until(conn, b"\r\n\r\n", MAX_HEADER_BYTES)?;
+        let text = std::str::from_utf8(&raw).map_err(|_| transport("non-UTF8 headers"))?;
+        let mut lines = text.split("\r\n");
+        let status = lines.next().unwrap_or("");
+        let code = parse_status(status)?;
+        let mut chunked = false;
+        let mut content_length = None;
+        for line in lines {
+            let lower = line.to_lowercase();
+            if let Some(value) = lower.strip_prefix("transfer-encoding:") {
+                if value.contains("chunked") {
+                    chunked = true;
+                }
+            } else if let Some(value) = lower.strip_prefix("content-length:") {
+                let n: usize = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| transport("bad content-length"))?;
+                content_length = Some(n);
+            }
+        }
+        Ok((code, chunked, content_length))
+    }
+
+    fn read_error_body(
+        conn: &mut Conn,
+        chunked: bool,
+        content_length: Option<usize>,
+    ) -> Result<String, ProviderError> {
+        let bytes =
+            Self::read_body_bytes(conn, chunked, content_length, MAX_STATUS_BODY_HEAD, true)?;
+        Ok(token_clean(
+            &String::from_utf8_lossy(&bytes),
+            MAX_STATUS_BODY_HEAD,
+        ))
+    }
+
+    /// Reads the full body honoring framing, capped at `cap`.
+    /// `truncate` keeps a prefix and drains the rest (error-body
+    /// diagnostics); otherwise an over-cap body is `Protocol`.
+    fn read_body_bytes(
+        conn: &mut Conn,
+        chunked: bool,
+        content_length: Option<usize>,
+        cap: usize,
+        truncate: bool,
+    ) -> Result<Vec<u8>, ProviderError> {
+        if chunked {
+            let mut body = Vec::new();
+            loop {
+                let line = Self::read_until(conn, b"\r\n", 256)?;
+                let line = std::str::from_utf8(&line).map_err(|_| transport("bad chunk size"))?;
+                let size_text = line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .map_err(|_| transport("bad chunk size"))?;
+                if size == 0 {
+                    // Consume the trailing CRLF (trailers ignored).
+                    let crlf = conn.take_exact(2)?;
+                    if crlf != b"\r\n" {
+                        return Err(ProviderError::Protocol("bad chunk framing".to_string()));
+                    }
+                    return Ok(body);
+                }
+                Self::read_exact_capped(conn, &mut body, size, cap, truncate)?;
+                let crlf = conn.take_exact(2)?;
+                if crlf != *b"\r\n" {
+                    return Err(ProviderError::Protocol("bad chunk framing".to_string()));
+                }
+            }
+        }
+        match content_length {
+            Some(n) => {
+                let mut body = Vec::new();
+                Self::read_exact_capped(conn, &mut body, n, cap, truncate)?;
+                Ok(body)
+            }
+            // Close-delimited: read to EOF, capped (or drained past cap).
+            None => {
+                let mut body = Vec::new();
+                loop {
+                    match conn.read_piece(8192)? {
+                        Some(piece) => {
+                            let room = cap.saturating_sub(body.len());
+                            if !truncate && piece.len() > room {
+                                return Err(ProviderError::Protocol(format!(
+                                    "response exceeds {cap} bytes"
+                                )));
+                            }
+                            body.extend_from_slice(&piece[..room.min(piece.len())]);
+                            if truncate && body.len() >= cap {
+                                // Prefix kept; drain to EOF so the
+                                // connection state stays clean.
+                                while conn.read_piece(8192)?.is_some() {}
+                                return Ok(body);
+                            }
+                        }
+                        None => return Ok(body),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Incremental SSE loop: body bytes feed the line parser as
+    /// they arrive, so chunks flow before the response
+    /// completes. Cancel is checked after every delivery and every
+    /// read; a set flag at `[DONE]` still reports `Cancelled`
+    /// (cancel wins all ties).
+    fn read_sse(
+        &self,
+        conn: &mut Conn,
+        chunked: bool,
+        content_length: Option<usize>,
+        cancel: &CancelFlag,
+        on_chunk: &mut dyn FnMut(Chunk),
+    ) -> Result<FinishReason, ProviderError> {
+        let mut parser = SseParser::new();
+        let mut state = SseStreamState::default();
+        let mut finish: Option<FinishReason> = None;
+        let mut total = 0usize;
+        let shape = self.shape;
+        // Feeds one piece through the parser; true when the shape's
+        // terminal marker ended the stream (caller converts to the
+        // finish). Gemini has no marker: EOF after a finish reason
+        // ends the turn (see the tails below).
+        let mut feed = |piece: &[u8],
+                        parser: &mut SseParser,
+                        state: &mut SseStreamState,
+                        finish: &mut Option<FinishReason>,
+                        total: &mut usize|
+         -> Result<bool, ProviderError> {
+            *total += piece.len();
+            if *total > MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Protocol(format!(
+                    "response exceeds {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            for line in parser.push(piece)? {
+                if shape.is_terminal_line(state, &line, cancel)? {
+                    return Ok(true);
+                }
+                for chunk in shape.line_chunks(state, &line)? {
+                    if let Chunk::Finish(reason) = chunk {
+                        *finish = Some(reason);
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(ProviderError::Cancelled);
+                    }
+                    on_chunk(chunk);
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(false)
+        };
+        if chunked {
+            loop {
+                let line = Self::read_until(conn, b"\r\n", 256)?;
+                let line = std::str::from_utf8(&line).map_err(|_| transport("bad chunk size"))?;
+                let size_text = line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .map_err(|_| transport("bad chunk size"))?;
+                if size == 0 {
+                    let crlf = conn.take_exact(2)?;
+                    if crlf != b"\r\n" {
+                        return Err(ProviderError::Protocol("bad chunk framing".to_string()));
+                    }
+                    break;
+                }
+                let mut left = size;
+                while left > 0 {
+                    let piece = conn.take_exact(left.min(8192))?;
+                    if feed(&piece, &mut parser, &mut state, &mut finish, &mut total)? {
+                        return finish.ok_or_else(|| {
+                            ProviderError::Protocol(
+                                "stream ended without finish reason".to_string(),
+                            )
+                        });
+                    }
+                    left -= piece.len();
+                }
+                let crlf = conn.take_exact(2)?;
+                if crlf != *b"\r\n" {
+                    return Err(ProviderError::Protocol("bad chunk framing".to_string()));
+                }
+            }
+        } else {
+            // Content-Length or close-delimited: bounded stream of pieces.
+            let mut left = content_length;
+            loop {
+                let max = match left {
+                    Some(0) => break,
+                    Some(n) => n.min(8192),
+                    None => 8192,
+                };
+                match conn.read_piece(max)? {
+                    Some(piece) => {
+                        if let Some(n_left) = left.as_mut() {
+                            *n_left -= piece.len();
+                        }
+                        if feed(&piece, &mut parser, &mut state, &mut finish, &mut total)? {
+                            return finish.ok_or_else(|| {
+                                ProviderError::Protocol(
+                                    "stream ended without finish reason".to_string(),
+                                )
+                            });
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if left == Some(0) {
+                // Exact-length body ended without a terminal
+                // marker. Marker-less shapes (Gemini) end cleanly
+                // here once the finish reason arrived; anything
+                // else is the peer stopping early (retryable).
+                parser.finish()?;
+                if shape.finish_then_close() {
+                    return finish.ok_or_else(|| transport("truncated stream"));
+                }
+                return Err(transport("truncated stream"));
+            }
+        }
+        parser.finish()?;
+        if shape.finish_then_close() {
+            // Marker-less shapes (Gemini) end by close after the
+            // finish reason; close without one is truncation.
+            return finish.ok_or_else(|| transport("truncated stream"));
+        }
+        // EOF without a terminal marker: peer vanished mid-stream.
+        Err(transport("truncated stream"))
+    }
+}
+
+/// One completed HTTP/1.1 exchange: status plus full body bytes.
+/// Non-2xx statuses are data, not errors — OAuth device polling
+/// answers `authorization_pending` as HTTP 400 with a JSON body,
+/// so the caller maps status; only transport failures are `Err`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Full response body (capped at the caller's `max_bytes`).
+    pub body: Vec<u8>,
+}
+
+/// Default body ceiling for one-shot calls (token endpoints and
+/// small catalog fetches answer small; registries pass bigger).
+pub const MAX_HTTP_BODY_BYTES: usize = 64 << 10;
+
+/// Splits a full `http(s)://` URL into its dial target and
+/// request path. The path defaults to `/`; whitespace and
+/// control bytes are refused so a crafted URL can never smuggle
+/// a second request line past the request-line writer.
+fn split_url(url: &str) -> Result<(Target, String), ProviderError> {
+    let (scheme, rest) = match url.strip_prefix("http://") {
+        Some(rest) => ("http://", rest),
+        None => match url.strip_prefix("https://") {
+            Some(rest) => ("https://", rest),
+            None => {
+                return Err(ProviderError::Transport(format!(
+                    "URL must start with http:// or https://, got {url:?}"
+                )));
+            }
+        },
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], rest[index..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() {
+        return Err(ProviderError::Transport("URL has no host".to_string()));
+    }
+    if !path.starts_with('/') {
+        return Err(ProviderError::Transport(
+            "URL path must start with /".to_string(),
+        ));
+    }
+    if path.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(ProviderError::Transport(
+            "URL path holds whitespace/control bytes".to_string(),
+        ));
+    }
+    let mut base = String::with_capacity(scheme.len() + authority.len());
+    base.push_str(scheme);
+    base.push_str(authority);
+    Ok((parse_target(&base)?, path))
+}
+
+/// Renders caller-supplied header lines (`"Name: value"`). Names
+/// are header-token chars, values carry no CTLs (so no injected
+/// CRLF), and the transport-owned lines (`Host`,
+/// `Content-Length`, `Connection`) are refused — the exchange
+/// writes those itself, so a duplicate can never create
+/// ambiguity about which one the server honors.
+fn render_headers(lines: &[&str]) -> Result<String, ProviderError> {
+    let mut out = String::new();
+    for line in lines {
+        let mut parts = line.splitn(2, ':');
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+            return Err(ProviderError::Transport("header lacks ':'".to_string()));
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(ProviderError::Transport("bad header name".to_string()));
+        }
+        if value.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err(ProviderError::Transport(
+                "header value holds control bytes".to_string(),
+            ));
+        }
+        match name.to_lowercase().as_str() {
+            "host" | "content-length" | "connection" => {
+                return Err(ProviderError::Transport(format!(
+                    "transport-owned header rejected: {name:?}"
+                )));
+            }
+            _ => {}
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value.trim());
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
+fn exchange(
+    method: &str,
+    url: &str,
+    headers: &[&str],
+    body: Option<&[u8]>,
+    max_bytes: usize,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<HttpResponse, ProviderError> {
+    let (target, path) = split_url(url)?;
+    if max_bytes == 0 || max_bytes > (8 << 20) {
+        return Err(ProviderError::Transport(
+            "http body cap out of range".to_string(),
+        ));
+    }
+    let rendered = render_headers(headers)?;
+    let mut stream = OpenAiAdapter::connect(&target, connect_timeout, idle_timeout)?;
+    let mut head = String::with_capacity(rendered.len() + path.len() + 128);
+    head.push_str(method);
+    head.push(' ');
+    head.push_str(&path);
+    head.push_str(" HTTP/1.1\r\nHost: ");
+    head.push_str(&target.host);
+    head.push_str("\r\n");
+    head.push_str(&rendered);
+    head.push_str("Accept: application/json\r\n");
+    if let Some(bytes) = body {
+        head.push_str("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
+        head.push_str(&bytes.len().to_string());
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).map_err(io_error)?;
+    if let Some(bytes) = body {
+        stream.write_all(bytes).map_err(io_error)?;
+    }
+    stream.flush().map_err(io_error)?;
+    let mut conn = Conn::new(stream);
+    let (status, chunked, content_length) = OpenAiAdapter::read_headers(&mut conn)?;
+    let body =
+        OpenAiAdapter::read_body_bytes(&mut conn, chunked, content_length, max_bytes, false)?;
+    Ok(HttpResponse { status, body })
+}
+
+/// Blocking one-shot GET over the shared TCP+TLS transport.
+/// Any completed exchange resolves `Ok` (see [`HttpResponse`]);
+/// only dial/TLS/framing failures are `Err`.
+pub fn http_get(
+    url: &str,
+    headers: &[&str],
+    max_bytes: usize,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<HttpResponse, ProviderError> {
+    exchange(
+        "GET",
+        url,
+        headers,
+        None,
+        max_bytes,
+        connect_timeout,
+        idle_timeout,
+    )
+}
+
+/// Blocking one-shot form POST over the shared TCP+TLS
+/// transport (OAuth token endpoints speak
+/// `application/x-www-form-urlencoded`). Same `Ok`-on-exchange
+/// contract as [`http_get`].
+pub fn http_post_form(
+    url: &str,
+    headers: &[&str],
+    body: &[u8],
+    max_bytes: usize,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<HttpResponse, ProviderError> {
+    exchange(
+        "POST",
+        url,
+        headers,
+        Some(body),
+        max_bytes,
+        connect_timeout,
+        idle_timeout,
+    )
+}
+
+/// Buffered connection: every byte read from the socket is
+/// accounted here, so a header read can never swallow body bytes
+/// (the over-read bug that ate short mock responses). Dropping
+/// closes the socket, which is also the cancel path's EOF signal
+/// to a blocked peer.
+struct Conn {
+    stream: Stream,
+    buf: Vec<u8>,
+}
+
+impl Conn {
+    fn new(stream: Stream) -> Self {
+        Conn {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Returns over-read framing leftovers to the buffer.
+    /// Leftovers are always NEWER than anything still buffered
+    /// (buffered bytes were read from the socket earlier), so
+    /// they are appended, never prepended — prepending inverts
+    /// the stream whenever reads coalesce.
+    fn push_back(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Up to `max` bytes, buffered stock first; `None` on clean
+    /// EOF (only when the buffer is empty and the peer closed).
+    fn read_piece(&mut self, max: usize) -> Result<Option<Vec<u8>>, ProviderError> {
+        if !self.buf.is_empty() {
+            let n = max.min(self.buf.len());
+            return Ok(Some(self.buf.drain(..n).collect()));
+        }
+        let mut piece = vec![0u8; max.clamp(1, 8192)];
+        let n = self.stream.read(&mut piece).map_err(io_error)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        piece.truncate(n);
+        Ok(Some(piece))
+    }
+
+    /// Exactly `n` bytes; short EOF is "closed mid-body".
+    fn take_exact(&mut self, n: usize) -> Result<Vec<u8>, ProviderError> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            match self.read_piece(n - out.len())? {
+                Some(piece) => out.extend_from_slice(&piece),
+                None => {
+                    // Peer vanished mid-response: transport failure,
+                    // retryable — never a framing verdict.
+                    return Err(transport("connection closed mid-body"));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl fmt::Debug for OpenAiAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiAdapter")
+            .field("target", &self.target)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("shape", &self.shape)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_status(line: &str) -> Result<u16, ProviderError> {
+    let mut parts = line.split(' ');
+    match (parts.next(), parts.next()) {
+        (Some(version), Some(code)) if version == "HTTP/1.0" || version == "HTTP/1.1" => code
+            .parse::<u16>()
+            .map_err(|_| ProviderError::Protocol(format!("bad status: {}", token_clean(line, 80)))),
+        _ => Err(ProviderError::Protocol(format!(
+            "bad status line: {}",
+            token_clean(line, 80)
+        ))),
+    }
+}
+
+/// Incremental SSE line splitter. `push` returns complete lines
+/// (without terminators); oversize buffered lines fail loudly.
+#[derive(Debug)]
+pub struct SseParser {
+    buf: Vec<u8>,
+}
+
+impl SseParser {
+    /// Empty parser.
+    pub fn new() -> Self {
+        SseParser { buf: Vec::new() }
+    }
+
+    /// Feeds bytes, returning newly completed lines.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, ProviderError> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = self.buf.drain(..=i).collect();
+            line.pop(); // strip '\n'
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.len() > MAX_LINE_BYTES {
+                return Err(ProviderError::Protocol(format!(
+                    "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                )));
+            }
+            lines.push(line);
+        }
+        if self.buf.len() > MAX_LINE_BYTES + 1 {
+            return Err(ProviderError::Protocol(format!(
+                "SSE line exceeds {MAX_LINE_BYTES} bytes"
+            )));
+        }
+        Ok(lines)
+    }
+
+    /// End-of-stream check: a non-blank partial line means the
+    /// stream was cut mid-line (peer vanished — retryable).
+    pub fn finish(self) -> Result<(), ProviderError> {
+        if self.buf.iter().all(|b| b.is_ascii_whitespace()) {
+            Ok(())
+        } else {
+            Err(transport("stream cut mid-line"))
+        }
+    }
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        SseParser::new()
+    }
+}

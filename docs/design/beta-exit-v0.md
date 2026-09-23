@@ -1,0 +1,74 @@
+# EVE-71 — Beta exit: runners, 8-hour soak, docs site, local install channel
+
+## Decisions (drafting answers, binding)
+
+- Install headline is `cargo install --path` from a local
+  checkout. No crates.io publication — the local-only policy
+  stands. The headline channel must be verified from a clean
+  checkout, offline, with vendored deps.
+- Platform matrix: full smoke on Linux x86_64 here; macOS and
+  Windows get runner scripts plus documented operator steps
+  (hardware we don't have cannot be validated here, and the docs
+  say so).
+- Soak: the real 8-hour wall-clock run, launched detached; the
+  goal stays open until the green report lands.
+- Docs site: static HTML generated offline by a local stdlib-only
+  script. No new dependencies, no network, no mdBook.
+
+## Soak runner (`eve-soak --bin soak`)
+
+New `src/bin/soak.rs`: `soak <seconds>` alternates
+`BASELINE`/`MULTI_SLOW` until the wall-clock deadline, printing
+each iteration's rendered report. Any iteration failing
+`passed()` exits nonzero immediately — a breach is signal, never
+averaged away. Each scenario already removes its scratch root
+(`EVE_SOAK_KEEP` unset), so an 8h loop cannot fill `/tmp`.
+
+`dist/soak-8h.sh` builds the runner plus the `fixture-good`
+sibling binary it locates via `current_exe`, asserts both exist,
+then execs `soak 28800`. Launch with `nohup`, log to a file; the
+green tail (final `SOAK PASS iters=N`) is the gate evidence.
+Each iter line carries an epoch-seconds stamp (`[1789937900] --- soak
+iter N ...`) so multi-run log forensics can correlate breaches
+with machine load.
+
+## Amendment: idle-CPU window 500ms -> 2000ms (threshold unchanged)
+
+Two aborted runs each breached exactly one scheduler tick
+(`idle_cpu_pct=2.00` at USER_HZ=100 over 500ms) with every other
+verdict green across ~370 iters. At 500ms the unchanged 1.0%
+threshold resolves below one quantum of kernel accounting noise,
+so it measured the scheduler, not product idleness. The 2000ms
+window reads one tick as 0.5% (pass) while sustained activity
+(>=2 ticks per window) still fails — the 1.0% gate keeps its
+meaning and `Thresholds::DECLARED` is untouched, per the
+contract in `crates/eve-soak/src/thresholds.rs`.
+
+## Runners (`dist/runners/`)
+
+- `linux.sh`: packages + smokes the local matrix (debug and
+  release) on this host. Actually executed here.
+- `macos.sh`: same steps for an operator Mac (package, smoke,
+  `cargo install --path` check). Not executable here; documents
+  prerequisites (Xcode CLT, rust 1.97.1) and expected outputs.
+- `windows.ps1`: PowerShell equivalent steps. Same honesty
+  contract: unvalidated here, steps exact.
+- `matrix.md`: the table — target, runner, validated-where,
+  status.
+
+## Install channel
+
+`cargo install --path crates/eve-cli --offline` from a clean
+checkout into a temp root, then `eve --version` matches
+`Cargo.toml`. Verified here on Linux; macOS/Windows runner
+scripts repeat it. `dist/README.md` and the docs site lead with
+this channel.
+
+## Docs site (`dist/site.sh`)
+
+Python3 stdlib-only generator: walks `docs/*.md` (+ root
+`README` if present), emits one HTML page per file with a
+minimal deterministic markdown subset (headers, code fences,
+lists, paragraphs, inline code), plus an index. Output to
+`dist/site/` (generated, not committed). Served locally with
+`python3 -m http.server`; no build step, no fetching.

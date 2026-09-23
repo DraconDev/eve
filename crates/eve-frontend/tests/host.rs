@@ -1,0 +1,488 @@
+//! Frontend host contract: versioned handshake, pinned wire tags,
+//! capability gating, bounded replay, and headless-vs-test-frontend
+//! parity over the same session and resync paths. No sleeps, no wall
+//! clock, no rendering: both consumers are in-process drivers.
+
+use eve_core::quota::QuotaConfig;
+use eve_core::resync::ResyncReducer;
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::writer::WriteMode;
+use eve_core::{
+    encode_envelope, BranchId, CallId, EventEnvelope, EventKind, PluginId, Sequence, SessionId,
+    SpineEvent,
+};
+use eve_frontend::headless::{HeadlessRunner, TranscriptReducer};
+use eve_frontend::{Capability, FrontendHello, FrontendKind, HostError, Session, CONTRACT_VERSION};
+
+fn session() -> SessionId {
+    SessionId::new("s-front").unwrap()
+}
+
+fn branch() -> BranchId {
+    BranchId::new("b").unwrap()
+}
+
+fn root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve20-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn writer(set_dir: &std::path::Path) -> LockedSegmentWriter {
+    LockedSegmentWriter::create_or_recover_with_quota(
+        set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .expect("writer opens")
+    .0
+}
+
+fn envelope(seq: u64, kind: EventKind, call: Option<&str>, payload: Vec<u8>) -> EventEnvelope {
+    EventEnvelope {
+        session: session(),
+        branch: branch(),
+        sequence: Sequence::new(seq).unwrap(),
+        parent: if seq > 1 {
+            Some(Sequence::new(seq - 1).unwrap())
+        } else {
+            None
+        },
+        kind,
+        call: call.map(|c| CallId::new(c).unwrap()),
+        plugin: if kind == EventKind::Custom {
+            Some(PluginId::new("p").unwrap())
+        } else {
+            None
+        },
+        schema: eve_core::SchemaVersion::V0,
+        payload,
+    }
+}
+
+fn journal_message(writer: &mut LockedSegmentWriter, seq: u64, text: &str) -> EventEnvelope {
+    let event = envelope(seq, EventKind::Message, None, text.as_bytes().to_vec());
+    writer
+        .append(&encode_envelope(&event).into_bytes())
+        .expect("append works");
+    event
+}
+
+fn hello(kind: FrontendKind, version: u32, want: Vec<Capability>) -> FrontendHello {
+    FrontendHello {
+        name: "test-fe".to_string(),
+        kind,
+        contract_version: version,
+        want,
+    }
+}
+
+fn all_caps() -> Vec<Capability> {
+    vec![
+        Capability::History,
+        Capability::LiveEvents,
+        Capability::SessionInfo,
+    ]
+}
+
+/// Independent test-frontend reducer: same trait, separately written
+/// transcript — parity with the headless runner is earned, not shared.
+#[derive(Debug, Default)]
+struct TestReducer {
+    transcript: Vec<(u64, &'static str, Option<String>, Vec<u8>)>,
+}
+
+impl ResyncReducer for TestReducer {
+    fn reducer_version() -> u32 {
+        eve_core::snapshots::SNAPSHOT_REDUCER_VERSION
+    }
+
+    fn reduce(&mut self, event: &EventEnvelope) {
+        let kind = match event.kind {
+            EventKind::Message => "message",
+            EventKind::CallAdmitted => "call-admitted",
+            EventKind::CallSettled => "call-settled",
+            EventKind::Usage => "usage",
+            EventKind::Custom => "custom",
+        };
+        self.transcript.push((
+            event.sequence.get(),
+            kind,
+            event.call.as_ref().map(|c| c.as_str().to_string()),
+            event.payload.clone(),
+        ));
+    }
+}
+
+#[test]
+fn handshake_negotiates_exact_version_and_echoes_kind() {
+    let dir = root("handshake");
+    let set_dir = dir.join("s.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+
+    let (_, grant) = Session::handshake(
+        &set_dir,
+        session(),
+        &hello(FrontendKind::Headless, CONTRACT_VERSION, all_caps()),
+    )
+    .expect("v1 headless negotiates");
+    assert_eq!(grant.contract_version, CONTRACT_VERSION);
+    assert_eq!(grant.kind, FrontendKind::Headless);
+    assert_eq!(grant.granted, all_caps());
+
+    for bad in [0, 2, u32::MAX] {
+        assert_eq!(
+            Session::handshake(
+                &set_dir,
+                session(),
+                &hello(FrontendKind::Tui, bad, all_caps())
+            )
+            .unwrap_err(),
+            HostError::IncompatibleContract {
+                have: CONTRACT_VERSION,
+                want: bad
+            }
+        );
+    }
+    let mut nameless = hello(FrontendKind::Rpc, CONTRACT_VERSION, all_caps());
+    nameless.name = String::new();
+    assert_eq!(
+        Session::handshake(&set_dir, session(), &nameless).unwrap_err(),
+        HostError::InvalidHello("name must be 1-128 bytes")
+    );
+    let mut long = hello(FrontendKind::Rpc, CONTRACT_VERSION, all_caps());
+    long.name = "x".repeat(129);
+    assert!(matches!(
+        Session::handshake(&set_dir, session(), &long).unwrap_err(),
+        HostError::InvalidHello(_)
+    ));
+    assert_eq!(
+        FrontendKind::parse("hologram").unwrap_err(),
+        HostError::UnknownKind("hologram".to_string())
+    );
+    assert_eq!(
+        Capability::parse("mind-meld").unwrap_err(),
+        HostError::UnknownCapability("mind-meld".to_string())
+    );
+}
+
+#[test]
+fn wire_tags_are_pinned() {
+    assert_eq!(FrontendKind::Tui.wire_tag(), "tui");
+    assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
+    assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
+    assert_eq!(Capability::History.wire_tag(), "history");
+    assert_eq!(Capability::LiveEvents.wire_tag(), "live-events");
+    assert_eq!(Capability::SessionInfo.wire_tag(), "session-info");
+
+    // Every journaled kind projects to its documented tag.
+    let dir = root("tags");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "m");
+    for (seq, kind, call) in [
+        (2, EventKind::CallAdmitted, Some("c-1")),
+        (3, EventKind::CallSettled, Some("c-1")),
+        (4, EventKind::Custom, None),
+    ] {
+        let event = envelope(seq, kind, call, b"x".to_vec());
+        w.append(&encode_envelope(&event).into_bytes()).unwrap();
+    }
+    w.commit().unwrap();
+    drop(w);
+
+    let runner = HeadlessRunner::open(&set_dir, session(), "tags").unwrap();
+    let replay = runner.replay(None).unwrap();
+    assert!(!replay.truncated);
+    let kinds: Vec<&str> = replay.events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec!["message", "call-admitted", "call-settled", "custom"]
+    );
+    assert_eq!(replay.events[1].call.as_deref(), Some("c-1"));
+}
+
+#[test]
+fn missing_capability_fails_never_empty() {
+    let dir = root("nocaps");
+    let set_dir = dir.join("s.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let (mut session, grant) = Session::handshake(
+        &set_dir,
+        session(),
+        &hello(FrontendKind::Tui, CONTRACT_VERSION, vec![]),
+    )
+    .expect("empty want still handshakes");
+    assert!(grant.granted.is_empty());
+    assert_eq!(session.kind(), FrontendKind::Tui);
+    assert_eq!(
+        session.info().unwrap_err(),
+        HostError::MissingCapability(Capability::SessionInfo)
+    );
+    assert_eq!(
+        session.replay(None).unwrap_err(),
+        HostError::MissingCapability(Capability::History)
+    );
+    let mut reducer = TestReducer::default();
+    assert_eq!(
+        session.catch_up(&mut reducer).unwrap_err(),
+        HostError::MissingCapability(Capability::History)
+    );
+    assert_eq!(
+        session.join_live(&mut reducer, &[]).unwrap_err(),
+        HostError::MissingCapability(Capability::LiveEvents)
+    );
+}
+
+#[test]
+fn headless_and_test_frontend_share_session_and_resync_paths() {
+    let dir = root("parity");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    for seq in 1..=6 {
+        journal_message(&mut w, seq, &format!("m{seq}"));
+    }
+    w.commit().unwrap();
+
+    // Both consumers open the same directory and catch up through the
+    // same host paths with independently written reducers.
+    let mut headless = HeadlessRunner::open(&set_dir, session(), "headless").unwrap();
+    let (mut test_session, _) = Session::handshake(
+        &set_dir,
+        session(),
+        &hello(FrontendKind::Tui, CONTRACT_VERSION, all_caps()),
+    )
+    .unwrap();
+    let mut t_headless = TranscriptReducer::default();
+    let mut t_test = TestReducer::default();
+    let r1 = headless.catch_up(&mut t_headless).unwrap();
+    let r2 = test_session.catch_up(&mut t_test).unwrap();
+    assert_eq!((r1.applied, r1.high_water), (6, Some(6)));
+    assert_eq!((r2.applied, r2.high_water), (6, Some(6)));
+    assert_eq!(t_headless.transcript, t_test.transcript);
+    assert_eq!(headless.consumed().map(|s| s.get()), Some(6));
+
+    // Dual-write two more facts (durable truth first), then deliver a
+    // live batch with a duplicate and a gap marker to both consumers.
+    let e7 = journal_message(&mut w, 7, "m7");
+    let e8 = journal_message(&mut w, 8, "m8");
+    w.commit().unwrap();
+    let batch = vec![
+        SpineEvent::Event(e7.clone()),
+        SpineEvent::Event(e7.clone()),
+        SpineEvent::Lagged {
+            dropped: 1,
+            first_dropped: 8,
+            last_dropped: 8,
+        },
+    ];
+    let j1 = headless.join_live(&mut t_headless, &batch).unwrap();
+    let j2 = test_session.join_live(&mut t_test, &batch).unwrap();
+    assert_eq!((j1.applied, j1.duplicates, j1.gap), (1, 1, true));
+    assert_eq!((j2.applied, j2.duplicates, j2.gap), (1, 1, true));
+
+    // Second catch-up converges the gap identically on both sides.
+    let r1 = headless.catch_up(&mut t_headless).unwrap();
+    let r2 = test_session.catch_up(&mut t_test).unwrap();
+    assert_eq!((r1.applied, r2.applied), (1, 1));
+    assert_eq!(t_headless.transcript, t_test.transcript);
+    let seqs: Vec<u64> = t_headless
+        .transcript
+        .iter()
+        .map(|(s, _, _, _)| *s)
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // Close is observed, not assumed, by both.
+    let j1 = headless
+        .join_live(&mut t_headless, &[SpineEvent::Closed])
+        .unwrap();
+    assert!(j1.closed);
+    let _ = e8;
+    drop(w);
+}
+
+#[test]
+fn replay_is_bounded_and_resumable() {
+    let dir = root("bounded");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    for seq in 1..=4106u64 {
+        journal_message(&mut w, seq, "x");
+    }
+    w.commit().unwrap();
+    drop(w);
+
+    let runner = HeadlessRunner::open(&set_dir, session(), "bounded").unwrap();
+    let info = runner.info().unwrap();
+    assert_eq!(info.high_water, Some(4106));
+    let first = runner.replay(None).unwrap();
+    assert_eq!(first.events.len(), eve_frontend::MAX_REPLAY_EVENTS);
+    assert!(first.truncated, "past-cap replay must flag truncation");
+    let rest = runner.replay(Some(Sequence::new(4096).unwrap())).unwrap();
+    assert_eq!(rest.events.len(), 10);
+    assert!(!rest.truncated);
+    assert_eq!(rest.events.last().map(|e| e.sequence), Some(4106));
+}
+
+#[test]
+fn reader_paths_refuse_gaps_and_foreign_history() {
+    // Gap: two segment files with a missing middle index refuse.
+    let dir = root("gap");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "m1");
+    w.commit().unwrap();
+    drop(w);
+    std::fs::copy(
+        set_dir.join("seg-000001.evej"),
+        set_dir.join("seg-000003.evej"),
+    )
+    .unwrap();
+    let runner = HeadlessRunner::open(&set_dir, session(), "gap").unwrap();
+    let err = runner.replay(None).unwrap_err();
+    assert!(
+        matches!(err, HostError::HistoryCorrupt(reason) if reason.contains("gap")),
+        "gap refuses loudly, got {err:?}"
+    );
+
+    // Foreign session: another session's directory never leaks across.
+    let other = root("foreign");
+    let other_set = other.join("s.segments");
+    let mut w = LockedSegmentWriter::create_or_recover_with_quota(
+        &other_set,
+        SessionId::new("s-other").unwrap(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0;
+    let foreign = EventEnvelope {
+        session: SessionId::new("s-other").unwrap(),
+        branch: branch(),
+        sequence: Sequence::new(1).unwrap(),
+        parent: None,
+        kind: EventKind::Message,
+        call: None,
+        plugin: None,
+        schema: eve_core::SchemaVersion::V0,
+        payload: b"nope".to_vec(),
+    };
+    w.append(&encode_envelope(&foreign).into_bytes()).unwrap();
+    w.commit().unwrap();
+    drop(w);
+    let runner = HeadlessRunner::open(&other_set, session(), "foreign").unwrap();
+    assert_eq!(
+        runner.info().unwrap_err(),
+        HostError::HistoryCorrupt("foreign session in history")
+    );
+}
+
+#[test]
+fn head_torn_tail_reports_recovery_pending_not_corruption() {
+    let dir = root("headtorn");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "m1");
+    w.commit().unwrap();
+    drop(w);
+    // Unrepaired torn head: the writer has not run recovery, so a
+    // reader must retry-after-writer, not declare the prefix dead.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(set_dir.join("seg-000001.evej"))
+            .unwrap();
+        file.write_all(b"\x00\x00\x00\x10truncated!!").unwrap();
+        file.sync_all().unwrap();
+    }
+    let runner = HeadlessRunner::open(&set_dir, session(), "headtorn").unwrap();
+    assert_eq!(runner.replay(None).unwrap_err(), HostError::RecoveryPending);
+    assert_eq!(runner.info().unwrap_err(), HostError::RecoveryPending);
+}
+
+#[test]
+fn empty_directory_reads_as_empty_history() {
+    let dir = root("empty");
+    let set_dir = dir.join("s.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let mut runner = HeadlessRunner::open(&set_dir, session(), "empty").unwrap();
+    assert_eq!(
+        runner.info().unwrap().high_water,
+        None,
+        "unwritten session has no top"
+    );
+    let replay = runner.replay(None).unwrap();
+    assert!(replay.events.is_empty() && !replay.truncated);
+    let mut reducer = TranscriptReducer::default();
+    let report = runner.catch_up(&mut reducer).unwrap();
+    assert_eq!((report.applied, report.high_water), (0, None));
+}
+
+#[test]
+fn recovery_notices_are_visible_to_readers() {
+    let dir = root("recovered");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "m1");
+    journal_message(&mut w, 2, "m2");
+    w.commit().unwrap();
+    drop(w);
+    // Torn tail: garbage frame bytes the writer never committed.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(set_dir.join("seg-000001.evej"))
+            .unwrap();
+        file.write_all(b"\x00\x00\x00\x10truncated!!").unwrap();
+        file.sync_all().unwrap();
+    }
+    // Writer recovery repairs the tail (recovery path is the writer's
+    // job; the reader only observes the notice).
+    let mut w = writer(&set_dir);
+    let mut saw_tail = false;
+    w.replay(|item| {
+        if matches!(item, eve_core::journal::ReplayItem::RecoveredTail(_)) {
+            saw_tail = true;
+        }
+        true
+    })
+    .unwrap();
+    assert!(saw_tail, "repair happened");
+    drop(w);
+
+    let runner = HeadlessRunner::open(&set_dir, session(), "recovered").unwrap();
+    let replay = runner.replay(None).unwrap();
+    let kinds: Vec<&str> = replay.events.iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.contains(&"recovered-tail"),
+        "repair notice visible, got {kinds:?}"
+    );
+    let seqs: Vec<u64> = replay
+        .events
+        .iter()
+        .filter(|e| e.kind == "message")
+        .map(|e| e.sequence)
+        .collect();
+    assert_eq!(seqs, vec![1, 2], "durable prefix intact");
+}

@@ -1,0 +1,17 @@
+[package]
+name = "eve-soak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-observe = { path = "../eve-observe" }
+eve-supervise = { path = "../eve-supervise" }
+
+[dev-dependencies]
+eve-conformance = { path = "../eve-conformance" }
+
+[lints]
+workspace = true

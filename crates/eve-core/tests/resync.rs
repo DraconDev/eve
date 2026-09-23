@@ -1,0 +1,526 @@
+//! Frontend resync: a lagging version-compatible reducer converges with
+//! an uninterrupted consumer — no missing or duplicated durable facts —
+//! across repeated gaps, snapshot seeding, snapshot fallback, and a newly
+//! installed custom-entry projection.
+use eve_core::journal::ReplayItem;
+use eve_core::quota::{QuotaConfig, QuotaLedger};
+use eve_core::resync::{JoinReport, ResyncCursor, ResyncError, ResyncReducer};
+use eve_core::segments::{CallOutcome, LockedSegmentWriter, SegmentConfig};
+use eve_core::snapshots::{
+    reduce_resume_state, CoreResumeState, SnapshotConfig, SnapshotStore, SNAPSHOT_REDUCER_VERSION,
+};
+use eve_core::spine::{Spine, SpineLimits, Subscriber, SubscriberLimits};
+use eve_core::writer::WriteMode;
+use eve_core::{
+    decode_envelope, BranchId, CallId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
+    SessionId,
+};
+use std::collections::BTreeMap;
+
+fn session() -> SessionId {
+    SessionId::new("s-resync").unwrap()
+}
+
+fn branch() -> BranchId {
+    BranchId::new("b").unwrap()
+}
+
+fn call(name: &str) -> CallId {
+    CallId::new(name).unwrap()
+}
+
+fn admitted(seq: u64, name: &str) -> Vec<u8> {
+    frame(
+        seq,
+        EventKind::CallAdmitted,
+        Some(call(name)),
+        None,
+        vec![1; 8],
+    )
+}
+
+fn settled(seq: u64, name: &str, discriminant: u8) -> Vec<u8> {
+    frame(
+        seq,
+        EventKind::CallSettled,
+        Some(call(name)),
+        None,
+        vec![0, discriminant, 0, 1, b'x'],
+    )
+}
+
+fn message(seq: u64) -> Vec<u8> {
+    frame(seq, EventKind::Message, None, None, vec![2; 8])
+}
+
+fn custom(seq: u64, fill: u8) -> Vec<u8> {
+    frame(
+        seq,
+        EventKind::Custom,
+        None,
+        Some(PluginId::new("test.custom").unwrap()),
+        vec![fill; 16],
+    )
+}
+
+fn frame(
+    seq: u64,
+    kind: EventKind,
+    call: Option<CallId>,
+    plugin: Option<PluginId>,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    let event = EventEnvelope {
+        session: session(),
+        branch: branch(),
+        sequence: Sequence::new(seq).unwrap(),
+        parent: None,
+        kind,
+        call,
+        plugin,
+        schema: SchemaVersion::V0,
+        payload,
+    };
+    eve_core::encode_envelope(&event).into_bytes()
+}
+
+fn root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve14-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn open_journal(set_dir: &std::path::Path) -> LockedSegmentWriter {
+    LockedSegmentWriter::create_or_recover_with_quota(
+        set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0
+}
+
+fn open_spine() -> Spine {
+    Spine::new(session(), SpineLimits::default())
+}
+
+fn roomy() -> SubscriberLimits {
+    SubscriberLimits {
+        max_messages: 1024,
+        max_bytes: 1 << 20,
+    }
+}
+
+fn cramped() -> SubscriberLimits {
+    SubscriberLimits {
+        max_messages: 4,
+        max_bytes: 200,
+    }
+}
+
+/// Core call-outcome reducer: the snapshotted durable state plus the exact
+/// sequence each fold applied (the no-missing-no-duplicate proof).
+#[derive(Debug, Default)]
+struct CallStateReducer {
+    calls: BTreeMap<CallId, (BranchId, u8)>,
+    applied: Vec<u64>,
+}
+
+impl CallStateReducer {
+    fn install_snapshot(&mut self, state: &CoreResumeState) {
+        self.calls.clear();
+        for call in &state.calls {
+            let outcome = match call.outcome {
+                CallOutcome::Settled => 0,
+                CallOutcome::Failed => 1,
+                CallOutcome::Unknown => 2,
+            };
+            self.calls
+                .insert(call.id.clone(), (call.branch.clone(), outcome));
+        }
+    }
+}
+
+impl ResyncReducer for CallStateReducer {
+    fn reducer_version() -> u32 {
+        SNAPSHOT_REDUCER_VERSION
+    }
+
+    fn reduce(&mut self, event: &EventEnvelope) {
+        self.applied.push(event.sequence.get());
+        match event.kind {
+            EventKind::CallAdmitted => {
+                if let Some(id) = event.call.clone() {
+                    self.calls.insert(id, (event.branch.clone(), 2));
+                }
+            }
+            EventKind::CallSettled => {
+                if let Some(id) = event.call.clone() {
+                    if let Some(discriminant) = event.payload.get(1) {
+                        self.calls.insert(id, (event.branch.clone(), *discriminant));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Late-installed custom projection: raw custom entries only.
+#[derive(Debug, Default)]
+struct CustomCollector {
+    customs: Vec<(u64, Vec<u8>)>,
+    applied: Vec<u64>,
+}
+
+impl ResyncReducer for CustomCollector {
+    fn reducer_version() -> u32 {
+        SNAPSHOT_REDUCER_VERSION
+    }
+
+    fn reduce(&mut self, event: &EventEnvelope) {
+        self.applied.push(event.sequence.get());
+        if event.kind == EventKind::Custom {
+            self.customs
+                .push((event.sequence.get(), event.payload.clone()));
+        }
+    }
+}
+
+struct Fixture {
+    journal: LockedSegmentWriter,
+    spine: Spine,
+}
+
+impl Fixture {
+    fn new(dir: &std::path::Path) -> Self {
+        Self {
+            journal: open_journal(&dir.join("set.segments")),
+            spine: open_spine(),
+        }
+    }
+
+    /// Dual-writes one durable fact: journal first (durable truth), then
+    /// live fan-out.
+    fn publish(&mut self, raw: &[u8]) {
+        self.journal.append(raw).unwrap();
+        self.spine.publish(&decode_envelope(raw).unwrap()).unwrap();
+    }
+
+    /// One normative resync cycle: capture durable H, replay through H,
+    /// join one drained live batch.
+    fn cycle<R: ResyncReducer>(
+        &mut self,
+        cursor: &mut ResyncCursor,
+        reducer: &mut R,
+        subscriber: &Subscriber,
+    ) -> (usize, JoinReport) {
+        let high = self.journal.high_water();
+        let mut frames = Vec::new();
+        self.journal
+            .replay(|item| {
+                if let ReplayItem::Record(record) = item {
+                    if high.is_none_or(|h| record.event().sequence <= h) {
+                        frames.push(record.event().clone());
+                    }
+                }
+                true
+            })
+            .unwrap();
+        let caught = cursor.catch_up(reducer, frames, high).unwrap();
+        let (bulk, _) = self.spine.drain(subscriber).unwrap();
+        let report = cursor.join_live(reducer, &bulk).unwrap();
+        (caught, report)
+    }
+
+    /// Cycles until the batch carries no gap marker (bounded: each cycle
+    /// without new publications drains the ring).
+    fn converge<R: ResyncReducer>(
+        &mut self,
+        cursor: &mut ResyncCursor,
+        reducer: &mut R,
+        subscriber: &Subscriber,
+    ) -> (usize, usize) {
+        let mut gaps = 0;
+        let mut duplicates = 0;
+        for _ in 0..8 {
+            let (_, report) = self.cycle(cursor, reducer, subscriber);
+            duplicates += report.duplicates;
+            if !report.gap {
+                return (gaps, duplicates);
+            }
+            gaps = gaps.saturating_add(1);
+        }
+        panic!("resync did not converge within 8 cycles");
+    }
+}
+
+fn full_sequence(applied: &[u64], end: u64) {
+    let expect: Vec<u64> = (1..=end).collect();
+    assert_eq!(
+        applied, &expect,
+        "every durable sequence exactly once, in order"
+    );
+}
+
+#[test]
+fn lagging_reducer_matches_uninterrupted_consumer() {
+    let dir = root("parity");
+    let mut fx = Fixture::new(&dir);
+    let steady_sub = fx.spine.subscribe(roomy()).unwrap();
+    let lagging_sub = fx.spine.subscribe(cramped()).unwrap();
+    let mut steady_cursor = ResyncCursor::new(session());
+    let mut steady = CallStateReducer::default();
+    // The steady consumer joins every publication live; the lagging one
+    // never drains until the burst is over.
+    for i in 0..10 {
+        let base = i * 3 + 1;
+        fx.publish(&admitted(base, &format!("c-{i}")));
+        fx.publish(&settled(base + 1, &format!("c-{i}"), (i % 3) as u8));
+        fx.publish(&custom(base + 2, i as u8));
+        let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+        steady_cursor.join_live(&mut steady, &bulk).unwrap();
+    }
+    let mut lagging_cursor = ResyncCursor::new(session());
+    let mut lagging = CallStateReducer::default();
+    let (gaps, duplicates) = fx.converge(&mut lagging_cursor, &mut lagging, &lagging_sub);
+    assert!(gaps >= 1, "the burst must overflow the cramped ring");
+    assert!(
+        duplicates > 0,
+        "capture-to-drain overlap must exercise dedupe"
+    );
+    full_sequence(&lagging.applied, 30);
+    assert_eq!(lagging.calls, steady.calls);
+    assert_eq!(lagging_cursor.consumed(), fx.journal.high_water());
+}
+
+#[test]
+fn repeated_gaps_converge() {
+    let dir = root("gaps");
+    let mut fx = Fixture::new(&dir);
+    let lagging_sub = fx.spine.subscribe(cramped()).unwrap();
+    let mut cursor = ResyncCursor::new(session());
+    let mut lagging = CallStateReducer::default();
+    let mut steady = CallStateReducer::default();
+    let mut steady_cursor = ResyncCursor::new(session());
+    let steady_sub = fx.spine.subscribe(roomy()).unwrap();
+    for episode in 0..2 {
+        for i in 0..4 {
+            let base = episode * 12 + i * 3 + 1;
+            fx.publish(&admitted(base, &format!("e{episode}-{i}")));
+            fx.publish(&message(base + 1));
+            fx.publish(&settled(base + 2, &format!("e{episode}-{i}"), 0));
+            let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+            steady_cursor.join_live(&mut steady, &bulk).unwrap();
+        }
+        // Each episode overflows the cramped ring: a fresh gap, a fresh
+        // cycle, same resume-point discipline.
+        let (gaps, _) = fx.converge(&mut cursor, &mut lagging, &lagging_sub);
+        assert!(gaps >= 1, "episode {episode} must gap");
+    }
+    full_sequence(&lagging.applied, 24);
+    assert_eq!(lagging.calls, steady.calls);
+}
+
+#[test]
+fn incompatible_snapshot_falls_back_to_full_replay() {
+    let dir = root("fallback");
+    let mut fx = Fixture::new(&dir);
+    let steady_sub = fx.spine.subscribe(roomy()).unwrap();
+    let mut steady = CallStateReducer::default();
+    let mut steady_cursor = ResyncCursor::new(session());
+    for i in 0..4 {
+        let base = i * 3 + 1;
+        fx.publish(&admitted(base, &format!("c-{i}")));
+        fx.publish(&settled(base + 1, &format!("c-{i}"), 1));
+        fx.publish(&message(base + 2));
+        let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+        steady_cursor.join_live(&mut steady, &bulk).unwrap();
+    }
+    // Publish a snapshot, then corrupt its reducer version on disk.
+    let mut raws = Vec::new();
+    fx.journal
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                raws.push(record.raw_bytes().to_vec());
+            }
+            true
+        })
+        .unwrap();
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let store = SnapshotStore::open(&dir.join("core.snapshots")).unwrap();
+    let mut ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        &dir,
+    )
+    .unwrap();
+    let config = SnapshotConfig {
+        max_snapshot_bytes: 1 << 20,
+    };
+    store
+        .publish(&state, &session(), &branch(), config, &mut ledger)
+        .unwrap();
+    let path = dir.join("core.snapshots/snap-000012.snap");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[12] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(store.load(&session(), &branch(), config).unwrap(), None);
+    // The cursor refuses foreign sessions and stale reducer versions
+    // without moving its resume point.
+    let mut cursor = ResyncCursor::new(session());
+    assert!(!cursor.seed(
+        &state,
+        &SessionId::new("other").unwrap(),
+        CallStateReducer::reducer_version()
+    ));
+    assert!(!cursor.seed(&state, &session(), 999));
+    assert_eq!(cursor.consumed(), None);
+    // Full replay from scratch reaches the same state.
+    let lagging_sub = fx.spine.subscribe(roomy()).unwrap();
+    let mut lagging = CallStateReducer::default();
+    let (caught, report) = fx.cycle(&mut cursor, &mut lagging, &lagging_sub);
+    assert_eq!(caught, 12);
+    assert!(!report.gap);
+    full_sequence(&lagging.applied, 12);
+    assert_eq!(lagging.calls, steady.calls);
+}
+
+#[test]
+fn snapshot_seeds_tail_only_replay() {
+    let dir = root("seeded");
+    let mut fx = Fixture::new(&dir);
+    let steady_sub = fx.spine.subscribe(roomy()).unwrap();
+    let mut steady = CallStateReducer::default();
+    let mut steady_cursor = ResyncCursor::new(session());
+    for i in 0..4 {
+        let base = i * 2 + 1;
+        fx.publish(&admitted(base, &format!("c-{i}")));
+        fx.publish(&settled(base + 1, &format!("c-{i}"), (i % 2) as u8));
+        let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+        steady_cursor.join_live(&mut steady, &bulk).unwrap();
+    }
+    // Snapshot the first 8 facts; 8 more arrive after.
+    let mut raws = Vec::new();
+    fx.journal
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                raws.push(record.raw_bytes().to_vec());
+            }
+            true
+        })
+        .unwrap();
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    assert_eq!(state.covered.get(), 8);
+    let store = SnapshotStore::open(&dir.join("core.snapshots")).unwrap();
+    let mut ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        &dir,
+    )
+    .unwrap();
+    let config = SnapshotConfig {
+        max_snapshot_bytes: 1 << 20,
+    };
+    store
+        .publish(&state, &session(), &branch(), config, &mut ledger)
+        .unwrap();
+    for i in 4..8 {
+        let base = i * 2 + 1;
+        fx.publish(&admitted(base, &format!("c-{i}")));
+        fx.publish(&settled(base + 1, &format!("c-{i}"), (i % 2) as u8));
+        let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+        steady_cursor.join_live(&mut steady, &bulk).unwrap();
+    }
+    // The lagging consumer installs the snapshot and replays only the
+    // tail: 8 applied of 16 durable, same terminal state.
+    let loaded = store
+        .load(&session(), &branch(), config)
+        .unwrap()
+        .expect("compatible snapshot must load");
+    let mut cursor = ResyncCursor::new(session());
+    let mut lagging = CallStateReducer::default();
+    assert!(cursor.seed(&loaded, &session(), CallStateReducer::reducer_version()));
+    lagging.install_snapshot(&loaded);
+    let lagging_sub = fx.spine.subscribe(roomy()).unwrap();
+    let (caught, report) = fx.cycle(&mut cursor, &mut lagging, &lagging_sub);
+    assert_eq!(caught, 8, "only the post-snapshot tail replays");
+    assert!(!report.gap);
+    let tail: Vec<u64> = (9..=16).collect();
+    assert_eq!(lagging.applied, tail);
+    assert_eq!(lagging.calls, steady.calls);
+    assert_eq!(cursor.consumed(), fx.journal.high_water());
+}
+
+#[test]
+fn new_custom_projection_rebuilds_from_raw_entries() {
+    let dir = root("custom");
+    let mut fx = Fixture::new(&dir);
+    let steady_sub = fx.spine.subscribe(roomy()).unwrap();
+    let mut steady = CustomCollector::default();
+    let mut steady_cursor = ResyncCursor::new(session());
+    for i in 1..=20u64 {
+        if i % 2 == 0 {
+            fx.publish(&custom(i, i as u8));
+        } else {
+            fx.publish(&message(i));
+        }
+        let (bulk, _) = fx.spine.drain(&steady_sub).unwrap();
+        steady_cursor.join_live(&mut steady, &bulk).unwrap();
+    }
+    // Installed late, the projection rebuilds from raw journal entries:
+    // same customs, same coverage, no core outcomes involved.
+    let late_sub = fx.spine.subscribe(roomy()).unwrap();
+    let mut cursor = ResyncCursor::new(session());
+    let mut late = CustomCollector::default();
+    let (caught, report) = fx.cycle(&mut cursor, &mut late, &late_sub);
+    assert_eq!(caught, 20);
+    assert!(!report.gap);
+    full_sequence(&late.applied, 20);
+    assert_eq!(late.customs, steady.customs);
+    assert_eq!(late.customs.len(), 10);
+}
+
+#[test]
+fn foreign_session_aborts_the_cycle() {
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let foreign = EventEnvelope {
+        session: SessionId::new("other").unwrap(),
+        branch: branch(),
+        sequence: Sequence::new(1).unwrap(),
+        parent: None,
+        kind: EventKind::Message,
+        call: None,
+        plugin: None,
+        schema: SchemaVersion::V0,
+        payload: vec![],
+    };
+    assert_eq!(
+        cursor.catch_up(&mut reducer, vec![foreign.clone()], None),
+        Err(ResyncError::ForeignSession)
+    );
+    assert_eq!(cursor.consumed(), None, "aborted cycle moves nothing");
+    assert_eq!(
+        cursor.join_live(&mut reducer, &[eve_core::spine::SpineEvent::Event(foreign)]),
+        Err(ResyncError::ForeignSession)
+    );
+    assert!(reducer.applied.is_empty());
+}

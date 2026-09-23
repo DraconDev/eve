@@ -1,0 +1,422 @@
+//! Public frontend host contract v0 (EVE-20): versioned handshake,
+//! capabilities, and read-only session/resync paths shared by the TUI,
+//! RPC, and headless frontends. Transport-independent: no rendering
+//! library, no socket, no bytes on the wire at v0.
+//!
+//! Frontends are readers. The host takes no session lock and journals
+//! nothing; reading a session exposes its facts to the frontend
+//! process, so this contract promises shape and order — never secrecy
+//! from the reader, and never containment of anything the reader does.
+
+use std::path::{Path, PathBuf};
+
+use eve_core::journal::ReplayItem;
+use eve_core::resync::ResyncCursor;
+use eve_core::segments::replay_session_dir;
+
+pub mod contrib;
+pub mod headless;
+
+/// Contract parameter types re-exported so independent frontends
+/// depend on `eve-frontend` alone: nothing here requires naming
+/// `eve-core` (or any rendering internals) to drive the contract.
+/// These are the exact types the `Session` methods already take and
+/// return; the re-export adds no new API surface.
+pub use eve_core::ids::PluginId;
+pub use eve_core::resync::{JoinReport, ResyncReducer};
+pub use eve_core::{EventEnvelope, EventKind, Sequence, SessionId, SpineEvent};
+
+/// Host contract version. Handshakes match it exactly; a future
+/// version negotiates and keeps these v1 tags frozen.
+pub const CONTRACT_VERSION: u32 = 1;
+/// Upper bound on events per `replay` call; past it the result flags
+/// `truncated` instead of growing without bound (viewport discipline).
+pub const MAX_REPLAY_EVENTS: usize = 4096;
+
+/// What kind of frontend is asking. Declared at handshake, echoed in
+/// the grant, and attached to the session for the host log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontendKind {
+    Tui,
+    Rpc,
+    Headless,
+}
+
+impl FrontendKind {
+    /// Exact wire tag. Pinned by the schema test; a bump means a new
+    /// contract version, never a silent rename.
+    pub fn wire_tag(self) -> &'static str {
+        match self {
+            Self::Tui => "tui",
+            Self::Rpc => "rpc",
+            Self::Headless => "headless",
+        }
+    }
+
+    /// Parses a peer-supplied tag. Anything else is refused visibly —
+    /// never defaulted.
+    pub fn parse(tag: &str) -> Result<Self, HostError> {
+        match tag {
+            "tui" => Ok(Self::Tui),
+            "rpc" => Ok(Self::Rpc),
+            "headless" => Ok(Self::Headless),
+            _ => Err(HostError::UnknownKind(tag.to_string())),
+        }
+    }
+}
+
+/// What a frontend may ask the host to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    History,
+    LiveEvents,
+    SessionInfo,
+}
+
+impl Capability {
+    /// Exact wire tag, pinned by the schema test.
+    pub fn wire_tag(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::LiveEvents => "live-events",
+            Self::SessionInfo => "session-info",
+        }
+    }
+
+    /// Parses a peer-supplied tag. Anything else is refused visibly.
+    pub fn parse(tag: &str) -> Result<Self, HostError> {
+        match tag {
+            "history" => Ok(Self::History),
+            "live-events" => Ok(Self::LiveEvents),
+            "session-info" => Ok(Self::SessionInfo),
+            _ => Err(HostError::UnknownCapability(tag.to_string())),
+        }
+    }
+}
+
+/// Versioned hello. `want` lists capability tags; unknown tags fail
+/// the handshake before any session state is touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendHello {
+    pub name: String,
+    pub kind: FrontendKind,
+    pub contract_version: u32,
+    pub want: Vec<Capability>,
+}
+
+/// Successful handshake: the exact version echoed, the kind echoed,
+/// and exactly the requested capabilities the host supports (all of
+/// them at v0 — an empty `want` grants nothing, and every later call
+/// then fails `MissingCapability` instead of succeeding empty).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Negotiated {
+    pub contract_version: u32,
+    pub kind: FrontendKind,
+    pub granted: Vec<Capability>,
+}
+
+/// Every way the host can refuse. Fail-visible by construction: no
+/// silent empty success, no defaulted kinds, no assumed versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    IncompatibleContract {
+        have: u32,
+        want: u32,
+    },
+    UnknownKind(String),
+    UnknownCapability(String),
+    InvalidHello(&'static str),
+    MissingCapability(Capability),
+    /// I/O, missing directory, or an unreadable segment file.
+    StorageUnavailable,
+    /// Gap, foreign session, torn sealed tail, or undecodable frame.
+    HistoryCorrupt(&'static str),
+    /// Torn head tail awaiting writer recovery; retry after the writer
+    /// repairs, never read a prefix that may still move.
+    RecoveryPending,
+}
+
+impl core::fmt::Display for HostError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::IncompatibleContract { have, want } => {
+                write!(f, "frontend contract {want} != host {have}")
+            }
+            Self::UnknownKind(tag) => write!(f, "unknown frontend kind {tag:?}"),
+            Self::UnknownCapability(tag) => write!(f, "unknown capability {tag:?}"),
+            Self::InvalidHello(reason) => write!(f, "invalid hello: {reason}"),
+            Self::MissingCapability(cap) => {
+                write!(f, "capability {:?} was not granted", cap)
+            }
+            Self::StorageUnavailable => write!(f, "session storage unreadable"),
+            Self::HistoryCorrupt(reason) => write!(f, "session history corrupt: {reason}"),
+            Self::RecoveryPending => write!(f, "head torn tail awaits writer recovery"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// One durable fact projected for frontends. `kind` is exactly one of
+/// `"message" | "call-admitted" | "call-settled" | "custom" |
+/// "recovered-tail"` — pinned by the schema test. Scripted bytes can
+/// never elect `custom` or `recovered-tail`: the tag comes from the
+/// journaled envelope kind, and recovery notices are host-synthesized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendEvent {
+    /// Journal sequence; `0` only for host-synthesized recovery
+    /// notices, which are not journal facts.
+    pub sequence: u64,
+    pub kind: &'static str,
+    pub call: Option<String>,
+    pub payload: Vec<u8>,
+}
+
+fn project(event: &EventEnvelope) -> FrontendEvent {
+    let kind = match event.kind {
+        EventKind::Message => "message",
+        EventKind::CallAdmitted => "call-admitted",
+        EventKind::CallSettled => "call-settled",
+        EventKind::Usage => "usage",
+        EventKind::Custom => "custom",
+    };
+    FrontendEvent {
+        sequence: event.sequence.get(),
+        kind,
+        call: event.call.as_ref().map(|c| c.as_str().to_string()),
+        payload: event.payload.clone(),
+    }
+}
+
+/// Session identity plus the durable high-water mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub session: SessionId,
+    pub high_water: Option<u64>,
+}
+
+/// Bounded replay result. Past the cap the host stops and flags
+/// `truncated` — viewports re-request with `after`, never assume the
+/// tail they hold is the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayResult {
+    pub events: Vec<FrontendEvent>,
+    pub truncated: bool,
+}
+
+/// Catch-up report: durable events folded plus the new top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUpReport {
+    pub applied: usize,
+    pub high_water: Option<u64>,
+}
+
+/// Read-only session handle. Owns the resync cursor; every consumer —
+/// TUI, RPC, headless, test — drives the same `catch_up` / `join_live`
+/// paths through its own reducer.
+#[derive(Debug)]
+pub struct Session {
+    dir: PathBuf,
+    session: SessionId,
+    kind: FrontendKind,
+    granted: Vec<Capability>,
+    cursor: ResyncCursor,
+}
+
+impl Session {
+    /// Validates the hello (name rule, exact version) and records the
+    /// grant. Touches no session state: storage failures surface on
+    /// first read, not here.
+    pub fn handshake(
+        dir: &Path,
+        session: SessionId,
+        hello: &FrontendHello,
+    ) -> Result<(Self, Negotiated), HostError> {
+        if hello.name.is_empty() || hello.name.len() > 128 {
+            return Err(HostError::InvalidHello("name must be 1-128 bytes"));
+        }
+        if hello.contract_version != CONTRACT_VERSION {
+            return Err(HostError::IncompatibleContract {
+                have: CONTRACT_VERSION,
+                want: hello.contract_version,
+            });
+        }
+        let grant = Negotiated {
+            contract_version: CONTRACT_VERSION,
+            kind: hello.kind,
+            granted: hello.want.clone(),
+        };
+        let handle = Self {
+            dir: dir.to_path_buf(),
+            session: session.clone(),
+            kind: hello.kind,
+            granted: hello.want.clone(),
+            cursor: ResyncCursor::new(session),
+        };
+        Ok((handle, grant))
+    }
+
+    /// The negotiated frontend kind, for host logs and per-kind
+    /// obligations (viewport discipline for TUI, verbatim version
+    /// errors for RPC, no input blocking for headless).
+    pub fn kind(&self) -> FrontendKind {
+        self.kind
+    }
+
+    /// How far this handle has consumed (cursor top, not just reads).
+    pub fn consumed(&self) -> Option<Sequence> {
+        self.cursor.consumed()
+    }
+
+    fn require(&self, cap: Capability) -> Result<(), HostError> {
+        if self.granted.contains(&cap) {
+            Ok(())
+        } else {
+            Err(HostError::MissingCapability(cap))
+        }
+    }
+
+    /// Session identity plus durable high-water. Lock-free scan that
+    /// tracks only the top sequence — no event allocation.
+    pub fn info(&self) -> Result<SessionInfo, HostError> {
+        self.require(Capability::SessionInfo)?;
+        let mut top: Option<Sequence> = None;
+        replay_session_dir(&self.dir, &self.session, |item| {
+            if let ReplayItem::Record(record) = item {
+                top = Some(record.event().sequence);
+            }
+            true
+        })
+        .map_err(map_storage)?;
+        Ok(SessionInfo {
+            session: self.session.clone(),
+            high_water: top.map(|s| s.get()),
+        })
+    }
+
+    /// Durable events above `after`, projected and bounded. Stateless:
+    /// advances no cursor (that is `catch_up`'s job).
+    pub fn replay(&self, after: Option<Sequence>) -> Result<ReplayResult, HostError> {
+        self.require(Capability::History)?;
+        let mut events = Vec::new();
+        let mut truncated = false;
+        let after_n = after.map(|s| s.get()).unwrap_or(0);
+        replay_session_dir(&self.dir, &self.session, |item| {
+            match item {
+                ReplayItem::Record(record) => {
+                    let event = record.event();
+                    if event.sequence.get() > after_n {
+                        if events.len() >= MAX_REPLAY_EVENTS {
+                            truncated = true;
+                            return false;
+                        }
+                        events.push(project(event));
+                    }
+                }
+                ReplayItem::RecoveredTail(tail) => {
+                    if !truncated && events.len() < MAX_REPLAY_EVENTS {
+                        events.push(FrontendEvent {
+                            sequence: 0,
+                            kind: "recovered-tail",
+                            call: None,
+                            payload: format!("dropped={}", tail.dropped_bytes).into_bytes(),
+                        });
+                    } else {
+                        // A notice dropped at the cap is still information
+                        // lost: flag it rather than implying completeness.
+                        truncated = true;
+                    }
+                }
+            }
+            true
+        })
+        .map_err(map_storage)?;
+        Ok(ReplayResult { events, truncated })
+    }
+
+    /// Folds durable history through the consumer's reducer exactly
+    /// once per sequence (EVE-14 cursor semantics) and advances the
+    /// cursor to the durable top.
+    pub fn catch_up<R: ResyncReducer>(
+        &mut self,
+        reducer: &mut R,
+    ) -> Result<CatchUpReport, HostError> {
+        self.require(Capability::History)?;
+        let mut replayed: Vec<EventEnvelope> = Vec::new();
+        replay_session_dir(&self.dir, &self.session, |item| {
+            if let ReplayItem::Record(record) = item {
+                replayed.push(record.event().clone());
+            }
+            true
+        })
+        .map_err(map_storage)?;
+        let high = replayed.last().map(|e| e.sequence);
+        let applied = self
+            .cursor
+            .catch_up(reducer, replayed, high)
+            .map_err(|_| HostError::HistoryCorrupt("foreign session in history"))?;
+        Ok(CatchUpReport {
+            applied,
+            high_water: high.map(|s| s.get()),
+        })
+    }
+
+    /// Folds one live batch (spine events plus gap/close markers)
+    /// through the same cursor and reducer.
+    pub fn join_live<R: ResyncReducer>(
+        &mut self,
+        reducer: &mut R,
+        batch: &[SpineEvent],
+    ) -> Result<eve_core::resync::JoinReport, HostError> {
+        self.require(Capability::LiveEvents)?;
+        self.cursor
+            .join_live(reducer, batch)
+            .map_err(|_| HostError::HistoryCorrupt("foreign session in live batch"))
+    }
+}
+
+/// Storage failures stay fail-visible: I/O and torn-head recovery
+/// surface as themselves; ordering/corruption evidence keeps its
+/// message; nothing becomes a silent empty read.
+fn map_storage(error: eve_core::writer::WriterError) -> HostError {
+    use eve_core::journal::JournalError;
+    use eve_core::writer::WriterError;
+    match error {
+        WriterError::Journal(JournalError::Io(_)) => HostError::StorageUnavailable,
+        WriterError::Journal(JournalError::RecoveryPending) => HostError::RecoveryPending,
+        WriterError::Journal(JournalError::Corrupt(reason)) => HostError::HistoryCorrupt(reason),
+        WriterError::Journal(JournalError::ForeignSession) => {
+            HostError::HistoryCorrupt("foreign session in history")
+        }
+        WriterError::Journal(JournalError::Poisoned) => {
+            HostError::HistoryCorrupt("journal poisoned")
+        }
+        WriterError::Journal(JournalError::SequenceOrder) => {
+            HostError::HistoryCorrupt("history order broken")
+        }
+        WriterError::Journal(JournalError::SequenceExhausted) => {
+            HostError::HistoryCorrupt("sequence exhausted")
+        }
+        WriterError::Journal(JournalError::MissingPlugin) => {
+            HostError::HistoryCorrupt("custom entry without provenance")
+        }
+        WriterError::Journal(JournalError::RecordSize) => {
+            HostError::HistoryCorrupt("frame over bound")
+        }
+        WriterError::Journal(JournalError::Envelope(_)) => {
+            HostError::HistoryCorrupt("undecodable frame")
+        }
+        WriterError::Journal(JournalError::FormatVersion(_)) => {
+            HostError::HistoryCorrupt("unrecognized record version")
+        }
+        WriterError::Journal(JournalError::NotEmpty) => {
+            HostError::HistoryCorrupt("unexpected existing history")
+        }
+        WriterError::QuotaExceeded { .. } => HostError::StorageUnavailable,
+        WriterError::Io(_) => HostError::StorageUnavailable,
+        WriterError::InvalidMetadata => HostError::HistoryCorrupt("invalid metadata"),
+        WriterError::Lock(_) => HostError::StorageUnavailable,
+        WriterError::UnsupportedMode(_) => HostError::HistoryCorrupt("unsupported mode"),
+        WriterError::ModeMismatch { .. } => HostError::HistoryCorrupt("mode mismatch"),
+    }
+}

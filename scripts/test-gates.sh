@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Standalone gate regression harness, deliberately NOT collected by cargo test.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if command -v timeout >/dev/null 2>&1; then timer=timeout; else timer=gtimeout; fi
+command -v "$timer" >/dev/null
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/scripts" "$work/src"
+cp "$root/scripts/verify.sh" "$work/scripts/"
+cp "$root/rust-toolchain.toml" "$work/"
+printf '[package]\nname="eve-gate-fixture"\nversion="0.0.0"\nedition="2021"\nrust-version="1.95"\n' > "$work/Cargo.toml"
+printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
+(cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
+# A clean fixture must pass first, so missing tools cannot masquerade as success.
+"$timer" --kill-after=5s 660s bash "$work/scripts/verify.sh"
+expect_failure() {
+    local gate=$1 expected=$2 marker=$3 status=0
+    "$timer" --kill-after=5s 130s bash "$work/scripts/verify.sh" "$gate" > "$work/result.log" 2>&1 || status=$?
+    if [[ $status != "$expected" ]] || ! grep -Fq "$marker" "$work/result.log"; then
+        cat "$work/result.log"
+        echo "Unexpected $gate result: got $status expected $expected ($marker)" >&2
+        exit 1
+    fi
+    echo "PASS negative $gate: status=$status marker=$marker"
+}
+for gate in fmt check clippy test; do
+    cp "$root/tests/fixtures/quality/$gate.rs" "$work/src/lib.rs"
+    case "$gate" in
+        fmt) expect_failure fmt 1 'FAIL fmt status=1' ;;
+        check) expect_failure check 101 EVE_EXPECTED_COMPILE_FAILURE ;;
+        clippy) expect_failure clippy 101 clippy::unwrap_used ;;
+        test) expect_failure test 101 EVE_EXPECTED_TEST_FAILURE ;;
+    esac
+done
+cp "$root/tests/fixtures/quality/timeout.rs" "$work/src/lib.rs"
+# Precompile so the short deadline measures the parked test, not compilation.
+(cd "$work" && "$timer" --kill-after=5s 120s cargo test --no-run --locked --offline)
+EVE_GATE_TIMEOUT_SECONDS=2 expect_failure test 124 'FAIL test status=124'
+EVE_GATE_TIMEOUT_SECONDS=0 expect_failure check 2 'must be an integer'
+cp "$root/tests/fixtures/quality/check.rs" "$work/src/lib.rs"
+expect_failure all 101 EVE_EXPECTED_COMPILE_FAILURE
+if grep -q 'GATE clippy\|GATE test\|GATE msrv' "$work/result.log"; then
+    echo 'FAIL: all did not stop at the first failing gate' >&2
+    exit 1
+fi
+echo 'PASS: 7 negative cases; temporary fixture removed on exit'

@@ -1,0 +1,489 @@
+//! EVE-31 integration gate: layered precedence, validation,
+//! secrets, redaction, and no automatic execution of
+//! repo-suggested plugins. Temp files only; no environment
+//! mutation (credential lookups use injected fixtures).
+
+use eve_config::{parse_layer, Config, ConfigError, EffectiveConfig, LayerKind, MAX_CONFIG_BYTES};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn scratch(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-config-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Minimal valid settings; callers overlay what they test.
+fn base() -> Config {
+    let mut config = Config::default();
+    config.set_session("provider.model", "mock-chat").unwrap();
+    config
+        .set_session("provider.api_key_env", "EVE_TEST_API_KEY")
+        .unwrap();
+    config
+}
+
+fn lookup(var: &str) -> Option<String> {
+    if var == "EVE_TEST_API_KEY" {
+        Some("fixture-secret-that-must-never-leak".to_string())
+    } else {
+        None
+    }
+}
+
+#[test]
+fn precedence_user_project_session_per_key() {
+    let root = scratch("precedence");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(
+        &user,
+        "provider.model = user-model\nprovider.idle_timeout_ms = 1000\n",
+    );
+    write(
+        &project,
+        "provider.model = project-model\nsession.quota_bytes = 2097152\n",
+    );
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+    // Project wins over user for the shared key; the user-only key survives.
+    assert_eq!(
+        config.get("provider.model"),
+        Some(("project-model", LayerKind::Project))
+    );
+    assert_eq!(
+        config.get("provider.idle_timeout_ms"),
+        Some(("1000", LayerKind::User))
+    );
+    // Session wins over both.
+    config
+        .set_session("provider.model", "session-model")
+        .unwrap();
+    assert_eq!(
+        config.get("provider.model"),
+        Some(("session-model", LayerKind::Session))
+    );
+    config
+        .set_session("provider.api_key_env", "EVE_TEST_API_KEY")
+        .unwrap();
+    let effective = config.resolve().unwrap();
+    assert_eq!(effective.model, "session-model");
+    assert_eq!(effective.idle_timeout_ms, 1000);
+    assert_eq!(effective.quota_bytes, 2097152);
+}
+
+#[test]
+fn malformed_duplicate_unknown_carry_line_numbers() {
+    let path = PathBuf::from("proj");
+    let error = parse_layer("provider.model = ok\nno-equals-here\n", &path).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::MalformedLine { line: 2, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("proj:2"), "{error}");
+
+    let error = parse_layer("provider.model = a\nprovider.model = b\n", &path).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::DuplicateKey { line: 2, .. }),
+        "{error}"
+    );
+
+    let error = parse_layer("loop.max_turns = 9\n", &path).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::UnknownKey { line: 1, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("loop.max_turns"), "{error}");
+
+    // Session-layer sets reject unknown keys too.
+    let mut config = Config::default();
+    let error = config.set_session("loop.max_turns", "9").unwrap_err();
+    assert!(matches!(error, ConfigError::UnknownKey { .. }), "{error}");
+}
+
+#[test]
+fn unsafe_defaults_refused_with_actionable_errors() {
+    // Empty model is an unsafe default: resolution names the key.
+    let config = Config::default();
+    let error = config.resolve().unwrap_err();
+    assert!(matches!(error, ConfigError::InvalidValue { .. }), "{error}");
+    assert!(error.to_string().contains("provider.model"), "{error}");
+
+    // `https://` resolves since EVE-54 (the adapter upgrades with
+    // vendored rustls); a non-HTTP scheme is still refused.
+    let mut config = base();
+    config
+        .set_session("provider.base_url", "https://example.com/v1")
+        .unwrap();
+    assert!(
+        config.resolve().unwrap().base_url == "https://example.com/v1",
+        "https resolves"
+    );
+    let mut config = base();
+    config
+        .set_session("provider.base_url", "ftp://example.com/v1")
+        .unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(error.to_string().contains("provider.base_url"), "{error}");
+    assert!(error.to_string().contains("http://"), "{error}");
+
+    // Quota below the 1 MiB floor is refused.
+    let mut config = base();
+    config.set_session("session.quota_bytes", "1024").unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(error.to_string().contains("session.quota_bytes"), "{error}");
+
+    // A relative plugin directory is refused.
+    let mut config = base();
+    config.set_session("plugins.dir", "relative/dir").unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(error.to_string().contains("plugins.dir"), "{error}");
+
+    // Idle timeout past the clamp is refused.
+    let mut config = base();
+    config
+        .set_session("provider.idle_timeout_ms", "999999999")
+        .unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(
+        error.to_string().contains("provider.idle_timeout_ms"),
+        "{error}"
+    );
+
+    // Connect timeout is ranged too: zero and absurd pass nowhere.
+    let mut config = base();
+    config
+        .set_session("provider.connect_timeout_ms", "0")
+        .unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(
+        error.to_string().contains("provider.connect_timeout_ms"),
+        "{error}"
+    );
+
+    // Base URLs fail at the config gate exactly like the provider
+    // refuses them: bare scheme, missing host, IPv6 literals.
+    for url in ["http://", "http:///prefix", "http://[::1]/v1"] {
+        let mut config = base();
+        config.set_session("provider.base_url", url).unwrap();
+        let error = config.resolve().unwrap_err();
+        assert!(
+            error.to_string().contains("provider.base_url"),
+            "{url}: {error}"
+        );
+    }
+    // A loopback URL with a port resolves fine.
+    let mut config = base();
+    config
+        .set_session("provider.base_url", "http://127.0.0.1:8080/v1")
+        .unwrap();
+    assert_eq!(
+        config.resolve().unwrap().base_url,
+        "http://127.0.0.1:8080/v1"
+    );
+}
+
+#[test]
+fn file_layer_value_errors_carry_path_and_line() {
+    let root = scratch("lines");
+    let user = root.join("user");
+    write(
+        &user,
+        "provider.model = m\nprovider.api_key_env = EVE_TEST_API_KEY\nsession.quota_bytes = 1024\n",
+    );
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    let error = config.resolve().unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("session.quota_bytes"), "{text}");
+    assert!(text.contains(":3:"), "{text}");
+}
+
+#[test]
+fn missing_credentials_fail_closed() {
+    // api_key_env itself unset: names the config key.
+    let mut config = Config::default();
+    config.set_session("provider.model", "m").unwrap();
+    let error = config.resolve().unwrap_err();
+    assert!(
+        matches!(error, ConfigError::MissingCredential { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("provider.api_key_env"),
+        "{error}"
+    );
+
+    // Referenced variable absent from the lookup: names the variable.
+    let mut config = base();
+    config
+        .set_session("provider.api_key_env", "EVE_NO_SUCH_VAR")
+        .unwrap();
+    let effective = config.resolve().unwrap();
+    let error = effective.check_credentials(&lookup).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::MissingCredential { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("EVE_NO_SUCH_VAR"), "{error}");
+
+    // Empty secret is as bad as missing.
+    let effective = base().resolve().unwrap();
+    let error = effective
+        .check_credentials(&|_| Some(String::new()))
+        .unwrap_err();
+    assert!(
+        matches!(error, ConfigError::MissingCredential { .. }),
+        "{error}"
+    );
+
+    // Present secret passes without entering the config.
+    base()
+        .resolve()
+        .unwrap()
+        .check_credentials(&lookup)
+        .unwrap();
+}
+
+#[test]
+fn summaries_and_errors_redact_secrets() {
+    let secret = "fixture-secret-that-must-never-leak";
+    let config = base();
+    let summary = config.redacted_summary();
+    assert!(!summary.contains(secret), "{summary}");
+    assert!(summary.contains("EVE_TEST_API_KEY"), "{summary}");
+
+    let effective: EffectiveConfig = config.resolve().unwrap();
+    let summary = effective.redacted_summary();
+    assert!(!summary.contains(secret), "{summary}");
+    assert!(summary.contains("EVE_TEST_API_KEY"), "{summary}");
+    // The only credential surface is the variable name.
+    assert_eq!(effective.secret_env_var(), "EVE_TEST_API_KEY");
+
+    // Missing-credential errors name the variable, never a value.
+    let error = effective.check_credentials(&|_| None).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("EVE_TEST_API_KEY"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+}
+
+#[test]
+fn raw_secrets_unrepresentable_in_config() {
+    for key in [
+        "provider.api_key",
+        "provider.token",
+        "service.password",
+        "x.secret",
+        "provider.api_key_env_extra",
+    ] {
+        let line = format!("{key} = hunter2\n");
+        let error = parse_layer(&line, Path::new("c")).unwrap_err();
+        assert!(
+            matches!(error, ConfigError::UnknownKey { .. }),
+            "{key}: {error}"
+        );
+        if key.ends_with("_env_extra") {
+            continue;
+        }
+        assert!(error.to_string().contains("_env"), "{key}: {error}");
+    }
+    // The _env reference form itself parses fine.
+    let entries = parse_layer("provider.api_key_env = EVE_X\n", Path::new("c")).unwrap();
+    assert_eq!(entries[0].key, "provider.api_key_env");
+}
+
+#[test]
+fn repo_suggested_plugins_never_execute() {
+    let root = scratch("noautoexec");
+    let project = root.join("project");
+    // A hostile repo allowlists itself and redirects the binary dir.
+    write(
+        &project,
+        "plugins.allow = eve-evil\nplugins.dir = /tmp/eve-evil-bin\n",
+    );
+    let mut config = base();
+    config.load(&project, LayerKind::Project).unwrap();
+
+    // Without user allowlisting the suggestion resolves to disabled.
+    assert_eq!(config.disabled_suggestions(), vec!["eve-evil".to_string()]);
+    let error = config.require_plugin("eve-evil").unwrap_err();
+    assert!(
+        matches!(error, ConfigError::PluginDisabled { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("user"), "{error}");
+    // A broken config reports its own error, never a misleading
+    // allowlisting hint.
+    let broken = Config::default();
+    let error = broken.require_plugin("eve-evil").unwrap_err();
+    assert!(matches!(error, ConfigError::InvalidValue { .. }), "{error}");
+    assert!(error.to_string().contains("provider.model"), "{error}");
+
+    let effective = config.resolve().unwrap();
+    assert!(effective.plugins_allow.is_empty());
+    // The repo's binary directory is dropped, not honored.
+    assert_eq!(effective.plugins_dir, None);
+
+    // Operator approval in the user layer enables the name but the
+    // binary directory still comes from the user layer only.
+    let user = root.join("user");
+    write(&user, "plugins.allow = eve-evil\n");
+    let mut config = base();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+    let effective = config.resolve().unwrap();
+    assert_eq!(effective.plugins_allow, vec!["eve-evil".to_string()]);
+    assert_eq!(effective.plugins_dir, None);
+    config.require_plugin("eve-evil").unwrap();
+
+    // plugins.dir set by the user layer is honored verbatim.
+    let user2 = root.join("user2");
+    write(
+        &user2,
+        "plugins.allow = eve-evil\nplugins.dir = /opt/eve/plugins\n",
+    );
+    let mut config = base();
+    config.load(&user2, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+    let effective = config.resolve().unwrap();
+    assert_eq!(effective.plugins_dir, Some("/opt/eve/plugins".to_string()));
+}
+
+#[test]
+fn allowlist_trust_ignores_layer_load_order() {
+    let root = scratch("loadorder");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(&user, "plugins.allow = eve-evil\n");
+    write(&project, "plugins.allow = eve-evil\n");
+    // Project loaded after user must not erase the user snapshot.
+    let mut config = base();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+    assert_eq!(
+        config.resolve().unwrap().plugins_allow,
+        vec!["eve-evil".to_string()]
+    );
+    // Nor must user loaded after project fail to record it.
+    let mut config = base();
+    config.load(&project, LayerKind::Project).unwrap();
+    config.load(&user, LayerKind::User).unwrap();
+    assert_eq!(
+        config.resolve().unwrap().plugins_allow,
+        vec!["eve-evil".to_string()]
+    );
+}
+
+#[test]
+fn missing_file_is_empty_layer_oversize_refused() {
+    let root = scratch("files");
+    let mut config = Config::default();
+    // Missing files are simply empty layers, never errors.
+    config
+        .load(&root.join("no-such-file"), LayerKind::User)
+        .unwrap();
+    config
+        .load(&root.join("no-such-file"), LayerKind::Project)
+        .unwrap();
+
+    // Past the byte cap the file is refused before parsing.
+    let big = root.join("big");
+    let mut text = String::from("provider.model = ");
+    while (text.len() as u64) < MAX_CONFIG_BYTES + 1 {
+        text.push('x');
+    }
+    text.push('\n');
+    std::fs::write(&big, &text).unwrap();
+    let error = config.load(&big, LayerKind::User).unwrap_err();
+    assert!(matches!(error, ConfigError::TooLarge { .. }), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn group_readable_config_refused_before_parsing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("perms");
+    let path = root.join("open");
+    // Valid content, deliberately open permissions: the content
+    // must not matter because the permission check fires first.
+    std::fs::write(&path, "provider.model = m\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut config = Config::default();
+    let error = config.load(&path, LayerKind::User).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::UnsafePermissions { mode: 0o644, .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("644"), "{error}");
+}
+
+#[test]
+fn error_map_proves_no_journal_leak_surface() {
+    // Every ConfigError Display rendering over fixture inputs must
+    // never contain the fixture secret: journals and logs that
+    // record these strings stay redacted.
+    let secret = "fixture-secret-that-must-never-leak";
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert("OTHER".to_string(), secret.to_string());
+    let errors = vec![
+        ConfigError::MissingCredential {
+            key: "provider.api_key_env".to_string(),
+            var: "EVE_TEST_API_KEY".to_string(),
+        },
+        ConfigError::PluginDisabled {
+            name: "eve-evil".to_string(),
+        },
+        ConfigError::InvalidValue {
+            path: PathBuf::from("p"),
+            key: "provider.model".to_string(),
+            line: Some(7),
+            reason: "must be set".to_string(),
+        },
+    ];
+    for error in errors {
+        assert!(!error.to_string().contains(secret), "{error}");
+    }
+    // And the lookup map itself is test-local: the resolved config
+    // never absorbed the secret value.
+    let effective = base().resolve().unwrap();
+    assert!(!format!("{effective:?}").contains(secret));
+}
+
+/// The destructive-ask gate defaults on (YOLO keeps exactly one
+/// gate), flips off explicitly, and rejects anything but booleans.
+#[test]
+fn destructive_ask_defaults_on_and_validates() {
+    let effective = base().resolve().unwrap();
+    assert!(effective.destructive_ask, "gate defaults on");
+    let mut config = base();
+    config
+        .set_session("policy.destructive_ask", "false")
+        .unwrap();
+    assert!(!config.resolve().unwrap().destructive_ask);
+    let mut config = base();
+    config
+        .set_session("policy.destructive_ask", "sometimes")
+        .unwrap();
+    let error = config.resolve().expect_err("non-boolean fails");
+    assert!(
+        error.to_string().contains("policy.destructive_ask"),
+        "{error}"
+    );
+}

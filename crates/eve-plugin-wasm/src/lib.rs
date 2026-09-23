@@ -1,0 +1,466 @@
+//! WASM component host (EVE-41): a second plugin host behind the
+//! same public semantics as subprocess plugins.
+//!
+//! Authority model (see `docs/design/wasm-substrate-v0.md`):
+//!
+//! * **Grants first.** [`WasmHost`] carries an explicit method
+//!   allowlist; anything unlisted is refused before the guest runs.
+//! * **Engine budgets, not guest promises.** Every call gets fresh
+//!   fuel and an epoch deadline; exhaustion and cancellation trap
+//!   out of the guest into typed errors.
+//! * **Byte limits both ways.** Params and results are capped;
+//!   oversize never enters or leaves the sandbox.
+//! * **Memory cap.** The store limiter denies linear-memory growth
+//!   past the byte cap; the denial traps into a typed error.
+//! * **Bounded imports.** The single host import (`host-log`) stores
+//!   at most the log byte cap; oversize lines are truncated before
+//!   formatting, so no unbounded host allocation exists. Transient
+//!   canonical-ABI lift copies are bounded by the memory cap above.
+//! * **Store ownership.** Each [`WasmGuest`] owns a fresh `Store`;
+//!   dropping the guest reclaims it. No cross-guest handles exist.
+//!
+//! There are no blocking waits in the host: calls are bounded by
+//! fuel plus an epoch deadline, cancellation is a lock-free epoch
+//! bump, and every failure surfaces as a typed [`WasmError`].
+//!
+//! The engine runs Cranelift (single-Linux-host alpha stance) with
+//! the component model enabled. Components are validated once at
+//! [`WasmHost::new`]; invalid bytes never reach a store. Only the
+//! imports the host defines (`host-log`) can link: components
+//! importing anything else fail at [`WasmHost::spawn`].
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use eve_loop::{ExecutorCtx, ToolError, ToolExecutor};
+use wasmtime::component::{bindgen, Component, HasSelf, Linker};
+use wasmtime::{Config, Engine, ResourceLimiter, Store, Trap};
+
+bindgen!({
+    path: "wit/plugin.wit",
+    world: "guest",
+});
+
+/// Per-call engine budgets and byte limits.
+#[derive(Debug, Clone, Copy)]
+pub struct WasmLimits {
+    /// Fresh fuel per invocation; zero-fuel calls trap immediately.
+    pub fuel_per_call: u64,
+    /// Epoch ticks beyond current before the deadline trap fires.
+    pub epoch_ticks: u64,
+    /// Max inbound param bytes; larger calls are refused pre-entry.
+    pub max_param_bytes: usize,
+    /// Max outbound result bytes; larger results are refused.
+    pub max_result_bytes: usize,
+    /// Total bounded host-log sink bytes per guest.
+    pub max_log_bytes: usize,
+    /// Linear-memory growth cap bytes; growth past it traps.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for WasmLimits {
+    fn default() -> Self {
+        Self {
+            fuel_per_call: 1 << 24,
+            epoch_ticks: 1 << 20,
+            max_param_bytes: 1 << 16,
+            max_result_bytes: 1 << 16,
+            max_log_bytes: 1 << 14,
+            max_memory_bytes: 64 << 20,
+        }
+    }
+}
+
+/// Why a WASM call did not produce output. Every variant is a
+/// bounded, typed refusal — never a hang, never a silent downgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasmError {
+    /// Component bytes failed validation at load.
+    BadComponent(String),
+    /// Method is not in the host's grant allowlist; the guest never ran.
+    DeniedCapability { method: String },
+    /// Params exceed the inbound byte limit; the guest never ran.
+    ParamTooLarge { len: usize, max: usize },
+    /// Result exceeds the outbound byte limit.
+    OutputTooLarge { len: usize, max: usize },
+    /// The guest ran and refused: its own error string.
+    GuestError(String),
+    /// Fuel hit zero inside the guest.
+    FuelExhausted,
+    /// Linear-memory (or table) growth past the cap was denied.
+    /// Units are bytes (table elements are estimated at 8 bytes).
+    OutOfMemory { requested: usize, cap: usize },
+    /// `cancel` fired during the call (epoch deadline trap).
+    Cancelled,
+    /// Any other guest trap, with the engine message.
+    Trap(String),
+}
+
+impl std::fmt::Display for WasmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadComponent(detail) => write!(f, "bad component: {detail}"),
+            Self::DeniedCapability { method } => {
+                write!(f, "method {method:?} is not granted")
+            }
+            Self::ParamTooLarge { len, max } => {
+                write!(f, "params {len} bytes exceed limit {max}")
+            }
+            Self::OutputTooLarge { len, max } => {
+                write!(f, "result {len} bytes exceed limit {max}")
+            }
+            Self::GuestError(detail) => write!(f, "guest refused: {detail}"),
+            Self::FuelExhausted => write!(f, "fuel exhausted"),
+            Self::OutOfMemory { requested, cap } => {
+                write!(
+                    f,
+                    "guest memory growth to {requested} bytes denied (cap {cap})"
+                )
+            }
+            Self::Cancelled => write!(f, "call cancelled"),
+            Self::Trap(detail) => write!(f, "guest trapped: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for WasmError {}
+
+/// Per-guest host state: the bounded log sink plus the memory cap
+/// and the pending growth-denial record the limiter leaves behind.
+#[derive(Debug)]
+struct GuestState {
+    log: Vec<String>,
+    log_bytes: usize,
+    log_cap: usize,
+    memory_cap: usize,
+    table_cap: usize,
+    oom: Option<(usize, usize)>,
+}
+
+/// Max table elements any guest may grow to (host estimates 8 bytes
+/// each when reporting a denial).
+const MAX_TABLE_ELEMENTS: usize = 1024;
+
+impl ResourceLimiter for GuestState {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.memory_cap {
+            self.oom = Some((desired, self.memory_cap));
+            return Err(wasmtime::Error::msg("guest memory growth denied"));
+        }
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if desired > self.table_cap {
+            self.oom = Some((desired * 8, self.table_cap * 8));
+            return Err(wasmtime::Error::msg("guest table growth denied"));
+        }
+        Ok(true)
+    }
+}
+
+impl eve::plugin::host_log::Host for GuestState {
+    fn log(&mut self, level: u32, text: String) {
+        // Truncate BEFORE formatting: the stored sink never exceeds
+        // the cap and no oversize host allocation is built first.
+        let prefix = format!("{level}: ");
+        let budget = self
+            .log_cap
+            .saturating_sub(self.log_bytes)
+            .saturating_sub(prefix.len());
+        if budget == 0 {
+            return;
+        }
+        let mut entry = prefix;
+        let end = text.floor_char_boundary(budget.min(text.len()));
+        entry.push_str(&text[..end]);
+        self.log_bytes += entry.len();
+        self.log.push(entry);
+    }
+}
+
+/// Sizes an epoch deadline delta so `current + delta` cannot
+/// overflow: caps absurd requests at half the remaining range.
+/// Racing cancellers can advance the epoch by millions of ticks at
+/// most against half a u64 of headroom — overflow is impossible.
+fn safe_deadline(mirror_epoch: u64, requested: u64) -> u64 {
+    requested.min((u64::MAX - mirror_epoch) / 2).max(1)
+}
+
+/// Validated component plus explicit grants and limits. Cheap to
+/// share; spawning a guest takes a fresh store.
+///
+/// No `Debug`: `Engine`/`Component` internals are not printable;
+/// use [`WasmHost::grants`] and [`WasmHost::limits`] to inspect.
+pub struct WasmHost {
+    engine: Engine,
+    component: Component,
+    limits: WasmLimits,
+    grants: HashSet<String>,
+    /// Mirrors the engine epoch: every increment in this host goes
+    /// through [`Canceller::cancel`] or [`WasmHost::cancel_all`],
+    /// both of which bump this alongside the engine. Lets `spawn`
+    /// and `call` size epoch deadlines without overflowing.
+    epoch: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for WasmHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmHost")
+            .field("limits", &self.limits)
+            .field("grants", &self.grants)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WasmHost {
+    /// Validates `component_bytes` once and records grants/limits.
+    /// Invalid bytes fail here — never inside a call.
+    pub fn new(
+        component_bytes: &[u8],
+        limits: WasmLimits,
+        grants: HashSet<String>,
+    ) -> Result<Self, WasmError> {
+        let mut config = Config::new();
+        config.consume_fuel(true).epoch_interruption(true);
+        let engine = Engine::new(&config).map_err(|e| WasmError::BadComponent(e.to_string()))?;
+        let component = Component::new(&engine, component_bytes)
+            .map_err(|e| WasmError::BadComponent(e.to_string()))?;
+        Ok(Self {
+            engine,
+            component,
+            limits,
+            grants,
+            epoch: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Grants for this host (the allowlist `call` enforces).
+    pub fn grants(&self) -> &HashSet<String> {
+        &self.grants
+    }
+
+    /// Limits for this host.
+    pub fn limits(&self) -> WasmLimits {
+        self.limits
+    }
+
+    /// Fires cancellation across all live guests: bumps the engine
+    /// epoch so in-flight calls trap with [`Trap::Interrupt`], which
+    /// [`WasmGuest::call`] classifies as [`WasmError::Cancelled`].
+    /// Teardown broadcast; [`Canceller`] is the per-guest handle.
+    pub fn cancel_all(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.engine.increment_epoch();
+    }
+
+    /// Instantiates the component in a fresh owned store. Each guest
+    /// is independent: fuel, epoch deadline, memory cap, and log sink
+    /// start over. Components importing anything but `host-log` fail
+    /// here: the linker only defines what the host provides.
+    pub fn spawn(&self) -> Result<WasmGuest<'_>, WasmError> {
+        let mut linker = Linker::new(&self.engine);
+        Guest::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(|e| WasmError::BadComponent(e.to_string()))?;
+        let mut store = Store::new(
+            &self.engine,
+            GuestState {
+                log: Vec::new(),
+                log_bytes: 0,
+                log_cap: self.limits.max_log_bytes,
+                memory_cap: self.limits.max_memory_bytes,
+                table_cap: MAX_TABLE_ELEMENTS,
+                oom: None,
+            },
+        );
+        store.limiter(|state| state);
+        store.limiter(|state| state);
+        // Instantiation runs guest code (start function), so it gets
+        // an ample one-off budget; per-call budgets apply at `call`.
+        // The deadline is mirror-sized: instantiation must survive
+        // any number of prior cancels without overflowing.
+        store
+            .set_fuel(u64::MAX)
+            .map_err(|e| WasmError::BadComponent(e.to_string()))?;
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        store.set_epoch_deadline(safe_deadline(epoch, u64::MAX));
+        let guest = Guest::instantiate(&mut store, &self.component, &linker)
+            .map_err(|e| WasmError::BadComponent(e.to_string()))?;
+        Ok(WasmGuest {
+            host: self,
+            store,
+            guest,
+        })
+    }
+}
+
+/// One live instantiation: an owned store plus typed accessors.
+/// Dropping the guest reclaims the store; nothing leaks across guests.
+///
+/// No `Debug`: generated bindings are not printable.
+pub struct WasmGuest<'host> {
+    host: &'host WasmHost,
+    store: Store<GuestState>,
+    guest: Guest,
+}
+
+impl std::fmt::Debug for WasmGuest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmGuest")
+            .field("host", &self.host)
+            .field("log", &self.log())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Cloneable cancellation handle for one guest: `Send + Sync`, so a
+/// supervisor thread can fire it while the guest runs elsewhere.
+/// Each `cancel` bumps the engine epoch; an in-flight call traps
+/// with [`Trap::Interrupt`], which classifies as
+/// [`WasmError::Cancelled`]. No call can mistake a guest bug for a
+/// cancel: the epoch only advances through this handle (or
+/// [`WasmHost::cancel_all`]), never through guest code.
+#[derive(Debug, Clone)]
+pub struct Canceller {
+    engine: Engine,
+    epoch: Arc<AtomicU64>,
+}
+
+impl Canceller {
+    /// Fires cancellation for the guest's in-flight call, if any.
+    /// With no in-flight call it only advances the epoch: a harmless
+    /// no-op, and later calls start a fresh generation.
+    pub fn cancel(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.engine.increment_epoch();
+    }
+}
+
+impl WasmGuest<'_> {
+    /// Cancellation handle sharing this guest's engine.
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            engine: self.host.engine.clone(),
+            epoch: Arc::clone(&self.host.epoch),
+        }
+    }
+
+    /// Cancels the in-flight call, if any (see [`Canceller`]).
+    pub fn cancel(&self) {
+        self.canceller().cancel();
+    }
+
+    /// Calls a granted method with fresh fuel and a fresh epoch
+    /// deadline. Unlisted methods and oversize params are refused
+    /// before the guest runs.
+    pub fn call(&mut self, method: &str, params: &[u8]) -> Result<Vec<u8>, WasmError> {
+        if !self.host.grants.contains(method) {
+            return Err(WasmError::DeniedCapability {
+                method: method.to_string(),
+            });
+        }
+        if params.len() > self.host.limits.max_param_bytes {
+            return Err(WasmError::ParamTooLarge {
+                len: params.len(),
+                max: self.host.limits.max_param_bytes,
+            });
+        }
+        self.store
+            .set_fuel(self.host.limits.fuel_per_call)
+            .map_err(|e| WasmError::Trap(e.to_string()))?;
+        let epoch = self.host.epoch.load(Ordering::SeqCst);
+        self.store
+            .set_epoch_deadline(safe_deadline(epoch, self.host.limits.epoch_ticks));
+        let outcome =
+            self.guest
+                .eve_plugin_invocation()
+                .call_invoke(&mut self.store, method, params);
+        match outcome {
+            Ok(Ok(bytes)) => {
+                if bytes.len() > self.host.limits.max_result_bytes {
+                    return Err(WasmError::OutputTooLarge {
+                        len: bytes.len(),
+                        max: self.host.limits.max_result_bytes,
+                    });
+                }
+                Ok(bytes)
+            }
+            Ok(Err(detail)) => Err(WasmError::GuestError(detail)),
+            Err(error) => {
+                if error.downcast_ref::<Trap>() == Some(&Trap::OutOfFuel) {
+                    return Err(WasmError::FuelExhausted);
+                }
+                // Epoch only advances through cancellation, so an
+                // interrupt trap is always a cancel — including
+                // `cancel_all` broadcasts. Guest bugs trap distinctly.
+                if error.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                    return Err(WasmError::Cancelled);
+                }
+                // Limiter denials record the request in guest state
+                // whether they surface as traps or plain errors.
+                if let Some((requested, cap)) = self.store.data().oom {
+                    return Err(WasmError::OutOfMemory { requested, cap });
+                }
+                // Fuel accounting backup: a failed call that consumed
+                // the whole budget is exhaustion even if the trap
+                // surfaced wrapped.
+                if self.store.get_fuel().is_ok_and(|left| left == 0) {
+                    return Err(WasmError::FuelExhausted);
+                }
+                Err(WasmError::Trap(error.to_string()))
+            }
+        }
+    }
+
+    /// Bounded host-log lines captured so far.
+    pub fn log(&self) -> &[String] {
+        &self.store.data().log
+    }
+}
+
+/// Catalog name for a WASM tool: `wasm/<plugin>/<method>`, mirroring
+/// the `mcp/<server>/<tool>` mapping (EVE-66) so two plugins
+/// exporting the same method never collide in one catalog. Dispatch
+/// strips to the bare trailing method; grants stay bare method names.
+pub fn mapped_name(plugin: &str, method: &str) -> String {
+    format!("wasm/{plugin}/{method}")
+}
+
+impl ToolExecutor for WasmGuest<'_> {
+    /// The guest behind loop dispatch: the catalog name strips to its
+    /// bare method, the method allowlist is the grant check, denied
+    /// methods are unavailable, guest reports are failures with their
+    /// bytes preserved.
+    fn execute(
+        &mut self,
+        ctx: &ExecutorCtx,
+        name: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, ToolError> {
+        if ctx.cancelled() {
+            return Err(ToolError::Unavailable("loop cancelled"));
+        }
+        // Guest method names never contain `/` (WIT identifiers), so
+        // the trailing segment is the method and bare names pass
+        // through unchanged.
+        let method = name.rsplit('/').next().unwrap_or(name);
+        match self.call(method, args) {
+            Ok(bytes) => Ok(bytes),
+            Err(WasmError::DeniedCapability { .. }) => {
+                Err(ToolError::Unavailable("wasm method not granted"))
+            }
+            Err(other) => Err(ToolError::Failed(other.to_string().into_bytes())),
+        }
+    }
+}

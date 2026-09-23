@@ -1,0 +1,133 @@
+# Core snapshots v0 — disposable acceleration caches
+
+Optional, capped, crash-safe snapshots of the core resume state. A snapshot
+is a **disposable accelerator**: it may skip journal replay when valid, but
+the authoritative journal always remains, and every defect falls back to
+full replay. Snapshots never retire history (EVE-10 lossless policy) and
+never summarize arbitrary facts.
+
+## Layout
+
+Snapshots live in a sibling directory of the segment set, under the same
+session quota root so one ledger charges everything:
+
+```
+<root>/core.snapshots/snap-{covered:06}.snap   # one per publication
+<root>/core.snapshots/snap-{covered:06}.tmp   # publication scratch
+```
+
+`covered` is the journal sequence covered, inclusive. Files are sparse in
+`covered` (no density rule); load considers only the latest file. At most
+one `.snap` is retained after a successful publication; crash orphans (a
+`.tmp`, or two `.snap` files) stay charged until the next publication or
+owner cleanup — temporary space stays charged, never silently freed.
+
+## Encoding (hand-rolled, no new dependencies)
+
+All integers little-endian. Lengths are `u16` except where noted; ids are
+already capped at 128 bytes, reasons are not stored.
+
+```
+magic:      8 bytes  "EVESNAP1"
+format:     u32      FORMAT_VERSION (= 1)
+reducer:    u32      REDUCER_VERSION (= 1)
+session:    u16 len + bytes
+branch:     u16 len + bytes   (capturing context's branch)
+covered:    u64      journal sequence covered, inclusive
+payload:    u64 len + bytes   (resume state; len <= max_snapshot_bytes)
+checksum:   u64      FNV-1a-64 over the payload bytes only
+```
+
+Payload (resume state):
+
+```
+calls:      u32 count, then per call:
+              u16 len + call id bytes
+              u16 len + intent branch bytes
+              u8 outcome discriminant (0 Settled, 1 Failed, 2 Unknown)
+durability: u8       (0 strict, 1 relaxed)
+```
+
+The checksum is a non-cryptographic integrity check (torn writes, bitrot):
+it detects accidental corruption with overwhelming probability and costs no
+dependency. It is not an adversary defense — the journal is authoritative,
+and a checksum failure only discards a disposable cache.
+
+Bounded I/O: the loader reads at most `max_snapshot_bytes + HEADER_BOUND`
+bytes; anything larger is oversize without further reads. No
+`read_to_string`, no whole-file collect beyond that bound.
+
+## Exact resume-state contents (v0)
+
+The resume state is the materialized view of the journal at `covered`,
+produced by the same deterministic scan an owner would run:
+
+- `covered`: the highest journal sequence folded in.
+- `calls`: every call id with a `CallAdmitted` intent at sequence ≤
+  `covered`, sorted by call id, with the intent's branch and the outcome:
+  the `CallSettled` discriminant when a terminal record for the call sits
+  at sequence ≤ `covered`, else `Unknown` (in-flight at the snapshot).
+- `durability`: the session durability policy (strict/relaxed).
+
+Only consumers implementing the same versioned deterministic reducer are
+promised equivalent reconstructed state. External effects,
+nondeterministic plugins, ephemeral live notifications, and raw custom
+entries are not replayed and not summarized: custom entries are invisible
+to the reducer and retained byte-exact in the journal.
+
+## Compatibility and fallback (all defects → journal replay)
+
+Load validates in order and returns `Ok(None)` on the first defect; the
+caller replays the journal:
+
+1. File missing, unreadable, or larger than cap + header bound → None
+   (oversize snapshots are skipped, never truncated into validity).
+2. Bad magic, `format != FORMAT_VERSION`, `reducer != REDUCER_VERSION`
+   → None (incompatible snapshots are ignored, never migrated).
+3. Session or branch mismatch → None (a snapshot never crosses sessions).
+4. Payload length past the cap, trailing bytes, `covered` mismatch, or
+   checksum failure → None (corrupted snapshots are discarded as caches;
+   the file is left for owner inspection, not deleted, not repaired).
+
+Publish refuses before I/O when the payload exceeds
+`max_snapshot_bytes`: it returns `SkippedOversize` (an expected outcome,
+not an error) and writes nothing.
+
+## Publication (all-or-nothing, quota-charged)
+
+`publish(state, ledger)` with the session's shared ledger:
+
+1. Encode the payload; oversize → `Ok(SkippedOversize)` before any I/O.
+2. `ledger.reserve(accounted_len(tmp_bytes))`; refusal → `QuotaExceeded`,
+   nothing written (same typed refusal as admissions).
+3. `create_new` the `.tmp` scratch, write, `sync_all`.
+4. Verify by reading back: bytes equal and checksum matches. Mismatch →
+   discard scratch, release, `Err` (failed publication keeps the prior
+   snapshot and the journal intact).
+5. Atomic rename `.tmp` → `.snap`, directory fsync.
+6. Delete superseded older `.snap` files; `ledger.settle` (one refresh
+   captures the new file as disk truth and the deleted olds as gone,
+   converting the reservation to usage). Olds were never reserved, so
+   they need no release — they simply vanish from the next refresh.
+
+Any failure after step 2 removes the scratch when safe, releases the
+reservation, and returns `Err`: the prior snapshot (if any) still loads,
+and the journal is untouched throughout — snapshot code never writes the
+journal. A failed publication therefore always falls back to the prior
+snapshot or full replay.
+
+## Quota interaction
+
+Old, new, and temp allocations are all charged against the session budget
+through the shared ledger: the `.tmp` scratch (snapshots bucket while
+pending), the new `.snap` (settle converts the reservation to disk
+truth), superseded olds (released on delete), and crash leftovers
+(counted by the restart scan). Publication at saturation is refused
+before I/O; already-published snapshots keep accelerating reads.
+
+## Versioning
+
+- `FORMAT_VERSION` bump: framing change; old files fail the magic/version
+  check and fall back to replay (never migrated in place).
+- `REDUCER_VERSION` bump: resume-state semantics change; old files are
+  incompatible by construction and fall back to replay.

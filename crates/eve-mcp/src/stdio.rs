@@ -1,0 +1,466 @@
+//! Stdio MCP transport: one absolute-binary subprocess, one
+//! reader thread, one stderr-drain thread. The read loop answers
+//! server→client requests inline (`ping` → `{}`, everything else
+//! `-32601`) so provider/loop authority is never reachable.
+
+use super::{
+    head_line, refuse_line, McpError, MAX_MCP_LINE_BYTES, MAX_NOTICES_PER_OP, MAX_STDERR_TAIL_BYTES,
+};
+use eve_provider::{esc, parse_json, JVal};
+use std::io::{BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One inbound event from the reader thread.
+#[derive(Debug)]
+enum Incoming {
+    /// Response matching (or not) our id.
+    Message {
+        id_json: String,
+        result: Option<JVal>,
+        error: Option<(i64, String)>,
+    },
+    /// Server→client request needing an inline answer.
+    Request { id_json: String, method: String },
+    /// Server notification (counted, discarded).
+    Notice,
+    /// EOF / child gone.
+    Eof(String),
+    /// A line past the byte cap (transport poisoned).
+    Overlong,
+    /// A line that is not JSON-RPC (transport poisoned).
+    BadJson(String),
+}
+
+/// Stdio connection: owns the child, its stdin, and both
+/// background threads. Single-owner; the client holds it behind
+/// `&mut`.
+#[derive(Debug)]
+pub struct StdioConn {
+    server: String,
+    child: Option<Child>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    incoming: Receiver<Incoming>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    dead: Option<String>,
+    notices: u64,
+    pid: u32,
+}
+
+impl StdioConn {
+    /// Spawn `binary` (must be absolute) with `args`, piped stdio,
+    /// as a Unix group leader so cleanup kills descendants too.
+    pub fn spawn(server: &str, binary: &str, args: &[&str]) -> Result<Self, McpError> {
+        if !Path::new(binary).is_absolute() {
+            return Err(McpError::Transport(format!(
+                "stdio {server}: plugin binary must be an absolute path, got {binary:?}"
+            )));
+        }
+        let mut cmd = Command::new(binary);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            // SAFETY: setsid is async-signal-safe and takes no
+            // pointers; the child-only branch either becomes a
+            // group leader or fails spawn with errno preserved
+            // (the audited eve-bash pattern).
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().map_err(|error| {
+            McpError::Transport(format!("stdio {server}: spawn {binary:?} failed: {error}"))
+        })?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or_else(|| {
+            McpError::Transport(format!("stdio {server}: child has no stdin pipe"))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            McpError::Transport(format!("stdio {server}: child has no stdout pipe"))
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            McpError::Transport(format!("stdio {server}: child has no stderr pipe"))
+        })?;
+        let (sender, incoming) = mpsc::channel();
+        std::thread::spawn(move || read_loop(stdout, sender));
+        let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let tail = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            let mut pipe = stderr;
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut guard = tail.lock().expect("stderr tail lock");
+                guard.extend_from_slice(&chunk[..read]);
+                let overflow = guard.len().saturating_sub(MAX_STDERR_TAIL_BYTES);
+                if overflow > 0 {
+                    guard.drain(..overflow);
+                }
+            }
+        });
+        Ok(StdioConn {
+            server: server.to_string(),
+            child: Some(child),
+            stdin: Some(Arc::new(Mutex::new(stdin))),
+            incoming,
+            stderr_tail,
+            dead: None,
+            notices: 0,
+            pid,
+        })
+    }
+
+    fn check_dead(&self, op: &str) -> Result<(), McpError> {
+        match &self.dead {
+            Some(reason) => Err(McpError::Transport(format!(
+                "stdio {} {op}: transport already dead: {reason}",
+                self.server
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn kill(&mut self, why: &str) {
+        kill_group(self.pid);
+        // Death is evidenced (caller saw EOF/timeout/EPIPE), so a
+        // blocking reap honestly collects the status; the child is
+        // SIGKILLed so the wait cannot hang.
+        if let Some(mut child) = self.child.take() {
+            let status = child.wait().map(|s| s.to_string()).unwrap_or_default();
+            self.stdin.take();
+            self.dead = Some(if status.is_empty() {
+                why.to_string()
+            } else {
+                format!("{why} (child status: {status})")
+            });
+        } else if self.dead.is_none() {
+            self.stdin.take();
+            self.dead = Some(why.to_string());
+        }
+    }
+
+    fn stderr_head(&self) -> String {
+        let guard = self.stderr_tail.lock().expect("stderr tail lock");
+        let text = String::from_utf8_lossy(&guard);
+        let head = head_line(&text);
+        if head.is_empty() {
+            String::new()
+        } else {
+            format!(" stderr: {head}")
+        }
+    }
+
+    /// Best-effort notification write; failures poison the transport
+    /// (a half-dead child must not linger as "connected").
+    pub fn notify(&mut self, line: &str) {
+        if self.dead.is_some() {
+            return;
+        }
+        if self.write_line(line).is_err() {
+            let tail = self.stderr_head();
+            self.kill(&format!("notification write failed{tail}"));
+        }
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), String> {
+        let stdin = match &self.stdin {
+            Some(stdin) => Arc::clone(stdin),
+            None => return Err("stdin closed".to_string()),
+        };
+        let mut guard = stdin.lock().expect("stdin lock");
+        guard
+            .write_all(line.as_bytes())
+            .map_err(|e| e.to_string())?;
+        guard.write_all(b"\n").map_err(|e| e.to_string())?;
+        guard.flush().map_err(|e| e.to_string())
+    }
+
+    /// One request/response round trip. The request bytes go out at
+    /// most once; anything after the write starts settles failed
+    /// with outcome unknown — never retried (no replay).
+    pub fn call(
+        &mut self,
+        server: &str,
+        id: u64,
+        line: &str,
+        deadline: Duration,
+    ) -> Result<JVal, McpError> {
+        self.check_dead("call")?;
+        if self.write_line(line).is_err() {
+            let tail = self.stderr_head();
+            self.kill(&format!("request write failed{tail}"));
+            return Err(McpError::Transport(format!(
+                "stdio {server}: request write failed (child gone?)"
+            )));
+        }
+        let start = Instant::now();
+        let want = format!("{id}");
+        loop {
+            let remaining = deadline.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.kill("operation deadline elapsed");
+                return Err(McpError::Timeout(format!(
+                    "stdio {server}: no response within {}ms",
+                    deadline.as_millis()
+                )));
+            }
+            match self.incoming.recv_timeout(remaining) {
+                Ok(Incoming::Message {
+                    id_json,
+                    result,
+                    error,
+                }) => {
+                    if id_json != want {
+                        // Another id (a late duplicate or a stray):
+                        // not ours, keep waiting inside our budget.
+                        continue;
+                    }
+                    if let Some((code, message)) = error {
+                        return Err(McpError::Server {
+                            code,
+                            message: head_line(&message),
+                        });
+                    }
+                    return result.ok_or_else(|| {
+                        McpError::Protocol(format!(
+                            "stdio {server}: response {id} has neither result nor error"
+                        ))
+                    });
+                }
+                Ok(Incoming::Request { id_json, method }) => {
+                    // Inline refusal: no host callback, no authority.
+                    self.write_line(&refuse_line(&id_json, &method)).ok();
+                }
+                Ok(Incoming::Notice) => {
+                    self.notices += 1;
+                }
+                Ok(Incoming::Eof(detail)) => {
+                    self.kill(&format!("child EOF: {detail}"));
+                    return Err(McpError::Transport(format!(
+                        "stdio {server}: child exited mid-call ({detail})"
+                    )));
+                }
+                Ok(Incoming::Overlong) => {
+                    self.kill("inbound line past byte cap");
+                    return Err(McpError::Protocol(format!(
+                        "stdio {server}: inbound line past {MAX_MCP_LINE_BYTES} bytes"
+                    )));
+                }
+                Ok(Incoming::BadJson(detail)) => {
+                    self.kill("inbound line is not JSON-RPC");
+                    return Err(McpError::Protocol(format!(
+                        "stdio {server}: inbound line is not JSON-RPC: {detail}"
+                    )));
+                }
+                Err(_) => {
+                    self.kill("operation deadline elapsed");
+                    return Err(McpError::Timeout(format!(
+                        "stdio {server}: no response within {}ms",
+                        deadline.as_millis()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Close stdin, SIGKILL the group, reap. Threads exit on EOF.
+    pub fn shutdown(&mut self) {
+        self.kill("client shutdown");
+    }
+
+    /// True unless the transport was poisoned (write failure,
+    /// EOF, overlong line, timeout, or shutdown).
+    pub fn alive(&self) -> bool {
+        self.dead.is_none()
+    }
+
+    /// Why the transport died (empty while alive); surfaced in
+    /// handshake diagnostics instead of a bare "it died".
+    pub fn died_because(&self) -> String {
+        match &self.dead {
+            Some(reason) => format!(": {reason}"),
+            None => String::new(),
+        }
+    }
+}
+
+impl Drop for StdioConn {
+    fn drop(&mut self) {
+        self.kill("client dropped");
+    }
+}
+
+/// Sends `SIGKILL` to the whole process group (the audited
+/// eve-bash pattern). Non-unix: no-op, `Child::kill` in `kill()`
+/// is unavailable post-`take`, so document the gap instead —
+/// no: keep it simple and honest: unix group kill here, and the
+/// `Child` handle reap covers the leader everywhere.
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    // SAFETY: async-signal-safe kill on a known pgid, no
+    // allocation (the audited eve-bash pattern).
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: u32) {}
+
+/// Reader thread: byte-bounded lines (byte-at-a-time so a
+/// newline-less flood cannot grow the buffer past the cap),
+/// classified into responses, server requests, and notices.
+fn read_loop(stdout: impl Read + Send + 'static, sender: Sender<Incoming>) {
+    let mut reader = BufReader::new(stdout);
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut notices = 0u64;
+    loop {
+        line.clear();
+        let mut overlong = false;
+        loop {
+            let read = match reader.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => true,
+                Err(_) => break,
+            };
+            if !read {
+                break;
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            if line.len() >= MAX_MCP_LINE_BYTES {
+                overlong = true;
+                // Drain to end of line so framing resyncs, then poison.
+                loop {
+                    match reader.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                break;
+            }
+            line.push(byte[0]);
+        }
+        if overlong {
+            let _ = sender.send(Incoming::Overlong);
+            return;
+        }
+        let text = match String::from_utf8(line.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                if line.is_empty() {
+                    let _ = sender.send(Incoming::Eof("stdout closed".to_string()));
+                    return;
+                }
+                let _ = sender.send(Incoming::BadJson("not UTF-8".to_string()));
+                return;
+            }
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            if line.is_empty() {
+                // Zero bytes before newline/EOF means EOF.
+                let _ = sender.send(Incoming::Eof("stdout closed".to_string()));
+                return;
+            }
+            continue;
+        }
+        let value = match parse_json(trimmed.as_bytes()) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = sender.send(Incoming::BadJson(head_line(&error.to_string())));
+                return;
+            }
+        };
+        if value.get("method").and_then(JVal::as_str).is_some() {
+            // A method member means request or notification.
+            match value.get("id") {
+                Some(JVal::Null) | None => {
+                    // Notification: count, discard (bounded queueing).
+                    notices += 1;
+                    if notices <= MAX_NOTICES_PER_OP as u64 {
+                        let _ = sender.send(Incoming::Notice);
+                    }
+                }
+                Some(id) => {
+                    let id_json = match id {
+                        JVal::Str(s) => esc(s),
+                        JVal::Int(n) => n.to_string(),
+                        _ => {
+                            let _ = sender.send(Incoming::BadJson(
+                                "request id is not a string/integer".to_string(),
+                            ));
+                            return;
+                        }
+                    };
+                    let method = value
+                        .get("method")
+                        .and_then(JVal::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = sender.send(Incoming::Request { id_json, method });
+                }
+            }
+            continue;
+        }
+        // Otherwise it must be a response with a usable id.
+        let id_json = match value.get("id") {
+            Some(JVal::Str(s)) => esc(s),
+            Some(JVal::Int(n)) => n.to_string(),
+            _ => {
+                let _ = sender.send(Incoming::BadJson("response has no usable id".to_string()));
+                return;
+            }
+        };
+        let result = value.get("result").cloned();
+        let error = value.get("error").map(|e| {
+            let code = match e.get("code") {
+                Some(JVal::Int(n)) => *n,
+                _ => -32603,
+            };
+            let message = e
+                .get("message")
+                .and_then(JVal::as_str)
+                .unwrap_or("unknown error")
+                .to_string();
+            (code, message)
+        });
+        let _ = sender.send(Incoming::Message {
+            id_json,
+            result,
+            error,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_refuses_relative_binary() {
+        let error = StdioConn::spawn("s", "relative/bin", &[]).unwrap_err();
+        assert!(matches!(error, McpError::Transport(_)), "{error}");
+    }
+}

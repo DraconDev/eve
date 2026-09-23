@@ -1,0 +1,18 @@
+[package]
+name = "eve-install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-bash = { path = "../eve-bash" }
+eve-provider = { path = "../eve-provider" }
+sha2 = "0.10"
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[lints]
+workspace = true

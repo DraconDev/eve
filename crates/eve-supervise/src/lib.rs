@@ -1,0 +1,1208 @@
+//! Subprocess plugin supervision (EVE-16): explicit activation, phased
+//! deadlines, bounded pipes, bounded restarts, and session ownership of
+//! child lifetimes.
+//!
+//! This is **not a sandbox**: children inherit the host's environment,
+//! working directory, file descriptors, and user id. Caps bound host
+//! pipes, never child allocation; termination is best-effort kill. See
+//! `docs/design/subprocess-supervision-v0.md`.
+
+use eve_core::ids::PluginId;
+use eve_plugin_api::{
+    encode_frame, CallOutputBudget, Frame, FrameDecoder, FrameKind, HostHandshake, Payload,
+    RpcError,
+};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub mod cancel;
+
+/// Frames buffered per child before backpressure. A chatty child blocks
+/// on its own full stdout pipe, never on host memory.
+const PUMP_CHANNEL_BOUND: usize = 16;
+/// Pump read chunk: small enough to stay incremental, large enough to
+/// avoid syscall churn.
+const PUMP_CHUNK_BYTES: usize = 8192;
+/// Shutdown grace poll step (production-only pacing; no test timing
+/// depends on it — cooperative children exit at once, stubborn ones
+/// never do).
+const GRACE_POLL_STEP: Duration = Duration::from_millis(1);
+
+/// Supervision tuning. Zero durations are legal (tests use them so no
+/// test ever sleeps); production defaults are conservative.
+#[derive(Debug, Clone)]
+pub struct SuperviseConfig {
+    /// Deadline for the single handshake-response frame after spawn.
+    pub handshake_deadline: Duration,
+    /// Grace between stdin-close and kill during shutdown.
+    pub shutdown_grace: Duration,
+    /// Last-N-bytes kept from each child's stderr.
+    pub stderr_cap_bytes: usize,
+    /// Extra spawn attempts after the first failure.
+    pub max_restarts: u32,
+    /// Restart delay base: attempt `n` waits `min(base * 2^n, max)`.
+    pub restart_base: Duration,
+    /// Restart delay cap.
+    pub restart_max: Duration,
+}
+
+impl Default for SuperviseConfig {
+    fn default() -> Self {
+        Self {
+            handshake_deadline: Duration::from_secs(5),
+            shutdown_grace: Duration::from_secs(1),
+            stderr_cap_bytes: 64 * 1024,
+            max_restarts: 3,
+            restart_base: Duration::from_millis(50),
+            restart_max: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Pure restart-delay policy: attempt `n` waits `min(base * 2^n, max)`.
+/// Saturating — never wraps, never sleeps, unit-tested directly.
+#[derive(Debug, Clone, Copy)]
+pub struct BackoffPolicy {
+    base: Duration,
+    max: Duration,
+}
+
+impl BackoffPolicy {
+    pub fn new(base: Duration, max: Duration) -> Self {
+        Self { base, max }
+    }
+
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        // O(1): shift, saturate, then cap. Shifting by >= 32 would
+        // overflow u32, so clamp the factor there directly.
+        let factor: u32 = if attempt >= 32 {
+            u32::MAX
+        } else {
+            1u32 << attempt
+        };
+        self.base
+            .checked_mul(factor)
+            .unwrap_or(Duration::MAX)
+            .min(self.max)
+    }
+}
+
+/// Terminal supervision failures. Every variant leads with the plugin
+/// id; fatal paths also carry the bounded stderr tail for diagnosis.
+/// `Clone` supports restart bookkeeping (last error is reported on
+/// budget exhaustion).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuperviseError {
+    /// Program is not absolute: the host never searches `PATH`.
+    AbsolutePathRequired { plugin: PluginId, program: String },
+    /// `Command::spawn` itself failed; no child exists.
+    SpawnFailed {
+        plugin: PluginId,
+        program: String,
+        reason: String,
+    },
+    /// A child for this id is already registered; spawn is not a
+    /// replacement (replacement would orphan the first lifetime).
+    AlreadyRunning { plugin: PluginId },
+    /// No child registered for this id.
+    UnknownPlugin { plugin: PluginId },
+    /// No handshake response within the deadline. Child killed, reaped,
+    /// removed.
+    HandshakeTimeout {
+        plugin: PluginId,
+        after: Duration,
+        stderr: Vec<u8>,
+    },
+    /// The first frame failed validation. Child killed, reaped, removed.
+    HandshakeRejected {
+        plugin: PluginId,
+        reason: String,
+        stderr: Vec<u8>,
+    },
+    /// The child exited before completing the handshake. Reaped.
+    ExitedDuringHandshake {
+        plugin: PluginId,
+        status: Option<i32>,
+        stderr: Vec<u8>,
+    },
+    /// Malformed stdout after a healthy handshake. Child killed, reaped,
+    /// removed.
+    MalformedOutput {
+        plugin: PluginId,
+        reason: String,
+        stderr: Vec<u8>,
+    },
+    /// No correlated response within the call deadline. Child killed,
+    /// reaped, removed.
+    CallTimeout {
+        plugin: PluginId,
+        id: String,
+        after: Duration,
+        stderr: Vec<u8>,
+    },
+    /// The child exited with a call outstanding. Reaped, removed.
+    ExitedDuringCall {
+        plugin: PluginId,
+        id: String,
+        status: Option<i32>,
+        stderr: Vec<u8>,
+    },
+    /// Success bytes exceeded the per-call budget. Truncation would be a
+    /// silent lie, so the child is killed, reaped, and removed.
+    CallOutputLimit {
+        plugin: PluginId,
+        id: String,
+        stderr: Vec<u8>,
+    },
+    /// A call-shaped frame failed local validation before any I/O; the
+    /// child is untouched and stays registered.
+    InvalidCall { plugin: PluginId, reason: String },
+    /// Stdin broke mid-call on a child that still looks alive.
+    CallIo {
+        plugin: PluginId,
+        id: String,
+        reason: String,
+    },
+    /// `spawn_supervised` spent its restart budget. Carries the attempt
+    /// count and the last failure.
+    RestartBudgetExhausted {
+        plugin: PluginId,
+        attempts: u32,
+        last: Box<SuperviseError>,
+    },
+}
+
+impl core::fmt::Display for SuperviseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::AbsolutePathRequired { plugin, program } => {
+                write!(f, "plugin {plugin}: program {program:?} is not absolute")
+            }
+            Self::SpawnFailed {
+                plugin,
+                program,
+                reason,
+            } => {
+                write!(f, "plugin {plugin}: spawn {program:?} failed: {reason}")
+            }
+            Self::AlreadyRunning { plugin } => {
+                write!(f, "plugin {plugin}: child already running")
+            }
+            Self::UnknownPlugin { plugin } => {
+                write!(f, "plugin {plugin}: no supervised child")
+            }
+            Self::HandshakeTimeout { plugin, after, .. } => {
+                write!(f, "plugin {plugin}: handshake timed out after {after:?}")
+            }
+            Self::HandshakeRejected { plugin, reason, .. } => {
+                write!(f, "plugin {plugin}: handshake rejected: {reason}")
+            }
+            Self::ExitedDuringHandshake { plugin, status, .. } => {
+                write!(
+                    f,
+                    "plugin {plugin}: exited during handshake: {}",
+                    exit_text(*status)
+                )
+            }
+            Self::MalformedOutput { plugin, reason, .. } => {
+                write!(f, "plugin {plugin}: malformed output: {reason}")
+            }
+            Self::CallTimeout {
+                plugin, id, after, ..
+            } => {
+                write!(f, "plugin {plugin}: call {id:?} timed out after {after:?}")
+            }
+            Self::ExitedDuringCall {
+                plugin, id, status, ..
+            } => {
+                write!(
+                    f,
+                    "plugin {plugin}: call {id:?} lost its child: {}",
+                    exit_text(*status)
+                )
+            }
+            Self::CallOutputLimit { plugin, id, .. } => {
+                write!(f, "plugin {plugin}: call {id:?} exceeded the output budget")
+            }
+            Self::InvalidCall { plugin, reason } => {
+                write!(f, "plugin {plugin}: invalid call: {reason}")
+            }
+            Self::CallIo { plugin, id, reason } => {
+                write!(f, "plugin {plugin}: call {id:?} I/O failed: {reason}")
+            }
+            Self::RestartBudgetExhausted {
+                plugin,
+                attempts,
+                last,
+            } => {
+                write!(
+                    f,
+                    "plugin {plugin}: restart budget exhausted after {attempts} attempts: {last}"
+                )
+            }
+        }
+    }
+}
+impl std::error::Error for SuperviseError {}
+
+fn exit_text(status: Option<i32>) -> String {
+    match status {
+        Some(code) => format!("exit code {code}"),
+        None => "terminated by signal".to_string(),
+    }
+}
+
+/// Idempotent shutdown outcome. `reaped` is always true here: explicit
+/// shutdown never leaves a zombie (only `Drop`'s best-effort kill can,
+/// and only until host exit — prefer shutdown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownReport {
+    pub plugin: PluginId,
+    /// False when no child was registered: shutdown stays total.
+    pub was_running: bool,
+    /// True when the child exited during the grace window.
+    pub graceful: bool,
+    /// Exit code when known (`None` = signaled or never ran).
+    pub status: Option<i32>,
+    /// True when the supervisor had to kill.
+    pub killed: bool,
+    pub reaped: bool,
+}
+
+/// A plugin error response: an ordinary outcome, not a supervision
+/// failure. The child stays registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallFailure {
+    pub code: i32,
+    pub message: String,
+}
+
+/// Last-N-bytes stderr ring shared with the drain thread.
+#[derive(Debug, Default)]
+struct StderrTail {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8], cap: usize) {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() > cap {
+            let excess = self.bytes.len() - cap;
+            self.bytes.drain(..excess);
+            self.truncated = true;
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+}
+
+enum PumpMessage {
+    Frame(Frame),
+    /// Decoder fault or read error: the connection is dead.
+    Fault(String),
+    /// Clean EOF with no partial line.
+    Eof,
+}
+
+/// A registered child: pipes shared (`Arc`) so session-level
+/// cancellation can signal and terminate without the supervisor lock,
+/// plus the pump threads (which exit on the EOF that follows a kill).
+#[derive(Debug)]
+struct RunningChild {
+    proc_: Arc<Mutex<Child>>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    frames: mpsc::Receiver<PumpMessage>,
+    stderr: Arc<Mutex<StderrTail>>,
+    next_call: u64,
+}
+
+/// Locks through poison: a poisoned handle means a previous holder
+/// panicked, and a kill, reap, or notify is still the right
+/// best-effort action on the live OS resource underneath.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Pre-distributed child control: a clone of the shared process and
+/// stdin handles, handed out at admit time so cancellation can signal
+/// (`try_notify`) and terminate (`terminate`) without ever blocking on
+/// the supervisor lock — even while a worker thread sits inside a long
+/// call on the same child.
+#[derive(Debug, Clone)]
+pub struct ChildControl {
+    plugin: PluginId,
+    proc_: Arc<Mutex<Child>>,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+}
+
+impl ChildControl {
+    pub fn plugin(&self) -> &PluginId {
+        &self.plugin
+    }
+
+    /// Best-effort cooperative signal: one `name` event frame carrying
+    /// `body`, written only when the stdin lock is free. Returns false
+    /// when there is no stdin, the writer is busy, or the frame/write
+    /// fails — the caller escalates instead of waiting.
+    pub fn try_notify(&self, name: &str, body: &[u8]) -> bool {
+        let Some(stdin) = self.stdin.as_ref() else {
+            return false;
+        };
+        let Ok(mut stdin) = stdin.try_lock() else {
+            return false;
+        };
+        let frame = match Frame::new(
+            FrameKind::Notification,
+            Payload::Event {
+                name: name.to_string(),
+                body: body.to_vec(),
+            },
+        ) {
+            Ok(frame) => frame,
+            Err(_) => return false,
+        };
+        let line = match encode_frame(&frame) {
+            Ok(line) => line,
+            Err(_) => return false,
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+            .is_ok()
+    }
+
+    /// Kill followed by a blocking reap. Called after a kill decision,
+    /// so the wait returns promptly; returns the exit code when known.
+    pub fn terminate(&self) -> Option<i32> {
+        RunningChild::kill_and_reap(&self.proc_)
+    }
+}
+
+impl RunningChild {
+    fn stderr_snapshot(&self) -> Vec<u8> {
+        self.stderr
+            .lock()
+            .map(|tail| tail.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Collects the exit status where death is already evidenced (EOF
+    /// or EPIPE on its pipes). A blocking reap: prompt, because the
+    /// pipes are already closed. The kill fallback covers the
+    /// dying-but-not-zombie window (fds close before the zombie
+    /// transition) and hostile live children that closed their pipes;
+    /// `None` then honestly means signaled or never ran.
+    fn reap(proc_: &Arc<Mutex<Child>>) -> Option<i32> {
+        // The guard drops at the end of this statement, before the
+        // fallback below locks again (`std` mutexes are not
+        // reentrant; a scrutinee-temporary guard would deadlock).
+        let observed = lock(proc_).try_wait().ok().flatten().map(|s| s.code());
+        match observed {
+            Some(code) => code,
+            None => {
+                let mut child = lock(proc_);
+                let _ = child.kill();
+                child.wait().ok().and_then(|s| s.code())
+            }
+        }
+    }
+
+    /// Best-effort kill followed by a blocking reap. Called after a
+    /// kill decision, so the wait returns promptly.
+    fn kill_and_reap(proc_: &Arc<Mutex<Child>>) -> Option<i32> {
+        let mut child = lock(proc_);
+        let _ = child.kill();
+        child.wait().ok().and_then(|s| s.code())
+    }
+}
+
+/// Session owner of supervised plugin children, keyed by plugin id for
+/// provenance. `Drop` kills any remainder best-effort; prefer explicit
+/// [`Supervisor::shutdown_all`] so every child is reaped.
+#[derive(Debug)]
+pub struct Supervisor {
+    config: SuperviseConfig,
+    children: BTreeMap<PluginId, RunningChild>,
+}
+
+impl Supervisor {
+    pub fn new(config: SuperviseConfig) -> Self {
+        Self {
+            config,
+            children: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &SuperviseConfig {
+        &self.config
+    }
+
+    /// True while a child is registered for this id.
+    pub fn is_running(&self, plugin: &PluginId) -> bool {
+        self.children.contains_key(plugin)
+    }
+
+    /// Registered child count (bounded metadata for tests/diagnostics).
+    pub fn len(&self) -> usize {
+        self.children.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+
+    /// Bounded stderr tail plus whether the head was truncated. Errors
+    /// only for unknown ids.
+    pub fn stderr_tail(&self, plugin: &PluginId) -> Result<(Vec<u8>, bool), SuperviseError> {
+        let Some(running) = self.children.get(plugin) else {
+            return Err(SuperviseError::UnknownPlugin {
+                plugin: plugin.clone(),
+            });
+        };
+        let (bytes, truncated) = running
+            .stderr
+            .lock()
+            .map(|tail| (tail.snapshot(), tail.truncated))
+            .unwrap_or_default();
+        Ok((bytes, truncated))
+    }
+
+    /// Spawns `program` with `args` and completes the handshake within
+    /// the configured deadline. Any failure kills, reaps, and registers
+    /// nothing.
+    pub fn spawn(
+        &mut self,
+        plugin: PluginId,
+        program: &Path,
+        args: &[String],
+    ) -> Result<(), SuperviseError> {
+        if !program.is_absolute() {
+            return Err(SuperviseError::AbsolutePathRequired {
+                plugin,
+                program: program.display().to_string(),
+            });
+        }
+        if self.children.contains_key(&plugin) {
+            return Err(SuperviseError::AlreadyRunning {
+                plugin: plugin.clone(),
+            });
+        }
+        let mut running = start_child(&plugin, program, args, self.config.stderr_cap_bytes)?;
+        let outcome = handshake(&plugin, &mut running, &self.config.handshake_deadline);
+        match outcome {
+            Ok(()) => {
+                self.children.insert(plugin, running);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = RunningChild::kill_and_reap(&running.proc_);
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Supervisor::spawn`] with bounded restarts across spawn and
+    /// handshake failures. Delays follow the pure [`BackoffPolicy`];
+    /// exhaustion reports the attempt count and the last error.
+    pub fn spawn_supervised(
+        &mut self,
+        plugin: PluginId,
+        program: &Path,
+        args: &[String],
+    ) -> Result<(), SuperviseError> {
+        // Shape refusals are deterministic: retrying cannot help.
+        if !program.is_absolute() {
+            return Err(SuperviseError::AbsolutePathRequired {
+                plugin,
+                program: program.display().to_string(),
+            });
+        }
+        if self.children.contains_key(&plugin) {
+            return Err(SuperviseError::AlreadyRunning {
+                plugin: plugin.clone(),
+            });
+        }
+        let backoff = BackoffPolicy::new(self.config.restart_base, self.config.restart_max);
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.spawn(plugin.clone(), program, args) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    // A concurrently registered child cannot happen here
+                    // (single-threaded owner), but refusing to retry a
+                    // refusal keeps the loop honest if that changes.
+                    if matches!(
+                        error,
+                        SuperviseError::AlreadyRunning { .. }
+                            | SuperviseError::AbsolutePathRequired { .. }
+                    ) {
+                        return Err(error);
+                    }
+                    if attempts > self.config.max_restarts {
+                        return Err(SuperviseError::RestartBudgetExhausted {
+                            plugin: plugin.clone(),
+                            attempts,
+                            last: Box::new(error),
+                        });
+                    }
+                    std::thread::sleep(backoff.delay_for_attempt(attempts - 1));
+                }
+            }
+        }
+    }
+
+    /// One sequential call: writes the request, then waits up to
+    /// `deadline` for the correlated response. Advisory events are
+    /// ignored; anything fatal kills, reaps, and unregisters the child.
+    /// A plugin error response returns `Ok(Err(CallFailure))` and the
+    /// child stays registered.
+    pub fn call(
+        &mut self,
+        plugin: &PluginId,
+        method: &str,
+        params: &[u8],
+        deadline: Duration,
+    ) -> Result<Result<Vec<u8>, CallFailure>, SuperviseError> {
+        let Some(running) = self.children.get_mut(plugin) else {
+            return Err(SuperviseError::UnknownPlugin {
+                plugin: plugin.clone(),
+            });
+        };
+        running.next_call += 1;
+        let id = format!("c-{}", running.next_call);
+        let line = call_line(plugin, method, params, &id)?;
+        // A dead child surfaces on write as a broken pipe: report the
+        // exit, not the pipe. EPIPE evidences death, so reap blocking
+        // for the true status.
+        // The guard drops before error handling so the borrow of
+        // `running` never crosses the `&self` calls below.
+        let write_result = if let Some(stdin) = running.stdin.as_ref() {
+            let mut stdin = lock(stdin);
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = write_result {
+            if error.kind() == std::io::ErrorKind::BrokenPipe {
+                let status = RunningChild::reap(&running.proc_);
+                let stderr = self.dead_stderr(plugin);
+                self.reap_removed(plugin);
+                return Err(SuperviseError::ExitedDuringCall {
+                    plugin: plugin.clone(),
+                    id,
+                    status,
+                    stderr,
+                });
+            }
+            return Err(SuperviseError::CallIo {
+                plugin: plugin.clone(),
+                id,
+                reason: error.to_string(),
+            });
+        }
+        match await_response(running, &id, deadline) {
+            CallEvent::Correlated(outcome) => self.settle_call(plugin, id, outcome),
+            CallEvent::PluginFailure(failure) => Ok(Err(failure)),
+            CallEvent::Fatal(error) => {
+                let fatal = self.attach_stderr_and_remove(plugin, error);
+                Err(fatal)
+            }
+        }
+    }
+
+    /// Idempotent shutdown: closes stdin, waits out the grace window,
+    /// then kills and reaps. Unknown ids report `was_running: false`.
+    pub fn shutdown_plugin(&mut self, plugin: &PluginId) -> ShutdownReport {
+        let Some(mut running) = self.children.remove(plugin) else {
+            return ShutdownReport {
+                plugin: plugin.clone(),
+                was_running: false,
+                graceful: false,
+                status: None,
+                killed: false,
+                reaped: false,
+            };
+        };
+        // Closing stdin is the graceful signal (fixture `exit-on-eof`
+        // proves the path); the pumps see EOF after the child goes.
+        // Outstanding control clones delay EOF until they drop, but the
+        // grace window still bounds shutdown via kill.
+        running.stdin.take();
+        let waited = wait_grace(&running.proc_, self.config.shutdown_grace);
+        let (graceful, status, killed) = match waited {
+            Some(status) => (true, status.code(), false),
+            None => (false, RunningChild::kill_and_reap(&running.proc_), true),
+        };
+        ShutdownReport {
+            plugin: plugin.clone(),
+            was_running: true,
+            graceful,
+            status,
+            killed,
+            reaped: true,
+        }
+    }
+
+    /// Tears down the whole session, one idempotent report per child.
+    pub fn shutdown_all(&mut self) -> Vec<ShutdownReport> {
+        let ids: Vec<PluginId> = self.children.keys().cloned().collect();
+        ids.iter().map(|id| self.shutdown_plugin(id)).collect()
+    }
+
+    /// Settles a correlated response: plugin errors are outcomes, output
+    /// over budget kills the child.
+    fn settle_call(
+        &mut self,
+        plugin: &PluginId,
+        id: String,
+        outcome: Result<Vec<u8>, RpcError>,
+    ) -> Result<Result<Vec<u8>, CallFailure>, SuperviseError> {
+        match outcome {
+            Err(error) => Ok(Err(CallFailure {
+                code: error.code,
+                message: error.message,
+            })),
+            Ok(bytes) => {
+                if CallOutputBudget::default().charge(bytes.len()).is_err() {
+                    let stderr = self.dead_stderr(plugin);
+                    let _ = self.remove_and_reap(plugin);
+                    return Err(SuperviseError::CallOutputLimit {
+                        plugin: plugin.clone(),
+                        id,
+                        stderr,
+                    });
+                }
+                Ok(Ok(bytes))
+            }
+        }
+    }
+
+    /// Snapshot stderr while the entry still exists.
+    fn dead_stderr(&self, plugin: &PluginId) -> Vec<u8> {
+        self.children
+            .get(plugin)
+            .map(|running| running.stderr_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Pre-distributed control for session-level cancellation: clones
+    /// of the shared handles, usable without the supervisor lock.
+    pub fn control_for(&self, plugin: &PluginId) -> Option<ChildControl> {
+        self.children.get(plugin).map(|running| ChildControl {
+            plugin: plugin.clone(),
+            proc_: Arc::clone(&running.proc_),
+            stdin: running.stdin.clone(),
+        })
+    }
+
+    /// Reaps exited-but-unreaped entries without signaling anything:
+    /// live children are never touched, so cancellation can tidy
+    /// cooperative exits after the drain without disturbing workers.
+    /// Returns the number of entries reaped.
+    pub fn sweep_exited(&mut self) -> usize {
+        let dead: Vec<PluginId> = self
+            .children
+            .iter()
+            .filter_map(|(id, running)| match lock(&running.proc_).try_wait() {
+                Ok(Some(_)) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut reaped = 0;
+        for id in dead {
+            self.reap_removed(&id);
+            reaped += 1;
+        }
+        reaped
+    }
+
+    /// Kills, reaps, and removes a live entry; returns the exit code.
+    fn remove_and_reap(&mut self, plugin: &PluginId) -> Option<i32> {
+        self.children
+            .remove(plugin)
+            .map(|running| RunningChild::kill_and_reap(&running.proc_))
+            .unwrap_or(None)
+    }
+
+    /// Reaps and removes an entry whose child already exited (no kill).
+    fn reap_removed(&mut self, plugin: &PluginId) {
+        if let Some(removed) = self.children.remove(plugin) {
+            let _ = lock(&removed.proc_).wait();
+        }
+    }
+
+    /// Completes a fatal call event: snapshots the bounded stderr tail
+    /// first, then kills, reaps, and removes the entry.
+    fn attach_stderr_and_remove(&mut self, plugin: &PluginId, error: FatalCall) -> SuperviseError {
+        let stderr = self.dead_stderr(plugin);
+        match error {
+            FatalCall::Timeout { id, after } => {
+                let _ = self.remove_and_reap(plugin);
+                SuperviseError::CallTimeout {
+                    plugin: plugin.clone(),
+                    id,
+                    after,
+                    stderr,
+                }
+            }
+            FatalCall::Malformed { reason } => {
+                let _ = self.remove_and_reap(plugin);
+                SuperviseError::MalformedOutput {
+                    plugin: plugin.clone(),
+                    reason,
+                    stderr,
+                }
+            }
+            FatalCall::Exited { id, status } => {
+                self.reap_removed(plugin);
+                SuperviseError::ExitedDuringCall {
+                    plugin: plugin.clone(),
+                    id,
+                    status,
+                    stderr,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    /// Best-effort kill of any remainder. This reaps only children that
+    /// are already dead — prefer [`Supervisor::shutdown_all`] so every
+    /// child is reaped and no zombie waits on init.
+    fn drop(&mut self) {
+        while let Some((_, running)) = self.children.pop_first() {
+            let mut proc_ = lock(&running.proc_);
+            let _ = proc_.kill();
+            let _ = proc_.try_wait();
+        }
+    }
+}
+
+/// Waits out the grace window for a clean exit, locking per poll so
+/// concurrent termination never waits out the grace. Returns the
+/// status when the child exited in time, `None` on timeout.
+fn wait_grace(proc_: &Arc<Mutex<Child>>, grace: Duration) -> Option<ExitStatus> {
+    let started = Instant::now();
+    loop {
+        match lock(proc_).try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if started.elapsed() >= grace {
+            return lock(proc_).try_wait().unwrap_or_default();
+        }
+        std::thread::sleep(GRACE_POLL_STEP);
+    }
+}
+
+/// Spawns the child with piped stdio and starts the pump threads. The
+/// caller owns handshake validation and failure cleanup.
+fn start_child(
+    plugin: &PluginId,
+    program: &Path,
+    args: &[String],
+    stderr_cap: usize,
+) -> Result<RunningChild, SuperviseError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| SuperviseError::SpawnFailed {
+            plugin: plugin.clone(),
+            program: program.display().to_string(),
+            reason: error.to_string(),
+        })?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (frames_tx, frames_rx) = mpsc::sync_channel(PUMP_CHANNEL_BOUND);
+    if let Some(stdout) = stdout {
+        std::thread::Builder::new()
+            .name(format!("eve-pump-{plugin}"))
+            .spawn(move || pump_stdout(stdout, frames_tx))
+            .map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                SuperviseError::SpawnFailed {
+                    plugin: plugin.clone(),
+                    program: program.display().to_string(),
+                    reason: format!("pump thread: {error}"),
+                }
+            })?;
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SuperviseError::SpawnFailed {
+            plugin: plugin.clone(),
+            program: program.display().to_string(),
+            reason: "stdout pipe missing".to_string(),
+        });
+    }
+    let tail = Arc::new(Mutex::new(StderrTail::default()));
+    if let Some(stderr) = stderr {
+        let tail_clone = Arc::clone(&tail);
+        std::thread::Builder::new()
+            .name(format!("eve-drain-{plugin}"))
+            .spawn(move || drain_stderr(stderr, tail_clone, stderr_cap))
+            .map_err(|error| {
+                let _ = child.kill();
+                let _ = child.wait();
+                SuperviseError::SpawnFailed {
+                    plugin: plugin.clone(),
+                    program: program.display().to_string(),
+                    reason: format!("drain thread: {error}"),
+                }
+            })?;
+    }
+    Ok(RunningChild {
+        proc_: Arc::new(Mutex::new(child)),
+        stdin: stdin.map(|stdin| Arc::new(Mutex::new(stdin))),
+        frames: frames_rx,
+        stderr: tail,
+        next_call: 0,
+    })
+}
+
+/// Reads stdout chunks through the production decoder, forwarding one
+/// frame at a time. Any fault poisons this connection only and is
+/// reported once; the thread then exits.
+fn pump_stdout(mut stdout: ChildStdout, frames: mpsc::SyncSender<PumpMessage>) {
+    let mut decoder = FrameDecoder::default();
+    let mut chunk = vec![0u8; PUMP_CHUNK_BYTES];
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => {
+                let message = match decoder.finish() {
+                    Ok(()) => PumpMessage::Eof,
+                    Err(error) => PumpMessage::Fault(format!("truncated output: {error:?}")),
+                };
+                let _ = frames.send(message);
+                return;
+            }
+            Ok(read) => {
+                // The decoder consumes a prefix; loop until the whole
+                // chunk is fed so coalesced frames all surface.
+                let mut rest = &chunk[..read];
+                let mut fault: Option<String> = None;
+                while !rest.is_empty() && fault.is_none() {
+                    match decoder.feed(rest) {
+                        Ok((used, Some(frame))) => {
+                            rest = &rest[used..];
+                            if frames.send(PumpMessage::Frame(frame)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok((used, None)) => {
+                            rest = &rest[used..];
+                        }
+                        Err(error) => {
+                            fault = Some(format!("framing: {error:?}"));
+                        }
+                    }
+                }
+                if let Some(reason) = fault {
+                    let _ = frames.send(PumpMessage::Fault(reason));
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = frames.send(PumpMessage::Fault(format!("stdout read: {error}")));
+                return;
+            }
+        }
+    }
+}
+
+/// Drains stderr into the shared last-N-bytes ring. Never blocks the
+/// child beyond a full OS pipe's natural backpressure (the ring always
+/// consumes).
+fn drain_stderr(mut stderr: std::process::ChildStderr, tail: Arc<Mutex<StderrTail>>, cap: usize) {
+    let mut chunk = vec![0u8; PUMP_CHUNK_BYTES];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => {
+                if let Ok(mut guard) = tail.lock() {
+                    guard.push(&chunk[..read], cap);
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Writes the handshake request and reads exactly one frame back within
+/// `deadline`. The caller kills and reaps on any error.
+fn handshake(
+    plugin: &PluginId,
+    running: &mut RunningChild,
+    deadline: &Duration,
+) -> Result<(), SuperviseError> {
+    let (mut state, request) =
+        HostHandshake::begin("h1").map_err(|error| SuperviseError::HandshakeRejected {
+            plugin: plugin.clone(),
+            reason: error.to_string(),
+            stderr: running.stderr_snapshot(),
+        })?;
+    let line = encode_frame(&request).map_err(|error| SuperviseError::HandshakeRejected {
+        plugin: plugin.clone(),
+        reason: error.to_string(),
+        stderr: running.stderr_snapshot(),
+    })?;
+    let write_result = if let Some(stdin) = running.stdin.as_ref() {
+        let mut stdin = lock(stdin);
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.flush())
+    } else {
+        Ok(())
+    };
+    write_result.map_err(|error| {
+        // BrokenPipe evidences death: reap blocking for the
+        // true status. Any other write failure poisons a
+        // connection we cannot talk to.
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            SuperviseError::ExitedDuringHandshake {
+                plugin: plugin.clone(),
+                status: RunningChild::reap(&running.proc_),
+                stderr: running.stderr_snapshot(),
+            }
+        } else {
+            SuperviseError::HandshakeRejected {
+                plugin: plugin.clone(),
+                reason: format!("handshake write: {error}"),
+                stderr: running.stderr_snapshot(),
+            }
+        }
+    })?;
+    // Exactly one frame is expected (any frame settles the handshake
+    // immediately), so a single bounded receive replaces a loop.
+    let started = Instant::now();
+    let remaining = deadline
+        .checked_sub(started.elapsed())
+        .unwrap_or(Duration::ZERO);
+    if remaining.is_zero() {
+        return Err(SuperviseError::HandshakeTimeout {
+            plugin: plugin.clone(),
+            after: *deadline,
+            stderr: running.stderr_snapshot(),
+        });
+    }
+    match running.frames.recv_timeout(remaining) {
+        Ok(PumpMessage::Frame(frame)) => {
+            state
+                .accept(&frame)
+                .map_err(|error| SuperviseError::HandshakeRejected {
+                    plugin: plugin.clone(),
+                    reason: error.to_string(),
+                    stderr: running.stderr_snapshot(),
+                })
+        }
+        Ok(PumpMessage::Fault(reason)) => {
+            // A live child that wrote garbage still gets killed by
+            // the caller; report the framing fault either way.
+            Err(SuperviseError::HandshakeRejected {
+                plugin: plugin.clone(),
+                reason,
+                stderr: running.stderr_snapshot(),
+            })
+        }
+        Ok(PumpMessage::Eof) => Err(SuperviseError::ExitedDuringHandshake {
+            plugin: plugin.clone(),
+            status: RunningChild::reap(&running.proc_),
+            stderr: running.stderr_snapshot(),
+        }),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(SuperviseError::HandshakeTimeout {
+            plugin: plugin.clone(),
+            after: *deadline,
+            stderr: running.stderr_snapshot(),
+        }),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(SuperviseError::ExitedDuringHandshake {
+            plugin: plugin.clone(),
+            status: RunningChild::reap(&running.proc_),
+            stderr: running.stderr_snapshot(),
+        }),
+    }
+}
+
+/// Builds and validates one request line before any I/O: a malformed
+/// call never touches the child, which stays registered.
+fn call_line(
+    plugin: &PluginId,
+    method: &str,
+    params: &[u8],
+    id: &str,
+) -> Result<String, SuperviseError> {
+    let frame = Frame::new(
+        FrameKind::Request,
+        Payload::Call {
+            method: method.to_string(),
+            id: id.to_string(),
+            params: params.to_vec(),
+        },
+    )
+    .map_err(|error| SuperviseError::InvalidCall {
+        plugin: plugin.clone(),
+        reason: error.to_string(),
+    })?;
+    encode_frame(&frame).map_err(|error| SuperviseError::InvalidCall {
+        plugin: plugin.clone(),
+        reason: error.to_string(),
+    })
+}
+
+/// One pump outcome for a call wait. Borrow-free so the supervisor can
+/// mutate (kill, reap, remove) while settling.
+enum CallEvent {
+    Correlated(Result<Vec<u8>, RpcError>),
+    PluginFailure(CallFailure),
+    Fatal(FatalCall),
+}
+
+/// Fatal call outcomes; the supervisor attaches the stderr snapshot and
+/// removes the entry uniformly via `attach_stderr_and_remove`.
+enum FatalCall {
+    Timeout { id: String, after: Duration },
+    Malformed { reason: String },
+    Exited { id: String, status: Option<i32> },
+}
+
+/// Drains pump messages until the correlated response arrives or the
+/// wait fails. Advisory events are ignored; a response for any other
+/// id, an unexpected kind, a decoder fault on a live child, EOF, a
+/// dropped pump, or the deadline itself are all fatal to the
+/// connection. A fault on an already-exited child reports the exit.
+fn await_response(running: &mut RunningChild, id: &str, deadline: Duration) -> CallEvent {
+    let started = Instant::now();
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            return CallEvent::Fatal(FatalCall::Timeout {
+                id: id.to_string(),
+                after: deadline,
+            });
+        }
+        match running.frames.recv_timeout(deadline - elapsed) {
+            Ok(PumpMessage::Frame(frame)) => match frame.payload {
+                Payload::Result { id: reply, outcome } if reply == id => match outcome {
+                    Ok(bytes) => return CallEvent::Correlated(Ok(bytes)),
+                    Err(error) => {
+                        return CallEvent::PluginFailure(CallFailure {
+                            code: error.code,
+                            message: error.message,
+                        });
+                    }
+                },
+                Payload::Result { id: reply, .. } => {
+                    return CallEvent::Fatal(FatalCall::Malformed {
+                        reason: format!("uncorrelated response {reply:?} for call {id:?}"),
+                    });
+                }
+                // Advisory events never carry call output.
+                Payload::Event { .. } => continue,
+                Payload::Handshake { .. } => {
+                    return CallEvent::Fatal(FatalCall::Malformed {
+                        reason: format!("handshake frame during call {id:?}"),
+                    });
+                }
+                Payload::Call { .. } => {
+                    return CallEvent::Fatal(FatalCall::Malformed {
+                        reason: format!("call frame during call {id:?}"),
+                    });
+                }
+            },
+            Ok(PumpMessage::Fault(reason)) => {
+                // A fault on an already-exited child reports the exit
+                // (reaped blocking: EOF-adjacent death may still be
+                // transitioning). A fault on a live child poisons the
+                // connection; the caller's kill follows.
+                // Guard drops before the reap below locks again.
+                let already_exited = lock(&running.proc_).try_wait().ok().flatten().is_some();
+                match already_exited {
+                    true => {
+                        let status = RunningChild::reap(&running.proc_);
+                        return CallEvent::Fatal(FatalCall::Exited {
+                            id: id.to_string(),
+                            status,
+                        });
+                    }
+                    false => {
+                        return CallEvent::Fatal(FatalCall::Malformed { reason });
+                    }
+                }
+            }
+            Ok(PumpMessage::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // EOF evidences death: reap blocking for the true
+                // status instead of racing the zombie transition.
+                let status = RunningChild::reap(&running.proc_);
+                return CallEvent::Fatal(FatalCall::Exited {
+                    id: id.to_string(),
+                    status,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return CallEvent::Fatal(FatalCall::Timeout {
+                    id: id.to_string(),
+                    after: deadline,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let policy = BackoffPolicy::new(Duration::from_millis(50), Duration::from_millis(120));
+        assert_eq!(policy.delay_for_attempt(0), Duration::from_millis(50));
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_millis(100));
+        // 200 would exceed the cap.
+        assert_eq!(policy.delay_for_attempt(2), Duration::from_millis(120));
+        assert_eq!(policy.delay_for_attempt(30), Duration::from_millis(120));
+    }
+
+    #[test]
+    fn backoff_zero_base_stays_zero() {
+        let policy = BackoffPolicy::new(Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(policy.delay_for_attempt(0), Duration::ZERO);
+        assert_eq!(policy.delay_for_attempt(5), Duration::ZERO);
+    }
+
+    #[test]
+    fn backoff_never_wraps_on_huge_attempts() {
+        let policy = BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(3600));
+        assert_eq!(
+            policy.delay_for_attempt(u32::MAX),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn errors_lead_with_plugin_id() {
+        let id = PluginId::new("p-x").unwrap();
+        let error = SuperviseError::CallTimeout {
+            plugin: id,
+            id: "c-1".to_string(),
+            after: Duration::from_millis(1),
+            stderr: Vec::new(),
+        };
+        assert!(error.to_string().starts_with("plugin p-x:"));
+    }
+}

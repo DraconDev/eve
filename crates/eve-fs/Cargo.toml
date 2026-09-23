@@ -1,0 +1,21 @@
+[package]
+name = "eve-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "eve-fs"
+path = "src/main.rs"
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+
+[dev-dependencies]
+eve-supervise = { path = "../eve-supervise" }
+eve-conformance = { path = "../eve-conformance" }
+
+[lints]
+workspace = true

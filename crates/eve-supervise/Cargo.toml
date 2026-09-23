@@ -1,0 +1,17 @@
+[package]
+name = "eve-supervise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies.eve-core]
+path = "../eve-core"
+version = "0.1.0"
+
+[dependencies.eve-plugin-api]
+path = "../eve-plugin-api"
+version = "0.1.0"

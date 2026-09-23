@@ -1,0 +1,19 @@
+[package]
+name = "eve-provider-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Provider-over-subprocess driver, scripted fixture, and conformance tests"
+
+[lints]
+workspace = true
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-loop = { path = "../eve-loop" }
+eve-supervise = { path = "../eve-supervise" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+
+[dev-dependencies]
+eve-core = { path = "../eve-core" }
+eve-conformance = { path = "../eve-conformance" }

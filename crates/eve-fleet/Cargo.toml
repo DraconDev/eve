@@ -1,0 +1,17 @@
+[package]
+name = "eve-fleet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-loop = { path = "../eve-loop" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+
+[dev-dependencies]
+eve-share = { path = "../eve-share" }

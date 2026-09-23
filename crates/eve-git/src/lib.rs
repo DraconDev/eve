@@ -1,0 +1,654 @@
+//! First-party git plugin (EVE-25): bounded read-only
+//! `git/status`, `git/diff`, `git/log` over an argv-pinned git
+//! binary. Only ever runs those three verbs with lock-free,
+//! pager-free, prompt-free flags; approval-before-dispatch is the
+//! boundary. See `docs/design/git-plugin-v0.md`.
+
+use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
+use eve_plugin_api::RpcError;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Methods served by this plugin.
+pub const METHODS: [&str; 3] = ["git/status", "git/diff", "git/log"];
+/// Max composed output bytes per call (under the 64 KiB call budget).
+pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+/// Default `git/log` entry count.
+pub const DEFAULT_LOG_LIMIT: i64 = 20;
+/// Max `git/log` entry count.
+pub const MAX_LOG_LIMIT: i64 = 100;
+/// Default per-call deadline.
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// Max per-call deadline.
+pub const MAX_TIMEOUT_MS: u64 = 300_000;
+/// Stderr bytes scanned for failure diagnostics.
+pub const STDERR_HEAD_BYTES: usize = 1024;
+
+fn err(code: i32, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn malformed(what: impl Into<String>) -> RpcError {
+    err(-32602, format!("invalid-params: {}", what.into()))
+}
+
+fn not_found(what: impl Into<String>) -> RpcError {
+    err(-32010, what.into())
+}
+
+fn io(error: std::io::Error) -> RpcError {
+    err(
+        -32015,
+        format!("io: {}", token_clean(&error.to_string(), 200)),
+    )
+}
+
+/// Maps arbitrary text into the frame layer's token alphabet
+/// (printable ASCII, no `"`/`\`) so error replies always encode.
+fn token_clean(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => ' ',
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Strict params: a JSON object with string or integer values only,
+/// mirroring the `eve-fs`/`eve-bash` strict subset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Str(String),
+    Int(i64),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Params {
+    fields: BTreeMap<String, Param>,
+}
+
+impl Params {
+    fn get_str(&self, name: &str) -> Result<&str, RpcError> {
+        match self.fields.get(name) {
+            Some(Param::Str(value)) => Ok(value),
+            Some(_) => Err(malformed(format!("{name} must be a string"))),
+            None => Err(malformed(format!("missing {name}"))),
+        }
+    }
+
+    fn opt_str(&self, name: &str) -> Result<Option<&str>, RpcError> {
+        match self.fields.get(name) {
+            None => Ok(None),
+            Some(Param::Str(value)) => Ok(Some(value)),
+            Some(_) => Err(malformed(format!("{name} must be a string"))),
+        }
+    }
+
+    fn opt_int(&self, name: &str, default: i64) -> Result<i64, RpcError> {
+        match self.fields.get(name) {
+            None => Ok(default),
+            Some(Param::Int(value)) => Ok(*value),
+            Some(_) => Err(malformed(format!("{name} must be an integer"))),
+        }
+    }
+}
+
+struct Parser<'a> {
+    text: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.pos).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), RpcError> {
+        self.ws();
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(malformed("malformed params object"))
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, RpcError> {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let digit = self.peek().ok_or_else(|| malformed("bad unicode escape"))?;
+            self.pos += 1;
+            value = value * 16
+                + match digit {
+                    b'0'..=b'9' => (digit - b'0') as u32,
+                    b'a'..=b'f' => (digit - b'a' + 10) as u32,
+                    b'A'..=b'F' => (digit - b'A' + 10) as u32,
+                    _ => return Err(malformed("bad unicode escape")),
+                };
+        }
+        Ok(value)
+    }
+
+    fn push_utf16(&self, out: &mut String, unit: u32) -> Result<(), RpcError> {
+        if (0xD800..0xE000).contains(&unit) {
+            return Err(malformed("bad unicode escape"));
+        }
+        char::from_u32(unit)
+            .map(|c| out.push(c))
+            .ok_or_else(|| malformed("bad unicode escape"))
+    }
+
+    fn string(&mut self) -> Result<String, RpcError> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let byte = self
+                .peek()
+                .ok_or_else(|| malformed("unterminated string"))?;
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escape = self.peek().ok_or_else(|| malformed("bad escape"))?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let high = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&high) {
+                                if self.peek() == Some(b'\\')
+                                    && self.text.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    let low = self.hex4()?;
+                                    if (0xDC00..0xE000).contains(&low) {
+                                        let scalar =
+                                            0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                                        self.push_utf16(&mut out, scalar)?;
+                                    } else {
+                                        return Err(malformed("bad surrogate pair"));
+                                    }
+                                } else {
+                                    return Err(malformed("lone surrogate"));
+                                }
+                            } else {
+                                self.push_utf16(&mut out, high)?;
+                            }
+                        }
+                        _ => return Err(malformed("bad escape")),
+                    }
+                }
+                0x00..=0x1F => return Err(malformed("raw control in string")),
+                _ => {
+                    let rest = &self.text[self.pos - 1..];
+                    let text =
+                        std::str::from_utf8(rest).map_err(|_| malformed("params are not UTF-8"))?;
+                    let c = text.chars().next().ok_or_else(|| malformed("params end"))?;
+                    out.push(c);
+                    self.pos += c.len_utf8() - 1;
+                }
+            }
+        }
+    }
+
+    fn integer(&mut self) -> Result<i64, RpcError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits {
+            return Err(malformed("bad integer"));
+        }
+        std::str::from_utf8(&self.text[start..self.pos])
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            .ok_or_else(|| malformed("integer out of range"))
+    }
+
+    fn value(&mut self) -> Result<Param, RpcError> {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => Ok(Param::Str(self.string()?)),
+            Some(b'-' | b'0'..=b'9') => Ok(Param::Int(self.integer()?)),
+            _ => Err(malformed("values must be strings or integers")),
+        }
+    }
+}
+
+/// Parses strict call params into a field map.
+pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
+    if std::str::from_utf8(raw).is_err() {
+        return Err(malformed("params are not UTF-8"));
+    }
+    let mut parser = Parser { text: raw, pos: 0 };
+    parser.expect(b'{')?;
+    let mut params = Params::default();
+    parser.ws();
+    if parser.peek() == Some(b'}') {
+        parser.pos += 1;
+        parser.ws();
+        if parser.pos != parser.text.len() {
+            return Err(malformed("trailing bytes after params"));
+        }
+        return Ok(params);
+    }
+    loop {
+        parser.ws();
+        if parser.peek() != Some(b'"') {
+            return Err(malformed("keys must be strings"));
+        }
+        let key = parser.string()?;
+        parser.expect(b':')?;
+        let value = parser.value()?;
+        if params.fields.insert(key, value).is_some() {
+            return Err(malformed("duplicate key"));
+        }
+        parser.ws();
+        match parser.peek() {
+            Some(b',') => {
+                parser.pos += 1;
+            }
+            Some(b'}') => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return Err(malformed("malformed params object")),
+        }
+    }
+    parser.ws();
+    if parser.pos != parser.text.len() {
+        return Err(malformed("trailing bytes after params"));
+    }
+    Ok(params)
+}
+
+/// Caps composed output at `MAX_OUTPUT_BYTES`, cutting back to the
+/// last newline so the truncation marker starts on its own line.
+fn cap_output(mut out: Vec<u8>) -> Vec<u8> {
+    if out.len() <= MAX_OUTPUT_BYTES {
+        return out;
+    }
+    out.truncate(MAX_OUTPUT_BYTES);
+    if let Some(line) = out.iter().rposition(|b| *b == b'\n') {
+        out.truncate(line + 1);
+    }
+    out.extend_from_slice(
+        format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n").as_bytes(),
+    );
+    out
+}
+
+/// Runs one git verb with lock-free/pager-free/prompt-free flags,
+/// a bounded output take, and a caller deadline. Read-only verbs
+/// spawn no descendants, so a direct child kill (no process group)
+/// plus a bounded reap is the whole cleanup story.
+fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, RpcError> {
+    let mut child = std::process::Command::new(git)
+        .arg("--no-pager")
+        .args(args)
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .spawn()
+        .map_err(io)?;
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let child = Arc::new(Mutex::new(child));
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take((MAX_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr
+            .take((STDERR_HEAD_BYTES + 1) as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let waiter = Arc::clone(&child);
+    let (status_tx, status_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let status = waiter.lock().expect("wait lock").wait();
+        let _ = status_tx.send(status);
+    });
+    match status_rx.recv_timeout(timeout) {
+        Ok(Ok(status)) => {
+            let stdout = out_handle.join().expect("stdout pump");
+            let stderr = err_handle.join().expect("stderr pump");
+            // Saturation wins: a capped pipe take SIGPIPEs large
+            // outputs, so a signal-death with a full buffer is still
+            // a truncated success, never a failure.
+            if stdout.len() > MAX_OUTPUT_BYTES {
+                let mut capped = stdout;
+                capped.truncate(MAX_OUTPUT_BYTES);
+                if let Some(line) = capped.iter().rposition(|b| *b == b'\n') {
+                    capped.truncate(line + 1);
+                }
+                capped.extend_from_slice(
+                    format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n")
+                        .as_bytes(),
+                );
+                return Ok(capped);
+            }
+            if status.success() {
+                return Ok(stdout);
+            }
+            let code = status.code().unwrap_or(-1);
+            // Outside a repo the verbs disagree: `status`/`log`
+            // exit 128 with "not a git repository", bare `diff`
+            // exits 129 — or dies on SIGPIPE mid-usage-dump —
+            // with "Not a git repository". Either means
+            // not-a-repo, never a mutation failure.
+            let stderr_text = String::from_utf8_lossy(&stderr).to_lowercase();
+            if (code == 128 || code == 129 || code == -1) && stderr_text.contains("git repository")
+            {
+                return Err(not_found(format!("not-a-repo: {}", repo.display())));
+            }
+            let head = token_clean(&String::from_utf8_lossy(&stderr), 400);
+            let code_text = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string());
+            Err(err(-32020, format!("git failed({code_text}): {head}")))
+        }
+        Ok(Err(error)) => Err(io(error)),
+        Err(_) => {
+            let _ = child.lock().expect("kill lock").kill();
+            // Kill is prompt for these verbs (no descendants, no
+            // ignore path), so this recv is bounded by process death.
+            let _ = status_rx.recv();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            Err(err(-32021, "timeout: git child killed"))
+        }
+    }
+}
+
+/// Unmerged porcelain pairs per `git status` short-format docs.
+fn is_unmerged(x: u8, y: u8) -> bool {
+    matches!(
+        (x, y),
+        (b'D', b'D')
+            | (b'A', b'U')
+            | (b'U', b'D')
+            | (b'U', b'A')
+            | (b'D', b'U')
+            | (b'A', b'A')
+            | (b'U', b'U')
+    )
+}
+
+fn parse_ahead_behind(branch: &str) -> (u64, u64) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    for chunk in branch.split([',', ' ', '[', ']']) {
+        if let Some(n) = chunk.strip_prefix("ahead") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = chunk.strip_prefix("behind") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+/// Renders the header plus newline-delimited porcelain entries from
+/// NUL-split `status --porcelain=v1 -z --branch` output. With `-z`,
+/// rename entries arrive reversed (`to\0from`); they are restored
+/// to porcelain's `from -> to` reading order.
+fn render_status(raw: &[u8]) -> Vec<u8> {
+    let mut chunks = raw.split(|b| *b == 0);
+    let branch_line = chunks.next().unwrap_or_default();
+    let branch_line = String::from_utf8_lossy(branch_line);
+    let branch_line = branch_line.strip_prefix("## ").unwrap_or("");
+    let (branch, upstream) = if let Some(rest) = branch_line.strip_prefix("No commits yet on ") {
+        (
+            rest.split(' ').next().unwrap_or("").to_string(),
+            "none".to_string(),
+        )
+    } else if branch_line.starts_with("HEAD (no branch") {
+        ("detached".to_string(), "none".to_string())
+    } else {
+        match branch_line.split_once("...") {
+            Some((name, rest)) => {
+                let upstream = rest.split([' ', '[']).next().unwrap_or("");
+                let upstream = if upstream.is_empty() {
+                    "none"
+                } else {
+                    upstream
+                };
+                (name.to_string(), upstream.to_string())
+            }
+            None => (
+                branch_line.split(' ').next().unwrap_or("").to_string(),
+                "none".to_string(),
+            ),
+        }
+    };
+    let (ahead, behind) = parse_ahead_behind(branch_line);
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    let mut conflicts = 0u64;
+    // A pending rename target waiting for its `from` chunk.
+    let mut rename_to: Option<Vec<u8>> = None;
+    for chunk in chunks {
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(to) = rename_to.take() {
+            let mut line = Vec::with_capacity(chunk.len() + to.len() + 8);
+            line.extend_from_slice(&to[..2]);
+            line.extend_from_slice(b" ");
+            line.extend_from_slice(chunk);
+            line.extend_from_slice(b" -> ");
+            line.extend_from_slice(&to[3..]);
+            entries.push(line);
+            continue;
+        }
+        if chunk.len() < 4 {
+            continue;
+        }
+        let (x, y) = (chunk[0], chunk[1]);
+        if is_unmerged(x, y) {
+            conflicts += 1;
+        }
+        if x == b'R' || x == b'C' {
+            rename_to = Some(chunk.to_vec());
+            continue;
+        }
+        entries.push(chunk.to_vec());
+    }
+    let mut out = format!(
+        "branch={branch} upstream={upstream} ahead={ahead} behind={behind} conflicts={conflicts}\n"
+    )
+    .into_bytes();
+    for entry in entries {
+        out.extend_from_slice(&entry);
+        out.push(b'\n');
+    }
+    out
+}
+
+fn check_repo(params: &Params) -> Result<std::path::PathBuf, RpcError> {
+    let repo = params.get_str("repo")?;
+    let path = Path::new(repo);
+    if !path.is_absolute() {
+        return Err(malformed("repo must be absolute"));
+    }
+    if !path.is_dir() {
+        return Err(not_found(format!("repo missing: {repo}")));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn check_timeout(params: &Params) -> Result<Duration, RpcError> {
+    match params.opt_int("timeout_ms", DEFAULT_TIMEOUT_MS as i64)? {
+        ms if (1..=MAX_TIMEOUT_MS as i64).contains(&ms) => Ok(Duration::from_millis(ms as u64)),
+        _ => Err(malformed("timeout_ms out of range 1..=300000")),
+    }
+}
+
+fn op_status(git: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let repo = check_repo(params)?;
+    let timeout = check_timeout(params)?;
+    let output = run_git(
+        git,
+        &repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--branch",
+        ],
+        timeout,
+    )?;
+    Ok(cap_output(render_status(&output)))
+}
+
+fn op_diff(git: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let repo = check_repo(params)?;
+    let timeout = check_timeout(params)?;
+    let staged = params.opt_int("staged", 0)?;
+    if staged != 0 && staged != 1 {
+        return Err(malformed("staged must be 0 or 1"));
+    }
+    let path = match params.opt_str("path")? {
+        None => None,
+        Some(path) if !path.is_empty() && path.len() <= 4096 => Some(path),
+        _ => {
+            return Err(malformed(
+                "path must be a non-empty string under 4096 bytes",
+            ))
+        }
+    };
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    if staged == 1 {
+        args.push("--cached");
+    }
+    if path.is_some() {
+        args.push("--");
+    }
+    if let Some(path) = path {
+        args.push(path);
+    }
+    let output = run_git(git, &repo, &args, timeout)?;
+    Ok(cap_output(output))
+}
+
+fn op_log(git: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let repo = check_repo(params)?;
+    let timeout = check_timeout(params)?;
+    let limit = params.opt_int("limit", DEFAULT_LOG_LIMIT)?;
+    if !(1..=MAX_LOG_LIMIT).contains(&limit) {
+        return Err(malformed("limit out of range 1..=100"));
+    }
+    let count = limit.to_string();
+    let output = run_git(
+        git,
+        &repo,
+        &["log", "--format=%H %s", "-n", &count],
+        timeout,
+    )?;
+    Ok(cap_output(output))
+}
+
+/// Dispatches one call's params against `git`.
+pub fn dispatch(git: &Path, method: &str, params: &[u8]) -> Result<Vec<u8>, RpcError> {
+    let params = parse_params(params)?;
+    match method {
+        "git/status" => op_status(git, &params),
+        "git/diff" => op_diff(git, &params),
+        "git/log" => op_log(git, &params),
+        _ => Err(RpcError::unknown_method()),
+    }
+}
+
+/// Registry manifest for host-side staging: the plugin id plus its
+/// three tool contributions.
+pub fn manifest() -> PluginManifest {
+    PluginManifest {
+        id: eve_core::ids::PluginId::new("eve-git").expect("static id"),
+        contributions: METHODS
+            .iter()
+            .map(|name| Contribution {
+                kind: ContributionKind::Tool,
+                name: name.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Approval catalog descriptors for host-side policy wiring.
+pub fn descriptors() -> Vec<ToolDescriptor> {
+    fn field(name: &str, kind: ParamKind) -> ParamField {
+        ParamField {
+            name: name.to_string(),
+            kind,
+        }
+    }
+    vec![
+        ToolDescriptor {
+            name: "git/status".to_string(),
+            description: "read-only working tree status with conflict count".to_string(),
+            params: ParamSchema {
+                required: vec![field("repo", ParamKind::String)],
+                optional: vec![field("timeout_ms", ParamKind::Integer)],
+            },
+        },
+        ToolDescriptor {
+            name: "git/diff".to_string(),
+            description: "read-only unified diff of unstaged or staged changes".to_string(),
+            params: ParamSchema {
+                required: vec![field("repo", ParamKind::String)],
+                optional: vec![
+                    field("staged", ParamKind::Integer),
+                    field("path", ParamKind::String),
+                    field("timeout_ms", ParamKind::Integer),
+                ],
+            },
+        },
+        ToolDescriptor {
+            name: "git/log".to_string(),
+            description: "read-only recent commit list".to_string(),
+            params: ParamSchema {
+                required: vec![field("repo", ParamKind::String)],
+                optional: vec![
+                    field("limit", ParamKind::Integer),
+                    field("timeout_ms", ParamKind::Integer),
+                ],
+            },
+        },
+    ]
+}

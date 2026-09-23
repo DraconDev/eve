@@ -1,0 +1,1 @@
+compile_error!("EVE_EXPECTED_COMPILE_FAILURE");

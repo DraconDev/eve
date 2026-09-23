@@ -1,0 +1,885 @@
+//! Policy-hook interposition conformance: the six published
+//! fixture groups. Every test drives real supervised
+//! subprocesses (handshake, framed calls, notify, reaping)
+//! through the public dispatcher; no sleeps, only bounded
+//! reap watches and hook deadlines.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eve_core::ids::PluginId;
+use eve_core::quota::QuotaConfig;
+use eve_core::segments::SegmentConfig;
+use eve_core::{BranchId, SessionId};
+use eve_frontend::headless::HeadlessRunner;
+use eve_hooks::{
+    BuildError, ErrorKind, HookChain, HookClass, HookConfig, HookExecutor, HookPoint,
+    SessionRuntime, SteeringProvider, TaskLimits, MAX_HOOK_ERRORS,
+};
+use eve_loop::{
+    AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, ToolError, ToolExecutor,
+};
+use eve_plugin_api::approval::{
+    ApprovalPolicy, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
+};
+use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
+use eve_supervise::{SuperviseConfig, Supervisor};
+
+fn binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fixture-hook"))
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-hooks-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn pid(name: &str) -> PluginId {
+    PluginId::new(name).unwrap()
+}
+
+fn supervise_config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_millis(200),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::from_millis(10),
+        restart_max: Duration::from_millis(50),
+    }
+}
+
+fn config() -> HookConfig {
+    HookConfig {
+        hook_deadline: Duration::from_secs(5),
+    }
+}
+
+#[derive(Debug)]
+struct NullHandle;
+impl Disposable for NullHandle {
+    fn describe(&self) -> String {
+        "null".to_string()
+    }
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn activators(staged: &eve_plugin_api::registry::StagedPlugin) -> Vec<Activator> {
+    (0..staged.manifest().contributions.len())
+        .map(|_| {
+            let activator: Activator =
+                Box::new(move || Ok(Box::new(NullHandle) as Box<dyn Disposable>));
+            activator
+        })
+        .collect()
+}
+
+fn stage_hook(registry: &mut Registry, owner: &str, name: &str, class: HookClass) {
+    let staged = registry
+        .stage(
+            pid(owner),
+            vec![Contribution {
+                kind: ContributionKind::Hook(class),
+                name: name.to_string(),
+            }],
+        )
+        .expect("hook shape stages");
+    let acts = activators(&staged);
+    registry.activate(staged, acts).expect("commits");
+}
+
+fn stage_tool(registry: &mut Registry, owner: &str, name: &str) {
+    let staged = registry
+        .stage(
+            pid(owner),
+            vec![Contribution {
+                kind: ContributionKind::Tool,
+                name: name.to_string(),
+            }],
+        )
+        .expect("tool shape stages");
+    let acts = activators(&staged);
+    registry.activate(staged, acts).expect("commits");
+}
+
+/// Spawns one fixture under `supervisor` (ownership is staged
+/// separately so multi-plugin chains share one supervisor).
+fn spawn(supervisor: &mut Supervisor, name: &str, flags: &[&str]) {
+    let args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+    supervisor
+        .spawn_supervised(pid(name), &binary(), &args)
+        .expect("fixture spawns");
+}
+
+fn hook_calls(supervisor: &mut Supervisor, plugin: &PluginId) -> (u64, u64, u64) {
+    let bytes = supervisor
+        .call(plugin, "hook/calls", b"{}", Duration::from_secs(5))
+        .expect("plugin alive")
+        .expect("calls answers");
+    eve_hooks::wire::parse_calls(&bytes).expect("parses")
+}
+
+fn hook_observed(supervisor: &mut Supervisor, plugin: &PluginId) -> u64 {
+    let bytes = supervisor
+        .call(plugin, "hook/observed", b"{}", Duration::from_secs(5))
+        .expect("plugin alive")
+        .expect("observed answers");
+    eve_hooks::wire::parse_observed(&bytes).expect("parses")
+}
+
+fn hook_events(supervisor: &mut Supervisor, plugin: &PluginId) -> Vec<String> {
+    let bytes = supervisor
+        .call(plugin, "hook/events", b"{}", Duration::from_secs(5))
+        .expect("plugin alive")
+        .expect("events answer");
+    eve_hooks::wire::parse_events(&bytes).expect("parses")
+}
+
+fn catalog_with_tool(registry: &Registry) -> ToolCatalog {
+    ToolCatalog::build(
+        registry,
+        vec![ToolDescriptor {
+            name: "fs_read".to_string(),
+            description: "test read".to_string(),
+            params: ParamSchema {
+                required: vec![],
+                optional: vec![],
+            },
+        }],
+    )
+    .expect("catalog builds")
+}
+
+#[derive(Debug)]
+struct RecordingExecutor {
+    ran: Arc<AtomicBool>,
+}
+
+impl ToolExecutor for RecordingExecutor {
+    fn execute(
+        &mut self,
+        _ctx: &ExecutorCtx,
+        name: &str,
+        _args: &[u8],
+    ) -> Result<Vec<u8>, ToolError> {
+        self.ran.store(true, Ordering::SeqCst);
+        Ok(format!("ran-{name}").into_bytes())
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedProvider {
+    events: VecDeque<ProviderEvent>,
+}
+
+impl Provider for ScriptedProvider {
+    fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
+        self.events.pop_front().unwrap_or(ProviderEvent::TurnEnd)
+    }
+
+    fn cancel(&mut self) {}
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_loop<E, P>(
+    set_dir: &Path,
+    session: &str,
+    catalog: ToolCatalog,
+    executor: E,
+    provider: P,
+    max_turns: u32,
+) -> AgentLoop<P, E>
+where
+    P: Provider,
+    E: ToolExecutor,
+{
+    AgentLoop::open(
+        set_dir,
+        SessionId::new(session).unwrap(),
+        BranchId::new("b").unwrap(),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        catalog,
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns,
+            max_turn_bytes: 1 << 20,
+            admission: eve_core::segments::AdmissionConfig {
+                max_output_bytes: 1 << 16,
+            },
+        },
+        executor,
+        provider,
+    )
+    .expect("loop opens")
+}
+
+fn replay_messages(set_dir: &Path, session: &str) -> Vec<String> {
+    let runner = HeadlessRunner::open(set_dir, SessionId::new(session).unwrap(), "hook-test")
+        .expect("replay opens");
+    runner
+        .replay(None)
+        .expect("replay reads")
+        .events
+        .iter()
+        .filter(|e| e.kind == "message")
+        .map(|e| String::from_utf8_lossy(&e.payload).to_string())
+        .collect()
+}
+
+#[test]
+fn chain_build_refuses() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "p-adv", "advisory-a", HookClass::Advisory);
+    // Unknown name refuses before any spawn or call.
+    assert_eq!(
+        HookChain::build(
+            &mut supervisor,
+            &registry,
+            &[("ghost".to_string(), HookClass::Permission)],
+            config()
+        )
+        .expect_err("unknown refuses"),
+        BuildError::UnknownHook("ghost".to_string())
+    );
+    // Declared/registered class mismatch refuses.
+    assert_eq!(
+        HookChain::build(
+            &mut supervisor,
+            &registry,
+            &[("advisory-a".to_string(), HookClass::Permission)],
+            config()
+        )
+        .expect_err("mismatch refuses"),
+        BuildError::ClassMismatch {
+            name: "advisory-a".to_string(),
+            declared: HookClass::Permission,
+            registered: HookClass::Advisory,
+        }
+    );
+    // A permission hook without a deadline cannot fail closed.
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "p-perm", "perm-a", HookClass::Permission);
+    assert_eq!(
+        HookChain::build(
+            &mut supervisor,
+            &registry,
+            &[("perm-a".to_string(), HookClass::Permission)],
+            HookConfig {
+                hook_deadline: Duration::ZERO
+            }
+        )
+        .expect_err("zero deadline refuses"),
+        BuildError::PermissionWithoutDeadline("perm-a".to_string())
+    );
+}
+
+#[test]
+fn permission_order_and_short_circuit() {
+    let dir = scratch("order");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-allow", &["--pre=allow"]);
+    spawn(&mut supervisor, "h-deny", &["--pre=deny:policy-says-no"]);
+    spawn(&mut supervisor, "h-crash", &["--pre=die"]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-allow",
+        "gate-allow",
+        HookClass::Permission,
+    );
+    stage_hook(&mut registry, "h-deny", "gate-deny", HookClass::Permission);
+    stage_hook(
+        &mut registry,
+        "h-crash",
+        "gate-crash",
+        HookClass::Permission,
+    );
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[
+            ("gate-allow".to_string(), HookClass::Permission),
+            ("gate-deny".to_string(), HookClass::Permission),
+            ("gate-crash".to_string(), HookClass::Permission),
+        ],
+        config(),
+    )
+    .expect("chain builds");
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Deny { reason } => {
+            assert!(reason.contains("policy-says-no"), "reason kept: {reason}")
+        }
+        other => panic!("deny expected, got: {other:?}"),
+    }
+    // The denial is recorded with provenance.
+    assert!(chain.errors().iter().any(|e| e.hook == "gate-deny"
+        && e.point == HookPoint::PreTool
+        && e.kind == ErrorKind::Denied));
+    drop(chain);
+    // Short-circuit: the crasher was never called and is alive.
+    let crash_plugin = pid("h-crash");
+    assert_eq!(hook_calls(&mut supervisor, &crash_plugin), (0, 0, 0));
+    assert!(supervisor.is_running(&crash_plugin));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn permission_deny_through_loop_never_runs_tool() {
+    let _dir = scratch("deny-loop");
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-deny", &["--pre=deny:policy-says-no"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-deny", "gate-deny", HookClass::Permission);
+    stage_tool(&mut registry, "p-tool", "fs_read");
+    let chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("gate-deny".to_string(), HookClass::Permission)],
+        config(),
+    )
+    .expect("chain builds");
+    let ran = Arc::new(AtomicBool::new(false));
+    let executor = HookExecutor::new(
+        chain,
+        RecordingExecutor {
+            ran: Arc::clone(&ran),
+        },
+    );
+    let provider = ScriptedProvider {
+        events: VecDeque::from([
+            ProviderEvent::ToolCall {
+                id: "c1".to_string(),
+                name: "fs_read".to_string(),
+                args: b"{}".to_vec(),
+            },
+            ProviderEvent::TurnEnd,
+            ProviderEvent::RunEnd,
+        ]),
+    };
+    // Session root far from nothing (no script files exist: the
+    // fixture is argv-driven, but keep the doctrine anyway).
+    let session_root = scratch("deny-loop-session");
+    let set_dir = session_root.join("run.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let mut agent_loop = open_loop(
+        &set_dir,
+        "s-hook-deny",
+        catalog_with_tool(&registry),
+        executor,
+        provider,
+        4,
+    );
+    let report = agent_loop.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::Completed));
+    assert_eq!(report.calls_failed, 1);
+    assert_eq!(report.calls_settled, 0);
+    // The tool NEVER ran: the denial stopped it pre-effect.
+    assert!(!ran.load(Ordering::SeqCst));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn advisory_fail_open_and_notes() {
+    let dir = scratch("advisory");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(
+        &mut supervisor,
+        "h-n1",
+        &["--pre=note:first", "--post=note:first-post"],
+    );
+    spawn(
+        &mut supervisor,
+        "h-die",
+        &["--pre=die", "--post=note:post1"],
+    );
+    spawn(
+        &mut supervisor,
+        "h-n3",
+        &["--pre=note:third", "--post=note:third-post"],
+    );
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-n1", "note-1", HookClass::Advisory);
+    stage_hook(&mut registry, "h-die", "dying", HookClass::Advisory);
+    stage_hook(&mut registry, "h-n3", "note-3", HookClass::Advisory);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[
+            ("note-1".to_string(), HookClass::Advisory),
+            ("dying".to_string(), HookClass::Advisory),
+            ("note-3".to_string(), HookClass::Advisory),
+        ],
+        config(),
+    )
+    .expect("chain builds");
+    // The dying hook is skipped; its neighbours' notes arrive in
+    // chain order and the verdict still allows.
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Allow { notes } => {
+            let texts: Vec<&str> = notes.iter().map(|n| n.note.as_str()).collect();
+            assert_eq!(texts, vec!["first", "third"]);
+            assert_eq!(notes[0].hook, "note-1");
+            assert_eq!(notes[1].hook, "note-3");
+        }
+        other => panic!("allow expected, got: {other:?}"),
+    }
+    assert!(chain.errors().iter().any(|e| e.hook == "dying"
+        && e.point == HookPoint::PreTool
+        && e.kind == ErrorKind::Transport));
+    // Post hooks run on the corpse-free survivors: the dead
+    // plugin fails open again, live post-notes arrive in chain
+    // order around the corpse.
+    let notes = chain.post_tool("fs_read", true, b"done");
+    let texts: Vec<&str> = notes.iter().map(|n| n.note.as_str()).collect();
+    assert_eq!(texts, vec!["first-post", "third-post"]);
+    assert!(chain.errors().iter().any(|e| e.hook == "dying"
+        && e.point == HookPoint::PostTool
+        && e.kind == ErrorKind::Transport));
+    drop(chain);
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn permission_timeout_and_crash_fail_closed() {
+    let dir = scratch("failclosed");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-hang", &["--pre=hang"]);
+    spawn(&mut supervisor, "h-die", &["--pre=die"]);
+    spawn(&mut supervisor, "h-junk", &["--pre=garbage"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-hang", "gate-hang", HookClass::Permission);
+    stage_hook(&mut registry, "h-die", "gate-die", HookClass::Permission);
+    stage_hook(&mut registry, "h-junk", "gate-junk", HookClass::Permission);
+    let quick = HookConfig {
+        hook_deadline: Duration::from_millis(300),
+    };
+    // Hang: the deadline fires, fail-closed deny + Timeout.
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("gate-hang".to_string(), HookClass::Permission)],
+        quick,
+    )
+    .expect("chain builds");
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Deny { .. } => {}
+        other => panic!("hang denies, got: {other:?}"),
+    }
+    assert!(chain
+        .errors()
+        .iter()
+        .any(|e| e.hook == "gate-hang" && e.kind == ErrorKind::Timeout));
+    drop(chain);
+    // Crash: exit-without-reply denies + Transport, no phantom allow.
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("gate-die".to_string(), HookClass::Permission)],
+        quick,
+    )
+    .expect("chain builds");
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Deny { .. } => {}
+        other => panic!("crash denies, got: {other:?}"),
+    }
+    assert!(chain
+        .errors()
+        .iter()
+        .any(|e| e.hook == "gate-die" && e.kind == ErrorKind::Transport));
+    drop(chain);
+    assert!(!supervisor.is_running(&pid("h-die")));
+    // Malformed: garbage bytes deny + Malformed, no phantom allow.
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("gate-junk".to_string(), HookClass::Permission)],
+        quick,
+    )
+    .expect("chain builds");
+    match chain.pre_tool("fs_read", b"{}") {
+        eve_hooks::PreDecision::Deny { .. } => {}
+        other => panic!("garbage denies, got: {other:?}"),
+    }
+    assert!(chain
+        .errors()
+        .iter()
+        .any(|e| e.hook == "gate-junk" && e.kind == ErrorKind::Malformed));
+    drop(chain);
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn observers_never_block() {
+    let dir = scratch("observe");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-obs", &[]);
+    spawn(&mut supervisor, "h-blackhole", &["--blackhole"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-obs", "watcher", HookClass::Observer);
+    stage_hook(&mut registry, "h-blackhole", "void", HookClass::Observer);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[
+            ("watcher".to_string(), HookClass::Observer),
+            ("void".to_string(), HookClass::Observer),
+        ],
+        config(),
+    )
+    .expect("chain builds");
+    // Dispatch-side post + turn hooks return promptly even though
+    // the blackhole never reads: notify never awaits a reply.
+    chain.post_tool("fs_read", true, b"out");
+    chain.turn(1, "turn-end");
+    drop(chain);
+    // The live observer received BOTH events.
+    assert_eq!(hook_observed(&mut supervisor, &pid("h-obs")), 2);
+    // The blackhole never processes anything — yet dispatch
+    // completed above. A direct call proves it is wedged.
+    let wedged = supervisor.call(
+        &pid("h-blackhole"),
+        "hook/observed",
+        b"{}",
+        Duration::from_millis(300),
+    );
+    assert!(wedged.is_err(), "blackhole never answers");
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn session_runtime_orders_lifecycle_and_reports_task_completion() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-session-adv", &["--session=note:seen"]);
+    spawn(&mut supervisor, "h-session-obs", &[]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-session-adv",
+        "session-advisor",
+        HookClass::Advisory,
+    );
+    stage_hook(
+        &mut registry,
+        "h-session-obs",
+        "session-observer",
+        HookClass::Observer,
+    );
+    let session = SessionId::new("s-session-events").unwrap();
+    let mut runtime = SessionRuntime::new(
+        &mut supervisor,
+        &registry,
+        &[
+            ("session-advisor".to_string(), HookClass::Advisory),
+            ("session-observer".to_string(), HookClass::Observer),
+        ],
+        config(),
+        session,
+        TaskLimits::default(),
+    )
+    .expect("runtime builds");
+
+    assert_eq!(runtime.start().unwrap()[0].note, "seen");
+    runtime.turn_started(1).unwrap();
+    runtime.tool_completed("fs_read", true).unwrap();
+    runtime.turn_completed(1, "turn-end").unwrap();
+    let task_id = runtime
+        .submit_task("index", |_ctx| Ok(b"indexed".to_vec()))
+        .expect("task admitted");
+    let reports = runtime
+        .wait_for_tasks(Duration::from_secs(1))
+        .expect("task completes");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].id, task_id);
+    assert_eq!(reports[0].output, b"indexed");
+    assert_eq!(reports[0].status.as_str(), "succeeded");
+    assert_eq!(runtime.active_tasks(), 0);
+    assert_eq!(runtime.finish("completed").unwrap()[0].note, "seen");
+    drop(runtime);
+
+    assert_eq!(
+        hook_events(&mut supervisor, &pid("h-session-obs")),
+        vec![
+            "session_started",
+            "turn_started",
+            "tool_completed",
+            "turn_completed",
+            "task_completed",
+            "session_finished",
+        ]
+    );
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn session_bound_decorators_project_tool_and_turn_completion() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-auto-session", &[]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-auto-session",
+        "auto-session-observer",
+        HookClass::Observer,
+    );
+    let session = SessionId::new("s-auto-session").unwrap();
+    let chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("auto-session-observer".to_string(), HookClass::Observer)],
+        config(),
+    )
+    .expect("chain builds")
+    .for_session(session.clone());
+    let mut executor = HookExecutor::new(
+        chain,
+        RecordingExecutor {
+            ran: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    executor
+        .execute(&ExecutorCtx::for_tests(), "fs_read", b"{}")
+        .expect("tool executes");
+    drop(executor);
+
+    let chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("auto-session-observer".to_string(), HookClass::Observer)],
+        config(),
+    )
+    .expect("chain rebuilds")
+    .for_session(session);
+    let mut provider = SteeringProvider::new(
+        chain,
+        ScriptedProvider {
+            events: VecDeque::from([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+        },
+    );
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.poll(0), ProviderEvent::RunEnd);
+    drop(provider);
+
+    assert_eq!(
+        hook_events(&mut supervisor, &pid("h-auto-session")),
+        vec!["tool_completed", "turn_completed"]
+    );
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn session_advisory_failures_are_fail_open() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-session-junk", &["--session=garbage"]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-session-junk",
+        "session-junk",
+        HookClass::Advisory,
+    );
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("session-junk".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    let session = SessionId::new("s-session-failure").unwrap();
+    for _ in 0..300 {
+        assert!(chain
+            .session_event(&eve_hooks::SessionEvent::Started {
+                session: session.clone(),
+            })
+            .is_empty());
+    }
+    assert_eq!(chain.errors().len(), MAX_HOOK_ERRORS);
+    assert_eq!(chain.dropped_errors(), 300 - MAX_HOOK_ERRORS as u64);
+    assert!(chain
+        .errors()
+        .iter()
+        .all(|error| error.point == HookPoint::Session && error.kind == ErrorKind::Malformed));
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn turn_steering_repeated_then_stop() {
+    let dir = scratch("steer");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-steer", &["--turn=steer:2:guide"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-steer", "helmsman", HookClass::Advisory);
+    let chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("helmsman".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    let provider = SteeringProvider::new(
+        chain,
+        ScriptedProvider {
+            events: VecDeque::from([
+                ProviderEvent::TextChunk(b"t1".to_vec()),
+                ProviderEvent::TurnEnd,
+                ProviderEvent::TextChunk(b"t2".to_vec()),
+                ProviderEvent::TurnEnd,
+                ProviderEvent::TextChunk(b"t3".to_vec()),
+                ProviderEvent::TurnEnd,
+                ProviderEvent::RunEnd,
+            ]),
+        },
+    );
+    struct NullExecutor;
+    impl ToolExecutor for NullExecutor {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            panic!("no tools in this script, called {name}")
+        }
+    }
+    let session_root = scratch("steer-session");
+    let set_dir = session_root.join("run.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let mut agent_loop = open_loop(
+        &set_dir,
+        "s-hook-steer",
+        ToolCatalog::build(&Registry::new(), vec![]).expect("empty catalog"),
+        NullExecutor,
+        provider,
+        10,
+    );
+    let report = agent_loop.run(0).expect("run completes");
+    // Two steered continues interleave notes, the third boundary
+    // stops the run: Completed (not TurnLimit), 3 turns.
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::Completed));
+    assert_eq!(report.turns_completed, 3);
+    assert_eq!(
+        replay_messages(&set_dir, "s-hook-steer"),
+        vec!["t1", "guide", "t2", "guide", "t3"]
+    );
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn hook_error_log_bounded() {
+    let dir = scratch("errorlog");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-garbage", &["--post=garbage"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-garbage", "junk", HookClass::Advisory);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("junk".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    // 300 instant malformed replies: the log caps, the overflow
+    // counts, growth stays bounded.
+    for _ in 0..300 {
+        assert!(chain.post_tool("fs_read", true, b"out").is_empty());
+    }
+    assert_eq!(chain.errors().len(), MAX_HOOK_ERRORS);
+    assert_eq!(chain.dropped_errors(), 300 - MAX_HOOK_ERRORS as u64);
+    assert!(!chain.take_errors().is_empty());
+    assert!(chain.errors().is_empty());
+    supervisor.shutdown_all();
+}
+
+#[test]
+fn session_task_error_beyond_event_bound_still_projects_completion() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(
+        &mut supervisor,
+        "h-session-err-adv",
+        &["--session=note:seen"],
+    );
+    spawn(&mut supervisor, "h-session-err-obs", &[]);
+    let mut registry = Registry::new();
+    stage_hook(
+        &mut registry,
+        "h-session-err-adv",
+        "err-advisor",
+        HookClass::Advisory,
+    );
+    stage_hook(
+        &mut registry,
+        "h-session-err-obs",
+        "err-observer",
+        HookClass::Observer,
+    );
+    let session = SessionId::new("s-session-large-error").unwrap();
+    let mut runtime = SessionRuntime::new(
+        &mut supervisor,
+        &registry,
+        &[
+            ("err-advisor".to_string(), HookClass::Advisory),
+            ("err-observer".to_string(), HookClass::Observer),
+        ],
+        config(),
+        session,
+        TaskLimits {
+            max_error_bytes: 4096,
+            ..TaskLimits::default()
+        },
+    )
+    .expect("runtime builds");
+
+    runtime.start().unwrap();
+    // 1000 `é` = 2000 bytes: within the manager bound, beyond the 512-byte
+    // session-event bound. Projection must clamp, never drop the event.
+    let big = "é".repeat(1000);
+    runtime
+        .submit_task("boom", move |_ctx| Err(big))
+        .expect("task admitted");
+    let reports = runtime
+        .wait_for_tasks(Duration::from_secs(5))
+        .expect("task completes");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].status.as_str(), "failed");
+    let host_error = reports[0]
+        .error
+        .clone()
+        .expect("host keeps the full manager-bounded head");
+    assert_eq!(host_error.len(), 2000);
+    assert!(
+        runtime.hook_chain().errors().is_empty(),
+        "oversize error must not become a malformed projection"
+    );
+    drop(runtime);
+
+    assert!(
+        hook_events(&mut supervisor, &pid("h-session-err-obs"))
+            .contains(&"task_completed".to_string()),
+        "observer must still see task_completed for the clamped error"
+    );
+    supervisor.shutdown_all();
+}

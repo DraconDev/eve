@@ -1,0 +1,1891 @@
+//! Local plugin installation lifecycle (EVE-33).
+//!
+//! See `docs/design/plugin-install-v0.md`. The installer owns one
+//! `<plugins_dir>`: explicit local-path or pinned git sources are
+//! staged, checksum-verified, and committed with atomic rollback.
+//! Build scripts run only after explicit operator approval; nothing
+//! else in a plugin tree ever executes.
+
+use eve_bash::{run_command, CancelState};
+use eve_core::ids::PluginId;
+use eve_core::lock::{LockError, SessionLock};
+use eve_provider::{parse_json, JVal};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+mod cargo_manifest;
+pub use cargo_manifest::{materialize_cargo_manifest, read_bundle_spec, sha256_hex, BundleSpec};
+
+pub const MANIFEST_NAME: &str = "eve-plugin.json";
+const INTENT_NAME: &str = "install.intent";
+const ENABLED_NAME: &str = "enabled";
+const LOCK_NAME: &str = ".install.lock";
+const STAGING_DIR: &str = ".staging";
+const BACKUP_DIR: &str = ".backup";
+const PINS_DIR: &str = ".pins";
+/// Largest single plugin file accepted (refused before copy).
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Most files one manifest may name.
+pub const MAX_FILES: usize = 1024;
+/// Largest manifest accepted.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// Longest relative file path accepted.
+pub const MAX_PATH_BYTES: usize = 1024;
+/// Build script wall clock (the `eve-bash` default discipline).
+pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cap on a build/remote message kept in diagnostics.
+pub const MAX_HEAD_CHARS: usize = 1024;
+
+/// Installer failure. Every variant names the plugin and the
+/// decisive fact; remote output only as token-cleaned heads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    Io(String),
+    Locked {
+        holder: String,
+    },
+    Conflict {
+        name: String,
+        detail: String,
+    },
+    ChecksumMismatch {
+        name: String,
+        path: String,
+    },
+    Manifest {
+        name: String,
+        reason: String,
+    },
+    UnknownPlugin {
+        name: String,
+    },
+    BuildPending {
+        name: String,
+    },
+    BuildDenied {
+        name: String,
+    },
+    BuildFailed {
+        name: String,
+        head: String,
+    },
+    Git {
+        name: String,
+        head: String,
+    },
+    TooLarge {
+        name: String,
+        path: String,
+    },
+    StagingBusy {
+        name: String,
+    },
+    /// Exact-version pin refused this version.
+    PinViolation {
+        name: String,
+        want: String,
+        got: String,
+    },
+    /// Upgrade target is older than the current install.
+    DowngradeDenied {
+        name: String,
+        current: String,
+        new: String,
+    },
+    /// No retained backup to roll back to.
+    RollbackUnavailable {
+        name: String,
+    },
+    /// Local tarball / archive handling failed.
+    Archive {
+        name: String,
+        reason: String,
+    },
+    /// Local cargo build failed (head is token-cleaned).
+    Cargo {
+        name: String,
+        head: String,
+    },
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstallError::Io(detail) => write!(f, "install I/O: {detail}"),
+            InstallError::Locked { holder } => {
+                write!(f, "install locked by another installer: {holder}")
+            }
+            InstallError::Conflict { name, detail } => {
+                write!(f, "install conflict for {name:?}: {detail}")
+            }
+            InstallError::ChecksumMismatch { name, path } => {
+                write!(f, "install {name:?}: checksum mismatch for {path:?}")
+            }
+            InstallError::Manifest { name, reason } => {
+                write!(f, "install {name:?}: bad manifest: {reason}")
+            }
+            InstallError::UnknownPlugin { name } => {
+                write!(f, "install: unknown plugin {name:?}")
+            }
+            InstallError::BuildPending { name } => {
+                write!(f, "install {name:?}: build script declared but not approved; run approve_build first")
+            }
+            InstallError::BuildDenied { name } => {
+                write!(f, "install {name:?}: build script changed after install; approval voided, re-install then approve")
+            }
+            InstallError::BuildFailed { name, head } => {
+                write!(f, "install {name:?}: build failed: {head}")
+            }
+            InstallError::Git { name, head } => {
+                write!(f, "install {name:?}: git failed: {head}")
+            }
+            InstallError::TooLarge { name, path } => {
+                write!(f, "install {name:?}: {path:?} past {MAX_FILE_BYTES} bytes")
+            }
+            InstallError::StagingBusy { name } => {
+                write!(f, "install {name:?}: stale staging/backup busy; reopen swept it or remove by hand")
+            }
+            InstallError::PinViolation { name, want, got } => {
+                write!(
+                    f,
+                    "install {name:?}: pinned to version {want:?}, got {got:?}"
+                )
+            }
+            InstallError::DowngradeDenied { name, current, new } => {
+                write!(
+                    f,
+                    "upgrade {name:?}: {new:?} is older than installed {current:?}; pass allow_downgrade:true to force"
+                )
+            }
+            InstallError::RollbackUnavailable { name } => {
+                write!(
+                    f,
+                    "rollback {name:?}: no retained backup (upgrade keeps one, install drops it)"
+                )
+            }
+            InstallError::Archive { name, reason } => {
+                write!(f, "install {name:?}: archive: {reason}")
+            }
+            InstallError::Cargo { name, head } => {
+                write!(f, "install {name:?}: cargo failed: {head}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InstallError {}
+
+/// One manifest file entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Declared build step and its approval state on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildSpec {
+    pub script: String,
+    pub script_sha256: String,
+    pub approved: bool,
+    pub ran: bool,
+}
+
+/// Parsed `eve-plugin.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub files: Vec<ManifestFile>,
+    pub build: Option<BuildSpec>,
+    /// Cargo-built plugins: the binary name; `entry` is then
+    /// `bin/<name>` (built, never listed). `None` for file plugins.
+    pub cargo_binary: Option<String>,
+}
+
+/// What `install_*` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed {
+        version: String,
+    },
+    Replaced {
+        old_version: String,
+        version: String,
+    },
+    AlreadyCurrent {
+        version: String,
+    },
+}
+
+/// What `upgrade_*` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeOutcome {
+    Upgraded {
+        old_version: String,
+        version: String,
+    },
+    AlreadyCurrent {
+        version: String,
+    },
+}
+
+/// What `rollback` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    RolledBack { version: String },
+}
+
+/// Knobs for `upgrade_*`. Downgrades are refused by default;
+/// `fail_after_files` is the same test-only interruption hook as
+/// `InstallOpts` (crash rehearsal mid-upgrade).
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeOpts {
+    pub allow_downgrade: bool,
+    pub fail_after_files: Option<usize>,
+}
+
+/// What `remove` did. Absent plugins remove idempotently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    Removed,
+    Absent,
+}
+
+/// What `enable` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnableOutcome {
+    Enabled,
+    Already,
+}
+
+/// What `disable` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisableOutcome {
+    Disabled,
+    Already,
+}
+
+/// What `open` swept after a crash.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryReport {
+    pub discarded_staging: Vec<String>,
+    pub restored_from_backup: Vec<String>,
+    pub dropped_backup: Vec<String>,
+}
+
+/// Read-only view for hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStatus {
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub build_pending: bool,
+}
+
+/// Knobs for `install_*`. `fail_after_files` is a test-only hook
+/// (interrupted-install rehearsal): after copying that many files
+/// the install aborts with `Io`, leaving intent-marked staging
+/// for the next `open` to sweep.
+#[derive(Debug, Clone, Default)]
+pub struct InstallOpts {
+    pub replace: bool,
+    pub fail_after_files: Option<usize>,
+}
+
+/// Token-cleaned head of remote output (the `eve-bash` pattern).
+fn head_line(message: &str) -> String {
+    let mut head = String::new();
+    for line in message.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !head.is_empty() {
+            head.push_str(" | ");
+        }
+        for ch in trimmed.chars() {
+            if ch.is_control() {
+                head.push(' ');
+            } else if ch == '"' {
+                head.push('\'');
+            } else {
+                head.push(ch);
+            }
+        }
+        if head.chars().count() >= MAX_HEAD_CHARS {
+            break;
+        }
+    }
+    let capped: String = head.chars().take(MAX_HEAD_CHARS).collect();
+    capped
+}
+
+/// SHA-256 hex of a file, streamed (never whole-file in memory).
+fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hex_bytes(&hasher.finalize()))
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Lexical relative-path gate: `Normal` segments only, no `..`,
+/// no absolute, bounded length. (Scoping, not sandboxing: the
+/// source dir itself is operator-trusted; this keeps staged trees
+/// well-formed.)
+fn clean_relpath(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_PATH_BYTES {
+        return None;
+    }
+    // Lexical pre-check: `Path::components` silently drops interior
+    // `.` segments ("a/./b" yields [a, b]), so reject them here.
+    // Empty segments catch "//", leading/trailing "/", and the
+    // degenerate cases components() would otherwise normalize.
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(path) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn parse_manifest(name: &str, bytes: &[u8]) -> Result<Manifest, InstallError> {
+    parse_manifest_inner(name, bytes, true)
+}
+
+/// Reads and validates `eve-plugin.json` bytes without a claimed
+/// name: the name comes from the manifest itself (packaging and
+/// inspection flows have nothing to match against yet).
+pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, InstallError> {
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(InstallError::Manifest {
+            name: "<unknown>".to_string(),
+            reason: "manifest past 64 KiB".to_string(),
+        });
+    }
+    let value = parse_json(bytes).map_err(|error| InstallError::Manifest {
+        name: "<unknown>".to_string(),
+        reason: format!("not JSON: {error}"),
+    })?;
+    let name = value
+        .get("name")
+        .and_then(JVal::as_str)
+        .unwrap_or("<unknown>");
+    parse_manifest_inner(name, bytes, !cargo_built_entry(&value))
+}
+
+/// True when a manifest value declares a cargo-built entry
+/// (`"cargo": {"binary"}` with `"entry": "bin/<binary>"`, built and
+/// never listed in sources). Installed cargo trees list the built
+/// artifact and satisfy either branch.
+fn cargo_built_entry(value: &JVal) -> bool {
+    value
+        .get("cargo")
+        .and_then(|cargo| cargo.get("binary"))
+        .and_then(JVal::as_str)
+        .is_some_and(|binary| {
+            !binary.is_empty()
+                && value
+                    .get("entry")
+                    .and_then(JVal::as_str)
+                    .is_some_and(|entry| entry == format!("bin/{binary}"))
+        })
+}
+
+/// Shared parser. The cargo workflow parses with
+/// `require_entry: false` (the built binary does not exist yet)
+/// and appends the built artifact before staging.
+fn parse_manifest_inner(
+    name: &str,
+    bytes: &[u8],
+    require_entry: bool,
+) -> Result<Manifest, InstallError> {
+    let bad = |reason: &str| InstallError::Manifest {
+        name: name.to_string(),
+        reason: reason.to_string(),
+    };
+    let value = parse_json(bytes).map_err(|e| bad(&format!("not JSON: {e}")))?;
+    let get_str = |key: &str| value.get(key).and_then(JVal::as_str).unwrap_or("");
+    let raw_name = get_str("name");
+    if raw_name.is_empty() {
+        return Err(bad("missing \"name\""));
+    }
+    PluginId::new(raw_name).map_err(|e| bad(&format!("bad name: {e}")))?;
+    let version = get_str("version");
+    if version.is_empty() {
+        return Err(bad("missing \"version\""));
+    }
+    // Manifest schema label: absent means v0 (every existing
+    // manifest); `1` opts into the explicit v1 label with the same
+    // shape. Anything else is refused, never guessed
+    // (see `docs/design/compat-matrix-v0.md`).
+    match value.get("manifest_version") {
+        None | Some(JVal::Null) => {}
+        Some(JVal::Int(1)) => {}
+        _ => return Err(bad("unsupported manifest_version")),
+    }
+    let entry = get_str("entry");
+    let Some(entry_clean) = clean_relpath(entry) else {
+        return Err(bad("bad \"entry\" path"));
+    };
+    let files_value = value.get("files").ok_or_else(|| bad("missing \"files\""))?;
+    let JVal::Arr(items) = files_value else {
+        return Err(bad("\"files\" is not an array"));
+    };
+    if items.is_empty() || items.len() > MAX_FILES {
+        return Err(bad("\"files\" length out of 1..=1024"));
+    }
+    let mut files = Vec::with_capacity(items.len());
+    for item in items {
+        let path = item.get("path").and_then(JVal::as_str).unwrap_or("");
+        let Some(clean) = clean_relpath(path) else {
+            return Err(bad("bad file path"));
+        };
+        let hash = item.get("sha256").and_then(JVal::as_str).unwrap_or("");
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("file sha256 is not 64 hex"));
+        }
+        if files.iter().any(|f: &ManifestFile| f.path == clean) {
+            return Err(bad("duplicate file path"));
+        }
+        files.push(ManifestFile {
+            path: clean,
+            sha256: hash.to_ascii_lowercase(),
+        });
+    }
+    if require_entry && !files.iter().any(|f| f.path == entry_clean) {
+        return Err(bad("\"entry\" is not in \"files\""));
+    }
+    // Cargo-built plugins carry `"cargo": {"binary": "<name>"}`.
+    // Absent means a file plugin. Only the single-file shape is
+    // enforced here: installed cargo manifests legitimately list
+    // the built entry (staging copies and re-hashes it), so the
+    // "built, never listed" source-side rule stays in `build_cargo`
+    // and the bridge, not in this shared reader.
+    let cargo_binary = match value.get("cargo") {
+        None | Some(JVal::Null) => None,
+        Some(spec) => {
+            let binary = spec.get("binary").and_then(JVal::as_str).unwrap_or("");
+            if binary.is_empty() || binary.contains('/') || clean_relpath(binary).is_none() {
+                return Err(bad("\"cargo.binary\" must name a single file"));
+            }
+            Some(binary.to_string())
+        }
+    };
+    let build = match value.get("build") {
+        None | Some(JVal::Null) => None,
+        Some(spec) => {
+            let script = spec.get("script").and_then(JVal::as_str).unwrap_or("");
+            if script.is_empty() || script.len() > 8192 {
+                return Err(bad("bad build.script"));
+            }
+            // Install-time truth: a stored hash (written by a
+            // previous install) wins over recomputation, so
+            // post-install script edits void approval instead of
+            // silently re-baselining it. Fresh source manifests
+            // carry no stored hash — the source itself is
+            // operator-trusted — and get a computed one.
+            let stored = spec
+                .get("script_sha256")
+                .and_then(JVal::as_str)
+                .unwrap_or("");
+            let script_sha256 =
+                if stored.len() == 64 && stored.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    stored.to_ascii_lowercase()
+                } else {
+                    let mut hasher = Sha256::new();
+                    hasher.update(script.as_bytes());
+                    hex_bytes(&hasher.finalize())
+                };
+            let approved = matches!(spec.get("approved"), Some(JVal::Bool(true)));
+            let ran = matches!(spec.get("ran"), Some(JVal::Bool(true)));
+            Some(BuildSpec {
+                script: script.to_string(),
+                script_sha256,
+                approved,
+                ran,
+            })
+        }
+    };
+    Ok(Manifest {
+        name: raw_name.to_string(),
+        version: version.to_string(),
+        entry: entry_clean,
+        files,
+        build,
+        cargo_binary,
+    })
+}
+
+/// Strict `X.Y.Z` integer triple for upgrade ordering.
+/// Free-form versions are unorderable (a `Manifest` refusal),
+/// never guessed.
+fn parse_triple(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([major, minor, patch])
+}
+
+/// Recursive directory copy for the cargo scratch tree, skipping
+/// any `target/` dir (stale build outputs never enter staging).
+fn copy_dir(source: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    fs::create_dir_all(dest)?;
+    let mut entries: Vec<_> = fs::read_dir(source)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let file_name = path.file_name().expect("dir entry has a name");
+        if path.is_dir() {
+            if file_name == "target" {
+                continue;
+            }
+            copy_dir(&path, &dest.join(file_name))?;
+        } else {
+            fs::copy(&path, dest.join(file_name))?;
+        }
+    }
+    Ok(())
+}
+/// The installer owns one `<plugins_dir>`. Single-threaded
+/// (`&mut self` on mutation); cross-process exclusion is the
+/// install lock, held only across stage+verify+commit.
+#[derive(Debug)]
+pub struct Installer {
+    dir: PathBuf,
+}
+
+impl Installer {
+    /// Open (creating) the plugin dir and sweep crash leftovers:
+    /// intent-marked staging is discarded, uncommitted backups
+    /// are restored, committed-but-unswept backups are dropped.
+    /// Every sweep is reported, never silent.
+    pub fn open(dir: &Path) -> Result<(Self, RecoveryReport), InstallError> {
+        let io = |e: std::io::Error| InstallError::Io(e.to_string());
+        fs::create_dir_all(dir).map_err(io)?;
+        fs::create_dir_all(dir.join(STAGING_DIR)).map_err(io)?;
+        fs::create_dir_all(dir.join(BACKUP_DIR)).map_err(io)?;
+        let mut report = RecoveryReport::default();
+        // Staging: the lock is free (we hold no lock yet and any
+        // crashed owner is gone), so every intent dir is dead.
+        // Fetch scratch (`.gitfetch-*`, no intent) from a crashed
+        // `install_git` is dead for the same reason: sweep it too.
+        let staging = dir.join(STAGING_DIR);
+        let mut staged: Vec<_> = fs::read_dir(&staging)
+            .map_err(io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        staged.sort();
+        for path in staged {
+            let tag = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if path.join(INTENT_NAME).is_file() || tag.starts_with(".gitfetch-") {
+                fs::remove_dir_all(&path).map_err(io)?;
+                report.discarded_staging.push(tag);
+            }
+        }
+        // Backups: valid current manifest means commit finished
+        // (drop the backup); otherwise restore the backup.
+        let backup = dir.join(BACKUP_DIR);
+        let mut backups: Vec<_> = fs::read_dir(&backup)
+            .map_err(io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        backups.sort();
+        for path in backups {
+            let Some(tag) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let current_manifest = dir.join(&tag).join(MANIFEST_NAME);
+            let current_valid = fs::read(&current_manifest)
+                .ok()
+                .and_then(|bytes| parse_manifest(&tag, &bytes).ok())
+                .is_some();
+            if current_valid {
+                fs::remove_dir_all(&path).map_err(io)?;
+                report.dropped_backup.push(tag);
+            } else {
+                if dir.join(&tag).exists() {
+                    fs::remove_dir_all(dir.join(&tag)).map_err(io)?;
+                }
+                fs::rename(&path, dir.join(&tag)).map_err(io)?;
+                sync_dir(dir);
+                report.restored_from_backup.push(tag);
+            }
+        }
+        Ok((Installer { dir: dir.into() }, report))
+    }
+
+    fn io(&self, what: &str, e: std::io::Error) -> InstallError {
+        InstallError::Io(format!("{}: {e}", what))
+    }
+
+    fn lock(&self) -> Result<SessionLock, InstallError> {
+        match SessionLock::acquire(self.dir.join(LOCK_NAME)) {
+            Ok(lock) => Ok(lock),
+            Err(LockError::Held(owner)) => Err(InstallError::Locked {
+                holder: match owner {
+                    Some(o) => format!("pid {} (boot {})", o.pid, o.boot_id),
+                    None => "unknown holder".to_string(),
+                },
+            }),
+            Err(e) => Err(InstallError::Io(format!("lock: {e}"))),
+        }
+    }
+
+    fn installed_manifest(&self, name: &str) -> Option<Manifest> {
+        fs::read(self.dir.join(name).join(MANIFEST_NAME))
+            .ok()
+            .and_then(|bytes| parse_manifest(name, &bytes).ok())
+    }
+
+    fn enabled_set(&self) -> BTreeSet<String> {
+        fs::read_to_string(self.dir.join(ENABLED_NAME))
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn write_enabled(&self, set: &BTreeSet<String>) -> Result<(), InstallError> {
+        let mut body = String::new();
+        for name in set {
+            body.push_str(name);
+            body.push('\n');
+        }
+        let tmp = self.dir.join(format!("{ENABLED_NAME}.tmp"));
+        fs::write(&tmp, body.as_bytes()).map_err(|e| self.io("write enabled tmp", e))?;
+        File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| self.io("fsync enabled tmp", e))?;
+        fs::rename(&tmp, self.dir.join(ENABLED_NAME)).map_err(|e| self.io("commit enabled", e))?;
+        sync_dir(&self.dir);
+        Ok(())
+    }
+
+    /// Install from an absolute existing source dir holding
+    /// `eve-plugin.json` plus the manifest files.
+    pub fn install_local(
+        &mut self,
+        name: &str,
+        source_dir: &Path,
+        opts: &InstallOpts,
+    ) -> Result<InstallOutcome, InstallError> {
+        let manifest = self.read_source_manifest(name, source_dir)?;
+        self.install_parsed(name, &manifest, source_dir, opts, false)
+    }
+
+    /// Install from a git remote pinned to an exact commit. The git
+    /// binary must be absolute (the `eve-git` rule); tests pass a
+    /// local path remote (real deployments pass the operator-named
+    /// URL — always explicitly requested, never discovered).
+    pub fn install_git(
+        &mut self,
+        name: &str,
+        remote: &str,
+        commit: &str,
+        git_binary: &Path,
+        opts: &InstallOpts,
+    ) -> Result<InstallOutcome, InstallError> {
+        if !git_binary.is_absolute() {
+            return Err(InstallError::Git {
+                name: name.to_string(),
+                head: "git binary must be an absolute path".to_string(),
+            });
+        }
+        let pinned = commit.trim().to_ascii_lowercase();
+        let full_hash = (pinned.len() == 40 || pinned.len() == 64)
+            && pinned.bytes().all(|b| b.is_ascii_hexdigit());
+        if !full_hash {
+            return Err(InstallError::Git {
+                name: name.to_string(),
+                head: "commit must be a full 40/64-hex object name, never a branch or tag"
+                    .to_string(),
+            });
+        }
+        if remote.is_empty() {
+            return Err(InstallError::Git {
+                name: name.to_string(),
+                head: "remote must not be empty".to_string(),
+            });
+        }
+        // Fetch outside the install lock (network can wait);
+        // locking starts at staging. A scratch clone dir beside
+        // staging keeps failures out of the sweep sets.
+        let scratch = self.dir.join(format!(
+            "{STAGING_DIR}/.gitfetch-{name}.{}",
+            std::process::id()
+        ));
+        if scratch.exists() {
+            fs::remove_dir_all(&scratch).map_err(|e| self.io("clear fetch scratch", e))?;
+        }
+        let run = |args: &[&str], cwd: Option<&Path>| -> Result<Vec<u8>, InstallError> {
+            let mut cmd = Command::new(git_binary);
+            cmd.args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            let output = cmd.output().map_err(|e| InstallError::Git {
+                name: name.to_string(),
+                head: format!("spawn failed: {e}"),
+            })?;
+            if !output.status.success() {
+                let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
+                detail.push_str(&String::from_utf8_lossy(&output.stdout));
+                return Err(InstallError::Git {
+                    name: name.to_string(),
+                    head: head_line(&detail),
+                });
+            }
+            Ok(output.stdout)
+        };
+        run(
+            &[
+                "clone",
+                "--no-checkout",
+                "--",
+                remote,
+                &scratch.to_string_lossy(),
+            ],
+            None,
+        )?;
+        let checkout = run(
+            &[
+                "-C",
+                &scratch.to_string_lossy(),
+                "checkout",
+                "--detach",
+                &pinned,
+            ],
+            None,
+        );
+        if checkout.is_err() {
+            fs::remove_dir_all(&scratch).ok();
+        }
+        checkout?;
+        let head = run(
+            &["-C", &scratch.to_string_lossy(), "rev-parse", "HEAD"],
+            None,
+        )?;
+        let head = String::from_utf8_lossy(&head).trim().to_ascii_lowercase();
+        if head != pinned && !(pinned.len() == 40 && head.starts_with(&pinned)) {
+            fs::remove_dir_all(&scratch).ok();
+            return Err(InstallError::Git {
+                name: name.to_string(),
+                head: format!("checkout landed on {head:?}, wanted {pinned:?}"),
+            });
+        }
+        // `checkout <full-hash>` always lands exactly; the prefix
+        // arm above is belt-and-braces for short-hash servers.
+        let manifest_bytes = fs::read(scratch.join(MANIFEST_NAME)).map_err(|e| {
+            let _ = fs::remove_dir_all(&scratch);
+            InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("no manifest at pinned commit: {e}"),
+            }
+        })?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            let _ = fs::remove_dir_all(&scratch);
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "manifest past 64 KiB".to_string(),
+            });
+        }
+        let manifest = parse_manifest(name, &manifest_bytes)?;
+        if manifest.name != name {
+            let _ = fs::remove_dir_all(&scratch);
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("manifest names {:?}, requested {name:?}", manifest.name),
+            });
+        }
+        // Stage from the checkout; `.git` never enters the install
+        // (only manifest-named files are copied).
+        let outcome = self.install_parsed(name, &manifest, &scratch, opts, false);
+        fs::remove_dir_all(&scratch).ok();
+        outcome
+    }
+
+    /// Read + validate a source-dir manifest (shared by the local
+    /// and prebuilt flows; both operate on absolute local dirs).
+    fn read_source_manifest(
+        &self,
+        name: &str,
+        source_dir: &Path,
+    ) -> Result<Manifest, InstallError> {
+        if !source_dir.is_absolute() {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "source dir must be an absolute path".to_string(),
+            });
+        }
+        let manifest_bytes =
+            fs::read(source_dir.join(MANIFEST_NAME)).map_err(|e| InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("cannot read manifest: {e}"),
+            })?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "manifest past 64 KiB".to_string(),
+            });
+        }
+        let manifest = match parse_json(&manifest_bytes) {
+            Ok(value) if cargo_built_entry(&value) => {
+                parse_manifest_inner(name, &manifest_bytes, false)
+            }
+            _ => parse_manifest(name, &manifest_bytes),
+        }?;
+        if manifest.name != name {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("manifest names {:?}, requested {name:?}", manifest.name),
+            });
+        }
+        Ok(manifest)
+    }
+
+    /// Pin an exact `X.Y.Z` version for a plugin: installs and
+    /// upgrades to any other version fail with `PinViolation`.
+    /// Pins live in `.pins/<name>` (dot-dir, invisible to `list`).
+    pub fn pin(&mut self, name: &str, version: &str) -> Result<(), InstallError> {
+        PluginId::new(name).map_err(|e| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("bad name: {e}"),
+        })?;
+        if parse_triple(version).is_none() {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("pin version {version:?} is not X.Y.Z"),
+            });
+        }
+        let pins = self.dir.join(PINS_DIR);
+        fs::create_dir_all(&pins).map_err(|e| self.io("create pins", e))?;
+        fs::write(pins.join(name), format!("{version}\n")).map_err(|e| self.io("write pin", e))?;
+        sync_dir(&pins);
+        Ok(())
+    }
+
+    /// Remove a version pin. Idempotent.
+    pub fn unpin(&mut self, name: &str) -> Result<(), InstallError> {
+        PluginId::new(name).map_err(|e| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("bad name: {e}"),
+        })?;
+        let path = self.dir.join(PINS_DIR).join(name);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| self.io("remove pin", e))?;
+            sync_dir(&self.dir.join(PINS_DIR));
+        }
+        Ok(())
+    }
+
+    /// Pin gate: every install and upgrade funnels through
+    /// `install_parsed`, so one check covers all flows.
+    fn check_pin(&self, name: &str, version: &str) -> Result<(), InstallError> {
+        let path = self.dir.join(PINS_DIR).join(name);
+        let pinned = match fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(self.io("read pin", e)),
+        };
+        let want = pinned.trim();
+        if !want.is_empty() && want != version {
+            return Err(InstallError::PinViolation {
+                name: name.to_string(),
+                want: want.to_string(),
+                got: version.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Upgrade ordering gate: installed version must exist and the
+    /// new `X.Y.Z` triple must move forward (or sideways with
+    /// explicit `allow_downgrade`). Returns the current version.
+    fn upgrade_gate(
+        &self,
+        name: &str,
+        manifest: &Manifest,
+        allow_downgrade: bool,
+    ) -> Result<String, InstallError> {
+        let current = self
+            .installed_manifest(name)
+            .ok_or_else(|| InstallError::UnknownPlugin {
+                name: name.to_string(),
+            })?;
+        let bad_version = |version: &str| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("version {version:?} is not X.Y.Z"),
+        };
+        let old_top =
+            parse_triple(&current.version).ok_or_else(|| bad_version(&current.version))?;
+        let new_top =
+            parse_triple(&manifest.version).ok_or_else(|| bad_version(&manifest.version))?;
+        if new_top < old_top && !allow_downgrade {
+            return Err(InstallError::DowngradeDenied {
+                name: name.to_string(),
+                current: current.version.clone(),
+                new: manifest.version.clone(),
+            });
+        }
+        Ok(current.version)
+    }
+
+    fn map_upgraded(old_version: String, outcome: InstallOutcome) -> UpgradeOutcome {
+        match outcome {
+            InstallOutcome::Installed { version } | InstallOutcome::Replaced { version, .. } => {
+                UpgradeOutcome::Upgraded {
+                    old_version,
+                    version,
+                }
+            }
+            InstallOutcome::AlreadyCurrent { version } => {
+                UpgradeOutcome::AlreadyCurrent { version }
+            }
+        }
+    }
+
+    /// Upgrade from an absolute source dir. Versions must move
+    /// forward; the previous tree is retained for `rollback`.
+    pub fn upgrade_local(
+        &mut self,
+        name: &str,
+        source_dir: &Path,
+        opts: &UpgradeOpts,
+    ) -> Result<UpgradeOutcome, InstallError> {
+        let manifest = self.read_source_manifest(name, source_dir)?;
+        let old = self.upgrade_gate(name, &manifest, opts.allow_downgrade)?;
+        let inner = InstallOpts {
+            replace: true,
+            fail_after_files: opts.fail_after_files,
+        };
+        self.install_parsed(name, &manifest, source_dir, &inner, true)
+            .map(|outcome| Self::map_upgraded(old, outcome))
+    }
+
+    /// Run an operator-supplied absolute `tar` binary (the
+    /// `install_git` rule: absolute binary, never PATH-resolved).
+    fn run_tar(
+        &self,
+        name: &str,
+        tar_binary: &Path,
+        args: &[&str],
+    ) -> Result<Vec<u8>, InstallError> {
+        let mut cmd = Command::new(tar_binary);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = cmd.output().map_err(|e| InstallError::Archive {
+            name: name.to_string(),
+            reason: format!("tar spawn failed: {e}"),
+        })?;
+        if !output.status.success() {
+            let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
+            detail.push_str(&String::from_utf8_lossy(&output.stdout));
+            return Err(InstallError::Archive {
+                name: name.to_string(),
+                reason: format!("tar failed: {}", head_line(&detail)),
+            });
+        }
+        Ok(output.stdout)
+    }
+
+    /// Verify a local prebuilt tarball and extract it to scratch:
+    /// tarball hash first, entry paths gated before extraction,
+    /// only manifest-named files staged later. Linux-only
+    /// (GNU tar); other platforms stay explicit per EVE-43.
+    fn extract_prebuilt(
+        &self,
+        name: &str,
+        tarball: &Path,
+        expected_sha256: &str,
+        tar_binary: &Path,
+    ) -> Result<PathBuf, InstallError> {
+        if !tar_binary.is_absolute() {
+            return Err(InstallError::Archive {
+                name: name.to_string(),
+                reason: "tar binary must be an absolute path".to_string(),
+            });
+        }
+        let actual = sha256_file(tarball).map_err(|e| InstallError::Archive {
+            name: name.to_string(),
+            reason: format!("cannot read tarball: {e}"),
+        })?;
+        if actual != expected_sha256.to_ascii_lowercase() {
+            return Err(InstallError::ChecksumMismatch {
+                name: name.to_string(),
+                path: tarball.to_string_lossy().into_owned(),
+            });
+        }
+        // List first: every entry must pass the relative-path
+        // gate before anything is extracted.
+        let tarball_str = tarball.to_string_lossy();
+        let listing = self.run_tar(name, tar_binary, &["-tzf", &tarball_str])?;
+        let listing = String::from_utf8_lossy(&listing);
+        for line in listing.lines() {
+            let trimmed = line.trim_end_matches('/');
+            let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            if stripped.is_empty() || stripped == "." {
+                continue;
+            }
+            if line.starts_with('/') || clean_relpath(stripped).is_none() {
+                return Err(InstallError::Archive {
+                    name: name.to_string(),
+                    reason: format!("tarball entry escapes: {line:?}"),
+                });
+            }
+        }
+        let scratch = self.dir.join(format!(
+            "{STAGING_DIR}/.preextract-{name}.{}",
+            std::process::id()
+        ));
+        if scratch.exists() {
+            fs::remove_dir_all(&scratch).map_err(|e| self.io("clear prebuilt scratch", e))?;
+        }
+        fs::create_dir(&scratch).map_err(|e| self.io("create prebuilt scratch", e))?;
+        let scratch_str = scratch.to_string_lossy();
+        if let Err(error) = self.run_tar(
+            name,
+            tar_binary,
+            &["-xzf", &tarball_str, "-C", &scratch_str],
+        ) {
+            fs::remove_dir_all(&scratch).ok();
+            return Err(error);
+        }
+        Ok(scratch)
+    }
+
+    /// Install from a local `.tar.gz` prebuilt holding
+    /// `eve-plugin.json` plus files, hash-gated by
+    /// `expected_sha256` (hex of the tarball itself).
+    pub fn install_prebuilt(
+        &mut self,
+        name: &str,
+        tarball: &Path,
+        expected_sha256: &str,
+        tar_binary: &Path,
+        opts: &InstallOpts,
+    ) -> Result<InstallOutcome, InstallError> {
+        let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
+        let manifest = self
+            .read_source_manifest(name, &scratch)
+            .and_then(|mut manifest| {
+                self.admit_built_entry(name, &mut manifest, &scratch)?;
+                Ok(manifest)
+            });
+        let outcome = match manifest {
+            Ok(manifest) => self.install_parsed(name, &manifest, &scratch, opts, false),
+            Err(error) => Err(error),
+        };
+        fs::remove_dir_all(&scratch).ok();
+        outcome
+    }
+
+    /// Admits a prebuilt cargo entry: the bundle carries the built
+    /// `bin/<binary>` (hashes recorded now, exactly like a local
+    /// cargo build), so the installed tree lists it like any other
+    /// installed cargo plugin.
+    fn admit_built_entry(
+        &self,
+        name: &str,
+        manifest: &mut Manifest,
+        scratch: &Path,
+    ) -> Result<(), InstallError> {
+        let Some(binary) = manifest.cargo_binary.clone() else {
+            return Ok(());
+        };
+        let entry_path = format!("bin/{binary}");
+        if manifest.entry != entry_path {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "\"entry\" must be \"bin/<cargo.binary>\"".to_string(),
+            });
+        }
+        let staged = scratch.join(&entry_path);
+        let meta = fs::symlink_metadata(&staged).map_err(|error| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("bundle is missing built entry {entry_path:?}: {error}"),
+        })?;
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("built entry {entry_path:?} is not a regular file"),
+            });
+        }
+        let hash = sha256_file(&staged).map_err(|error| self.io("hash built entry", error))?;
+        manifest.files.push(ManifestFile {
+            path: entry_path,
+            sha256: hash,
+        });
+        Ok(())
+    }
+
+    /// Upgrade from a local prebuilt tarball. Same ordering and
+    /// pin gates as `upgrade_local`; the previous tree is retained
+    /// for `rollback`.
+    pub fn upgrade_prebuilt(
+        &mut self,
+        name: &str,
+        tarball: &Path,
+        expected_sha256: &str,
+        tar_binary: &Path,
+        opts: &UpgradeOpts,
+    ) -> Result<UpgradeOutcome, InstallError> {
+        let scratch = self.extract_prebuilt(name, tarball, expected_sha256, tar_binary)?;
+        let manifest = self
+            .read_source_manifest(name, &scratch)
+            .and_then(|mut manifest| {
+                self.admit_built_entry(name, &mut manifest, &scratch)?;
+                Ok(manifest)
+            });
+        let outcome = match manifest {
+            Ok(manifest) => {
+                let old = self.upgrade_gate(name, &manifest, opts.allow_downgrade)?;
+                let inner = InstallOpts {
+                    replace: true,
+                    fail_after_files: opts.fail_after_files,
+                };
+                self.install_parsed(name, &manifest, &scratch, &inner, true)
+                    .map(|outcome| Self::map_upgraded(old, outcome))
+            }
+            Err(error) => Err(error),
+        };
+        fs::remove_dir_all(&scratch).ok();
+        outcome
+    }
+
+    /// Build a local cargo project in scratch and stage the built
+    /// binary at the manifest `entry`: the project manifest
+    /// carries `"cargo": {"binary": "<name>"}`, `entry` is
+    /// `bin/<name>` (built, never listed), and only that plus the
+    /// source files enter the install. The exact build command is
+    /// recorded approved+ran — the explicit `install_cargo` call
+    /// is the lifecycle approval — so `enable` works immediately.
+    /// Builds run `--offline` (plus `--locked` with a lockfile):
+    /// never the network.
+    fn build_cargo(
+        &self,
+        name: &str,
+        project_dir: &Path,
+        cargo_binary: &Path,
+    ) -> Result<(Manifest, PathBuf), InstallError> {
+        if !cargo_binary.is_absolute() {
+            return Err(InstallError::Cargo {
+                name: name.to_string(),
+                head: "cargo binary must be an absolute path".to_string(),
+            });
+        }
+        if !project_dir.is_absolute() {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "project dir must be an absolute path".to_string(),
+            });
+        }
+        let manifest_bytes =
+            fs::read(project_dir.join(MANIFEST_NAME)).map_err(|e| InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("cannot read manifest: {e}"),
+            })?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "manifest past 64 KiB".to_string(),
+            });
+        }
+        // The built binary does not exist yet, so the entry check
+        // waits until after the build.
+        let mut manifest = parse_manifest_inner(name, &manifest_bytes, false)?;
+        if manifest.name != name {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("manifest names {:?}, requested {name:?}", manifest.name),
+            });
+        }
+        let value = parse_json(&manifest_bytes).map_err(|e| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("not JSON: {e}"),
+        })?;
+        let cargo_bin = value
+            .get("cargo")
+            .and_then(|c| c.get("binary"))
+            .and_then(JVal::as_str)
+            .unwrap_or("");
+        if cargo_bin.is_empty() || cargo_bin.contains('/') || clean_relpath(cargo_bin).is_none() {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "\"cargo.binary\" must name a single file".to_string(),
+            });
+        }
+        if manifest.entry != format!("bin/{cargo_bin}") {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("cargo entry must be \"bin/{cargo_bin}\" (built, never listed)"),
+            });
+        }
+        if manifest.files.iter().any(|f| f.path == manifest.entry) {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "cargo entry must be built, not listed".to_string(),
+            });
+        }
+        // Scratch copy keeps the source pristine; stale `target/`
+        // never enters.
+        let scratch = self.dir.join(format!(
+            "{STAGING_DIR}/.cargobuild-{name}.{}",
+            std::process::id()
+        ));
+        if scratch.exists() {
+            fs::remove_dir_all(&scratch).map_err(|e| self.io("clear cargo scratch", e))?;
+        }
+        copy_dir(project_dir, &scratch).map_err(|e| self.io("copy cargo project", e))?;
+        let cleanup = |s: &Path| {
+            fs::remove_dir_all(s).ok();
+        };
+        // Build outside the install lock (compilers can wait);
+        // locking starts at staging.
+        let mut args = vec!["build", "--offline"];
+        let locked = scratch.join("Cargo.lock").is_file();
+        if locked {
+            args.push("--locked");
+        }
+        let output = Command::new(cargo_binary)
+            .args(&args)
+            .current_dir(&scratch)
+            .env("CARGO_NET_OFFLINE", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| InstallError::Cargo {
+                name: name.to_string(),
+                head: format!("cargo spawn failed: {e}"),
+            })?;
+        if !output.status.success() {
+            let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
+            detail.push_str(&String::from_utf8_lossy(&output.stdout));
+            cleanup(&scratch);
+            return Err(InstallError::Cargo {
+                name: name.to_string(),
+                head: head_line(&detail),
+            });
+        }
+        let built = scratch.join("target/debug").join(cargo_bin);
+        let bytes = fs::read(&built).map_err(|e| {
+            cleanup(&scratch);
+            InstallError::Cargo {
+                name: name.to_string(),
+                head: format!("built binary missing: {e}"),
+            }
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let hash = hex_bytes(&hasher.finalize());
+        let dest = scratch.join(&manifest.entry);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                cleanup(&scratch);
+                self.io("create staged bin parents", e)
+            })?;
+        }
+        if let Err(e) = fs::write(&dest, &bytes) {
+            cleanup(&scratch);
+            return Err(self.io("stage built binary", e));
+        }
+        // `write` creates 0666&~umask: restore the built
+        // executable bit so the staged entry runs.
+        let perms = fs::metadata(&built).map_err(|e| {
+            cleanup(&scratch);
+            self.io("stat built binary", e)
+        })?;
+        if let Err(e) = fs::set_permissions(&dest, perms.permissions()) {
+            cleanup(&scratch);
+            return Err(self.io("chmod staged binary", e));
+        }
+        manifest.files.push(ManifestFile {
+            path: manifest.entry.clone(),
+            sha256: hash,
+        });
+        let script = if locked {
+            "cargo build --offline --locked"
+        } else {
+            "cargo build --offline"
+        };
+        let mut script_hasher = Sha256::new();
+        script_hasher.update(script.as_bytes());
+        manifest.build = Some(BuildSpec {
+            script: script.to_string(),
+            script_sha256: hex_bytes(&script_hasher.finalize()),
+            approved: true,
+            ran: true,
+        });
+        Ok((manifest, scratch))
+    }
+
+    /// Install from a local cargo project (see `build_cargo`).
+    pub fn install_cargo(
+        &mut self,
+        name: &str,
+        project_dir: &Path,
+        cargo_binary: &Path,
+        opts: &InstallOpts,
+    ) -> Result<InstallOutcome, InstallError> {
+        let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
+        let outcome = self.install_parsed(name, &manifest, &scratch, opts, false);
+        fs::remove_dir_all(&scratch).ok();
+        outcome
+    }
+
+    /// Upgrade from a local cargo project. Same ordering and pin
+    /// gates as `upgrade_local`; the previous tree is retained for
+    /// `rollback`.
+    pub fn upgrade_cargo(
+        &mut self,
+        name: &str,
+        project_dir: &Path,
+        cargo_binary: &Path,
+        opts: &UpgradeOpts,
+    ) -> Result<UpgradeOutcome, InstallError> {
+        let (manifest, scratch) = self.build_cargo(name, project_dir, cargo_binary)?;
+        let old = self.upgrade_gate(name, &manifest, opts.allow_downgrade)?;
+        let inner = InstallOpts {
+            replace: true,
+            fail_after_files: opts.fail_after_files,
+        };
+        let outcome = self
+            .install_parsed(name, &manifest, &scratch, &inner, true)
+            .map(|outcome| Self::map_upgraded(old, outcome));
+        fs::remove_dir_all(&scratch).ok();
+        outcome
+    }
+
+    /// Roll back to the retained backup: swaps the current tree
+    /// with the previous one under the install lock. The
+    /// `enabled` set is untouched and the backup manifest
+    /// carries its own approval state, so rolled-back
+    /// build-script plugins enable immediately. A second
+    /// rollback toggles back (one generation only, documented).
+    pub fn rollback(&mut self, name: &str) -> Result<RollbackOutcome, InstallError> {
+        PluginId::new(name).map_err(|e| InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("bad name: {e}"),
+        })?;
+        let _guard = self.lock()?;
+        let backup = self.dir.join(BACKUP_DIR).join(name);
+        if !backup.is_dir() {
+            return Err(InstallError::RollbackUnavailable {
+                name: name.to_string(),
+            });
+        }
+        // Never swap in garbage: the backup manifest must parse.
+        let manifest_bytes =
+            fs::read(backup.join(MANIFEST_NAME)).map_err(|e| self.io("read backup manifest", e))?;
+        let manifest = parse_manifest(name, &manifest_bytes)?;
+        let current = self.dir.join(name);
+        if current.exists() {
+            let aside = self.dir.join(format!(
+                "{STAGING_DIR}/.rollback-{name}.{}",
+                std::process::id()
+            ));
+            if aside.exists() {
+                fs::remove_dir_all(&aside).map_err(|e| self.io("clear rollback aside", e))?;
+            }
+            fs::rename(&current, &aside).map_err(|e| self.io("park current", e))?;
+            if let Err(error) = fs::rename(&backup, &current) {
+                fs::rename(&aside, &current).ok();
+                return Err(self.io("restore backup", error));
+            }
+            if let Err(error) = fs::rename(&aside, &backup) {
+                fs::rename(&current, &backup).ok();
+                fs::rename(&aside, &current).ok();
+                return Err(self.io("park newer", error));
+            }
+        } else if fs::rename(&backup, &current).is_err() {
+            return Err(self.io("restore backup", std::io::Error::other("rename failed")));
+        }
+        sync_dir(&self.dir);
+        Ok(RollbackOutcome::RolledBack {
+            version: manifest.version,
+        })
+    }
+
+    /// Shared stage → verify → commit core. `keep_backup` retains
+    /// the previous tree for `rollback` (upgrades); fresh installs
+    /// drop it. Pin violations are refused before staging.
+    fn install_parsed(
+        &mut self,
+        name: &str,
+        manifest: &Manifest,
+        source_dir: &Path,
+        opts: &InstallOpts,
+        keep_backup: bool,
+    ) -> Result<InstallOutcome, InstallError> {
+        let _guard = self.lock()?;
+        self.check_pin(name, &manifest.version)?;
+        if self.dir.join(BACKUP_DIR).join(name).exists() {
+            return Err(InstallError::StagingBusy {
+                name: name.to_string(),
+            });
+        }
+        // Conflict / idempotence against the current install.
+        let old = self.installed_manifest(name);
+        if let Some(ref current) = old {
+            let same = current.version == manifest.version
+                && current.files == manifest.files
+                && current.build.as_ref().map(|b| &b.script)
+                    == manifest.build.as_ref().map(|b| &b.script);
+            if same {
+                return Ok(InstallOutcome::AlreadyCurrent {
+                    version: current.version.clone(),
+                });
+            }
+            if !opts.replace {
+                return Err(InstallError::Conflict {
+                    name: name.to_string(),
+                    detail: format!(
+                        "installed version {:?} differs; pass replace:true to swap",
+                        current.version
+                    ),
+                });
+            }
+        }
+        // Stage: fresh dir + intent first (fsynced), then files.
+        let staging = self
+            .dir
+            .join(STAGING_DIR)
+            .join(format!("{name}.{}", std::process::id()));
+        if staging.exists() {
+            return Err(InstallError::StagingBusy {
+                name: name.to_string(),
+            });
+        }
+        fs::create_dir(&staging).map_err(|e| self.io("create staging", e))?;
+        let intent = format!("{{\"name\":{name:?},\"version\":{:?}}}", manifest.version);
+        fs::write(staging.join(INTENT_NAME), intent.as_bytes())
+            .map_err(|e| self.io("write intent", e))?;
+        File::open(staging.join(INTENT_NAME))
+            .and_then(|f| f.sync_all())
+            .map_err(|e| self.io("fsync intent", e))?;
+        sync_dir(&staging);
+        let staged = self.stage_files(name, manifest, source_dir, &staging, opts);
+        if let Err(error) = staged {
+            fs::remove_dir_all(&staging).ok();
+            return Err(error);
+        }
+        // Verify: re-hash staged bytes against the manifest (the
+        // copy itself is the accused, not the source).
+        for file in &manifest.files {
+            let staged_path = staging.join(&file.path);
+            let hash = sha256_file(&staged_path).map_err(|e| self.io("re-hash staged", e))?;
+            if hash != file.sha256 {
+                fs::remove_dir_all(&staging).ok();
+                return Err(InstallError::ChecksumMismatch {
+                    name: name.to_string(),
+                    path: file.path.clone(),
+                });
+            }
+        }
+        // Commit: current aside, staging in, fsync, drop backup.
+        // A crash between the renames leaves backup + invalid
+        // current, which the next open() restores (reported).
+        let current = self.dir.join(name);
+        let had_current = current.exists();
+        let backup = self.dir.join(BACKUP_DIR).join(name);
+        if had_current {
+            fs::rename(&current, &backup).map_err(|e| self.io("park current", e))?;
+        }
+        let committed = fs::rename(&staging, &current);
+        if let Err(error) = committed {
+            // Best-effort restore; the sweep is authoritative.
+            if had_current {
+                fs::rename(&backup, &current).ok();
+            }
+            return Err(self.io("commit staging", error));
+        }
+        // Manifest on disk carries install-time approval state:
+        // declared-but-unapproved stays Pending through reopen.
+        sync_dir(&self.dir);
+        if backup.exists() && !keep_backup {
+            fs::remove_dir_all(&backup).map_err(|e| self.io("drop backup", e))?;
+            sync_dir(&self.dir);
+        }
+        let old_version = old.map(|m| m.version);
+        Ok(match old_version {
+            Some(old_version) => InstallOutcome::Replaced {
+                old_version,
+                version: manifest.version.clone(),
+            },
+            None => InstallOutcome::Installed {
+                version: manifest.version.clone(),
+            },
+        })
+    }
+
+    /// Copy + hash every manifest file into staging. Only
+    /// manifest-named files move — dot-scripts, hooks, and
+    /// `postinstall` decoys ride along as inert hashed data or
+    /// not at all; nothing executes here.
+    fn stage_files(
+        &self,
+        name: &str,
+        manifest: &Manifest,
+        source_dir: &Path,
+        staging: &Path,
+        opts: &InstallOpts,
+    ) -> Result<(), InstallError> {
+        for (index, file) in manifest.files.iter().enumerate() {
+            if let Some(limit) = opts.fail_after_files {
+                if index >= limit {
+                    return Err(InstallError::Io(format!(
+                        "test hook: failing after {limit} files"
+                    )));
+                }
+            }
+            let source = source_dir.join(&file.path);
+            let meta = fs::symlink_metadata(&source).map_err(|e| InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("cannot stat {:?}: {e}", file.path),
+            })?;
+            if !meta.is_file() {
+                return Err(InstallError::Manifest {
+                    name: name.to_string(),
+                    reason: format!("{:?} is not a regular file", file.path),
+                });
+            }
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(InstallError::TooLarge {
+                    name: name.to_string(),
+                    path: file.path.clone(),
+                });
+            }
+            let bytes = fs::read(&source).map_err(|e| self.io("read source file", e))?;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            if hex_bytes(&hasher.finalize()) != file.sha256 {
+                return Err(InstallError::ChecksumMismatch {
+                    name: name.to_string(),
+                    path: file.path.clone(),
+                });
+            }
+            let dest = staging.join(&file.path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| self.io("create staged parents", e))?;
+            }
+            fs::write(&dest, &bytes).map_err(|e| self.io("write staged file", e))?;
+            // Faithful copy: `write` creates 0666&~umask, so
+            // restore the source mode (built entries stay
+            // executable, plain sources stay plain).
+            let perms = fs::metadata(&source).map_err(|e| self.io("stat source file", e))?;
+            fs::set_permissions(&dest, perms.permissions())
+                .map_err(|e| self.io("chmod staged file", e))?;
+        }
+        // Installed manifest: same content, so checksums hold.
+        let manifest_json = render_manifest(manifest);
+        fs::write(staging.join(MANIFEST_NAME), manifest_json.as_bytes())
+            .map_err(|e| self.io("write staged manifest", e))?;
+        Ok(())
+    }
+
+    /// Approve the installed manifest's build script and run it.
+    /// Approval is per install: any script change voids it
+    /// (`BuildDenied`) until re-install + re-approval.
+    pub fn approve_build(&mut self, name: &str) -> Result<Vec<u8>, InstallError> {
+        let manifest =
+            self.installed_manifest(name)
+                .ok_or_else(|| InstallError::UnknownPlugin {
+                    name: name.to_string(),
+                })?;
+        let Some(build) = manifest.build.clone() else {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "no build script declared".to_string(),
+            });
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(build.script.as_bytes());
+        if hex_bytes(&hasher.finalize()) != build.script_sha256 {
+            return Err(InstallError::BuildDenied {
+                name: name.to_string(),
+            });
+        }
+        if build.ran && build.approved {
+            return Ok(Vec::new());
+        }
+        let cancel = CancelState::new();
+        let output = run_command(
+            &build.script,
+            BUILD_TIMEOUT,
+            Some(&self.dir.join(name)),
+            &cancel,
+        )
+        .map_err(|e| InstallError::BuildFailed {
+            name: name.to_string(),
+            head: head_line(&format!("{e:?}")),
+        })?;
+        // Record approval + ran atomically so reopen agrees.
+        let mut updated = manifest.clone();
+        if let Some(spec) = updated.build.as_mut() {
+            spec.approved = true;
+            spec.ran = true;
+        }
+        let tmp = self.dir.join(name).join(format!("{MANIFEST_NAME}.tmp"));
+        fs::write(&tmp, render_manifest(&updated).as_bytes())
+            .map_err(|e| self.io("write approved manifest", e))?;
+        File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| self.io("fsync approved manifest", e))?;
+        fs::rename(&tmp, self.dir.join(name).join(MANIFEST_NAME))
+            .map_err(|e| self.io("commit approved manifest", e))?;
+        sync_dir(&self.dir.join(name));
+        Ok(output)
+    }
+
+    /// Enable an installed plugin. Refuses `BuildPending`
+    /// (declared script, not approved+built) with an actionable
+    /// error. Idempotent.
+    pub fn enable(&mut self, name: &str) -> Result<EnableOutcome, InstallError> {
+        let manifest =
+            self.installed_manifest(name)
+                .ok_or_else(|| InstallError::UnknownPlugin {
+                    name: name.to_string(),
+                })?;
+        if let Some(build) = &manifest.build {
+            if !build.approved || !build.ran {
+                return Err(InstallError::BuildPending {
+                    name: name.to_string(),
+                });
+            }
+        }
+        let mut set = self.enabled_set();
+        if !set.insert(name.to_string()) {
+            return Ok(EnableOutcome::Already);
+        }
+        self.write_enabled(&set)?;
+        Ok(EnableOutcome::Enabled)
+    }
+
+    /// Disable. Idempotent: disabling a disabled plugin reports
+    /// `Already`; unknown names are `UnknownPlugin` (typos must
+    /// not silently pass).
+    pub fn disable(&mut self, name: &str) -> Result<DisableOutcome, InstallError> {
+        if self.installed_manifest(name).is_none() {
+            return Err(InstallError::UnknownPlugin {
+                name: name.to_string(),
+            });
+        }
+        let mut set = self.enabled_set();
+        if !set.remove(name) {
+            return Ok(DisableOutcome::Already);
+        }
+        self.write_enabled(&set)?;
+        Ok(DisableOutcome::Disabled)
+    }
+
+    /// Remove. Idempotent: absent plugins report `Absent`
+    /// successfully. Enabled plugins are disabled first, in the
+    /// same atomic `enabled` rewrite.
+    pub fn remove(&mut self, name: &str) -> Result<RemoveOutcome, InstallError> {
+        let current = self.dir.join(name);
+        let existed = current.exists();
+        if !existed {
+            // Still scrub a stray enabled entry (convergent).
+            let mut set = self.enabled_set();
+            if set.remove(name) {
+                self.write_enabled(&set)?;
+            }
+            return Ok(RemoveOutcome::Absent);
+        }
+        let mut set = self.enabled_set();
+        if set.remove(name) {
+            self.write_enabled(&set)?;
+        }
+        fs::remove_dir_all(&current).map_err(|e| self.io("remove tree", e))?;
+        sync_dir(&self.dir);
+        Ok(RemoveOutcome::Removed)
+    }
+
+    /// Read-only status for hosts.
+    pub fn status(&self, name: &str) -> Result<PluginStatus, InstallError> {
+        let manifest =
+            self.installed_manifest(name)
+                .ok_or_else(|| InstallError::UnknownPlugin {
+                    name: name.to_string(),
+                })?;
+        Ok(PluginStatus {
+            name: name.to_string(),
+            version: manifest.version,
+            enabled: self.enabled_set().contains(name),
+            build_pending: manifest
+                .build
+                .as_ref()
+                .is_some_and(|b| !b.approved || !b.ran),
+        })
+    }
+
+    /// Read-only listing, sorted by name.
+    pub fn list(&self) -> Vec<PluginStatus> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return out;
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        names.sort();
+        for name in names {
+            if let Ok(status) = self.status(&name) {
+                out.push(status);
+            }
+        }
+        out
+    }
+}
+
+/// Re-render a manifest (install-time approval state included) so
+/// the on-disk copy stays checksum-consistent: `files` hashes
+/// cover source files only, and this rendering preserves them.
+fn render_manifest(manifest: &Manifest) -> String {
+    fn esc(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+    let mut out = String::from("{\"name\":");
+    out.push_str(&esc(&manifest.name));
+    out.push_str(",\"version\":");
+    out.push_str(&esc(&manifest.version));
+    out.push_str(",\"entry\":");
+    out.push_str(&esc(&manifest.entry));
+    out.push_str(",\"files\":[");
+    for (index, file) in manifest.files.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"path\":");
+        out.push_str(&esc(&file.path));
+        out.push_str(",\"sha256\":");
+        out.push_str(&esc(&file.sha256));
+        out.push('}');
+    }
+    out.push(']');
+    if let Some(binary) = &manifest.cargo_binary {
+        out.push_str(",\"cargo\":{\"binary\":");
+        out.push_str(&esc(binary));
+        out.push('}');
+    }
+    if let Some(build) = &manifest.build {
+        out.push_str(",\"build\":{\"script\":");
+        out.push_str(&esc(&build.script));
+        out.push_str(",\"script_sha256\":");
+        out.push_str(&esc(&build.script_sha256));
+        out.push_str(",\"approved\":");
+        out.push_str(if build.approved { "true" } else { "false" });
+        out.push_str(",\"ran\":");
+        out.push_str(if build.ran { "true" } else { "false" });
+        out.push('}');
+    }
+    out.push('}');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relpath_gate() {
+        assert_eq!(clean_relpath("bin/tool"), Some("bin/tool".to_string()));
+        assert_eq!(clean_relpath("/abs"), None);
+        assert_eq!(clean_relpath("../up"), None);
+        assert_eq!(clean_relpath("a/./b"), None);
+        assert_eq!(clean_relpath(""), None);
+    }
+
+    #[test]
+    fn manifest_rejects() {
+        let bad = parse_manifest("p", b"{}");
+        assert!(matches!(bad, Err(InstallError::Manifest { .. })));
+    }
+}

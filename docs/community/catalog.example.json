@@ -1,0 +1,21 @@
+{
+  "catalog_version": 1,
+  "plugins": [
+    {
+      "name": "echo-tool",
+      "version": "0.1.0",
+      "description": "Starter echo tool, installed from a local template copy.",
+      "source": {"kind": "local-path", "path": "/opt/plugins/echo-tool"},
+      "entry": "bin/echo-tool",
+      "files": [{"path": "bin/echo-tool", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
+    },
+    {
+      "name": "echo-git",
+      "version": "0.1.0",
+      "description": "Same tool pinned to an exact git commit.",
+      "source": {"kind": "git", "remote": "/srv/plugins/echo-tool", "commit": "0123456789abcdef0123456789abcdef01234567"},
+      "entry": "bin/echo-tool",
+      "files": [{"path": "bin/echo-tool", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+    }
+  ]
+}

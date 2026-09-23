@@ -1,0 +1,783 @@
+//! Bounded, session-owned background tasks (EVE-65).
+//!
+//! The manager runs trusted host closures on dedicated threads and reports
+//! each terminal outcome exactly once. It deliberately does not claim to be
+//! a sandbox: external plugin work remains behind Eve's supervised process
+//! boundary. Bounds apply before admission and when retaining a result;
+//! arbitrary code inside a closure remains the host's responsibility.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Maximum generated task-id bytes, including the `task-` prefix.
+pub const MAX_TASK_ID_BYTES: usize = 64;
+/// Default number of concurrently owned tasks.
+pub const DEFAULT_MAX_ACTIVE: usize = 16;
+/// Default retained/pending completion reports.
+pub const DEFAULT_MAX_REPORTS: usize = 128;
+/// Default task label bound.
+pub const DEFAULT_MAX_LABEL_BYTES: usize = 128;
+/// Default failure-head bound.
+pub const DEFAULT_MAX_ERROR_BYTES: usize = 512;
+/// Default retained result bound per task.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+/// Absolute active-task cap accepted by one manager.
+pub const MAX_ACTIVE_TASKS: usize = 64;
+/// Absolute retained/pending report cap accepted by one manager.
+pub const MAX_RETAINED_REPORTS: usize = 256;
+/// Absolute label/owner byte cap accepted by one manager.
+pub const MAX_LABEL_BYTES: usize = 128;
+/// Absolute failure-head cap accepted by one manager.
+pub const MAX_ERROR_BYTES: usize = 4096;
+/// Absolute successful result cap accepted by one manager.
+pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// A manager-generated, never-reused task identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TaskId(String);
+
+impl TaskId {
+    /// Validates a caller-supplied task identity. Managers normally generate
+    /// ids, but this constructor keeps public report values easy to test and
+    /// deserialize without exposing the internal counter.
+    pub fn new(raw: impl Into<String>) -> Result<Self, TaskError> {
+        let raw = raw.into();
+        if raw.is_empty() || raw.len() > MAX_TASK_ID_BYTES {
+            return Err(TaskError::InvalidTaskId);
+        }
+        if !raw
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
+        {
+            return Err(TaskError::InvalidTaskId);
+        }
+        Ok(Self(raw))
+    }
+
+    /// Stable display form.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Bounds enforced by one task manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskLimits {
+    /// Maximum admitted tasks that have not been polled to completion.
+    pub max_active: usize,
+    /// Maximum completion reports retained before old reports are dropped.
+    pub max_reports: usize,
+    /// Maximum label bytes per task.
+    pub max_label_bytes: usize,
+    /// Maximum error-head bytes per report.
+    pub max_error_bytes: usize,
+    /// Maximum successful result bytes retained per task. A zero bound
+    /// retains only empty results; any result bytes report `OutputLimit`.
+    pub max_output_bytes: usize,
+}
+
+impl Default for TaskLimits {
+    fn default() -> Self {
+        Self {
+            max_active: DEFAULT_MAX_ACTIVE,
+            max_reports: DEFAULT_MAX_REPORTS,
+            max_label_bytes: DEFAULT_MAX_LABEL_BYTES,
+            max_error_bytes: DEFAULT_MAX_ERROR_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl TaskLimits {
+    /// Refuses zero-capacity manager structures before any worker starts.
+    pub fn validate(self) -> Result<Self, TaskError> {
+        if self.max_active == 0 {
+            return Err(TaskError::InvalidLimits("max_active must be non-zero"));
+        }
+        if self.max_active > MAX_ACTIVE_TASKS {
+            return Err(TaskError::InvalidLimits(
+                "max_active exceeds the absolute cap",
+            ));
+        }
+        if self.max_reports == 0 {
+            return Err(TaskError::InvalidLimits("max_reports must be non-zero"));
+        }
+        if self.max_reports < self.max_active {
+            return Err(TaskError::InvalidLimits(
+                "max_reports must cover max_active completions",
+            ));
+        }
+        if self.max_reports > MAX_RETAINED_REPORTS {
+            return Err(TaskError::InvalidLimits(
+                "max_reports exceeds the absolute cap",
+            ));
+        }
+        if self.max_label_bytes == 0 {
+            return Err(TaskError::InvalidLimits("max_label_bytes must be non-zero"));
+        }
+        if self.max_label_bytes > MAX_LABEL_BYTES {
+            return Err(TaskError::InvalidLimits(
+                "max_label_bytes exceeds the absolute cap",
+            ));
+        }
+        if self.max_error_bytes == 0 {
+            return Err(TaskError::InvalidLimits("max_error_bytes must be non-zero"));
+        }
+        if self.max_error_bytes > MAX_ERROR_BYTES {
+            return Err(TaskError::InvalidLimits(
+                "max_error_bytes exceeds the absolute cap",
+            ));
+        }
+        if self.max_output_bytes > MAX_OUTPUT_BYTES {
+            return Err(TaskError::InvalidLimits(
+                "max_output_bytes exceeds the absolute cap",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// Terminal result classification. A cancellation request wins over a
+/// returned value so a task never reports a successful effect after the host
+/// has observed cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    /// The closure returned a result within the output bound.
+    Succeeded,
+    /// The closure returned an error.
+    Failed,
+    /// The task observed a cancellation request before completion.
+    Cancelled,
+    /// The closure returned more than the configured result bound.
+    OutputLimit,
+    /// The closure panicked; the manager caught it at the worker boundary.
+    Panicked,
+}
+
+impl TaskStatus {
+    /// Stable wire/documentation word.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::OutputLimit => "output-limit",
+            Self::Panicked => "panicked",
+        }
+    }
+}
+
+/// One terminal task report. The result is retained only for successful
+/// tasks and is already bounded by [`TaskLimits::max_output_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskReport {
+    /// Task identity.
+    pub id: TaskId,
+    /// Caller-provided bounded label.
+    pub label: String,
+    /// Terminal classification.
+    pub status: TaskStatus,
+    /// Successful result bytes; empty for all other statuses.
+    pub output: Vec<u8>,
+    /// Bounded failure/panic/output-limit head, when applicable.
+    pub error: Option<String>,
+}
+
+impl TaskReport {
+    /// Number of bytes in the retained successful result.
+    pub fn output_bytes(&self) -> usize {
+        self.output.len()
+    }
+}
+
+/// Errors from admission, polling, and lifecycle operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskError {
+    /// A manager bound is invalid.
+    InvalidLimits(&'static str),
+    /// A task id contains an invalid or overlong byte sequence.
+    InvalidTaskId,
+    /// A label is empty, overlong, or contains a control byte.
+    InvalidLabel,
+    /// The active-task bound is full.
+    ActiveLimit,
+    /// The manager has been closed and will not admit more work.
+    Closed,
+    /// The requested task is not currently owned by the manager.
+    UnknownTask(TaskId),
+    /// The generated id counter cannot produce another id.
+    TaskIdExhausted,
+    /// The caller's wait deadline expired while tasks remained active.
+    WaitTimeout { active: usize },
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidLimits(reason) => write!(f, "invalid task limits: {reason}"),
+            Self::InvalidTaskId => f.write_str("invalid task id"),
+            Self::InvalidLabel => f.write_str("invalid task label"),
+            Self::ActiveLimit => f.write_str("background task limit reached"),
+            Self::Closed => f.write_str("background task manager is closed"),
+            Self::UnknownTask(id) => write!(f, "unknown background task {id}"),
+            Self::TaskIdExhausted => f.write_str("background task id space exhausted"),
+            Self::WaitTimeout { active } => {
+                write!(
+                    f,
+                    "background task wait timed out with {active} active task(s)"
+                )
+            }
+        }
+    }
+}
+impl std::error::Error for TaskError {}
+
+/// Cooperative cancellation error returned by [`TaskContext::checkpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskCancelled;
+
+impl std::fmt::Display for TaskCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("background task cancelled")
+    }
+}
+impl std::error::Error for TaskCancelled {}
+
+/// Cooperative cancellation context supplied to one worker closure.
+#[derive(Debug, Clone)]
+pub struct TaskContext {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl TaskContext {
+    /// True after [`TaskManager::cancel`] or [`TaskManager::cancel_all`].
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Returns [`TaskCancelled`] when cancellation has won the task race.
+    pub fn checkpoint(&self) -> Result<(), TaskCancelled> {
+        if self.is_cancelled() {
+            Err(TaskCancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+type TaskWork = Box<dyn FnOnce(TaskContext) -> Result<Vec<u8>, String> + Send + 'static>;
+
+enum WorkerResult {
+    Returned(Result<Vec<u8>, String>),
+    Panicked,
+}
+
+struct TaskSlot {
+    label: String,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<WorkerResult>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Summary of a bounded shutdown request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Reports that completed before the shutdown poll.
+    pub completed: Vec<TaskReport>,
+    /// Tasks that were still running after cancellation was requested.
+    pub remaining: usize,
+}
+
+/// One session's owned background task set. It is intentionally single-owner:
+/// admission, polling, cancellation, and hook projection all happen through
+/// `&mut self`, while worker closures communicate through bounded channels.
+pub struct TaskManager {
+    owner: String,
+    limits: TaskLimits,
+    next_id: u64,
+    tasks: BTreeMap<TaskId, TaskSlot>,
+    pending: VecDeque<TaskReport>,
+    history: VecDeque<TaskReport>,
+    dropped_reports: u64,
+    accepting: bool,
+}
+
+impl std::fmt::Debug for TaskManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskManager")
+            .field("owner", &self.owner)
+            .field("limits", &self.limits)
+            .field("next_id", &self.next_id)
+            .field("active", &self.tasks.len())
+            .field("pending", &self.pending.len())
+            .field("history", &self.history.len())
+            .field("dropped_reports", &self.dropped_reports)
+            .field("accepting", &self.accepting)
+            .finish()
+    }
+}
+
+impl TaskManager {
+    /// Creates an accepting manager for one host/session owner.
+    pub fn new(owner: impl Into<String>, limits: TaskLimits) -> Result<Self, TaskError> {
+        let owner = owner.into();
+        if !valid_label(&owner, MAX_LABEL_BYTES) {
+            return Err(TaskError::InvalidLabel);
+        }
+        Ok(Self {
+            owner,
+            limits: limits.validate()?,
+            next_id: 1,
+            tasks: BTreeMap::new(),
+            pending: VecDeque::new(),
+            history: VecDeque::new(),
+            dropped_reports: 0,
+            accepting: true,
+        })
+    }
+
+    /// Session/host owner supplied at construction.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Effective bounds.
+    pub fn limits(&self) -> TaskLimits {
+        self.limits
+    }
+
+    /// Number of tasks admitted but not yet reaped by [`Self::poll_completed`].
+    pub fn active_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Number of historical reports evicted after they had already been
+    /// returned to the owner. Pending completion reports are never dropped.
+    pub fn dropped_reports(&self) -> u64 {
+        self.dropped_reports
+    }
+
+    /// Bounded historical reports, oldest first. The slice is stable until
+    /// the next completion is reaped.
+    pub fn history(&self) -> &VecDeque<TaskReport> {
+        &self.history
+    }
+
+    /// Stops new admission. Existing tasks continue until polled or
+    /// cancelled; this is separate from [`Self::cancel_all`].
+    pub fn close(&mut self) {
+        self.accepting = false;
+    }
+
+    /// Starts one task after all admission checks pass. The worker result
+    /// channel has capacity one, so a finished worker cannot create an
+    /// unbounded host queue before the owner polls.
+    pub fn submit<F>(&mut self, label: &str, work: F) -> Result<TaskId, TaskError>
+    where
+        F: FnOnce(TaskContext) -> Result<Vec<u8>, String> + Send + 'static,
+    {
+        if !self.accepting {
+            return Err(TaskError::Closed);
+        }
+        if !valid_label(label, self.limits.max_label_bytes) {
+            return Err(TaskError::InvalidLabel);
+        }
+        if self.tasks.len() >= self.limits.max_active {
+            return Err(TaskError::ActiveLimit);
+        }
+        let id = self.next_task_id()?;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(TaskError::TaskIdExhausted)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let context = TaskContext {
+            cancelled: Arc::clone(&cancelled),
+        };
+        let (sender, result) = mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name(format!("eve-task-{id}"))
+            .spawn(move || run_worker(Box::new(work), context, sender))
+            .map_err(|_| TaskError::ActiveLimit)?;
+        self.tasks.insert(
+            id.clone(),
+            TaskSlot {
+                label: label.to_string(),
+                cancelled,
+                result,
+                handle: Some(handle),
+            },
+        );
+        Ok(id)
+    }
+
+    /// Requests cooperative cancellation. The report is emitted only after
+    /// the worker has returned, never at the request point.
+    pub fn cancel(&mut self, id: &TaskId) -> Result<(), TaskError> {
+        let Some(slot) = self.tasks.get(id) else {
+            return Err(TaskError::UnknownTask(id.clone()));
+        };
+        slot.cancelled.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Requests cancellation for every currently owned task.
+    pub fn cancel_all(&mut self) {
+        for slot in self.tasks.values() {
+            slot.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Reaps all currently finished workers and returns their new reports in
+    /// generated-id order. The method never waits and never starts work.
+    pub fn poll_completed(&mut self) -> Vec<TaskReport> {
+        self.reap_ready();
+        self.pending.drain(..).collect()
+    }
+
+    /// Waits until every active task reports or the caller's deadline expires.
+    /// On timeout, already queued reports remain available to
+    /// [`Self::poll_completed`]; no completion is fabricated.
+    pub fn wait_for_all(&mut self, timeout: Duration) -> Result<Vec<TaskReport>, TaskError> {
+        let started = Instant::now();
+        loop {
+            self.reap_ready();
+            if self.tasks.is_empty() {
+                return Ok(self.pending.drain(..).collect());
+            }
+            if started.elapsed() >= timeout {
+                return Err(TaskError::WaitTimeout {
+                    active: self.tasks.len(),
+                });
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Cancels the current set and performs one non-blocking reap. A
+    /// cooperative worker may still be reported by a later poll; `remaining`
+    /// makes that fact explicit to the owner.
+    pub fn shutdown(&mut self) -> ShutdownReport {
+        self.accepting = false;
+        self.cancel_all();
+        let completed = self.poll_completed();
+        ShutdownReport {
+            completed,
+            remaining: self.tasks.len(),
+        }
+    }
+
+    fn next_task_id(&self) -> Result<TaskId, TaskError> {
+        let raw = format!("task-{}", self.next_id);
+        let id = TaskId::new(raw).map_err(|_| TaskError::TaskIdExhausted)?;
+        if self.tasks.contains_key(&id) {
+            return Err(TaskError::TaskIdExhausted);
+        }
+        Ok(id)
+    }
+
+    fn reap_ready(&mut self) {
+        let ids: Vec<TaskId> = self.tasks.keys().cloned().collect();
+        for id in ids {
+            let ready = match self.tasks.get(&id) {
+                Some(slot) => match slot.result.try_recv() {
+                    Ok(result) => Some(Ok(result)),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(Err(())),
+                },
+                None => None,
+            };
+            let Some(ready) = ready else {
+                continue;
+            };
+            let Some(mut slot) = self.tasks.remove(&id) else {
+                continue;
+            };
+            if let Some(handle) = slot.handle.take() {
+                let _ = handle.join();
+            }
+            let report = match ready {
+                Ok(result) => self.report(id, slot.label, slot.cancelled, result),
+                Err(()) => TaskReport {
+                    id,
+                    label: slot.label,
+                    status: TaskStatus::Panicked,
+                    output: Vec::new(),
+                    error: Some(bound_text(
+                        "worker disconnected",
+                        self.limits.max_error_bytes,
+                    )),
+                },
+            };
+            self.record(report);
+        }
+    }
+
+    fn report(
+        &self,
+        id: TaskId,
+        label: String,
+        cancelled: Arc<AtomicBool>,
+        result: WorkerResult,
+    ) -> TaskReport {
+        if cancelled.load(Ordering::SeqCst) {
+            return TaskReport {
+                id,
+                label,
+                status: TaskStatus::Cancelled,
+                output: Vec::new(),
+                error: Some(bound_text("cancelled", self.limits.max_error_bytes)),
+            };
+        }
+        match result {
+            WorkerResult::Returned(Ok(output)) if output.len() <= self.limits.max_output_bytes => {
+                TaskReport {
+                    id,
+                    label,
+                    status: TaskStatus::Succeeded,
+                    output,
+                    error: None,
+                }
+            }
+            WorkerResult::Returned(Ok(output)) => TaskReport {
+                id,
+                label,
+                status: TaskStatus::OutputLimit,
+                output: Vec::new(),
+                error: Some(bound_text(
+                    &format!(
+                        "result is {} bytes; limit is {}",
+                        output.len(),
+                        self.limits.max_output_bytes
+                    ),
+                    self.limits.max_error_bytes,
+                )),
+            },
+            WorkerResult::Returned(Err(error)) => TaskReport {
+                id,
+                label,
+                status: TaskStatus::Failed,
+                output: Vec::new(),
+                error: Some(bound_text(&error, self.limits.max_error_bytes)),
+            },
+            WorkerResult::Panicked => TaskReport {
+                id,
+                label,
+                status: TaskStatus::Panicked,
+                output: Vec::new(),
+                error: Some(bound_text("task panicked", self.limits.max_error_bytes)),
+            },
+        }
+    }
+
+    fn record(&mut self, report: TaskReport) {
+        // `TaskLimits::validate` requires max_reports >= max_active, so one
+        // reap pass cannot overflow pending: every task is removed from the
+        // active set before its report is queued. Keeping this as a checked
+        // invariant is preferable to silently dropping a completion.
+        debug_assert!(self.pending.len() < self.limits.max_reports);
+        if self.history.len() >= self.limits.max_reports {
+            self.history.pop_front();
+            self.dropped_reports = self.dropped_reports.saturating_add(1);
+        }
+        self.history.push_back(report.clone());
+        self.pending.push_back(report);
+    }
+}
+
+impl Drop for TaskManager {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle detaches; signal first so cooperative work can
+        // stop. A manager must not block process teardown on untrusted code.
+        self.cancel_all();
+    }
+}
+
+fn run_worker(work: TaskWork, context: TaskContext, sender: SyncSender<WorkerResult>) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| work(context)));
+    let result = match outcome {
+        Ok(result) => WorkerResult::Returned(result),
+        Err(_) => WorkerResult::Panicked,
+    };
+    let _ = sender.send(result);
+}
+
+fn valid_label(label: &str, max: usize) -> bool {
+    !label.is_empty()
+        && label.len() <= max
+        && label
+            .bytes()
+            .all(|byte| (0x20..=0x7e).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+fn bound_text(text: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn manager() -> TaskManager {
+        TaskManager::new(
+            "session-1",
+            TaskLimits {
+                max_active: 4,
+                max_reports: 4,
+                max_label_bytes: 16,
+                max_error_bytes: 8,
+                max_output_bytes: 8,
+            },
+        )
+        .expect("valid limits")
+    }
+
+    #[test]
+    fn completion_is_reported_once_and_retained_in_history() {
+        let mut tasks = manager();
+        let id = tasks
+            .submit("one", |_ctx| Ok(b"done".to_vec()))
+            .expect("admit");
+        let reports = tasks
+            .wait_for_all(Duration::from_secs(1))
+            .expect("complete");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].id, id);
+        assert_eq!(reports[0].status, TaskStatus::Succeeded);
+        assert_eq!(reports[0].output, b"done");
+        assert!(tasks.poll_completed().is_empty());
+        assert_eq!(tasks.history().len(), 1);
+    }
+
+    #[test]
+    fn active_bound_is_checked_before_spawn() {
+        let mut tasks = TaskManager::new(
+            "session-1",
+            TaskLimits {
+                max_active: 1,
+                ..TaskLimits::default()
+            },
+        )
+        .unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let worker_gate = Arc::clone(&gate);
+        tasks
+            .submit("held", move |ctx| {
+                while !worker_gate.load(Ordering::SeqCst) {
+                    if ctx.is_cancelled() {
+                        return Err("cancelled".to_string());
+                    }
+                    std::thread::yield_now();
+                }
+                Ok(Vec::new())
+            })
+            .unwrap();
+        let error = tasks.submit("second", |_ctx| Ok(Vec::new())).unwrap_err();
+        assert_eq!(error, TaskError::ActiveLimit);
+        gate.store(true, Ordering::SeqCst);
+        tasks.wait_for_all(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn failure_panic_and_output_limit_are_typed_and_bounded() {
+        let mut tasks = manager();
+        tasks
+            .submit("fail", |_ctx| Err("0123456789".to_string()))
+            .unwrap();
+        tasks.submit("panic", |_ctx| panic!("boom")).unwrap();
+        tasks.submit("large", |_ctx| Ok(vec![b'x'; 9])).unwrap();
+        let reports = tasks.wait_for_all(Duration::from_secs(1)).unwrap();
+        assert_eq!(reports.len(), 3);
+        assert!(reports
+            .iter()
+            .any(|r| r.status == TaskStatus::Failed && r.error.as_deref() == Some("01234567")));
+        assert!(reports.iter().any(|r| r.status == TaskStatus::Panicked));
+        assert!(reports.iter().any(|r| r.status == TaskStatus::OutputLimit));
+    }
+
+    #[test]
+    fn cancellation_is_reported_after_worker_returns() {
+        let mut tasks = manager();
+        let id = tasks
+            .submit("cancel", |ctx| {
+                while !ctx.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                Err("work stopped".to_string())
+            })
+            .unwrap();
+        tasks.cancel(&id).unwrap();
+        let reports = tasks.wait_for_all(Duration::from_secs(1)).unwrap();
+        assert_eq!(reports[0].status, TaskStatus::Cancelled);
+        assert_eq!(tasks.cancel(&id), Err(TaskError::UnknownTask(id)));
+    }
+
+    #[test]
+    fn invalid_limits_and_labels_refuse_without_workers() {
+        assert_eq!(
+            TaskManager::new(
+                "session-1",
+                TaskLimits {
+                    max_active: 0,
+                    ..TaskLimits::default()
+                }
+            )
+            .unwrap_err(),
+            TaskError::InvalidLimits("max_active must be non-zero")
+        );
+        assert_eq!(
+            TaskManager::new(
+                "session-1",
+                TaskLimits {
+                    max_active: 2,
+                    max_reports: 1,
+                    ..TaskLimits::default()
+                }
+            )
+            .unwrap_err(),
+            TaskError::InvalidLimits("max_reports must cover max_active completions")
+        );
+        assert_eq!(
+            TaskManager::new(
+                "session-1",
+                TaskLimits {
+                    max_output_bytes: MAX_OUTPUT_BYTES + 1,
+                    ..TaskLimits::default()
+                }
+            )
+            .unwrap_err(),
+            TaskError::InvalidLimits("max_output_bytes exceeds the absolute cap")
+        );
+        assert_eq!(
+            TaskManager::new("bad\nowner", TaskLimits::default()).unwrap_err(),
+            TaskError::InvalidLabel
+        );
+        let mut tasks = manager();
+        assert_eq!(
+            tasks.submit("bad\nlabel", |_ctx| Ok(Vec::new())),
+            Err(TaskError::InvalidLabel)
+        );
+    }
+}

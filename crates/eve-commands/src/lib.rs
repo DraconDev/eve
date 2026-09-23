@@ -1,0 +1,349 @@
+//! Declarative slash-commands and prompt assets (EVE-35).
+//!
+//! See `docs/design/commands-nav-v0.md`. Assets are data: discovery
+//! reads explicitly named directories, resolution substitutes text,
+//! and nothing here executes plugins, shells, or models.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Largest single asset accepted (refused before parsing).
+pub const MAX_ASSET_BYTES: u64 = 64 * 1024;
+/// Longest description line accepted.
+pub const MAX_DESC_CHARS: usize = 256;
+/// Command names: lowercase ASCII alnum + `-`, 1..=64 chars.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// One malformed asset or unreadable file. Names the file and the
+/// decisive fact; discovery collects these per file rather than
+/// letting one bad asset blind every command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetError {
+    Io { file: PathBuf, detail: String },
+    TooLarge { file: PathBuf },
+    BadName { file: PathBuf, reason: String },
+    StemMismatch { file: PathBuf, header: String },
+    MissingSeparator { file: PathBuf },
+    EmptyBody { file: PathBuf },
+    BadDescription { file: PathBuf },
+}
+
+impl fmt::Display for AssetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AssetError::Io { file, detail } => {
+                write!(f, "command asset {}: I/O: {detail}", file.display())
+            }
+            AssetError::TooLarge { file } => write!(
+                f,
+                "command asset {}: past {MAX_ASSET_BYTES} bytes",
+                file.display()
+            ),
+            AssetError::BadName { file, reason } => {
+                write!(f, "command asset {}: bad name: {reason}", file.display())
+            }
+            AssetError::StemMismatch { file, header } => write!(
+                f,
+                "command asset {}: header names {header:?}, file stem differs",
+                file.display()
+            ),
+            AssetError::MissingSeparator { file } => write!(
+                f,
+                "command asset {}: missing `---` header separator",
+                file.display()
+            ),
+            AssetError::EmptyBody { file } => {
+                write!(f, "command asset {}: empty prompt body", file.display())
+            }
+            AssetError::BadDescription { file } => write!(
+                f,
+                "command asset {}: description past {MAX_DESC_CHARS} chars",
+                file.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AssetError {}
+
+/// Same command name, different body, in two files. The index keeps
+/// the first directory's asset and reports every collision: no merge,
+/// no precedence magic beyond first-dir-wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collision {
+    pub name: String,
+    pub kept: PathBuf,
+    pub dropped: PathBuf,
+}
+
+/// Resolution failure. Unknown names are never prefix-guessed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    MissingSlash { input: String },
+    Unknown { name: String },
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResolveError::MissingSlash { input } => {
+                write!(f, "not a command (missing `/` prefix): {input:?}")
+            }
+            ResolveError::Unknown { name } => write!(f, "unknown command {name:?}"),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+/// One parsed prompt asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandAsset {
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    pub source: PathBuf,
+}
+
+/// A resolved invocation: the asset plus verbatim argument text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommand<'a> {
+    pub asset: &'a CommandAsset,
+    pub args: String,
+}
+
+impl<'a> ResolvedCommand<'a> {
+    /// Expand `{args}` over the body (verbatim, no quoting or shell
+    /// interpretation). Unknown `{...}` tokens stay literal.
+    pub fn apply(&self) -> String {
+        self.asset.body.replace("{args}", &self.args)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Parse one asset file's text. `stem` is the file stem the header
+/// name must match; `source` is recorded for diagnostics.
+pub fn parse_asset(stem: &str, text: &str, source: &Path) -> Result<CommandAsset, AssetError> {
+    let file = source.to_path_buf();
+    let bad_name = |reason: &str| AssetError::BadName {
+        file: file.clone(),
+        reason: reason.to_string(),
+    };
+    let mut lines = text.lines();
+    let title = lines
+        .next()
+        .ok_or_else(|| AssetError::MissingSeparator { file: file.clone() })?;
+    let name = title
+        .strip_prefix("# ")
+        .ok_or_else(|| bad_name("first line must be `# <name>`"))?;
+    if !valid_name(name) {
+        return Err(bad_name("lowercase ASCII alnum + `-`, 1..=64 chars"));
+    }
+    if name != stem {
+        return Err(AssetError::StemMismatch {
+            file: file.clone(),
+            header: name.to_string(),
+        });
+    }
+    let mut description = String::new();
+    let mut separator = false;
+    for line in lines.by_ref() {
+        if line == "---" {
+            separator = true;
+            break;
+        }
+        if let Some(desc) = line.strip_prefix("> ") {
+            if desc.chars().count() > MAX_DESC_CHARS {
+                return Err(AssetError::BadDescription { file: file.clone() });
+            }
+            if !description.is_empty() {
+                description.push('\n');
+            }
+            description.push_str(desc);
+        } else if line.trim().is_empty() {
+            continue;
+        } else {
+            return Err(AssetError::MissingSeparator { file: file.clone() });
+        }
+    }
+    if !separator {
+        return Err(AssetError::MissingSeparator { file: file.clone() });
+    }
+    let body: String = lines.collect::<Vec<_>>().join("\n");
+    if body.trim().is_empty() {
+        return Err(AssetError::EmptyBody { file: file.clone() });
+    }
+    Ok(CommandAsset {
+        name: name.to_string(),
+        description,
+        body,
+        source: file,
+    })
+}
+
+/// What `discover` found: the index plus every per-file report.
+/// Malformed assets never fail the whole scan; only an unreadable
+/// directory itself is fatal (`Err`).
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub index: CommandIndex,
+    pub malformed: Vec<AssetError>,
+    pub collisions: Vec<Collision>,
+    pub identical_shadows: Vec<(String, PathBuf)>,
+}
+
+/// Name → asset, first directory wins. Discovery only: resolution
+/// never touches the filesystem.
+#[derive(Debug, Default)]
+pub struct CommandIndex {
+    assets: BTreeMap<String, CommandAsset>,
+}
+
+impl CommandIndex {
+    /// Discover `<dir>/*.md` across explicit operator-named
+    /// directories, in order. No recursion, no ambient search, no
+    /// subprocesses, no plugin imports — files are read as data.
+    pub fn discover(dirs: &[&Path]) -> Result<ScanReport, AssetError> {
+        let mut report = ScanReport::default();
+        for dir in dirs {
+            let entries = fs::read_dir(dir).map_err(|e| AssetError::Io {
+                file: dir.to_path_buf(),
+                detail: e.to_string(),
+            })?;
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|ext| ext == "md") && p.is_file())
+                .collect();
+            files.sort();
+            for file in files {
+                let stem = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let bytes = fs::read(&file).map_err(|e| AssetError::Io {
+                    file: file.clone(),
+                    detail: e.to_string(),
+                })?;
+                if bytes.len() as u64 > MAX_ASSET_BYTES {
+                    report.malformed.push(AssetError::TooLarge { file });
+                    continue;
+                }
+                let text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        report.malformed.push(AssetError::BadName {
+                            file,
+                            reason: "not valid UTF-8".to_string(),
+                        });
+                        continue;
+                    }
+                };
+                match parse_asset(&stem, &text, &file) {
+                    Err(error) => report.malformed.push(error),
+                    Ok(asset) => {
+                        if let Some(kept) = report.index.assets.get(&asset.name) {
+                            if kept.body == asset.body {
+                                report.identical_shadows.push((asset.name.clone(), file));
+                            } else {
+                                report.collisions.push(Collision {
+                                    name: asset.name.clone(),
+                                    kept: kept.source.clone(),
+                                    dropped: file,
+                                });
+                            }
+                        } else {
+                            report.index.assets.insert(asset.name.clone(), asset);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Resolve `/name args...`: `/` prefix required, name exact.
+    pub fn resolve(&self, input: &str) -> Result<ResolvedCommand<'_>, ResolveError> {
+        let rest = input
+            .strip_prefix('/')
+            .ok_or_else(|| ResolveError::MissingSlash {
+                input: input.to_string(),
+            })?;
+        let (name, args) = match rest.find(char::is_whitespace) {
+            Some(at) => (&rest[..at], rest[at..].trim_start().to_string()),
+            None => (rest, String::new()),
+        };
+        match self.assets.get(name) {
+            Some(asset) => Ok(ResolvedCommand { asset, args }),
+            None => Err(ResolveError::Unknown {
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CommandAsset> {
+        self.assets.get(name)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.assets.keys().map(String::as_str).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.assets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(text: &str) -> Result<CommandAsset, AssetError> {
+        parse_asset("review", text, Path::new("review.md"))
+    }
+
+    #[test]
+    fn minimal_asset_parses() {
+        let parsed = asset("# review\n---\nLook at {args}.").unwrap();
+        assert_eq!(parsed.name, "review");
+        assert_eq!(parsed.description, "");
+        assert_eq!(parsed.body, "Look at {args}.");
+    }
+
+    #[test]
+    fn malformed_shapes_rejected() {
+        assert!(matches!(
+            asset("no title\n---\nbody"),
+            Err(AssetError::BadName { .. })
+        ));
+        assert!(matches!(
+            asset("# review\nno separator\nbody"),
+            Err(AssetError::MissingSeparator { .. })
+        ));
+        assert!(matches!(
+            asset("# review\n---\n   "),
+            Err(AssetError::EmptyBody { .. })
+        ));
+        assert!(matches!(
+            parse_asset("other", "# review\n---\nbody", Path::new("other.md")),
+            Err(AssetError::StemMismatch { .. })
+        ));
+        assert!(matches!(
+            asset("# REV\n---\nbody"),
+            Err(AssetError::BadName { .. })
+        ));
+    }
+}

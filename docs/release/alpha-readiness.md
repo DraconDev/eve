@@ -1,0 +1,74 @@
+# Eve alpha readiness report (EVE-51)
+
+Local verification only. Nothing was published, pushed, or released;
+artifacts stay on the build machine (`/tmp/eve51-dist` for this run,
+reproducible via `dist/` scripts).
+
+## Reproduction
+
+```sh
+bash dist/package.sh /tmp/eve51-dist   # native tarball + WASM bundle + SHA256SUMS
+bash dist/smoke.sh /tmp/eve51-dist     # checksums, version probe, preamble, notices, install channel
+bash scripts/verify.sh all             # fmt, check, clippy, test, msrv
+bash scripts/test-gates.sh             # 7 negative gate-fixture cases
+```
+
+All commands offline (`--locked`, vendored sources) except the
+pre-installed toolchains they invoke.
+
+## Build under test
+
+- Version `0.1.0`, profile `debug` (test default; `--release` is the human channel, same layout).
+- Toolchain 1.97.1, declared MSRV 1.95 (`rust-version`, `Cargo.toml`).
+- Lockfile v4, hash recorded in each bundle `manifest.json`.
+- Notices cover 179 vendored crates (`THIRD-PARTY-NOTICES`, generated offline).
+
+## Gate results (this run)
+
+| Gate | Result |
+|------|--------|
+| `verify.sh fmt` | PASS |
+| `verify.sh check` | PASS |
+| `verify.sh clippy` (`-D warnings`) | PASS, no issues |
+| `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 434 passed, 110 suites |
+| `verify.sh msrv` (declared MSRV 1.95) | PASS |
+| `test-gates.sh` negative fixtures | PASS — 7 cases |
+| `dist/smoke.sh` on packaged bundles | PASS — checksums OK, `eve 0.1.0` probe, WASM preamble OK, install channel OK |
+| `eve-cli/tests/package.rs` (in-suite packaging smoke) | PASS (within workspace test count) |
+
+Fixes applied during verification (no thresholds weakened, no
+gate skipped): `scripts/verify.sh` msrv read a hardcoded 1.75.0
+that cannot parse the v4 lockfile — it now resolves the
+workspace-declared `rust-version`; `scripts/test-gates.sh`
+fixture gained `rust-version` so the copied script resolves the
+same way, and the parser tolerates spaced/unspaced `=`.
+
+## Supported platforms
+
+| Target | Status |
+|---|---|
+| `x86_64-unknown-linux-gnu` | Validated (this report; NixOS kernel 7.0.9, rustc 1.97.1) |
+| `aarch64-unknown-linux-gnu` | Not validated: no runner available |
+| `x86_64-apple-darwin` / `aarch64-apple-darwin` | Not validated: no runner available |
+| `x86_64-pc-windows-msvc` | Not validated: no runner available; scripts assume POSIX |
+
+`package.sh` records the actual host triple and refuses to stamp
+any other triple as validated.
+
+## Known limits
+
+- Soak evidence is the bounded short-run harness (`eve-soak`,
+  thresholds 10% RSS / 1% idle / flat FDs); the planned 8-hour
+  scenarios have not run — no "bounded long-session" claim is made.
+- `missing: fds` appears on hosts where foreign fd dirs are
+  unreadable; metrics are reported missing, never fabricated.
+- WASM host adoption would raise the MSRV floor for that crate
+  (see `wasm-substrate-v0.md`); the alpha ships the current floor.
+- Only `debug`-profile bundles were smoked; `--release` shares the
+  layout but was not re-smoked in this run.
+
+## Blocking issues
+
+None. Every gate above passes on the validated target; the two
+script-staleness failures found during this run were fixed in-tree
+and re-verified green.

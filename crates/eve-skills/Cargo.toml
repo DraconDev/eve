@@ -1,0 +1,13 @@
+[package]
+name = "eve-skills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-core = { path = "../eve-core" }

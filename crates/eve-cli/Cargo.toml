@@ -1,0 +1,26 @@
+[package]
+name = "eve-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "eve"
+path = "src/main.rs"
+
+[dependencies]
+eve-config = { path = "../eve-config" }
+eve-core = { path = "../eve-core" }
+eve-provider = { path = "../eve-provider" }
+ratatui = "0.29.0"
+eve-conformance = { path = "../eve-conformance" }
+eve-install = { path = "../eve-install" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-tui = { path = "../eve-tui" }
+eve-frontend = { path = "../eve-frontend" }
+eve-loop = { path = "../eve-loop" }
+eve-skills = { path = "../eve-skills" }
+
+[lints]
+workspace = true

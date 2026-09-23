@@ -1,0 +1,12 @@
+[package]
+name = "eve-observe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+
+[lints]
+workspace = true

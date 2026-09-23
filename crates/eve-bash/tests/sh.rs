@@ -1,0 +1,311 @@
+//! `eve-bash` against controlled local fixtures only (`echo`,
+//! `exit`, `sleep`, floods): no untrusted repository commands, no
+//! user data. Every wait is a supervisor-side deadline; the only
+//! local loop is a `yield_now` reap watch with a hard bound.
+
+use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_OUTPUT_BYTES, METHODS};
+use eve_core::ids::PluginId;
+use eve_supervise::{SuperviseConfig, Supervisor};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eve-bash"))
+}
+
+fn plugin() -> PluginId {
+    PluginId::new("p-sh").unwrap()
+}
+
+fn config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_secs(1),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::ZERO,
+        restart_max: Duration::ZERO,
+    }
+}
+
+fn spawn() -> Supervisor {
+    let mut supervised = Supervisor::new(config());
+    supervised
+        .spawn(plugin(), &bin(), &[])
+        .expect("eve-bash spawns");
+    supervised
+}
+
+fn call(supervised: &mut Supervisor, params: &str) -> Result<Vec<u8>, i32> {
+    supervised
+        .call(
+            &plugin(),
+            "bash/run",
+            params.as_bytes(),
+            Duration::from_secs(30),
+        )
+        .expect("transport works")
+        .map_err(|failure| failure.code)
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-bash-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+#[test]
+fn echo_and_workdir_fixtures() {
+    let mut supervised = spawn();
+    let out = call(&mut supervised, r#"{"command": "echo hello"}"#).expect("echo works");
+    assert_eq!(out, b"hello\n");
+    let root = workspace("workdir");
+    let out = call(
+        &mut supervised,
+        &format!(r#"{{"command": "pwd", "workdir": "{}"}}"#, root.display()),
+    )
+    .expect("workdir works");
+    assert_eq!(out, format!("{}\n", root.display()).into_bytes());
+}
+
+#[test]
+fn nonzero_exit_reports_status() {
+    let mut supervised = spawn();
+    let code = call(&mut supervised, r#"{"command": "echo oops >&2; exit 3"}"#)
+        .expect_err("nonzero fails");
+    assert_eq!(code, -32020);
+    // The plugin survives a failed command.
+    let out = call(&mut supervised, r#"{"command": "echo again"}"#).expect("alive");
+    assert_eq!(out, b"again\n");
+}
+
+#[test]
+fn timeout_kills_and_plugin_survives() {
+    let mut supervised = spawn();
+    let start = Instant::now();
+    let code = call(
+        &mut supervised,
+        r#"{"command": "sleep 30", "timeout_ms": 500}"#,
+    )
+    .expect_err("sleep times out");
+    assert_eq!(code, -32021);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "timeout is prompt"
+    );
+    let out = call(&mut supervised, r#"{"command": "echo back"}"#).expect("alive after kill");
+    assert_eq!(out, b"back\n");
+}
+
+#[test]
+fn saturation_caps_output_with_marker() {
+    let mut supervised = spawn();
+    let start = Instant::now();
+    let out = call(
+        &mut supervised,
+        r#"{"command": "yes", "timeout_ms": 15000}"#,
+    )
+    .expect("flood saturates instead of failing");
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "saturation is prompt"
+    );
+    assert!(
+        out.len() < 65536,
+        "under the call budget, got {}",
+        out.len()
+    );
+    assert!(
+        out.len() > MAX_OUTPUT_BYTES,
+        "cap plus marker, got {}",
+        out.len()
+    );
+    let marker = format!("\n[eve-bash: output truncated at {MAX_OUTPUT_BYTES} bytes]\n");
+    assert!(out.ends_with(marker.as_bytes()), "marker terminates output");
+}
+
+#[cfg(unix)]
+fn cleaned(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|tail| tail.trim_start().starts_with('Z')),
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn cancel_kills_inflight_call_and_plugin_survives() {
+    use std::sync::{Arc, Mutex};
+    let root = workspace("cancel");
+    let supervised = Arc::new(Mutex::new(spawn()));
+    let control = supervised
+        .lock()
+        .expect("lock")
+        .control_for(&plugin())
+        .expect("control handle");
+    let worker = Arc::clone(&supervised);
+    let params = format!(
+        r#"{{"command": "sleep 60 & echo $! > pid.txt; wait", "timeout_ms": 60000, "workdir": "{}"}}"#,
+        root.display()
+    );
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || {
+        worker.lock().expect("lock").call(
+            &plugin(),
+            "bash/run",
+            params.as_bytes(),
+            Duration::from_secs(20),
+        )
+    });
+    // Sync on the shell itself: the pid file proves the in-flight
+    // call reached the plugin before the cancel is sent. Bounded
+    // `yield_now` watch, never sleep.
+    while !root.join("pid.txt").exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "in-flight call starts"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        control.try_notify(CANCEL_EVENT, b""),
+        "cooperative cancel delivers"
+    );
+    let inner = handle
+        .join()
+        .expect("worker joined")
+        .expect("transport works");
+    let code = inner.expect_err("cancel settles as error").code;
+    assert_eq!(code, -32022);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "cancel is prompt, not a timeout"
+    );
+    let pid = std::fs::read_to_string(root.join("pid.txt"))
+        .expect("grandchild recorded")
+        .trim()
+        .to_string();
+    while !cleaned(&pid) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "grandchild reaped after cancel"
+        );
+        std::thread::yield_now();
+    }
+    let out = supervised
+        .lock()
+        .expect("lock")
+        .call(
+            &plugin(),
+            "bash/run",
+            br#"{"command": "echo resumed"}"#,
+            Duration::from_secs(5),
+        )
+        .expect("transport works")
+        .expect("alive after cancel");
+    assert_eq!(out, b"resumed\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn timeout_cleans_grandchildren() {
+    let root = workspace("grandchild");
+    let mut supervised = spawn();
+    let code = call(
+        &mut supervised,
+        &format!(
+            r#"{{"command": "sleep 60 & echo $! > pid.txt; wait", "timeout_ms": 500, "workdir": "{}"}}"#,
+            root.display()
+        ),
+    )
+    .expect_err("wait times out");
+    assert_eq!(code, -32021);
+    let pid = std::fs::read_to_string(root.join("pid.txt"))
+        .expect("grandchild recorded")
+        .trim()
+        .to_string();
+    assert!(!pid.is_empty());
+    // Bounded reap watch: `yield_now`, never sleep. A zombie (Z) or
+    // absent entry both prove the group kill landed; init reaps the
+    // orphan promptly.
+    let start = Instant::now();
+    while !cleaned(&pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "grandchild reaped after group kill"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn malformed_and_bounds_map_to_taxonomy() {
+    let mut supervised = spawn();
+    let cases: &[(&str, i32)] = &[
+        (r#"{"command": ""}"#, -32602),
+        (r#"{"command": "echo x", "timeout_ms": 0}"#, -32602),
+        (r#"{"command": "echo x", "timeout_ms": 300001}"#, -32602),
+        (r#"{"command": "echo x", "timeout_ms": "fast"}"#, -32602),
+        (r#"{"command": "echo x", "workdir": "relative"}"#, -32011),
+        (
+            r#"{"command": "echo x", "workdir": "/no/such/dir/eve-bash"}"#,
+            -32011,
+        ),
+    ];
+    for (params, want) in cases {
+        let code = call(&mut supervised, params).expect_err("rejected");
+        assert_eq!(code, *want, "for {params}");
+    }
+    let big = "x".repeat(32 * 1024 + 1);
+    let code = call(&mut supervised, &format!(r#"{{"command": "{big}"}}"#))
+        .expect_err("oversize command refused");
+    assert_eq!(code, -32013);
+    let code = supervised
+        .call(&plugin(), "bash/exec", b"{}", Duration::from_secs(5))
+        .expect("transport works")
+        .expect_err("unknown method fails")
+        .code;
+    assert_eq!(code, -32601);
+}
+
+#[test]
+fn manifest_matches_served_method() {
+    assert_eq!(METHODS, ["bash/run"]);
+    let staged = manifest();
+    assert_eq!(staged.id.as_str(), "eve-bash");
+    assert_eq!(staged.contributions.len(), 1);
+    assert_eq!(staged.contributions[0].name, "bash/run");
+    let catalog = descriptors();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].name, "bash/run");
+    assert_eq!(catalog[0].params.required.len(), 1);
+}
+
+/// The shared conformance suite runs the production binary:
+/// protocol + clean shutdown + one echo roundtrip proving the
+/// exact success bytes.
+#[test]
+fn shared_conformance_suite() {
+    use eve_conformance::{PluginTarget, Suite, ToolCase, ToolExpect};
+    let target = PluginTarget::new(bin(), vec![]);
+    let report = Suite::new(Default::default())
+        .protocol()
+        .lifecycle()
+        .tools(vec![ToolCase {
+            method: "bash/run".to_string(),
+            params_json: r#"{"command": "echo hello"}"#.to_string(),
+            expect: ToolExpect::OkEquals(b"hello\n".to_vec()),
+        }])
+        .run(&target);
+    assert_eq!(report.failed(), 0, "{}", report.render(&target));
+}

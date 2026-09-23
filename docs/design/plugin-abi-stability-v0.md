@@ -1,0 +1,42 @@
+# Plugin ABI stability policy (protocol v0)
+
+## Status
+
+Protocol v0 (wire label `"0.1.0"`, normatively specified in
+`docs/design/plugin-protocol-v0.md`, implemented in
+`crates/eve-plugin-api`) is **frozen** as Eve's stable plugin ABI.
+Protocol v1 (`"1.0.0"`) is the same framing declared stable (see
+`docs/design/compat-matrix-v0.md`); the host offers v0 and accepts
+either label.
+
+## What "frozen" means
+
+- The v0 wire bytes never change incompatibly: one LF-terminated UTF-8
+  JSON object per line, the `eve/handshake` shape, `tool/*` /
+  `provider/*` / `eve/*` method envelopes, canonical member order on
+  encode, and the 1 MiB frame cap are fixed.
+- Evolution happens in SDKs, not on the wire. `crates/eve-plugin-sdk`
+  (Rust; Python/TypeScript to follow) absorbs convenience and
+  hardening; plugins written against the SDK keep working across SDK
+  releases without re-negotiation.
+- Additive host capabilities (new methods, new notifications) are
+  allowed only when old plugins ignore them safely: unknown methods
+  already answer `-32601`, unknown notifications are already ignored.
+  Anything that breaks those two rules is a new protocol version,
+  not a v0 change.
+
+## Versioning and migration
+
+- v0 → v1 migration follows EVE-39 (stabilization and migration
+  matrix): both versions pass parameterized conformance before and
+  after any migration step.
+- The starter templates (`templates/plugin-rust`, Python,
+  TypeScript) always target the frozen ABI through their SDKs;
+  `crates/eve-plugin-sdk/src/lib.rs` is byte-identical with the Rust
+  template's `sdk.rs` (enforced by `tests/sync.rs`).
+
+## Non-goals
+
+- This freeze covers wire bytes only. Host tool catalogs, approval
+  policy defaults, sandboxing, and the plugin manifest schema evolve
+  under their own docs with their own compatibility rules.

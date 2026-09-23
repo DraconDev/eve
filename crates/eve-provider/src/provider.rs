@@ -1,0 +1,248 @@
+//! Provider contracts: chat requests, stream chunks, finish reasons,
+//! usage, errors, cancellation, and redacted configuration.
+//!
+//! The vocabulary is transport-neutral; `crate::openai` binds it to one
+//! OpenAI-compatible SSE endpoint. Chunk kinds map 1:1 onto the agent
+//! loop's event vocabulary (`Text` → text chunk, assembled
+//! `ToolCallDelta`s → tool call, `Finish` → turn end).
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Default idle-read deadline: a stream silent longer than this fails
+/// with [`ProviderError::Timeout`].
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default connect/send deadline.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard ceiling for the idle-read deadline (operator choice beyond
+/// this is clamped, never honored silently).
+pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Message role in a chat request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl ChatRole {
+    /// Wire token sent to the provider.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatRole::System => "system",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        }
+    }
+}
+
+/// One message in a chat request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// Role token.
+    pub role: ChatRole,
+    /// UTF-8 text content.
+    pub content: String,
+}
+
+/// A callable tool advertised to the provider. `parameters_json` is
+/// embedded verbatim and must be valid JSON (checked at send time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDef {
+    /// Function name.
+    pub name: String,
+    /// Human description.
+    pub description: String,
+    /// JSON Schema object, serialized.
+    pub parameters_json: String,
+}
+
+/// A chat request bound for one model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatRequest {
+    /// Provider-side model id (non-empty).
+    pub model: String,
+    /// Conversation prefix, oldest first.
+    pub messages: Vec<ChatMessage>,
+    /// Tools the model may call (empty = none advertised).
+    pub tools: Vec<ToolDef>,
+}
+
+/// One streamed chunk. Tool calls arrive as per-index deltas and are
+/// assembled by the caller (the agent loop in M1); the adapter never
+/// invents argument bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chunk {
+    /// `delta.content` text fragment.
+    Text(String),
+    /// One `delta.tool_calls[]` fragment.
+    ToolCallDelta {
+        /// Stream index the fragments accumulate under.
+        index: u32,
+        /// Call id fragment (first fragment carries it).
+        id: String,
+        /// Function name fragment.
+        name: String,
+        /// Raw `arguments` JSON fragment.
+        arguments: String,
+    },
+    /// Billing counters reported by the provider.
+    Usage(Usage),
+    /// `finish_reason` translated; also the stream's return value.
+    Finish(FinishReason),
+}
+
+/// Why the provider stopped generating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// Natural end (`stop`).
+    Stop,
+    /// Token limit (`length`).
+    Length,
+    /// Tool calls emitted (`tool_calls`).
+    ToolCalls,
+}
+
+/// Billing counters. Missing fields decode as zero, never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Prompt tokens consumed.
+    pub prompt_tokens: u64,
+    /// Completion tokens generated.
+    pub completion_tokens: u64,
+    /// Provider-reported total (not recomputed).
+    pub total_tokens: u64,
+}
+
+/// Cooperative cancellation flag. Cloneable across threads; the read
+/// loop checks it after every chunk delivery and every read, and a
+/// set flag reports [`ProviderError::Cancelled`] even when the
+/// `[DONE]` tail is already buffered (cancel wins all ties).
+#[derive(Debug, Clone)]
+pub struct CancelFlag {
+    flag: Arc<AtomicBool>,
+}
+
+impl CancelFlag {
+    /// New unset flag.
+    pub fn new() -> Self {
+        CancelFlag {
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Set the flag (idempotent).
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    /// True once [`CancelFlag::cancel`] ran.
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for CancelFlag {
+    fn default() -> Self {
+        CancelFlag::new()
+    }
+}
+
+/// Provider failure taxonomy. Error strings carry token-safe heads
+/// only — never request bodies, never credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    /// TCP/connect/IO failure with a sanitized head.
+    Transport(String),
+    /// Connect, send, or idle-read deadline exceeded.
+    Timeout,
+    /// Non-2xx status with a bounded, sanitized body head.
+    Status {
+        /// HTTP status code.
+        code: u16,
+        /// Bounded body head (token-safe).
+        head: String,
+    },
+    /// Bad status line/headers/JSON/SSE framing, unknown finish
+    /// reason, clean `[DONE]` without a finish reason, oversize
+    /// line or body. A well-formed peer that misbehaves is a
+    /// content verdict: never retried. (Truncation — EOF without
+    /// `[DONE]` — is `Transport`, not this.)
+    Protocol(String),
+    /// Cancel flag observed mid-stream. The caller decides whether
+    /// to retry; the adapter never retries on its own.
+    Cancelled,
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProviderError::Transport(head) => write!(f, "provider transport: {head}"),
+            ProviderError::Timeout => write!(f, "provider timeout"),
+            ProviderError::Status { code, head } => {
+                write!(f, "provider status {code}: {head}")
+            }
+            ProviderError::Protocol(detail) => write!(f, "provider protocol: {detail}"),
+            ProviderError::Cancelled => write!(f, "provider cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// Adapter configuration. The key is redacted in `Debug` by
+/// construction and touches only the `Authorization` header bytes
+/// built at send time; `Display` is deliberately absent so no
+/// logging path can print the config wholesale.
+#[derive(Clone)]
+pub struct ProviderConfig {
+    /// `http://` loopback-or-operator URL, or `https://` upgraded
+    /// with the vendored rustls stack (see `openai.rs`).
+    pub base_url: String,
+    /// Bearer credential (redacted everywhere but the header).
+    pub api_key: String,
+    /// Default model id when the request leaves it to config.
+    pub model: String,
+    /// Connect/send deadline.
+    pub connect_timeout: Duration,
+    /// Idle-read deadline (clamped to [`MAX_IDLE_TIMEOUT`]).
+    pub idle_timeout: Duration,
+}
+
+impl ProviderConfig {
+    /// Config with default timeouts.
+    pub fn new(base_url: &str, api_key: &str, model: &str) -> Self {
+        ProviderConfig {
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        }
+    }
+
+    /// One-line summary safe for logs (no key material).
+    pub fn redacted_summary(&self) -> String {
+        format!(
+            "base_url={} model={} api_key=<redacted>",
+            self.base_url, self.model
+        )
+    }
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
+}

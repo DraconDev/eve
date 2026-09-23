@@ -1,0 +1,2518 @@
+//! Eve CLI: binary wiring for the core, TUI and headless hosts.
+
+mod oauth;
+mod plugin;
+mod session;
+mod turn;
+
+use std::path::Path;
+
+fn usage() -> ! {
+    eprintln!("usage: eve [chat [session-root]]");
+    eprintln!(
+        "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
+    );
+    eprintln!("       eve usage [session-root]");
+    eprintln!("       eve login <provider> [base-url] < key.txt");
+    eprintln!("       eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]");
+    eprintln!("       eve auth check [provider]");
+    eprintln!("       eve models <provider> [--refresh]");
+    eprintln!("       eve logout <provider>");
+    eprintln!("       eve skills list [skill-root]");
+    eprintln!("       eve skills install <local-dir> [skill-root] [--replace]");
+    eprintln!(
+        "       eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]"
+    );
+    eprintln!("       eve plugin new <name> <dir>");
+    eprintln!("       eve plugin dev [dir] [--watch]");
+    eprintln!("       eve plugin trace <binary> <frames-file> [--timeout <secs>]");
+    eprintln!("       eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]");
+    eprintln!("       eve plugin add <source> --name <n> [plugins-dir] [--replace]");
+    eprintln!("       eve plugin add <remote> --git-commit <sha> --name <n> [plugins-dir] [--replace] [--git-bin <path>]");
+    eprintln!("       eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]");
+    eprintln!("       eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]");
+    eprintln!("       eve plugin list [plugins-dir]");
+    eprintln!("       eve plugin update <name> <source> [plugins-dir] [--git-commit <sha> --git-bin <path>] [--cargo --cargo-bin <path>] [--bundle --sha256 <hex> --tar-bin <path>]");
+    eprintln!("       eve plugin remove <name> [plugins-dir]");
+    eprintln!("       eve plugin enable|disable <name> [plugins-dir]");
+    eprintln!("       eve plugin loadout");
+    eprintln!("       eve replay <session-segments-dir> <session-id>");
+    eprintln!("       eve run --headless <session-root> [session-id]");
+    eprintln!("       eve list <session-segments-dir>");
+    eprintln!("       eve resume --headless <session-root> <session-id>");
+    eprintln!("With no subcommand, eve opens the interactive TUI.");
+    std::process::exit(2);
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let first = args.next();
+    // Version probe for packaged-artifact smoke tests (EVE-43).
+    if matches!(first.as_deref(), Some("--version") | Some("-V")) {
+        println!("eve {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // Bare `eve` (or `eve chat`) opens the interactive TUI; `cargo r` is the shortcut.
+    if first.is_none() {
+        run_chat(Path::new(".eve-chat"));
+        return;
+    }
+    if matches!(first.as_deref(), Some("chat")) {
+        let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
+        if args.next().is_some() {
+            usage();
+        }
+        run_chat(Path::new(&dir));
+        return;
+    }
+    if matches!(first.as_deref(), Some("exec")) {
+        // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
+        // crossing `--` keeps prompts starting with `--` intact.
+        let rest: Vec<String> = args.collect();
+        let mut root = ".eve-chat".to_string();
+        let mut level = session::SandboxLevel::Off;
+        let mut words: Vec<String> = Vec::new();
+        let mut index = 0;
+        let mut flags_done = false;
+        while index < rest.len() {
+            let arg = &rest[index];
+            if !flags_done && arg == "--sandbox" {
+                index += 1;
+                let Some(name) = rest.get(index) else {
+                    usage();
+                };
+                level = session::Sandbox::parse(name).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                });
+            } else if !flags_done && arg == "--" {
+                flags_done = true;
+            } else if !flags_done && arg.starts_with("--") {
+                usage();
+            } else if words.is_empty() && index == 0 && !arg.starts_with('-') {
+                // A leading non-flag token is the session root when
+                // more tokens follow; a lone token is the prompt.
+                if rest.len() > 1 {
+                    root = arg.clone();
+                } else {
+                    words.push(arg.clone());
+                }
+            } else {
+                words.push(arg.clone());
+            }
+            index += 1;
+        }
+        if words.is_empty() {
+            usage();
+        }
+        run_exec(Path::new(&root), level, &words.join(" "));
+        return;
+    }
+    if matches!(first.as_deref(), Some("login")) {
+        let rest: Vec<String> = args.collect();
+        if rest.iter().any(|arg| arg == "--oauth") {
+            run_oauth_login(&rest);
+            return;
+        }
+        let mut items = rest.into_iter();
+        let (provider, base_url, extra) = (items.next(), items.next(), items.next());
+        let (Some(provider), extra) = (provider, extra) else {
+            usage();
+        };
+        if extra.is_some() {
+            usage();
+        }
+        run_login(&provider, base_url.as_deref());
+        return;
+    }
+    if matches!(first.as_deref(), Some("auth")) {
+        let rest: Vec<String> = args.collect();
+        match rest
+            .iter()
+            .map(|arg| arg.as_str())
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["check"] => run_auth_check(None),
+            ["check", provider] => run_auth_check(Some(provider)),
+            _ => usage(),
+        }
+        return;
+    }
+    if matches!(first.as_deref(), Some("logout")) {
+        let (provider, extra) = (args.next(), args.next());
+        let Some(provider) = provider else {
+            usage();
+        };
+        if extra.is_some() {
+            usage();
+        }
+        run_logout(&provider);
+        return;
+    }
+    if matches!(first.as_deref(), Some("usage")) {
+        let (dir, extra) = (args.next(), args.next());
+        if extra.is_some() {
+            usage();
+        }
+        run_usage(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
+        return;
+    }
+    if matches!(first.as_deref(), Some("models")) {
+        let rest: Vec<String> = args.collect();
+        let (provider, force_refresh) = match rest
+            .iter()
+            .map(|arg| arg.as_str())
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [provider] => (*provider, false),
+            [provider, "--refresh"] => (*provider, true),
+            _ => usage(),
+        };
+        run_models(provider, force_refresh);
+        return;
+    }
+    if matches!(first.as_deref(), Some("skills")) {
+        run_skills(args);
+    }
+    if matches!(first.as_deref(), Some("plugin")) {
+        run_plugin(args);
+    }
+    match (first.as_deref(), args.next(), args.next(), args.next()) {
+        (Some("replay"), Some(dir), Some(session), None) => {
+            replay(Path::new(&dir), &session);
+        }
+        (Some("run"), Some(flag), Some(dir), session) if flag == "--headless" => {
+            run_headless(Path::new(&dir), session.as_deref(), false);
+        }
+        (Some("list"), Some(dir), None, None) => {
+            list(Path::new(&dir));
+        }
+        (Some("resume"), Some(flag), Some(dir), Some(session)) if flag == "--headless" => {
+            run_headless(Path::new(&dir), Some(&session), true);
+        }
+        _ => usage(),
+    }
+}
+
+/// Local, offline skill management. Installation validates a skill, writes
+/// it atomically under the explicit root, then rebuilds the approval catalog
+/// so the printed names prove the registry/catalog projection.
+fn run_skills(mut args: impl Iterator<Item = String>) -> ! {
+    let Some(action) = args.next() else {
+        usage();
+    };
+    match action.as_str() {
+        "list" => {
+            let root = args
+                .next()
+                .unwrap_or_else(|| ".eve-chat/skills".to_string());
+            if args.next().is_some() {
+                usage();
+            }
+            let report =
+                eve_skills::SkillCatalog::discover(&[Path::new(&root)]).unwrap_or_else(|error| {
+                    eprintln!("skill discovery failed: {error}");
+                    std::process::exit(1);
+                });
+            for (_, skill) in report.index.iter() {
+                let tools: Vec<String> = skill
+                    .descriptors()
+                    .into_iter()
+                    .map(|descriptor| descriptor.name)
+                    .collect();
+                println!("{}\t{}", skill.manifest.name, tools.join(","));
+            }
+            if !report.malformed.is_empty() || !report.collisions.is_empty() {
+                eprintln!(
+                    "skills={} malformed={} collisions={} identical-shadows={}",
+                    report.index.len(),
+                    report.malformed.len(),
+                    report.collisions.len(),
+                    report.identical_shadows.len()
+                );
+            }
+            std::process::exit(0);
+        }
+        "install" => {
+            let Some(source) = args.next() else {
+                usage();
+            };
+            let mut root = ".eve-chat/skills".to_string();
+            let mut replace = false;
+            for argument in args {
+                if argument == "--replace" {
+                    replace = true;
+                } else if root == ".eve-chat/skills" {
+                    root = argument;
+                } else {
+                    usage();
+                }
+            }
+            let installed = eve_skills::SkillInstaller::new(&root)
+                .install_local(Path::new(&source), eve_skills::InstallOptions { replace })
+                .unwrap_or_else(|error| {
+                    eprintln!("skill install failed: {error}");
+                    std::process::exit(1);
+                });
+            let report =
+                eve_skills::SkillCatalog::discover(&[Path::new(&root)]).unwrap_or_else(|error| {
+                    eprintln!("skill catalog failed: {error}");
+                    std::process::exit(1);
+                });
+            let mut registry = eve_plugin_api::registry::Registry::new();
+            let catalog = report
+                .index
+                .build_tool_catalog(&mut registry, Vec::new())
+                .unwrap_or_else(|error| {
+                    eprintln!("skill catalog activation failed: {error}");
+                    std::process::exit(1);
+                });
+            println!(
+                "installed skill {} at {} ({} catalog tool(s))",
+                installed.name,
+                installed.destination.display(),
+                catalog.len()
+            );
+            for (name, _) in catalog.iter() {
+                println!("tool {name}");
+            }
+            std::process::exit(0);
+        }
+        "run" => {
+            let (Some(skill_name), Some(tool_name)) = (args.next(), args.next()) else {
+                usage();
+            };
+            let mut root = ".eve-chat/skills".to_string();
+            let mut params = "{}".to_string();
+            let mut timeout_secs: u64 = eve_skills::DEFAULT_SCRIPT_TIMEOUT_SECS;
+            let mut rest = args;
+            while let Some(argument) = rest.next() {
+                if argument == "--params" {
+                    let Some(value) = rest.next() else {
+                        usage();
+                    };
+                    params = value;
+                } else if argument == "--timeout" {
+                    let Some(value) = rest.next() else {
+                        usage();
+                    };
+                    timeout_secs = value.parse().unwrap_or(0);
+                    if !(1..=eve_skills::MAX_SCRIPT_TIMEOUT_SECS).contains(&timeout_secs) {
+                        usage();
+                    }
+                } else if root == ".eve-chat/skills" {
+                    root = argument;
+                } else {
+                    usage();
+                }
+            }
+            let report =
+                eve_skills::SkillCatalog::discover(&[Path::new(&root)]).unwrap_or_else(|error| {
+                    eprintln!("skill discovery failed: {error}");
+                    std::process::exit(1);
+                });
+            let Some(skill) = report.index.get(&skill_name) else {
+                eprintln!("unknown skill {skill_name:?} in {root}");
+                std::process::exit(1);
+            };
+            match eve_skills::run_skill_tool(
+                skill,
+                &tool_name,
+                &params,
+                std::time::Duration::from_secs(timeout_secs),
+            ) {
+                Ok(result) => {
+                    use std::io::Write;
+                    let stdout = std::io::stdout();
+                    let mut out = stdout.lock();
+                    out.write_all(&result.output).unwrap_or_else(|error| {
+                        eprintln!("cannot write result: {error}");
+                        std::process::exit(1);
+                    });
+                    if !result.stderr.is_empty() {
+                        eprintln!("stderr: {}", result.stderr);
+                    }
+                    if result.truncated {
+                        eprintln!("warning: output truncated (descendants held pipes)");
+                    }
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("skill run failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
+
+/// Builds a distributable plugin bundle from a project directory
+/// (bridge manifest, optional cargo build, deterministic tarball,
+/// checksum sidecar). No registry, no upload, no network.
+fn run_plugin_package(args: impl Iterator<Item = String>) -> ! {
+    let mut release = false;
+    let mut cargo_bin: Option<String> = None;
+    let mut tar_bin: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut rest = args;
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--release" => release = true,
+            "--cargo-bin" => {
+                if cargo_bin.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                cargo_bin = Some(value);
+            }
+            "--tar-bin" => {
+                if tar_bin.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                tar_bin = Some(value);
+            }
+            "--target" => {
+                if target.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                target = Some(value);
+            }
+            _ if argument.starts_with("--") => usage(),
+            _ => positionals.push(argument),
+        }
+    }
+    if positionals.len() != 2 {
+        usage();
+    }
+    let project = plugin::canonical_source_dir(&positionals[0]).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
+    // The output dir may not exist yet: absolutize without resolving.
+    let out_dir = {
+        let path = Path::new(&positionals[1]);
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    };
+    let cargo = plugin::resolve_tool_binary(cargo_bin.as_deref().unwrap_or("cargo"))
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+    let tar =
+        plugin::resolve_tool_binary(tar_bin.as_deref().unwrap_or("tar")).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+    match plugin::package_plugin(
+        &project,
+        &out_dir,
+        &cargo,
+        &tar,
+        release,
+        target.as_deref(),
+        None,
+    ) {
+        Ok(report) => {
+            println!("bundled {} ({})", report.bundle.display(), report.sha256);
+            println!(
+                "files: {}; {}",
+                report.files,
+                if report.deterministic {
+                    "deterministic archive"
+                } else {
+                    "non-deterministic tar: record the sha256 above"
+                }
+            );
+            println!(
+                "install: eve plugin add --bundle {} --sha256 {} --name <n>",
+                report.bundle.display(),
+                report.sha256
+            );
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("plugin package failed: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Install-store management over `eve-install`. Every source is
+/// operator-named (local path, git remote + exact commit, cargo
+/// project); nothing is discovered, resolved, or fetched implicitly.
+/// Fresh installs are disabled until `enable` says otherwise.
+enum StoreAction {
+    Add,
+    List,
+    Update,
+    Remove,
+    Enable,
+    Disable,
+}
+
+fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> ! {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut name: Option<String> = None;
+    let mut replace = false;
+    let mut git_commit: Option<String> = None;
+    let mut git_bin: Option<String> = None;
+    let mut cargo = false;
+    let mut cargo_bin: Option<String> = None;
+    let mut bundle: Option<String> = None;
+    let mut sha256: Option<String> = None;
+    let mut tar_bin: Option<String> = None;
+    let mut rest = args;
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--name" => {
+                if name.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                name = Some(value);
+            }
+            "--replace" => replace = true,
+            "--bundle" => {
+                if bundle.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                bundle = Some(value);
+            }
+            "--sha256" => {
+                if sha256.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                sha256 = Some(value);
+            }
+            "--tar-bin" => {
+                if tar_bin.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                tar_bin = Some(value);
+            }
+            "--git-commit" => {
+                if git_commit.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                git_commit = Some(value);
+            }
+            "--git-bin" => {
+                if git_bin.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                git_bin = Some(value);
+            }
+            "--cargo" => cargo = true,
+            "--cargo-bin" => {
+                if cargo_bin.is_some() {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                cargo_bin = Some(value);
+            }
+            _ if argument.starts_with("--") => usage(),
+            _ => positionals.push(argument),
+        }
+    }
+    if cargo && git_commit.is_some() {
+        usage();
+    }
+    if (cargo_bin.is_some() && !cargo) || (git_bin.is_some() && git_commit.is_none()) {
+        usage();
+    }
+    // Source kinds are exclusive; bundles carry their own checksum.
+    let kinds =
+        usize::from(bundle.is_some()) + usize::from(cargo) + usize::from(git_commit.is_some());
+    if kinds > 1 {
+        usage();
+    }
+    if bundle.is_some() {
+        match sha256.as_deref() {
+            Some(hex) if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
+            _ => usage(),
+        }
+        if cargo_bin.is_some() || git_bin.is_some() {
+            usage();
+        }
+    } else if sha256.is_some() || tar_bin.is_some() {
+        usage();
+    }
+    let mut store_dir = plugin::DEFAULT_PLUGINS_DIR.to_string();
+    let mut positional = positionals.into_iter();
+    // Per-action arity: trailing positional is always the store dir.
+    let (source, target_name) = match action {
+        StoreAction::Add => {
+            // Bundles arrive through the flag; every other kind
+            // takes the source positionally. The trailing store
+            // dir is allowed in both cases.
+            let source = if let Some(file) = bundle.clone() {
+                file
+            } else {
+                let Some(source) = positional.next() else {
+                    usage();
+                };
+                source
+            };
+            if positional.len() > 1 {
+                usage();
+            }
+            if let Some(dir) = positional.next() {
+                store_dir = dir;
+            }
+            let Some(name) = name else {
+                usage();
+            };
+            (Some(source), Some(name))
+        }
+        StoreAction::Update => {
+            let Some(target) = positional.next() else {
+                usage();
+            };
+            // Bundles arrive through the flag; every other kind
+            // takes the source positionally.
+            let source = if bundle.is_some() {
+                String::new()
+            } else {
+                let Some(source) = positional.next() else {
+                    usage();
+                };
+                source
+            };
+            if positional.len() > 1 {
+                usage();
+            }
+            if name.is_some() || replace {
+                usage();
+            }
+            if let Some(dir) = positional.next() {
+                store_dir = dir;
+            }
+            (Some(source), Some(target))
+        }
+        StoreAction::Remove | StoreAction::Enable | StoreAction::Disable => {
+            let Some(target) = positional.next() else {
+                usage();
+            };
+            if positional.len() > 1 {
+                usage();
+            }
+            if name.is_some()
+                || replace
+                || cargo
+                || cargo_bin.is_some()
+                || git_commit.is_some()
+                || git_bin.is_some()
+            {
+                usage();
+            }
+            if let Some(dir) = positional.next() {
+                store_dir = dir;
+            }
+            (None, Some(target))
+        }
+        StoreAction::List => {
+            // `list` takes only the optional store dir.
+            if positional.len() > 1
+                || name.is_some()
+                || replace
+                || cargo
+                || cargo_bin.is_some()
+                || git_commit.is_some()
+                || git_bin.is_some()
+            {
+                usage();
+            }
+            if let Some(dir) = positional.next() {
+                store_dir = dir;
+            }
+            (None, None)
+        }
+    };
+    let (mut installer, recovery) = eve_install::Installer::open(Path::new(&store_dir))
+        .unwrap_or_else(|error| {
+            eprintln!("cannot open plugin store {store_dir}: {error}");
+            std::process::exit(1);
+        });
+    for tag in &recovery.discarded_staging {
+        eprintln!("recovered: discarded staging {tag}");
+    }
+    for tag in &recovery.restored_from_backup {
+        eprintln!("recovered: restored {tag} from backup");
+    }
+    for tag in &recovery.dropped_backup {
+        eprintln!("recovered: dropped committed backup {tag}");
+    }
+    match action {
+        StoreAction::List => {
+            for status in installer.list() {
+                println!(
+                    "{}\t{}\t{}{}",
+                    status.name,
+                    status.version,
+                    if status.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    if status.build_pending {
+                        "\tbuild-pending"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            std::process::exit(0);
+        }
+        StoreAction::Remove => {
+            let target = target_name.unwrap_or_default();
+            match installer.remove(&target) {
+                Ok(eve_install::RemoveOutcome::Removed) => {
+                    println!("removed plugin {target}");
+                    std::process::exit(0);
+                }
+                Ok(eve_install::RemoveOutcome::Absent) => {
+                    println!("plugin {target} was not installed");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin remove failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        StoreAction::Enable => {
+            let target = target_name.unwrap_or_default();
+            match installer.enable(&target) {
+                Ok(_) => {
+                    println!("enabled plugin {target}");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin enable failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        StoreAction::Disable => {
+            let target = target_name.unwrap_or_default();
+            match installer.disable(&target) {
+                Ok(_) => {
+                    println!("disabled plugin {target}");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin disable failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        StoreAction::Add | StoreAction::Update => {
+            let target = target_name.unwrap_or_default();
+            let source = source.unwrap_or_default();
+            let is_update = matches!(action, StoreAction::Update);
+            // Resolve operator binaries up front so misuse fails
+            // before any staging or fetching starts.
+            let git_binary = git_bin
+                .as_deref()
+                .map(|bin| {
+                    plugin::resolve_tool_binary(bin).unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    })
+                })
+                .or_else(|| {
+                    git_commit.as_ref().map(|_| {
+                        plugin::resolve_tool_binary("git").unwrap_or_else(|error| {
+                            eprintln!("{error}");
+                            std::process::exit(2);
+                        })
+                    })
+                });
+            let cargo_binary = cargo_bin
+                .as_deref()
+                .map(|bin| {
+                    plugin::resolve_tool_binary(bin).unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    })
+                })
+                .or_else(|| {
+                    if cargo {
+                        Some(
+                            plugin::resolve_tool_binary("cargo").unwrap_or_else(|error| {
+                                eprintln!("{error}");
+                                std::process::exit(2);
+                            }),
+                        )
+                    } else {
+                        None
+                    }
+                });
+            let tar_binary = tar_bin
+                .as_deref()
+                .map(|bin| {
+                    plugin::resolve_tool_binary(bin).unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    })
+                })
+                .or_else(|| {
+                    bundle.as_ref().map(|_| {
+                        plugin::resolve_tool_binary("tar").unwrap_or_else(|error| {
+                            eprintln!("{error}");
+                            std::process::exit(2);
+                        })
+                    })
+                });
+            let outcome = if let Some(bundle_file) = bundle {
+                let tarball = plugin::canonical_source_dir(&bundle_file).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                });
+                let sha = sha256.unwrap_or_default();
+                let tar = tar_binary.unwrap_or_default();
+                if is_update {
+                    installer
+                        .upgrade_prebuilt(
+                            &target,
+                            &tarball,
+                            &sha,
+                            &tar,
+                            &eve_install::UpgradeOpts::default(),
+                        )
+                        .map(|outcome| match outcome {
+                            eve_install::UpgradeOutcome::Upgraded { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::UpgradeOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                } else {
+                    let opts = eve_install::InstallOpts {
+                        replace,
+                        fail_after_files: None,
+                    };
+                    installer
+                        .install_prebuilt(&target, &tarball, &sha, &tar, &opts)
+                        .map(|outcome| match outcome {
+                            eve_install::InstallOutcome::Installed { version } => {
+                                format!("installed plugin {target} {version}")
+                            }
+                            eve_install::InstallOutcome::Replaced { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::InstallOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                }
+            } else if let Some(commit) = git_commit {
+                // No `upgrade_git` exists by design: git updates are
+                // explicit replace-installs against a new pinned
+                // commit, with the previous tree retained for
+                // `rollback` when replacing.
+                let opts = eve_install::InstallOpts {
+                    replace: is_update || replace,
+                    fail_after_files: None,
+                };
+                installer
+                    .install_git(
+                        &target,
+                        &source,
+                        &commit,
+                        &git_binary.unwrap_or_default(),
+                        &opts,
+                    )
+                    .map(|outcome| match outcome {
+                        eve_install::InstallOutcome::Installed { version } => {
+                            format!("installed plugin {target} {version}")
+                        }
+                        eve_install::InstallOutcome::Replaced { version, .. } => {
+                            format!("updated plugin {target} to {version}")
+                        }
+                        eve_install::InstallOutcome::AlreadyCurrent { version } => {
+                            format!("plugin {target} already at {version}")
+                        }
+                    })
+            } else if cargo {
+                let project = plugin::canonical_source_dir(&source).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                });
+                ensure_cargo_manifest(&project);
+                if is_update {
+                    installer
+                        .upgrade_cargo(
+                            &target,
+                            &project,
+                            &cargo_binary.unwrap_or_default(),
+                            &eve_install::UpgradeOpts::default(),
+                        )
+                        .map(|outcome| match outcome {
+                            eve_install::UpgradeOutcome::Upgraded { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::UpgradeOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                } else {
+                    let opts = eve_install::InstallOpts {
+                        replace,
+                        fail_after_files: None,
+                    };
+                    installer
+                        .install_cargo(&target, &project, &cargo_binary.unwrap_or_default(), &opts)
+                        .map(|outcome| match outcome {
+                            eve_install::InstallOutcome::Installed { version } => {
+                                format!("installed plugin {target} {version}")
+                            }
+                            eve_install::InstallOutcome::Replaced { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::InstallOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                }
+            } else {
+                let dir = plugin::canonical_source_dir(&source).unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                });
+                // Cargo projects declare their manifest; anything
+                // else must already carry `eve-plugin.json`.
+                ensure_cargo_manifest(&dir);
+                if is_update {
+                    installer
+                        .upgrade_local(&target, &dir, &eve_install::UpgradeOpts::default())
+                        .map(|outcome| match outcome {
+                            eve_install::UpgradeOutcome::Upgraded { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::UpgradeOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                } else {
+                    let opts = eve_install::InstallOpts {
+                        replace,
+                        fail_after_files: None,
+                    };
+                    installer
+                        .install_local(&target, &dir, &opts)
+                        .map(|outcome| match outcome {
+                            eve_install::InstallOutcome::Installed { version } => {
+                                format!("installed plugin {target} {version}")
+                            }
+                            eve_install::InstallOutcome::Replaced { version, .. } => {
+                                format!("updated plugin {target} to {version}")
+                            }
+                            eve_install::InstallOutcome::AlreadyCurrent { version } => {
+                                format!("plugin {target} already at {version}")
+                            }
+                        })
+                }
+            };
+            match outcome {
+                Ok(summary) => {
+                    println!("{summary}");
+                    if !is_update && installer.status(&target).is_ok_and(|s| !s.enabled) {
+                        println!("next: eve plugin enable {target}");
+                    }
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin store failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+/// Ensures `eve-plugin.json` for cargo projects: derived when
+/// missing, regenerated when `Cargo.toml` is newer (a version bump
+/// flows into `update`), and hand-maintained manifests (no metadata
+/// section, or newer than the derivation) used as-is.
+fn ensure_cargo_manifest(project: &Path) {
+    let manifest = project.join("eve-plugin.json");
+    let before = std::fs::read(&manifest).ok();
+    match eve_install::materialize_cargo_manifest(project) {
+        Ok(path) => {
+            let after = std::fs::read(&path).ok();
+            if before.as_deref() != after.as_deref() {
+                println!("derived {}", path.display());
+            }
+        }
+        Err(error) => {
+            eprintln!("cannot derive plugin manifest: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Local, offline plugin authoring: scaffold a standalone plugin,
+// build it and run binary-agnostic conformance, or trace raw frames
+// through a plugin binary. All effects stay under explicit paths;
+// installation/registration arrive separately (direction plan Unit 4).
+fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
+    let Some(action) = args.next() else {
+        usage();
+    };
+    match action.as_str() {
+        "new" => {
+            let (name, dir, extra) = (args.next(), args.next(), args.next());
+            let (Some(name), Some(dir)) = (name, dir) else {
+                usage();
+            };
+            if extra.is_some() {
+                usage();
+            }
+            match plugin::scaffold(Path::new(&dir), &name) {
+                Ok(written) => {
+                    println!(
+                        "scaffolded plugin {name} in {dir} ({} files)",
+                        written.len()
+                    );
+                    for path in &written {
+                        println!("  {}", path.display());
+                    }
+                    println!("next: eve plugin dev {dir}");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin new failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "dev" => {
+            // No dir means the current directory: dev projects are
+            // found where the author stands (local-dir auto-discovery).
+            let mut dir = args.next().unwrap_or_else(|| ".".to_string());
+            let mut watch = false;
+            if dir == "--watch" {
+                dir = ".".to_string();
+                watch = true;
+            }
+            for argument in args {
+                if argument == "--watch" && !watch {
+                    watch = true;
+                } else {
+                    usage();
+                }
+            }
+            let dir = Path::new(&dir);
+            let mut seen: Option<plugin::Snapshot> = None;
+            loop {
+                let now = plugin::snapshot(dir);
+                if seen.as_ref() == Some(&now) {
+                    if !watch {
+                        // Unreachable: the first iteration always runs
+                        // (seen starts empty), and non-watch exits
+                        // after that run.
+                        std::process::exit(0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+                seen = Some(now);
+                let report = plugin::dev_once(dir);
+                if !report.build_ok {
+                    eprintln!("dev: build failed:\n{}", report.build_log_tail(15));
+                }
+                print!("{}", report.conformance);
+                if !report.conformance.ends_with('\n') {
+                    println!();
+                }
+                if !watch {
+                    std::process::exit(i32::from(!report.ok()));
+                }
+                if report.ok() {
+                    println!("dev: watching {} (Ctrl-C to stop)", dir.display());
+                } else {
+                    eprintln!("dev: failing; fix and save to rebuild");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        "trace" => {
+            let (binary, frames_file) = (args.next(), args.next());
+            let (Some(binary), Some(frames_file)) = (binary, frames_file) else {
+                usage();
+            };
+            let mut timeout_secs: u64 = 10;
+            let mut rest = args;
+            if let Some(flag) = rest.next() {
+                if flag != "--timeout" {
+                    usage();
+                }
+                let Some(value) = rest.next() else {
+                    usage();
+                };
+                timeout_secs = value.parse().unwrap_or(0);
+                if !(1..=600).contains(&timeout_secs) {
+                    usage();
+                }
+            }
+            if rest.next().is_some() {
+                usage();
+            }
+            let text = std::fs::read_to_string(&frames_file).unwrap_or_else(|error| {
+                eprintln!("trace: cannot read {frames_file}: {error}");
+                std::process::exit(1);
+            });
+            let frames: Vec<String> = text.lines().map(str::to_string).collect();
+            match plugin::run_trace(
+                Path::new(&binary),
+                &[],
+                &frames,
+                std::time::Duration::from_secs(timeout_secs),
+            ) {
+                Ok((events, outcome)) => {
+                    print!("{}", plugin::render_transcript(&events));
+                    match outcome {
+                        plugin::TraceOutcome::Clean(0) => std::process::exit(0),
+                        plugin::TraceOutcome::Clean(code) => {
+                            eprintln!("trace: plugin exited {code}");
+                            std::process::exit(1);
+                        }
+                        plugin::TraceOutcome::Timeout => {
+                            eprintln!("trace: timed out after {timeout_secs}s; child killed");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("trace failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "loadout" => {
+            if args.next().is_some() {
+                usage();
+            }
+            match plugin::loadout_report() {
+                Ok(report) => {
+                    print!("{report}");
+                    std::process::exit(0);
+                }
+                Err(report) => {
+                    eprint!("{report}");
+                    eprintln!("loadout incomplete: ship the member binaries beside eve");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "add" => run_plugin_store(args, StoreAction::Add),
+        "package" => run_plugin_package(args),
+        "list" => run_plugin_store(args, StoreAction::List),
+        "update" => run_plugin_store(args, StoreAction::Update),
+        "remove" => run_plugin_store(args, StoreAction::Remove),
+        "enable" => run_plugin_store(args, StoreAction::Enable),
+        "disable" => run_plugin_store(args, StoreAction::Disable),
+        _ => usage(),
+    }
+}
+
+/// M0 reference run: the scripted fake provider drives one text turn
+/// plus one admitted/settled tool call through a real session
+/// directory, then the headless consumer replays it back. Exit 0 on
+/// a completed run, 1 on loop failure or a replay mismatch.
+///
+/// `root` is a session root: segments live at `<root>/segments` and
+/// the quota ledger scans the root (hosts place one session per
+/// root), so the root itself must contain no foreign files.
+///
+/// With `require_history` (the `resume` flow) a session with no
+/// durable history refuses instead of starting fresh in disguise:
+/// resuming nothing is an error, checked read-only before the scripted
+/// provider ever opens the writer.
+fn run_headless(root: &Path, session: Option<&str>, require_history: bool) {
+    use eve_core::quota::QuotaConfig;
+    use eve_core::segments::{AdmissionConfig, SegmentConfig};
+    use eve_core::{BranchId, SessionId};
+    use eve_loop::{
+        AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, ToolError,
+        ToolExecutor,
+    };
+    use eve_plugin_api::approval::{
+        ApprovalPolicy, ParamField, ParamKind, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
+    };
+    use eve_plugin_api::registry::{
+        Activator, Contribution, ContributionKind, Disposable, Registry,
+    };
+    use std::collections::VecDeque;
+
+    #[derive(Debug)]
+    struct NullHandle;
+    impl Disposable for NullHandle {
+        fn describe(&self) -> String {
+            "cli".to_string()
+        }
+        fn dispose(self: Box<Self>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedProvider {
+        events: VecDeque<ProviderEvent>,
+    }
+    impl Provider for ScriptedProvider {
+        fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
+            self.events.pop_front().unwrap_or(ProviderEvent::RunEnd)
+        }
+        fn cancel(&mut self) {}
+    }
+
+    #[derive(Debug)]
+    struct ScriptedExecutor;
+    impl ToolExecutor for ScriptedExecutor {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            if name == "tool/read" {
+                Ok(b"m0-demo-bytes".to_vec())
+            } else {
+                Err(ToolError::Unavailable("not scripted"))
+            }
+        }
+    }
+
+    let session_id = SessionId::new(session.unwrap_or("s-m0")).unwrap_or_else(|_| {
+        eprintln!("invalid session id");
+        std::process::exit(2);
+    });
+    if require_history {
+        let dir = root.join("segments");
+        let runner = eve_frontend::headless::HeadlessRunner::open(
+            dir.as_path(),
+            session_id.clone(),
+            "eve-cli",
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("resume open failed: {error}");
+            std::process::exit(1);
+        });
+        let info = runner.info().unwrap_or_else(|error| {
+            eprintln!("resume info failed: {error}");
+            std::process::exit(1);
+        });
+        if info.high_water.is_none() {
+            eprintln!("resume refused: session has no durable history");
+            std::process::exit(1);
+        }
+    }
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root: {error}");
+        std::process::exit(1);
+    });
+    let dir = root.join("segments");
+    let dir = dir.as_path();
+    let plugin_id = eve_core::ids::PluginId::new("p-tools").expect("static id");
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(
+            plugin_id,
+            vec![Contribution {
+                kind: ContributionKind::Tool,
+                name: "tool/read".to_string(),
+            }],
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("registry stage failed: {error:?}");
+            std::process::exit(1);
+        });
+    let activators: Vec<Activator> = vec![Box::new(move || {
+        Ok(Box::new(NullHandle) as Box<dyn Disposable>)
+    })];
+    registry
+        .activate(staged, activators)
+        .unwrap_or_else(|error| {
+            eprintln!("registry activate failed: {error:?}");
+            std::process::exit(1);
+        });
+    let catalog = ToolCatalog::build(
+        &registry,
+        vec![ToolDescriptor {
+            name: "tool/read".to_string(),
+            description: "m0 demo read".to_string(),
+            params: ParamSchema {
+                required: vec![ParamField {
+                    name: "path".to_string(),
+                    kind: ParamKind::String,
+                }],
+                optional: vec![],
+            },
+        }],
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("catalog build failed: {error:?}");
+        std::process::exit(1);
+    });
+    let provider = ScriptedProvider {
+        events: [
+            ProviderEvent::TextChunk(b"hello from m0".to_vec()),
+            ProviderEvent::ToolCall {
+                id: "call-1".to_string(),
+                name: "tool/read".to_string(),
+                args: br#"{"path": "demo"}"#.to_vec(),
+            },
+            ProviderEvent::TurnEnd,
+            ProviderEvent::RunEnd,
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let mut agent_loop = AgentLoop::open(
+        dir,
+        session_id.clone(),
+        BranchId::new("b").expect("static branch"),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 26,
+        },
+        catalog,
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 16,
+            max_turn_bytes: 1 << 20,
+            admission: AdmissionConfig {
+                max_output_bytes: 1024,
+            },
+        },
+        ScriptedExecutor,
+        provider,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("loop open failed: {error}");
+        std::process::exit(1);
+    });
+    let report = agent_loop.run(0).unwrap_or_else(|error| {
+        eprintln!("loop run failed: {error}");
+        std::process::exit(1);
+    });
+    drop(agent_loop);
+    println!(
+        "outcome={:?} turns={} settled={} failed={} unknown={} denied={}",
+        report.outcome,
+        report.turns_completed,
+        report.calls_settled,
+        report.calls_failed,
+        report.calls_unknown,
+        report.calls_denied
+    );
+    if report.outcome != Some(RunOutcome::Completed) {
+        eprintln!("run did not complete");
+        std::process::exit(1);
+    }
+    // Single-writer released: the headless reference consumer replays
+    // the same directory read-only and must see the journaled facts.
+    let runner = eve_frontend::headless::HeadlessRunner::open(dir, session_id, "eve-cli")
+        .unwrap_or_else(|error| {
+            eprintln!("headless open failed: {error}");
+            std::process::exit(1);
+        });
+    let replay = runner.replay(None).unwrap_or_else(|error| {
+        eprintln!("session replay failed: {error}");
+        std::process::exit(1);
+    });
+    let kinds: Vec<&str> = replay.events.iter().map(|event| event.kind).collect();
+    println!("replayed={} kinds={kinds:?}", replay.events.len());
+    // The script is fixed, so each run appends the same five facts: a
+    // fresh `run` replays 5, a `resume` onto one prior run replays 10.
+    // The binary fails rather than printing a wrong history as success.
+    let script = [
+        "message",
+        "call-admitted",
+        "message",
+        "call-settled",
+        "custom",
+    ];
+    let expected: Vec<&str> = if require_history {
+        script.iter().chain(script.iter()).copied().collect()
+    } else {
+        script.to_vec()
+    };
+    if kinds != expected || replay.truncated {
+        eprintln!("replay mismatch: {kinds:?}");
+        std::process::exit(1);
+    }
+}
+/// `eve list`: read-only session listing over a segments directory.
+/// One session id per line on stdout; the skip count on stderr. Never
+/// fatal: a missing directory lists as empty with one skip.
+fn list(dir: &Path) {
+    let (sessions, skipped) = eve_core::segments::sessions_in_dir(dir);
+    for session in &sessions {
+        println!("{session}");
+    }
+    eprintln!("sessions={} skipped={skipped}", sessions.len());
+}
+
+/// `HeadlessRunner` the contract tests drive, printing one line per
+/// durable fact plus the high-water mark. Read-only; takes no lock.
+fn replay(dir: &Path, session: &str) {
+    let session_id = eve_core::SessionId::new(session).unwrap_or_else(|_| {
+        eprintln!("invalid session id {session:?}");
+        std::process::exit(2);
+    });
+    let runner = eve_frontend::headless::HeadlessRunner::open(dir, session_id, "eve-cli")
+        .unwrap_or_else(|error| {
+            eprintln!("headless open failed: {error}");
+            std::process::exit(1);
+        });
+    let info = runner.info().unwrap_or_else(|error| {
+        eprintln!("session info failed: {error}");
+        std::process::exit(1);
+    });
+    let replay = runner.replay(None).unwrap_or_else(|error| {
+        eprintln!("session replay failed: {error}");
+        std::process::exit(1);
+    });
+    for event in &replay.events {
+        println!(
+            "{} {} call={} {} bytes",
+            event.sequence,
+            event.kind,
+            event.call.as_deref().unwrap_or("-"),
+            event.payload.len()
+        );
+    }
+    println!(
+        "high-water={} events={} truncated={}",
+        info.high_water.map_or("-".to_string(), |h| h.to_string()),
+        replay.events.len(),
+        replay.truncated
+    );
+}
+
+/// Interactive TUI: fullscreen chat over a durable session loop with a
+/// local echo provider (no model configured yet). `Esc` or Ctrl-C quits.
+/// Live provider when exactly one configured provider is ready —
+/// from the credentials file or plain environment (`eve login`
+/// writes the file; `EVE_PROVIDER_<NAME>_API_KEY` (+ optional
+/// `EVE_PROVIDER_<NAME>_BASE_URL`) needs no file at all);
+/// otherwise the echo fallback stays (none: configure first;
+/// many: pick one mid-session with /model).
+fn discover_live() -> Option<session::LiveProvider> {
+    let path = eve_config::credentials::default_path().ok()?;
+    let entries = eve_config::credentials::load_file(&path).ok()?;
+    let mut names = eve_config::credentials::list_providers(&entries);
+    names.extend(eve_config::credentials::env_providers());
+    names.sort();
+    names.dedup();
+    let mut ready = names
+        .into_iter()
+        .filter_map(|name| {
+            // Expired OAuth grants refresh here (one attempt,
+            // written back), so a rebooted session resumes live
+            // instead of silently dropping to echo.
+            let creds = resolve_live(&path, &entries, &name).ok()?;
+            let url = if creds.base_url.trim().is_empty() {
+                eve_provider::default_base_url(&name)?
+            } else {
+                creds.base_url.trim()
+            };
+            let adapter = eve_provider::OpenAiAdapter::with_shape(
+                &eve_provider::ProviderConfig::new(url, &creds.api_key, "chat"),
+                eve_provider::shape_for_provider(&name),
+            )
+            .ok()?;
+            let model = session::read_catalog(&name).into_iter().next()?;
+            Some(session::LiveProvider {
+                name,
+                model,
+                adapter,
+            })
+        })
+        .collect::<Vec<_>>();
+    if ready.len() == 1 {
+        ready.pop()
+    } else {
+        None
+    }
+}
+
+/// Non-interactive single turn for CI: opens the session, applies
+/// the sandbox level, runs one prompt headless, prints the reply.
+/// Exit 0: turn completed. Exit 1: turn refused or failed (reason
+/// on stderr). Exit 2: CLI usage (via `usage()`).
+fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open(root, discover_live()).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    chat.set_sandbox(level);
+    chat.authorize_shell_for_exec();
+    match chat.exec_turn(prompt) {
+        Ok(reply) => println!("{reply}"),
+        Err(reason) => {
+            eprintln!("eve exec: {reason}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_chat(root: &Path) {
+    use eve_tui::term::TerminalGuard;
+    use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
+    use ratatui::{backend::CrosstermBackend, Terminal};
+
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+
+    let _guard = TerminalGuard::enter_real().unwrap_or_else(|error| {
+        eprintln!("terminal setup failed: {error}");
+        std::process::exit(1);
+    });
+    let mut terminal =
+        Terminal::new(CrosstermBackend::new(std::io::stdout())).unwrap_or_else(|error| {
+            eprintln!("terminal open failed: {error}");
+            std::process::exit(1);
+        });
+    // Live provider when exactly one stored provider has a base URL;
+    // otherwise the echo fallback stays (none: `eve login` first;
+    // many: mid-session switching lands with EVE-60).
+    let live: Option<session::LiveProvider> = discover_live();
+    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let greeting = match chat.live_identity() {
+        Some((name, model)) => format!("{model} via {name}"),
+        None => "local echo".to_string(),
+    };
+    chat.view.begin_assistant();
+    chat.view.append_chunk(&format!(
+        "{greeting} session at {} — type and hit Enter (Esc quits; / for commands)",
+        root.display()
+    ));
+    // Cached catalogs only — no network at startup, no hardcoded ids.
+    let mut known: Vec<String> = Vec::new();
+    if let Ok(path) = eve_config::credentials::default_path() {
+        if let Some(dir) = path.parent() {
+            if let Ok(listing) = std::fs::read_dir(dir) {
+                for entry in listing.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(provider) = name
+                        .strip_prefix("catalog-")
+                        .and_then(|rest| rest.strip_suffix(".json"))
+                    {
+                        let ids = session::read_catalog(provider);
+                        let head: Vec<&str> = ids.iter().take(5).map(String::as_str).collect();
+                        known.push(format!(
+                            "{provider}: {} model(s){}",
+                            ids.len(),
+                            if head.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", head.join(", "))
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    known.sort();
+    chat.view.append_chunk(&format!(
+        "\nknown models (cached — `eve models <provider>` refreshes): {}",
+        if known.is_empty() {
+            "none yet".to_string()
+        } else {
+            known.join("; ")
+        }
+    ));
+
+    loop {
+        terminal
+            .draw(|frame| chat.view.render(frame))
+            .unwrap_or_else(|error| {
+                eprintln!("draw failed: {error}");
+                std::process::exit(1);
+            });
+        if !event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
+            continue;
+        }
+        let Event::Key(key) = event::read().unwrap_or(Event::FocusGained) else {
+            continue;
+        };
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            break;
+        }
+        chat.handle_key(key, &mut |view| {
+            terminal
+                .draw(|frame| view.render(frame))
+                .unwrap_or_else(|error| {
+                    eprintln!("draw failed: {error}");
+                    std::process::exit(1);
+                });
+        });
+    }
+}
+
+/// `eve login <provider> [base-url]`: reads the key from stdin (one
+/// line — pipe or redirect, never argv, which leaks via `ps`) and
+/// stores it mode-0600. Prints names only, never the key.
+fn run_login(provider: &str, base_url: Option<&str>) {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        eprintln!("paste the {provider} API key, then Enter (Ctrl-D to abort):");
+    }
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .unwrap_or_else(|error| {
+            eprintln!("cannot read key from stdin: {error}");
+            std::process::exit(1);
+        });
+    let key = input.lines().next().unwrap_or_default().trim().to_string();
+    drop(input);
+    if key.is_empty() {
+        eprintln!("empty key: nothing stored");
+        std::process::exit(1);
+    }
+    let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+        eprintln!("credentials path: {error}");
+        std::process::exit(1);
+    });
+    eve_config::credentials::store(&path, provider, &key, base_url.unwrap_or_default())
+        .unwrap_or_else(|error| {
+            eprintln!("login failed: {error}");
+            std::process::exit(1);
+        });
+    drop(key);
+    if base_url.is_none() {
+        match eve_provider::default_base_url(provider) {
+            Some(default) => println!(
+                "logged in as {provider} ({}), default endpoint {default}",
+                path.display()
+            ),
+            None => println!(
+                "logged in as {provider} ({}), no default endpoint — pass a base URL next time",
+                path.display()
+            ),
+        }
+    } else {
+        println!("logged in as {provider} ({})", path.display());
+    }
+}
+
+/// `eve logout <provider>`: removes the file-backed entry. A key
+/// injected via process env stays in effect until unset (said so).
+fn run_logout(provider: &str) {
+    let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+        eprintln!("credentials path: {error}");
+        std::process::exit(1);
+    });
+    eve_config::credentials::remove(&path, provider).unwrap_or_else(|error| {
+        eprintln!("logout failed: {error}");
+        std::process::exit(1);
+    });
+    println!("logged out {provider}");
+}
+
+/// `eve login --oauth <provider> --device-url <url> --token-url
+/// <url> --client-id <id> [--scope <scopes>]`: RFC 8628 device
+/// flow (the Codex-style sign-in shape). Missing flags fall back
+/// to `EVE_OAUTH_DEVICE_URL` / `EVE_OAUTH_TOKEN_URL` /
+/// `EVE_OAUTH_CLIENT_ID` / `EVE_OAUTH_SCOPE`. Eve ships no
+/// built-in client id: the operator names the authorizer, so no
+/// grant ever flows to an implicit third party.
+fn run_oauth_login(rest: &[String]) {
+    let mut provider: Option<&str> = None;
+    let mut device_url: Option<String> = None;
+    let mut token_url: Option<String> = None;
+    let mut client_id: Option<String> = None;
+    let mut scope: Option<String> = None;
+    let mut index = 0;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--oauth" {
+            index += 1;
+        } else if arg == "--device-url"
+            || arg == "--token-url"
+            || arg == "--client-id"
+            || arg == "--scope"
+        {
+            index += 1;
+            if index >= rest.len() {
+                usage();
+            }
+            let value = rest[index].clone();
+            match arg {
+                "--device-url" => device_url = Some(value),
+                "--token-url" => token_url = Some(value),
+                "--client-id" => client_id = Some(value),
+                _ => scope = Some(value),
+            }
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--device-url=") {
+            device_url = Some(value.to_string());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--token-url=") {
+            token_url = Some(value.to_string());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--client-id=") {
+            client_id = Some(value.to_string());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--scope=") {
+            scope = Some(value.to_string());
+            index += 1;
+        } else if arg.starts_with("--") {
+            usage();
+        } else if provider.is_none() {
+            provider = Some(arg);
+            index += 1;
+        } else {
+            usage();
+        }
+    }
+    let Some(provider) = provider else {
+        usage();
+    };
+    let provider = eve_config::credentials::normalize_provider(provider).unwrap_or_else(|| usage());
+    let flag_or_env = |flag: Option<String>, env: &str| {
+        flag.or_else(|| std::env::var(env).ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    // Endpoint presets fill what is public and stable (today:
+    // Google); flags and env win over presets, and client id and
+    // scope always stay operator-supplied.
+    let preset = oauth::preset_for_provider(&provider);
+    let (Some(device_url), Some(token_url), Some(client_id)) = (
+        flag_or_env(device_url, "EVE_OAUTH_DEVICE_URL")
+            .or_else(|| preset.map(|preset| preset.device_url.to_string())),
+        flag_or_env(token_url, "EVE_OAUTH_TOKEN_URL")
+            .or_else(|| preset.map(|preset| preset.token_url.to_string())),
+        flag_or_env(client_id, "EVE_OAUTH_CLIENT_ID"),
+    ) else {
+        eprintln!(
+            "oauth login needs --device-url, --token-url, and --client-id (or EVE_OAUTH_* env); preset providers like gemini still need --client-id"
+        );
+        std::process::exit(2);
+    };
+    let scope = flag_or_env(scope, "EVE_OAUTH_SCOPE").unwrap_or_default();
+    let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+        eprintln!("credentials path: {error}");
+        std::process::exit(1);
+    });
+    let request = oauth::DeviceRequest {
+        provider: provider.clone(),
+        device_url,
+        token_url,
+        client_id,
+        scope,
+    };
+    match oauth::device_login(&request, &path) {
+        Ok(summary) => {
+            println!("logged in as {provider} via oauth ({})", path.display());
+            if summary.expires_at == 0 && !summary.has_refresh {
+                println!("note: no expiry and no refresh token — this grant cannot auto-renew");
+            }
+        }
+        Err(error) => {
+            eprintln!("oauth login failed: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Resolves one provider for a live call: normal resolution,
+/// plus one OAuth refresh attempt when the access token expired
+/// and a refresh grant is stored. The refreshed grant is written
+/// back before retrying, so the next command finds it fresh.
+fn resolve_live(
+    path: &Path,
+    entries: &eve_config::credentials::CredentialEntries,
+    name: &str,
+) -> Result<eve_config::credentials::ProviderCredentials, String> {
+    match eve_config::credentials::resolve(entries, name) {
+        Err(eve_config::credentials::CredentialsError::TokenExpired { .. }) => {
+            let fresh =
+                eve_config::credentials::load_file(path).map_err(|error| error.to_string())?;
+            let Some(grant) = eve_config::credentials::oauth_grant(&fresh, name) else {
+                return Err(format!(
+                    "oauth token expired and no refresh grant stored — `eve login --oauth {name} ...` again"
+                ));
+            };
+            oauth::refresh_grant(&grant, path)?;
+            let fresh =
+                eve_config::credentials::load_file(path).map_err(|error| error.to_string())?;
+            eve_config::credentials::resolve(&fresh, name).map_err(|error| error.to_string())
+        }
+        other => other.map_err(|error| error.to_string()),
+    }
+}
+
+/// `eve auth check [provider]`: readiness probe (the pi-style
+/// auth check). Resolves each provider (refreshing an expired
+/// OAuth grant once), then lists models with tight timeouts —
+/// the cheapest request that proves the credential works.
+/// Prints one `ok`/`FAIL` line per provider; exit 0 only when
+/// every checked provider answers. Keys never print.
+fn run_auth_check(only: Option<&str>) {
+    let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+        eprintln!("credentials path: {error}");
+        std::process::exit(1);
+    });
+    let entries = eve_config::credentials::load_file(&path).unwrap_or_else(|error| {
+        eprintln!("credentials: {error}");
+        std::process::exit(1);
+    });
+    let names: Vec<String> = match only {
+        Some(name) => vec![name.to_string()],
+        None => {
+            let mut names = eve_config::credentials::list_providers(&entries);
+            names.extend(eve_config::credentials::env_providers());
+            names.sort();
+            names.dedup();
+            names
+        }
+    };
+    if names.is_empty() {
+        eprintln!("no providers configured — `eve login <provider>` first");
+        std::process::exit(1);
+    }
+    let mut failed = 0u32;
+    for name in &names {
+        match check_one(&path, &entries, name) {
+            Ok(line) => println!("{line}"),
+            Err(line) => {
+                println!("{line}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
+fn check_one(
+    path: &Path,
+    entries: &eve_config::credentials::CredentialEntries,
+    name: &str,
+) -> Result<String, String> {
+    let creds =
+        resolve_live(path, entries, name).map_err(|error| format!("{name}: FAIL {error}"))?;
+    let url = if creds.base_url.trim().is_empty() {
+        eve_provider::default_base_url(name)
+            .ok_or_else(|| {
+                format!("{name}: FAIL no base URL stored — `eve login {name} <base-url>` first")
+            })?
+            .to_string()
+    } else {
+        creds.base_url.trim().to_string()
+    };
+    let source = match (
+        creds.auth == eve_config::credentials::AuthSource::OAuth,
+        creds.from_env,
+    ) {
+        (false, true) => "api key from env",
+        (false, false) => "api key from file",
+        (true, true) => "oauth token from env",
+        (true, false) => "oauth token from file",
+    };
+    let mut config = eve_provider::ProviderConfig::new(&url, &creds.api_key, "auth-check");
+    config.connect_timeout = std::time::Duration::from_secs(5);
+    config.idle_timeout = std::time::Duration::from_secs(10);
+    let adapter =
+        eve_provider::OpenAiAdapter::with_shape(&config, eve_provider::shape_for_provider(name))
+            .map_err(|error| format!("{name}: FAIL {error}"))?;
+    drop(creds);
+    match adapter.list_models() {
+        Ok(models) => Ok(format!("{name}: ok ({} model(s), {source})", models.len())),
+        Err(error) => Err(format!("{name}: FAIL {error}")),
+    }
+}
+
+/// Registry URL presets: the bare word `models.dev` (any case)
+/// expands to the community catalog — the public registry
+/// opencode and friends pull instead of running a gateway;
+/// anything else passes through as a full URL (validated at
+/// fetch time).
+fn registry_url(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("models.dev") {
+        "https://models.dev/api.json".to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+/// Parses a registry catalog document tolerantly: Eve's own
+/// `{"ids": [...]}` cache shape, the OpenAI/Anthropic
+/// `{"data": [{"id": …}]}` envelope, a Gemini-style
+/// `{"models": [{"name": "models/…"}]}` list (or a
+/// `{"models": {"<id>": …}}` map, same ids), or the models.dev
+/// envelope (`{"<provider>": {"models": {"<id>": …}}}`, filtered
+/// to `provider`). Caps at 1024 ids; empty or over-long ids are
+/// skipped, never fatal.
+fn parse_registry_ids(provider: &str, body: &[u8]) -> Result<Vec<String>, String> {
+    /// One id into the capped list: empty and over-long ids are
+    /// skipped, `strip` removes envelope prefixes (`models/`).
+    fn push_id(ids: &mut Vec<String>, id: &str, strip: &str) {
+        if ids.len() >= 1024 {
+            return;
+        }
+        let id = id.strip_prefix(strip).unwrap_or(id);
+        if !id.is_empty() && id.len() <= 256 {
+            ids.push(id.to_string());
+        }
+    }
+    // Float-tolerant parse: registry metadata carries decimal
+    // costs (models.dev `1.25`), which the strict protocol entry
+    // point rejects. Integers decode identically on both paths.
+    let doc = eve_provider::parse_json_floats(body).map_err(|error| error.to_string())?;
+    // Eve's own cache shape: bare string ids.
+    if let Some(items) = doc.get("ids") {
+        let mut ids = Vec::new();
+        let mut index = 0;
+        while let Some(entry) = items.nth(index) {
+            index += 1;
+            if let Some(id) = entry.as_str() {
+                push_id(&mut ids, id, "");
+            }
+            if ids.len() >= 1024 {
+                break;
+            }
+        }
+        return Ok(ids);
+    }
+    // Vendor envelope: objects under `data` carrying `id`.
+    if let Some(items) = doc.get("data") {
+        let mut ids = Vec::new();
+        let mut index = 0;
+        while let Some(entry) = items.nth(index) {
+            index += 1;
+            if let Some(id) = entry.get("id").and_then(|id| id.as_str()) {
+                push_id(&mut ids, id, "");
+            }
+            if ids.len() >= 1024 {
+                break;
+            }
+        }
+        return Ok(ids);
+    }
+    // Gemini envelope: `name` where OpenAI uses `id`. A map
+    // instead of a list carries the same ids as keys.
+    if let Some(items) = doc.get("models") {
+        if let eve_provider::JVal::Obj(entries) = items {
+            let mut ids = Vec::new();
+            for (id, _) in entries {
+                push_id(&mut ids, id, "models/");
+                if ids.len() >= 1024 {
+                    break;
+                }
+            }
+            return Ok(ids);
+        }
+        let mut ids = Vec::new();
+        let mut index = 0;
+        while let Some(entry) = items.nth(index) {
+            index += 1;
+            let id = entry
+                .get("name")
+                .and_then(|name| name.as_str())
+                .or_else(|| entry.get("id").and_then(|id| id.as_str()));
+            if let Some(id) = id {
+                push_id(&mut ids, id, "models/");
+            }
+            if ids.len() >= 1024 {
+                break;
+            }
+        }
+        return Ok(ids);
+    }
+    // models.dev envelope: top-level provider keys, each with a
+    // `models` map keyed by model id. Filtered to `provider`
+    // (normalized both sides, so `open-ai` finds `openai`); the
+    // one alias with evidence is `grok` → `xai`.
+    if let eve_provider::JVal::Obj(top) = &doc {
+        let flat: String = provider
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        let want = if flat == "grok" {
+            "xai".to_string()
+        } else {
+            flat
+        };
+        for (key, section) in top {
+            let flat_key: String = key
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            if flat_key != want {
+                continue;
+            }
+            let Some(models) = section.get("models") else {
+                return Err(format!("registry provider {key:?} has no models map"));
+            };
+            if let eve_provider::JVal::Obj(entries) = models {
+                let mut ids = Vec::new();
+                for (id, _) in entries {
+                    push_id(&mut ids, id, "");
+                    if ids.len() >= 1024 {
+                        break;
+                    }
+                }
+                return Ok(ids);
+            }
+            return Err(format!("registry provider {key:?} has no models map"));
+        }
+        return Err(format!(
+            "registry has no provider {provider:?} ({} provider(s) listed)",
+            top.len()
+        ));
+    }
+    Err("registry document has no ids, data, models, or provider maps".to_string())
+}
+
+/// Converts models.dev dollars-per-million-tokens to micro-USD
+/// per million. Only finite, non-negative values convert —
+/// anything else skips the model (ids still list; pricing stays
+/// static for it).
+fn dollars_per_million_to_micro(usd: f64) -> Option<u64> {
+    if !usd.is_finite() || usd < 0.0 {
+        return None;
+    }
+    let micro = (usd * 1_000_000.0).round();
+    if micro > u64::MAX as f64 {
+        return Some(u64::MAX);
+    }
+    Some(micro as u64)
+}
+
+/// Registry cost rows for one provider: walks the models.dev
+/// envelope (`{provider: {models: {id: {cost: {input, output}}}}}`)
+/// and converts each priced model. Never errors — an empty vec
+/// simply skips the overlay write. Other envelopes carry no
+/// costs and yield nothing.
+fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::OverlayRate> {
+    let mut rates = Vec::new();
+    let Ok(doc) = eve_provider::parse_json_floats(body) else {
+        return rates;
+    };
+    let eve_provider::JVal::Obj(top) = &doc else {
+        return rates;
+    };
+    let flat: String = provider
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let want = if flat == "grok" {
+        "xai".to_string()
+    } else {
+        flat
+    };
+    for (key, section) in top {
+        let flat_key: String = key
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if flat_key != want {
+            continue;
+        }
+        let Some(models) = section.get("models") else {
+            continue;
+        };
+        let eve_provider::JVal::Obj(entries) = models else {
+            continue;
+        };
+        for (id, meta) in entries {
+            if rates.len() >= 1024 {
+                break;
+            }
+            if id.is_empty() || id.len() > 256 {
+                continue;
+            }
+            let cost = meta.get("cost").unwrap_or(&eve_provider::JVal::Null);
+            let Some(input) = cost.get("input").and_then(|n| n.as_f64()) else {
+                continue;
+            };
+            let Some(output) = cost.get("output").and_then(|n| n.as_f64()) else {
+                continue;
+            };
+            let (Some(prompt), Some(completion)) = (
+                dollars_per_million_to_micro(input),
+                dollars_per_million_to_micro(output),
+            ) else {
+                continue;
+            };
+            rates.push(eve_provider::OverlayRate {
+                id: id.clone(),
+                prompt_per_million_micro: prompt,
+                completion_per_million_micro: completion,
+            });
+        }
+    }
+    rates
+}
+
+/// Writes the pricing overlay beside the catalog cache
+/// (`pricing-<provider>.json`, integers only). Overwrites on
+/// every cost-bearing fetch, so a provider that stops
+/// publishing costs keeps its last overlay until a fetch with
+/// costs replaces it — rows are keyed by exact id and only
+/// ever shadow the static table for those ids.
+fn write_pricing_overlay(provider: &str, url: &str, rates: &[eve_provider::OverlayRate]) {
+    let path = session::pricing_path(provider);
+    let mut body = format!(
+        "{{\"source\":{},\"fetched_at\":{},\"rates\":{{",
+        eve_provider::esc(url),
+        now_unix_secs()
+    );
+    for (index, rate) in rates.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str(&eve_provider::esc(&rate.id));
+        body.push_str(&format!(
+            ":{{\"prompt\":{},\"completion\":{}}}",
+            rate.prompt_per_million_micro, rate.completion_per_million_micro
+        ));
+    }
+    body.push_str("}}");
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            eprintln!("warning: pricing overlay dir failed for {provider}");
+            return;
+        }
+    }
+    if std::fs::write(&path, body).is_err() {
+        eprintln!("warning: pricing overlay write failed for {provider}");
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Registry TTL: `EVE_CATALOG_TTL_SECS` overrides the 24h
+/// default; unparsable means default, `0` means always fetch.
+const DEFAULT_REGISTRY_TTL_SECS: u64 = 24 * 3600;
+
+fn registry_ttl_secs() -> u64 {
+    std::env::var("EVE_CATALOG_TTL_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_REGISTRY_TTL_SECS)
+}
+
+/// True when a cache fetched at `fetched_at` is still inside its
+/// TTL at `now`. A future stamp (clock skew) counts as fresh —
+/// skew must cause at most a skipped fetch, never a refetch
+/// loop. A zero TTL never counts as fresh.
+fn registry_cache_fresh(now: u64, fetched_at: u64, ttl: u64) -> bool {
+    ttl > 0 && fetched_at <= now && now - fetched_at < ttl || ttl > 0 && fetched_at > now
+}
+
+/// `eve models` against a registry URL: keyless GET (registries
+/// are public catalogs), tolerant parse, same cache file as the
+/// vendor path. A fresh cache (inside the TTL) serves without
+/// network unless `--refresh` forces the pull. Offline-first: a
+/// fetch failure falls back to the stale cache with a warning
+/// (exit 0); only a failure with no cache at all exits 1.
+/// Cost-bearing fetches also refresh the pricing overlay.
+fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
+    // A fresh cache serves without network (the registry pull
+    // is megabytes; opencode-style TTL, not a live check).
+    // `--refresh` forces the pull; a missing cache always pulls.
+    if !force_refresh {
+        let ttl = registry_ttl_secs();
+        if let Some((fetched_at, source)) = session::read_catalog_meta(provider) {
+            if source == url && registry_cache_fresh(now_unix_secs(), fetched_at, ttl) {
+                let cached = session::read_catalog(provider);
+                if !cached.is_empty() {
+                    for id in &cached {
+                        println!("{id}");
+                    }
+                    eprintln!(
+                        "{} model(s) from cache (fresh, --refresh to update)",
+                        cached.len()
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    // Community catalogs are megabytes (models.dev serves ~2 MB
+    // and growing); the cap stays well under the transport max.
+    let reason = match eve_provider::http_get(
+        url,
+        &[],
+        8 << 20,
+        eve_provider::DEFAULT_CONNECT_TIMEOUT,
+        eve_provider::DEFAULT_IDLE_TIMEOUT,
+    ) {
+        Ok(response) if response.status == 200 => {
+            match parse_registry_ids(provider, &response.body) {
+                Ok(ids) if !ids.is_empty() => {
+                    write_model_cache(provider, &ids);
+                    session::write_catalog_meta(provider, now_unix_secs(), url);
+                    let rates = extract_overlay_rates(provider, &response.body);
+                    if !rates.is_empty() {
+                        write_pricing_overlay(provider, url, &rates);
+                        eprintln!("{} price row(s) from registry", rates.len());
+                    }
+                    for id in &ids {
+                        println!("{id}");
+                    }
+                    eprintln!(
+                        "{} model(s), cached at {}",
+                        ids.len(),
+                        session::catalog_path(provider).display()
+                    );
+                    return;
+                }
+                Ok(_) => "registry returned no model ids".to_string(),
+                Err(error) => error,
+            }
+        }
+        Ok(response) => format!("registry status {}", response.status),
+        Err(error) => error.to_string(),
+    };
+    let cached = session::read_catalog(provider);
+    if cached.is_empty() {
+        eprintln!("models fetch failed: {reason}");
+        std::process::exit(1);
+    }
+    for id in &cached {
+        println!("{id}");
+    }
+    eprintln!("{} stale model(s) from cache ({reason})", cached.len());
+}
+
+/// Writes the `{"ids": [...]}` cache both catalog paths share.
+/// Registry and vendor agree on bytes so `/model` and the TUI
+/// never care which refresh wrote them.
+fn write_model_cache(provider: &str, ids: &[String]) {
+    let mut cached = String::from("{\"ids\":[");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            cached.push(',');
+        }
+        // `esc` already emits the surrounding quotes: wrapping again
+        // produced `""id""`, invalid JSON that `read_catalog` rejects
+        // and `discover_live` silently drops (echo fallback forever).
+        cached.push_str(&eve_provider::esc(id));
+    }
+    cached.push_str("]}");
+    let cache = session::catalog_path(provider);
+    if let Some(parent) = cache.parent() {
+        std::fs::create_dir_all(parent).unwrap_or_else(|error| {
+            eprintln!("catalog cache dir: {error}");
+            std::process::exit(1);
+        });
+    }
+    std::fs::write(&cache, cached).unwrap_or_else(|error| {
+        eprintln!("catalog cache write: {error}");
+        std::process::exit(1);
+    });
+}
+
+/// `eve usage [session-root]`: aggregates the EVE-55 ledger.
+/// Replays the `chat` session read-only (no lock, no writes) and
+/// sums every journaled [`eve_loop::CallUsage`] record: billed
+/// turns, tokens, estimated micro-USD, and latency, plus a
+/// per-model breakdown. Corrupt usage lines are skipped and
+/// counted, never fatal — the summary must survive one bad frame.
+fn run_usage(root: &Path) {
+    let session = eve_core::SessionId::new("chat").expect("static session id");
+    let mut turns: u64 = 0;
+    let mut prompt: u64 = 0;
+    let mut completion: u64 = 0;
+    let mut total: u64 = 0;
+    let mut cost_micro: u64 = 0;
+    let mut unpriced: u64 = 0;
+    let mut latency_ms: u64 = 0;
+    let mut skipped: u64 = 0;
+    let mut by_model: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
+        let eve_core::journal::ReplayItem::Record(record) = item else {
+            return true;
+        };
+        if record.event().kind != eve_core::EventKind::Usage {
+            return true;
+        }
+        let payload = String::from_utf8_lossy(record.event().payload.as_slice());
+        match eve_loop::CallUsage::parse(&payload) {
+            Some(billed) => {
+                turns += 1;
+                prompt = prompt.saturating_add(billed.prompt_tokens);
+                completion = completion.saturating_add(billed.completion_tokens);
+                total = total.saturating_add(billed.total_tokens);
+                latency_ms = latency_ms.saturating_add(billed.latency_ms);
+                match billed.cost_usd_micro {
+                    Some(micro) => cost_micro = cost_micro.saturating_add(micro),
+                    None => unpriced += 1,
+                }
+                let entry = by_model.entry(billed.model).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(billed.total_tokens);
+            }
+            None => skipped += 1,
+        }
+        true
+    })
+    .unwrap_or_else(|error| {
+        eprintln!("usage replay failed: {error}");
+        std::process::exit(1);
+    });
+    println!("billed turns: {turns}");
+    println!("prompt tokens: {prompt}");
+    println!("completion tokens: {completion}");
+    println!("total tokens: {total}");
+    println!("estimated cost: ${:.6}", cost_micro as f64 / 1_000_000.0);
+    if unpriced > 0 {
+        println!("unpriced turns (no estimate row): {unpriced}");
+    }
+    println!("provider latency ms: {latency_ms}");
+    for (model, (model_turns, model_tokens)) in &by_model {
+        println!("model {model}: {model_turns} turn(s), {model_tokens} token(s)");
+    }
+    if skipped > 0 {
+        println!("skipped corrupt usage records: {skipped}");
+    }
+}
+
+/// `eve models <provider>`: fetches the live catalog, prints ids,
+/// and caches them for the TUI. The wire shape follows the provider
+/// name; an empty stored URL falls back to the documented `https://`
+/// default served by the vendored TLS stack.
+/// `eve models <provider> [--refresh]`: refreshes the model
+/// catalog. Registry URLs serve from a fresh cache without
+/// network (TTL, `EVE_CATALOG_TTL_SECS`); `--refresh` forces the
+/// pull. Vendor endpoints always call live.
+fn run_models(provider: &str, force_refresh: bool) {
+    let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
+        eprintln!("credentials path: {error}");
+        std::process::exit(1);
+    });
+    let entries = eve_config::credentials::load_file(&path).unwrap_or_else(|error| {
+        eprintln!("credentials: {error}");
+        std::process::exit(1);
+    });
+    // A registry URL opts the provider out of the vendor call:
+    // public catalog, no key needed, stale cache on failure.
+    // The bare word `models.dev` names the community registry.
+    let registry = registry_url(&eve_config::credentials::catalog_url(&entries, provider));
+    if !registry.is_empty() {
+        run_registry_models(provider, &registry, force_refresh);
+        return;
+    }
+    let creds = resolve_live(&path, &entries, provider).unwrap_or_else(|error| {
+        eprintln!("{error} — run `eve login {provider}` first (`--oauth` for token grants)");
+        std::process::exit(1);
+    });
+    // Empty stored URL means the provider default (documented
+    // `https://` endpoints, served by the vendored TLS stack).
+    let url = if creds.base_url.trim().is_empty() {
+        match eve_provider::default_base_url(provider) {
+            Some(default) => default.to_string(),
+            None => {
+                eprintln!(
+                    "no base URL stored for {provider} — `eve login {provider} <base-url>` first"
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        creds.base_url.trim().to_string()
+    };
+    let shape = eve_provider::shape_for_provider(provider);
+    let adapter = eve_provider::OpenAiAdapter::with_shape(
+        &eve_provider::ProviderConfig::new(&url, &creds.api_key, "models"),
+        shape,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("provider config: {error}");
+        std::process::exit(1);
+    });
+    drop(creds);
+    let models = adapter.list_models().unwrap_or_else(|error| {
+        eprintln!("models fetch failed: {error}");
+        std::process::exit(1);
+    });
+    let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+    write_model_cache(provider, &ids);
+    for id in &ids {
+        println!("{id}");
+    }
+    eprintln!(
+        "{} model(s), cached at {}",
+        ids.len(),
+        session::catalog_path(provider).display()
+    );
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::{
+        dollars_per_million_to_micro, extract_overlay_rates, parse_registry_ids,
+        registry_cache_fresh, registry_url,
+    };
+
+    #[test]
+    fn registry_url_expands_the_community_alias() {
+        assert_eq!(registry_url("models.dev"), "https://models.dev/api.json");
+        assert_eq!(registry_url("  MODELS.DEV "), "https://models.dev/api.json");
+        assert_eq!(
+            registry_url("http://127.0.0.1:9/c.json"),
+            "http://127.0.0.1:9/c.json"
+        );
+    }
+
+    #[test]
+    fn models_dev_envelope_filters_to_provider() {
+        let doc = r#"{
+            "zai": {"models": {"glm-5": {"cost": {"input": 1}}, "glm-4.6": {}}},
+            "openai": {"models": {"gpt-5": {}}}
+        }"#;
+        assert_eq!(
+            parse_registry_ids("zai", doc.as_bytes()).expect("parses"),
+            vec!["glm-5".to_string(), "glm-4.6".to_string()]
+        );
+        assert_eq!(
+            parse_registry_ids("OpenAI", doc.as_bytes()).expect("case-insensitive"),
+            vec!["gpt-5".to_string()]
+        );
+        let error = parse_registry_ids("ghost", doc.as_bytes()).unwrap_err();
+        assert!(error.contains("no provider"), "{error}");
+        assert!(error.contains("2 provider(s)"), "{error}");
+    }
+
+    #[test]
+    fn grok_alias_finds_xai_models() {
+        let doc = r#"{"xai": {"models": {"grok-4": {}}}}"#;
+        assert_eq!(
+            parse_registry_ids("grok", doc.as_bytes()).expect("parses"),
+            vec!["grok-4".to_string()]
+        );
+    }
+
+    #[test]
+    fn decimal_costs_convert_to_micro() {
+        assert_eq!(dollars_per_million_to_micro(1.25), Some(1_250_000));
+        assert_eq!(dollars_per_million_to_micro(0.0), Some(0));
+        assert_eq!(dollars_per_million_to_micro(2.0), Some(2_000_000));
+        assert_eq!(dollars_per_million_to_micro(-1.0), None);
+        assert_eq!(dollars_per_million_to_micro(f64::INFINITY), None);
+        assert_eq!(dollars_per_million_to_micro(f64::NAN), None);
+    }
+
+    #[test]
+    fn overlay_rates_come_from_priced_models_only() {
+        let doc = br#"{"zai":{"models":{
+            "glm-5":{"cost":{"input":1.0,"output":2.0}},
+            "glm-free":{"cost":{"input":0,"output":0}},
+            "glm-nocost":{},
+            "glm-half":{"cost":{"input":1.0}}
+        }}}"#;
+        let rates = extract_overlay_rates("zai", doc);
+        assert_eq!(rates.len(), 2, "{rates:?}");
+        assert_eq!(rates[0].id, "glm-5");
+        assert_eq!(rates[0].prompt_per_million_micro, 1_000_000);
+        assert_eq!(rates[0].completion_per_million_micro, 2_000_000);
+        assert_eq!(rates[1].id, "glm-free");
+        assert_eq!(rates[1].prompt_per_million_micro, 0);
+        // Other envelopes and providers yield nothing, never an
+        // error (the overlay write is simply skipped).
+        assert!(extract_overlay_rates("zai", br#"{"ids":["a"]}"#).is_empty());
+        assert!(extract_overlay_rates("ghost", doc).is_empty());
+        assert!(extract_overlay_rates("zai", b"nope").is_empty());
+    }
+
+    #[test]
+    fn cache_freshness_math() {
+        // Inside the TTL: fresh. Boundary and past: stale.
+        assert!(registry_cache_fresh(1000, 900, 200));
+        assert!(!registry_cache_fresh(1000, 800, 200));
+        assert!(!registry_cache_fresh(1000, 900, 0));
+        // Future stamps (clock skew) count as fresh: skew skips
+        // a fetch, it never forces a refetch loop.
+        assert!(registry_cache_fresh(1000, 2000, 200));
+    }
+
+    #[test]
+    fn older_envelopes_still_parse() {
+        assert_eq!(
+            parse_registry_ids("any", br#"{"ids":["a","b"]}"#).expect("parses"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(
+            parse_registry_ids("any", br#"{"data":[{"id":"c"}]}"#).expect("parses"),
+            vec!["c".to_string()]
+        );
+        assert_eq!(
+            parse_registry_ids("any", br#"{"models":{"d":{}}}"#).expect("parses"),
+            vec!["d".to_string()]
+        );
+        assert!(parse_registry_ids("any", br#"{"nope":[]}"#).is_err());
+    }
+}

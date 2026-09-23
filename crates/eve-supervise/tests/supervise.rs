@@ -1,0 +1,281 @@
+//! Subprocess supervision against real fixture processes: crash,
+//! hang, malformed output, and shutdown fixtures must all preserve host
+//! responsiveness. No test sleeps: every wait is a supervisor-side
+//! deadline or grace window, and outcomes never depend on timing — only
+//! a slow machine makes them later, never different.
+use eve_core::ids::PluginId;
+use eve_supervise::{SuperviseConfig, SuperviseError, Supervisor};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fixture-plugin"))
+}
+
+fn pid(name: &str) -> PluginId {
+    PluginId::new(name).unwrap()
+}
+
+fn test_config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_millis(300),
+        shutdown_grace: Duration::from_millis(200),
+        stderr_cap_bytes: 4096,
+        max_restarts: 2,
+        restart_base: Duration::ZERO,
+        restart_max: Duration::ZERO,
+    }
+}
+
+fn supervisor() -> Supervisor {
+    Supervisor::new(test_config())
+}
+
+fn args(mode: &str) -> Vec<String> {
+    vec![mode.to_string()]
+}
+
+fn args1(mode: &str, extra: &str) -> Vec<String> {
+    vec![mode.to_string(), extra.to_string()]
+}
+
+#[test]
+fn activation_is_explicit_and_roundtrip_echoes() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    // Relative programs are refused before any process exists.
+    let err = supervised
+        .spawn(
+            pid("p-rel"),
+            std::path::Path::new("fixture-plugin"),
+            &args("ok"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SuperviseError::AbsolutePathRequired {
+            plugin: pid("p-rel"),
+            program: "fixture-plugin".to_string(),
+        }
+    );
+    assert!(supervised.is_empty());
+    // A healthy plugin handshakes and echoes.
+    supervised.spawn(pid("p-ok"), &bin, &args("ok")).unwrap();
+    let reply = supervised
+        .call(
+            &pid("p-ok"),
+            "tool/echo",
+            &[1, 2, 3],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(reply, Ok(vec![1, 2, 3]));
+    // Plugin error responses are outcomes: the child stays registered.
+    let failure = supervised
+        .call(&pid("p-ok"), "tool/nope", &[], Duration::from_secs(2))
+        .unwrap();
+    let error = failure.expect_err("unknown method must fail the call, not the child");
+    assert_eq!(error.code, -32601);
+    assert!(supervised.is_running(&pid("p-ok")));
+    // Locally invalid calls never touch the child.
+    let err = supervised
+        .call(&pid("p-ok"), "", &[], Duration::from_secs(2))
+        .unwrap_err();
+    assert!(matches!(err, SuperviseError::InvalidCall { .. }));
+    assert!(supervised.is_running(&pid("p-ok")));
+    let report = supervised.shutdown_plugin(&pid("p-ok"));
+    assert!(report.was_running && report.reaped);
+}
+
+#[test]
+fn crash_reports_status_and_host_survives() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-crash"), &bin, &args1("exit-on-call", "7"))
+        .unwrap();
+    let err = supervised
+        .call(&pid("p-crash"), "tool/echo", &[9], Duration::from_secs(2))
+        .unwrap_err();
+    match &err {
+        SuperviseError::ExitedDuringCall { plugin, status, .. } => {
+            assert_eq!(plugin, &pid("p-crash"));
+            assert_eq!(*status, Some(7));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(err.to_string().contains("p-crash"));
+    assert!(!supervised.is_running(&pid("p-crash")));
+    // The dead entry is already gone: shutdown stays total.
+    let report = supervised.shutdown_plugin(&pid("p-crash"));
+    assert!(!report.was_running);
+    // Host responsiveness: a fresh plugin activates and serves.
+    supervised.spawn(pid("p-next"), &bin, &args("ok")).unwrap();
+    let reply = supervised
+        .call(&pid("p-next"), "tool/echo", &[5], Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(reply, Ok(vec![5]));
+    supervised.shutdown_all();
+}
+
+#[test]
+fn hang_hits_handshake_deadline() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    let err = supervised
+        .spawn(pid("p-hang"), &bin, &args("hang-handshake"))
+        .unwrap_err();
+    match &err {
+        SuperviseError::HandshakeTimeout { plugin, after, .. } => {
+            assert_eq!(plugin, &pid("p-hang"));
+            assert_eq!(*after, Duration::from_millis(300));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(err.to_string().starts_with("plugin p-hang:"));
+    assert!(!supervised.is_running(&pid("p-hang")));
+    // The hung child was killed: the host immediately serves another.
+    supervised.spawn(pid("p-ok"), &bin, &args("ok")).unwrap();
+    supervised.shutdown_all();
+}
+
+#[test]
+fn hang_call_hits_deadline_and_kills() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-hang"), &bin, &args("hang-call"))
+        .unwrap();
+    let err = supervised
+        .call(
+            &pid("p-hang"),
+            "tool/echo",
+            &[1],
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+    match &err {
+        SuperviseError::CallTimeout {
+            plugin, id, after, ..
+        } => {
+            assert_eq!(plugin, &pid("p-hang"));
+            assert_eq!(id, "c-1");
+            assert_eq!(*after, Duration::from_millis(300));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!supervised.is_running(&pid("p-hang")));
+    supervised.shutdown_all();
+}
+
+#[test]
+fn malformed_output_kills_and_reports() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    let err = supervised
+        .spawn(pid("p-garbage"), &bin, &args("garbage"))
+        .unwrap_err();
+    match &err {
+        SuperviseError::HandshakeRejected { plugin, reason, .. } => {
+            assert_eq!(plugin, &pid("p-garbage"));
+            assert!(!reason.is_empty());
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!supervised.is_running(&pid("p-garbage")));
+    assert!(supervised.is_empty());
+}
+
+#[test]
+fn stderr_flood_stays_bounded_on_a_live_child() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-flood"), &bin, &args("stderr-flood"))
+        .unwrap();
+    let reply = supervised
+        .call(&pid("p-flood"), "tool/echo", &[8], Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(reply, Ok(vec![8]));
+    let (tail, truncated) = supervised.stderr_tail(&pid("p-flood")).unwrap();
+    assert!(tail.len() <= 4096, "tail grew past the cap: {}", tail.len());
+    assert!(truncated, "1 MiB of flood must truncate a 4 KiB ring");
+    assert!(tail.iter().all(|&b| b == b'n'));
+    supervised.shutdown_all();
+}
+
+#[test]
+fn restart_budget_exhausts_deterministically() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    let err = supervised
+        .spawn_supervised(pid("p-flap"), &bin, &args1("exit-early", "3"))
+        .unwrap_err();
+    match &err {
+        SuperviseError::RestartBudgetExhausted {
+            plugin,
+            attempts,
+            last,
+        } => {
+            assert_eq!(plugin, &pid("p-flap"));
+            // One initial spawn plus two bounded restarts.
+            assert_eq!(*attempts, 3);
+            match last.as_ref() {
+                SuperviseError::ExitedDuringHandshake { status, .. } => {
+                    assert_eq!(*status, Some(3));
+                }
+                other => panic!("unexpected last error: {other:?}"),
+            }
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!supervised.is_running(&pid("p-flap")));
+}
+
+#[test]
+fn shutdown_reaps_cooperative_and_kills_stubborn() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-clean"), &bin, &args("exit-on-eof"))
+        .unwrap();
+    supervised
+        .spawn(pid("p-stubborn"), &bin, &args("ignore-eof"))
+        .unwrap();
+    let clean = supervised.shutdown_plugin(&pid("p-clean"));
+    assert!(clean.was_running);
+    assert!(clean.graceful, "EOF-respecting child must exit cleanly");
+    assert_eq!(clean.status, Some(0));
+    assert!(!clean.killed);
+    assert!(clean.reaped);
+    let stubborn = supervised.shutdown_plugin(&pid("p-stubborn"));
+    assert!(stubborn.was_running);
+    assert!(!stubborn.graceful);
+    assert!(stubborn.killed, "parked child must be killed after grace");
+    assert!(stubborn.reaped);
+    // Idempotent: the entry is gone.
+    let again = supervised.shutdown_plugin(&pid("p-stubborn"));
+    assert!(!again.was_running);
+    assert!(supervised.is_empty());
+}
+
+#[test]
+fn oversize_reply_kills_without_truncation() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-big"), &bin, &args("oversize-reply"))
+        .unwrap();
+    let err = supervised
+        .call(&pid("p-big"), "tool/echo", &[1], Duration::from_secs(5))
+        .unwrap_err();
+    match &err {
+        SuperviseError::CallOutputLimit { plugin, id, .. } => {
+            assert_eq!(plugin, &pid("p-big"));
+            assert_eq!(id, "c-1");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!supervised.is_running(&pid("p-big")));
+    supervised.shutdown_all();
+}

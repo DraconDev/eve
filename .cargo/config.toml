@@ -1,0 +1,9 @@
+[alias]
+# `cargo r` launches the interactive TUI (package eve-cli, binary eve).
+r = "run -p eve-cli --bin eve"
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

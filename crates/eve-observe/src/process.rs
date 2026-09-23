@@ -1,0 +1,244 @@
+//! Owned process-tree measurement from `/proc` (Linux).
+//!
+//! [`snapshot_tree`] roots the tree at `root_pid` and attributes
+//! every descendant found under `proc_dir` (default `/proc`).
+//! Per-process fields are `Option`: unreadable sources yield `None`
+//! and the metric name is appended to [`TreeSnapshot::missing`].
+//! On platforms without `/proc`, every process field is missing and
+//! `missing` names each one — callers must surface that list rather
+//! than print zeros.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// One attributed process in the owned tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSample {
+    pub pid: u32,
+    pub ppid: u32,
+    /// Thread count (`num_threads` from stat).
+    pub threads: Option<u64>,
+    /// Open file descriptors (entries in `/proc/<pid>/fd`).
+    pub fds: Option<u64>,
+    /// Resident set size in bytes (`rss` pages × page size).
+    pub rss_bytes: Option<u64>,
+    /// User + system CPU time in clock ticks.
+    pub cpu_ticks: Option<u64>,
+    /// Basename of the executable (never a full path).
+    pub name: String,
+}
+
+/// Attributed snapshot of the whole owned tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeSnapshot {
+    pub root_pid: u32,
+    pub processes: Vec<ProcessSample>,
+    /// Metric names with no platform source (e.g. `threads`, `fds`,
+    /// `rss_bytes`, `cpu_ticks`, `tree`). Sorted, deduplicated.
+    pub missing: Vec<&'static str>,
+    /// Sum of `rss_bytes` over processes that reported it.
+    pub total_rss_bytes: u64,
+}
+
+fn page_size() -> u64 {
+    4096
+}
+
+/// Parses `/proc/<pid>/stat`: comm may contain spaces/parens, so split
+/// around the last `)`.
+fn parse_stat(body: &str) -> Option<(u32, u64, u64, u64)> {
+    let end = body.rfind(')')?;
+    let after = body.get(end + 1..)?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // After comm: state(0) ppid(1) ... utime(11) stime(12) ... num_threads(17) ... rss(21).
+    if fields.len() < 22 {
+        return None;
+    }
+    let ppid = fields[1].parse::<u32>().ok()?;
+    let utime = fields[11].parse::<u64>().ok()?;
+    let stime = fields[12].parse::<u64>().ok()?;
+    let threads = fields[17].parse::<u64>().ok()?;
+    let rss_pages = fields[21].parse::<i64>().ok().unwrap_or(0).max(0) as u64;
+    Some((ppid, threads, utime.saturating_add(stime), rss_pages))
+}
+
+fn read_name(proc_dir: &Path, pid: u32) -> String {
+    let comm =
+        std::fs::read_to_string(proc_dir.join(pid.to_string()).join("comm")).unwrap_or_default();
+    let name = comm.trim();
+    if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn count_fds(proc_dir: &Path, pid: u32) -> Option<u64> {
+    let entries = std::fs::read_dir(proc_dir.join(pid.to_string()).join("fd")).ok()?;
+    let mut count = 0u64;
+    for entry in entries {
+        if entry.is_ok() {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+/// Snapshots the owned tree under `proc_dir` rooted at `root_pid`.
+pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
+    let mut missing: HashSet<&'static str> = HashSet::new();
+    let mut by_pid: HashMap<u32, (u32, ProcessSample)> = HashMap::new();
+
+    let entries = std::fs::read_dir(proc_dir);
+    if entries.is_err() {
+        missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
+        return empty(root_pid, missing);
+    }
+    let mut any_stat = false;
+    for entry in entries.expect("proc dir readable").flatten() {
+        let pid: u32 = match entry.file_name().to_string_lossy().parse() {
+            Ok(pid) => pid,
+            Err(_) => continue,
+        };
+        let stat_path = proc_dir.join(pid.to_string()).join("stat");
+        let body = match std::fs::read_to_string(&stat_path) {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        let Some((ppid, threads, ticks, rss_pages)) = parse_stat(&body) else {
+            continue;
+        };
+        any_stat = true;
+        let fds = count_fds(proc_dir, pid);
+        if fds.is_none() {
+            missing.insert("fds");
+        }
+        by_pid.insert(
+            pid,
+            (
+                ppid,
+                ProcessSample {
+                    pid,
+                    ppid,
+                    threads: Some(threads),
+                    fds,
+                    rss_bytes: Some(rss_pages.saturating_mul(page_size())),
+                    cpu_ticks: Some(ticks),
+                    name: read_name(proc_dir, pid),
+                },
+            ),
+        );
+    }
+    if !any_stat {
+        missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
+        return empty(root_pid, missing);
+    }
+
+    // Attribute descendants of root_pid (inclusive) via ppid links.
+    let mut owned: HashSet<u32> = HashSet::from([root_pid]);
+    let mut grown = true;
+    while grown {
+        grown = false;
+        for (pid, (ppid, _)) in &by_pid {
+            if owned.contains(ppid) && owned.insert(*pid) {
+                grown = true;
+            }
+        }
+    }
+    let mut processes: Vec<ProcessSample> = by_pid
+        .into_values()
+        .map(|(_, sample)| sample)
+        .filter(|sample| owned.contains(&sample.pid))
+        .collect();
+    processes.sort_by_key(|sample| sample.pid);
+    let total_rss_bytes = processes.iter().filter_map(|p| p.rss_bytes).sum();
+    let mut missing: Vec<&'static str> = missing.into_iter().collect();
+    missing.sort_unstable();
+    TreeSnapshot {
+        root_pid,
+        processes,
+        missing,
+        total_rss_bytes,
+    }
+}
+
+fn empty(root_pid: u32, missing: HashSet<&'static str>) -> TreeSnapshot {
+    let mut missing: Vec<&'static str> = missing.into_iter().collect();
+    missing.sort_unstable();
+    TreeSnapshot {
+        root_pid,
+        processes: Vec::new(),
+        missing,
+        total_rss_bytes: 0,
+    }
+}
+
+/// Snapshots the owned tree of this process from the live `/proc`.
+pub fn snapshot_tree(root_pid: u32) -> TreeSnapshot {
+    snapshot_tree_with_proc(root_pid, Path::new("/proc"))
+}
+
+/// CPU activity between two snapshots of the same tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuSample {
+    pub pid: u32,
+    /// Ticks accrued between `before` and `after`.
+    pub delta_ticks: u64,
+    /// True when no ticks accrued: the process was idle.
+    pub idle: bool,
+}
+
+/// Attributes CPU activity over an interval: pids present in both
+/// snapshots with accrued ticks are busy; zero-delta pids are idle.
+/// Pids seen in only one snapshot, or lacking tick readings, are
+/// omitted rather than guessed at.
+pub fn cpu_delta(before: &TreeSnapshot, after: &TreeSnapshot) -> Vec<CpuSample> {
+    let ticks: HashMap<u32, u64> = before
+        .processes
+        .iter()
+        .filter_map(|p| p.cpu_ticks.map(|ticks| (p.pid, ticks)))
+        .collect();
+    let mut samples: Vec<CpuSample> = after
+        .processes
+        .iter()
+        .filter_map(|p| {
+            let (pid, now) = (p.pid, p.cpu_ticks?);
+            let then = ticks.get(&pid)?;
+            let delta = now.saturating_sub(*then);
+            Some(CpuSample {
+                pid,
+                delta_ticks: delta,
+                idle: delta == 0,
+            })
+        })
+        .collect();
+    samples.sort_by_key(|sample| sample.pid);
+    samples
+}
+
+/// Reads user+system ticks for exactly `pids` (no tree walk).
+///
+/// Full [`snapshot_tree`] scans cost milliseconds of CPU; using one
+/// to bound an idle window would bill the apparatus to the subject.
+/// Exited or unreadable pids yield `None` and are omitted downstream.
+pub fn sample_ticks(pids: &[u32]) -> Vec<(u32, Option<u64>)> {
+    sample_ticks_with_proc(pids, Path::new("/proc"))
+}
+
+/// [`sample_ticks`] against an override proc root (tests).
+pub fn sample_ticks_with_proc(pids: &[u32], proc_dir: &Path) -> Vec<(u32, Option<u64>)> {
+    pids.iter()
+        .map(|pid| {
+            let ticks = std::fs::read_to_string(proc_dir.join(pid.to_string()).join("stat"))
+                .ok()
+                .and_then(|body| parse_stat(&body))
+                .map(|(_, _, ticks, _)| ticks);
+            (*pid, ticks)
+        })
+        .collect()
+}
+
+/// This process's pid (read from `/proc/self`).
+pub fn current_pid() -> u32 {
+    std::process::id()
+}

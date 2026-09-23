@@ -1,0 +1,273 @@
+//! Conformance-runner matrix: good fixtures pass, broken
+//! fixtures fail exactly their targeted checks with
+//! actionable diagnostics, and every hang is bounded by a
+//! deadline (elapsed assertions, never sleeps).
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eve_conformance::{
+    CancelCase, PluginTarget, ProviderCase, RunnerConfig, Suite, ToolCase, ToolExpect,
+};
+
+fn good(mode: &str) -> PluginTarget {
+    PluginTarget::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_fixture-good")),
+        vec![mode.to_string()],
+    )
+}
+
+fn broken(mode: &str, extra: &[&str]) -> PluginTarget {
+    let mut args = vec![mode.to_string()];
+    args.extend(extra.iter().map(|s| s.to_string()));
+    PluginTarget::new(PathBuf::from(env!("CARGO_BIN_EXE_fixture-broken")), args)
+}
+
+fn quick() -> RunnerConfig {
+    RunnerConfig {
+        handshake_deadline: Duration::from_millis(300),
+        call_deadline: Duration::from_millis(300),
+        shutdown_grace: Duration::from_millis(200),
+        stderr_cap_bytes: 4096,
+    }
+}
+
+fn echo_case() -> ToolCase {
+    ToolCase {
+        method: "tool/echo".to_string(),
+        params_json: "{\"text\":\"hi\"}".to_string(),
+        expect: ToolExpect::OkEquals("{\"text\":\"hi\"}".as_bytes().to_vec()),
+    }
+}
+
+fn only_failure(report: &eve_conformance::Report, check: &str) -> String {
+    assert_eq!(
+        report.failed(),
+        1,
+        "exactly one check fails: {}",
+        report.render(&PluginTarget::new("x".into(), vec![]))
+    );
+    let result = report
+        .results
+        .iter()
+        .find(|r| !r.pass)
+        .expect("one failure");
+    assert_eq!(result.name, check);
+    result.detail.clone()
+}
+
+#[test]
+fn good_echo_passes_standard_suite() {
+    let report = Suite::new(RunnerConfig::default())
+        .protocol()
+        .lifecycle()
+        .tools(vec![echo_case()])
+        .run(&good("echo"));
+    assert!(report.runner_error.is_none());
+    assert_eq!(report.failed(), 0, "{}", report.render(&good("echo")));
+    assert_eq!(report.passed(), 5);
+}
+
+#[test]
+fn good_cancel_settles_cooperatively() {
+    let report = Suite::new(RunnerConfig::default())
+        .cancel(CancelCase {
+            method: "do/work".to_string(),
+            params_json: "{}".to_string(),
+            expect_code: -32000,
+        })
+        .run(&good("cancel-ack"));
+    assert_eq!(report.failed(), 0, "{}", report.render(&good("cancel-ack")));
+}
+
+#[test]
+fn good_provider_walks_and_closes() {
+    let report = Suite::new(RunnerConfig::default())
+        .providers(vec![ProviderCase {
+            polls: 2,
+            terminal_event: "finish".to_string(),
+        }])
+        .run(&good("provider"));
+    assert_eq!(report.failed(), 0, "{}", report.render(&good("provider")));
+}
+
+#[test]
+fn stubborn_discrimination() {
+    // The kill check passes on a stubborn binary...
+    let report = Suite::new(RunnerConfig::default())
+        .stubborn()
+        .run(&good("stubborn"));
+    assert_eq!(report.failed(), 0);
+    // ...while clean-eof fails it by design, with the fix named.
+    let report = Suite::new(RunnerConfig::default())
+        .lifecycle()
+        .run(&good("stubborn"));
+    let detail = only_failure(&report, "clean-eof");
+    assert!(detail.contains("killed=true"), "names the kill: {detail}");
+    assert!(
+        detail.contains("exit(0) at stdin EOF"),
+        "names the fix: {detail}"
+    );
+}
+
+#[test]
+fn bad_version_names_the_version() {
+    let report = Suite::new(quick())
+        .check(eve_conformance::Check::HandshakeOk)
+        .run(&broken("bad-version", &[]));
+    let detail = only_failure(&report, "handshake-ok");
+    assert!(detail.contains("9.9.9"), "names the version: {detail}");
+    assert!(detail.contains("hint:"), "actionable: {detail}");
+}
+
+#[test]
+fn garbage_handshake_rejected() {
+    let report = Suite::new(quick())
+        .check(eve_conformance::Check::HandshakeOk)
+        .run(&broken("garbage", &[]));
+    let detail = only_failure(&report, "handshake-ok");
+    assert!(detail.contains("handshake rejected"), "names it: {detail}");
+}
+
+#[test]
+fn hang_handshake_times_out_bounded() {
+    let started = Instant::now();
+    let report = Suite::new(quick())
+        .check(eve_conformance::Check::HandshakeOk)
+        .run(&broken("hang-handshake", &[]));
+    let detail = only_failure(&report, "handshake-ok");
+    assert!(
+        detail.contains("timed out after 300ms"),
+        "names deadline: {detail}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "one deadline, not forever"
+    );
+}
+
+#[test]
+fn early_exit_names_the_status() {
+    let report = Suite::new(quick())
+        .check(eve_conformance::Check::HandshakeOk)
+        .run(&broken("exit-early", &["3"]));
+    let detail = only_failure(&report, "handshake-ok");
+    assert!(
+        detail.contains("exited during handshake"),
+        "names it: {detail}"
+    );
+    assert!(detail.contains("exit code 3"), "names status: {detail}");
+}
+
+#[test]
+fn crash_on_call_loses_child() {
+    let report = Suite::new(quick())
+        .tools(vec![echo_case()])
+        .run(&broken("exit-on-call", &["7"]));
+    let detail = only_failure(&report, "tool tool/echo");
+    assert!(detail.contains("lost its child"), "names it: {detail}");
+    assert!(detail.contains("exit code 7"), "names status: {detail}");
+}
+
+#[test]
+fn hang_call_times_out_bounded() {
+    let started = Instant::now();
+    let report = Suite::new(quick())
+        .tools(vec![echo_case()])
+        .run(&broken("hang-call", &[]));
+    let detail = only_failure(&report, "tool tool/echo");
+    assert!(
+        detail.contains("timed out after 300ms"),
+        "names deadline: {detail}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "one deadline, not forever"
+    );
+}
+
+#[test]
+fn output_limit_kills_never_truncates() {
+    // The oversize double passes: the HOST kill is exercised.
+    let report = Suite::new(quick())
+        .output_limit("tool/echo", "{}")
+        .run(&broken("oversize", &[]));
+    assert_eq!(
+        report.failed(),
+        0,
+        "{}",
+        report.render(&broken("oversize", &[]))
+    );
+    // A healthy echo plugin fails the same check: success bytes
+    // were accepted, and the detail says why that is wrong.
+    let report = Suite::new(quick())
+        .output_limit("tool/echo", "{}")
+        .run(&good("echo"));
+    let detail = only_failure(&report, "output-limit tool/echo");
+    assert!(detail.contains("accepted"), "names acceptance: {detail}");
+    assert!(
+        detail.contains("truncation is a silent lie"),
+        "names why: {detail}"
+    );
+}
+
+#[test]
+fn wrong_id_is_uncorrelated() {
+    let report = Suite::new(quick())
+        .tools(vec![echo_case()])
+        .run(&broken("wrong-id", &[]));
+    let detail = only_failure(&report, "tool tool/echo");
+    assert!(
+        detail.contains("uncorrelated response"),
+        "names it: {detail}"
+    );
+}
+
+#[test]
+fn error_always_mismatches_ok() {
+    let report = Suite::new(quick())
+        .tools(vec![echo_case()])
+        .run(&broken("error-always", &[]));
+    let detail = only_failure(&report, "tool tool/echo");
+    assert!(detail.contains("-32000"), "names the code: {detail}");
+    assert!(detail.contains("broken"), "shows the message: {detail}");
+}
+
+#[test]
+fn relative_path_is_runner_error() {
+    let target = PluginTarget::new(PathBuf::from("relative/bin"), vec![]);
+    let report = Suite::new(quick()).protocol().run(&target);
+    assert!(report.runner_error.is_some());
+    assert!(report.runner_error.unwrap().contains("absolute"));
+}
+
+fn cli() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eve-conformance"))
+}
+
+#[test]
+fn cli_pass_fail_and_runner_error() {
+    let good_bin = env!("CARGO_BIN_EXE_fixture-good");
+    let broken_bin = env!("CARGO_BIN_EXE_fixture-broken");
+    let ok = std::process::Command::new(cli())
+        .args(["--protocol", "--lifecycle", "--", good_bin, "echo"])
+        .output()
+        .expect("cli runs");
+    assert!(ok.status.success(), "good passes: {ok:?}");
+    let body = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        body.contains("4 passed, 0 failed"),
+        "report renders: {body}"
+    );
+
+    let bad = std::process::Command::new(cli())
+        .args(["--protocol", "--", broken_bin, "exit-early"])
+        .output()
+        .expect("cli runs");
+    assert_eq!(bad.status.code(), Some(1), "checks fail: {bad:?}");
+
+    let lost = std::process::Command::new(cli())
+        .args(["--protocol", "--", "relative/bin"])
+        .output()
+        .expect("cli runs");
+    assert_eq!(lost.status.code(), Some(2), "runner error: {lost:?}");
+}

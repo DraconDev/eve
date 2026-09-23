@@ -1,0 +1,597 @@
+//! First-party filesystem plugin (EVE-23): bounded `fs/read`,
+//! `fs/list`, `fs/write`, `fs/edit` over one scoped root.
+//!
+//! Path scoping is NOT a sandbox: absolute paths are resolved
+//! (symlinks followed) and must stay under the root, but
+//! check-then-act races and a hostile root owner are out of scope.
+//! See `docs/design/fs-plugin-v0.md`.
+
+use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
+use eve_plugin_api::RpcError;
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+
+/// Default per-read byte cap (also the default `limit`).
+pub const MAX_READ_BYTES: usize = 32 * 1024;
+/// Per-write content cap.
+pub const MAX_WRITE_BYTES: usize = 64 * 1024;
+/// Per-list entry cap.
+pub const MAX_LIST_ENTRIES: usize = 1024;
+
+/// Methods served by this plugin.
+pub const METHODS: [&str; 4] = ["fs/read", "fs/list", "fs/write", "fs/edit"];
+
+fn err(code: i32, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code,
+        message: message.into(),
+    }
+}
+
+fn not_found(what: impl Into<String>) -> RpcError {
+    err(-32010, format!("not-found: {}", what.into()))
+}
+
+fn outside_root() -> RpcError {
+    err(-32011, "outside-root: path escapes the plugin root")
+}
+
+fn conflict(what: impl Into<String>) -> RpcError {
+    err(-32012, what.into())
+}
+
+fn too_large(what: impl Into<String>) -> RpcError {
+    err(-32013, what.into())
+}
+
+fn wrong_type(what: impl Into<String>) -> RpcError {
+    err(-32014, what.into())
+}
+
+fn io(error: std::io::Error) -> RpcError {
+    err(-32015, format!("io: {error}"))
+}
+
+fn malformed(what: impl Into<String>) -> RpcError {
+    err(-32602, format!("invalid-params: {}", what.into()))
+}
+
+/// Strict params: a JSON object with string or integer values only.
+/// Bounded by the wire frame cap upstream; this parser adds no
+/// allocation beyond the params themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Str(String),
+    Int(i64),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Params {
+    fields: BTreeMap<String, Param>,
+}
+
+impl Params {
+    fn get_str(&self, name: &str) -> Result<&str, RpcError> {
+        match self.fields.get(name) {
+            Some(Param::Str(value)) => Ok(value),
+            Some(_) => Err(malformed(format!("{name} must be a string"))),
+            None => Err(malformed(format!("missing {name}"))),
+        }
+    }
+
+    fn get_int(&self, name: &str, default: i64) -> Result<i64, RpcError> {
+        match self.fields.get(name) {
+            None => Ok(default),
+            Some(Param::Int(value)) => Ok(*value),
+            Some(_) => Err(malformed(format!("{name} must be an integer"))),
+        }
+    }
+}
+
+struct Parser<'a> {
+    text: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.pos).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), RpcError> {
+        self.ws();
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(malformed("malformed params object"))
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, RpcError> {
+        let mut value: u32 = 0;
+        for _ in 0..4 {
+            let digit = self.peek().ok_or_else(|| malformed("bad unicode escape"))?;
+            self.pos += 1;
+            value = value * 16
+                + match digit {
+                    b'0'..=b'9' => (digit - b'0') as u32,
+                    b'a'..=b'f' => (digit - b'a' + 10) as u32,
+                    b'A'..=b'F' => (digit - b'A' + 10) as u32,
+                    _ => return Err(malformed("bad unicode escape")),
+                };
+        }
+        Ok(value)
+    }
+
+    fn push_utf16(&self, out: &mut String, unit: u32) -> Result<(), RpcError> {
+        if (0xD800..0xE000).contains(&unit) {
+            return Err(malformed("bad unicode escape"));
+        }
+        char::from_u32(unit)
+            .map(|c| out.push(c))
+            .ok_or_else(|| malformed("bad unicode escape"))
+    }
+
+    fn string(&mut self) -> Result<String, RpcError> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let byte = self
+                .peek()
+                .ok_or_else(|| malformed("unterminated string"))?;
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let escape = self.peek().ok_or_else(|| malformed("bad escape"))?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let high = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&high) {
+                                if self.peek() == Some(b'\\')
+                                    && self.text.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    let low = self.hex4()?;
+                                    if (0xDC00..0xE000).contains(&low) {
+                                        let scalar =
+                                            0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                                        self.push_utf16(&mut out, scalar)?;
+                                    } else {
+                                        return Err(malformed("bad surrogate pair"));
+                                    }
+                                } else {
+                                    return Err(malformed("lone surrogate"));
+                                }
+                            } else {
+                                self.push_utf16(&mut out, high)?;
+                            }
+                        }
+                        _ => return Err(malformed("bad escape")),
+                    }
+                }
+                0x00..=0x1F => return Err(malformed("raw control in string")),
+                _ => {
+                    let rest = &self.text[self.pos - 1..];
+                    let text =
+                        std::str::from_utf8(rest).map_err(|_| malformed("params are not UTF-8"))?;
+                    let c = text.chars().next().ok_or_else(|| malformed("params end"))?;
+                    out.push(c);
+                    self.pos += c.len_utf8() - 1;
+                }
+            }
+        }
+    }
+
+    fn integer(&mut self) -> Result<i64, RpcError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits {
+            return Err(malformed("bad integer"));
+        }
+        std::str::from_utf8(&self.text[start..self.pos])
+            .ok()
+            .and_then(|text| text.parse::<i64>().ok())
+            .ok_or_else(|| malformed("integer out of range"))
+    }
+
+    fn value(&mut self) -> Result<Param, RpcError> {
+        self.ws();
+        match self.peek() {
+            Some(b'"') => Ok(Param::Str(self.string()?)),
+            Some(b'-' | b'0'..=b'9') => Ok(Param::Int(self.integer()?)),
+            _ => Err(malformed("values must be strings or integers")),
+        }
+    }
+}
+
+/// Parses strict call params into a field map.
+pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
+    if !std::str::from_utf8(raw).is_ok() {
+        return Err(malformed("params are not UTF-8"));
+    }
+    let mut parser = Parser { text: raw, pos: 0 };
+    parser.expect(b'{')?;
+    let mut params = Params::default();
+    parser.ws();
+    if parser.peek() == Some(b'}') {
+        parser.pos += 1;
+        parser.ws();
+        if parser.pos != parser.text.len() {
+            return Err(malformed("trailing bytes after params"));
+        }
+        return Ok(params);
+    }
+    loop {
+        parser.ws();
+        if parser.peek() != Some(b'"') {
+            return Err(malformed("keys must be strings"));
+        }
+        let key = parser.string()?;
+        parser.expect(b':')?;
+        let value = parser.value()?;
+        if params.fields.insert(key, value).is_some() {
+            return Err(malformed("duplicate key"));
+        }
+        parser.ws();
+        match parser.peek() {
+            Some(b',') => {
+                parser.pos += 1;
+            }
+            Some(b'}') => {
+                parser.pos += 1;
+                break;
+            }
+            _ => return Err(malformed("malformed params object")),
+        }
+    }
+    parser.ws();
+    if parser.pos != parser.text.len() {
+        return Err(malformed("trailing bytes after params"));
+    }
+    Ok(params)
+}
+
+/// Resolves `path` under `root`: absolute-only, symlinks resolved via
+/// the deepest existing ancestor, lexical remainder folded without
+/// ever popping above the canonical root. Non-existent tails resolve
+/// for creation; nothing is created here.
+pub fn scope_path(root: &Path, path: &str) -> Result<PathBuf, RpcError> {
+    if path.is_empty() {
+        return Err(outside_root());
+    }
+    let candidate = Path::new(path);
+    if !candidate.is_absolute() {
+        return Err(outside_root());
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(io)?;
+    if !canonical_root.is_dir() {
+        return Err(io(std::io::Error::other("plugin root is not a directory")));
+    }
+    // Deepest existing ancestor, collecting the unresolved tail.
+    let mut existing = candidate;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if existing.exists() {
+            break;
+        }
+        let Some(parent) = existing.parent() else {
+            return Err(not_found(path));
+        };
+        tail.push(
+            existing
+                .file_name()
+                .ok_or_else(outside_root)?
+                .to_os_string(),
+        );
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).map_err(io)?;
+    for component in tail.iter().rev() {
+        let component_path = Path::new(component);
+        let mut parts = component_path.components();
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(_)), None) => resolved.push(component_path),
+            _ => return Err(outside_root()),
+        }
+        // A normal component cannot be `..`, but a trailing `..`
+        // tail segment still must not pop above the root.
+        if !resolved.starts_with(&canonical_root) {
+            return Err(outside_root());
+        }
+    }
+    if !resolved.starts_with(&canonical_root) {
+        return Err(outside_root());
+    }
+    Ok(resolved)
+}
+
+fn op_read(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let path = scope_path(root, params.get_str("path")?)?;
+    let offset = params.get_int("offset", 0)?;
+    let limit = params.get_int("limit", MAX_READ_BYTES as i64)?;
+    if offset < 0 || limit < 0 {
+        return Err(malformed("offset/limit must be non-negative"));
+    }
+    if limit as u64 > MAX_READ_BYTES as u64 {
+        return Err(too_large(format!("limit over {MAX_READ_BYTES}")));
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            not_found(path.display().to_string())
+        } else {
+            io(error)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(wrong_type("not-a-file"));
+    }
+    // Bounded window read: seek plus take, so a multi-gigabyte file
+    // costs the window, never the file. The whole-file read it
+    // replaces OOM-killed the plugin on large inputs.
+    let len = meta.len();
+    if offset as u64 > len {
+        return Err(too_large("offset past end of file"));
+    }
+    let mut file = std::fs::File::open(&path).map_err(io)?;
+    file.seek(SeekFrom::Start(offset as u64)).map_err(io)?;
+    let mut window = Vec::new();
+    file.take(limit as u64)
+        .read_to_end(&mut window)
+        .map_err(io)?;
+    Ok(window)
+}
+
+fn op_list(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let path = scope_path(root, params.get_str("path")?)?;
+    if !path.is_dir() {
+        return Err(if path.exists() {
+            wrong_type("not-a-dir")
+        } else {
+            not_found(path.display().to_string())
+        });
+    }
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&path).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name().into_string().map_err(|_| {
+            io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-utf8-name",
+            ))
+        })?;
+        names.push(name);
+        if names.len() > MAX_LIST_ENTRIES {
+            return Err(too_large(format!("over {MAX_LIST_ENTRIES} entries")));
+        }
+    }
+    names.sort();
+    Ok(names.join("\n").into_bytes())
+}
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Temp-name contention bound: a planted sibling errors instead of
+/// redirecting, so retries always terminate.
+const MAX_TEMP_ATTEMPTS: u64 = 100;
+
+/// Atomic file placement: exclusive temp sibling plus rename, so a
+/// failed edit never leaves a half-written file. The temp opens
+/// `create_new` (`O_EXCL`): a pre-planted symlink or file errors
+/// instead of hijacking the write, and the process id in the name
+/// keeps concurrent plugins from sharing counter space.
+fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| not_found(path.display().to_string()))?;
+    if !parent.is_dir() {
+        return Err(not_found(parent.display().to_string()));
+    }
+    let pid = std::process::id();
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let id = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = parent.join(format!(".eve-fs-{pid}-{id}.tmp"));
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        };
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = file;
+            file.write_all(bytes)?;
+            drop(file);
+            std::fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        return write.map_err(io);
+    }
+    Err(io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "temp file contention",
+    )))
+}
+
+fn op_write(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let path = scope_path(root, params.get_str("path")?)?;
+    let content = params.get_str("content")?;
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(too_large(format!("content over {MAX_WRITE_BYTES}")));
+    }
+    place_atomic(&path, content.as_bytes())?;
+    Ok(format!("wrote {} bytes", content.len()).into_bytes())
+}
+
+fn op_edit(root: &Path, params: &Params) -> Result<Vec<u8>, RpcError> {
+    let path = scope_path(root, params.get_str("path")?)?;
+    let expected = params.get_str("expected")?;
+    let replacement = params.get_str("replacement")?;
+    if expected.is_empty() {
+        return Err(malformed("expected must be non-empty"));
+    }
+    if replacement.len() > MAX_WRITE_BYTES {
+        return Err(too_large(format!("replacement over {MAX_WRITE_BYTES}")));
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            not_found(path.display().to_string())
+        } else {
+            io(error)
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(wrong_type("not-a-file"));
+    }
+    // Edit scans the whole input, so the input is capped like the
+    // output: an unbounded scan is the same DoS the read window
+    // closed above.
+    if meta.len() > MAX_WRITE_BYTES as u64 {
+        return Err(too_large(format!("file over {MAX_WRITE_BYTES}")));
+    }
+    let bytes = std::fs::read(&path).map_err(io)?;
+    let needle = expected.as_bytes();
+    let mut matches = Vec::new();
+    let mut from = 0;
+    while let Some(index) = bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        matches.push(from + index);
+        from += index + 1;
+        if matches.len() > 1 {
+            break;
+        }
+    }
+    match matches.len() {
+        0 => Err(conflict("stale edit: expected text not found")),
+        2.. => Err(conflict(
+            "ambiguous edit: expected text occurs more than once",
+        )),
+        _ => {
+            let at = matches[0];
+            let mut next = Vec::with_capacity(bytes.len() + replacement.len());
+            next.extend_from_slice(&bytes[..at]);
+            next.extend_from_slice(replacement.as_bytes());
+            next.extend_from_slice(&bytes[at + needle.len()..]);
+            if next.len() > MAX_WRITE_BYTES {
+                return Err(too_large(format!("edited file over {MAX_WRITE_BYTES}")));
+            }
+            place_atomic(&path, &next)?;
+            Ok(b"replaced 1 occurrence".to_vec())
+        }
+    }
+}
+
+/// Dispatches one call against `root` (already canonicalized by the
+/// host process at startup; re-resolved per call here).
+pub fn dispatch(root: &Path, method: &str, params: &[u8]) -> Result<Vec<u8>, RpcError> {
+    let params = parse_params(params)?;
+    match method {
+        "fs/read" => op_read(root, &params),
+        "fs/list" => op_list(root, &params),
+        "fs/write" => op_write(root, &params),
+        "fs/edit" => op_edit(root, &params),
+        _ => Err(RpcError::unknown_method()),
+    }
+}
+
+/// Registry manifest for host-side staging: the plugin id plus its
+/// four tool contributions.
+pub fn manifest() -> PluginManifest {
+    PluginManifest {
+        id: eve_core::ids::PluginId::new("eve-fs").expect("static id"),
+        contributions: METHODS
+            .iter()
+            .map(|name| Contribution {
+                kind: ContributionKind::Tool,
+                name: name.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Approval catalog descriptors for host-side policy wiring.
+pub fn descriptors() -> Vec<ToolDescriptor> {
+    fn field(name: &str, kind: ParamKind) -> ParamField {
+        ParamField {
+            name: name.to_string(),
+            kind,
+        }
+    }
+    vec![
+        ToolDescriptor {
+            name: "fs/read".to_string(),
+            description: "read a byte range of a file under the plugin root".to_string(),
+            params: ParamSchema {
+                required: vec![field("path", ParamKind::String)],
+                optional: vec![
+                    field("offset", ParamKind::Integer),
+                    field("limit", ParamKind::Integer),
+                ],
+            },
+        },
+        ToolDescriptor {
+            name: "fs/list".to_string(),
+            description: "list entry names of a directory under the plugin root".to_string(),
+            params: ParamSchema {
+                required: vec![field("path", ParamKind::String)],
+                optional: vec![],
+            },
+        },
+        ToolDescriptor {
+            name: "fs/write".to_string(),
+            description: "create or replace a whole file under the plugin root".to_string(),
+            params: ParamSchema {
+                required: vec![
+                    field("path", ParamKind::String),
+                    field("content", ParamKind::String),
+                ],
+                optional: vec![],
+            },
+        },
+        ToolDescriptor {
+            name: "fs/edit".to_string(),
+            description: "replace the single occurrence of expected text".to_string(),
+            params: ParamSchema {
+                required: vec![
+                    field("path", ParamKind::String),
+                    field("expected", ParamKind::String),
+                    field("replacement", ParamKind::String),
+                ],
+                optional: vec![],
+            },
+        },
+    ]
+}

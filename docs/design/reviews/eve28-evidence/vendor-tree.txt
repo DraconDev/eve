@@ -1,0 +1,16 @@
+eve-hooks v0.1.0 (/home/dracon/Dev/eve/crates/eve-hooks)
+├── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core)
+│   └── fs2 v0.4.3
+│       └── libc v0.2.189
+├── eve-loop v0.1.0 (/home/dracon/Dev/eve/crates/eve-loop)
+│   ├── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core) (*)
+│   └── eve-plugin-api v0.1.0 (/home/dracon/Dev/eve/crates/eve-plugin-api)
+│       └── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core) (*)
+├── eve-plugin-api v0.1.0 (/home/dracon/Dev/eve/crates/eve-plugin-api) (*)
+└── eve-supervise v0.1.0 (/home/dracon/Dev/eve/crates/eve-supervise)
+    ├── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core) (*)
+    └── eve-plugin-api v0.1.0 (/home/dracon/Dev/eve/crates/eve-plugin-api) (*)
+[dev-dependencies]
+├── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core) (*)
+└── eve-frontend v0.1.0 (/home/dracon/Dev/eve/crates/eve-frontend)
+    └── eve-core v0.1.0 (/home/dracon/Dev/eve/crates/eve-core) (*)

@@ -1,0 +1,106 @@
+# Development quality gates
+
+## Reproduce locally
+
+Prerequisites: Bash, GNU coreutils (`timeout`, or `gtimeout` on macOS), Rustup,
+the toolchains/components in `rust-toolchain.toml`, and Rust 1.95. No Python,
+provider credentials, running services, or external accounts are needed for gates.
+Provision toolchains explicitly before verification; the runner never installs them.
+The Rustup launcher may provision a missing pinned toolchain, so use an already
+provisioned machine for a strictly network-free run. Cargo gates use locked,
+offline resolution (formatting does not resolve dependencies). Currently all
+workspace packages are local. Future dependency additions must be deliberately
+fetched before offline verification; missing caches fail rather than skip checks.
+External dependencies are vendored (`vendor/` + `.cargo/config.toml` source
+replacement) so locked+offline gates — including the MSRV check on the 1.95
+floor — resolve identically on every toolchain. Registry surgery (add/update/precise) requires the vendor
+pointer disabled (`mv .cargo/config.toml aside`, mutate, `cargo fetch`,
+`cargo vendor`, prune prebuilt `lib/*.a|*.lib` from Windows-only crates with
+matching `.cargo-checksum.json` file-entry removal, restore config); never
+commit a `Cargo.lock` that the vendored tree cannot satisfy.
+MSRV-pinned transitive crates (ratatui closure): `instability =0.3.1`
+(pre-darling-0.24) and `unicode-segmentation =1.12.0` (pre-1.85 rust-version);
+re-apply via `cargo update -p <crate> --precise <ver>` after any blanket
+`cargo update`, then re-vendor. `eve-install` pulls `sha2 =0.10.9`
+(+ `block-buffer`, `crypto-common`, `digest`, `generic-array`,
+`typenum`, `version_check`; `cfg-if`/`cpufeatures` already vendored)
+for manifest SHA-256 checksums; MSRV-clean per the msrv gate.
+
+```sh
+timeout --kill-after=5s 660s bash scripts/verify.sh
+timeout --kill-after=5s 660s bash scripts/test-gates.sh
+```
+
+Use `gtimeout` for the outer command on macOS. Scripts resolve their own workspace
+root, independent of the caller's working directory. `verify.sh` defaults to all
+five gates in order: `fmt`, `check`, `clippy`, `test`, `msrv`; a single selector is
+also accepted. It prints each result and exits on the first failure with that
+command's status, without piping output through commands that mask failures.
+All Cargo invocations have a 120-second deadline plus 5-second forced-kill grace.
+`EVE_GATE_TIMEOUT_SECONDS=1..600` overrides the per-gate deadline, never disables it;
+adjust the outer deadline accordingly. GNU timeout terminates the ordinary process
+group (including the parked negative-test child), not just the Cargo parent.
+Detached/session-escaping processes are not supported fixtures or a sandbox claim.
+An ordinary deadline exits 124; forced-kill escalation can exit 137. Invalid input
+or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
+
+## Lint and panic policy
+
+- Production code (`src`, bins) never calls `.unwrap()`: fallible paths
+  use `.expect("reason")` with a message naming the invariant, or return
+  a typed error; `.unwrap()` appears only in tests. Shared lints come
+  from `[lints] workspace = true` in every crate (`unsafe_code =
+  "forbid"`, `missing_debug_implementations = "warn"`, clippy `-D
+  warnings` over `--all-targets`). `tests/fixtures/quality/clippy.rs`
+  is the standing proof the gate catches `clippy::unwrap_used` where a
+  crate opts in.
+- MSRV floor is 1.95 (`rust-version.workspace`), checked by the
+  `verify.sh` msrv gate on the pinned toolchain: no post-1.95 language
+  or library features, no new dependencies without vendoring.
+
+## Fixture conventions
+
+- Crate unit tests live in `src` under `#[cfg(test)]`; integration tests live in
+  `crates/<crate>/tests/`. Shared inert input data belongs in `tests/fixtures/<area>/`.
+- Root fixture `.rs` files are **data**, not workspace members or test targets.
+  `scripts/test-gates.sh` copies negative sources into an isolated temporary Cargo
+  package. It never edits production sources, never changes workspace membership,
+  and removes only its own temporary directory using an EXIT trap.
+- The standalone gate harness first proves a clean package passes, then expects
+  specific exit statuses and diagnostic markers for format, compile, lint, test,
+  timeout, invalid-deadline, and fail-fast cases. Unrelated failures are failures
+  of the harness, not accepted evidence. It is not invoked by any Rust test, so
+  there is no recursive test-runner chain.
+- Tests must be offline and deterministic: no live model, credentials, user files,
+  wall-clock dependence, or arbitrary sleeps. Use explicit seeds, injected clocks,
+  small byte-exact inputs, and isolated temporary storage. The deliberate timeout
+  fixture parks indefinitely solely to verify the external deadline mechanism.
+- Name success/error/cancellation cases, document each fixture's expected result,
+  and assert stable semantic markers, not whole compiler diagnostics or timestamps.
+  Never update expected output just to hide a regression. Keep input sizes capped;
+  hostile-input fixtures must be inert. Large data should be generated deterministically.
+- No private session content, production tokens, or third-party copyrighted code in
+  fixtures. Domain fake models, clocks, and storage fault seams belong to EVE-05;
+  this goal defines conventions and gate fixtures, not those runtime implementations.
+
+## CI and platform coverage
+
+`.github/workflows/quality.yml` is a GitHub Actions **definition only**. It offers
+manual `workflow_dispatch` only, no push/PR trigger, publication, or secrets. It
+uses a commit-pinned checkout with read-only permissions and no persisted Git
+credentials, provisions the declared toolchains, and calls the same two scripts.
+No account, remote, push, installation into user profiles, or remote workflow run
+was created/performed for this goal. A manual trigger in the YAML is not permission
+to execute it: obtain separate operator authorization first.
+
+| Platform | Evidence / status | Remaining work |
+|---|---|---|
+| Linux x86_64 GNU host | Local gate execution target | Record actual results in the EVE-03 review evidence |
+| GitHub ubuntu-24.04 runner | Definition provided, remote execution untested | Authorized first remote run |
+| macOS Intel/Apple Silicon | Untested; Bash + GNU coreutils runner designed to work | Native build/test/timeout verification |
+| Windows native | Untested; shell runner not supported natively | Native bounded-process runner and CI design |
+| WSL Linux | Untested; not proof of native Windows support | Run Linux gates inside WSL |
+| Linux ARM64 / musl | Untested | Toolchain availability and native/cross-target checks |
+
+Linux-first is sequencing, not a portability guarantee. Do not claim a platform
+passes based on compiling another target or on a CI matrix that was never run.

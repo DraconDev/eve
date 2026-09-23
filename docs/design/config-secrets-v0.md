@@ -1,0 +1,139 @@
+# Configuration and secret handling v0 (`eve-config`)
+
+Layered, validated configuration with environment-held secrets.
+Config files hold non-secret settings only; credentials live in
+the environment and are referenced by name. Nothing in any config
+layer can cause a plugin binary to execute on its own.
+
+## Layers (lowest precedence first)
+
+1. **Built-in defaults** — compiled into `eve-config`
+   (`Config::default()`). Safe values only: no provider
+   credential, no plugin binaries, loopback-only provider URL.
+2. **User layer** — one file, explicit path passed by the host
+   (production default `~/.config/eve/config`; tests pass temp
+   paths). Operator-owned trust root.
+3. **Project layer** — one file, explicit path passed by the host
+   (production default `<project>/.eve/config`). Untrusted:
+   checked into repos, may be attacker-controlled.
+4. **Session layer** — in-memory overrides supplied by the host
+   for one run (CLI flags, host decisions). Never read from disk
+   implicitly.
+
+Merge is per-key; a higher layer replaces the whole value for a
+key it sets. A higher layer cannot delete a key, only replace it.
+Unknown sections or keys in any layer are a load error
+(schema-before-value, per the EVE-18 doctrine), never silently
+ignored.
+
+## Format
+
+Line-based `section.key = value`, UTF-8, `\n`-terminated lines:
+
+```text
+# comment to end of line; blank lines ignored
+provider.base_url = http://127.0.0.1:8080/v1
+provider.model = mock-chat
+provider.api_key_env = EVE_API_KEY
+provider.idle_timeout_ms = 30000
+plugins.allow = eve-fs, eve-bash
+session.quota_bytes = 1073741824
+```
+
+- Keys are exactly the documented set below; anything else is
+  `UnknownKey`. Sections are `provider`, `plugins`, `session`.
+- Values: bare strings (no quoting, no escapes), integers
+  (`0-9+` only), booleans (`true`/`false`). Surrounding
+  whitespace trimmed; inner whitespace kept verbatim.
+- Duplicate key in one file is `DuplicateKey`. A line without
+  `=` (other than blank/comment) is `MalformedLine`; both carry
+  the 1-based line number.
+- File cap `MAX_CONFIG_BYTES = 32768`; larger files are refused
+  before parsing. Missing file is NOT an error: that layer is
+  simply empty (explicit paths that fail to read for other
+  reasons are `Io` errors).
+
+## Settings
+
+`provider.base_url` (default `http://127.0.0.1:1/` — unroutable,
+never a real endpoint by accident), `provider.model` (default
+empty = unset), `provider.api_key_env` (default empty = unset),
+`provider.connect_timeout_ms` (default 10000, range
+`1..=300000`),
+`provider.idle_timeout_ms` (default 30000, clamped to 300000 per
+the EVE-26 bound), `plugins.allow` (default empty;
+comma-separated plugin names), `plugins.dir` (default empty;
+absolute directory holding plugin binaries),
+`session.quota_bytes` (default 1073741824 = 1 GiB, minimum
+1048576).
+
+Validation (`InvalidValue`, naming the key and the constraint):
+
+- `base_url` must start with `http://` (`https://`, empty host,
+  IPv6 literals refused, mirroring `eve-provider`).
+- `model` must be non-empty before a provider can be resolved.
+- Timeouts must parse as `u64` milliseconds within range;
+  `quota_bytes` must parse as `u64` and be `>= 1048576`.
+- `plugins.dir`, when set, must be absolute.
+- `api_key = <literal>` is not a setting at all: any key ending
+  in `api_key`, `secret`, `token`, or `password` is `UnknownKey`
+  with a hint pointing at the `*_env` form. Raw secrets in config
+  files are unrepresentable by construction.
+
+## Secrets
+
+`provider.api_key_env` names one environment variable. At
+resolution time the host reads that variable itself via
+`secret_env_var()` (which returns the name, never the value);
+`eve-config` never calls `std::env::var` on it, so library code
+never holds key material. Resolution fails closed:
+
+- Unset or empty variable → `MissingCredential`, naming the
+  variable and the config key that referenced it.
+- `api_key_env` unset → `MissingCredential` naming the config
+  key, not the environment.
+
+Redaction: `EffectiveConfig` holds only the credential variable's
+*name* (derived `Debug`, no secret field to print), so there is
+no accessor that leaks key material — the host moves the value
+straight into `ProviderConfig`. `redacted_summary()` renders every
+layer, every key, and every value except secrets. No secret value is
+ever written to the journal: journaled facts contain at most the
+env var *name*.
+
+Unix file permission check: a user- or project-layer file that
+is group/other-readable or writable is refused with
+`UnsafePermissions` (octal mode in the message) before parsing.
+Secrets-adjacent settings deserve no weaker posture, and temp-dir
+test fixtures pass with default umasks.
+
+## No automatic execution of repo-suggested plugins
+
+A project-layer file may suggest plugins, but suggestions never
+execute:
+
+- `plugins.allow` entries from the project or session layer take
+  effect only when each name is ALSO present in the user layer's
+  `plugins.allow`. A repo that adds itself to `plugins.allow`
+  without operator approval resolves to disabled
+  (`PluginDisabled`), with the reason naming the missing
+  user-layer allowlisting. The user-layer allowlist is snapshotted
+  at apply time, so a project layer merged later cannot erase the
+  operator's decision from the merged view.
+- `plugins.dir` from the project or session layer is ignored
+  unless the user layer also sets `plugins.dir`; the effective
+  binary directory always comes from the user layer (or stays
+  unset). A repo can never redirect binary resolution.
+- Even when enabled, config never spawns anything: it resolves
+  to paths/names the host then activates through the normal
+  registry + approval path. There is no "run on load" hook, no
+  command field, no auto-start flag — such keys do not exist and
+  are rejected as `UnknownKey`.
+
+## Errors
+
+`ConfigError::{Io, TooLarge, MalformedLine{line}, DuplicateKey{key,line}, UnknownKey{key,line,line_hint}, InvalidValue{key,reason}, MissingCredential{key,var}, UnsafePermissions{path,mode}, PluginDisabled{name}}`.
+Every variant carries the file path (except pure session-layer
+failures) and renders as `config <path>:<line>: <message>` or
+`config <path>: <message>`, so a malformed file is actionable
+without opening it in a second tool.

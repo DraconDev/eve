@@ -1,0 +1,12 @@
+[package]
+name = "eve-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Bounded, session-owned background task lifecycle"
+
+[lints]
+workspace = true
+
+[dependencies]

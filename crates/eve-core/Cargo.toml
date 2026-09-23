@@ -1,0 +1,12 @@
+[package]
+name = "eve-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fs2 = "=0.4.3"
+
+[lints]
+workspace = true

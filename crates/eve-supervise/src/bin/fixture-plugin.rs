@@ -1,0 +1,221 @@
+//! Test-only subprocess fixture speaking the production plugin
+//! protocol (EVE-16). One argv-selected behavior per process; every mode
+//! is explicit and bounded. `park` modes block in `thread::park` (never
+//! a sleep) until the supervisor kills them.
+use eve_plugin_api::{
+    decode_frame, encode_frame, Frame, FrameKind, Payload, PluginProtocol, RpcError,
+};
+use std::io::{BufRead, Read, Write};
+
+const MAX_LINE: u64 = 1_048_576;
+
+fn read_line(input: &mut impl BufRead, what: &str) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = input
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut line)
+        .expect(what);
+    if read == 0 {
+        return None;
+    }
+    if line.last() != Some(&b'\n') {
+        std::process::exit(64);
+    }
+    Some(line)
+}
+
+fn write_frame(out: &mut impl Write, frame: &Frame) {
+    let line = encode_frame(frame).expect("fixture builds valid frames");
+    out.write_all(line.as_bytes())
+        .expect("fixture writes frame");
+    out.flush().expect("fixture flushes frame");
+}
+
+/// Runs the production handshake + echo dispatch (`tool/echo` only).
+/// Returns the protocol state for continued dispatch, or exits the
+/// process for terminal modes.
+fn serve_handshake(input: &mut impl BufRead, out: &mut impl Write) -> PluginProtocol {
+    let mut protocol = PluginProtocol::default();
+    let line = read_line(input, "fixture reads handshake").expect("handshake line");
+    let frame = decode_frame(&line).expect("handshake decodes");
+    let reply = protocol
+        .receive(&frame, &[], |_, _| Ok(Vec::new()))
+        .expect("handshake accepted")
+        .expect("handshake replies");
+    write_frame(out, &reply);
+    protocol
+}
+
+fn serve_calls(input: &mut impl BufRead, out: &mut impl Write, protocol: &mut PluginProtocol) -> ! {
+    loop {
+        let Some(line) = read_line(input, "fixture reads call") else {
+            std::process::exit(0);
+        };
+        let frame = decode_frame(&line).expect("call decodes");
+        let reply = protocol
+            .receive(&frame, &["tool/echo"], |_, params| Ok(params.to_vec()))
+            .expect("call dispatched");
+        if let Some(reply) = reply {
+            write_frame(out, &reply);
+        }
+    }
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "ok".to_string());
+    let input = std::io::stdin();
+    let mut input = input.lock();
+    let output = std::io::stdout();
+    let mut out = output.lock();
+    match mode.as_str() {
+        // Healthy plugin: handshake, then echo `tool/echo` until EOF.
+        "ok" => {
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            serve_calls(&mut input, &mut out, &mut protocol);
+        }
+        // Die before reading anything (supervisor sees exit-on-write or EOF).
+        "exit-early" => {
+            let code = std::env::args()
+                .nth(2)
+                .and_then(|code| code.parse::<i32>().ok())
+                .unwrap_or(3);
+            std::process::exit(code);
+        }
+        // Never answer the handshake: the deadline must fire.
+        "hang-handshake" => std::thread::park(),
+        // Complete the handshake, then never answer a call.
+        "hang-call" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            std::thread::park();
+        }
+        // One garbage line, then park so the kill path is exercised.
+        "garbage" => {
+            out.write_all(b"this is not json\n")
+                .expect("fixture writes garbage");
+            out.flush().expect("fixture flushes garbage");
+            std::thread::park();
+        }
+        // Flood stderr past any test cap, then behave: bounds are proven
+        // on a live child, not inferred from a dead one.
+        "stderr-flood" => {
+            let noise = vec![b'n'; 1_048_576];
+            std::io::stderr()
+                .lock()
+                .write_all(&noise)
+                .expect("fixture floods stderr");
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            serve_calls(&mut input, &mut out, &mut protocol);
+        }
+        // Exit with a status on the first call line (crash mid-session).
+        "exit-on-call" => {
+            let code = std::env::args()
+                .nth(2)
+                .and_then(|code| code.parse::<i32>().ok())
+                .unwrap_or(7);
+            let protocol = serve_handshake(&mut input, &mut out);
+            let _ = read_line(&mut input, "fixture reads doomed call");
+            let _ = protocol;
+            std::process::exit(code);
+        }
+        // Handshake, then park even after stdin closes (stubborn: the
+        // supervisor must kill after the grace window).
+        "ignore-eof" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            let mut sink = Vec::new();
+            let _ = input.read_to_end(&mut sink);
+            std::thread::park();
+        }
+        // Handshake, then exit cleanly at stdin EOF (cooperative).
+        "exit-on-eof" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            let mut sink = Vec::new();
+            let _ = input.read_to_end(&mut sink);
+            std::process::exit(0);
+        }
+        // Answer calls with a 70 KiB success payload by hand (bypassing
+        // the plugin-side budget): the frame fits the 1 MiB wire cap
+        // but exceeds the host's 64 KiB per-call budget, so the host
+        // must kill, never truncate. Reply ids mirror the call ids.
+        "oversize-reply" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            loop {
+                let Some(line) = read_line(&mut input, "fixture reads call") else {
+                    std::process::exit(0);
+                };
+                let frame = decode_frame(&line).expect("call decodes");
+                let Payload::Call { id, .. } = frame.payload else {
+                    std::process::exit(64);
+                };
+                let reply = Frame::new(
+                    FrameKind::Response,
+                    Payload::Result {
+                        id,
+                        outcome: Ok(vec![0u8; 70 * 1024]),
+                    },
+                )
+                .expect("70 KiB reply fits the wire cap");
+                write_frame(&mut out, &reply);
+            }
+        }
+        // Cooperative cancel: hold one call open, and when the
+        // `eve/cancel` notification arrives, settle the pending call
+        // with a cancel error and exit cleanly. Pipe order is not
+        // guaranteed (the notify can precede the call bytes), so an
+        // early cancel is remembered, not ignored: either
+        // interleaving settles cooperatively and deterministically.
+        "cancel-ack" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            // Readiness handoff: the test polls this file, so the
+            // cancel signal only fires after the call bytes crossed
+            // the pipe (pipe causality proves the host-side write and
+            // its stdin lock are done -- the signal deterministically
+            // lands instead of racing the writer).
+            let marker = std::env::args()
+                .nth(2)
+                .expect("cancel-ack takes a marker path");
+            let mut pending: Option<String> = None;
+            let mut cancelled_early = false;
+            loop {
+                let Some(line) = read_line(&mut input, "fixture reads signal") else {
+                    std::process::exit(0);
+                };
+                let frame = decode_frame(&line).expect("signal decodes");
+                match frame.payload {
+                    Payload::Call { id, .. } if pending.is_none() => {
+                        pending = Some(id);
+                        std::fs::write(&marker, b"called").expect("cancel-ack writes marker");
+                        if cancelled_early {
+                            break;
+                        }
+                    }
+                    Payload::Call { .. } => std::process::exit(64),
+                    Payload::Event { name, .. } if name == "eve/cancel" => {
+                        if pending.is_some() {
+                            break;
+                        }
+                        cancelled_early = true;
+                    }
+                    _ => {}
+                }
+            }
+            let id = pending.expect("cancel-ack settles a pending call");
+            let reply = Frame::new(
+                FrameKind::Response,
+                Payload::Result {
+                    id,
+                    outcome: Err(RpcError {
+                        code: -32_000,
+                        message: "cancelled".to_string(),
+                    }),
+                },
+            )
+            .expect("cancel reply fits the wire cap");
+            write_frame(&mut out, &reply);
+            std::process::exit(0);
+        }
+        other => {
+            eprintln!("unknown fixture mode {other:?}");
+            std::process::exit(65);
+        }
+    }
+}

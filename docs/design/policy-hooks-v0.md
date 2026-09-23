@@ -1,0 +1,165 @@
+# Agent-policy interposition hooks (v0)
+
+## Claim
+
+Policy hooks steer the agent loop through the SAME external
+plugin lifecycle as every tool/provider plugin — supervised
+spawn, handshake, framed `call`, `eve/cancel` notify, death
+reaping — and the SAME public host contracts (`ToolExecutor`,
+`Provider`, `Supervisor::call`, `Registry::hook_owner`).
+No hook-specific branch exists in `eve-core`,
+`eve-supervise`, `eve-plugin-api` (one additive read-only
+accessor excepted), or `eve-loop` (untouched).
+
+Interposition is decorator-only: `HookExecutor<E>`
+implements `ToolExecutor` (pre/post tool), `SteeringProvider<P>`
+implements `Provider` (turn-boundary steering). The loop is
+never modified; hook semantics (ordering, fail-closed/open,
+timeouts, error log) live entirely in the new `eve-hooks`
+crate. Rationale: EVE-27 proved core-agnostic drivers keep
+the audit surface in one crate; hooks follow the same
+doctrine.
+
+## Hook classes (failure semantics, host-enforced)
+
+- `Permission` (pre-tool only): verdict allow/deny. ANY hook
+  failure — deny, timeout, transport death, `CallFailure`,
+  malformed reply — denies the call (fail-CLOSED). Denial
+  returns `ToolError::Failed(b"hook denied: <reason>")` from
+  the decorator, so the journal shape is identical to a
+  failing tool (intent admitted, `fail_call` with reason).
+  The tool NEVER runs on deny.
+- `Advisory` (pre/post tool, turn boundary, session lifecycle):
+  may attach a note. ANY hook failure is ignored except for the
+  error log (fail-OPEN): the run proceeds as if the hook allowed.
+- `Observer` (post tool, turn boundary, session lifecycle):
+  fire-and-forget `try_notify("hook/observe", …)` on the shared
+  stdin pipe — dispatch NEVER waits (nonblocking by construction).
+  Only a notify-enqueue failure is recorded; delivery is best-effort.
+
+Class is authoritative from the registry: chain build reads
+`Registry::hook_owner` (owner) plus new additive
+`Registry::hook_class` (class) and refuses on unknown names
+or caller-declared/registered class mismatch — before any
+spawn or call.
+
+## Wire contract (public, versioned by method names)
+
+- Registration: `ContributionKind::Hook(class)` under a name;
+  the chain resolves owners in caller-specified order
+  (deterministic; order is the chain).
+- `hook/pre_tool` with strict params
+  `{"tool":s,"args":"<base64>"}` → exactly
+  `{"verdict":"allow"|"deny","reason"?:s,"note"?:s}`
+  (exact-keys; `reason` required on deny, `note` optional
+  advisory text).
+- `hook/post_tool` with
+  `{"tool":s,"ok":u,"output":"<base64>"}` (`ok`: 1/0) →
+  exactly `{"note"?:s}`.
+- `hook/turn` with `{"turn":u,"outcome":s}` →
+  exactly `{"steer":"continue"|"stop","note"?:s}`.
+- `hook/observe` EVENT (no reply):
+  `{"point":s,"tool"?:s,"turn"?:u,"note"?:s}` for the
+  existing tool/turn observations. Session lifecycle observations
+  use the same notification method with a flat body containing
+  `{"event":s,"session":s,...}`. The v0 event names are
+  `session_started`, `turn_started`, `tool_completed`,
+  `turn_completed`, `task_completed`, and `session_finished`;
+  task results are represented by bounded `bytes` metadata, not
+  copied into a hook frame.
+- `hook/session` call for advisory lifecycle hooks: the same
+  session body and the existing optional `{"note":s}` reply shape;
+  failures are fail-open. Permission hooks are never invoked for
+  lifecycle facts.
+- `hook/observed` call (fixture test seam only) →
+  `{"count":u}`.
+
+## Dispatcher semantics (`HookChain`)
+
+- `pre_tool(tool, args)`: permission hooks in order; first
+  deny (or first hook failure) short-circuits — later hooks
+  are NOT called — and the call is refused. Advisory pre
+  hooks run in order after all permissions allow; notes
+  accumulate in chain order. Returns `PreVerdict::Allow(notes)`
+  or `Deny(reason)`.
+- `post_tool(tool, ok, output)`: advisory hooks in order
+  (fail-open each); then observers are notified (never
+  waited). Notes accumulate in chain order. A session-bound
+  `HookExecutor` additionally projects `tool_completed`.
+- `turn(turn_no, outcome)`: advisory turn hooks in order;
+  first `stop` wins (later hooks still run? NO — first stop
+  short-circuits like deny, documented); `continue` notes
+  accumulate in chain order. Hook failure → treated as
+  `continue` without note + recorded. Returns
+  `Steer::Continue(notes)` or `Steer::Stop`. A session-bound
+  `SteeringProvider` additionally projects `turn_completed`.
+- Timeouts: per-hook `hook_deadline` (`Supervisor::call`
+  enforces). Zero means "observe-only chain refuses to
+  build with permission hooks" — a permission hook without a
+  deadline cannot fail closed on hangs, so build refuses
+  (`HookConfig::hook_deadline == 0` + any permission hook =
+  `ConfigError`).
+- Error log: every failure records `HookError{name, point,
+  kind}` where kind ∈ `Denied | Timeout | Transport |
+  Plugin | Malformed`. Bounded: first `MAX_HOOK_ERRORS`
+  (128) kept, overflow counted in `dropped_errors`.
+  Accessors: `errors()`, `take_errors()`, `dropped_errors()`.
+- `SteeringProvider`: wraps `P: Provider`. Sees `TurnEnd`
+  from the inner provider → runs `chain.turn()` → latches
+  steering. Next poll: pending `continue` notes deliver as
+  `TextChunk`s first (one per poll), then inner polling
+  resumes. `Stop` → next poll returns `RunEnd` WITHOUT
+  polling the inner provider (stream ends; drained `TurnEnd`
+  after). Inner `RunEnd` passes through (turn hooks do NOT
+  run on a provider-ended run — the run is already over).
+  `cancel()` forwards to inner and latches drained.
+- `HookExecutor`: wraps `E: ToolExecutor`. `execute()` runs
+  `chain.pre_tool`; on `Deny` returns `ToolError::Failed`
+  WITHOUT touching inner; else runs inner, then
+  `chain.post_tool` (advisory + observers), returning the
+  inner result unchanged (post hooks never mutate results).
+- `SessionRuntime`: owns the session-bound chain and task manager;
+  it emits start/turn-start/task-complete/finish boundaries and
+  refuses a terminal finish while owned tasks remain. See
+  `docs/design/hooks-tasks-v0.md` for the full lifecycle contract.
+
+## The six fixture groups (`tests/hooks.rs`, supervised)
+
+1. `permission_order_and_short_circuit`: allow-A → deny-B →
+   (crasher-C never called: still alive after) → tool never
+   runs; journal holds intent + `fail_call("hook denied…")`;
+   error log holds B's `Denied`.
+2. `advisory_fail_open_and_notes`: advisory pre hooks attach
+   ordered notes; a dying advisory mid-chain is skipped with
+   a recorded `Transport` error; the tool still runs and
+   settles; post notes ordered.
+3. `permission_timeout_and_crash_fail_closed`: hanging hook
+   (short deadline) and dying hook both deny; tool never
+   runs; error log holds `Timeout` + `Transport`.
+4. `observers_never_block`: slow (hanging-call) observer
+   plugin still receives the event (polled via
+   `hook/observed` count) while dispatch settles promptly;
+   notify-enqueue path never awaits a reply.
+5. `turn_steering_repeated_then_stop`: turn hook steers
+   `continue`+note for 2 boundaries then `stop`; journal
+   shows interleaved notes; run ends `Completed` (not
+   `TurnLimit`); hook invoked exactly 3 times.
+6. `hook_error_log_bounded`: failing advisory on a hot loop
+   records at most `MAX_HOOK_ERRORS` with the overflow
+   counted, never unbounded growth.
+
+Plus `src/wire.rs` unit tests for the strict shapes
+(exact-keys, verdict/steer enums, base64 payloads).
+
+## Non-goals
+
+- No full third-party driver replacement: hooks advise,
+  permit, observe, and steer turns only. They cannot replace
+  the provider stream, rewrite tool args/results, or journal
+  directly (post hooks never mutate results; notes are
+  provider-stream text, journaled as ordinary messages).
+- No `https`, no retries, no cross-hook shared state: each
+  hook call is independent; ordering is the only coupling.
+- No journal writes from hooks: the error log is in-memory
+  (host's responsibility to export); journal evidence is the
+  ordinary tool/turn records plus steered note messages.

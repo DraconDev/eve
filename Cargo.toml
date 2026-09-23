@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-core",
+    "crates/eve-plugin-api",
+    "crates/eve-plugin-sdk",
+    "crates/eve-supervise",
+    "crates/eve-tui",
+    "crates/eve-cli",
+    "crates/eve-loop",
+    "crates/eve-frontend",
+    "crates/eve-test-support",
+    "crates/eve-m0",
+    "crates/eve-fs",
+    "crates/eve-bash",
+    "crates/eve-git",
+    "crates/eve-provider",
+    "crates/eve-provider-host",
+    "crates/eve-hooks",
+    "crates/eve-tasks",
+    "crates/eve-conformance",
+    "crates/eve-config",
+    "crates/eve-mcp",
+    "crates/eve-install",
+    "crates/eve-commands",
+    "crates/eve-plugin-wasm",
+    "crates/eve-wasm-guest-fixture",
+    "crates/eve-fixture-frontend",
+    "crates/eve-templates",
+    "crates/eve-community",
+    "crates/eve-subagents",
+    "crates/eve-skills",
+    "crates/eve-observe",
+    "crates/eve-soak",
+    "crates/eve-fleet",
+    "crates/eve-share",
+    "crates/eve-eval",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,407 @@
+//! `eve-git` against temporary repositories through the
+//! supervised subprocess path: clean/dirty/untracked/conflicted
+//! states, missing repositories, bounds, and proof that plugin
+//! calls change no identity, branch, or remote state. Fixture
+//! setup uses repo-local `-c` identity flags only, never
+//! `--global`. No sleeps: every wait is a supervisor-side
+//! deadline.
+
+use eve_core::ids::PluginId;
+use eve_git::{descriptors, manifest, METHODS};
+use eve_supervise::{SuperviseConfig, Supervisor};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eve-git"))
+}
+
+fn plugin() -> PluginId {
+    PluginId::new("p-git").unwrap()
+}
+
+/// Locates a git binary through `PATH` (test-harness concern only;
+// the plugin itself takes an absolute argv and never searches).
+fn git_binary() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("git");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("no git on PATH for fixtures");
+}
+
+fn config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_secs(1),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::ZERO,
+        restart_max: Duration::ZERO,
+    }
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-git-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn spawn(git: &Path) -> Supervisor {
+    let mut supervised = Supervisor::new(config());
+    supervised
+        .spawn(plugin(), &bin(), &[git.display().to_string()])
+        .expect("eve-git spawns");
+    supervised
+}
+
+fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u8>, i32> {
+    supervised
+        .call(
+            &plugin(),
+            method,
+            params.as_bytes(),
+            Duration::from_secs(15),
+        )
+        .expect("transport works")
+        .map_err(|failure| failure.code)
+}
+
+/// Runs a fixture git command with repo-local test identity baked
+/// into every invocation (`-c` flags only: no config file anywhere
+/// is written, `--global` never appears). Never touches remotes.
+fn fixture(git: &Path, repo: &Path, args: &[&str]) -> String {
+    let mut full = vec![
+        "-c",
+        "user.name=eve-test",
+        "-c",
+        "user.email=eve-test@example.com",
+    ];
+    full.extend_from_slice(args);
+    let out = std::process::Command::new(git)
+        .args(&full)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("fixture git runs");
+    assert!(
+        out.status.success(),
+        "fixture {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_repo(git: &Path, name: &str) -> PathBuf {
+    let repo = workspace(name);
+    fixture(git, &repo, &["init", "-b", "main", "-q"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    fixture(git, &repo, &["add", "base.txt"]);
+    fixture(
+        git,
+        &repo,
+        &[
+            "-c",
+            "user.name=eve-test",
+            "-c",
+            "user.email=eve-test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    repo
+}
+
+fn status(supervised: &mut Supervisor, repo: &Path) -> String {
+    let out = call(
+        supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("status works");
+    String::from_utf8(out).expect("status is UTF-8")
+}
+
+/// Records the observable read-only surface: HEAD, branch,
+/// remotes, and the global config file state.
+fn snapshot(git: &Path, repo: &Path) -> Vec<String> {
+    vec![
+        fixture(git, repo, &["rev-parse", "HEAD"]),
+        fixture(git, repo, &["branch", "--show-current"]),
+        fixture(git, repo, &["remote", "-v"]),
+        fixture(git, repo, &["config", "--global", "--list"]),
+    ]
+}
+
+#[test]
+fn clean_repo_status_diff_log() {
+    let git = git_binary();
+    let repo = init_repo(&git, "clean");
+    let mut supervised = spawn(&git);
+    let before = snapshot(&git, &repo);
+    let out = status(&mut supervised, &repo);
+    let mut lines = out.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "branch=main upstream=none ahead=0 behind=0 conflicts=0"
+    );
+    assert_eq!(lines.next(), None);
+    let diff = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("diff works");
+    assert!(diff.is_empty(), "clean tree has no diff");
+    let log = call(
+        &mut supervised,
+        "git/log",
+        &format!(r#"{{"repo": "{}", "limit": 5}}"#, repo.display()),
+    )
+    .expect("log works");
+    let log = String::from_utf8(log).expect("log is UTF-8");
+    let entry: Vec<&str> = log.lines().collect();
+    assert_eq!(entry.len(), 1);
+    assert!(entry[0].ends_with(" base"), "got {entry:?}");
+    assert!(
+        entry[0].len() == 40 + " base".len(),
+        "OID + subject, got {entry:?}"
+    );
+    assert_eq!(snapshot(&git, &repo), before, "read-only surface unchanged");
+}
+
+#[test]
+fn dirty_and_untracked_states() {
+    let git = git_binary();
+    let repo = init_repo(&git, "dirty");
+    std::fs::write(repo.join("base.txt"), "base\nchanged\n").unwrap();
+    std::fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    fixture(&git, &repo, &["add", "staged.txt"]);
+    std::fs::write(repo.join("new.txt"), "untracked\n").unwrap();
+    let mut supervised = spawn(&git);
+    let out = status(&mut supervised, &repo);
+    let mut lines = out.lines();
+    assert!(lines.next().unwrap().ends_with("conflicts=0"));
+    let mut body: Vec<&str> = lines.collect();
+    body.sort();
+    assert_eq!(body, vec![" M base.txt", "?? new.txt", "A  staged.txt"]);
+    // Unstaged diff shows the worktree change but not the staged file.
+    let diff = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("diff works");
+    let diff = String::from_utf8(diff).expect("diff is UTF-8");
+    assert!(diff.contains("+changed\n"), "got {diff:?}");
+    assert!(
+        !diff.contains("staged.txt"),
+        "staged file not in unstaged diff"
+    );
+    // Staged diff shows only the index change.
+    let staged = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}", "staged": 1}}"#, repo.display()),
+    )
+    .expect("staged diff works");
+    let staged = String::from_utf8(staged).expect("staged diff is UTF-8");
+    assert!(staged.contains("staged.txt"), "got {staged:?}");
+    assert!(
+        !staged.contains("+changed"),
+        "worktree change not in staged diff"
+    );
+    // Single-path diff narrows to one file.
+    let one = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}", "path": "base.txt"}}"#, repo.display()),
+    )
+    .expect("path diff works");
+    let one = String::from_utf8(one).expect("path diff is UTF-8");
+    assert!(one.contains("+changed"), "got {one:?}");
+    assert!(!one.contains("staged.txt"));
+}
+
+#[test]
+fn conflicted_state_counts_unmerged() {
+    let git = git_binary();
+    let repo = init_repo(&git, "conflict");
+    fixture(&git, &repo, &["checkout", "-qb", "side"]);
+    std::fs::write(repo.join("base.txt"), "side\n").unwrap();
+    fixture(&git, &repo, &["commit", "-qam", "side"]);
+    fixture(&git, &repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("base.txt"), "main\n").unwrap();
+    fixture(&git, &repo, &["commit", "-qam", "main"]);
+    // The merge needs command-line identity to record the
+    // conflicted state; `-c` writes no config anywhere.
+    let merge = std::process::Command::new(&git)
+        .args([
+            "-c",
+            "user.name=eve-test",
+            "-c",
+            "user.email=eve-test@example.com",
+            "merge",
+            "side",
+        ])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("fixture merge runs");
+    assert!(!merge.status.success(), "fixture merge conflicts");
+    let mut supervised = spawn(&git);
+    let before = snapshot(&git, &repo);
+    let out = status(&mut supervised, &repo);
+    let mut lines = out.lines();
+    assert!(
+        lines.next().unwrap().ends_with("conflicts=1"),
+        "got {out:?}"
+    );
+    let body: Vec<&str> = lines.collect();
+    assert_eq!(body, vec!["UU base.txt"]);
+    // A second read proves inspection resolves nothing.
+    let again = status(&mut supervised, &repo);
+    assert_eq!(again, out);
+    assert_eq!(snapshot(&git, &repo), before, "conflict untouched by reads");
+}
+
+#[test]
+fn missing_repos_fail_without_spawning_mutation() {
+    let git = git_binary();
+    let mut supervised = spawn(&git);
+    let missing = std::env::temp_dir().join(format!(
+        "eve-git-gone-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let code = call(
+        &mut supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}"}}"#, missing.display()),
+    )
+    .expect_err("missing repo fails");
+    assert_eq!(code, -32010);
+    assert!(!missing.exists(), "failed call creates nothing");
+    // An existing non-repo directory is not-a-repo, not a crash.
+    let plain = workspace("plain");
+    for method in ["git/status", "git/diff", "git/log"] {
+        let code = call(
+            &mut supervised,
+            method,
+            &format!(r#"{{"repo": "{}"}}"#, plain.display()),
+        )
+        .expect_err("non-repo fails");
+        assert_eq!(code, -32010, "{method}");
+    }
+    // Relative repos are malformed before any spawn.
+    let code = call(&mut supervised, "git/status", r#"{"repo": "rel/path"}"#)
+        .expect_err("relative refused");
+    assert_eq!(code, -32602);
+}
+
+#[test]
+fn bounds_and_taxonomy() {
+    let git = git_binary();
+    let repo = init_repo(&git, "bounds");
+    // Flood one file past the output cap.
+    let big: String = (0..4000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(repo.join("big.txt"), &big).unwrap();
+    fixture(&git, &repo, &["add", "big.txt"]);
+    let mut supervised = spawn(&git);
+    let diff = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}", "staged": 1}}"#, repo.display()),
+    )
+    .expect("oversize diff saturates");
+    assert!(diff.len() < 65536, "under the call budget");
+    let marker = "\n[eve-git: output truncated at 32768 bytes]\n";
+    assert!(diff.ends_with(marker.as_bytes()), "marker terminates");
+    // Log limits are enforced as params, not by truncation.
+    let code = call(
+        &mut supervised,
+        "git/log",
+        &format!(r#"{{"repo": "{}", "limit": 0}}"#, repo.display()),
+    )
+    .expect_err("zero limit rejected");
+    assert_eq!(code, -32602);
+    let code = call(
+        &mut supervised,
+        "git/log",
+        &format!(r#"{{"repo": "{}", "limit": 101}}"#, repo.display()),
+    )
+    .expect_err("over-max limit rejected");
+    assert_eq!(code, -32602);
+    let code = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}", "staged": 2}}"#, repo.display()),
+    )
+    .expect_err("bad staged rejected");
+    assert_eq!(code, -32602);
+    let code = supervised
+        .call(&plugin(), "git/show", b"{}", Duration::from_secs(5))
+        .expect("transport works")
+        .expect_err("unknown method fails")
+        .code;
+    assert_eq!(code, -32601);
+}
+
+#[test]
+fn manifest_matches_served_methods() {
+    assert_eq!(METHODS, ["git/status", "git/diff", "git/log"]);
+    let staged = manifest();
+    assert_eq!(staged.id.as_str(), "eve-git");
+    let names: Vec<&str> = staged
+        .contributions
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, METHODS);
+    let catalog = descriptors();
+    assert_eq!(catalog.len(), 3);
+    for (descriptor, method) in catalog.iter().zip(METHODS) {
+        assert_eq!(descriptor.name, method);
+        assert_eq!(descriptor.params.required.len(), 1);
+        assert_eq!(descriptor.params.required[0].name, "repo");
+    }
+}
+
+/// The shared conformance suite runs the production binary:
+/// protocol + one taxonomy case (`git/status` on a missing
+/// dir fails `-32010`, never a transport fault).
+#[test]
+fn shared_conformance_suite() {
+    use eve_conformance::{PluginTarget, Suite, ToolCase, ToolExpect};
+    let target = PluginTarget::new(bin(), vec![git_binary().display().to_string()]);
+    let report = Suite::new(Default::default())
+        .protocol()
+        .lifecycle()
+        .tools(vec![ToolCase {
+            method: "git/status".to_string(),
+            params_json: r#"{"repo": "/nonexistent-eve-conform"}"#.to_string(),
+            expect: ToolExpect::ErrCode {
+                code: -32010,
+                message_contains: "repo missing".to_string(),
+            },
+        }])
+        .run(&target);
+    assert_eq!(report.failed(), 0, "{}", report.render(&target));
+}

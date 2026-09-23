@@ -1,0 +1,103 @@
+# Declarative UI contributions v0 (`eve-frontend::contrib`)
+
+Panels, status items, and prompt widgets contributed by plugins under
+host-owned rendering. A contribution is declarative content plus
+typed update events — never a draw loop. The host validates schema,
+enforces per-plugin item/byte budgets before display, projects every
+contribution into each surface mode itself, and disposes contributions
+with their owning plugin in reverse registration order.
+
+## Non-goals
+
+- No rendering library, no sockets, no wire bytes. v0 is an
+  in-process Rust contract beside `frontend-host-v0.md`; byte
+  transports are a later version's job.
+- No plugin draw calls. The host owns all pixels; contributions that
+  need effects go through the tool/approval contracts, never through
+  this one.
+- No frontend replacement. Full frontend replacement stays a
+  separate, explicitly versioned contract (EVE-46).
+
+## Contribution classes
+
+`UiKind::{Panel, StatusItem, PromptWidget}` with wire tags
+`"panel" | "status-item" | "prompt-widget"`. Unknown kind strings
+are refused visibly (`UnknownKind`); the tag set is pinned by the
+schema test alongside the frontend-host tags.
+
+- `Panel`: titled multi-line block (diagnostics, summaries).
+- `StatusItem`: one-line badge (`label: value`), composed into the
+  status strip in registration order.
+- `PromptWidget`: question with bounded options; the host renders it
+  as an inline prompt (TUI), a dialog request (RPC), or explicit
+  absence (headless) — never a silent skip.
+
+## Registration and identity
+
+`UiRegistry::register(plugin, name, kind, spec)`:
+
+- `plugin: PluginId` must be a registered plugin (the caller passes
+  the id; the host checks it against the plugin registry — an id
+  with no committed plugin fails as `UnknownPlugin`, so orphaned
+  plugins can never contribute).
+- `name` follows the protocol method discipline shared with
+  `registry.rs`: 1–128 bytes, printable ASCII minus quote/backslash.
+  Violations fail as `InvalidName`.
+- One `(plugin, name)` pair commits once: a repeat fails as
+  `DuplicateContribution`. Names are per-plugin (two plugins may
+  each own `"status"`); cross-plugin collision is impossible by
+  construction, and the renderer prefixes every row with the owner.
+- `spec: UiSpec { title, body }` is validated before commit:
+  title 1–64 chars printable, body at most `MAX_SPEC_BYTES = 4096`.
+  Violations fail as `InvalidSpec(&'static str)` with the rule named.
+
+Registration order is commit order: a monotonically increasing
+sequence per entry. Unregistration disposes in reverse commit order
+(mirror of `registry.rs`), each entry exactly once; disposal here is
+removal from every host index plus one `UiDisposed { plugin, name }`
+notice per entry, in disposal order, so tests observe the order.
+
+## Quotas (checked before display, never after)
+
+- Per-spec bytes: `body.len() <= MAX_SPEC_BYTES` (4096).
+- Per-plugin items: `MAX_ITEMS_PER_PLUGIN = 16` contributions.
+- Host-wide items: `MAX_CONTRIBUTIONS = 128` contributions.
+- Past any cap the register/update fails as `QuotaExceeded { what,
+  limit }` — the committed set never changes on a refused call.
+
+## Typed updates
+
+`UiRegistry::update(plugin, name, update)`:
+
+- `UiUpdate::{SetBody(Vec<u8>), SetTitle(String), SetBadge(String)}`
+  — `SetBadge` only for `StatusItem`, `SetTitle` only for
+  `Panel`/`PromptWidget`; a mistyped update fails as
+  `MistypedUpdate { kind, update }`, never a silent no-op.
+- Updates re-run the byte quota (`SetBody` past 4096 fails
+  `QuotaExceeded`); the old content is kept on refusal.
+- Updates to unknown `(plugin, name)` fail as
+  `UnknownContribution { plugin, name }` — orphaned updates are
+  refused visibly, never buffered for a future registration.
+
+## Mode representations (host-owned projection)
+
+`UiRegistry::render(kind: FrontendKind) -> ModeView`:
+
+- `ModeView::Rows(Vec<UiRow>)` for TUI and RPC. `UiRow { owner,
+  name, kind: &'static str, title, body }` — plain data, no widget
+  handles. The TUI projects rows into its viewport; RPC serializes
+  rows into dialog payloads (`PromptWidget` rows carry the
+  `prompt-widget` tag so the RPC peer renders a dialog).
+- `ModeView::Null` for headless: explicit absence, never silent.
+  Headless callers see `Null`, not an empty row list that could be
+  mistaken for "no contributions".
+- Rendering never fails: rows are projections of already-validated
+  state, so `render` returns no `Result`.
+
+## Compatibility promise
+
+`UI_SCHEMA_VERSION: u32 = 1`, echoed in every `UiRow` set via
+`ModeView::version()`. A future version bumps the constant, keeps
+v1 tags frozen, and negotiates — same rule as `CONTRACT_VERSION`.
+The schema test pins every wire tag byte-for-byte, including the
+three UI kind tags and the `Null` marker.

@@ -1,0 +1,195 @@
+//! All-files quota accounting over a session root.
+//!
+//! One finite [`QuotaConfig::budget_bytes`] covers every core-managed byte:
+//! segments, recovery sidecars, locks, snapshots, temporary files, caches,
+//! per-file metadata, allocation overhead, and outstanding reservations.
+//! [`QuotaLedger::scan`] classifies the whole root (crash leftovers
+//! included); unknown files refuse the open so strangers cannot silently
+//! break the budget promise. Overhead is a fixed deterministic rule
+//! ([`accounted_len`]), never a filesystem measurement.
+
+use crate::journal::JournalError;
+use crate::writer::WriterError;
+use std::fs;
+use std::path::Path;
+
+/// Allocation rounding per file: deterministic, no `stat` block dependence.
+pub const ALLOCATION_UNIT: u64 = 4096;
+/// Dirent/inode metadata charged per file.
+pub const PER_FILE_METADATA: u64 = 256;
+/// Recursion cap for the session-root walk.
+const MAX_SCAN_DEPTH: usize = 16;
+
+/// Session budget. Zero is a legal read-only session: replay keeps working,
+/// every admission is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaConfig {
+    pub budget_bytes: u64,
+}
+
+/// Deterministic accounted cost of one file of `file_len` bytes.
+pub fn accounted_len(file_len: u64) -> u64 {
+    file_len
+        .checked_next_multiple_of(ALLOCATION_UNIT)
+        .unwrap_or(u64::MAX)
+        .saturating_add(PER_FILE_METADATA)
+}
+
+/// Accounted bytes by category, plus outstanding reservations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CategoryUsage {
+    pub segments: u64,
+    pub recovery: u64,
+    pub locks: u64,
+    pub snapshots: u64,
+    pub temp: u64,
+    pub caches: u64,
+}
+
+impl CategoryUsage {
+    fn total(self) -> u64 {
+        self.segments
+            .saturating_add(self.recovery)
+            .saturating_add(self.locks)
+            .saturating_add(self.snapshots)
+            .saturating_add(self.temp)
+            .saturating_add(self.caches)
+    }
+}
+
+fn classify(name: &str) -> Result<fn(&mut CategoryUsage, u64), WriterError> {
+    if name.starts_with("seg-") && name.ends_with(".evej") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.segments = usage.segments.saturating_add(cost);
+        })
+    } else if name.ends_with(".recovery") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.recovery = usage.recovery.saturating_add(cost);
+        })
+    } else if name.ends_with(".lock") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.locks = usage.locks.saturating_add(cost);
+        })
+    } else if name.starts_with("snap-") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.snapshots = usage.snapshots.saturating_add(cost);
+        })
+    } else if name.ends_with(".tmp") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.temp = usage.temp.saturating_add(cost);
+        })
+    } else if name.ends_with(".cache") {
+        Ok(|usage: &mut CategoryUsage, cost| {
+            usage.caches = usage.caches.saturating_add(cost);
+        })
+    } else {
+        Err(WriterError::Journal(JournalError::Corrupt(
+            "foreign file in session root",
+        )))
+    }
+}
+
+/// Live budget ledger: disk truth from [`QuotaLedger::scan`] plus
+/// in-memory outstanding reservations. Refresh from disk after admissions;
+/// reservations evaporate on crash while written bytes survive, so restart
+/// accounting can only grow toward the truth, never silently shrink it.
+#[derive(Debug)]
+pub struct QuotaLedger {
+    config: QuotaConfig,
+    root: std::path::PathBuf,
+    usage: CategoryUsage,
+    reserved: u64,
+}
+
+impl QuotaLedger {
+    /// Scans the whole session root, counting crash leftovers (`*.tmp`,
+    /// orphan sidecars, empty trailing segments) and refusing foreign files.
+    pub fn scan(config: QuotaConfig, root: &Path) -> Result<Self, WriterError> {
+        let mut ledger = Self {
+            config,
+            root: root.to_path_buf(),
+            usage: CategoryUsage::default(),
+            reserved: 0,
+        };
+        ledger.refresh()?;
+        Ok(ledger)
+    }
+
+    /// Re-reads disk truth; reservations are untouched.
+    pub fn refresh(&mut self) -> Result<(), WriterError> {
+        let mut usage = CategoryUsage::default();
+        self.walk(&self.root.clone(), 0, &mut usage)?;
+        self.usage = usage;
+        Ok(())
+    }
+
+    fn walk(&self, dir: &Path, depth: usize, usage: &mut CategoryUsage) -> Result<(), WriterError> {
+        if depth > MAX_SCAN_DEPTH {
+            return Err(WriterError::Journal(JournalError::Corrupt(
+                "session root too deep",
+            )));
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(WriterError::Journal(JournalError::Corrupt(
+                    "foreign file in session root",
+                )));
+            }
+            if kind.is_dir() {
+                self.walk(&entry.path(), depth + 1, usage)?;
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or(WriterError::Journal(JournalError::Corrupt(
+                    "foreign file in session root",
+                )))?;
+            let charge = classify(name)?;
+            let len = entry.metadata()?.len();
+            charge(usage, accounted_len(len));
+        }
+        Ok(())
+    }
+
+    pub fn usage(&self) -> CategoryUsage {
+        self.usage
+    }
+
+    /// Disk usage plus outstanding reservations.
+    pub fn total(&self) -> u64 {
+        self.usage.total().saturating_add(self.reserved)
+    }
+
+    pub fn available(&self) -> u64 {
+        self.config.budget_bytes.saturating_sub(self.total())
+    }
+
+    /// Reserves `bytes` before any side-effecting admission. Refuses with
+    /// `QuotaExceeded` before any I/O when the accounted budget would break.
+    pub fn reserve(&mut self, bytes: u64) -> Result<(), WriterError> {
+        if bytes > self.available() {
+            return Err(WriterError::QuotaExceeded {
+                requested: bytes,
+                available: self.available(),
+            });
+        }
+        self.reserved = self.reserved.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Settles a reservation after I/O: re-reads disk truth, then releases
+    /// the reservation (actuals are now measured, not estimated).
+    pub fn settle(&mut self, reservation: u64) -> Result<(), WriterError> {
+        self.refresh()?;
+        self.reserved = self.reserved.saturating_sub(reservation);
+        Ok(())
+    }
+
+    /// Releases a reservation without I/O (rejected or failed admission).
+    pub fn release(&mut self, reservation: u64) {
+        self.reserved = self.reserved.saturating_sub(reservation);
+    }
+}

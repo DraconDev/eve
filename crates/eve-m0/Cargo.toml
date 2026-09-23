@@ -1,0 +1,31 @@
+[package]
+name = "eve-m0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-loop = { path = "../eve-loop" }
+eve-frontend = { path = "../eve-frontend" }
+eve-tui = { path = "../eve-tui" }
+ratatui = "0.29.0"
+
+[dev-dependencies]
+eve-conformance = { path = "../eve-conformance" }
+eve-provider-host = { path = "../eve-provider-host" }
+eve-hooks = { path = "../eve-hooks" }
+eve-supervise = { path = "../eve-supervise" }
+eve-fs = { path = "../eve-fs" }
+eve-bash = { path = "../eve-bash" }
+eve-git = { path = "../eve-git" }
+eve-install = { path = "../eve-install" }
+eve-config = { path = "../eve-config" }
+eve-provider = { path = "../eve-provider" }
+eve-mcp = { path = "../eve-mcp" }
+sha2 = "0.10"
+
+[lints]
+workspace = true

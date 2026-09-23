@@ -1,0 +1,5113 @@
+//! Interactive chat session driver (EVE-56).
+//!
+//! `ChatSession` owns the TUI view, the queued provider stream, and
+//! the durable loop for one `eve chat` run. `handle_key` is the whole
+//! keystroke path — the fullscreen loop forwards keys, and tests
+//! drive the same function without a terminal. Lines starting with
+//! `/` dispatch to slash commands; anything else submits a turn.
+
+use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
+use eve_plugin_api::approval::PolicyRule;
+use eve_tui::chat::{ChatView, Role};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Queue-backed provider for the interactive TUI: the driver pushes one
+/// turn (`TextChunk`s, `TurnEnd`, `RunEnd`) per submitted line, so each
+/// `AgentLoop::run` call completes exactly that turn.
+pub(crate) struct QueueProvider {
+    queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
+}
+
+impl eve_loop::Provider for QueueProvider {
+    fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
+        self.queue
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(ProviderEvent::RunEnd)
+    }
+
+    fn cancel(&mut self) {
+        let mut queue = self.queue.borrow_mut();
+        queue.clear();
+        queue.push_back(ProviderEvent::RunEnd);
+    }
+}
+
+/// The one tool the chat loop catalogs: local shell escapes.
+/// Routed through the approval gate like any plugin tool — policy
+/// `Allow` runs, `Deny` refuses, `Ask` prompts in the TUI.
+const SHELL_TOOL: &str = "tool/shell";
+/// File edits proposed through `/edit`, dispatched through the
+/// same gate: the Ask prompt shows the unified diff, the grant
+/// journals it as the call output.
+const EDIT_TOOL: &str = "tool/edit";
+/// Files bigger than this refuse `tool/edit` (v0 reads whole).
+const EDIT_FILE_MAX: usize = 1 << 20;
+/// Rendered edit diffs truncate here with a marker.
+const EDIT_DIFF_MAX: usize = 8 << 10;
+/// Approval prompt detail truncates here: the full diff journals,
+/// the prompt shows the head.
+const PERMISSION_DETAIL_MAX: usize = 2048;
+
+/// Displayed command excerpt cap: the rendered `$ command` line
+/// truncates here so executor output always fits the admission
+/// bound no matter how long the typed line was.
+const SHELL_COMMAND_EXCERPT: usize = 512;
+
+/// Project context files, in load order, plus the doc budgets: the
+/// canonical discovery set lives in `eve_config::discover` (Unit 8)
+/// so every consumer agrees on what feeds context. Aliased here so
+/// the session reads the same values the gate pins.
+const PROJECT_DOCS: [&str; 3] = eve_config::discover::PROJECT_DOC_NAMES;
+const PROJECT_DOC_TOTAL_MAX: usize = eve_config::discover::DOC_TOTAL_MAX;
+/// Restore parks are unique per call: concurrent restores must never
+/// share a park dir — sharing its lock file turns the second restore
+/// into "parked nothing" and the first's cleanup deletes the second's
+/// live park underneath it.
+static RESTORE_PARK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One loaded project doc: bytes plus the freshness key
+/// (`len` + `mtime`) the per-submit reload compares. Read through
+/// the canonical `eve_config::discover` reader so the session can
+/// never drift from what the gate pins; foreign provenance stays
+/// on the discovered doc for the project-trust seam (Unit 9).
+struct ProjectDoc {
+    name: &'static str,
+    bytes: Vec<u8>,
+    truncated: bool,
+    foreign: bool,
+    len: u64,
+    mtime: std::time::SystemTime,
+}
+
+/// Reads every present project doc under `dir` via
+/// `eve_config::discover`: missing files, directories, symlinks,
+/// and NUL-containing (binary) files skip silently — docs are
+/// ambient context, so a weird file must never block chat the way
+/// a bad `@mention` blocks its turn.
+fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
+    eve_config::discover::discover_project_docs(dir)
+        .into_iter()
+        .map(|doc| ProjectDoc {
+            name: doc.name,
+            bytes: doc.bytes,
+            truncated: doc.truncated,
+            foreign: doc.foreign,
+            len: doc.len,
+            mtime: doc.mtime,
+        })
+        .collect()
+}
+
+/// Shared shell bounds: the session owns the handle so tests can
+/// shrink them without rebuilding the loop or splitting config.
+#[derive(Debug, Clone, Copy)]
+struct ShellLimits {
+    timeout: std::time::Duration,
+    cap: usize,
+}
+
+/// The chat tool executor: runs `tool/shell` through the bounded
+/// [`run_shell`] runner and stashes the rendered output for the
+/// session to display. Anything but `tool/shell` fails closed —
+/// the chat loop catalogs exactly one tool.
+/// Tool-execution sandbox ladder: progressively tighter
+/// enforcement around `tool/shell` and `tool/edit`.
+///
+/// - `Off`: inherit the process working dir, no path checks.
+/// - `Workspace`: shell children enter a private Linux mount/user
+///   namespace with a read-only minimal root and the project bound
+///   at `/workspace`; edits resolve actual filesystem targets and
+///   reject escaping links and multiply-linked files.
+/// - `ReadOnly`: shells and edits refuse before dispatch; reads
+///   (`@mentions`, plain chat) are unaffected.
+///
+/// Workspace is fail-closed: on Linux, unavailable namespace
+/// setup is an execution error; non-Linux builds reject the level
+/// rather than silently reducing it to CWD changes. See
+/// `docs/design/exec-sandbox-v0.md`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SandboxLevel {
+    Off,
+    Workspace,
+    ReadOnly,
+}
+
+/// Sandbox state shared by the session (pre-approval refusal) and
+/// the executor (dispatch-time re-check plus shell working dir).
+#[derive(Clone, Debug)]
+pub(crate) struct Sandbox {
+    level: SandboxLevel,
+    root: PathBuf,
+}
+
+impl Sandbox {
+    pub(crate) fn parse(text: &str) -> Result<SandboxLevel, String> {
+        match text {
+            "off" => Ok(SandboxLevel::Off),
+            "workspace" => Ok(SandboxLevel::Workspace),
+            "read-only" => Ok(SandboxLevel::ReadOnly),
+            _ => Err(format!(
+                "unknown sandbox {text:?} (off, workspace, read-only)"
+            )),
+        }
+    }
+
+    /// Refuses shell dispatch at `ReadOnly`; everything else runs
+    /// (workspace containment happens via the spawn working dir).
+    fn check_shell(&self) -> Result<(), String> {
+        if self.level == SandboxLevel::ReadOnly {
+            return Err("sandbox read-only: shell escapes disabled".to_string());
+        }
+        Ok(())
+    }
+
+    /// Refuses edit dispatch outside the project root. Workspace
+    /// checks canonicalize the actual target and reject symlink
+    /// escapes plus multiply-linked files (hardlink aliases).
+    fn check_edit(&self, path: &str) -> Result<PathBuf, String> {
+        if self.level == SandboxLevel::ReadOnly {
+            return Err("sandbox read-only: edits disabled".to_string());
+        }
+        if self.level == SandboxLevel::Off {
+            return Ok(PathBuf::from(path));
+        }
+        resolve_workspace_edit(&self.root, path)
+    }
+
+    /// Rewrites an edit to the checked, canonical target. Preview
+    /// and dispatch therefore operate on the same actual file, not
+    /// a symlink path that could escape between those phases.
+    fn checked_edit(&self, edit: &Edit) -> Result<Edit, String> {
+        let mut checked = edit.clone();
+        checked.path = self.check_edit(&edit.path)?.to_string_lossy().into_owned();
+        Ok(checked)
+    }
+
+    /// Source root for the Linux namespace runner at `Workspace`
+    /// and above; `off` leaves the process CWD untouched.
+    fn workdir(&self) -> Option<&std::path::Path> {
+        if self.level == SandboxLevel::Off {
+            None
+        } else {
+            Some(&self.root)
+        }
+    }
+}
+
+/// Resolves an existing edit target through the filesystem and
+/// proves its actual target remains under `root`. `canonicalize`
+/// follows every ancestor and final symlink; `nlink > 1` rejects
+/// hardlink aliases because no path check can distinguish the
+/// outside name of the same inode.
+fn resolve_workspace_edit(root: &std::path::Path, path: &str) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|error| format!("sandbox workspace: root unavailable: {error}"))?;
+    let candidate = {
+        let raw = std::path::Path::new(path);
+        if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            root.join(raw)
+        }
+    };
+    let target = std::fs::canonicalize(&candidate).map_err(|error| {
+        format!("sandbox workspace: {path:?} cannot resolve actual target: {error}")
+    })?;
+    if !target.starts_with(&root) {
+        return Err(format!(
+            "sandbox workspace: {path:?} escapes {}",
+            root.display()
+        ));
+    }
+    let metadata = std::fs::metadata(&target)
+        .map_err(|error| format!("sandbox workspace: {path:?} metadata failed: {error}"))?;
+    if metadata.is_dir() {
+        return Err(format!("sandbox workspace: {path:?} is a directory"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+        return Err(format!(
+            "sandbox workspace: {path:?} is multiply linked (hardlink escape refused)"
+        ));
+    }
+    Ok(target)
+}
+
+pub(crate) struct ChatExecutor {
+    calls: Rc<RefCell<Vec<(String, bool)>>>,
+    limits: Rc<RefCell<ShellLimits>>,
+    last_output: Rc<RefCell<Vec<u8>>>,
+    sandbox: Rc<RefCell<Sandbox>>,
+}
+
+impl eve_loop::ToolExecutor for ChatExecutor {
+    fn execute(
+        &mut self,
+        _ctx: &eve_loop::ExecutorCtx,
+        name: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, eve_loop::ToolError> {
+        // Failures clear the display stash first: the session shows
+        // `last_output` only on grant, and a failed execution must
+        // never present the previous turn's text.
+        self.last_output.borrow_mut().clear();
+        if name != SHELL_TOOL && name != EDIT_TOOL {
+            self.calls.borrow_mut().push((name.to_string(), false));
+            return Err(eve_loop::ToolError::Unavailable(
+                "chat catalogs only tool/shell and tool/edit",
+            ));
+        }
+        // Dispatch-time re-check: the session refuses pre-approval,
+        // and the executor refuses again here, so a tool call beats
+        // the sandbox only by beating the same check twice.
+        let sandbox = self.sandbox.borrow().clone();
+        let output = if name == SHELL_TOOL {
+            match decode_command(args) {
+                Ok(command) => {
+                    if let Err(reason) = sandbox.check_shell() {
+                        self.calls.borrow_mut().push((name.to_string(), false));
+                        return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+                    }
+                    let limits = *self.limits.borrow();
+                    match run_shell(&command, limits.timeout, limits.cap, sandbox.workdir()) {
+                        Ok(output) => output,
+                        Err(reason) => {
+                            self.calls.borrow_mut().push((name.to_string(), false));
+                            return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.calls.borrow_mut().push((name.to_string(), false));
+                    return Err(eve_loop::ToolError::Unavailable(reason));
+                }
+            }
+        } else {
+            match decode_edit(args) {
+                Ok(edit) => match sandbox.checked_edit(&edit) {
+                    Err(reason) => {
+                        self.calls.borrow_mut().push((name.to_string(), false));
+                        return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+                    }
+                    Ok(checked) => match apply_edit(&checked) {
+                        Ok(diff) => diff,
+                        Err(reason) => {
+                            self.calls.borrow_mut().push((name.to_string(), false));
+                            return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+                        }
+                    },
+                },
+                Err(reason) => {
+                    self.calls.borrow_mut().push((name.to_string(), false));
+                    return Err(eve_loop::ToolError::Unavailable(reason));
+                }
+            }
+        };
+        self.calls.borrow_mut().push((name.to_string(), true));
+        *self.last_output.borrow_mut() = output.as_bytes().to_vec();
+        Ok(output.into_bytes())
+    }
+}
+
+/// One-shot Ask answer: the session seeds exactly one decision per
+/// prompted escape. A second `decide` without a fresh seed — or any
+/// prompt the UI never showed — fails closed, never approves.
+#[derive(Debug, Default)]
+struct OneShot {
+    answer: Option<bool>,
+}
+
+impl eve_plugin_api::approval::Approver for OneShot {
+    fn decide(
+        &mut self,
+        _request: &eve_plugin_api::approval::ApprovalRequest<'_>,
+    ) -> Result<bool, String> {
+        self.answer
+            .take()
+            .ok_or_else(|| "no pending approval answer".to_string())
+    }
+}
+
+/// Builds the chat tool catalog: one committed `tool/shell` owned
+/// by a host pseudo-plugin, described with a single required
+/// `command` string. The registry dance is load-bearing — the gate
+/// refuses undescribed tools, and it must refuse loudly rather
+/// than treat the shell as an uncataloged backdoor.
+fn chat_catalog() -> eve_plugin_api::approval::ToolCatalog {
+    use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+    use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Registry};
+    #[derive(Debug)]
+    struct HostTool;
+    impl eve_plugin_api::registry::Disposable for HostTool {
+        fn describe(&self) -> String {
+            "host shell tool".to_string()
+        }
+        fn dispose(self: Box<Self>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    // Both host tools commit under one plugin manifest: stage once
+    // with both contributions, activate once with both activators
+    // (a second activate would re-register the plugin id).
+    let activator: Activator =
+        Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>));
+    let activator_edit: Activator =
+        Box::new(|| Ok(Box::new(HostTool) as Box<dyn eve_plugin_api::registry::Disposable>));
+    let mut registry = Registry::new();
+    let id = eve_core::PluginId::new("eve-host").expect("static plugin id");
+    let staged = registry
+        .stage(
+            id,
+            vec![
+                Contribution {
+                    kind: ContributionKind::Tool,
+                    name: SHELL_TOOL.to_string(),
+                },
+                Contribution {
+                    kind: ContributionKind::Tool,
+                    name: EDIT_TOOL.to_string(),
+                },
+            ],
+        )
+        .expect("host tools stage");
+    registry
+        .activate(staged, vec![activator, activator_edit])
+        .expect("host tools activate");
+    eve_plugin_api::approval::ToolCatalog::build(
+        &registry,
+        vec![
+            ToolDescriptor {
+                name: SHELL_TOOL.to_string(),
+                description: "run a shell command with timeout and output caps".to_string(),
+                params: ParamSchema {
+                    required: vec![ParamField {
+                        name: "command".to_string(),
+                        kind: ParamKind::String,
+                    }],
+                    optional: Vec::new(),
+                },
+            },
+            ToolDescriptor {
+                name: EDIT_TOOL.to_string(),
+                description: "replace one unique anchor in a file".to_string(),
+                params: ParamSchema {
+                    required: vec![
+                        ParamField {
+                            name: "path".to_string(),
+                            kind: ParamKind::String,
+                        },
+                        ParamField {
+                            name: "old".to_string(),
+                            kind: ParamKind::String,
+                        },
+                        ParamField {
+                            name: "new".to_string(),
+                            kind: ParamKind::String,
+                        },
+                    ],
+                    optional: Vec::new(),
+                },
+            },
+        ],
+    )
+    .expect("host catalog builds")
+}
+
+/// Encodes a shell command as the gate-validated args object the
+/// executor decodes: exactly `{"command": "..."}`.
+fn encode_command(command: &str) -> Vec<u8> {
+    let mut out = String::from("{\"command\":\"");
+    append_json_string(&mut out, command);
+    out.push_str("\"}");
+    out.into_bytes()
+}
+
+/// Appends one JSON string body (quoting done by the caller).
+fn append_json_string(out: &mut String, text: &str) {
+    for char in text.chars() {
+        match char {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            char if (char as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", char as u32));
+            }
+            char => out.push(char),
+        }
+    }
+}
+
+/// One proposed file edit: replace the unique `old` anchor in
+/// `path` with `new`.
+#[derive(Debug, Clone)]
+struct Edit {
+    path: String,
+    old: String,
+    new: String,
+}
+
+/// Extracts one JSON string field value from `{"k": "v", …}`
+/// args (the gate already enforced object shape and rejected
+/// unknown fields, so this scans for the key and decodes the
+/// string body). `None` on any shape drift — fail closed.
+fn json_string_field(args: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = args.find(&needle)? + needle.len();
+    let mut value = String::new();
+    let mut chars = args[start..].chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                '"' => value.push('"'),
+                '\\' => value.push('\\'),
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    value.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            char => value.push(char),
+        }
+    }
+}
+
+/// Strict `tool/edit` args mirror: exactly the three required
+/// fields, braces present. See [`decode_command`] for why this is
+/// hand-rolled.
+fn decode_edit(args: &[u8]) -> Result<Edit, &'static str> {
+    use std::str::from_utf8;
+    let text = from_utf8(args).map_err(|_| "edit args must be {\"path\": ...}")?;
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("edit args must be {\"path\": ...}");
+    }
+    Ok(Edit {
+        path: json_string_field(text, "path").ok_or("edit args must be {\"path\": ...}")?,
+        old: json_string_field(text, "old").ok_or("edit args must be {\"path\": ...}")?,
+        new: json_string_field(text, "new").ok_or("edit args must be {\"path\": ...}")?,
+    })
+}
+
+/// Applies one edit: reads `path` (like mentions: process working
+/// directory or absolute), requires the `old` anchor exactly once,
+/// writes the replacement, and returns the rendered unified diff
+/// (capped). Every refusal names its cause for the journaled
+/// failure frame — nothing half-applied, ever: the write happens
+/// only after all checks pass.
+fn apply_edit(edit: &Edit) -> Result<String, String> {
+    if edit.old.is_empty() {
+        return Err(format!(
+            "tool/edit {}: empty anchor matches everywhere",
+            edit.path
+        ));
+    }
+    if edit.old == edit.new {
+        return Err(format!(
+            "tool/edit {}: old and new are identical",
+            edit.path
+        ));
+    }
+    match std::fs::metadata(&edit.path) {
+        Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("tool/edit {}: is a directory", edit.path))
+        }
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(&edit.path)
+        .map_err(|_| format!("tool/edit {}: cannot read file", edit.path))?;
+    if bytes.len() > EDIT_FILE_MAX {
+        return Err(format!(
+            "tool/edit {}: file too large for v0 edit ({} bytes)",
+            edit.path,
+            bytes.len()
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(format!("tool/edit {}: binary file, not edited", edit.path));
+    }
+    let current = String::from_utf8_lossy(&bytes).into_owned();
+    match current.matches(&edit.old).count() {
+        0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
+        1 => {}
+        count => {
+            return Err(format!(
+                "tool/edit {}: anchor matches {count} times, needs exactly one",
+                edit.path
+            ));
+        }
+    }
+    let updated = current.replacen(&edit.old, &edit.new, 1);
+    std::fs::write(&edit.path, updated.as_bytes())
+        .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
+    let mut diff = eve_tui::chat::render_unified_diff(&edit.path, &current, &updated);
+    if diff.len() > EDIT_DIFF_MAX {
+        diff.truncate(EDIT_DIFF_MAX);
+        diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
+    }
+    Ok(diff)
+}
+
+/// Decodes the executor-side mirror of [`encode_command`]: strict
+/// shape (`{"command": string}`, nothing else), fail-closed.
+/// Hand-written because the workspace ships no JSON dependency to
+/// the CLI crate — and the gate already schema-validates before
+/// the executor ever sees the bytes.
+fn decode_command(args: &[u8]) -> Result<String, &'static str> {
+    use std::str::from_utf8;
+    let text = from_utf8(args).map_err(|_| "shell args must be {\"command\": ...}")?;
+    let mut chars = text.chars();
+    if chars.next() != Some('{') {
+        return Err("shell args must be {\"command\": ...}");
+    }
+    let rest: String = chars.collect();
+    let key = "\"command\":\"";
+    let Some(start) = rest.find(key) else {
+        return Err("shell args must be {\"command\": ...}");
+    };
+    let mut value = String::new();
+    let mut chars = rest[start + key.len()..].chars();
+    loop {
+        match chars.next() {
+            None => return Err("shell args must be {\"command\": ...}"),
+            Some('"') => break,
+            Some('\\') => match chars.next() {
+                Some('"') => value.push('"'),
+                Some('\\') => value.push('\\'),
+                Some('n') => value.push('\n'),
+                Some('r') => value.push('\r'),
+                Some('t') => value.push('\t'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let code = u32::from_str_radix(&hex, 16)
+                        .map_err(|_| "shell args must be {\"command\": ...}")?;
+                    value
+                        .push(char::from_u32(code).ok_or("shell args must be {\"command\": ...}")?);
+                }
+                _ => return Err("shell args must be {\"command\": ...}"),
+            },
+            Some(char) => value.push(char),
+        }
+    }
+    if chars.next() != Some('}') {
+        return Err("shell args must be {\"command\": ...}");
+    }
+    Ok(value)
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveProvider {
+    pub(crate) name: String,
+    pub(crate) model: String,
+    pub(crate) adapter: eve_provider::OpenAiAdapter,
+}
+
+/// Factual compaction policy for chat: no model call, just a coverage
+/// ledger (which sequences this summary covers and their byte size).
+/// Original frames stay journaled — the summary marks coverage for
+/// `/resume` rebuilds, it never replaces history.
+#[derive(Debug, Default)]
+struct FactualPolicy;
+
+impl eve_loop::CompactPolicy for FactualPolicy {
+    fn summarize(
+        &mut self,
+        covered: &[eve_core::context::ContextEvent],
+        _detail: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let bytes: u64 = covered.iter().map(|event| event.bytes).sum();
+        Ok(format!(
+            "factual coverage: {} event(s), {bytes} byte(s); payload detail elided in v0 chat",
+            covered.len()
+        )
+        .into_bytes())
+    }
+}
+
+/// Journaled history outgrows this before `/compact` (or the
+/// per-turn pass) has anything eligible to summarize.
+const COMPACT_BUDGET_BYTES: u64 = 64 << 10;
+
+/// One tool call parked at an Ask prompt: the gate args plus the
+/// human-readable detail the prompt shows (command line, or diff
+/// excerpt). Answered with `y` (dispatch) or `n` (dispatch to
+/// record the denial); `Esc` drops it unjournaled.
+struct PendingTool {
+    name: String,
+    args: Vec<u8>,
+}
+
+/// One named journal snapshot: every segment file's bytes, sorted
+/// by file name. In-memory (v0 sessions are small; nothing foreign
+/// touches the session root, which the writer guards). Restoring
+/// writes these bytes back and reopens the loop, so the journal is
+/// byte-exact — while edited *files* stay edited (filesystem state
+/// is outside session state, and restore says so).
+/// Checkpoint names: filesystem-safe without ever touching the
+/// filesystem (snapshots are in-memory), 1..=64 chars.
+fn valid_checkpoint_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|char| char.is_ascii_alphanumeric() || matches!(char, '.' | '_' | '-' | '+'))
+}
+
+/// Reads every segment file's bytes, sorted by file name. Mirrors
+/// the writer's own file filter: `*.lock` sidecars and
+/// subdirectories are not journal state.
+fn snapshot_segments(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let dir = root.join("segments");
+    let mut entries = std::fs::read_dir(&dir)
+        .map_err(|error| format!("checkpoint read failed: {error}"))?
+        .map(|entry| {
+            entry
+                .map_err(|error| format!("checkpoint read failed: {error}"))
+                .map(|entry| entry.path())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort();
+    let mut files = Vec::new();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".lock") || path.is_dir() {
+            continue;
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|error| format!("checkpoint read failed: {error}"))?;
+        files.push((name.to_string(), bytes));
+    }
+    Ok(files)
+}
+
+/// Writes a snapshot back over the segments dir: files in the
+/// snapshot are created or overwritten, files absent from it are
+/// removed (they postdate the checkpoint). `*.lock` sidecars are
+/// left alone — the session lock belongs to the live loop, not the
+/// journal.
+fn restore_segments(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let dir = root.join("segments");
+    let current: Vec<String> = std::fs::read_dir(&dir)
+        .map_err(|error| format!("restore read failed: {error}"))?
+        .filter_map(|entry| {
+            entry.ok().and_then(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?.to_string();
+                if name.ends_with(".lock") {
+                    return None;
+                }
+                Some(name)
+            })
+        })
+        .collect();
+    for name in &current {
+        if !files.iter().any(|(kept, _)| kept == name) {
+            std::fs::remove_file(dir.join(name))
+                .map_err(|error| format!("restore remove failed: {error}"))?;
+        }
+    }
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes)
+            .map_err(|error| format!("restore write failed: {error}"))?;
+    }
+    Ok(())
+}
+
+struct Checkpoint {
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// Encodes one JSON string value (quoting done by the caller).
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    append_json_string(&mut out, text);
+    out
+}
+
+/// Decodes `\\n`/`\\t`/`\\r`/`\\\\` in slash args so multi-line anchors
+/// survive single-line input. Unknown escapes keep both characters —
+/// fail open on decoration, never on content.
+fn decode_escapes(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(char) = chars.next() {
+        if char != '\\' {
+            out.push(char);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Reads `path` and renders the would-be diff without writing: the
+/// `/edit` prompt shows the real change, and bad anchors refuse
+/// before dispatch. Same checks as [`apply_edit`] minus the write.
+fn preview_edit(edit: &Edit) -> Result<String, String> {
+    if edit.old.is_empty() {
+        return Err(format!(
+            "tool/edit {}: empty anchor matches everywhere",
+            edit.path
+        ));
+    }
+    if edit.old == edit.new {
+        return Err(format!(
+            "tool/edit {}: old and new are identical",
+            edit.path
+        ));
+    }
+    match std::fs::metadata(&edit.path) {
+        Err(_) => return Err(format!("tool/edit {}: cannot read file", edit.path)),
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!("tool/edit {}: is a directory", edit.path))
+        }
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(&edit.path)
+        .map_err(|_| format!("tool/edit {}: cannot read file", edit.path))?;
+    if bytes.len() > EDIT_FILE_MAX {
+        return Err(format!(
+            "tool/edit {}: file too large for v0 edit ({} bytes)",
+            edit.path,
+            bytes.len()
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(format!("tool/edit {}: binary file, not edited", edit.path));
+    }
+    let current = String::from_utf8_lossy(&bytes).into_owned();
+    match current.matches(&edit.old).count() {
+        0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
+        1 => {}
+        count => {
+            return Err(format!(
+                "tool/edit {}: anchor matches {count} times, needs exactly one",
+                edit.path
+            ));
+        }
+    }
+    let updated = current.replacen(&edit.old, &edit.new, 1);
+    let mut diff = eve_tui::chat::render_unified_diff(&edit.path, &current, &updated);
+    if diff.len() > EDIT_DIFF_MAX {
+        diff.truncate(EDIT_DIFF_MAX);
+        diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
+    }
+    Ok(diff)
+}
+
+/// Prompt-sized head of a diff: the journal keeps the full text,
+/// the Ask prompt shows this.
+fn excerpt_detail(diff: &str) -> String {
+    if diff.len() <= PERMISSION_DETAIL_MAX {
+        return diff.to_string();
+    }
+    let mut head: String = diff.chars().take(PERMISSION_DETAIL_MAX).collect();
+    head.push_str(&format!("\n[…{PERMISSION_DETAIL_MAX} chars shown]"));
+    head
+}
+
+impl ChatSession {
+    /// Live provider identity for the greeting: `(name, model)`.
+    pub(crate) fn live_identity(&self) -> Option<(&str, &str)> {
+        self.live
+            .as_ref()
+            .map(|live| (live.name.as_str(), live.model.as_str()))
+    }
+}
+
+pub(crate) struct ChatSession {
+    pub(crate) view: ChatView,
+    queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
+    agent_loop: AgentLoop<QueueProvider, ChatExecutor>,
+    live: Option<LiveProvider>,
+    calls: Rc<RefCell<Vec<(String, bool)>>>,
+    root: PathBuf,
+    /// Shared shell bounds (see [`ShellLimits`]).
+    shell_limits: Rc<RefCell<ShellLimits>>,
+    /// Rendered output of the last granted escape, for display.
+    shell_output: Rc<RefCell<Vec<u8>>>,
+    /// Tool call awaiting an Ask answer: queued only after `y`.
+    pending_tool: Option<PendingTool>,
+    /// Monotonic call counter: journaled call ids stay unique.
+    next_call: u64,
+    /// Project dir whose docs feed context (defaults to the
+    /// process working dir at open; tests override it).
+    project_dir: PathBuf,
+    /// Tool sandbox shared with the executor (session refuses
+    /// pre-approval, executor re-checks at dispatch).
+    sandbox: Rc<RefCell<Sandbox>>,
+    /// Loaded project docs, refreshed per submit.
+    project_docs: Vec<ProjectDoc>,
+    /// Named journal snapshots for `/checkpoint` and `/restore`.
+    checkpoints: std::collections::HashMap<String, Checkpoint>,
+    /// Approval default this session chose (`/policy`): tracked here
+    /// because the gate only exposes the effective per-tool rule.
+    /// Restored from durable UI state on open, persisted on mutate.
+    policy_rule: PolicyRule,
+    /// Destructive-ask gate (`policy.destructive_ask`, default on):
+    /// shell prompts even under the Allow default. Read best-effort
+    /// from the user config at open; malformed config fails closed
+    /// to prompting.
+    destructive_ask: bool,
+    /// Project-trust decision for `project_dir` (`/trust`): `None`
+    /// is undecided — docs still load YOLO-style, and the host says
+    /// so instead of inventing an answer.
+    trust: Option<eve_config::trust::Trust>,
+}
+
+impl ChatSession {
+    pub(crate) fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
+        let calls: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let shell_limits: Rc<RefCell<ShellLimits>> = Rc::new(RefCell::new(ShellLimits {
+            timeout: SHELL_TIMEOUT,
+            cap: SHELL_OUTPUT_MAX,
+        }));
+        let shell_output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        // Project docs resolve against the working dir the user
+        // launched from — never the session root, which holds the
+        // journal the loop writer guards against foreign files.
+        let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
+        let (destructive_ask, flag_notice) = Self::read_destructive_flag();
+        let project_docs = load_project_docs(&project_dir);
+        let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
+            level: SandboxLevel::Off,
+            root: project_dir.clone(),
+        }));
+        let agent_loop = Self::open_loop(
+            root,
+            &queue,
+            &calls,
+            &shell_limits,
+            &shell_output,
+            &sandbox,
+            destructive_ask,
+        )?;
+        let mut session = Self {
+            view: ChatView::new(),
+            queue,
+            agent_loop,
+            live,
+            calls,
+            root: root.to_path_buf(),
+            project_dir,
+            project_docs,
+            sandbox,
+            shell_limits,
+            shell_output,
+            pending_tool: None,
+            next_call: 1,
+            checkpoints: std::collections::HashMap::new(),
+            policy_rule: PolicyRule::Allow,
+            destructive_ask,
+            trust: None,
+        };
+        if let Some(notice) = flag_notice {
+            session.view.push_system(&notice);
+        }
+        // Resume across restarts (EVE-67): an existing journal
+        // rebuilds the transcript through the shared projection, so
+        // a killed-and-reopened session shows what the dead one
+        // showed. Replay trouble never blocks open — the journal
+        // stays intact and the notice says so.
+        if session.root.join("segments").exists() {
+            let root = session.root.clone();
+            match rebuild_view_from_journal(&mut session.view, &root) {
+                Ok(stats) => {
+                    session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
+                    if stats.users + stats.turns + stats.summaries > 0 {
+                        session.view.push_system(&format!(
+                            "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
+                            stats.users, stats.turns, stats.summaries
+                        ));
+                    }
+                    if stats.admitted_failed > 0 {
+                        session.view.push_system(&format!(
+                            "{} tool call(s) never settled (previous process died); marked failed — re-run to retry",
+                            stats.admitted_failed
+                        ));
+                    }
+                }
+                Err(error) => session.view.push_system(&format!(
+                    "history re-read failed: {error}; starting empty (journal intact)"
+                )),
+            }
+        }
+        // Durable UI choices (EVE-67): approval default, session
+        // grants, and per-session model survive the kill. Corrupt or
+        // missing state falls back to safe defaults with a notice;
+        // the journal stays authoritative for the transcript.
+        match eve_core::session_state::load(&session.root) {
+            Ok(None) => {}
+            Ok(Some(state)) => session.apply_ui_state(state),
+            Err(error) => session.view.push_system(&format!(
+                "session state unreadable ({error}); using defaults (journal intact)"
+            )),
+        }
+        session.announce_project_docs();
+        session.announce_provider();
+        session.apply_project_trust();
+        let posture = session.posture_line();
+        session.view.push_system(&posture);
+        Ok(session)
+    }
+
+    /// Best-effort destructive-ask flag from the user config: missing
+    /// file means the default (on); anything unreadable or malformed
+    /// fails closed to prompting with a one-line notice.
+    fn read_destructive_flag() -> (bool, Option<String>) {
+        Self::destructive_flag_from_file(&eve_config::default_config_path())
+    }
+
+    /// Pure flag reader over one config file, so the matrix is
+    /// exactly testable without touching process environment.
+    fn destructive_flag_from_file(path: &std::path::Path) -> (bool, Option<String>) {
+        use eve_config::parse_layer;
+        let text = match std::fs::read_to_string(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (true, None);
+            }
+            Err(error) => {
+                return (
+                    true,
+                    Some(format!(
+                        "user config unreadable ({}); destructive prompts stay on",
+                        error
+                    )),
+                );
+            }
+            Ok(text) => text,
+        };
+        let entries = match parse_layer(&text, path) {
+            Err(error) => {
+                return (
+                    true,
+                    Some(format!(
+                        "user config malformed ({error}); destructive prompts stay on"
+                    )),
+                );
+            }
+            Ok(entries) => entries,
+        };
+        for entry in &entries {
+            if entry.key == "policy.destructive_ask" {
+                return match entry.value.as_str() {
+                    "false" => (false, None),
+                    "true" => (true, None),
+                    other => (
+                        true,
+                        Some(format!(
+                            "policy.destructive_ask = {other:?} is not true|false; destructive prompts stay on"
+                        )),
+                    ),
+                };
+            }
+        }
+        (true, None)
+    }
+
+    /// Headless exec release: the invoking command line authorizes
+    /// shell for this run because no human can answer a prompt.
+    /// Sandbox scoping still refuses before approval, so read-only
+    /// stays refused and workspace stays contained.
+    pub(crate) fn authorize_shell_for_exec(&mut self) {
+        self.agent_loop.clear_approval_tool_rule(SHELL_TOOL);
+    }
+
+    /// Applies one approval default plus the destructive-ask gate:
+    /// shell stays Ask while the default is Allow and the gate is
+    /// on; any other default owns every tool (deny means deny).
+    fn apply_policy_rule(&mut self, rule: PolicyRule) {
+        self.agent_loop.set_approval_default(rule);
+        self.policy_rule = rule;
+        if self.destructive_ask && rule == PolicyRule::Allow {
+            self.agent_loop
+                .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Ask);
+        } else {
+            self.agent_loop.clear_approval_tool_rule(SHELL_TOOL);
+        }
+    }
+
+    /// Applies the stored project-trust decision to the loaded docs:
+    /// `never` drops foreign docs with a warning, undecided keeps
+    /// them with a hint, `always` stays quiet (the posture line
+    /// reports the standing either way).
+    fn apply_project_trust(&mut self) {
+        use eve_config::trust::{canonical_key, default_path, TrustStore};
+        let key = match canonical_key(&self.project_dir) {
+            Ok(key) => key,
+            Err(error) => {
+                self.trust = None;
+                self.view.push_system(&format!(
+                    "project trust unchecked ({error}); foreign docs load YOLO-style"
+                ));
+                return;
+            }
+        };
+        let store_path = match default_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.trust = None;
+                self.view.push_system(&format!(
+                    "project trust unchecked ({error}); foreign docs load YOLO-style"
+                ));
+                return;
+            }
+        };
+        let store = match TrustStore::load(&store_path) {
+            Ok(store) => store,
+            Err(error) => {
+                self.trust = None;
+                self.view.push_system(&format!(
+                    "project trust unchecked ({error}); foreign docs load YOLO-style"
+                ));
+                return;
+            }
+        };
+        self.trust = store.decide(&key);
+        match self.trust {
+            Some(eve_config::trust::Trust::Never) => {
+                self.project_docs.retain(|doc| !doc.foreign);
+                self.view.push_system(
+                    "project untrusted: foreign docs skipped (/trust always to load them)",
+                );
+            }
+            Some(eve_config::trust::Trust::Always) => {}
+            None => {
+                self.view.push_system(&format!(
+                    "project trust undecided for {key}: foreign docs load YOLO-style (/trust always|never)"
+                ));
+            }
+        }
+    }
+
+    /// One-line safety posture: what prompts, what the project
+    /// decided, and the boundary Eve does not provide.
+    fn posture_line(&self) -> String {
+        let approvals = match self.policy_rule {
+            PolicyRule::Allow => "tools run without prompts",
+            PolicyRule::Ask => "tools ask first",
+            PolicyRule::Deny => "tools denied",
+        };
+        let shell = if self.agent_loop.approval_rule(SHELL_TOOL) == PolicyRule::Ask
+            && self.policy_rule == PolicyRule::Allow
+        {
+            "; shell asks (destructive gate)"
+        } else {
+            ""
+        };
+        let trust = match self.trust {
+            Some(eve_config::trust::Trust::Always) => "project trusted",
+            Some(eve_config::trust::Trust::Never) => "project untrusted (foreign docs skipped)",
+            None => "project trust undecided",
+        };
+        format!(
+            "posture: {approvals}{shell}; {trust}; Eve is not a sandbox — run untrusted repos in a container"
+        )
+    }
+
+    /// Durable UI choices for this session root: the approval default
+    /// as its `/policy` word, session grants as tool names, provider
+    /// and model from the live login (if any). Per-tool rules have no
+    /// CLI setter yet, so none persist.
+    fn ui_state(&self) -> eve_core::session_state::SessionState {
+        let approval_default = match self.policy_rule {
+            PolicyRule::Ask => "ask",
+            PolicyRule::Deny => "deny",
+            PolicyRule::Allow => "allow",
+        }
+        .to_string();
+        eve_core::session_state::SessionState {
+            approval_default,
+            per_tool: Vec::new(),
+            session_grants: self.agent_loop.session_approvals(),
+            provider: self.live.as_ref().map(|live| live.name.clone()),
+            model: self.live.as_ref().map(|live| live.model.clone()),
+        }
+    }
+
+    /// Persists [`Self::ui_state`] to `session.cache` (atomic,
+    /// quota-counted, never swept). Runs after every turn and mutate
+    /// so a kill loses at most the in-flight keystroke. A failure
+    /// says so in one line — resume then degrades to defaults.
+    fn persist_ui_state(&mut self) {
+        if let Err(error) = eve_core::session_state::save(&self.root, &self.ui_state()) {
+            self.view.push_system(&format!(
+                "session state not saved ({error}); resume will use defaults"
+            ));
+        }
+    }
+
+    /// Applies loaded UI state: the validated approval default plus
+    /// restored session grants, and the stored model when it belongs
+    /// to the logged-in provider. Anything unrecognized falls back
+    /// to the fresh-session default with a notice — never a refusal,
+    /// never a silent grant.
+    fn apply_ui_state(&mut self, state: eve_core::session_state::SessionState) {
+        let rule = match state.approval_default.as_str() {
+            "ask" => PolicyRule::Ask,
+            "deny" => PolicyRule::Deny,
+            "allow" => PolicyRule::Allow,
+            other => {
+                self.view.push_system(&format!(
+                    "stored approval rule {other:?} unknown; using allow"
+                ));
+                PolicyRule::Allow
+            }
+        };
+        self.apply_policy_rule(rule);
+        if !state.session_grants.is_empty() {
+            let count = state.session_grants.len();
+            self.agent_loop
+                .restore_session_approvals(state.session_grants);
+            self.view.push_system(&format!(
+                "restored {count} session approval(s) (approved before the restart)"
+            ));
+        }
+        if rule != PolicyRule::Allow {
+            self.view
+                .push_system(&format!("restored approval default: {rule:?}"));
+        }
+        let stored_model = state.model;
+        match (&self.live, stored_model) {
+            (Some(live), Some(model)) if state.provider.as_deref() == Some(live.name.as_str()) => {
+                if live.model != model {
+                    self.live.as_mut().expect("live checked").model = model.clone();
+                    self.view.push_system(&format!("restored model: {model}"));
+                }
+            }
+            (Some(_), Some(_)) => {
+                self.view.push_system(
+                    "stored model belongs to another provider; keeping the login default",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Sets the tool sandbox level; the root stays the project dir
+    /// captured at open (tests override `project_dir` first, then
+    /// re-seat the root through this setter).
+    pub(crate) fn set_sandbox(&mut self, level: SandboxLevel) {
+        let root =
+            std::fs::canonicalize(&self.project_dir).unwrap_or_else(|_| self.project_dir.clone());
+        *self.sandbox.borrow_mut() = Sandbox { level, root };
+    }
+
+    /// One headless turn for `eve exec`: submits without drawing
+    /// and reports the outcome as a value. `Ok` carries the last
+    /// assistant line; `Err` carries the banner text (refusals,
+    /// provider failures) or a stuck-approval notice — Ask cannot
+    /// prompt without a keyboard, so pending approval fails the run
+    /// instead of hanging CI.
+    pub(crate) fn exec_turn(&mut self, text: &str) -> Result<String, String> {
+        let mut draw = |_: &ChatView| {};
+        let calls_before = self.calls.borrow().len();
+        // Same fork as the Enter branch: slash lines run commands,
+        // everything else submits a turn.
+        if text.starts_with('/') {
+            self.run_slash(text);
+        } else {
+            self.submit(text, &mut draw);
+        }
+        if self.pending_tool.is_some() {
+            return Err("approval required: exec runs headless (use /policy allow or --sandbox read-only scoping)".to_string());
+        }
+        if self.calls.borrow().len() > calls_before
+            && self
+                .calls
+                .borrow()
+                .last()
+                .is_some_and(|(_, success)| !success)
+        {
+            return Err("tool execution failed or was refused".to_string());
+        }
+        if let Some(banner) = self.view.banner() {
+            let detail = match banner {
+                eve_tui::chat::Banner::Error(text) => text.clone(),
+                eve_tui::chat::Banner::Cancelled(text) => text.clone(),
+            };
+            return Err(detail);
+        }
+        // Turns answer via assistant lines; slash reads (`/docs`,
+        // bare `/model`) report via system lines. Assistant wins
+        // because approval records trail tool output as system.
+        let lines = self.view.lines();
+        lines
+            .iter()
+            .rev()
+            .find(|line| line.role == eve_tui::chat::Role::Assistant)
+            .or_else(|| {
+                lines.iter().rev().find(|line| {
+                    line.role == eve_tui::chat::Role::System && !line.text.starts_with("[approval ")
+                })
+            })
+            .map(|line| line.text.clone())
+            .ok_or_else(|| "no reply recorded".to_string())
+    }
+
+    /// Provenance line at open: which docs feed context, if any.
+    /// Provider status at open, so an unconfigured session says so
+    /// instead of echoing mysteriously: the fallback was silent
+    /// about *why* no model answers.
+    fn announce_provider(&mut self) {
+        match &self.live {
+            Some(live) => self.view.push_system(&format!(
+                "live model: {}/{}",
+                live.name, live.model
+            )),
+            None => self.view.push_system(
+                "live model: none — echo fallback (`eve login <provider>` first, then `eve models <provider>`)",
+            ),
+        }
+    }
+
+    fn announce_project_docs(&mut self) {
+        if self.project_docs.is_empty() {
+            self.view.push_system("project docs: none");
+        } else {
+            let listed: Vec<String> = self
+                .project_docs
+                .iter()
+                .map(|doc| {
+                    format!(
+                        "{} ({} byte(s){})",
+                        doc.name,
+                        doc.bytes.len(),
+                        if doc.truncated { ", truncated" } else { "" }
+                    )
+                })
+                .collect();
+            self.view
+                .push_system(&format!("project docs: {}", listed.join(", ")));
+        }
+    }
+
+    /// Per-submit freshness: re-reads docs whose size or mtime
+    /// moved and reports what reloaded. A poll on submit — not a
+    /// background watcher — keeps the single-threaded TUI loop
+    /// dependency-free and exactly testable.
+    fn refresh_project_docs(&mut self) {
+        let mut fresh = load_project_docs(&self.project_dir);
+        if self.trust == Some(eve_config::trust::Trust::Never) {
+            fresh.retain(|doc| !doc.foreign);
+        }
+        let mut reloaded = Vec::new();
+        for doc in &fresh {
+            let changed = match self
+                .project_docs
+                .iter()
+                .find(|known| known.name == doc.name)
+            {
+                Some(known) => known.len != doc.len || known.mtime != doc.mtime,
+                None => true,
+            };
+            if changed {
+                reloaded.push(doc.name);
+            }
+        }
+        let vanished: Vec<&str> = self
+            .project_docs
+            .iter()
+            .filter(|known| !fresh.iter().any(|doc| doc.name == known.name))
+            .map(|known| known.name)
+            .collect();
+        if !reloaded.is_empty() || !vanished.is_empty() {
+            self.project_docs = fresh;
+            let mut names = reloaded;
+            names.extend(vanished);
+            self.view
+                .push_system(&format!("project docs reloaded: {}", names.join(", ")));
+        }
+    }
+
+    /// Docs prefix for the provider-bound context: ordered fenced
+    /// blocks, hard-capped at the total budget with a marker.
+    fn docs_prefix(&self) -> String {
+        if self.project_docs.is_empty() {
+            return String::new();
+        }
+        let mut prefix = String::from("<project-docs>\n");
+        for doc in &self.project_docs {
+            prefix.push_str(&format!(
+                "<doc name=\"{}\">{}</doc>\n",
+                doc.name,
+                String::from_utf8_lossy(&doc.bytes)
+            ));
+        }
+        prefix.push_str("</project-docs>\n\n");
+        if prefix.len() > PROJECT_DOC_TOTAL_MAX {
+            prefix.truncate(PROJECT_DOC_TOTAL_MAX);
+            prefix.push_str("\n[... project docs truncated to 48 KiB]");
+        }
+        prefix
+    }
+
+    /// Builds the chat loop over `root/segments`: the two-tool host
+    /// catalog, default-allow policy, factual compaction. Shared by
+    /// fresh opens and checkpoint restores — one construction path,
+    /// so a restored loop behaves exactly like a reopened session.
+    fn open_loop(
+        root: &Path,
+        queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
+        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        shell_limits: &Rc<RefCell<ShellLimits>>,
+        shell_output: &Rc<RefCell<Vec<u8>>>,
+        sandbox: &Rc<RefCell<Sandbox>>,
+        destructive_ask: bool,
+    ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
+        Self::open_loop_direct(
+            root,
+            queue,
+            calls,
+            shell_limits,
+            shell_output,
+            sandbox,
+            destructive_ask,
+        )
+    }
+
+    /// Restore-path reopen with transient-Held tolerance: a sibling
+    /// `!` spawn inherits every open lock fd process-wide until exec,
+    /// so reopening next to one can hit Held with our own pid in the
+    /// record. The child always execs-or-exits within milliseconds,
+    /// so retry a bounded 2s; a genuinely live holder still fails
+    /// loudly afterwards. Only restores use this — fresh opens fail
+    /// fast so a wedged session says so immediately.
+    #[allow(clippy::too_many_arguments)]
+    fn open_loop_settled(
+        root: &Path,
+        queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
+        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        shell_limits: &Rc<RefCell<ShellLimits>>,
+        shell_output: &Rc<RefCell<Vec<u8>>>,
+        sandbox: &Rc<RefCell<Sandbox>>,
+        destructive_ask: bool,
+    ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
+        let start = std::time::Instant::now();
+        loop {
+            match Self::open_loop_direct(
+                root,
+                queue,
+                calls,
+                shell_limits,
+                shell_output,
+                sandbox,
+                destructive_ask,
+            ) {
+                Ok(loop_) => return Ok(loop_),
+                Err(error)
+                    if error.contains("lock held")
+                        && start.elapsed() < std::time::Duration::from_secs(2) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_loop_direct(
+        root: &Path,
+        queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
+        calls: &Rc<RefCell<Vec<(String, bool)>>>,
+        shell_limits: &Rc<RefCell<ShellLimits>>,
+        shell_output: &Rc<RefCell<Vec<u8>>>,
+        sandbox: &Rc<RefCell<Sandbox>>,
+        destructive_ask: bool,
+    ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
+        use eve_core::segments::AdmissionConfig;
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let mut policy = eve_plugin_api::approval::ApprovalPolicy::new(
+            eve_plugin_api::approval::PolicyRule::Allow,
+        );
+        if destructive_ask {
+            policy = policy.with_rule(
+                SHELL_TOOL.to_string(),
+                eve_plugin_api::approval::PolicyRule::Ask,
+            );
+        }
+        AgentLoop::open(
+            &root.join("segments"),
+            session_id,
+            eve_core::BranchId::new("b").expect("static branch"),
+            eve_core::segments::SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            eve_core::quota::QuotaConfig {
+                budget_bytes: 1 << 26,
+            },
+            chat_catalog(),
+            policy,
+            LoopConfig {
+                max_turns: 1024,
+                max_turn_bytes: 1 << 20,
+                admission: AdmissionConfig {
+                    // Covers the worst granted escape: excerpted
+                    // command plus both capped streams plus verdict.
+                    max_output_bytes: (2 * SHELL_OUTPUT_MAX + 2048) as u64,
+                },
+            },
+            ChatExecutor {
+                calls: Rc::clone(calls),
+                limits: Rc::clone(shell_limits),
+                last_output: Rc::clone(shell_output),
+                sandbox: Rc::clone(sandbox),
+            },
+            QueueProvider {
+                queue: Rc::clone(queue),
+            },
+        )
+        .map_err(|error| format!("loop open failed: {error}"))?
+        .with_compaction(
+            eve_core::context::ContextBudget {
+                max_bytes: COMPACT_BUDGET_BYTES,
+            },
+            Box::new(FactualPolicy),
+        )
+        .map_err(|error| format!("compaction attach failed: {error}"))
+    }
+
+    /// One keystroke through the same path the fullscreen loop uses.
+    /// `draw` repaints the view (the loop passes the terminal draw;
+    /// tests pass a no-op).
+    pub(crate) fn handle_key(&mut self, key: KeyEvent, draw: &mut dyn FnMut(&ChatView)) {
+        if self.pending_tool.is_some() {
+            self.answer_pending(key);
+            draw(&self.view);
+            return;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                let text = self.view.take_input();
+                if text.trim().is_empty() {
+                    return;
+                }
+                if text.starts_with('/') {
+                    self.run_slash(&text);
+                    return;
+                }
+                self.submit(&text, draw);
+            }
+            KeyCode::Backspace => self.view.backspace(),
+            KeyCode::Left => self.view.move_left(),
+            KeyCode::Right => self.view.move_right(),
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if !self
+                    .view
+                    .handle_event(&ratatui::crossterm::event::Event::Key(key), 24)
+                {
+                    self.view.insert_char(c);
+                }
+            }
+            _ => {
+                self.view
+                    .handle_event(&ratatui::crossterm::event::Event::Key(key), 24);
+            }
+        }
+    }
+
+    /// One submitted user line: `!` escapes run locally and journal
+    /// their bounded output; `@path` mentions expand into context
+    /// under budget; otherwise live turns stream visible tokens and
+    /// journal the full text plus one usage record, while the echo
+    /// fallback journals only its reply (no provider call happened,
+    /// so there is nothing to bill).
+    /// Journal-first transcript: records the submitted line as a
+    /// user-note before anything paints or runs. `false` means the
+    /// journal refused — callers show the error and abort the submit
+    /// rather than painting lines the journal cannot prove.
+    fn journal_prompt(&mut self, text: &str) -> bool {
+        if let Err(error) = self.agent_loop.append_note(text.as_bytes()) {
+            self.view
+                .show_error(&format!("prompt not journaled: {error}"));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn submit(&mut self, text: &str, draw: &mut dyn FnMut(&ChatView)) {
+        if !self.journal_prompt(text) {
+            return;
+        }
+        if let Some(command) = text.strip_prefix('!') {
+            self.submit_shell(text, command);
+            return;
+        }
+        let expanded = match expand_mentions(text) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        self.refresh_project_docs();
+        self.view.push_user(text);
+        for mention in &expanded.mentions {
+            self.view.push_system(&format!(
+                "included @{} ({} byte(s){})",
+                mention.path,
+                mention.bytes.len(),
+                if mention.truncated { ", truncated" } else { "" }
+            ));
+        }
+        let context = format!("{}{}", self.docs_prefix(), expanded.text);
+        let (reply, billed) = match &self.live {
+            Some(provider) => {
+                self.view.begin_assistant();
+                match super::turn::stream_turn(
+                    &provider.adapter,
+                    &provider.model,
+                    &context,
+                    super::turn::context_budget(&provider.model),
+                    &mut |event| match event {
+                        super::turn::TurnEvent::Fragment(fragment) => {
+                            self.view.append_chunk(fragment);
+                            draw(&self.view);
+                        }
+                        super::turn::TurnEvent::Retry => {
+                            // Failed attempt painted partial tokens;
+                            // reset the line so the retry repaints
+                            // clean instead of duplicating them.
+                            self.view.restart_assistant();
+                            draw(&self.view);
+                        }
+                    },
+                ) {
+                    Ok(outcome) => {
+                        // Registry pricing shadows the static table:
+                        // an exact-id overlay row prices the turn
+                        // (journaled as the overlay version, with
+                        // source and fetch time in the overlay
+                        // file); otherwise the static table applies,
+                        // and unknown models stay unpriced.
+                        let overlay = read_pricing_overlay(&provider.name);
+                        let (cost_usd_micro, pricing_version) = match eve_provider::overlay_price(
+                            &provider.model,
+                            &outcome.usage,
+                            &overlay,
+                        ) {
+                            Some(micro) => (Some(micro), eve_provider::PRICING_OVERLAY_VERSION),
+                            None => (
+                                eve_provider::cost_estimate_usd_micro(
+                                    &provider.model,
+                                    &outcome.usage,
+                                ),
+                                eve_provider::PRICING_VERSION,
+                            ),
+                        };
+                        let billed = CallUsage {
+                            model: provider.model.clone(),
+                            prompt_tokens: outcome.usage.prompt_tokens,
+                            completion_tokens: outcome.usage.completion_tokens,
+                            total_tokens: outcome.usage.total_tokens,
+                            cost_usd_micro,
+                            latency_ms: outcome.elapsed_ms,
+                            attempts: outcome.attempts,
+                            pricing_version,
+                        };
+                        (outcome.text, Some(billed))
+                    }
+                    Err(error) => {
+                        self.view
+                            .show_error(&format!("provider turn failed: {error}"));
+                        return;
+                    }
+                }
+            }
+            None => (
+                format!("echo: {context} (run `eve login` for live chat)"),
+                None,
+            ),
+        };
+        // One journaled turn per submitted line.
+        let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
+        if let Some(record) = billed {
+            queued.push(ProviderEvent::Usage(record));
+        }
+        queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
+        self.queue.borrow_mut().extend(queued);
+        match self.agent_loop.run(now_ms()) {
+            Ok(_) => {
+                if self.live.is_none() {
+                    self.view.begin_assistant();
+                    self.view.append_chunk(&reply);
+                }
+                for (name, ok) in self.calls.borrow().iter() {
+                    self.view.set_tool(
+                        name,
+                        if *ok {
+                            eve_tui::chat::ToolStatus::Done
+                        } else {
+                            eve_tui::chat::ToolStatus::Failed
+                        },
+                    );
+                }
+            }
+            Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+        }
+        // Grants may have accrued mid-turn (an Ask approval): make
+        // them durable before the next keystroke can kill us.
+        self.persist_ui_state();
+    }
+
+    /// One `!command` escape: runs locally (never the model),
+    /// shows the bounded output as the assistant line, and journals
+    /// it as its own turn so `/resume` and `/diff` see exactly what
+    /// the user saw. Empty commands and over-cap output never reach
+    /// the journal unmarked — the verdict line says what happened.
+    /// One `!command` escape: a real `tool/shell` call through the
+    /// loop's approval gate (never the model). See [`Self::submit_tool`]
+    /// for the shared Ask-pause and journaling contract.
+    fn submit_shell(&mut self, text: &str, command: &str) {
+        let command = command.trim();
+        if command.is_empty() {
+            self.view
+                .show_error("empty escape: `!command` runs a shell command");
+            return;
+        }
+        self.view.push_user(text);
+        self.submit_tool(SHELL_TOOL, encode_command(command), command.to_string());
+    }
+
+    /// One `/edit path :: old :: new` proposal: previews the unified
+    /// diff first — unresolvable anchors refuse before anything
+    /// journals — then submits a real `tool/edit` call through the
+    /// same gate. The Ask prompt shows the diff; the grant journals
+    /// it as the call output. `\\n` sequences decode to newlines so
+    /// multi-line anchors survive single-line input.
+    fn submit_edit(&mut self, text: &str, rest: &str) {
+        let mut parts = rest.split(" :: ");
+        let (Some(path), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) else {
+            self.view
+                .show_error("usage: /edit <path> :: <old> :: <new> (\\n decodes to newline)");
+            return;
+        };
+        if parts.next().is_some() {
+            self.view
+                .show_error("usage: /edit <path> :: <old> :: <new> (too many ` :: ` separators)");
+            return;
+        }
+        let edit = Edit {
+            path: decode_escapes(path.trim()),
+            old: decode_escapes(old),
+            new: decode_escapes(new),
+        };
+        if edit.path.is_empty() {
+            self.view
+                .show_error("usage: /edit <path> :: <old> :: <new>");
+            return;
+        }
+        // Preview before dispatch: the prompt must show the real
+        // diff, and a bad anchor must refuse with no audit row and
+        // no journal — same fail-before-billing as mention refusals.
+        // (TOCTOU accepted in v0: the executor re-validates at
+        // dispatch and fails the call if the file moved on.)
+        // Sandbox before preview: the preview reads the file, so
+        // an out-of-scope path must refuse before any file touch.
+        // Replace the user spelling with the actual checked target
+        // so preview and dispatch share the same safe path.
+        let edit = match self.sandbox.borrow().checked_edit(&edit) {
+            Ok(edit) => edit,
+            Err(reason) => {
+                self.view.show_error(&reason);
+                return;
+            }
+        };
+        let preview = match preview_edit(&edit) {
+            Ok(diff) => diff,
+            Err(reason) => {
+                self.view.show_error(&reason);
+                return;
+            }
+        };
+        self.view.push_user(text);
+        let args = format!(
+            "{{\"path\":\"{}\",\"old\":\"{}\",\"new\":\"{}\"}}",
+            json_escape(&edit.path),
+            json_escape(&edit.old),
+            json_escape(&edit.new)
+        )
+        .into_bytes();
+        self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview));
+    }
+
+    /// Shared tool submission: `Allow` and session-approved `Ask`
+    /// dispatch at once; fresh `Ask` parks the call and prompts
+    /// (answered with `y`/`n`, `Esc` backs out journaling nothing);
+    /// `Deny` dispatches headless and journals the refusal. Grants
+    /// journal call frames plus output; denials journal one approval
+    /// record line — the loop itself journals nothing on deny
+    /// (pinned core invariant), so the session transcripts the
+    /// decision exactly once.
+    fn submit_tool(&mut self, name: &str, args: Vec<u8>, detail: String) {
+        use eve_plugin_api::approval::PolicyRule;
+        // Sandbox first: refusal precedes approval, so a denied
+        // call never prompts and never writes an audit row — the
+        // same fail-before-billing as mention refusals.
+        let sandbox = self.sandbox.borrow().clone();
+        let blocked = if name == SHELL_TOOL {
+            sandbox.check_shell()
+        } else if name == EDIT_TOOL {
+            match decode_edit(&args) {
+                Ok(edit) => sandbox.checked_edit(&edit).map(|_| ()),
+                Err(reason) => Err(reason.to_string()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(reason) = blocked {
+            self.view.show_error(&reason);
+            return;
+        }
+        let needs_prompt = matches!(self.agent_loop.approval_rule(name), PolicyRule::Ask)
+            && !self
+                .agent_loop
+                .session_approvals()
+                .iter()
+                .any(|tool| tool == name);
+        if needs_prompt {
+            self.pending_tool = Some(PendingTool {
+                name: name.to_string(),
+                args,
+            });
+            self.view.show_permission(name, &detail);
+            return;
+        }
+        self.dispatch_tool(name, &args);
+    }
+
+    /// Answers a pending Ask prompt: `y` seeds one approval and
+    /// dispatches (the gate caches it for the session), `n` seeds
+    /// one refusal and dispatches so the denial records, `Esc`
+    /// backs out with nothing journaled. Any other key is swallowed
+    /// — the modal owns the keyboard until it settles.
+    fn answer_pending(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') => {
+                if let Some(pending) = self.pending_tool.take() {
+                    self.view.clear_permission();
+                    self.agent_loop
+                        .set_approver(Box::new(OneShot { answer: Some(true) }));
+                    self.dispatch_tool(&pending.name, &pending.args);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(pending) = self.pending_tool.take() {
+                    self.view.clear_permission();
+                    self.agent_loop.set_approver(Box::new(OneShot {
+                        answer: Some(false),
+                    }));
+                    self.dispatch_tool(&pending.name, &pending.args);
+                }
+            }
+            KeyCode::Esc => {
+                self.pending_tool = None;
+                self.view.clear_permission();
+                self.view
+                    .push_system("call cancelled: nothing ran, nothing journaled");
+            }
+            _ => {}
+        }
+        // A `y` answer banks a session grant: persist it now, while
+        // `n`/Esc persist idempotently.
+        self.persist_ui_state();
+    }
+
+    /// Dispatches one tool call as a `ToolCall` turn and presents the
+    /// verdict. Grants show the executor output plus a view-local
+    /// approval line (the call frames are the journal truth);
+    /// failures (granted but the executor refused) show a view-local
+    /// note with no assistant line — the failed-settle frame journals
+    /// the cause, and an unjournaled assistant line would diverge
+    /// `/diff`. Denials journal the approval record as their own
+    /// turn and show it back verbatim so view and journal converge.
+    fn dispatch_tool(&mut self, name: &str, args: &[u8]) {
+        let call_id = format!("call-{}", self.next_call);
+        self.next_call += 1;
+        self.queue.borrow_mut().push_back(ProviderEvent::ToolCall {
+            id: call_id,
+            name: name.to_string(),
+            args: args.to_vec(),
+        });
+        self.queue
+            .borrow_mut()
+            .extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
+        if let Err(error) = self.agent_loop.run(now_ms()) {
+            self.view.show_error(&format!("turn failed: {error}"));
+            return;
+        }
+        self.sync_tool_strip();
+        let record = self.agent_loop.approval_log().last().cloned();
+        match record {
+            Some(record) if record.decision.is_grant() => {
+                let output = self.shell_output.borrow().clone();
+                if output.is_empty() {
+                    self.view.push_system(&format!(
+                        "{name} failed: executor refused (cause in the journaled settle frame)"
+                    ));
+                    return;
+                }
+                let output = String::from_utf8_lossy(&output).into_owned();
+                self.view.begin_assistant();
+                self.view.append_chunk(&output);
+                self.view.push_system(&format!(
+                    "[approval {name}: {:?} — {}]",
+                    record.decision, record.detail
+                ));
+            }
+            Some(record) => {
+                let line = format!("denied {name} ({:?}): {}", record.decision, record.detail);
+                self.queue.borrow_mut().extend(
+                    vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
+                        .into_iter()
+                        .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+                );
+                match self.agent_loop.run(now_ms()) {
+                    Ok(_) => {
+                        self.view.begin_assistant();
+                        self.view.append_chunk(&line);
+                        self.view.show_error(&line);
+                    }
+                    Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+                }
+            }
+            None => self
+                .view
+                .show_error("tool dispatched with no approval record"),
+        }
+    }
+
+    /// Mirrors executor outcomes onto the tool strip (same rows the
+    /// model-turn path paints).
+    fn sync_tool_strip(&mut self) {
+        for (name, ok) in self.calls.borrow().iter() {
+            self.view.set_tool(
+                name,
+                if *ok {
+                    eve_tui::chat::ToolStatus::Done
+                } else {
+                    eve_tui::chat::ToolStatus::Failed
+                },
+            );
+        }
+    }
+
+    fn run_slash(&mut self, line: &str) {
+        if !self.journal_prompt(line) {
+            return;
+        }
+        let mut parts = line[1..].split_whitespace();
+        match parts.next().unwrap_or("") {
+            "" => self.view.push_system(
+                "commands: /model [id] — switch model; /compact — summarize old history now; \
+                 /resume — rebuild view from journal; /diff — view vs journal; /undo — revert view one exchange. \
+                 /docs — project docs feeding context. \
+                 /policy [allow|ask|deny] — tool approval rule. \
+                 /trust [always|never|forget] — project trust. \
+                 /edit <path> :: <old> :: <new> — propose a file edit (diffed, approved, journaled). \
+                 /checkpoint <name> — snapshot the journal; /restore <name> — restore it byte-exact. \
+                 @path inlines a file (budgeted); !cmd runs a shell command (bounded, journaled)",
+            ),
+            "model" => self.cmd_model(parts.collect()),
+            "docs" => self.cmd_docs(),
+            "policy" => self.cmd_policy(parts.next()),
+            "trust" => self.cmd_trust(parts.next()),
+            "edit" => {
+                let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
+                self.submit_edit(line, rest);
+            }
+            "checkpoint" => self.cmd_checkpoint(parts.next()),
+            "restore" => self.cmd_restore(parts.next()),
+            "compact" => self.cmd_compact(),
+            "resume" => self.cmd_resume(),
+            "diff" => self.cmd_diff(),
+            "undo" => self.cmd_undo(),
+            unknown => self.view.show_error(&format!(
+                "unknown command /{unknown} (try /model /compact /resume /diff /undo)"
+            )),
+        }
+        // Slash commands mutate UI choices (`/policy`, `/model`)
+        // or the journal; persist regardless — the write is tiny
+        // and idempotent.
+        self.persist_ui_state();
+    }
+
+    /// `/model [id]`: show the current model plus cached options, or
+    /// switch to `id`. Against a non-empty model catalog the id must
+    /// be listed; with no cached catalog any non-empty id is accepted
+    /// (marked unverified). The switch journals nothing itself — the
+    /// next turn's usage record carries the new model id, which is
+    /// the durable proof (see `/diff`, `eve usage`).
+    fn cmd_model(&mut self, args: Vec<&str>) {
+        let Some(live) = self.live.as_mut() else {
+            self.view
+                .push_system("/model needs a live provider (`eve login` first)");
+            return;
+        };
+        if args.is_empty() {
+            let cached = read_catalog(&live.name);
+            self.view.push_system(&format!(
+                "current model: {}\ncached models: {}",
+                live.model,
+                if cached.is_empty() {
+                    "none yet (`eve models <provider>` refreshes)".to_string()
+                } else {
+                    cached.join(", ")
+                }
+            ));
+            return;
+        }
+        if args.len() > 1 {
+            self.view.show_error("/model takes one id (no spaces)");
+            return;
+        }
+        let id = args[0];
+        let cached = read_catalog(&live.name);
+        if !cached.is_empty() && !cached.iter().any(|known| known == id) {
+            self.view.show_error(&format!(
+                "/model {id} is not in the cached catalog ({})",
+                cached.join(", ")
+            ));
+            return;
+        }
+        let from = std::mem::replace(&mut live.model, id.to_string());
+        // The switch journals as its own turn (shown back verbatim,
+        // so view and journal converge): the next provider call
+        // reads the new id, and the journal proves when it changed.
+        let line = format!("switched model {from} -> {id}");
+        self.queue.borrow_mut().extend(
+            vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
+                .into_iter()
+                .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+        );
+        match self.agent_loop.run(now_ms()) {
+            Ok(_) => {
+                self.view.begin_assistant();
+                self.view.append_chunk(&line);
+            }
+            Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+        }
+        self.view.push_system(&format!(
+            "model switched to {id} (takes effect next turn{})",
+            if cached.is_empty() {
+                "; unverified — no cached catalog"
+            } else {
+                ""
+            }
+        ));
+        self.persist_ui_state();
+    }
+
+    /// `/docs`: which project docs feed context right now — names,
+    /// byte sizes, and whether each hit the per-file cap. Docs are
+    /// re-read every submit, so this is always the live set.
+    fn cmd_docs(&mut self) {
+        if self.project_docs.is_empty() {
+            self.view.push_system(&format!(
+                "project docs: none ({} looked up under {})",
+                PROJECT_DOCS.join(", "),
+                self.project_dir.display()
+            ));
+            return;
+        }
+        let listed: Vec<String> = self
+            .project_docs
+            .iter()
+            .map(|doc| {
+                format!(
+                    "{} ({} byte(s){})",
+                    doc.name,
+                    doc.bytes.len(),
+                    if doc.truncated { ", truncated" } else { "" }
+                )
+            })
+            .collect();
+        self.view
+            .push_system(&format!("project docs: {}", listed.join(", ")));
+    }
+
+    /// `/compact`: run one compaction pass now and report what it
+    /// journaled. Usually "nothing eligible" on a fresh session — the
+    /// pass only summarizes history that fell out of the context
+    /// window.
+    /// Shows or switches the shell-escape approval rule: bare
+    /// `/policy` reports, `/policy ask` prompts every fresh escape
+    /// until one `y` approves the session, `/policy deny` refuses
+    /// without running, `/policy allow` restores direct runs.
+    fn cmd_policy(&mut self, arg: Option<&str>) {
+        match arg {
+            None => {
+                let rule = self.agent_loop.approval_rule(SHELL_TOOL);
+                let limits = *self.shell_limits.borrow();
+                self.view.push_system(&format!(
+                    "shell approval: {rule:?} (sessions approved: {:?}; timeout {}s, cap {} bytes per stream)",
+                    self.agent_loop.session_approvals(),
+                    limits.timeout.as_secs(),
+                    limits.cap
+                ));
+            }
+            Some("allow" | "ask" | "deny") => {
+                let rule = match arg {
+                    Some("ask") => PolicyRule::Ask,
+                    Some("deny") => PolicyRule::Deny,
+                    _ => PolicyRule::Allow,
+                };
+                self.apply_policy_rule(rule);
+                self.view.push_system(&format!("shell approval: {rule:?}"));
+                self.persist_ui_state();
+            }
+            Some(other) => self
+                .view
+                .show_error(&format!("/policy takes allow|ask|deny, not {other:?}")),
+        }
+    }
+
+    /// `/trust [always|never|forget]`: inspect or decide this
+    /// project's trust. The decision persists per canonical path in
+    /// the user trust store; `never` drops foreign docs immediately,
+    /// anything else reloads them through the normal refresh.
+    fn cmd_trust(&mut self, arg: Option<&str>) {
+        use eve_config::trust::{canonical_key, default_path, Trust, TrustStore};
+        let key = match canonical_key(&self.project_dir) {
+            Ok(key) => key,
+            Err(error) => {
+                self.view.show_error(&format!("trust unreachable: {error}"));
+                return;
+            }
+        };
+        let store_path = match default_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.view
+                    .show_error(&format!("trust store unreachable: {error}"));
+                return;
+            }
+        };
+        match arg {
+            None => {
+                let standing = match self.trust {
+                    Some(Trust::Always) => "trusted (always)",
+                    Some(Trust::Never) => "untrusted (never)",
+                    None => "undecided",
+                };
+                self.view.push_system(&format!(
+                    "project trust: {standing} for {key} (store: {})",
+                    store_path.display()
+                ));
+            }
+            Some("always" | "never" | "forget") => {
+                let mut store = match TrustStore::load(&store_path) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        self.view
+                            .show_error(&format!("trust store unreadable: {error}"));
+                        return;
+                    }
+                };
+                let decision = match arg {
+                    Some("always") => Some(Trust::Always),
+                    Some("never") => Some(Trust::Never),
+                    _ => None,
+                };
+                match decision {
+                    Some(trust) => store.set(key.clone(), trust),
+                    None => store.forget(&key),
+                }
+                match store.save(&store_path) {
+                    Ok(()) => self.view.push_system(&format!(
+                        "project trust {} for {key}",
+                        arg.unwrap_or("forget")
+                    )),
+                    Err(error) => self.view.push_system(&format!(
+                        "project trust {} for this session only (store unwritable: {error})",
+                        arg.unwrap_or("forget")
+                    )),
+                }
+                self.trust = decision;
+                self.refresh_project_docs();
+            }
+            Some(other) => self
+                .view
+                .show_error(&format!("/trust takes always|never|forget, not {other:?}")),
+        }
+    }
+
+    /// Snapshots every segment file's bytes under `name`
+    /// (default `manual`... no — names are explicit: bare
+    /// `/checkpoint` lists). Overwriting a name replaces it.
+    /// In-memory: v0 sessions are small, and the writer refuses
+    /// foreign files in the session root, so snapshots never touch
+    /// disk beside the journal.
+    fn cmd_checkpoint(&mut self, arg: Option<&str>) {
+        let Some(name) = arg else {
+            let mut names: Vec<&String> = self.checkpoints.keys().collect();
+            names.sort();
+            self.view.push_system(&format!(
+                "checkpoints: {}",
+                names
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return;
+        };
+        if !valid_checkpoint_name(name) {
+            self.view
+                .show_error("checkpoint names use [A-Za-z0-9._-], 1..=64 chars");
+            return;
+        }
+        match snapshot_segments(&self.root) {
+            Ok(files) => {
+                let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
+                self.checkpoints
+                    .insert(name.to_string(), Checkpoint { files });
+                self.view
+                    .push_system(&format!("checkpoint {name:?} ({bytes} byte(s) of journal)"));
+            }
+            Err(reason) => self.view.show_error(&reason),
+        }
+    }
+
+    /// Restores the named snapshot byte-exact: drops the loop,
+    /// writes the snapshot files back over the segments dir
+    /// (removing anything newer), reopens the loop through the one
+    /// construction path, and rebuilds the view from the journal.
+    /// Turn numbering, compaction coverage, and balances recompute
+    /// from the restored bytes; session approvals reset (a restored
+    /// past never inherits the future's grants — the next Ask
+    /// prompts again); edited *files* stay edited. Unknown names
+    /// refuse with the state untouched.
+    fn cmd_restore(&mut self, arg: Option<&str>) {
+        let Some(name) = arg else {
+            self.cmd_checkpoint(None);
+            return;
+        };
+        let Some(snapshot) = self.checkpoints.get(name) else {
+            self.view.show_error(&format!("no checkpoint {name:?}"));
+            return;
+        };
+        let snapshot = snapshot.files.clone();
+        let rule = self.agent_loop.approval_rule(SHELL_TOOL);
+        if let Err(reason) = restore_segments(&self.root, &snapshot) {
+            self.view.show_error(&reason);
+            return;
+        }
+        // The session lock refuses same-process double-opens by
+        // design, so the old loop must drop before the new one
+        // opens: park a throwaway loop on a temp dir (releasing the
+        // real lock), reopen for real, then let the throwaway drop.
+        let park_seq = RESTORE_PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let park_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let park = std::env::temp_dir().join(format!(
+            "eve-restore-park-{}-{park_nanos}-{park_seq}",
+            std::process::id()
+        ));
+        if let Err(error) = std::fs::create_dir_all(&park) {
+            self.view
+                .show_error(&format!("restore parked nothing: {error}"));
+            return;
+        }
+        let parked = Self::open_loop_settled(
+            &park,
+            &self.queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.sandbox,
+            self.destructive_ask,
+        );
+        let mut parked = match parked {
+            Ok(parked) => parked,
+            Err(reason) => {
+                self.view
+                    .show_error(&format!("restore parked nothing: {reason}"));
+                return;
+            }
+        };
+        std::mem::swap(&mut self.agent_loop, &mut parked);
+        // The old loop held the real lock: it must die before the
+        // real reopen (the park loop now owns the session field,
+        // holding only the temp lock).
+        drop(parked);
+        let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
+        match Self::open_loop_settled(
+            &self.root,
+            &queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.sandbox,
+            self.destructive_ask,
+        ) {
+            Ok(loop_) => {
+                self.agent_loop = loop_;
+                self.queue = queue;
+                // Re-apply the restored default through the gate so
+                // the shell pin survives the reopen.
+                self.apply_policy_rule(rule);
+            }
+            Err(reason) => {
+                self.view
+                    .show_error(&format!("restore reopened nothing: {reason}"));
+                return;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&park);
+        self.pending_tool = None;
+        self.view.clear_permission();
+        self.shell_output.borrow_mut().clear();
+        self.cmd_resume();
+        let bytes: usize = snapshot.iter().map(|(_, bytes)| bytes.len()).sum();
+        self.view.push_system(&format!(
+            "restored checkpoint {name:?} ({bytes} byte(s); approvals reset, files untouched)"
+        ));
+        // The reopened loop holds no grants by construction; make
+        // that reset durable, or the next open would resurrect the
+        // future the restore just dropped.
+        self.persist_ui_state();
+    }
+
+    fn cmd_compact(&mut self) {
+        match self.agent_loop.compact_now() {
+            Ok(report) if report.done > 0 => self.view.push_system(&format!(
+                "compacted: {} summar(ies) journaled{}",
+                report.done,
+                if report.failed > 0 {
+                    format!(" ({} hook failure(s); history intact)", report.failed)
+                } else {
+                    String::new()
+                }
+            )),
+            Ok(report) if report.failed > 0 => self.view.push_system(&format!(
+                "compaction hook failed {} time(s); history intact, nothing journaled",
+                report.failed
+            )),
+            Ok(_) => self
+                .view
+                .push_system("nothing eligible to compact (history fits the context window)"),
+            Err(error) => self.view.show_error(&format!("compact failed: {error}")),
+        }
+    }
+
+    /// `/resume`: rebuild the view from the journaled transcript
+    /// (user lines, assistant turns, compaction summaries) through
+    /// the shared projection — the same path session open uses —
+    /// so a resumed view converges with what the journal proves.
+    fn cmd_resume(&mut self) {
+        self.view.clear_transcript();
+        let root = self.root.clone();
+        match rebuild_view_from_journal(&mut self.view, &root) {
+            Ok(stats) => {
+                self.next_call = self.next_call.max(stats.max_call_seq.saturating_add(1));
+                self.view.push_system(&format!(
+                    "resumed {} user line(s), {} assistant turn(s), {} summar(ies), {} tool call(s) settled, {} never settled from journal",
+                    stats.users,
+                    stats.turns,
+                    stats.summaries,
+                    stats.settled_done + stats.settled_failed,
+                    stats.admitted_failed
+                ));
+            }
+            Err(error) => self
+                .view
+                .show_error(&format!("resume replay failed: {error}")),
+        }
+    }
+
+    /// `/diff`: view-vs-journal divergence over assistant text, in
+    /// order. Converged after `/resume`; divergent after `/undo`
+    /// (which drops view lines the journal keeps) or a crash that
+    /// painted lines never committed.
+    fn cmd_diff(&mut self) {
+        let mut journaled: Vec<String> = Vec::new();
+        let session = eve_core::SessionId::new("chat").expect("static session id");
+        if let Err(error) =
+            eve_core::segments::replay_session_dir(&self.root.join("segments"), &session, |item| {
+                if let eve_core::journal::ReplayItem::Record(record) = item {
+                    if record.event().kind == eve_core::EventKind::Message {
+                        journaled
+                            .push(String::from_utf8_lossy(&record.event().payload).into_owned());
+                    }
+                }
+                true
+            })
+        {
+            self.view
+                .show_error(&format!("diff replay failed: {error}"));
+            return;
+        }
+        let shown: Vec<String> = self
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        self.view.push_system(&format!(
+            "view: {} assistant line(s), journal: {} turn(s)",
+            shown.len(),
+            journaled.len()
+        ));
+        if shown.len() == journaled.len() && shown.iter().zip(journaled.iter()).all(|(a, b)| a == b)
+        {
+            self.view.push_system("view matches journal");
+            return;
+        }
+        let mut reported = 0;
+        for (index, pair) in shown.iter().zip(journaled.iter()).enumerate() {
+            if pair.0 != pair.1 && reported < 2 {
+                reported += 1;
+                self.view.push_system(&format!(
+                    "divergent assistant #{index}: view={} journal={}",
+                    excerpt(pair.0.as_str()),
+                    excerpt(pair.1.as_str())
+                ));
+            }
+        }
+        if shown.len() != journaled.len() && reported < 2 {
+            self.view.push_system(&format!(
+                "length mismatch: view has {} assistant line(s), journal has {} turn(s)",
+                shown.len(),
+                journaled.len()
+            ));
+        } else if reported == 2 {
+            self.view.push_system("… (further divergence elided)");
+        }
+    }
+
+    /// `/undo`: revert the view to before the last user line.
+    /// View-only — the journal keeps its history, so `/resume`
+    /// restores what this drops and `/diff` shows the gap.
+    fn cmd_undo(&mut self) {
+        if self.view.undo_last_exchange() {
+            self.view.push_system(
+                "view reverted one exchange; journal unchanged — /resume restores, /diff shows the gap",
+            );
+        } else {
+            self.view
+                .push_system("nothing to undo (no user line in view)");
+        }
+    }
+}
+
+/// Rebuilt-transcript statistics for resume notices.
+struct RebuildStats {
+    users: usize,
+    turns: usize,
+    summaries: usize,
+    settled_done: usize,
+    settled_failed: usize,
+    /// Admissions with no settle: the previous process died first.
+    admitted_failed: usize,
+    /// Highest `call-N` sequence seen, for post-resume id seeding.
+    max_call_seq: u64,
+}
+
+fn call_seq(name: &str) -> Option<u64> {
+    name.strip_prefix("call-")?.parse().ok()
+}
+
+/// Shared journal-to-view projection (EVE-67): `/resume` and session
+/// open converge through this one path. Assistant messages
+/// (including granted tool output, which the live view paints as
+/// assistant lines), user-prompt notes, and compaction summaries
+/// rebuild the transcript; the tool strip restores from
+/// admission/settle pairs with outcomes read through the core
+/// terminal codec. Turn markers are loop bookkeeping (skipped);
+/// unknown customs stay system lines; usage frames stay billing
+/// facts for `eve usage`. Admissions with no settle fail closed.
+fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<RebuildStats, String> {
+    use std::collections::HashSet;
+    let mut stats = RebuildStats {
+        users: 0,
+        turns: 0,
+        summaries: 0,
+        settled_done: 0,
+        settled_failed: 0,
+        admitted_failed: 0,
+        max_call_seq: 0,
+    };
+    let mut admitted: HashSet<String> = HashSet::new();
+    let mut settled: HashSet<String> = HashSet::new();
+    let session = eve_core::SessionId::new("chat").expect("static session id");
+    eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
+        let eve_core::journal::ReplayItem::Record(record) = item else {
+            view.push_system("recovered history gap");
+            return true;
+        };
+        let event = record.event();
+        match event.kind {
+            eve_core::EventKind::Message => {
+                stats.turns += 1;
+                view.begin_assistant();
+                view.append_chunk(&String::from_utf8_lossy(&event.payload));
+            }
+            eve_core::EventKind::Custom => {
+                let text = String::from_utf8_lossy(&event.payload);
+                if let Some(note) = text
+                    .strip_prefix(USER_NOTE_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    stats.users += 1;
+                    view.push_user(note);
+                } else if text.starts_with(eve_loop::COMPACTION_SCHEMA) {
+                    stats.summaries += 1;
+                    let header = text.lines().nth(1).unwrap_or("");
+                    view.push_system(&format!("compacted history ({header})"));
+                } else if text.starts_with(eve_loop::TURN_MARKER_SCHEMA) {
+                    // Loop bookkeeping, not transcript.
+                } else {
+                    view.push_system(&format!("custom: {text}"));
+                }
+            }
+            eve_core::EventKind::CallAdmitted => {
+                if let Some(call) = event.call.as_ref().map(|call| call.as_str().to_string()) {
+                    if let Some(seq) = call_seq(&call) {
+                        stats.max_call_seq = stats.max_call_seq.max(seq);
+                    }
+                    view.set_tool(&call, eve_tui::chat::ToolStatus::Running);
+                    admitted.insert(call);
+                }
+            }
+            eve_core::EventKind::CallSettled => {
+                if let Some(call) = event.call.as_ref().map(|call| call.as_str().to_string()) {
+                    if let Some(seq) = call_seq(&call) {
+                        stats.max_call_seq = stats.max_call_seq.max(seq);
+                    }
+                    let done = eve_core::segments::terminal_outcome(record.raw_bytes()).is_ok_and(
+                        |outcome| matches!(outcome, eve_core::segments::CallOutcome::Settled),
+                    );
+                    view.set_tool(
+                        &call,
+                        if done {
+                            eve_tui::chat::ToolStatus::Done
+                        } else {
+                            eve_tui::chat::ToolStatus::Failed
+                        },
+                    );
+                    if done {
+                        stats.settled_done += 1;
+                    } else {
+                        stats.settled_failed += 1;
+                    }
+                    settled.insert(call);
+                }
+            }
+            // Billing facts (`eve usage` reads these).
+            eve_core::EventKind::Usage => {}
+        }
+        true
+    })
+    .map_err(|error| error.to_string())?;
+    for call in admitted.difference(&settled) {
+        view.set_tool(call, eve_tui::chat::ToolStatus::Failed);
+        stats.admitted_failed += 1;
+    }
+    Ok(stats)
+}
+
+/// Catalog cache: last-known model ids per provider, written by
+/// `eve models`, read by the TUI greeting and `/model`.
+pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
+    let creds = eve_config::credentials::default_path()
+        .unwrap_or_else(|_| std::path::PathBuf::from("credentials.env"));
+    let dir = creds
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.join(format!("catalog-{provider}.json"))
+}
+
+pub(crate) fn read_catalog(provider: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(catalog_path(provider)).unwrap_or_default();
+    let Ok(doc) = eve_provider::parse_json(text.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    let mut index = 0;
+    while let Some(entry) = doc.get("ids").and_then(|ids| ids.nth(index)) {
+        index += 1;
+        if let Some(id) = entry.as_str() {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// Pricing overlay path: registry price rows for one provider,
+/// written by `eve models` on cost-bearing registry fetches,
+/// sitting beside the `catalog-<provider>.json` cache.
+pub(crate) fn pricing_path(provider: &str) -> std::path::PathBuf {
+    let catalog = catalog_path(provider);
+    let file = format!(
+        "pricing-{}.json",
+        catalog
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix("catalog-"))
+            .unwrap_or(provider)
+    );
+    catalog.with_file_name(file)
+}
+
+/// Registry pricing rows for one provider. Unknown, missing, or
+/// corrupt files decode as empty (static pricing only), never an
+/// error — pricing must not break turns.
+pub(crate) fn read_pricing_overlay(provider: &str) -> eve_provider::PricingOverlay {
+    let bytes = std::fs::read(pricing_path(provider)).unwrap_or_default();
+    eve_provider::parse_overlay(&bytes)
+}
+
+/// Catalog freshness record: when a registry fetch last wrote
+/// the cache, and from which URL. Missing or corrupt files read
+/// as stale (fetch proceeds); the registry path is the only
+/// writer, so vendor-live caches never suppress a registry pull.
+pub(crate) fn catalog_meta_path(provider: &str) -> std::path::PathBuf {
+    catalog_path(provider).with_extension("meta.json")
+}
+
+/// `(fetched_at_unix, source_url)` when a well-formed meta file
+/// exists, else `None` (stale: fetch proceeds).
+pub(crate) fn read_catalog_meta(provider: &str) -> Option<(u64, String)> {
+    let bytes = std::fs::read(catalog_meta_path(provider)).ok()?;
+    let doc = eve_provider::parse_json(&bytes).ok()?;
+    let fetched_at = doc.get("fetched_at")?.as_u64()?;
+    let source = doc.get("source")?.as_str()?.to_string();
+    if source.is_empty() {
+        return None;
+    }
+    Some((fetched_at, source))
+}
+
+/// Records a registry fetch (best effort: a meta write failure
+/// warns but keeps the fresh cache — the cache is the load-bearing
+/// artifact, the meta only gates the next TTL skip).
+pub(crate) fn write_catalog_meta(provider: &str, fetched_at: u64, source: &str) {
+    let path = catalog_meta_path(provider);
+    let body = format!(
+        "{{\"fetched_at\":{fetched_at},\"source\":{}}}",
+        eve_provider::esc(source)
+    );
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if std::fs::write(&path, body).is_err() {
+        eprintln!("warning: catalog meta write failed for {provider}");
+    }
+}
+
+/// Wall cap for one `!` shell escape: the child is killed past
+/// this and partial output journals with a timeout note.
+const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Output cap for one `!` shell escape: stdout and stderr each
+/// truncate with a marker past this.
+const SHELL_OUTPUT_MAX: usize = 8 << 10;
+/// Unique handshake suffixes for detecting an `unshare` failure
+/// before its script starts (which otherwise has no child marker).
+static SANDBOX_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs `command` via normal `sh -c` in `off`, or via the Linux
+/// private namespace runner in `workspace`; stdin is closed and
+/// stdout/stderr captured separately. Workspace setup errors fail
+/// before the tool is considered run. Bounded three ways: wall
+/// timeout kills, each stream truncates with a marker, and the
+/// returned text carries the exit verdict.
+/// Reads one child pipe on its own thread up to `cap`+chunk
+/// bytes, then stops (dropping the pipe: the child sees EPIPE).
+/// Concurrent draining is load-bearing: a child filling its pipe
+/// while the waiter only polls `try_wait` would deadlock to the
+/// timeout, and an unbounded reader would let `yes` OOM the TUI.
+fn drain_capped(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            while kept.len() <= cap {
+                match std::io::Read::read(&mut pipe, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => kept.extend_from_slice(&chunk[..count]),
+                    Err(_) => break,
+                }
+            }
+        }
+        kept
+    })
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_SANDBOX_SCRIPT: &str = r##"
+set -eu
+workspace=$1
+command=$2
+started=$3
+printf started > "$started" || {
+    printf "EVE_SANDBOX: startup marker failed\\n" >&2
+    exit 125
+}
+jail=$(mktemp -d "${TMPDIR:-/tmp}/eve-sandbox.XXXXXX") || {
+    printf "EVE_SANDBOX: cannot create private root\\n" >&2
+    exit 125
+}
+status=125
+ready=/eve-sandbox-ready
+cleanup() {
+    for path in workspace nix/store lib64 lib usr etc bin; do
+        umount -l "$jail/$path" 2>/dev/null || :
+    done
+    umount -l "$jail" 2>/dev/null || :
+    rmdir "$jail" 2>/dev/null || :
+}
+fail() {
+    printf "EVE_SANDBOX: %s\\n" "$1" >&2
+    exit 125
+}
+trap cleanup EXIT HUP INT TERM
+mount --make-rprivate / || fail "mount propagation isolation failed"
+mount -t tmpfs -o mode=755,size=128M tmpfs "$jail" || fail "private root mount failed"
+for path in bin usr lib lib64 etc nix/store; do
+    mkdir -p "$jail/$path"
+    if test -e "/$path"; then
+        mount --bind "/$path" "$jail/$path" || fail "read-only bind failed: /$path"
+        mount -o remount,bind,ro "$jail/$path" || fail "read-only remount failed: /$path"
+    fi
+done
+mkdir "$jail/workspace"
+mount --bind "$workspace" "$jail/workspace" || fail "workspace bind failed"
+# Shell commands are read-only even inside the workspace. Writes
+# use tool/edit, whose canonical target and hardlink checks run in
+# the parent process; this also blocks pre-existing hardlink aliases
+# from becoming a shell escape.
+mount -o remount,bind,ro "$jail/workspace" || fail "workspace read-only remount failed"
+status=0
+if chroot "$jail" /bin/sh -c ': > "$1"; cd /workspace && exec /bin/sh -c "$2"' eve-sandbox "$ready" "$command"; then
+    status=0
+else
+    status=$?
+fi
+if test ! -e "$jail$ready"; then
+    printf "EVE_SANDBOX: chroot setup failed\\n" >&2
+    exit 125
+fi
+exit "$status"
+"##;
+
+fn shell_command(
+    command: &str,
+    workdir: Option<&std::path::Path>,
+    marker: Option<&std::path::Path>,
+) -> Result<std::process::Command, String> {
+    if let Some(root) = workdir {
+        #[cfg(target_os = "linux")]
+        {
+            let mut spawn = std::process::Command::new("unshare");
+            spawn
+                .args(["--user", "--map-root-user", "--mount", "--fork"])
+                .arg("sh")
+                .arg("-c")
+                .arg(LINUX_SANDBOX_SCRIPT)
+                .arg("eve-sandbox")
+                .arg(root)
+                .arg(command)
+                .arg(marker.expect("workspace marker"));
+            return Ok(spawn);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (command, root);
+            return Err("sandbox workspace is unavailable on this platform".to_string());
+        }
+    }
+    let mut spawn = std::process::Command::new("sh");
+    spawn.arg("-c").arg(command);
+    Ok(spawn)
+}
+
+fn run_shell(
+    command: &str,
+    timeout: std::time::Duration,
+    cap: usize,
+    workdir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let marker = workdir.map(|_| {
+        let serial = SANDBOX_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("eve-sandbox-start-{}-{serial}", std::process::id()))
+    });
+    if let Some(path) = &marker {
+        let _ = std::fs::remove_file(path);
+    }
+    let mut spawn = shell_command(command, workdir, marker.as_deref())?;
+    spawn
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = workdir {
+        // The namespace script uses this only to resolve the source
+        // bind path before chroot; the private mounts are the
+        // confinement.
+        spawn.current_dir(dir);
+    }
+    let mut child = spawn
+        .spawn()
+        .map_err(|error| format!("sandbox shell spawn failed: {error}"))?;
+    let stdout = drain_capped(child.stdout.take(), cap);
+    let stderr = drain_capped(child.stderr.take(), cap);
+    let started = std::time::Instant::now();
+    let mut status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("shell wait failed: {error}")),
+        }
+    };
+    let timed_out = status.is_none();
+    if timed_out {
+        // Best effort: reap what we can so no zombie outlives the turn.
+        let _ = child.kill();
+        status = child.wait().ok();
+    }
+    // Join after the wait: the child is dead (or reaped), so both
+    // readers are at EOF — including the timeout path, which is why
+    // partial output survives the kill.
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    let sandbox_started = marker.as_ref().map(|path| path.exists()).unwrap_or(true);
+    if let Some(path) = marker {
+        let _ = std::fs::remove_file(path);
+    }
+    if workdir.is_some() && !sandbox_started {
+        return Err("EVE_SANDBOX: namespace setup did not start".to_string());
+    }
+    let output = std::process::Output {
+        status: status.unwrap_or_else(|| {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(128 << 8)
+        }),
+        stdout,
+        stderr: stderr.clone(),
+    };
+    if workdir.is_some()
+        && output.status.code() == Some(125)
+        && stderr
+            .windows(b"EVE_SANDBOX:".len())
+            .any(|window| window == b"EVE_SANDBOX:")
+    {
+        return Err(String::from_utf8_lossy(&stderr).trim().to_string());
+    }
+    Ok(render_shell_output(
+        command, &output, timed_out, timeout, cap,
+    ))
+}
+
+/// Renders one finished escape: `$ command`, stdout, stderr
+/// (labeled, only when non-empty), then the verdict line. Each
+/// stream truncates at `cap` with a marker; the whole text stays
+/// within a small multiple of the caps so the journal bound holds.
+fn render_shell_output(
+    command: &str,
+    output: &std::process::Output,
+    timed_out: bool,
+    timeout: std::time::Duration,
+    cap: usize,
+) -> String {
+    let mut excerpt: String = command.chars().take(SHELL_COMMAND_EXCERPT).collect();
+    if command.len() > excerpt.len() {
+        excerpt.push_str("[…command truncated]");
+    }
+    let mut text = format!("$ {excerpt}\n");
+    push_capped(&mut text, "", &output.stdout, cap);
+    if !output.stderr.is_empty() {
+        push_capped(&mut text, "[stderr]\n", &output.stderr, cap);
+    }
+    if timed_out {
+        text.push_str(&format!(
+            "[timed out after {}s; partial output]",
+            timeout.as_secs()
+        ));
+    } else if output.status.success() {
+        text.push_str("[exit 0]");
+    } else {
+        text.push_str(&format!(
+            "[exit {}]",
+            output
+                .status
+                .code()
+                .map_or("killed".to_string(), |code| code.to_string())
+        ));
+    }
+    text
+}
+
+/// Appends lossy `stream` (after `label`) truncating at `cap`
+/// bytes with a marker.
+fn push_capped(text: &mut String, label: &str, stream: &[u8], cap: usize) {
+    text.push_str(label);
+    text.push_str(&String::from_utf8_lossy(&stream[..stream.len().min(cap)]));
+    if stream.len() > cap {
+        text.push_str(&format!("\n[…truncated at {cap} bytes]"));
+    }
+}
+
+/// Per-file inline cap for `@path` mentions: bigger files
+/// truncate with a marker (the turn still submits).
+const MAX_MENTION_FILE_BYTES: usize = 32 << 10;
+/// Total mention budget per submitted line: exceeding it refuses
+/// the turn before any provider call (never bill half-context).
+const MAX_MENTION_TOTAL_BYTES: usize = 64 << 10;
+
+/// One expanded `@path` mention: display name plus the bytes that
+/// entered context.
+struct Mention {
+    path: String,
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Expansion of a submitted line: the provider-bound text plus the
+/// mentions that produced it.
+struct Expanded {
+    text: String,
+    mentions: Vec<Mention>,
+}
+
+/// Expands `@path` mentions (start-of-line or after whitespace) by
+/// appending fenced file blocks; the user's own words stay verbatim
+/// up front. Budgets: each file truncates at
+/// [`MAX_MENTION_FILE_BYTES`] with a marker, and the turn refuses
+/// when inlined bytes would pass [`MAX_MENTION_TOTAL_BYTES`].
+/// Missing paths, directories, and binary (NUL-bearing) files
+/// refuse the whole turn — a loud error, never silent half-context.
+fn expand_mentions(line: &str) -> Result<Expanded, String> {
+    let mut mentions: Vec<Mention> = Vec::new();
+    let mut total: usize = 0;
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for token in mention_tokens(line) {
+        if seen.contains_key(&token) {
+            continue;
+        }
+        match std::fs::metadata(&token) {
+            Err(_) => return Err(format!("@{token}: cannot read file")),
+            Ok(meta) if meta.is_dir() => return Err(format!("@{token}: is a directory")),
+            Ok(_) => {}
+        }
+        let bytes = std::fs::read(&token).map_err(|_| format!("@{token}: cannot read file"))?;
+        if bytes.contains(&0) {
+            return Err(format!("@{token}: binary file, not inlined"));
+        }
+        let truncated = bytes.len() > MAX_MENTION_FILE_BYTES;
+        let kept = bytes.len().min(MAX_MENTION_FILE_BYTES);
+        total += kept;
+        if total > MAX_MENTION_TOTAL_BYTES {
+            return Err(format!(
+                "mentions exceed {MAX_MENTION_TOTAL_BYTES} bytes: @{token} refused"
+            ));
+        }
+        seen.insert(token.clone(), mentions.len());
+        mentions.push(Mention {
+            path: token,
+            bytes: bytes[..kept].to_vec(),
+            truncated,
+        });
+    }
+    let mut text = line.to_string();
+    for mention in &mentions {
+        text.push_str(&format!("\n<file path=\"{}\">\n", mention.path));
+        text.push_str(&String::from_utf8_lossy(&mention.bytes));
+        if mention.truncated {
+            text.push_str(&format!("\n[…truncated at {MAX_MENTION_FILE_BYTES} bytes]"));
+        }
+        text.push_str("\n</file>");
+    }
+    Ok(Expanded { text, mentions })
+}
+
+/// `@path` tokens: `@` at start-of-line or after whitespace, read
+/// to whitespace or closing punctuation. A bare `@` (email-sized
+/// accidents like `user@host` never match: the `@` must lead) with
+/// nothing after it is literal text, not a mention.
+fn mention_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'@' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            let mut end = index + 1;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !b",;:'\"!?()[]{}<>".contains(&bytes[end])
+            {
+                end += 1;
+            }
+            let mut token = line[index + 1..end].to_string();
+            while token.ends_with(['.', ',', ';', ':', '!', '?']) {
+                token.pop();
+            }
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    tokens
+}
+
+/// First 120 chars of a divergent line, lossy-flattened.
+fn excerpt(text: &str) -> String {
+    let flat: String = text.chars().take(120).collect();
+    if text.chars().count() > 120 {
+        format!("{flat}…")
+    } else {
+        flat
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::sync::Mutex;
+
+    static ENV_SERIAL: Mutex<()> = Mutex::new(());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Per-launch nonce: pids recycle and parallel test binaries
+    /// restart their SEQ at 0, so pid+seq alone can collide with a
+    /// previous launch's stale dirs. Nanos Since Epoch at first use
+    /// makes every launch's scratch space globally unique.
+    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    fn launch_nonce() -> u64 {
+        *NONCE.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                .wrapping_add(std::process::id() as u64)
+        })
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
+    }
+
+    fn scratch() -> PathBuf {
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "eve56-sess-{}-{}-{id}",
+            std::process::id(),
+            launch_nonce()
+        ));
+        // Nanos-nonce dirs are globally unique, so no live process
+        // shares them; the pre-clear only sweeps our own impossible
+        // leftover, never a sibling's live session.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dirs");
+        dir
+    }
+
+    fn session(dir: &Path, live: Option<LiveProvider>) -> ChatSession {
+        // Fork-inherited fds (proven by strace): any sibling test's
+        // `!` spawn inherits every open lock fd process-wide until
+        // exec; dropping our session while such a child is pre-exec
+        // leaves the description open, so the immediate reopen can
+        // hit Held with our own pid in the record. The child always
+        // execs-or-exits within milliseconds, so retry a bounded
+        // 5s; a genuine double-open still fails loudly afterwards.
+        let start = std::time::Instant::now();
+        loop {
+            match ChatSession::open(dir, live.clone()) {
+                Ok(session) => return session,
+                Err(error)
+                    if error.contains("lock held")
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => panic!("session opens: {error}"),
+            }
+        }
+    }
+
+    /// Types `text` char-by-char through the keystroke path, then Enter.
+    fn type_line(session: &mut ChatSession, text: &str) {
+        let mut noop = |_: &ChatView| {};
+        for char in text.chars() {
+            session.handle_key(key(KeyCode::Char(char)), &mut noop);
+        }
+        session.handle_key(key(KeyCode::Enter), &mut noop);
+    }
+
+    fn system_lines(session: &ChatSession) -> Vec<&str> {
+        session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.as_str())
+            .collect()
+    }
+
+    fn banner_text(session: &ChatSession) -> String {
+        match session.view.banner() {
+            Some(eve_tui::chat::Banner::Error(text)) => text.clone(),
+            Some(eve_tui::chat::Banner::Cancelled(text)) => text.clone(),
+            None => String::new(),
+        }
+    }
+
+    fn mock_live(model: &str) -> LiveProvider {
+        mock_live_on(model, "http://127.0.0.1:9/")
+    }
+
+    fn mock_live_on(model: &str, base_url: &str) -> LiveProvider {
+        LiveProvider {
+            name: "mock".to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                base_url, "k", "mock",
+            ))
+            .expect("mock config"),
+        }
+    }
+
+    /// Canned SSE turn the capture server serves: one content
+    /// fragment, a `stop` finish, then `[DONE]`.
+    const MOCK_SSE: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    /// Serves `turns` canned SSE turns, recording each request body.
+    /// One `Connection: close` connection per turn, like the real
+    /// adapter drives.
+    fn capture_server(
+        turns: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&bodies);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..turns {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("headers")
+                    + 4;
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .expect("content length");
+                while raw.len() < head_end + content_len {
+                    let count = stream.read(&mut buf).expect("reads body");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                seen.lock().expect("records").push(
+                    String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned(),
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{MOCK_SSE}",
+                    MOCK_SSE.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        (base_url, bodies, handle)
+    }
+
+    /// Unknown slash commands fail loudly in the banner, never as a turn.
+    #[test]
+    fn unknown_slash_errors_without_journaling() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/bogus");
+        assert!(
+            session.view.banner().is_some(),
+            "banner names the unknown command"
+        );
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "no user turn journaled for a bad command"
+        );
+    }
+
+    /// Bare `/` lists the commands instead of erroring.
+    #[test]
+    fn bare_slash_lists_commands() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/");
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("/model")),
+            "{systems:?}"
+        );
+        assert!(
+            systems.iter().any(|line| line.contains("/undo")),
+            "{systems:?}"
+        );
+    }
+
+    /// `/model` without a live provider says how to get one.
+    #[test]
+    fn model_without_live_names_login() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/model");
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("eve login")),
+            "{systems:?}"
+        );
+    }
+
+    /// `/model <id>` switches with no cached catalog (marked
+    /// unverified); `/model` then reports the new current model.
+    #[test]
+    fn model_switches_and_reports() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        // Credentials/catalog live outside the session root: the
+        // loop writer refuses foreign files next to the journal.
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut session = session(&dir, Some(mock_live("m1")));
+        type_line(&mut session, "/model m2");
+        assert_eq!(session.live.as_ref().expect("live").model, "m2");
+        type_line(&mut session, "/model");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("current model: m2")),
+            "{systems:?}"
+        );
+        assert!(
+            systems.iter().any(|line| line.contains("unverified")),
+            "no catalog means unverified: {systems:?}"
+        );
+    }
+
+    /// Against a cached catalog, an unlisted id is refused and the
+    /// model stays put; a listed id switches.
+    #[test]
+    fn model_validates_against_cached_catalog() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        // Credentials/catalog live outside the session root: the
+        // loop writer refuses foreign files next to the journal.
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let mut session = session(&dir, Some(mock_live("m1")));
+        type_line(&mut session, "/model m9");
+        assert_eq!(
+            session.live.as_ref().expect("live").model,
+            "m1",
+            "refused id keeps model"
+        );
+        assert!(session.view.banner().is_some(), "refusal shows in banner");
+        type_line(&mut session, "/model m2");
+        assert_eq!(session.live.as_ref().expect("live").model, "m2");
+    }
+
+    /// Switching journals the switch as its own turn and converges
+    /// with the journal.
+    #[test]
+    fn model_switch_journals_and_converges() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let mut session = session(&dir, Some(mock_live("m1")));
+        type_line(&mut session, "/model m2");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("switched model m1 -> m2")),
+            "switch journals as a turn: {assistant:?}"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "switch record converged"
+        );
+    }
+
+    /// Switching mid-session changes the provider call: the mock
+    /// server sees the old id before the switch and the new id
+    /// after, in the request bodies.
+    #[test]
+    fn model_switch_changes_provider_call() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let (base_url, bodies, server) = capture_server(2);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        type_line(&mut session, "hello");
+        type_line(&mut session, "/model m2");
+        type_line(&mut session, "again");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "one call per turn: {bodies:?}");
+        assert!(
+            bodies[0].contains("\"model\":\"m1\"") || bodies[0].contains("\"model\": \"m1\""),
+            "first call uses m1: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[1].contains("\"model\":\"m2\"") || bodies[1].contains("\"model\": \"m2\""),
+            "second call uses m2: {}",
+            bodies[1]
+        );
+    }
+
+    /// Project docs load into context: both files' bytes reach the
+    /// provider-bound text, and `/docs` names them.
+    #[test]
+    fn open_announces_provider_status() {
+        let dir = scratch();
+        let plain = session(&dir, None);
+        assert!(
+            system_lines(&plain).iter().any(|line| line
+                .contains("live model: none — echo fallback (`eve login <provider>` first")),
+            "unconfigured sessions name the fix: {:?}",
+            system_lines(&plain)
+        );
+        let root = scratch();
+        let wired = ChatSession::open(&root, Some(mock_live("mock-chat"))).expect("session opens");
+        assert!(
+            system_lines(&wired)
+                .iter()
+                .any(|line| line.contains("live model:")),
+            "configured sessions name the provider: {:?}",
+            system_lines(&wired)
+        );
+    }
+
+    #[test]
+    fn project_docs_load_into_context() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("AGENTS.md"), "use tabs always").expect("agents writes");
+        std::fs::write(project.join("EVE.md"), "be brief").expect("eve writes");
+        let mut session = session(&dir, None);
+        session.project_dir = project;
+        session.refresh_project_docs();
+        type_line(&mut session, "/docs");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("AGENTS.md") && line.contains("EVE.md")),
+            "docs listed: {systems:?}"
+        );
+        type_line(&mut session, "hi");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("use tabs always")
+                && text.contains("be brief")
+                && text.contains("<project-docs>")),
+            "docs feed context: {assistant:?}"
+        );
+    }
+
+    /// Editing a doc reloads it on the next submit: the new bytes
+    /// reach context and a reload notice names the file.
+    #[test]
+    fn project_docs_reload_on_change() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("AGENTS.md"), "version one").expect("agents writes");
+        let mut session = session(&dir, None);
+        session.project_dir = project.clone();
+        session.refresh_project_docs();
+        type_line(&mut session, "hi");
+        std::fs::write(project.join("AGENTS.md"), "version two!!").expect("agents rewrites");
+        type_line(&mut session, "again");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("project docs reloaded: AGENTS.md")),
+            "reload announced: {systems:?}"
+        );
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("version two!!")),
+            "fresh bytes in context: {assistant:?}"
+        );
+    }
+
+    /// Over-long docs truncate with a marker, binary docs skip
+    /// silently, and absent docs leave context untouched.
+    #[test]
+    fn project_docs_budgets_and_absence() {
+        let dir = scratch();
+        let project = scratch();
+        let mut big = vec![b'x'; 20 << 10];
+        big.extend_from_slice(b"TAIL-MARKER");
+        std::fs::write(project.join("AGENTS.md"), big).expect("big writes");
+        std::fs::write(project.join("EVE.md"), b"he\0llo").expect("binary writes");
+        let mut capped = session(&dir, None);
+        capped.project_dir = project;
+        capped.refresh_project_docs();
+        type_line(&mut capped, "/docs");
+        let systems = system_lines(&capped);
+        assert!(
+            systems.iter().any(|line| line.contains("truncated")),
+            "cap reported: {systems:?}"
+        );
+        type_line(&mut capped, "hi");
+        let assistant: Vec<&str> = capped
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("truncated to 16 KiB")
+                    && !text.contains("TAIL-MARKER")
+                    && !text.contains("EVE.md")),
+            "truncate marker, no tail, binary skipped: {assistant:?}"
+        );
+        let empty = scratch();
+        let bare_dir = scratch();
+        let mut bare = session(&bare_dir, None);
+        bare.project_dir = empty;
+        bare.refresh_project_docs();
+        type_line(&mut bare, "/docs");
+        assert!(
+            system_lines(&bare)
+                .iter()
+                .any(|line| line.contains("project docs: none")),
+            "absence is explicit"
+        );
+        type_line(&mut bare, "hi");
+        assert!(
+            bare.view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant),
+            "chat works with no docs"
+        );
+    }
+
+    /// Workspace edit checks resolve real targets: an outside
+    /// symlink and a hardlink alias both refuse, while a normal
+    /// file under the root passes.
+    #[cfg(unix)]
+    #[test]
+    fn workspace_target_checks_links() {
+        use std::os::unix::fs::symlink;
+        let root = scratch();
+        let outside = scratch();
+        let inside = root.join("inside.txt");
+        let outside_file = outside.join("outside.txt");
+        std::fs::write(&inside, "inside").expect("inside writes");
+        std::fs::write(&outside_file, "outside").expect("outside writes");
+        assert!(resolve_workspace_edit(&root, "inside.txt").is_ok());
+        symlink(&outside_file, root.join("link.txt")).expect("symlink creates");
+        assert!(resolve_workspace_edit(&root, "link.txt")
+            .expect_err("outside symlink must refuse")
+            .contains("escapes"));
+        std::fs::hard_link(&outside_file, root.join("hard.txt")).expect("hardlink creates");
+        assert!(resolve_workspace_edit(&root, "hard.txt")
+            .expect_err("hardlink alias must refuse")
+            .contains("hardlink"));
+    }
+
+    /// Read-only refuses shells and edits before approval: banner
+    /// names the sandbox, and nothing journals.
+    #[test]
+    fn sandbox_read_only_refuses_tools() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.project_dir = scratch();
+        session.set_sandbox(SandboxLevel::ReadOnly);
+        type_line(&mut session, "!echo hi");
+        assert!(
+            banner_text(&session).contains("sandbox read-only"),
+            "shell refused"
+        );
+        type_line(&mut session, "/edit f.txt :: a :: b");
+        assert!(
+            banner_text(&session).contains("sandbox read-only"),
+            "edit refused"
+        );
+        // Reads still work: plain chat is unaffected.
+        type_line(&mut session, "hi");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant),
+            "chat unaffected"
+        );
+    }
+
+    /// Workspace runs contained shells but refuses edits outside
+    /// the project root — while inside-root edits still apply.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_workspace_confines_edits() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("target.txt"), "aaa").expect("target writes");
+        let mut session = session(&dir, None);
+        session.project_dir = project.clone();
+        session.set_sandbox(SandboxLevel::Workspace);
+        type_line(&mut session, "!echo hi");
+        // Destructive gate (Unit 9): shell asks once per session.
+        type_line(&mut session, "y");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("hi")),
+            "contained shell runs"
+        );
+        type_line(&mut session, "/edit /etc/hostname :: x :: y");
+        assert!(
+            banner_text(&session).contains("escapes"),
+            "outside edit refused"
+        );
+        let target = project.join("target.txt");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: aaa :: bbb", target.display()),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target reads"),
+            "bbb",
+            "inside edit applies"
+        );
+    }
+
+    /// The full `/edit` path rejects links before preview/approval,
+    /// not only the pure resolver helper.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_workspace_edit_links_refuse_end_to_end() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch();
+        let project = scratch();
+        let outside = scratch();
+        let outside_file = outside.join("outside.txt");
+        std::fs::write(&outside_file, "outside").expect("outside writes");
+        let symlink_path = project.join("link.txt");
+        symlink(&outside_file, &symlink_path).expect("symlink creates");
+        let hardlink_path = project.join("hard.txt");
+        std::fs::hard_link(&outside_file, &hardlink_path).expect("hardlink creates");
+        let mut session = session(&dir, None);
+        session.project_dir = project;
+        session.set_sandbox(SandboxLevel::Workspace);
+        type_line(
+            &mut session,
+            &format!("/edit {} :: outside :: changed", symlink_path.display()),
+        );
+        assert!(
+            banner_text(&session).contains("escapes"),
+            "outside symlink refused"
+        );
+        type_line(
+            &mut session,
+            &format!("/edit {} :: outside :: changed", hardlink_path.display()),
+        );
+        assert!(
+            banner_text(&session).contains("hardlink"),
+            "hardlink alias refused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).expect("outside reads"),
+            "outside",
+            "outside target untouched"
+        );
+    }
+
+    /// `/compact` on a fresh session reports nothing eligible (the
+    /// pass ran — it just had no out-of-window history).
+    #[test]
+    fn compact_reports_nothing_eligible_when_small() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/compact");
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("nothing eligible")),
+            "{systems:?}"
+        );
+    }
+
+    /// The full trio through keystrokes: an echo turn journals, then
+    /// `/diff` converges, `/undo` drops the view exchange, `/diff`
+    /// diverges, and `/resume` restores the assistant line (user
+    /// lines are view-local, so only the assistant line returns).
+    #[test]
+    fn undo_diff_resume_roundtrip() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "hello");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::User),
+            "echo turn shows the user line"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "fresh turn converges: {:?}",
+            system_lines(&session)
+        );
+        type_line(&mut session, "/undo");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "undo drops the user exchange from the view"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("divergent") || line.contains("mismatch")),
+            "undo diverges: {:?}",
+            system_lines(&session)
+        );
+        type_line(&mut session, "/resume");
+        let lines = session.view.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("echo: hello")),
+            "resume restores the journaled assistant line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.role == Role::User && line.text == "hello"),
+            "user lines journaled, restored by resume: {lines:?}"
+        );
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("1 assistant turn(s)")),
+            "resume reports counts: {:?}",
+            system_lines(&session)
+        );
+    }
+
+    /// Seventy 1 KiB echo turns overflow the 64 KiB compaction
+    /// budget; `/compact` then journals a real summary and `/resume`
+    /// rebuilds the view showing it. All through keystrokes.
+    #[test]
+    fn compact_then_resume_shows_summaries() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for i in 0..70 {
+            type_line(&mut session, &format!("pad-{i:03}-{}", "x".repeat(900)));
+        }
+        type_line(&mut session, "/compact");
+        // Either the on-demand pass or an automatic per-turn pass
+        // journaled; what matters is a summary exists and the
+        // command reported honestly.
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("compacted:") || line.contains("nothing eligible")),
+            "compact reports an outcome: {systems:?}"
+        );
+        type_line(&mut session, "/resume");
+        let resumed = system_lines(&session)
+            .iter()
+            .find(|line| line.contains("70 assistant turn(s)"))
+            .expect("resume counts all turns")
+            .to_string();
+        // "… 70 assistant turn(s), {m} summar(ies), …"
+        // — take the number before "summar(ies)".
+        let summaries: u32 = resumed
+            .split(" summar(ies)")
+            .next()
+            .and_then(|head| head.rsplit(' ').next())
+            .and_then(|number| number.trim_matches(',').parse().ok())
+            .expect("summary count parses");
+        assert!(summaries >= 1, "over-budget history summarized: {resumed}");
+    }
+
+    /// Fork-inherited lock fds (strace-proven, Sep 2026): any sibling
+    /// test's `!` spawn inherits every open lock fd process-wide until
+    /// exec, so a lingering pre-exec child can hold a dropped session's
+    /// description open and the immediate reopen hits Held with our own
+    /// pid in the record. The holder thread below stands in for that
+    /// child: direct open must refuse while it lives (the hazard),
+    /// and the retrying `session()` helper must ride out the hold.
+    #[test]
+    fn reopen_tolerates_lingering_lock_holder() {
+        use eve_core::lock::SessionLock;
+        use eve_core::segments::LockedSegmentWriter;
+        let dir = scratch();
+        let lock = LockedSegmentWriter::lock_path(&dir.join("segments"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let held = SessionLock::acquire(lock).expect("plant holder");
+                tx.send(()).expect("holder planted");
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(held);
+            });
+            rx.recv().expect("holder planted");
+            match ChatSession::open(&dir, None) {
+                Err(error) => assert!(
+                    error.contains("lock held"),
+                    "direct open refuses while held: {error}"
+                ),
+                Ok(_) => panic!("direct open must refuse a live holder"),
+            }
+            let _reopened = session(&dir, None);
+        });
+    }
+
+    /// Killed with a prompt on screen (answer never given): the
+    /// reopened session has no pending tool, ran nothing, banked no
+    /// grant — the next escape prompts again.
+    #[test]
+    fn killed_pending_approval_fails_closed() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "/policy ask");
+            type_line(&mut session, "!printf 'never-answered'");
+            assert!(session.view.permission().is_some(), "prompt shown");
+        }
+        let mut reopened = session(&dir, None);
+        assert!(
+            reopened.view.permission().is_none(),
+            "no phantom prompt after reopen"
+        );
+        assert!(
+            reopened
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::Assistant),
+            "killed prompt ran nothing: {:?}",
+            reopened.view.lines()
+        );
+        assert!(
+            reopened.view.tools().is_empty(),
+            "no tool row without dispatch: {:?}",
+            reopened.view.tools()
+        );
+        // The unanswered prompt banked nothing: asking again
+        // prompts again.
+        type_line(&mut reopened, "!printf 'ask-again'");
+        assert!(
+            reopened.view.permission().is_some(),
+            "no phantom grant: escape re-prompts"
+        );
+    }
+
+    /// A torn `session.cache` never blocks open: safe defaults, one
+    /// notice, and the journal still restores the transcript.
+    #[test]
+    fn corrupt_state_falls_back_to_defaults() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "hello");
+            type_line(&mut session, "/policy deny");
+            assert_eq!(
+                session.agent_loop.approval_rule(SHELL_TOOL),
+                PolicyRule::Deny
+            );
+        }
+        std::fs::write(dir.join("session.cache"), b"torn-by-the-kill").expect("torn write");
+        let reopened = session(&dir, None);
+        // Torn state falls back to the fresh Allow default — while
+        // the Unit 9 destructive gate still pins shell to Ask.
+        assert_eq!(
+            reopened.policy_rule,
+            PolicyRule::Allow,
+            "corrupt state falls back to the fresh default"
+        );
+        assert_eq!(
+            reopened.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Ask,
+            "fresh sessions keep the shell gate"
+        );
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("session state unreadable")),
+            "fallback notice: {:?}",
+            system_lines(&reopened)
+        );
+        assert!(
+            reopened
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::User && line.text == "hello"),
+            "journal still restores the transcript: {:?}",
+            reopened.view.lines()
+        );
+    }
+
+    /// `/restore` drops the future's grants durably: reopening after
+    /// a restore re-prompts, never resurrecting the dropped grant.
+    #[test]
+    fn restore_checkpoint_resets_persisted_grants() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "/policy ask");
+            type_line(&mut session, "!printf 'before'");
+            type_line(&mut session, "y");
+            type_line(&mut session, "/checkpoint base");
+            type_line(&mut session, "!printf 'cached'");
+            assert!(
+                session.view.permission().is_none(),
+                "grant cached before restore"
+            );
+            type_line(&mut session, "/restore base");
+        }
+        let mut reopened = session(&dir, None);
+        assert_eq!(
+            reopened.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Ask,
+            "restore keeps the default rule"
+        );
+        type_line(&mut reopened, "!printf 'after-restore'");
+        assert!(
+            reopened.view.permission().is_some(),
+            "dropped grant stays dropped: escape re-prompts"
+        );
+    }
+
+    /// A dummy live login for model-restore tests: pure
+    /// construction, never dialed (the switch path runs the echo
+    /// queue, not the adapter).
+    fn test_live(name: &str, model: &str) -> LiveProvider {
+        let config = eve_provider::ProviderConfig::new("http://127.0.0.1:9", "test-key", model);
+        let adapter = eve_provider::OpenAiAdapter::with_shape(
+            &config,
+            eve_provider::shape_for_provider(name),
+        )
+        .expect("dummy adapter builds");
+        LiveProvider {
+            name: name.to_string(),
+            model: model.to_string(),
+            adapter,
+        }
+    }
+
+    /// `/policy deny` survives the kill: the reopened session
+    /// refuses without running and says what it restored.
+    #[test]
+    fn policy_default_survives_reopen() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "/policy deny");
+        }
+        assert!(dir.join("session.cache").exists(), "policy change persists");
+        let mut reopened = session(&dir, None);
+        assert_eq!(
+            reopened.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Deny,
+            "default restored"
+        );
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("restored approval default: Deny")),
+            "restore notice: {:?}",
+            system_lines(&reopened)
+        );
+        type_line(&mut reopened, "!printf 'never-runs'");
+        assert!(reopened.view.permission().is_none(), "deny never prompts");
+        assert!(
+            !reopened
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("never-runs")),
+            "deny never runs: {:?}",
+            reopened.view.lines()
+        );
+    }
+
+    /// A `y`-banked session grant survives the kill: the reopened
+    /// session skips the prompt and records `AllowedBySession`.
+    #[test]
+    fn session_grant_survives_reopen() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "/policy ask");
+            type_line(&mut session, "!printf 'grant-me'");
+            assert!(session.view.permission().is_some(), "first escape prompts");
+            type_line(&mut session, "y");
+            assert!(session.view.permission().is_none(), "grant runs");
+        }
+        let mut reopened = session(&dir, None);
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("restored 1 session approval(s)")),
+            "grant restore notice: {:?}",
+            system_lines(&reopened)
+        );
+        type_line(&mut reopened, "!printf 'grant-again'");
+        assert!(
+            reopened.view.permission().is_none(),
+            "restored grant skips the prompt"
+        );
+        assert!(
+            reopened
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("grant-again")),
+            "escape ran: {:?}",
+            reopened.view.lines()
+        );
+        assert!(
+            reopened
+                .agent_loop
+                .approval_log()
+                .iter()
+                .any(|record| format!("{:?}", record.decision) == "AllowedBySession"),
+            "restored grant records as session approval"
+        );
+    }
+
+    /// `/model` survives the kill when the stored provider matches
+    /// the login: the reopened session keeps the session's model,
+    /// not the login default.
+    #[test]
+    fn model_survives_reopen() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, Some(test_live("eve-test", "m1")));
+            type_line(&mut session, "/model m2");
+            assert_eq!(session.live.as_ref().expect("live").model, "m2");
+        }
+        let reopened = session(&dir, Some(test_live("eve-test", "m1")));
+        assert_eq!(
+            reopened.live.as_ref().expect("live").model,
+            "m2",
+            "session model beats the login default"
+        );
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("restored model: m2")),
+            "model restore notice: {:?}",
+            system_lines(&reopened)
+        );
+    }
+
+    /// Kill-and-resume across a real process boundary (drop +
+    /// reopen): the transcript, tool standing, and call-id seeding
+    /// survive. No TTY: drop stands in for the kill.
+    #[test]
+    fn kill_and_reopen_restores_transcript() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "hello");
+            type_line(&mut session, "!printf 'tool-out'");
+            type_line(&mut session, "y");
+        }
+        let mut reopened = session(&dir, None);
+        let lines = reopened.view.lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.role == Role::User && line.text == "hello"),
+            "user line restored: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("echo: hello")),
+            "assistant line restored: {lines:?}"
+        );
+        assert!(
+            reopened.view.tools().iter().any(|tool| tool.name == "call-1"
+                && tool.status == eve_tui::chat::ToolStatus::Done),
+            "settled tool standing restored: {:?}",
+            reopened.view.tools()
+        );
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("restored ")),
+            "restore notice shown: {:?}",
+            system_lines(&reopened)
+        );
+        // Call ids continue past the journaled max, never reused:
+        // the dispatch consumes call-2, leaving next_call at 3.
+        // (The live strip keys rows by tool name — a pre-existing
+        // session choice — while the restored rows keep the
+        // contract's call-id keys, so the counter is the proof.)
+        // The pre-kill `y` persisted the shell grant, so the
+        // reopened escape runs without re-prompting.
+        type_line(&mut reopened, "!printf 'again'");
+        assert_eq!(
+            reopened.next_call,
+            3,
+            "call ids unique across resume; strip: {:?}",
+            reopened.view.tools()
+        );
+    }
+
+    /// A call admitted but never settled (the process died
+    /// mid-dispatch) restores as failed — never running forever,
+    /// never silently granted. The admission is staged straight
+    /// through the segment writer: the only way to leave an
+    /// unsettled admission without sleeps or hangs. Writer open
+    /// reconciles it first (an outcome-unknown terminal trace), so
+    /// the resumed strip shows it settled-failed; the shared
+    /// projection's own fail-closed path is pinned directly below.
+    #[test]
+    fn killed_call_without_settle_restores_failed() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+            &segdir,
+            session_id.clone(),
+            eve_core::writer::WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            eve_core::quota::QuotaConfig {
+                budget_bytes: 1 << 26,
+            },
+        )
+        .expect("writer opens");
+        let frame = |sequence: u64,
+                     parent: Option<eve_core::Sequence>,
+                     kind: eve_core::EventKind,
+                     call: Option<&str>,
+                     payload: Vec<u8>| {
+            let event = eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                parent,
+                kind,
+                call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                // Custom entries require plugin provenance, exactly
+                // as `AgentLoop::append_custom` stamps them.
+                plugin: matches!(kind, eve_core::EventKind::Custom)
+                    .then(|| eve_core::PluginId::new("eve-loop").expect("static plugin id")),
+                schema: eve_core::SchemaVersion::V0,
+                payload,
+            };
+            eve_core::encode_envelope(&event).into_bytes()
+        };
+        let mut note = eve_loop::USER_NOTE_SCHEMA.as_bytes().to_vec();
+        note.extend_from_slice(b"\nstaged prompt");
+        writer
+            .append(&frame(1, None, eve_core::EventKind::Custom, None, note))
+            .expect("note appends");
+        writer
+            .append(&frame(
+                2,
+                Some(eve_core::Sequence::new(1).expect("valid seq")),
+                eve_core::EventKind::Message,
+                None,
+                b"earlier reply".to_vec(),
+            ))
+            .expect("message appends");
+        writer
+            .append(&frame(
+                3,
+                Some(eve_core::Sequence::new(2).expect("valid seq")),
+                eve_core::EventKind::CallAdmitted,
+                Some("call-7"),
+                b"tool=tool/shell".to_vec(),
+            ))
+            .expect("admission appends");
+        writer.commit().expect("frames commit");
+        drop(writer);
+        let mut reopened = session(&dir, None);
+        assert!(
+            reopened
+                .view
+                .tools()
+                .iter()
+                .any(|tool| tool.name == "call-7"
+                    && tool.status == eve_tui::chat::ToolStatus::Failed),
+            "unsettled admission fails closed: {:?}",
+            reopened.view.tools()
+        );
+        assert!(
+            reopened
+                .view
+                .tools()
+                .iter()
+                .all(|tool| tool.status != eve_tui::chat::ToolStatus::Running),
+            "nothing left running: {:?}",
+            reopened.view.tools()
+        );
+        // The reconciled trace projects as settled (failed):
+        // `/resume` replays the same journal through the same
+        // projection and says so.
+        type_line(&mut reopened, "/resume");
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("1 tool call(s) settled")
+                    && line.contains("0 never settled")),
+            "reconciled call counts as settled-failed: {:?}",
+            system_lines(&reopened)
+        );
+        assert!(
+            reopened
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::User && line.text == "staged prompt"),
+            "note frames still project: {:?}",
+            reopened.view.lines()
+        );
+    }
+
+    /// The shared projection fails an admitted-without-settled call
+    /// closed even when no writer open reconciled it first (pinned
+    /// directly, without `ChatSession::open`): the strip shows
+    /// failed, the stats count it, and call-id seeding still sees
+    /// past it.
+    #[test]
+    fn rebuild_marks_unreconciled_admission_failed() {
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        {
+            use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+            let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+                &segdir,
+                session_id.clone(),
+                eve_core::writer::WriteMode::Strict,
+                SegmentConfig {
+                    max_segment_bytes: 1 << 20,
+                },
+                eve_core::quota::QuotaConfig {
+                    budget_bytes: 1 << 26,
+                },
+            )
+            .expect("writer opens");
+            let event = eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(1).expect("valid seq"),
+                parent: None,
+                kind: eve_core::EventKind::CallAdmitted,
+                call: Some(eve_core::CallId::new("call-7").expect("valid call")),
+                plugin: None,
+                schema: eve_core::SchemaVersion::V0,
+                payload: b"tool=tool/shell".to_vec(),
+            };
+            writer
+                .append(&eve_core::encode_envelope(&event).into_bytes())
+                .expect("admission appends");
+            writer.commit().expect("frame commits");
+        }
+        let mut view = ChatView::new();
+        let stats = rebuild_view_from_journal(&mut view, &dir).expect("rebuilds");
+        assert_eq!(stats.admitted_failed, 1, "unsettled call counted");
+        assert_eq!(
+            stats.settled_done + stats.settled_failed,
+            0,
+            "no settle framed"
+        );
+        assert_eq!(stats.max_call_seq, 7, "seeding sees past the dead call");
+        assert!(
+            view.tools()
+                .iter()
+                .any(|tool| tool.name == "call-7"
+                    && tool.status == eve_tui::chat::ToolStatus::Failed),
+            "strip fails closed: {:?}",
+            view.tools()
+        );
+    }
+
+    /// `@path` mentions enter context: the echo reply carries the
+    /// fenced file block and the view names the inclusion.
+    #[test]
+    fn mention_inlines_file_with_budget_note() {
+        let dir = scratch();
+        // Fixtures live outside the session root: the loop writer
+        // refuses foreign files next to the journal.
+        let files = scratch();
+        let file = files.join("notes.txt");
+        std::fs::write(&file, "remember the aardvark").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(&mut session, &format!("read @{} please", file.display()));
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("remember the aardvark")),
+            "file contents entered context: {assistant:?}"
+        );
+        assert!(
+            assistant.iter().any(|text| text.contains("<file path=")),
+            "fenced block marks provenance: {assistant:?}"
+        );
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("included @")),
+            "view names the inclusion: {systems:?}"
+        );
+    }
+
+    /// Missing mention files refuse the turn before any journaling:
+    /// no user line, no provider call, loud banner.
+    #[test]
+    fn missing_mention_refuses_loudly() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "read @/no/such/file.txt please");
+        assert!(session.view.banner().is_some(), "banner names the refusal");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "refused turn journals nothing"
+        );
+    }
+
+    /// Directories and binary files are refused, not inlined.
+    #[test]
+    fn directory_and_binary_mentions_refused() {
+        let dir = scratch();
+        let files = scratch();
+        let binary = files.join("blob.bin");
+        std::fs::write(&binary, [0u8, 1, 2, 3]).expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(&mut session, &format!("look @{} ok", files.display()));
+        assert!(session.view.banner().is_some(), "directory refused");
+        type_line(&mut session, &format!("look @{} ok", binary.display()));
+        assert!(session.view.banner().is_some(), "binary refused");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "refused turns journal nothing"
+        );
+    }
+
+    /// `user@host` is not a mention: mid-word `@` stays literal.
+    #[test]
+    fn email_at_stays_literal() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "mail user@host please");
+        assert!(session.view.banner().is_none(), "no refusal for literal @");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("user@host")),
+            "literal @ passes through: {assistant:?}"
+        );
+        assert!(
+            !assistant.iter().any(|text| text.contains("<file path=")),
+            "no phantom inclusion: {assistant:?}"
+        );
+    }
+
+    /// `!` escapes journal their bounded output as their own turn:
+    /// shown, journaled, and converged with the journal.
+    #[test]
+    fn shell_escape_journals_bounded_output() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "!printf 'shell-says-hi'");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("shell-says-hi")),
+            "shell output shown: {assistant:?}"
+        );
+        assert!(
+            assistant.iter().any(|text| text.contains("[exit 0]")),
+            "verdict line present: {assistant:?}"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "shell output journaled like any turn"
+        );
+    }
+
+    /// Failing commands journal output plus the exit code — the
+    /// output is the result, not an error banner.
+    #[test]
+    fn shell_failure_journals_exit_code() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "!echo boom >&2; exit 3");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("[exit 3]")),
+            "exit code journaled: {assistant:?}"
+        );
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("[stderr]") && text.contains("boom")),
+            "stderr labeled and kept: {assistant:?}"
+        );
+    }
+
+    /// Oversize output truncates with a marker instead of flooding
+    /// the journal.
+    #[test]
+    fn shell_output_truncates_at_cap() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.shell_limits.borrow_mut().cap = 64;
+        type_line(&mut session, "!seq 1 100");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("truncated at 64 bytes")),
+            "cap marker present: {assistant:?}"
+        );
+    }
+
+    /// A hung command dies at the timeout with partial output kept.
+    #[test]
+    fn shell_timeout_kills_and_keeps_partial() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(200);
+        type_line(&mut session, "!echo partial-line; sleep 30");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("timed out")),
+            "timeout verdict present: {assistant:?}"
+        );
+        assert!(
+            assistant.iter().any(|text| text.contains("partial-line")),
+            "pre-kill output kept: {assistant:?}"
+        );
+    }
+
+    /// Default policy is Allow: the edit runs, the grant records
+    /// `AllowedByPolicy`, and the view names the authority.
+    #[test]
+    fn allow_runs_and_names_authority() {
+        // `tool/edit` stays Allow by default, so the Allow path is
+        // exercised through it: shell now asks once per session
+        // under the Unit 9 destructive gate.
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("policy.txt");
+        std::fs::write(&file, "alpha\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(
+            &mut session,
+            &format!("/edit {} :: alpha :: allowed-run", file.display()),
+        );
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("allowed-run")),
+            "output shown: {assistant:?}"
+        );
+        let log = session.agent_loop.approval_log();
+        assert_eq!(log.len(), 1, "exactly one audit row: {log:?}");
+        assert!(
+            matches!(
+                log[0].decision,
+                eve_plugin_api::approval::ApprovalDecision::AllowedByPolicy
+            ),
+            "grant authority recorded: {log:?}"
+        );
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("AllowedByPolicy")),
+            "view names the authority"
+        );
+    }
+
+    /// `Deny` dispatches headless: nothing runs, and the refusal
+    /// journals as its own approval-record turn.
+    #[test]
+    fn deny_refuses_without_running() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy deny");
+        type_line(&mut session, "!printf 'must-not-run'");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            !assistant.iter().any(|text| text.contains("must-not-run")),
+            "denied escape never ran: {assistant:?}"
+        );
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("DeniedByPolicy") && text.contains("tool/shell")),
+            "denial journals as an approval record: {assistant:?}"
+        );
+        let log = session.agent_loop.approval_log();
+        assert!(
+            log.iter().any(|record| !record.decision.is_grant()),
+            "gate holds the denial row: {log:?}"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "denial record converged with the journal"
+        );
+    }
+
+    /// `Ask` pauses for the TUI prompt: nothing dispatches until
+    /// `y`/`n`, and the prompt names the tool plus the command.
+    #[test]
+    fn ask_pauses_for_prompt() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(&mut session, "!printf 'ask-run'");
+        let prompt = session.view.permission().expect("prompt shown");
+        assert_eq!(prompt.tool, "tool/shell");
+        assert!(
+            prompt.detail.contains("ask-run"),
+            "prompt carries the command: {prompt:?}"
+        );
+        assert!(
+            session.agent_loop.approval_log().is_empty(),
+            "paused means undispatched: no audit row yet"
+        );
+    }
+
+    /// `n` refuses through the gate: the denial records
+    /// `DeniedByAsk` and journals, and the next escape prompts
+    /// again (refusals never cache).
+    #[test]
+    fn ask_no_records_denial_and_reprompts() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(&mut session, "!printf 'ask-no'");
+        type_line(&mut session, "n");
+        assert!(
+            session.view.permission().is_none(),
+            "prompt settles on answer"
+        );
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("DeniedByAsk")),
+            "ask denial journals: {assistant:?}"
+        );
+        type_line(&mut session, "!printf 'ask-again'");
+        assert!(
+            session.view.permission().is_some(),
+            "refusal caches nothing: second escape re-prompts"
+        );
+    }
+
+    /// `y` approves for the session: the grant records
+    /// `AllowedByAsk`, the output shows, and the next escape skips
+    /// the prompt and records `AllowedBySession`.
+    #[test]
+    fn ask_yes_caches_session_approval() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(&mut session, "!printf 'ask-yes'");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant.iter().any(|text| text.contains("ask-yes")),
+            "approved escape ran: {assistant:?}"
+        );
+        type_line(&mut session, "!printf 'ask-cached'");
+        assert!(
+            session.view.permission().is_none(),
+            "session grant skips the prompt"
+        );
+        let log = session.agent_loop.approval_log();
+        let decisions: Vec<String> = log
+            .iter()
+            .map(|record| format!("{:?}", record.decision))
+            .collect();
+        assert!(
+            decisions.contains(&"AllowedByAsk".to_string()),
+            "first grant asked: {decisions:?}"
+        );
+        assert!(
+            decisions.contains(&"AllowedBySession".to_string()),
+            "second grant cached: {decisions:?}"
+        );
+    }
+
+    /// `Esc` backs out of the prompt: nothing runs, nothing
+    /// journals, no audit row.
+    #[test]
+    fn ask_esc_cancels_cleanly() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(&mut session, "!printf 'ask-cancel'");
+        let mut noop = |_: &ChatView| {};
+        session.handle_key(key(KeyCode::Esc), &mut noop);
+        assert!(session.view.permission().is_none(), "prompt cleared");
+        assert!(
+            session.agent_loop.approval_log().is_empty(),
+            "cancelled means undecided: no audit row"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "cancel journals nothing at all"
+        );
+    }
+
+    /// `/policy` reports the rule; garbage is refused loudly.
+    #[test]
+    fn policy_reports_and_rejects_garbage() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy");
+        // Bare /policy reports the effective shell rule, which the
+        // Unit 9 destructive gate pins to Ask under the Allow default.
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("shell approval: Ask")),
+            "bare /policy reports the shell gate: {:?}",
+            system_lines(&session)
+        );
+        type_line(&mut session, "/policy sometimes");
+        assert!(session.view.banner().is_some(), "garbage refused loudly");
+    }
+
+    /// The flag matrix reads without environment: missing means on,
+    /// explicit booleans apply, anything else fails closed to on
+    /// with a notice.
+    #[test]
+    fn destructive_flag_matrix() {
+        let dir = scratch();
+        let (flag, notice) = ChatSession::destructive_flag_from_file(&dir.join("missing"));
+        assert!(flag, "missing file defaults on");
+        assert!(notice.is_none());
+        let on = dir.join("on");
+        std::fs::write(&on, "policy.destructive_ask = true\n").expect("writes");
+        assert!(ChatSession::destructive_flag_from_file(&on).0);
+        let off = dir.join("off");
+        std::fs::write(&off, "policy.destructive_ask = false\n").expect("writes");
+        assert!(!ChatSession::destructive_flag_from_file(&off).0);
+        let bad = dir.join("bad");
+        std::fs::write(&bad, "policy.destructive_ask = sometimes\n").expect("writes");
+        let (flag, notice) = ChatSession::destructive_flag_from_file(&bad);
+        assert!(flag, "non-boolean fails closed to prompting");
+        assert!(notice.is_some(), "fail-closed says so");
+        let malformed = dir.join("malformed");
+        std::fs::write(&malformed, "no equals here\n").expect("writes");
+        let (flag, notice) = ChatSession::destructive_flag_from_file(&malformed);
+        assert!(flag && notice.is_some(), "malformed fails closed loudly");
+    }
+
+    /// The destructive gate asks once per session for shell under
+    /// the Allow default, caches the grant, and releases fully
+    /// when the flag is off or the default is not Allow.
+    #[test]
+    fn destructive_gate_asks_once_then_caches() {
+        // Pin the config path at a missing file: a developer config
+        // with the flag off must not leak into this gate.
+        let dir = scratch();
+        let previous = std::env::var_os(eve_config::CONFIG_FILE_ENV);
+        std::env::set_var(eve_config::CONFIG_FILE_ENV, dir.join("no-such-config"));
+        let mut session = session(&dir, None);
+        assert!(session.destructive_ask, "gate defaults on");
+        assert_eq!(
+            session.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Ask,
+            "shell pinned under Allow"
+        );
+        assert_eq!(
+            session.agent_loop.approval_rule(EDIT_TOOL),
+            PolicyRule::Allow,
+            "edit stays permissive"
+        );
+        type_line(&mut session, "!echo gated-hi");
+        assert!(
+            session.view.permission().is_some(),
+            "first shell prompts, never runs blind"
+        );
+        type_line(&mut session, "y");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("gated-hi")),
+            "grant runs the command"
+        );
+        type_line(&mut session, "!echo cached-hi");
+        assert!(
+            session.view.permission().is_none(),
+            "session grant caches the gate"
+        );
+        // Explicit `/policy allow` keeps the gate: only the flag
+        // releases it, so relaxing by accident is impossible.
+        type_line(&mut session, "/policy allow");
+        assert_eq!(
+            session.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Ask,
+            "allow keeps the shell pin"
+        );
+        // Deny owns every tool, pin included.
+        type_line(&mut session, "/policy deny");
+        assert_eq!(
+            session.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Deny,
+            "deny means deny"
+        );
+        // Flag off releases shell to the default.
+        session.destructive_ask = false;
+        session.apply_policy_rule(PolicyRule::Allow);
+        assert_eq!(
+            session.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Allow,
+            "flag off restores YOLO shell"
+        );
+        type_line(&mut session, "!echo free-hi");
+        assert!(
+            session.view.permission().is_none(),
+            "no prompt when the flag is off"
+        );
+        match previous {
+            Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
+            None => std::env::remove_var(eve_config::CONFIG_FILE_ENV),
+        }
+    }
+
+    /// Project-trust matrix: `never` drops foreign docs, `always`
+    /// keeps them quietly, undecided keeps them with a hint, and
+    /// `/trust` persists decisions that survive a fresh lookup.
+    #[test]
+    fn project_trust_matrix() {
+        use eve_config::trust::{canonical_key, Trust, TrustStore, TRUST_FILE_ENV};
+        let dir = scratch();
+        let store_path = dir.join("trust-store");
+        let previous = std::env::var_os(TRUST_FILE_ENV);
+        std::env::set_var(TRUST_FILE_ENV, &store_path);
+        let fixture = |name: &str| {
+            let project = dir.join(name);
+            std::fs::create_dir_all(&project).expect("project dirs");
+            std::fs::write(project.join("AGENTS.md"), "foreign words").expect("writes");
+            std::fs::write(project.join("EVE.md"), "native words").expect("writes");
+            project
+        };
+        let project_never = fixture("never");
+        let project_always = fixture("always");
+        let project_open = fixture("open");
+        let mut store = TrustStore::load(&store_path).expect("empty store loads");
+        store.set(canonical_key(&project_never).expect("keys"), Trust::Never);
+        store.set(canonical_key(&project_always).expect("keys"), Trust::Always);
+        store.save(&store_path).expect("store saves");
+
+        // The session root stays clean: fixtures live beside it,
+        // never inside the journal dir.
+        let root = scratch();
+        let mut session = session(&root, None);
+        session.project_dir = project_never.clone();
+        session.apply_project_trust();
+        session.refresh_project_docs();
+        assert_eq!(session.trust, Some(Trust::Never));
+        assert!(
+            session.project_docs.iter().all(|doc| !doc.foreign),
+            "untrusted drops foreign docs"
+        );
+        assert!(
+            session.project_docs.iter().any(|doc| doc.name == "EVE.md"),
+            "native docs survive distrust"
+        );
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("project untrusted")),
+            "distrust says so"
+        );
+
+        session.project_dir = project_always.clone();
+        session.apply_project_trust();
+        session.refresh_project_docs();
+        assert_eq!(session.trust, Some(Trust::Always));
+        assert_eq!(session.project_docs.len(), 2, "trusted keeps all docs");
+        assert!(
+            session.posture_line().contains("project trusted"),
+            "posture reports trust"
+        );
+
+        session.project_dir = project_open.clone();
+        session.apply_project_trust();
+        session.refresh_project_docs();
+        assert_eq!(
+            session.trust, None,
+            "no entry is undecided, never a default"
+        );
+        assert_eq!(
+            session.project_docs.len(),
+            2,
+            "undecided still loads YOLO-style"
+        );
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("trust undecided")),
+            "undecided hints at /trust"
+        );
+        assert!(
+            session.posture_line().contains("not a sandbox"),
+            "posture states the boundary"
+        );
+
+        // `/trust` persists: never drops foreign docs now, forget
+        // restores the undecided load.
+        type_line(&mut session, "/trust never");
+        assert_eq!(session.trust, Some(Trust::Never));
+        assert!(
+            session.project_docs.iter().all(|doc| !doc.foreign),
+            "never applies immediately"
+        );
+        assert_eq!(
+            TrustStore::load(&store_path)
+                .expect("reloads")
+                .decide(&canonical_key(&project_open).expect("keys")),
+            Some(Trust::Never),
+            "decision persists"
+        );
+        type_line(&mut session, "/trust forget");
+        assert_eq!(session.trust, None);
+        assert_eq!(
+            TrustStore::load(&store_path)
+                .expect("reloads")
+                .decide(&canonical_key(&project_open).expect("keys")),
+            None,
+            "forget removes the entry"
+        );
+        assert_eq!(session.project_docs.len(), 2, "forget reloads foreign docs");
+        type_line(&mut session, "/trust bogus");
+        assert!(session.view.banner().is_some(), "garbage refused loudly");
+
+        match previous {
+            Some(value) => std::env::set_var(TRUST_FILE_ENV, value),
+            None => std::env::remove_var(TRUST_FILE_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/edit` applies a unique anchor and journals the unified
+    /// diff as the call output.
+    #[test]
+    fn edit_applies_unique_anchor_and_diffs() {
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("poem.txt");
+        std::fs::write(&file, "line1\nline2\nline3\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(
+            &mut session,
+            &format!("/edit {} :: line2 :: LINE2", file.display()),
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "line1\nLINE2\nline3\n",
+            "anchor replaced exactly once"
+        );
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains("-line2") && text.contains("+LINE2")),
+            "unified diff journaled and shown: {assistant:?}"
+        );
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "edit output converged"
+        );
+    }
+
+    /// Missing and ambiguous anchors refuse before dispatch: loud
+    /// banner, file untouched, nothing journaled.
+    #[test]
+    fn edit_bad_anchors_refuse_before_journal() {
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("dup.txt");
+        std::fs::write(&file, "same\nsame\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(
+            &mut session,
+            &format!("/edit {} :: nope :: x", file.display()),
+        );
+        assert!(session.view.banner().is_some(), "missing anchor refused");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: same :: x", file.display()),
+        );
+        assert!(session.view.banner().is_some(), "ambiguous anchor refused");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "same\nsame\n",
+            "refused edits write nothing"
+        );
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "preview refusals journal nothing"
+        );
+    }
+
+    /// Under Ask the edit prompt shows the diff; `y` applies it and
+    /// the grant records `AllowedByAsk`.
+    #[test]
+    fn edit_ask_prompts_with_diff() {
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("ask.txt");
+        std::fs::write(&file, "before\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: before :: after", file.display()),
+        );
+        let prompt = session.view.permission().expect("diff prompt shown");
+        assert_eq!(prompt.tool, "tool/edit");
+        assert!(
+            prompt.detail.contains("-before") && prompt.detail.contains("+after"),
+            "prompt shows the diff: {prompt:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "before\n",
+            "paused means unapplied"
+        );
+        type_line(&mut session, "y");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "after\n",
+            "approved edit applies"
+        );
+        let log = session.agent_loop.approval_log();
+        assert!(
+            log.iter().any(|record| matches!(
+                record.decision,
+                eve_plugin_api::approval::ApprovalDecision::AllowedByAsk
+            )),
+            "ask grant recorded: {log:?}"
+        );
+    }
+
+    /// Checkpoint/restore: post-checkpoint turns vanish and the
+    /// segments dir is byte-identical to the snapshot.
+    #[test]
+    fn checkpoint_restores_byte_exact_state() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "first turn");
+        type_line(&mut session, "!printf 'checkpoint-me'");
+        type_line(&mut session, "y");
+        // The checkpoint command journals its own user-note first,
+        // so the frozen read happens after it: the checkpoint
+        // stores exactly these bytes.
+        type_line(&mut session, "/checkpoint base");
+        let frozen = snapshot_segments(&dir).expect("snapshot reads");
+        let frozen_bytes: usize = frozen.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert!(frozen_bytes > 0, "snapshot holds journal bytes");
+        type_line(&mut session, "second turn");
+        // The first `y` cached the shell grant for the session.
+        type_line(&mut session, "!printf 'post-checkpoint'");
+        let assistants_before = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .count();
+        type_line(&mut session, "/restore base");
+        let restored = snapshot_segments(&dir).expect("restore reads");
+        assert_eq!(restored, frozen, "segments byte-identical to snapshot");
+        let assistants_after = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .count();
+        assert!(
+            assistants_after < assistants_before,
+            "post-checkpoint turns left the view ({assistants_before} -> {assistants_after})"
+        );
+        // New turns after restore journal cleanly on the old numbering.
+        type_line(&mut session, "third turn");
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "post-restore turns converge"
+        );
+    }
+
+    /// Unknown checkpoint names refuse with the state untouched.
+    #[test]
+    fn restore_unknown_refuses_untouched() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "only turn");
+        type_line(&mut session, "/restore nope");
+        assert!(session.view.banner().is_some(), "unknown name refused");
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "refused restore changed nothing"
+        );
+    }
+
+    /// `/undo` with no user line says so instead of failing.
+    #[test]
+    fn undo_with_empty_view_says_so() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/undo");
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("nothing to undo")),
+            "{systems:?}"
+        );
+    }
+}

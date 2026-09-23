@@ -1,0 +1,97 @@
+# Core domain contracts (EVE-04)
+
+Normative contracts in `crates/eve-core/src`. These are data types and a bounded
+JSON codec, not a journal implementation or a guarantee that an effect occurred.
+No external dependencies, provider-specific types or frontend-library types.
+
+## Identity
+
+`SessionId`, `BranchId`, `CallId`, `PluginId` are distinct private-string newtypes.
+Construction via `new` validates 1–128 bytes, printable ASCII (0x20–0x7e) excluding
+quote and backslash. Equality/order/hash use the exact string; spaces are allowed,
+no normalization or globally unique generation is performed. `as_str`/Display
+expose the value, not a JSON token. Session IDs scope journals; branches are within
+a session; calls name invocations; plugin IDs name registered instances. The host
+must enforce uniqueness and referential integrity. These IDs are NOT safe paths.
+
+## Sequence and ancestry
+
+`Sequence` is a nonzero u64, globally ordered **within a session across branches**.
+This agrees with `(session, sequence)` replay deduplication in the architecture.
+`FIRST=1`; `new(0)` rejects the reserved sentinel; `next()` returns an explicit
+`Exhausted` error at u64::MAX rather than repeating a sequence. The journal writer,
+not the newtype, enforces dense allocation and durable high-water advancement.
+`parent` optionally references an earlier sequence in the same session to record
+branch ancestry. Decoder rejects parent >= sequence and zero parent. Root has no
+parent. Existence of parent and branch ancestry are future journal checks.
+
+## Version policy
+
+`SchemaVersion` is a pair of u16 values displayed as `major.minor`; V0 is `0.1`.
+`accepts` requires **exact equality**. Newer/older minor or major revisions require
+an explicit compatible reader/migration; unknown versions never silently replay
+incomplete state. Parsing requires canonical unsigned decimal components (no plus
+signs, leading zeros, empty components, or overflow). Versions are distinct from
+plugin protocol handshake versions. Optional unknown metadata under the SAME
+schema can be skipped; changing semantics requires a schema revision.
+
+## EventEnvelope
+
+| Field | Representation | Meaning |
+|---|---|---|
+| branch | required validated string | Branch scope |
+| call | optional string or null | Invocation correlation, when applicable |
+| kind | required string tag | message / call_admitted / call_settled / custom |
+| parent | optional positive integer | Earlier session sequence, omitted for root |
+| payload | required padded standard base64 | Opaque original bytes |
+| plugin | optional string or null | Plugin provenance |
+| schema | required version string | Exact supported schema |
+| sequence | required positive u64 integer | Session-wide ordering |
+| session | required validated string | Owning session |
+
+Encoder emits compact JSON in alphabetical field order and omits absent optionals.
+Equal values produce identical bytes; payload round-trips all byte values, with
+canonical padding/pad bits checked. Decoder accepts internal/leading JSON whitespace
+but no trailing bytes (including whitespace), rejects duplicate known members,
+unknown kinds, missing required fields, malformed numbers, raw string controls,
+and invalid IDs. Unknown metadata is discarded, not preserved on re-encoding.
+Original journal record bytes therefore must be retained by persistence; do not
+claim decode/re-encode preserves arbitrary extension metadata.
+
+The decoder checks input <=1,048,576 bytes before parsing/allocation and rejects
+unknown-value nesting at depth 32. Unknown numbers accept JSON fractions/exponents
+without numeric conversion. String escapes use the BMP subset (surrogate-pair
+escapes are rejected); identifiers still require ASCII. Decode failures are typed
+`DecodeError` values (UTF-8, missing/invalid field, compatibility, record boundary).
+This is a bounded envelope codec, not a general-purpose JSON parser.
+
+The public envelope is a construction DTO. Encoding is a pure infallible formatter,
+not an admission validator: constructed future schemas, oversized payloads or bad
+parent relationships can encode but fail decode. Call/kind/plugin relationships and
+payload semantics are checked by future event-specific reducers; no successful
+decode or outcome tag proves admission, external effect, or durable acknowledgement.
+
+## Structured errors and outcomes
+
+`ErrorCategory` has stable tags: invalid_input, capacity_exceeded, storage_failure,
+timeout, cancelled, version_mismatch, policy_refused, internal. Unknown category or
+outcome tags return None, never an implicit Internal value. `CoreError` has private
+fields with read-only accessors: category, code (1–64 lowercase ASCII letters,
+digits or underscore), detail (0–1024 UTF-8 bytes). Invalid construction returns
+InvalidInput regardless of the attempted category. Core defines the refinement
+`storage_quota_exceeded` for capacity exhaustion. Display text is not policy input.
+
+`Outcome` tags: succeeded, failed, cancelled, outcome_unknown. Failed/cancelled
+operations may have partial effects and do not imply retry safety. OutcomeUnknown
+means crash/kill/lost-ack ambiguity and must never trigger automatic effect replay.
+The journal, not these enum values, establishes durability.
+
+## Verification
+
+`timeout --kill-after=5s 660s bash scripts/verify.sh` covers the shared gates.
+Core unit tests and `crates/eve-core/tests/contracts.rs` exercise canonical bytes,
+version rejection, invalid IDs, sequence exhaustion, ancestry, all byte values,
+padding, bounded input/nesting, unknown numeric metadata and error-field limits.
+The original content-only review at `reviews/eve04-contracts-review.md` predates
+post-review corrections (per-session sequence, exact versions, bounded parsing,
+parent field, private error fields). It is not a final-state review verdict.

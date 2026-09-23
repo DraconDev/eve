@@ -1,0 +1,20 @@
+[package]
+name = "eve-hooks"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Agent-policy interposition hooks: ordered pre/post tool and turn-boundary steering over supervised subprocesses"
+
+[lints]
+workspace = true
+
+[dependencies]
+eve-core = { path = "../eve-core" }
+eve-loop = { path = "../eve-loop" }
+eve-supervise = { path = "../eve-supervise" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-tasks = { path = "../eve-tasks" }
+
+[dev-dependencies]
+eve-core = { path = "../eve-core" }
+eve-frontend = { path = "../eve-frontend" }

@@ -1,0 +1,69 @@
+//! `eve-git` subprocess entry: one absolute git-binary argv,
+//! then the production handshake plus `git/*` dispatch on stdio.
+//! Fatal protocol errors exit; call errors are correlated
+//! `RpcError` replies and the child stays alive.
+use eve_plugin_api::{decode_frame, encode_frame, Frame, PluginProtocol};
+use std::io::{BufRead, Read, Write};
+use std::path::PathBuf;
+
+const MAX_LINE: u64 = 1_048_576;
+
+fn read_line(input: &mut impl BufRead, what: &str) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = input
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut line)
+        .expect(what);
+    if read == 0 {
+        return None;
+    }
+    if line.last() != Some(&b'\n') {
+        std::process::exit(64);
+    }
+    Some(line)
+}
+
+fn write_frame(out: &mut impl Write, frame: &Frame) {
+    let line = encode_frame(frame).expect("eve-git builds valid frames");
+    out.write_all(line.as_bytes())
+        .expect("eve-git writes frame");
+    out.flush().expect("eve-git flushes frame");
+}
+
+fn main() {
+    let git = std::env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("usage: eve-git <absolute-git-binary>");
+        std::process::exit(2);
+    });
+    let git = PathBuf::from(&git);
+    if !git.is_absolute() {
+        eprintln!("eve-git binary must be absolute");
+        std::process::exit(2);
+    }
+    let input = std::io::stdin();
+    let mut input = input.lock();
+    let output = std::io::stdout();
+    let mut out = output.lock();
+    let mut protocol = PluginProtocol::default();
+    let line = read_line(&mut input, "eve-git reads handshake").expect("handshake line");
+    let frame = decode_frame(&line).unwrap_or_else(|_| std::process::exit(64));
+    let reply = protocol
+        .receive(&frame, &[], |_, _| Ok(Vec::new()))
+        .unwrap_or_else(|_| std::process::exit(64))
+        .expect("handshake replies");
+    write_frame(&mut out, &reply);
+    loop {
+        let Some(line) = read_line(&mut input, "eve-git reads call") else {
+            std::process::exit(0);
+        };
+        let frame = decode_frame(&line).unwrap_or_else(|_| std::process::exit(64));
+        let reply = protocol
+            .receive(&frame, &eve_git::METHODS, |method, params| {
+                eve_git::dispatch(&git, method, params)
+            })
+            .unwrap_or_else(|_| std::process::exit(64));
+        if let Some(reply) = reply {
+            write_frame(&mut out, &reply);
+        }
+    }
+}

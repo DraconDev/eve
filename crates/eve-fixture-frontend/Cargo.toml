@@ -1,0 +1,17 @@
+[package]
+name = "eve-fixture-frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+eve-frontend = { path = "../eve-frontend" }
+eve-plugin-api = { path = "../eve-plugin-api" }
+eve-supervise = { path = "../eve-supervise" }
+
+[dev-dependencies]
+eve-core = { path = "../eve-core" }
+
+[lints]
+workspace = true

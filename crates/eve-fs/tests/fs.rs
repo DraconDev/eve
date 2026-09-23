@@ -1,0 +1,492 @@
+//! `eve-fs` against temporary workspaces through the supervised
+//! subprocess path: exact edits, stale/ambiguous conflicts, denial
+//! before dispatch, limits, and failures. No sleeps: every wait is a
+//! supervisor-side deadline.
+
+use eve_core::ids::PluginId;
+use eve_fs::{descriptors, manifest, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, METHODS};
+use eve_plugin_api::approval::{ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog};
+use eve_plugin_api::registry::{Activator, Disposable, Registry};
+use eve_supervise::{SuperviseConfig, Supervisor};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eve-fs"))
+}
+
+fn plugin() -> PluginId {
+    PluginId::new("p-fs").unwrap()
+}
+
+fn config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_secs(1),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::ZERO,
+        restart_max: Duration::ZERO,
+    }
+}
+
+fn workspace(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve-fs-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn spawn(root: &Path) -> Supervisor {
+    let mut supervised = Supervisor::new(config());
+    supervised
+        .spawn(plugin(), &bin(), &[root.display().to_string()])
+        .expect("eve-fs spawns");
+    supervised
+}
+
+fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u8>, i32> {
+    supervised
+        .call(&plugin(), method, params.as_bytes(), Duration::from_secs(5))
+        .expect("transport works")
+        .map_err(|failure| failure.code)
+}
+
+fn read_file(root: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(root.join(name)).expect("fixture reads back")
+}
+
+#[test]
+fn write_edit_read_roundtrip_is_exact() {
+    let root = workspace("roundtrip");
+    let mut supervised = spawn(&root);
+    let path = root.join("note.txt").display().to_string();
+    let receipt = call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "alpha\nbeta\ngamma\n"}}"#),
+    )
+    .expect("write works");
+    assert_eq!(receipt, b"wrote 17 bytes");
+    let out = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "beta", "replacement": "BETA"}}"#),
+    )
+    .expect("edit works");
+    assert_eq!(out, b"replaced 1 occurrence");
+    assert_eq!(read_file(&root, "note.txt"), b"alpha\nBETA\ngamma\n");
+    let out = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{path}", "offset": 6, "limit": 4}}"#),
+    )
+    .expect("read works");
+    assert_eq!(out, b"BETA");
+    let out = call(
+        &mut supervised,
+        "fs/list",
+        &format!(r#"{{"path": "{}"}}"#, root.display()),
+    )
+    .expect("list works");
+    assert_eq!(out, b"note.txt");
+}
+
+#[test]
+fn stale_and_ambiguous_edits_conflict_without_writing() {
+    let root = workspace("conflict");
+    let mut supervised = spawn(&root);
+    let path = root.join("f.txt").display().to_string();
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "one two one"}}"#),
+    )
+    .expect("write works");
+    // Changed underneath: expected text gone.
+    let code = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "three", "replacement": "3"}}"#),
+    )
+    .expect_err("stale edit conflicts");
+    assert_eq!(code, -32012);
+    // Present twice: ambiguous.
+    let code = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "one", "replacement": "1"}}"#),
+    )
+    .expect_err("ambiguous edit conflicts");
+    assert_eq!(code, -32012);
+    assert_eq!(read_file(&root, "f.txt"), b"one two one");
+}
+
+#[test]
+fn escapes_and_relative_paths_are_refused() {
+    let root = workspace("escape");
+    let outside = workspace("escape-out");
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    // Symlink inside the root pointing outside.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+    let mut supervised = spawn(&root);
+    let evil = outside.join("secret.txt").display().to_string();
+    // Absolute outside path: refused even though it exists.
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{evil}"}}"#),
+    )
+    .expect_err("outside absolute refused");
+    assert_eq!(code, -32011);
+    // Relative path: refused.
+    let code =
+        call(&mut supervised, "fs/read", r#"{"path": "note.txt"}"#).expect_err("relative refused");
+    assert_eq!(code, -32011);
+    // Parent traversal that escapes: refused.
+    let traversal = format!(
+        "{}/../{}/secret.txt",
+        root.display(),
+        outside.file_name().unwrap().display()
+    );
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{traversal}"}}"#),
+    )
+    .expect_err("traversal refused");
+    assert_eq!(code, -32011);
+    #[cfg(unix)]
+    {
+        let link = root.join("link.txt").display().to_string();
+        let code = call(
+            &mut supervised,
+            "fs/read",
+            &format!(r#"{{"path": "{link}"}}"#),
+        )
+        .expect_err("symlink escape refused");
+        assert_eq!(code, -32011);
+    }
+}
+
+#[test]
+fn denied_write_never_reaches_the_plugin() {
+    let root = workspace("deny");
+    std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+    // Host-side policy denies fs/write before any dispatch.
+    #[derive(Debug)]
+    struct NullHandle;
+    impl Disposable for NullHandle {
+        fn describe(&self) -> String {
+            "null".to_string()
+        }
+        fn dispose(self: Box<Self>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let staged_manifest = manifest();
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(staged_manifest.id, staged_manifest.contributions)
+        .expect("shapes are valid");
+    let activators: Vec<Activator> = (0..4)
+        .map(|_| {
+            let maker: Activator =
+                Box::new(move || Ok(Box::new(NullHandle) as Box<dyn Disposable>));
+            maker
+        })
+        .collect();
+    registry.activate(staged, activators).expect("commits");
+    let catalog =
+        ToolCatalog::build(&registry, descriptors()).expect("catalog builds from descriptors");
+    // All four served methods have catalog entries.
+    for method in METHODS {
+        assert!(catalog.get(method).is_some(), "{method} is approved-shape");
+    }
+    let policy =
+        ApprovalPolicy::new(PolicyRule::Allow).with_rule("fs/write".to_string(), PolicyRule::Deny);
+    let mut gate = ApprovalGate::new(catalog, policy);
+    let path = root.join("keep.txt").display().to_string();
+    let args = format!(r#"{{"path": "{path}", "content": "changed"}}"#);
+    let error = gate.check("fs/write", args.as_bytes()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            eve_plugin_api::approval::ApprovalError::Denied { .. }
+        ),
+        "write denies, got {error:?}"
+    );
+    assert_eq!(read_file(&root, "keep.txt"), b"keep");
+}
+
+#[test]
+fn limits_and_failures_map_to_taxonomy() {
+    let root = workspace("limits");
+    let mut supervised = spawn(&root);
+    let path = root.join("big.txt").display().to_string();
+    // Read limit over the cap.
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{path}", "limit": {}}}"#, MAX_READ_BYTES + 1),
+    )
+    .expect_err("over-cap read refused");
+    assert_eq!(code, -32013);
+    // Write content over the cap.
+    let big = "x".repeat(MAX_WRITE_BYTES + 1);
+    let code = call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "{big}"}}"#),
+    )
+    .expect_err("over-cap write refused");
+    assert_eq!(code, -32013);
+    assert!(
+        !root.join("big.txt").exists(),
+        "refused write creates nothing"
+    );
+    // Missing file.
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{path}"}}"#),
+    )
+    .expect_err("missing read fails");
+    assert_eq!(code, -32010);
+    // Missing parent on write.
+    let nested = root.join("nope").join("f.txt").display().to_string();
+    let code = call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{nested}", "content": "x"}}"#),
+    )
+    .expect_err("missing parent fails");
+    assert_eq!(code, -32010);
+    // Offset past end.
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "abc"}}"#),
+    )
+    .expect("small write works");
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{path}", "offset": 4}}"#),
+    )
+    .expect_err("offset past end fails");
+    assert_eq!(code, -32013);
+    // Directory listed as file and vice versa.
+    let code = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{}"}}"#, root.display()),
+    )
+    .expect_err("dir-as-file fails");
+    assert_eq!(code, -32014);
+    let code = call(
+        &mut supervised,
+        "fs/list",
+        &format!(r#"{{"path": "{path}"}}"#),
+    )
+    .expect_err("file-as-dir fails");
+    assert_eq!(code, -32014);
+    // Malformed params and unknown method.
+    let code = call(&mut supervised, "fs/read", r#"{"path": 7}"#).expect_err("bad params fail");
+    assert_eq!(code, -32602);
+    let code = call(
+        &mut supervised,
+        "fs/rm",
+        &format!(r#"{{"path": "{path}"}}"#),
+    )
+    .expect_err("unknown method fails");
+    assert_eq!(code, -32601);
+}
+
+#[test]
+fn list_overflow_stops_at_the_cap() {
+    let root = workspace("listcap");
+    for n in 0..=MAX_LIST_ENTRIES {
+        std::fs::write(root.join(format!("f{n:05}")), b"x").unwrap();
+    }
+    let mut supervised = spawn(&root);
+    let code = call(
+        &mut supervised,
+        "fs/list",
+        &format!(r#"{{"path": "{}"}}"#, root.display()),
+    )
+    .expect_err("over-cap list refused");
+    assert_eq!(code, -32013);
+}
+
+/// The shared conformance suite runs the production binary:
+/// protocol + clean shutdown + one read roundtrip. Semantic
+/// edge cases stay in the tests above; the suite pins the
+/// common contract so drift fails here first.
+#[test]
+fn shared_conformance_suite() {
+    use eve_conformance::{PluginTarget, Suite, ToolCase, ToolExpect};
+    let root = workspace("conform");
+    std::fs::write(root.join("note.txt"), b"alpha\n").unwrap();
+    let target = PluginTarget::new(bin(), vec![root.display().to_string()]);
+    let params = format!(r#"{{"path": "{}"}}"#, root.join("note.txt").display());
+    let report = Suite::new(Default::default())
+        .protocol()
+        .lifecycle()
+        .tools(vec![ToolCase {
+            method: "fs/read".to_string(),
+            params_json: params,
+            expect: ToolExpect::OkEquals(b"alpha\n".to_vec()),
+        }])
+        .run(&target);
+    assert_eq!(report.failed(), 0, "{}", report.render(&target));
+}
+
+/// Planted temp siblings never hijack a write: `create_new` turns
+/// every collision into a retry, so sentinels stay intact and the
+/// call either lands exactly or refuses cleanly with no temp left.
+#[cfg(unix)]
+#[test]
+fn planted_temp_symlinks_never_hijack_writes() {
+    use std::os::unix::fs::symlink;
+    let root = workspace("hijack");
+    let pid = std::process::id();
+    let mut sentinels = Vec::new();
+    for k in 0..110 {
+        let sentinel = root.join(format!("sentinel-{k}"));
+        std::fs::write(&sentinel, format!("untouched-{k}")).unwrap();
+        symlink(&sentinel, root.join(format!(".eve-fs-{pid}-{k}.tmp"))).unwrap();
+        sentinels.push(sentinel);
+    }
+    let mut supervised = spawn(&root);
+    let target = root.join("file.txt").display().to_string();
+    let outcome = call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{target}", "content": "landed"}}"#),
+    );
+    for (k, sentinel) in sentinels.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(sentinel).unwrap(),
+            format!("untouched-{k}").into_bytes(),
+            "sentinel {k} never received the write"
+        );
+    }
+    match outcome {
+        Ok(_) => assert_eq!(
+            std::fs::read(root.join("file.txt")).unwrap(),
+            b"landed",
+            "winning attempt lands exactly"
+        ),
+        Err(_) => assert!(
+            !root.join("file.txt").exists(),
+            "refused write leaves no target"
+        ),
+    }
+    // Leftover scan excludes exactly the planted symlinks: any
+    // other temp file is a real leftover from the write itself.
+    let planted: std::collections::HashSet<String> =
+        (0..110).map(|k| format!(".eve-fs-{pid}-{k}.tmp")).collect();
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| {
+            let name = name.to_string_lossy();
+            name.ends_with(".tmp") && !planted.contains(name.as_ref())
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "no temp left: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Concurrent writers never interleave: rename atomicity means the
+/// final bytes equal exactly one full payload, never a mixture.
+#[test]
+fn concurrent_writes_land_whole() {
+    let root = workspace("racer");
+    let target = root.join("shared.txt").display().to_string();
+    let handles: Vec<_> = (0..16)
+        .map(|n| {
+            let root = root.clone();
+            let target = target.clone();
+            std::thread::spawn(move || {
+                let mut supervised = spawn(&root);
+                let payload = format!("payload-{n:02}-{}", "x".repeat(1000));
+                call(
+                    &mut supervised,
+                    "fs/write",
+                    &format!(r#"{{"path": "{target}", "content": "{payload}"}}"#),
+                )
+                .expect("write lands");
+                payload
+            })
+        })
+        .collect();
+    let mut payloads = Vec::new();
+    for handle in handles {
+        payloads.push(handle.join().expect("writer joins"));
+    }
+    let final_bytes = std::fs::read(root.join("shared.txt")).unwrap();
+    assert!(
+        payloads.iter().any(|p| p.as_bytes() == final_bytes),
+        "final bytes are one whole payload, never mixed"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+        .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "no temp left: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Reads window quadratically-large files: seek plus take returns
+/// the exact window without loading the file.
+#[test]
+fn read_windows_large_files() {
+    let root = workspace("window");
+    let body: Vec<u8> = (0..262_144u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(root.join("big.bin"), &body).unwrap();
+    let mut supervised = spawn(&root);
+    let path = root.join("big.bin").display().to_string();
+    let window = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{path}", "offset": 200000, "limit": 100}}"#),
+    )
+    .expect("window reads");
+    assert_eq!(window, body[200000..200100], "exact window bytes");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Edits refuse inputs over the output cap without scanning them:
+/// the file is untouched and the refusal names the bound.
+#[test]
+fn edit_refuses_oversize_inputs() {
+    let root = workspace("editcap");
+    let mut body = vec![b'y'; MAX_WRITE_BYTES + 1];
+    body[100..107].copy_from_slice(b"needle!");
+    std::fs::write(root.join("huge.txt"), &body).unwrap();
+    let mut supervised = spawn(&root);
+    let path = root.join("huge.txt").display().to_string();
+    let code = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "needle!", "replacement": "x"}}"#),
+    )
+    .expect_err("oversize input refused");
+    assert_eq!(code, -32013, "too-large refusal");
+    assert_eq!(
+        std::fs::read(root.join("huge.txt")).unwrap(),
+        body,
+        "refused edit writes nothing"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

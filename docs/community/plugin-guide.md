@@ -1,0 +1,268 @@
+# Eve community plugin guide (EVE-48)
+
+How to write, install, debug, and report on Eve subprocess plugins —
+using only implemented contracts. Every constant, frame, error code,
+and command below is asserted by the `eve-community` doc-accuracy
+gate; if the code changes, the gate fails until this guide follows.
+
+> **No certification.** A passing conformance run means the binary
+> honours the wire on the exercised checks. It is not a security
+> audit, not a sandbox proof, and not an endorsement. There is no
+> hosted registry and no awarded badge; the catalog in
+> `catalog-format.md` is a local file you curate yourself.
+
+## 0. Quickstart (zero to passing)
+
+The whole loop uses three commands. From the Eve repo:
+
+```sh
+eve plugin new echo-tool ./echo-tool  # scaffold manifest + skeleton + test
+cd ./echo-tool
+eve plugin dev                        # offline build + protocol/lifecycle checks
+eve plugin trace ./target/debug/echo-tool frames.json  # replay raw frames; prints C>P / P>C transcript
+```
+
+The starters in `templates/plugin-{rust,typescript,python}/`
+pass the shared nine-check suite before you change a line (see
+§6.4), each on a vendored SDK module that hides framing,
+handshake, caps, and errors — you register tools, never bytes.
+Install when it passes:
+
+```sh
+eve plugin add ./echo-tool --name echo-tool  # checksum + atomic rollback
+eve plugin list                              # lifecycle state
+```
+
+`dev --watch` re-runs on source change; `update`/`remove`/
+`enable`/`disable` manage the store. No registry, no upload, no
+network at any step.
+
+## 1. Trust classes
+
+Four separate layers. Confusing them is the most common mistake.
+
+| # | Layer | What it decides | Where it lives |
+|---|-------|-----------------|----------------|
+| 1 | Execution class | Containment of the plugin process | Subprocess (v0) vs in-process (first-party only) vs WASM (future) |
+| 2 | Capability grants | Which tool/provider/hook names exist | Registry contributions + approval catalog |
+| 3 | Runtime policy | What happens at call time | Allow / Ask / Deny per tool, session allowlists, hook interposition |
+| 4 | Install trust | Whether this copy may run at all | Checksums, pinned sources, build approval, enabled flag, config allowlist |
+
+**A subprocess plugin runs with your ambient authority.** It inherits
+environment, files, network, and user id. Checksums prove the copy
+matches its source; they do not make it safe. Install trust (layer 4)
+is never runtime authorization (layers 2–3): an installed, enabled,
+config-allowed plugin can still be denied at every call by policy.
+
+Effective availability is the conjunction:
+
+```text
+runnable = installed + enabled + config-allowed + policy-allows(call)
+```
+
+## 2. Install permissions
+
+`eve-install` owns `<plugins_dir>/` (see
+`docs/design/plugin-install-v0.md`). Sources are explicit only:
+
+- `local-path`: an absolute existing source directory.
+- `git`: a remote plus an exact commit hash (40-hex SHA-1 or 64-hex
+  SHA-256). Branches and tags are never accepted.
+
+The source carries `eve-plugin.json`:
+
+```json
+{
+  "name": "echo-tool",
+  "version": "0.1.0",
+  "entry": "bin/echo-tool",
+  "files": [{"path": "bin/echo-tool", "sha256": "<64 lowercase hex>"}]
+}
+```
+
+Rules the installer enforces (and the catalog validator re-states):
+
+- `name` follows the identifier rules: non-empty printable ASCII
+  except `"` and `\`, at most 128 bytes.
+- `entry` and every `files[].path` are relative `Component::Normal`
+  segments only: no `..`, no absolute paths; `entry` must be listed
+  in `files`.
+- Every staged file is re-hashed against the manifest; any mismatch
+  aborts with `ChecksumMismatch` naming the path.
+- Limits: single file 8 MiB, at most 1024 files, manifest 64 KiB,
+  path 1024 bytes.
+
+Build scripts run **only** after explicit `approve_build(name)`
+(this mirrors the `approvedBuilds` posture: declaration is not
+permission). Files named `postinstall`, hooks, or dot-scripts are
+inert data — copied and hashed, never executed. Enabling a plugin
+with an unapproved build script fails with `BuildPending`; a script
+changed after approval voids it (`BuildDenied`, re-approval needed).
+
+Enable/disable/remove are idempotent and atomic (temp + rename +
+fsync). Removing an enabled plugin disables it first. A second
+`Installer` on the same directory fails fast with `Locked{holder}`.
+
+## 3. Lifecycle and errors
+
+### Wire
+
+One UTF-8 JSON object per LF-terminated line
+(`MAX_FRAME_BYTES = 1048576` including LF). Canonical encoding:
+alphabetical members, no whitespace, padded base64, one LF.
+Protocol string: `"0.1.0"` (v1 `"1.0.0"` accepts the same framing;
+see section 5).
+
+Handshake (host sends first, plugin echoes id and version exactly
+once; a second opening or a version mismatch closes the connection):
+
+```json
+{"id":"h1","jsonrpc":"2.0","method":"eve/handshake","params":{"protocol":"0.1.0"}}
+{"id":"h1","jsonrpc":"2.0","result":{"protocol":"0.1.0"}}
+```
+
+Tool call and success (params and results are opaque bytes inside
+`data`; here the params bytes are `{"msg":"hi"}`):
+
+```json
+{"id":"c-1","jsonrpc":"2.0","method":"tool/echo","params":{"data":"eyJtc2ciOiJoaSJ9"}}
+{"id":"c-1","jsonrpc":"2.0","result":{"data":"eyJtc2ciOiJoaSJ9"}}
+```
+
+Unknown method with an id answers a correlated error and the child
+stays alive; notifications (no id) are never answered:
+
+```json
+{"error":{"code":-32601,"message":"unknown_method"},"id":"c-1","jsonrpc":"2.0"}
+```
+
+### Error taxonomy (exact codes)
+
+| Code | Name | Meaning |
+|------|------|---------|
+| -32601 | `unknown_method` | Valid call, unsupported method. Ordinary; child stays alive. |
+| -32002 | `call_output_limit` | Success bytes exceeded 65536; never truncated, child reaped. |
+| -32603 | `invalid_handler_output` | Handler returned an unusable marker; original id kept. |
+| -32602 | provider `missing now_ms` (fixture convention) | Poll without its clock field; resend correctly. |
+
+Transport failures (`HandshakeTimeout`, `ExitedDuringCall`,
+`CallTimeout`, `MalformedOutput`, …) kill, reap, and unregister
+the child; the host settles open calls instead of waiting. Every
+supervision error leads with the plugin id and carries the bounded
+stderr tail for diagnosis.
+
+### Shutdown
+
+Cooperative plugins exit 0 on stdin EOF (`clean-eof`). Anything
+still parked after `shutdown_grace` (500 ms in the conformance
+runner) is killed and reaped (`kill-after-grace`).
+
+## 4. Bounded output
+
+Three independent caps, three different owners:
+
+- Wire frame: 1,048,576 bytes including LF (codec; oversize frames
+  are rejected before parsing and poison the connection).
+- Per-call success payload: 65,536 decoded bytes (plugin must
+  refuse with -32002 rather than truncate; host re-checks with
+  `CallOutputBudget` and kills on breach).
+- Stderr: last-N-bytes ring (4096 in the conformance runner);
+  diagnostics only, never call output.
+
+Admission and quota caps (`eve-core` segments) sit below all of
+this: a refused call journals nothing and never dispatches.
+
+## 5. Version migration (v0 → v1)
+
+v1 is the v0 formats declared stable — same shapes, explicit
+labels. Full matrix: `docs/design/compat-matrix-v0.md`.
+
+- Plugin wire: speak `"0.1.0"` indefinitely; `"1.0.0"` means the
+  same framing. Anything else is `VersionMismatch`, terminal.
+- Manifests without `manifest_version` remain valid v0 manifests;
+  authors may add `"manifest_version": 1`. Any other value is
+  refused explicitly.
+- A future breaking wire change would introduce `"2.0.0"` and
+  refuse older versions loudly — never silently downgrade.
+
+## 6. Debugging
+
+1. **Run the shared suite first.** From the Eve repo:
+   `cargo build -p eve-conformance --offline`, then
+   `eve-conformance --protocol --lifecycle
+   --tool tool/echo --params '{"msg":"hi"}'
+   --expect-ok '{"msg":"hi"}'
+   --tool tool/nope --params '{}' --expect-err '-32601:unknown_method'
+   --cancel tool/wait --params '{}' --code -32000
+   --output-limit tool/echo --params "$BIG"
+   --provider 2:finish
+   -- /abs/binary [args...]`
+   (`$BIG` is a ~70 KiB `{"msg":"xxx…"}` payload; `--stubborn`
+   is not passed — it only fits a binary that ignores EOF.)
+   Expect `9 passed, 0 failed`; each failure names the check, the
+   expected vs observed fact, and the fix hint.
+2. **Read stderr.** Supervision errors carry the bounded tail;
+   `stderr_tail` shows the last bytes the child wrote.
+3. **Bisect with the broken fixtures.** `fixture-broken` modes
+   (`bad-version`, `garbage`, `hang-handshake`, `exit-early`,
+   `exit-on-call`, `hang-call`, `oversize`, `wrong-id`,
+   `error-always`) each fail exactly their catalogued checks —
+   compare your failure signature against theirs.
+4. **Start from a starter.** `templates/plugin-{rust,typescript,
+   python}/` each pass the same nine checks from a clean directory:
+   a vendored SDK module (`sdk.rs`, `eve_sdk.mjs`, `eve_sdk.py`)
+owns the wire and the plugin file registers `tool/echo`,
+   `tool/wait`, and the provider walk on top; diff your framing
+   against the SDK in your language.
+
+## 7. Reporting conformance failures
+
+File plugin issues against the plugin repository (there is no
+central tracker and no registry operator). Include all of:
+
+- The failing check line verbatim (`check '<name>': expected
+  <E>, observed <O> (hint: <H>)`).
+- The wire fragment (ids, codes, versions) and the exact command
+  (absolute binary path plus args).
+- Toolchain versions (Rust / Node.js / Python) and OS.
+- The deadline that fired, if any (`handshake_ms`, `call_ms`,
+  `grace_ms` when non-default).
+- Whether the starter template in the same language passes in
+  the same environment (isolates your bug from a host bug).
+
+## 8. Local CI instructions (no badge claimed)
+
+Run the same gates the workspace uses — locally, no remote
+required:
+
+```sh
+bash scripts/verify.sh        # fmt, check, clippy, test, msrv
+bash scripts/test-gates.sh    # negative gate fixtures (standalone)
+```
+
+`templates/*/test.sh` takes the absolute `eve-conformance`
+binary path and reproduces the author-side suite offline.
+Configuring a CI badge is out of scope for this guide: no
+external service has awarded one, and none is implied.
+
+## 9. Authoring tiers and the default loadout
+
+One manifest shape, four tiers — sandboxing is a trust decision
+orthogonal to the tier:
+
+| Tier | What you write | Command |
+|------|----------------|---------|
+| Skill | `SKILL.md` + scripts, minutes | `eve skills list/install/run` |
+| Script plugin | Manifest-declared tools + one script per tool | `eve plugin new/dev/add` |
+| Cargo plugin | Rust crate compiling to a v0-speaking binary (`[package.metadata.eve]`) | `eve plugin package`, `add --cargo/--bundle` |
+| WASM | Sandboxed component (fuel/memory/allowlist caps) | Same ABI, capability-gated |
+
+`eve plugin loadout` prints the first-party bundle (core, fs,
+bash, git, provider, skills, TUI) with pinned versions: proof
+that built-ins stay behind the same v0 ABI you use — nothing is
+reserved. Your tools run under the host's policy seam (§1 layer
+3): Allow/Ask/Deny per tool, with headless callers denying Ask
+instead of prompting. The host safety posture (YOLO default, the
+shell gate, project trust, container boundary) is stated in
+`docs/design/safety-yolo-v0.md`; your plugin inherits the user's
+ambient authority, so say what your tools do plainly.

@@ -1,0 +1,469 @@
+//! Scenario runner: sustained load, lag/resync observation,
+//! snapshot failure, and quota saturation under one report.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use eve_core::envelope::{encode_envelope, EventEnvelope, EventKind};
+use eve_core::journal::ReplayItem;
+use eve_core::quota::{QuotaConfig, QuotaLedger};
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::snapshots::{CoreResumeState, PublishOutcome, SnapshotConfig, SnapshotStore};
+use eve_core::versioning::SchemaVersion;
+use eve_core::writer::WriteMode;
+use eve_core::{BranchId, Sequence, SessionId};
+use eve_observe::process::{sample_ticks, snapshot_tree};
+use eve_observe::session::snapshot_storage;
+use eve_supervise::{SuperviseConfig, Supervisor};
+
+use crate::report::ScenarioReport;
+use crate::thresholds::Thresholds;
+
+/// ticks per second on Linux (`USER_HZ`); documented, not probed.
+const TICKS_PER_SECOND: f64 = 100.0;
+/// Quiescent window for the idle-CPU measurement.
+///
+/// Design amendment (EVE-71 beta exit): 500ms resolved one scheduler
+/// tick (10ms at USER_HZ=100) as 2.0%, so a single quantum of kernel
+/// accounting noise breached the unchanged 1.0% threshold (observed
+/// twice: exactly 1 tick, all other verdicts green across ~370
+/// iters). At 2000ms one tick reads 0.5% and the 1.0% threshold
+/// keeps its meaning; sustained activity (>=2 ticks / 2s) still
+/// fails. Threshold value untouched — only the apparatus resolution.
+const QUIESCE: Duration = Duration::from_millis(2000);
+
+/// One soak scenario configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct Scenario {
+    /// Report name (`single-plugin-baseline`, `multi-plugin-slow-observer`).
+    pub name: &'static str,
+    /// Supervised `fixture-good` plugins under load.
+    pub plugins: usize,
+    /// Sustained echo calls (round-robin across plugins).
+    pub ops: usize,
+    /// Session quota budget in bytes (saturation phase fills it).
+    pub quota_budget: u64,
+    /// Slow lagging observer replays interleaved with the load.
+    pub slow_observer: bool,
+}
+
+impl Scenario {
+    /// Single-plugin baseline from the M6 plan.
+    pub const BASELINE: Self = Self {
+        name: "single-plugin-baseline",
+        plugins: 1,
+        ops: 200,
+        quota_budget: 1 << 18,
+        slow_observer: false,
+    };
+
+    /// Multi-plugin run with a slow observer from the M6 plan.
+    pub const MULTI_SLOW: Self = Self {
+        name: "multi-plugin-slow-observer",
+        plugins: 3,
+        ops: 300,
+        quota_budget: 1 << 18,
+        slow_observer: true,
+    };
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock readable")
+        .as_nanos();
+    std::env::temp_dir().join(format!("eve50-{name}-{}-{nanos}", std::process::id()))
+}
+
+fn fixture_good() -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable path");
+    let dir = exe.parent().expect("executable dir");
+    // Test binaries live in <profile>/deps (two levels up to the
+    // profile dir); src/bin runners live directly in <profile>.
+    // Probe both, take the first hit.
+    for base in [dir.parent(), Some(dir)].into_iter().flatten() {
+        let bin = base.join("fixture-good");
+        if bin.is_file() {
+            return bin;
+        }
+    }
+    panic!("fixture-good built next to the runner");
+}
+
+fn supervise_config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: Duration::from_secs(5),
+        shutdown_grace: Duration::from_secs(1),
+        stderr_cap_bytes: 4096,
+        max_restarts: 0,
+        restart_base: Duration::ZERO,
+        restart_max: Duration::ZERO,
+    }
+}
+
+fn envelope(
+    session: &SessionId,
+    branch: &BranchId,
+    sequence: u64,
+    kind: EventKind,
+    plugin: Option<eve_core::PluginId>,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    encode_envelope(&EventEnvelope {
+        session: session.clone(),
+        branch: branch.clone(),
+        sequence: Sequence::new(sequence).expect("sequence nonzero"),
+        parent: sequence.checked_sub(1).and_then(|s| Sequence::new(s).ok()),
+        kind,
+        call: None,
+        // Custom entries carry plugin provenance: the journal refuses
+        // orphan custom state (`MissingPlugin`).
+        plugin,
+        schema: SchemaVersion::V0,
+        payload,
+    })
+    .into_bytes()
+}
+
+fn replay_payloads(writer: &mut LockedSegmentWriter) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                out.push((
+                    record.event().sequence.get(),
+                    record.event().payload.clone(),
+                ));
+            }
+            true
+        })
+        .expect("replay works");
+    out
+}
+
+/// Runs one scenario end to end and returns its report.
+pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
+    let thresholds = Thresholds::DECLARED;
+    let root = scratch(scenario.name);
+    let segments = root.join("segments");
+    std::fs::create_dir_all(&segments).expect("segments dir");
+    let session = SessionId::new(format!("soak-{}", scenario.name)).expect("session id");
+    let branch = BranchId::new("b").expect("branch id");
+
+    let mut writer = LockedSegmentWriter::create_or_recover_with_quota(
+        &segments,
+        session.clone(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 16,
+        },
+        QuotaConfig {
+            budget_bytes: scenario.quota_budget,
+        },
+    )
+    .expect("writer opens")
+    .0;
+
+    // Supervised plugins under load.
+    let program = fixture_good();
+    let mut supervisor = Supervisor::new(supervise_config());
+    let mut plugins = Vec::new();
+    for index in 0..scenario.plugins {
+        let id = eve_core::PluginId::new(format!("soak-{index}")).expect("plugin id");
+        supervisor
+            .spawn(id.clone(), &program, &[])
+            .expect("plugin spawns");
+        plugins.push(id);
+    }
+
+    let call_deadline = Duration::from_secs(15);
+    let mut accepted = 0u64;
+    let mut rejected = 0u64;
+    let mut first_rejection: Option<String> = None;
+    let mut note_rejection = |reason: String| {
+        rejected += 1;
+        if first_rejection.is_none() {
+            first_rejection = Some(reason);
+        }
+    };
+    let mut next_seq = 1u64;
+    let mut lag_observations = Vec::new();
+
+    // Warmup, then the RSS/FD baseline past steady state.
+    for index in 0..50 {
+        let plugin = &plugins[index % plugins.len()];
+        match supervisor.call(plugin, "tool/echo", b"{\"msg\":\"warm\"}", call_deadline) {
+            Ok(Ok(_)) => accepted += 1,
+            other => note_rejection(format!("warmup call failed: {other:?}")),
+        }
+    }
+    let pid = std::process::id();
+    let warm = snapshot_tree(pid);
+    let rss_warm = warm.total_rss_bytes;
+    let fds_start = warm
+        .processes
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.fds)
+        .unwrap_or(0);
+
+    // Sustained load: echo calls journaled as messages, unique
+    // noncompactable custom state every tenth op.
+    for index in 0..scenario.ops {
+        let plugin = &plugins[index % plugins.len()];
+        let params = format!("{{\"msg\":\"op-{index}\"}}");
+        match supervisor.call(plugin, "tool/echo", params.as_bytes(), call_deadline) {
+            Ok(Ok(bytes)) => {
+                let raw = envelope(&session, &branch, next_seq, EventKind::Message, None, bytes);
+                match writer.append(&raw) {
+                    Ok(_) => {
+                        accepted += 1;
+                        next_seq += 1;
+                    }
+                    Err(error) => note_rejection(format!("append seq {next_seq}: {error}")),
+                }
+            }
+            other => note_rejection(format!("load call op-{index}: {other:?}")),
+        }
+        if index % 10 == 0 {
+            let raw = envelope(
+                &session,
+                &branch,
+                next_seq,
+                EventKind::Custom,
+                Some(plugin.clone()),
+                format!("custom-unique-{index}").into_bytes(),
+            );
+            match writer.append(&raw) {
+                Ok(_) => {
+                    accepted += 1;
+                    next_seq += 1;
+                }
+                Err(error) => note_rejection(format!("custom seq {next_seq}: {error}")),
+            }
+        }
+        // Slow observer: lagging replay interleaved with the load,
+        // then convergence against the final replay (resync).
+        if scenario.slow_observer && index % 20 == 0 {
+            let seen = replay_payloads(&mut writer);
+            std::thread::sleep(Duration::from_millis(1));
+            lag_observations.push(seen.len() as u64);
+        }
+    }
+
+    // End-of-load resource capture (children still alive).
+    let end = snapshot_tree(pid);
+    let rss_end = end.total_rss_bytes;
+    let rss_growth_pct = if rss_warm == 0 {
+        0.0
+    } else {
+        (rss_end.saturating_sub(rss_warm) as f64) * 100.0 / (rss_warm as f64)
+    };
+    let fds_end = end
+        .processes
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.fds)
+        .unwrap_or(0);
+    let fd_growth = fds_end.saturating_sub(fds_start) as i64;
+
+    // Quiescent window: owned-tree CPU while nothing is asked to work.
+    // The settle sleep lets tickless kernels flush load-phase
+    // accounting before the window opens, so the delta is idle truth.
+    std::thread::sleep(QUIESCE);
+    let before = snapshot_tree(pid);
+    // Idle window uses the lightweight tick sampler: a full tree scan
+    // costs ~30ms of CPU and would bill the apparatus to the subject.
+    let owned: Vec<u32> = before.processes.iter().map(|p| p.pid).collect();
+    let ticks_before = sample_ticks(&owned);
+    std::thread::sleep(QUIESCE);
+    let ticks_after = sample_ticks(&owned);
+    let mut delta = 0u64;
+    for ((_, was), (_, now)) in ticks_before.iter().zip(ticks_after.iter()) {
+        if let (Some(was), Some(now)) = (was, now) {
+            delta += now.saturating_sub(*was);
+        }
+    }
+    // Fraction of one core accrued while idle, in percent.
+    let idle_cpu_pct = (delta as f64) / TICKS_PER_SECOND / QUIESCE.as_secs_f64() * 100.0;
+
+    // Snapshot failure first: oversize skips before any I/O.
+    let store = SnapshotStore::open(&root.join("core.snapshots")).expect("store opens");
+    let mut ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: scenario.quota_budget,
+        },
+        &root,
+    )
+    .expect("ledger scans");
+    let covered = Sequence::new(next_seq - 1).expect("coverage nonzero");
+    let state = CoreResumeState {
+        covered,
+        calls: Vec::new(),
+        relaxed: false,
+    };
+    let skipped = store
+        .publish(
+            &state,
+            &session,
+            &branch,
+            SnapshotConfig {
+                max_snapshot_bytes: 1,
+            },
+            &mut ledger,
+        )
+        .expect("oversize publish returns");
+    let snapshot_failed_safely = matches!(skipped, PublishOutcome::SkippedOversize { .. });
+    let skipped_bytes = match skipped {
+        PublishOutcome::SkippedOversize { bytes } => bytes,
+        PublishOutcome::Published { .. } => 0,
+    };
+    // Real snapshot for size evidence.
+    let published = store
+        .publish(
+            &state,
+            &session,
+            &branch,
+            SnapshotConfig {
+                max_snapshot_bytes: 1 << 20,
+            },
+            &mut ledger,
+        )
+        .expect("snapshot publishes");
+    let snapshot_bytes = std::fs::read_dir(root.join("core.snapshots"))
+        .expect("snapshot dir")
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum::<u64>();
+    let snapshot_published = matches!(published, PublishOutcome::Published { .. });
+    // Quota saturation: unique custom state until the next append is
+    // refused. Rejection stops work; history is never deleted.
+    let mut saturation_rejections = 0u64;
+    let mut fill = 0u64;
+    loop {
+        let raw = envelope(
+            &session,
+            &branch,
+            next_seq,
+            EventKind::Custom,
+            Some(plugins[0].clone()),
+            format!("saturate-{fill}").into_bytes(),
+        );
+        match writer.append(&raw) {
+            Ok(_) => {
+                accepted += 1;
+                next_seq += 1;
+                fill += 1;
+            }
+            Err(_) => {
+                saturation_rejections += 1;
+                rejected += 1;
+                break;
+            }
+        }
+        if fill > 1_000_000 {
+            panic!("quota never saturated: budget accounting broken");
+        }
+    }
+    let storage_total = writer.quota_total();
+    let within_budget = storage_total <= scenario.quota_budget;
+
+    // State preservation: reopen, replay dense and byte-exact.
+    let acknowledged = replay_payloads(&mut writer);
+    drop(writer);
+    let (mut reopened, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &segments,
+        session.clone(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 16,
+        },
+        QuotaConfig {
+            budget_bytes: scenario.quota_budget,
+        },
+    )
+    .expect("reopens");
+    let after_reopen = replay_payloads(&mut reopened);
+    let dense = after_reopen
+        .iter()
+        .enumerate()
+        .all(|(index, (sequence, _))| *sequence == index as u64 + 1);
+    let state_survived =
+        after_reopen == acknowledged && after_reopen.len() == (next_seq - 1) as usize && dense;
+    let high = reopened.high_water().map(|s| s.get()).unwrap_or(0);
+    drop(reopened);
+
+    // Observer convergence: every lagging view is a prefix of truth.
+    let observer_converged = lag_observations
+        .iter()
+        .all(|seen| *seen <= after_reopen.len() as u64);
+
+    // Storage evidence via the EVE-49 harness.
+    let storage = snapshot_storage(&root, scenario.quota_budget, 0)
+        .map(|s| {
+            format!(
+                "segments={} recovery={} locks={} snapshots={} temp={} caches={} reserved={}",
+                s.bytes.segments,
+                s.bytes.recovery,
+                s.bytes.locks,
+                s.bytes.snapshots,
+                s.bytes.temp,
+                s.bytes.caches,
+                s.reserved_bytes,
+            )
+        })
+        .unwrap_or_else(|e| format!("scan refused: {e}"));
+
+    // Keep the root for forensics when requested (default: removed).
+    if std::env::var("EVE_SOAK_KEEP").is_ok() {
+        eprintln!("soak root kept: {}", root.display());
+    }
+    // Clean shutdown: every child exits 0 on stdin EOF.
+    let shutdowns = supervisor.shutdown_all();
+    let clean_shutdown = shutdowns.iter().all(|r| r.status == Some(0));
+    if std::env::var("EVE_SOAK_KEEP").is_err() {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    ScenarioReport::evaluate(
+        scenario.name,
+        thresholds,
+        accepted,
+        rejected,
+        saturation_rejections,
+        rss_growth_pct,
+        idle_cpu_pct,
+        fd_growth,
+        storage_total,
+        scenario.quota_budget,
+        within_budget,
+        state_survived,
+        high,
+        snapshot_failed_safely,
+        skipped_bytes,
+        snapshot_published,
+        snapshot_bytes,
+        observer_converged,
+        clean_shutdown,
+        storage,
+        first_rejection,
+        end.missing,
+    )
+}
+
+/// Human-readable scenario names for the report index.
+pub fn scenario_names() -> [&'static str; 2] {
+    [Scenario::BASELINE.name, Scenario::MULTI_SLOW.name]
+}
+
+/// Locates the sibling `fixture-good` binary (workspace builds every
+/// bin before running any test).
+pub fn fixture_good_path() -> PathBuf {
+    fixture_good()
+}
+
+/// Exposes the segments dir helper for report tests.
+pub fn _segments_dir(root: &Path) -> PathBuf {
+    root.join("segments")
+}

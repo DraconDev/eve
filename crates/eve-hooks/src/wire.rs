@@ -1,0 +1,678 @@
+//! Hook wire contract (v0): strict flat-object JSON, padded
+//! base64 for byte payloads, exact-keys shapes with a small set
+//! of optional keys. Shared by the host dispatcher and the
+//! scripted fixture so the two can never drift apart.
+
+/// Base64 alphabet (padded; the encoder always emits canonical
+/// output).
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes bytes as canonical padded base64.
+pub fn b64encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for piece in bytes.chunks(3) {
+        let mut unit: u32 = 0;
+        for (i, byte) in piece.iter().enumerate() {
+            unit |= (*byte as u32) << (16 - 8 * i);
+        }
+        let width = match piece.len() {
+            1 => 2,
+            2 => 3,
+            _ => 4,
+        };
+        for i in 0..width {
+            out.push(ALPHABET[((unit >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+        for _ in width..4 {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes padded base64. Rejects whitespace, misplaced or
+/// missing padding, and any out-of-alphabet byte. Trailing pad
+/// bits are unchecked (same documented superset as the provider
+/// wire; the only encoder here is [`b64encode`]).
+pub fn b64decode(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("base64 length".to_string());
+    }
+    let mut out = Vec::new();
+    for piece in bytes.chunks(4) {
+        let mut unit: u32 = 0;
+        let mut pad = 0;
+        for byte in piece {
+            if *byte == b'=' {
+                pad += 1;
+                unit <<= 6;
+            } else {
+                if pad > 0 {
+                    return Err("base64 padding".to_string());
+                }
+                let value = ALPHABET
+                    .iter()
+                    .position(|a| a == byte)
+                    .ok_or_else(|| "base64 alphabet".to_string())?
+                    as u32;
+                unit = (unit << 6) | value;
+            }
+        }
+        if pad > 2 {
+            return Err("base64 padding".to_string());
+        }
+        out.push(((unit >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((unit >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((unit & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Flat JSON value: the contract needs strings and counters only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Val {
+    Str(String),
+    Int(u64),
+}
+
+fn fail(what: &str) -> Result<Vec<(String, Val)>, String> {
+    Err(format!("malformed hook frame: {what}"))
+}
+
+/// Parses one flat object (`{...}` only, no nesting).
+/// Duplicate keys: last wins (exact-keys checks below make
+/// duplicates fail by length). Trailing non-space bytes fail.
+fn parse_flat(input: &[u8]) -> Result<Vec<(String, Val)>, String> {
+    let text = std::str::from_utf8(input).map_err(|_| "malformed hook frame: utf8".to_string())?;
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    let ws = |pos: &mut usize| {
+        while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            *pos += 1;
+        }
+    };
+    let mut pairs = Vec::new();
+    ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return fail("object");
+    }
+    pos += 1;
+    ws(&mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        pos += 1;
+        ws(&mut pos);
+        if pos != bytes.len() {
+            return fail("trailing");
+        }
+        return Ok(pairs);
+    }
+    loop {
+        ws(&mut pos);
+        if bytes.get(pos) != Some(&b'"') {
+            return fail("key");
+        }
+        let key = parse_string(bytes, &mut pos)?;
+        ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return fail("colon");
+        }
+        pos += 1;
+        ws(&mut pos);
+        let value = match bytes.get(pos) {
+            Some(b'"') => Val::Str(parse_string(bytes, &mut pos)?),
+            Some(c) if c.is_ascii_digit() => {
+                let start = pos;
+                while bytes.get(pos).is_some_and(|c| c.is_ascii_digit()) {
+                    pos += 1;
+                }
+                text[start..pos]
+                    .parse::<u64>()
+                    .map(Val::Int)
+                    .map_err(|_| "malformed hook frame: integer".to_string())?
+            }
+            _ => return fail("value"),
+        };
+        pairs.push((key, value));
+        ws(&mut pos);
+        match bytes.get(pos) {
+            Some(b',') => pos += 1,
+            Some(b'}') => {
+                pos += 1;
+                ws(&mut pos);
+                if pos != bytes.len() {
+                    return fail("trailing");
+                }
+                return Ok(pairs);
+            }
+            _ => return fail("comma"),
+        }
+    }
+}
+
+fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    *pos += 1; // opening quote
+    let mut out = String::new();
+    loop {
+        let byte = *bytes
+            .get(*pos)
+            .ok_or_else(|| "malformed hook frame: string".to_string())?;
+        match byte {
+            b'"' => {
+                *pos += 1;
+                return Ok(out);
+            }
+            b'\\' => {
+                *pos += 1;
+                match bytes.get(*pos) {
+                    Some(b'"') => out.push('"'),
+                    Some(b'\\') => out.push('\\'),
+                    Some(b'/') => out.push('/'),
+                    Some(b'b') => out.push('\u{0008}'),
+                    Some(b'f') => out.push('\u{000C}'),
+                    Some(b'n') => out.push('\n'),
+                    Some(b'r') => out.push('\r'),
+                    Some(b't') => out.push('\t'),
+                    Some(b'u') => {
+                        *pos += 1;
+                        out.push(parse_unit(bytes, pos)?);
+                    }
+                    _ => return Err("malformed hook frame: escape".to_string()),
+                };
+                *pos += 1;
+            }
+            0x00..=0x1F => return Err("malformed hook frame: control".to_string()),
+            _ => {
+                let rest = std::str::from_utf8(&bytes[*pos..])
+                    .map_err(|_| "malformed hook frame: utf8".to_string())?;
+                let ch = rest.chars().next().ok_or("malformed hook frame: string")?;
+                out.push(ch);
+                *pos += ch.len_utf8();
+            }
+        }
+    }
+}
+
+fn hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+    if *pos + 4 > bytes.len() {
+        return Err("malformed hook frame: unicode".to_string());
+    }
+    let mut unit: u32 = 0;
+    for i in 0..4 {
+        let digit = bytes[*pos + i];
+        let value = match digit {
+            b'0'..=b'9' => (digit - b'0') as u32,
+            b'a'..=b'f' => (digit - b'a' + 10) as u32,
+            b'A'..=b'F' => (digit - b'A' + 10) as u32,
+            _ => return Err("malformed hook frame: unicode".to_string()),
+        };
+        unit = unit * 16 + value;
+    }
+    *pos += 4;
+    Ok(unit)
+}
+
+fn parse_unit(bytes: &[u8], pos: &mut usize) -> Result<char, String> {
+    let unit = hex4(bytes, pos)?;
+    if (0xD800..0xDC00).contains(&unit) {
+        if bytes.get(*pos) == Some(&b'\\') && bytes.get(*pos + 1) == Some(&b'u') {
+            *pos += 2;
+            let low = hex4(bytes, pos)?;
+            if !(0xDC00..0xE000).contains(&low) {
+                return Err("malformed hook frame: surrogate".to_string());
+            }
+            char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                .ok_or_else(|| "malformed hook frame: scalar".to_string())
+        } else {
+            Err("malformed hook frame: surrogate".to_string())
+        }
+    } else if (0xDC00..0xE000).contains(&unit) {
+        Err("malformed hook frame: surrogate".to_string())
+    } else {
+        char::from_u32(unit).ok_or_else(|| "malformed hook frame: scalar".to_string())
+    }
+}
+
+/// Escapes a string as a JSON string body (quotes included).
+pub fn esc(body: &str) -> String {
+    let mut out = String::with_capacity(body.len() + 2);
+    out.push('"');
+    for ch in body.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn get<'a>(pairs: &'a [(String, Val)], key: &str) -> Option<&'a Val> {
+    pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn take_str(pairs: &[(String, Val)], key: &str) -> Result<String, String> {
+    match get(pairs, key) {
+        Some(Val::Str(s)) => Ok(s.clone()),
+        _ => Err(format!("malformed hook frame: {key}")),
+    }
+}
+
+fn opt_str(pairs: &[(String, Val)], key: &str) -> Result<Option<String>, String> {
+    match get(pairs, key) {
+        None => Ok(None),
+        Some(Val::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("malformed hook frame: {key}")),
+    }
+}
+
+fn take_int(pairs: &[(String, Val)], key: &str) -> Result<u64, String> {
+    match get(pairs, key) {
+        Some(Val::Int(n)) => Ok(*n),
+        _ => Err(format!("malformed hook frame: {key}")),
+    }
+}
+
+/// Exact required keys plus optional keys: no unknown fields,
+/// no duplicates, all required present.
+fn exact_keys_opt(
+    pairs: &[(String, Val)],
+    required: &[&str],
+    optional: &[&str],
+) -> Result<(), String> {
+    if pairs.len() > required.len() + optional.len() {
+        return Err("malformed hook frame: keys".to_string());
+    }
+    let mut seen = 0u64;
+    for (name, _) in pairs {
+        let slot = required
+            .iter()
+            .chain(optional.iter())
+            .position(|key| *key == name)
+            .ok_or_else(|| "malformed hook frame: keys".to_string())?;
+        if seen & (1 << slot) != 0 {
+            return Err("malformed hook frame: keys".to_string());
+        }
+        seen |= 1 << slot;
+    }
+    for key in required {
+        if !pairs.iter().any(|(name, _)| name == key) {
+            return Err("malformed hook frame: keys".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// `hook/pre_tool` verdict from the plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreVerdict {
+    Allow {
+        note: Option<String>,
+    },
+    Deny {
+        reason: String,
+        note: Option<String>,
+    },
+}
+
+/// `hook/turn` steering from the plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnReply {
+    Continue { note: Option<String> },
+    Stop { note: Option<String> },
+}
+
+/// Builds `hook/pre_tool` params.
+pub fn pre_tool_params(tool: &str, args: &[u8]) -> Vec<u8> {
+    format!(
+        "{{\"tool\":{},\"args\":{}}}",
+        esc(tool),
+        esc(&b64encode(args))
+    )
+    .into_bytes()
+}
+
+/// Parses a `hook/pre_tool` reply.
+pub fn parse_pre_reply(input: &[u8]) -> Result<PreVerdict, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys_opt(&pairs, &["verdict"], &["reason", "note"])?;
+    match take_str(&pairs, "verdict")?.as_str() {
+        "allow" => Ok(PreVerdict::Allow {
+            note: opt_str(&pairs, "note")?,
+        }),
+        "deny" => {
+            let reason = take_str(&pairs, "reason")?;
+            if reason.is_empty() {
+                return Err("malformed hook frame: reason".to_string());
+            }
+            Ok(PreVerdict::Deny {
+                reason,
+                note: opt_str(&pairs, "note")?,
+            })
+        }
+        _ => Err("malformed hook frame: verdict".to_string()),
+    }
+}
+
+/// Builds `hook/post_tool` params (`ok`: 1 settled, 0 failed).
+pub fn post_tool_params(tool: &str, ok: bool, output: &[u8]) -> Vec<u8> {
+    format!(
+        "{{\"tool\":{},\"ok\":{},\"output\":{}}}",
+        esc(tool),
+        u64::from(ok),
+        esc(&b64encode(output))
+    )
+    .into_bytes()
+}
+
+/// Parses a `hook/post_tool` reply (optional note only).
+pub fn parse_post_reply(input: &[u8]) -> Result<Option<String>, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys_opt(&pairs, &[], &["note"])?;
+    opt_str(&pairs, "note")
+}
+
+/// Builds `hook/turn` params.
+pub fn turn_params(turn: u32, outcome: &str) -> Vec<u8> {
+    format!("{{\"turn\":{turn},\"outcome\":{}}}", esc(outcome)).into_bytes()
+}
+
+/// Parses a `hook/turn` reply.
+pub fn parse_turn_reply(input: &[u8]) -> Result<TurnReply, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys_opt(&pairs, &["steer"], &["note"])?;
+    match take_str(&pairs, "steer")?.as_str() {
+        "continue" => Ok(TurnReply::Continue {
+            note: opt_str(&pairs, "note")?,
+        }),
+        "stop" => Ok(TurnReply::Stop {
+            note: opt_str(&pairs, "note")?,
+        }),
+        _ => Err("malformed hook frame: steer".to_string()),
+    }
+}
+
+/// Builds a `hook/observe` event body.
+pub fn observe_event(
+    point: &str,
+    tool: Option<&str>,
+    turn: Option<u32>,
+    note: Option<&str>,
+) -> Vec<u8> {
+    let mut out = format!("{{\"point\":{}", esc(point));
+    if let Some(tool) = tool {
+        out.push_str(&format!(",\"tool\":{}", esc(tool)));
+    }
+    if let Some(turn) = turn {
+        out.push_str(&format!(",\"turn\":{turn}"));
+    }
+    if let Some(note) = note {
+        out.push_str(&format!(",\"note\":{}", esc(note)));
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+/// Builds one lifecycle event body for `hook/session` and
+/// `hook/observe`. The event shape is deliberately flat and bounded:
+/// task output stays host-owned and is represented by its byte count.
+pub fn session_event(event: &crate::SessionEvent) -> Result<Vec<u8>, String> {
+    let mut out = String::from("{\"event\":");
+    match event {
+        crate::SessionEvent::Started { session } => {
+            out.push_str(&esc("session_started"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+        }
+        crate::SessionEvent::TurnStarted { session, turn } => {
+            out.push_str(&esc("turn_started"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(&format!(",\"turn\":{turn}"));
+        }
+        crate::SessionEvent::ToolCompleted { session, tool, ok } => {
+            out.push_str(&esc("tool_completed"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(",\"tool\":");
+            out.push_str(&bounded_text(tool, crate::MAX_SESSION_FIELD_BYTES)?);
+            out.push_str(&format!(",\"ok\":{}", u64::from(*ok)));
+        }
+        crate::SessionEvent::TurnCompleted {
+            session,
+            turn,
+            outcome,
+        } => {
+            out.push_str(&esc("turn_completed"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(&format!(",\"turn\":{turn},\"outcome\":"));
+            out.push_str(&bounded_text(outcome, crate::MAX_SESSION_FIELD_BYTES)?);
+        }
+        crate::SessionEvent::TaskCompleted {
+            session,
+            task,
+            label,
+            status,
+            output_bytes,
+            error,
+        } => {
+            out.push_str(&esc("task_completed"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(",\"task\":");
+            out.push_str(&bounded_text(
+                task.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(",\"label\":");
+            out.push_str(&bounded_text(label, crate::MAX_SESSION_FIELD_BYTES)?);
+            out.push_str(",\"status\":");
+            out.push_str(&esc(status.as_str()));
+            out.push_str(&format!(",\"bytes\":{output_bytes}"));
+            if let Some(error) = error {
+                out.push_str(",\"error\":");
+                out.push_str(&bounded_text(error, crate::MAX_SESSION_ERROR_BYTES)?);
+            }
+        }
+        crate::SessionEvent::Finished { session, outcome } => {
+            out.push_str(&esc("session_finished"));
+            out.push_str(",\"session\":");
+            out.push_str(&bounded_text(
+                session.as_str(),
+                crate::MAX_SESSION_FIELD_BYTES,
+            )?);
+            out.push_str(",\"outcome\":");
+            out.push_str(&bounded_text(outcome, crate::MAX_SESSION_FIELD_BYTES)?);
+        }
+    }
+    out.push('}');
+    Ok(out.into_bytes())
+}
+
+/// Extracts only the event discriminator for a fixture or host observer.
+/// Unknown event fields remain forward-compatible at this inspection seam.
+pub fn parse_session_event_name(input: &[u8]) -> Result<String, String> {
+    let pairs = parse_flat(input)?;
+    take_str(&pairs, "event")
+}
+
+fn bounded_text(text: &str, max: usize) -> Result<String, String> {
+    if text.is_empty() || text.len() > max || text.chars().any(char::is_control) {
+        return Err("session event field exceeds its bound".to_string());
+    }
+    Ok(esc(text))
+}
+
+/// Parses a `hook/observed` reply (fixture test seam).
+pub fn parse_observed(input: &[u8]) -> Result<u64, String> {
+    let pairs = parse_flat(input)?;
+    exact_keys_opt(&pairs, &["count"], &[])?;
+    take_int(&pairs, "count")
+}
+
+/// Builds a `hook/observed` reply body.
+pub fn observed_reply(count: u64) -> Vec<u8> {
+    format!("{{\"count\":{count}}}").into_bytes()
+}
+
+/// Builds a bounded ordered event-name reply (fixture test seam).
+pub fn events_reply(events: &[String]) -> Vec<u8> {
+    let joined = events.join(",");
+    format!("{{\"events\":{}}}", esc(&joined)).into_bytes()
+}
+
+/// Parses the event-name reply used by the supervised fixture.
+pub fn parse_events(input: &[u8]) -> Result<Vec<String>, String> {
+    let pairs = parse_flat(input)?;
+    let value = take_str(&pairs, "events")?;
+    if value.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(value.split(',').map(str::to_string).collect())
+    }
+}
+
+/// Builds a `hook/calls` reply body (fixture test seam:
+/// per-point call counters).
+pub fn calls_reply(pre: u64, post: u64, turn: u64) -> Vec<u8> {
+    format!("{{\"pre\":{pre},\"post\":{post},\"turn\":{turn}}}").into_bytes()
+}
+
+/// Parses a `hook/calls` reply body.
+pub fn parse_calls(input: &[u8]) -> Result<(u64, u64, u64), String> {
+    let pairs = parse_flat(input)?;
+    exact_keys_opt(&pairs, &["pre", "post", "turn"], &[])?;
+    Ok((
+        take_int(&pairs, "pre")?,
+        take_int(&pairs, "post")?,
+        take_int(&pairs, "turn")?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_reply_shapes() {
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"allow\"}"),
+            Ok(PreVerdict::Allow { note: None })
+        );
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"allow\",\"note\":\"n\"}"),
+            Ok(PreVerdict::Allow {
+                note: Some("n".to_string())
+            })
+        );
+        assert_eq!(
+            parse_pre_reply(b"{\"verdict\":\"deny\",\"reason\":\"no\"}"),
+            Ok(PreVerdict::Deny {
+                reason: "no".to_string(),
+                note: None
+            })
+        );
+        for bad in [
+            &b"{\"verdict\":\"deny\"}"[..],
+            b"{\"verdict\":\"deny\",\"reason\":\"\"}",
+            b"{\"verdict\":\"maybe\"}",
+            b"{\"verdict\":\"allow\",\"x\":1}",
+            b"{\"verdict\":\"allow\",\"verdict\":\"allow\"}",
+            b"{\"reason\":\"x\"}",
+        ] {
+            assert!(parse_pre_reply(bad).is_err(), "rejects {bad:?}");
+        }
+    }
+
+    #[test]
+    fn session_event_shapes_and_event_names() {
+        let session = eve_core::ids::SessionId::new("s-1").unwrap();
+        let body = session_event(&crate::SessionEvent::TaskCompleted {
+            session,
+            task: eve_tasks::TaskId::new("task-1").unwrap(),
+            label: "job".to_string(),
+            status: eve_tasks::TaskStatus::Succeeded,
+            output_bytes: 4,
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            parse_session_event_name(&body),
+            Ok("task_completed".to_string())
+        );
+        assert!(session_event(&crate::SessionEvent::Finished {
+            session: eve_core::ids::SessionId::new("s-1").unwrap(),
+            outcome: "x".repeat(crate::MAX_SESSION_FIELD_BYTES + 1),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn post_and_turn_shapes() {
+        assert_eq!(parse_post_reply(b"{}"), Ok(None));
+        assert_eq!(
+            parse_post_reply(b"{\"note\":\"p\"}"),
+            Ok(Some("p".to_string()))
+        );
+        assert!(parse_post_reply(b"{\"note\":1}").is_err());
+        assert_eq!(
+            parse_turn_reply(b"{\"steer\":\"continue\",\"note\":\"s\"}"),
+            Ok(TurnReply::Continue {
+                note: Some("s".to_string())
+            })
+        );
+        assert_eq!(
+            parse_turn_reply(b"{\"steer\":\"stop\"}"),
+            Ok(TurnReply::Stop { note: None })
+        );
+        assert!(parse_turn_reply(b"{\"steer\":\"later\"}").is_err());
+        assert!(parse_turn_reply(b"{\"steer\":\"stop\",\"turn\":1}").is_err());
+    }
+
+    #[test]
+    fn observe_and_seams_roundtrip() {
+        let body = observe_event("post_tool", Some("fs_read"), None, Some("n"));
+        let pairs = parse_flat(&body).expect("builds flat");
+        exact_keys_opt(&pairs, &["point"], &["tool", "turn", "note"]).expect("shape");
+        assert_eq!(parse_observed(&observed_reply(7)), Ok(7));
+        assert_eq!(parse_calls(&calls_reply(1, 2, 3)), Ok((1, 2, 3)));
+        assert!(parse_calls(b"{\"pre\":1,\"post\":2}").is_err());
+        // Payloads survive base64: params builders parse back.
+        let params = pre_tool_params("t", b"\x00\xff");
+        let pairs = parse_flat(&params).expect("flat");
+        assert_eq!(take_str(&pairs, "tool"), Ok("t".to_string()));
+        assert_eq!(
+            b64decode(&take_str(&pairs, "args").expect("args")).expect("b64"),
+            vec![0u8, 255u8]
+        );
+    }
+}

@@ -1,0 +1,216 @@
+//! `eve exec` headless runs: exit codes and sandbox levels
+//! against the echo fallback (an isolated credentials file means
+//! no live provider is ever discovered).
+
+use std::process::Command;
+
+/// The eve binary under test plus an isolated credentials path so
+/// `discover_live` finds nothing and every turn is echo.
+fn eve() -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "eve-exec-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let creds = dir.join("no-credentials.env");
+    (dir, creds)
+}
+
+fn run(dir: &std::path::Path, creds: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let exe = env!("CARGO_BIN_EXE_eve");
+    Command::new(exe)
+        .arg("exec")
+        .args(args)
+        .current_dir(dir)
+        .env("EVE_CREDENTIALS_FILE", creds)
+        .output()
+        .expect("eve runs")
+}
+
+#[test]
+fn exec_turn_prints_reply_and_exits_zero() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "hello"]);
+    assert!(
+        out.status.success(),
+        "exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("echo: hello"),
+        "reply on stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn exec_unknown_slash_exits_one() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "/bogus"]);
+    assert_eq!(out.status.code(), Some(1), "refused turn exits 1");
+}
+
+#[test]
+fn exec_without_prompt_exits_two() {
+    let (dir, creds) = eve();
+    // No prompt words at all: usage, exit 2. (A single bare token
+    // is always the prompt — naming a root needs a prompt too.)
+    let out = run(&dir, &creds, &[]);
+    assert_eq!(out.status.code(), Some(2), "usage exits 2");
+}
+
+#[test]
+fn exec_read_only_refuses_shell() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "read-only",
+            "--",
+            "!echo hi",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "denied escape exits 1");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("read-only"),
+        "reason on stderr: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn exec_workspace_runs_contained_shell() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!echo hi",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "harmless escape runs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "output on stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_workspace_blocks_absolute_parent_and_symlink_escapes() {
+    use std::os::unix::fs::symlink;
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let outside = dir.join("outside.txt");
+    let link = dir.join("escape-link");
+    symlink(&outside, &link).expect("escape symlink creates");
+
+    // The shell sees the project at /workspace; its absolute link
+    // target still resolves inside the private root, never host.
+    let link_command = "!printf escaped > /workspace/escape-link";
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            link_command,
+        ],
+    );
+    assert!(
+        !outside.exists(),
+        "symlink escape must not touch host target: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `cd ..` reaches only the private tmpfs root; this absolute
+    // path never materializes next to the workspace on the host.
+    let escaped = dir.parent().expect("temp parent").join("eve-escaped");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!cd .. && printf escaped > /eve-escaped",
+        ],
+    );
+    assert!(
+        !escaped.exists(),
+        "parent escape must stay in namespace: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A pre-existing hardlink is also harmless because the project
+    // bind is read-only to shell commands.
+    let hard_source = dir.join("hard-source.txt");
+    let hard_alias = dir.join("hard-alias.txt");
+    std::fs::write(&hard_source, "source").expect("hard source writes");
+    std::fs::hard_link(&hard_source, &hard_alias).expect("hard alias creates");
+    let out = run(
+        &dir,
+        &creds,
+        &[
+            root.to_str().unwrap(),
+            "--sandbox",
+            "workspace",
+            "--",
+            "!printf changed > /workspace/hard-alias.txt",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(&hard_source).expect("hard source reads"),
+        "source",
+        "shell cannot modify hardlink alias"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Read-only file system"),
+        "read-only verdict is visible: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// Headless exec authorizes shell from the invoking command line:
+/// no human can answer a prompt, so the destructive gate releases
+/// while sandbox scoping still applies. The default (off) sandbox
+/// keeps pre-gate behavior for explicit invocations.
+#[test]
+fn exec_default_sandbox_runs_invoked_shell() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "!echo hi"]);
+    assert!(
+        out.status.success(),
+        "invoked escape runs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("hi"),
+        "output on stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

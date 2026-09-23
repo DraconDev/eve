@@ -1,0 +1,538 @@
+//! Capped core snapshots: valid snapshots accelerate, every defect falls
+//! back to journal replay, and old/new/temp allocations charge one budget.
+use eve_core::journal::ReplayItem;
+use eve_core::quota::{accounted_len, QuotaConfig, QuotaLedger};
+use eve_core::segments::{AdmissionConfig, CallOutcome, LockedSegmentWriter, SegmentConfig};
+use eve_core::snapshots::{reduce_resume_state, PublishOutcome, SnapshotConfig, SnapshotStore};
+use eve_core::writer::{WriteMode, WriterError};
+use eve_core::{
+    BranchId, CallId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence, SessionId,
+};
+
+fn session() -> SessionId {
+    SessionId::new("s-snap").unwrap()
+}
+
+fn branch() -> BranchId {
+    BranchId::new("b").unwrap()
+}
+
+fn call(name: &str) -> CallId {
+    CallId::new(name).unwrap()
+}
+
+fn envelope(seq: u64, kind: EventKind, call: Option<CallId>, payload: Vec<u8>) -> Vec<u8> {
+    custom_envelope(seq, kind, call, None, payload)
+}
+
+fn custom_envelope(
+    seq: u64,
+    kind: EventKind,
+    call: Option<CallId>,
+    plugin: Option<PluginId>,
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    let event = EventEnvelope {
+        session: session(),
+        branch: branch(),
+        sequence: Sequence::new(seq).unwrap(),
+        parent: None,
+        kind,
+        call,
+        plugin,
+        schema: SchemaVersion::V0,
+        payload,
+    };
+    eve_core::encode_envelope(&event).into_bytes()
+}
+
+fn root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "eve13-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn open_journal(set_dir: &std::path::Path) -> LockedSegmentWriter {
+    LockedSegmentWriter::create_or_recover_with_quota(
+        set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0
+}
+
+fn snap_config() -> SnapshotConfig {
+    SnapshotConfig {
+        max_snapshot_bytes: 1 << 20,
+    }
+}
+
+/// Builds a genuine journal: c-1 settled, c-2 failed, c-3 intent-only
+/// (unknown), plus a custom entry and a message. Returns raw frames in
+/// replay order.
+fn lifecycle_frames(set_dir: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut writer = open_journal(set_dir);
+    let admitted = |writer: &mut LockedSegmentWriter, name: &str| {
+        writer
+            .admit_call(
+                call(name),
+                branch(),
+                200,
+                AdmissionConfig {
+                    max_output_bytes: 64,
+                },
+            )
+            .unwrap()
+    };
+    // c-1: full lifecycle, sequences 1-3.
+    let c1 = admitted(&mut writer, "c-1");
+    writer
+        .dispatch_intent(
+            &c1,
+            &envelope(1, EventKind::CallAdmitted, Some(call("c-1")), vec![1; 8]),
+        )
+        .unwrap();
+    writer
+        .settle_output(
+            &c1,
+            &envelope(2, EventKind::Message, Some(call("c-1")), vec![2; 8]),
+        )
+        .unwrap();
+    writer
+        .settle_terminal(&c1, branch(), CallOutcome::Settled, b"ok")
+        .unwrap();
+    // Custom entry at 4: invisible to the reducer, retained byte-exact.
+    writer
+        .append(&custom_envelope(
+            4,
+            EventKind::Custom,
+            None,
+            Some(PluginId::new("test.custom").unwrap()),
+            vec![9; 24],
+        ))
+        .unwrap();
+    // c-2: intent then failure, sequences 5-6.
+    let c2 = admitted(&mut writer, "c-2");
+    writer
+        .dispatch_intent(
+            &c2,
+            &envelope(5, EventKind::CallAdmitted, Some(call("c-2")), vec![3; 8]),
+        )
+        .unwrap();
+    writer.fail_call(&c2, branch(), b"nope").unwrap();
+    // c-3: intent only at 7, then aborted — the record stands, outcome
+    // unknown.
+    let c3 = admitted(&mut writer, "c-3");
+    writer
+        .dispatch_intent(
+            &c3,
+            &envelope(7, EventKind::CallAdmitted, Some(call("c-3")), vec![4; 8]),
+        )
+        .unwrap();
+    writer.abort_call(&c3).unwrap();
+    let mut raws = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                raws.push(record.raw_bytes().to_vec());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(raws.len(), 7);
+    raws
+}
+
+fn open_store(root: &std::path::Path) -> (SnapshotStore, QuotaLedger) {
+    let store = SnapshotStore::open(&root.join("core.snapshots")).unwrap();
+    let ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        root,
+    )
+    .unwrap();
+    (store, ledger)
+}
+
+#[test]
+fn publish_load_roundtrip_matches_journal() {
+    let dir = root("roundtrip");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    assert_eq!(state.covered.get(), 7);
+    assert_eq!(state.calls.len(), 3);
+    assert_eq!(state.calls[0].id, call("c-1"));
+    assert_eq!(state.calls[0].outcome, CallOutcome::Settled);
+    assert_eq!(state.calls[1].outcome, CallOutcome::Failed);
+    assert_eq!(state.calls[2].outcome, CallOutcome::Unknown);
+    assert!(!state.relaxed);
+    let (store, mut ledger) = open_store(&dir);
+    let outcome = store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PublishOutcome::Published {
+            covered: Sequence::new(7).unwrap(),
+        }
+    );
+    let loaded = store
+        .load(&session(), &branch(), snap_config())
+        .unwrap()
+        .expect("valid snapshot must load");
+    assert_eq!(loaded, state);
+    // The journal is untouched: custom bytes survive publish+load, and the
+    // snapshot state equals a fresh reduction of the replayed journal.
+    let mut writer = open_journal(&dir.join("set.segments"));
+    let mut again = Vec::new();
+    let mut customs = 0;
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                if record.event().kind == EventKind::Custom {
+                    customs += 1;
+                    assert_eq!(record.event().payload, vec![9; 24]);
+                }
+                again.push(record.raw_bytes().to_vec());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(customs, 1);
+    // Reopening re-emits the c-3 orphan as an Unknown terminal (EVE-12):
+    // the 7 original bytes stand first, outcomes unchanged.
+    assert_eq!(again.len(), 8);
+    assert_eq!(again[..7], raws);
+    let refs: Vec<&[u8]> = again.iter().map(Vec::as_slice).collect();
+    let reread = reduce_resume_state(refs, false).unwrap();
+    assert_eq!(reread.covered.get(), 8);
+    assert_eq!(reread.calls, loaded.calls);
+}
+
+#[test]
+fn oversize_payload_skips_before_any_io() {
+    let dir = root("oversize");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    // A 4-byte cap cannot even hold the call count plus mode flag.
+    let tiny = SnapshotConfig {
+        max_snapshot_bytes: 4,
+    };
+    let outcome = store
+        .publish(&state, &session(), &branch(), tiny, &mut ledger)
+        .unwrap();
+    assert!(matches!(outcome, PublishOutcome::SkippedOversize { .. }));
+    assert_eq!(
+        std::fs::read_dir(dir.join("core.snapshots"))
+            .unwrap()
+            .count(),
+        0,
+        "oversize must write nothing"
+    );
+    assert_eq!(
+        store.load(&session(), &branch(), tiny).unwrap(),
+        None,
+        "nothing published, nothing loads"
+    );
+    // Replay stays complete: 7 records regardless of the skipped snapshot.
+    let mut writer = open_journal(&dir.join("set.segments"));
+    let mut count = 0;
+    writer
+        .replay(|item| {
+            if matches!(item, ReplayItem::Record(_)) {
+                count += 1;
+            }
+            true
+        })
+        .unwrap();
+    // 7 lifecycle records plus the c-3 unknown terminal re-emitted on
+    // reopen (EVE-12 reconciliation).
+    assert_eq!(count, 8);
+}
+
+#[test]
+fn incompatible_snapshot_falls_back_to_replay() {
+    let dir = root("incompat");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    // Wrong branch: a snapshot never crosses branches.
+    assert_eq!(
+        store
+            .load(&session(), &BranchId::new("other").unwrap(), snap_config())
+            .unwrap(),
+        None
+    );
+    // Corrupt the reducer version on disk: incompatible, never migrated.
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[12] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None
+    );
+    let mut writer = open_journal(&dir.join("set.segments"));
+    let mut count = 0;
+    writer
+        .replay(|item| {
+            if matches!(item, ReplayItem::Record(_)) {
+                count += 1;
+            }
+            true
+        })
+        .unwrap();
+    // 7 lifecycle records plus the c-3 unknown terminal re-emitted on
+    // reopen (EVE-12 reconciliation).
+    assert_eq!(count, 8);
+}
+
+#[test]
+fn corrupted_snapshot_falls_back_to_replay() {
+    let dir = root("corrupt");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    // Flip a payload byte: the checksum must fail, not the replay.
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last_payload = bytes.len() - 9;
+    bytes[last_payload] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None,
+        "checksum failure discards the cache"
+    );
+    // Truncate mid-header: also a miss, never a partial state.
+    std::fs::write(&path, &bytes[..20]).unwrap();
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None
+    );
+    let mut writer = open_journal(&dir.join("set.segments"));
+    let mut count = 0;
+    writer
+        .replay(|item| {
+            if matches!(item, ReplayItem::Record(_)) {
+                count += 1;
+            }
+            true
+        })
+        .unwrap();
+    // 7 lifecycle records plus the c-3 unknown terminal re-emitted on
+    // reopen (EVE-12 reconciliation).
+    assert_eq!(count, 8);
+}
+
+#[test]
+fn failed_publication_keeps_prior_snapshot_and_journal() {
+    let dir = root("failed-pub");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let first = reduce_resume_state(refs.clone(), false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&first, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    // A newer state covering one more message.
+    let mut extended = raws.clone();
+    extended.push(envelope(8, EventKind::Message, None, vec![5; 8]));
+    let refs: Vec<&[u8]> = extended.iter().map(Vec::as_slice).collect();
+    let second = reduce_resume_state(refs, false).unwrap();
+    assert_eq!(second.covered.get(), 8);
+    // Squat the scratch path: creation fails, publication fails closed.
+    std::fs::write(dir.join("core.snapshots/snap-000008.tmp"), vec![7; 4]).unwrap();
+    let available_before = ledger.available();
+    let err = store
+        .publish(&second, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap_err();
+    assert!(
+        matches!(err, WriterError::Io(_)),
+        "squatted scratch must fail publication, got: {err}"
+    );
+    assert_eq!(
+        ledger.available(),
+        available_before,
+        "failed publication releases its reservation"
+    );
+    // The prior snapshot still loads; the journal is untouched.
+    assert_eq!(
+        store
+            .load(&session(), &branch(), snap_config())
+            .unwrap()
+            .expect("prior snapshot survives"),
+        first
+    );
+    assert!(
+        !dir.join("core.snapshots/snap-000008.tmp").exists(),
+        "failed publication discards its scratch"
+    );
+    let mut writer = open_journal(&dir.join("set.segments"));
+    let mut count = 0;
+    writer
+        .replay(|item| {
+            if matches!(item, ReplayItem::Record(_)) {
+                count += 1;
+            }
+            true
+        })
+        .unwrap();
+    // 7 lifecycle records plus the c-3 unknown terminal re-emitted on
+    // reopen (EVE-12 reconciliation).
+    assert_eq!(count, 8);
+}
+
+#[test]
+fn old_new_temp_allocations_charge_one_budget() {
+    let dir = root("charging");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    let usage_before = ledger.total();
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let snap_files: Vec<_> = std::fs::read_dir(dir.join("core.snapshots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(snap_files.len(), 1, "one snapshot file, no scratch left");
+    let new_cost = accounted_len(
+        std::fs::metadata(dir.join("core.snapshots/snap-000007.snap"))
+            .unwrap()
+            .len(),
+    );
+    assert_eq!(ledger.total(), usage_before + new_cost);
+    assert!(ledger.usage().snapshots >= new_cost);
+    // A second publication supersedes: the old file is deleted, exactly
+    // one snapshot remains, and the total reflects the new file only.
+    let mut extended = raws.clone();
+    extended.push(envelope(8, EventKind::Message, None, vec![5; 8]));
+    let refs: Vec<&[u8]> = extended.iter().map(Vec::as_slice).collect();
+    let second = reduce_resume_state(refs, false).unwrap();
+    store
+        .publish(&second, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let snap_files: Vec<_> = std::fs::read_dir(dir.join("core.snapshots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        snap_files,
+        vec![std::ffi::OsString::from("snap-000008.snap")]
+    );
+    let new_cost = accounted_len(
+        std::fs::metadata(dir.join("core.snapshots/snap-000008.snap"))
+            .unwrap()
+            .len(),
+    );
+    assert_eq!(ledger.total(), usage_before + new_cost);
+    // Saturation refuses before I/O: an exact-fit budget holds the old
+    // snapshot but cannot reserve a byte more.
+    let tight = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: ledger.total(),
+        },
+        &dir,
+    )
+    .unwrap();
+    let mut tight = tight;
+    let err = store
+        .publish(&second, &session(), &branch(), snap_config(), &mut tight)
+        .unwrap_err();
+    assert!(
+        matches!(err, WriterError::QuotaExceeded { .. }),
+        "saturated budget must refuse before I/O, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.join("core.snapshots"))
+            .unwrap()
+            .count(),
+        1,
+        "refused publication writes nothing"
+    );
+    // Restart accounting includes snapshot crash scratch.
+    std::fs::write(dir.join("core.snapshots/snap-000009.tmp"), vec![1; 100]).unwrap();
+    let rescanned = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        &dir,
+    )
+    .unwrap();
+    assert!(
+        rescanned.usage().snapshots >= accounted_len(100),
+        "crash scratch stays charged, got: {:?}",
+        rescanned.usage()
+    );
+}
+
+#[test]
+fn empty_history_reduces_to_nothing_and_loads_nothing() {
+    let dir = root("empty");
+    let empty: Vec<&[u8]> = Vec::new();
+    assert_eq!(reduce_resume_state(empty, false), None);
+    let (store, _) = open_store(&dir);
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None
+    );
+    // A foreign frame is not state: reduction refuses rather than starts
+    // coverage past a gap.
+    let bad = [vec![0xff; 16]];
+    let refs: Vec<&[u8]> = bad.iter().map(Vec::as_slice).collect();
+    assert_eq!(reduce_resume_state(refs, false), None);
+}
+
+#[test]
+fn terminal_outcome_rejects_non_terminal_frames() {
+    use eve_core::segments::terminal_outcome;
+    // A message envelope is not a terminal frame: never a guessed outcome.
+    let message = envelope(1, EventKind::Message, Some(call("c-1")), vec![0; 8]);
+    assert!(terminal_outcome(&message).is_err());
+    // A CallSettled envelope with an unknown discriminant is corrupt.
+    let mut event = EventEnvelope {
+        session: session(),
+        branch: branch(),
+        sequence: Sequence::new(2).unwrap(),
+        parent: None,
+        kind: EventKind::CallSettled,
+        call: Some(call("c-9")),
+        plugin: None,
+        schema: SchemaVersion::V0,
+        payload: vec![0, 7, 0, 1, b'x'],
+    };
+    let raw = eve_core::encode_envelope(&event).into_bytes();
+    assert!(terminal_outcome(&raw).is_err());
+    event.payload[1] = 1;
+    let raw = eve_core::encode_envelope(&event).into_bytes();
+    assert_eq!(terminal_outcome(&raw).unwrap(), CallOutcome::Failed);
+}
