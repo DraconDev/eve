@@ -8,6 +8,7 @@
 //! before any test runs).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use eve_config::{Config, LayerKind};
@@ -26,6 +27,23 @@ use eve_plugin_api::approval::{ApprovalPolicy, PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+
+/// The M2 cases intentionally run under the normal parallel test
+/// harness, but this binary also starts a real fixture-MCP child. A
+/// `fork` performed by one test thread can inherit the Installer's
+/// `flock` descriptor while another test is between `open` and its
+/// first mutation. The child retains the inherited open-file
+/// description until `exec`, so the next same-process acquisition sees
+/// a spurious `Locked` even though the logical owner released it.
+/// Serialize this gate (as M1 does) so the test fixture never forks
+/// while an install-lock descriptor is live.
+static GATE_SERIAL: Mutex<()> = Mutex::new(());
+
+fn gate_guard() -> MutexGuard<'static, ()> {
+    GATE_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test executable path");
@@ -95,6 +113,7 @@ fn write_config(path: &Path, text: &str) {
 /// state and effective config agree on the same plugin name.
 #[test]
 fn install_and_configure_clean_profile() {
+    let _serial = gate_guard();
     let root = profile("install");
     let store = root.join("plugins");
     let (mut installer, _report) = Installer::open(&store).expect("store opens");
@@ -285,6 +304,7 @@ fn session_script() -> ScriptedProvider {
 /// numbering continued and history dense.
 #[test]
 fn mocked_session_calls_mcp_tool_and_resumes() {
+    let _serial = gate_guard();
     let root = profile("session");
     let set_dir = root.join("sessions/run.segments");
     let session = SessionId::new("s-m2").unwrap();
@@ -347,6 +367,7 @@ fn mocked_session_calls_mcp_tool_and_resumes() {
 /// resumed session: same text, same tool standing, same marker.
 #[test]
 fn headless_and_tui_agree_on_alpha_session() {
+    let _serial = gate_guard();
     use eve_tui::chat::{ChatView, ToolStatus};
     let root = profile("parity");
     let set_dir = root.join("sessions/run.segments");
