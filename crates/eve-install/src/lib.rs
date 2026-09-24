@@ -304,6 +304,8 @@ pub struct RecoveryReport {
 pub struct PluginStatus {
     pub name: String,
     pub version: String,
+    /// Manifest-declared executable, relative to the installed plugin root.
+    pub entry: String,
     pub enabled: bool,
     pub build_pending: bool,
     /// Declared ABI protocol, if the manifest carries static runtime
@@ -316,6 +318,30 @@ pub struct PluginStatus {
     /// Human-readable static validation result. Legacy manifests are
     /// reported as valid file-only plugins but have no ABI descriptor.
     pub validation: String,
+}
+
+/// Fully checked local subprocess metadata consumed by the existing
+/// loadout bridge. Construction verifies the installed tree and never
+/// starts the entrypoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePlugin {
+    pub name: String,
+    pub version: String,
+    /// Canonical installed-plugin root.
+    pub root: PathBuf,
+    /// Canonical absolute entrypoint proven below `root`.
+    pub entry: PathBuf,
+    /// Literal process arguments declared by the static ABI block.
+    pub args: Vec<String>,
+    pub abi: AbiDescriptor,
+}
+
+/// Read-only plugin-store view. Unlike [`Installer::open`], opening an
+/// inspector never creates directories, sweeps recovery state, locks,
+/// or writes any file. It is therefore suitable for inert discovery.
+#[derive(Debug, Clone)]
+pub struct PluginInspector {
+    dir: PathBuf,
 }
 
 /// Knobs for `install_*`. `fail_after_files` is a test-only hook
