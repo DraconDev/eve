@@ -33,13 +33,6 @@ fn string<'a>(name: &str, object: &'a JVal, key: &str) -> Result<&'a str, Instal
         .ok_or_else(|| bad(name, format!("abi.{key} must be a string")))
 }
 
-fn valid_host_name(name: &str, value: &str) -> Result<(), InstallError> {
-    PluginId::new(value).map_err(|error| {
-        bad(name, format!("ABI {name} {:?} is invalid: {error}", value))
-    })?;
-    Ok(())
-}
-
 fn strings(name: &str, object: &JVal, key: &str) -> Result<Vec<String>, InstallError> {
     let JVal::Arr(items) = required(name, object, key)? else {
         return Err(bad(name, format!("abi.{key} must be an array")));
