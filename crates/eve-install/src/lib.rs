@@ -313,6 +313,9 @@ pub struct PluginStatus {
     pub tool_count: usize,
     /// True when the manifest has a complete, host-validated ABI block.
     pub abi_valid: bool,
+    /// Human-readable static validation result. Legacy manifests are
+    /// reported as valid file-only plugins but have no ABI descriptor.
+    pub validation: String,
 }
 
 /// Knobs for `install_*`. `fail_after_files` is a test-only hook
@@ -1864,21 +1867,32 @@ impl Installer {
                 .ok_or_else(|| InstallError::UnknownPlugin {
                     name: name.to_string(),
                 })?;
-        Ok(PluginStatus {
+        Ok(self.status_from_manifest(name, &manifest))
+    }
+
+    fn status_from_manifest(&self, name: &str, manifest: &Manifest) -> PluginStatus {
+        PluginStatus {
             name: name.to_string(),
             abi: manifest.abi.as_ref().map(|abi| abi.protocol.clone()),
             tool_count: manifest.abi.as_ref().map_or(0, |abi| abi.tools.len()),
             abi_valid: manifest.abi.is_some(),
-            version: manifest.version,
+            version: manifest.version.clone(),
             enabled: self.enabled_set().contains(name),
             build_pending: manifest
                 .build
                 .as_ref()
                 .is_some_and(|b| !b.approved || !b.ran),
-        })
+            validation: if manifest.abi.is_some() {
+                "ok".to_string()
+            } else {
+                "no static ABI descriptor".to_string()
+            },
+        }
     }
 
-    /// Read-only listing, sorted by name.
+    /// Read-only listing, sorted by name. Invalid trees are included
+    /// with `abi_valid=false` and a bounded diagnostic instead of
+    /// silently disappearing from operator-facing status.
     pub fn list(&self) -> Vec<PluginStatus> {
         let mut out = Vec::new();
         let Ok(entries) = fs::read_dir(&self.dir) else {
@@ -1892,8 +1906,35 @@ impl Installer {
             .collect();
         names.sort();
         for name in names {
-            if let Ok(status) = self.status(&name) {
-                out.push(status);
+            let path = self.dir.join(&name).join(MANIFEST_NAME);
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    out.push(PluginStatus {
+                        name,
+                        version: "<invalid>".to_string(),
+                        enabled: self.enabled_set().contains(&name),
+                        build_pending: false,
+                        abi: None,
+                        tool_count: 0,
+                        abi_valid: false,
+                        validation: format!("manifest unreadable: {error}"),
+                    });
+                    continue;
+                }
+            };
+            match parse_manifest(&name, &bytes) {
+                Ok(manifest) => out.push(self.status_from_manifest(&name, &manifest)),
+                Err(error) => out.push(PluginStatus {
+                    name,
+                    version: "<invalid>".to_string(),
+                    enabled: self.enabled_set().contains(&name),
+                    build_pending: false,
+                    abi: None,
+                    tool_count: 0,
+                    abi_valid: false,
+                    validation: error.to_string(),
+                }),
             }
         }
         out
