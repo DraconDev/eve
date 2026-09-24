@@ -6,6 +6,7 @@
 use super::InstallError;
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
 use eve_plugin_api::registry::{Contribution, ContributionKind, HookClass};
+use eve_core::ids::PluginId;
 use eve_provider::JVal;
 use std::collections::BTreeSet;
 
@@ -32,6 +33,13 @@ fn string<'a>(name: &str, object: &'a JVal, key: &str) -> Result<&'a str, Instal
         .ok_or_else(|| bad(name, format!("abi.{key} must be a string")))
 }
 
+fn valid_host_name(name: &str, value: &str) -> Result<(), InstallError> {
+    PluginId::new(value).map_err(|error| {
+        bad(name, format!("ABI {name} {:?} is invalid: {error}", value))
+    })?;
+    Ok(())
+}
+
 fn strings(name: &str, object: &JVal, key: &str) -> Result<Vec<String>, InstallError> {
     let JVal::Arr(items) = required(name, object, key)? else {
         return Err(bad(name, format!("abi.{key} must be an array")));
@@ -47,6 +55,9 @@ fn strings(name: &str, object: &JVal, key: &str) -> Result<Vec<String>, InstallE
                 .ok_or_else(|| bad(name, format!("abi.{key} entries must be strings")))?;
             if value.is_empty() || value.len() > MAX_ABI_TEXT {
                 return Err(bad(name, format!("abi.{key} entry has invalid length")));
+            }
+            if value.bytes().any(|byte| byte == 0 || byte.is_ascii_control()) {
+                return Err(bad(name, format!("abi.{key} entry contains a control byte")));
             }
             Ok(value.to_string())
         })
@@ -91,6 +102,9 @@ fn fields(name: &str, value: Option<&JVal>, key: &str) -> Result<Vec<ParamField>
         if field_name.is_empty() || field_name.len() > 128 {
             return Err(bad(name, format!("ABI parameter name is too long")));
         }
+        PluginId::new(&field_name).map_err(|error| {
+            bad(name, format!("ABI parameter name {field_name:?} is invalid: {error}"))
+        })?;
         if !seen.insert(field_name.clone()) {
             return Err(bad(name, format!("duplicate ABI parameter {field_name:?}")));
         }
@@ -119,6 +133,8 @@ fn descriptor(name: &str, value: &JVal) -> Result<ToolDescriptor, InstallError> 
     if tool_name.is_empty() || tool_name.len() > 128 {
         return Err(bad(name, "ABI tool name has invalid length"));
     }
+    PluginId::new(&tool_name)
+        .map_err(|error| bad(name, format!("ABI tool name {tool_name:?} is invalid: {error}")))?;
     let description = string(name, value, "description")?.to_string();
     if description.is_empty() || description.len() > MAX_ABI_TEXT {
         return Err(bad(name, "ABI tool description must be 1-1024 bytes"));
@@ -169,6 +185,9 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
         if contribution_name.is_empty() || contribution_name.len() > 128 {
             return Err(bad(name, "ABI contribution name has invalid length"));
         }
+        PluginId::new(&contribution_name).map_err(|error| {
+            bad(name, format!("ABI contribution name {contribution_name:?} is invalid: {error}"))
+        })?;
         if !contribution_names.insert(contribution_name.clone()) {
             return Err(bad(name, format!("duplicate ABI contribution {contribution_name:?}")));
         }
@@ -206,6 +225,9 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
         ));
     }
     let args = strings(name, value, "args")?;
+    if args.iter().any(|arg| arg.starts_with('<') && arg.ends_with('>')) {
+        return Err(bad(name, "ABI args must be literal values, not host placeholders"));
+    }
     Ok(super::AbiDescriptor {
         protocol: protocol.to_string(),
         contributions,

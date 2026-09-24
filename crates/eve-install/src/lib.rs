@@ -1911,7 +1911,7 @@ impl Installer {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     out.push(PluginStatus {
-                        name,
+                        name: name.clone(),
                         version: "<invalid>".to_string(),
                         enabled: self.enabled_set().contains(&name),
                         build_pending: false,
@@ -1926,7 +1926,7 @@ impl Installer {
             match parse_manifest(&name, &bytes) {
                 Ok(manifest) => out.push(self.status_from_manifest(&name, &manifest)),
                 Err(error) => out.push(PluginStatus {
-                    name,
+                    name: name.clone(),
                     version: "<invalid>".to_string(),
                     enabled: self.enabled_set().contains(&name),
                     build_pending: false,
