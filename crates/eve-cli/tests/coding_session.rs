@@ -204,7 +204,7 @@ fn serve_provider(
         .map_err(|error| format!("set listener nonblocking: {error}"))?;
     let deadline = Instant::now() + SERVER_DEADLINE;
     for (index, body) in responses.into_iter().enumerate() {
-        let mut stream = loop {
+        let stream = loop {
             if Instant::now() >= deadline {
                 return Err(format!(
                     "timed out waiting for provider request {}",
@@ -257,24 +257,36 @@ fn json_string(value: &str) -> String {
 }
 
 fn text_response(text: &str) -> String {
+    let content = json_string(text);
     format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}}}\n\ndata: [DONE]\n\n",
-        content = json_string(text)
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{content}}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+fn tool_delta(index: usize, id: &str, name: &str, arguments_json: &str) -> String {
+    let function = format!(
+        r#"{{"name":"{name}","arguments":{arguments}}}"#,
+        arguments = json_string(arguments_json)
+    );
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\"{id}\",\"function\":{function}}}]}},\"finish_reason\":null}}]}}\n\n"
     )
 }
 
 fn tool_plan_response(edit_path_json: &str) -> String {
-    let read = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-read-1\",\"function\":{{\"name\":\"fs/read\",\"arguments\":\"{{\\\"path\\\":{edit_path_json}}}\"}}}]}},\"finish_reason\":null}}]}}\n\n"
-    );
-    let edit = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"call-edit-1\",\"function\":{{\"name\":\"fs/edit\",\"arguments\":\"{{\\\"path\\\":{edit_path_json},\\\"expected\\\":\\\"before\\\",\\\"replacement\\\":\\\"after\\\"}}\"}}}]}},\"finish_reason\":null}}]}}\n\n"
-    );
-    let verify = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call-verify-1\",\"function\":{\"name\":\"bash/run\",\"arguments\":\"{\\\"command\\\":\\\"grep -q after note.txt && printf verified\\\"}\"}}]},\"finish_reason\":null}]}\n\n";
-    format!("{read}{edit}{verify}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}}}\n\ndata: [DONE]\n\n")
+    let read_arguments = format!(r#"{{"path":{edit_path_json}}}"#);
+    let edit_arguments =
+        format!(r#"{{"path":{edit_path_json},"expected":"before","replacement":"after"}}"#);
+    let verify_arguments = r#"{"command":"grep -q after note.txt && printf verified"}"#;
+    format!(
+        "{}{}{}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}}}\n\ndata: [DONE]\n\n",
+        tool_delta(0, "call-read-1", "fs/read", &read_arguments),
+        tool_delta(1, "call-edit-1", "fs/edit", &edit_arguments),
+        tool_delta(2, "call-verify-1", "bash/run", verify_arguments),
+    )
 }
 
-fn read_http_request(stream: &TcpStream) -> std::io::Result<String> {
+fn read_http_request(mut stream: &TcpStream) -> std::io::Result<String> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
     let header_end = loop {
