@@ -33,7 +33,13 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     fs::create_dir_all(&project).expect("create project");
     fs::create_dir_all(&home).expect("create home");
     fs::write(project.join("note.txt"), "before\n").expect("write initial project file");
-    fs::write(&credentials, "{}\n").expect("write credentials file");
+    fs::write(&credentials, "").expect("write credentials file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600))
+            .expect("protect credentials file");
+    }
     fs::write(
         &catalog,
         r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
