@@ -2197,6 +2197,12 @@ impl ChatSession {
     }
 
     fn dispatch_tool_with_id(&mut self, call_id: &str, name: &str, args: &[u8]) {
+        // Approval records are session-global and have no call-id field;
+        // snapshot the log so this dispatch can only attribute the
+        // record it actually causes.  A cancelled/failed run must not
+        // inherit a previous call's grant or output.
+        let approval_start = self.agent_loop.approval_log().len();
+        self.shell_output.borrow_mut().clear();
         self.queue.borrow_mut().push_back(ProviderEvent::ToolCall {
             id: call_id.to_string(),
             name: name.to_string(),
@@ -2210,7 +2216,7 @@ impl ChatSession {
             return;
         }
         self.sync_tool_strip();
-        let record = self.agent_loop.approval_log().last().cloned();
+        let record = self.agent_loop.approval_log().get(approval_start).cloned();
         match record {
             Some(record) if record.decision.is_grant() => {
                 let output = self.shell_output.borrow().clone();
@@ -5093,6 +5099,174 @@ mod tests {
                 .any(|line| line.contains("view matches journal")),
             "cancel journals nothing at all"
         );
+    }
+
+    /// Complete model plans run in provider order and retain the
+    /// provider's call ids through the durable loop and view.
+    #[test]
+    fn model_plans_preserve_order_and_call_ids() {
+        let dir = scratch();
+        let project = scratch();
+        let first_file = project.join("first.txt");
+        let second_file = project.join("second.txt");
+        std::fs::write(&first_file, "one").expect("first fixture");
+        std::fs::write(&second_file, "two").expect("second fixture");
+        let mut session = session(&dir, None);
+        session.project_dir = project;
+        let plan = |id: &str, path: &Path, old: &str, new: &str| crate::turn::ToolCallPlan {
+            id: id.to_string(),
+            name: EDIT_TOOL.to_string(),
+            args: format!(
+                "{{\"path\":\"{}\",\"old\":\"{}\",\"new\":\"{}\"}}",
+                path.display(),
+                old,
+                new
+            )
+            .into_bytes(),
+        };
+        session
+            .pending_model_calls
+            .push_back(plan("provider-call-a", &first_file, "one", "ONE"));
+        session
+            .pending_model_calls
+            .push_back(plan("provider-call-b", &second_file, "two", "TWO"));
+        session.process_next_model_call();
+
+        assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
+        assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
+        let log = session.agent_loop.approval_log();
+        assert_eq!(log.len(), 2, "one approval row per plan: {log:?}");
+        let journal = String::from_utf8_lossy(
+            &std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads"),
+        );
+        let first_at = journal.find("provider-call-a").expect("first id journaled");
+        let second_at = journal
+            .find("provider-call-b")
+            .expect("second id journaled");
+        assert!(first_at < second_at, "provider order is durable");
+    }
+
+    /// A model-originated Ask is handled by the same explicit modal as
+    /// a local escape; `y` grants and the call keeps its provider id.
+    #[test]
+    fn model_ask_yes_preserves_provider_id() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session
+            .pending_model_calls
+            .push_back(crate::turn::ToolCallPlan {
+                id: "provider-ask-1".to_string(),
+                name: SHELL_TOOL.to_string(),
+                args: br#"{"command":"printf model-ask-ran"}"#.to_vec(),
+            });
+        session.process_next_model_call();
+        let prompt = session.view.permission().expect("model Ask prompts");
+        assert_eq!(prompt.tool, SHELL_TOOL);
+        session.answer_pending(key(KeyCode::Char('y')));
+        assert!(session.view.permission().is_none());
+        assert!(session
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.role == Role::Assistant && line.text.contains("model-ask-ran")));
+        assert!(session.view.lines().iter().any(|line| {
+            line.role == Role::System && line.text.contains("[approval tool/shell")
+        }));
+        let journal = String::from_utf8_lossy(
+            &std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads"),
+        );
+        assert!(journal.contains("provider-ask-1"), "{journal}");
+    }
+
+    /// `n` settles a model Ask through the denial path and never
+    /// executes the command.
+    #[test]
+    fn model_ask_no_records_denial() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session
+            .pending_model_calls
+            .push_back(crate::turn::ToolCallPlan {
+                id: "provider-ask-no".to_string(),
+                name: SHELL_TOOL.to_string(),
+                args: br#"{"command":"printf must-not-run"}"#.to_vec(),
+            });
+        session.process_next_model_call();
+        assert!(session.view.permission().is_some());
+        session.answer_pending(key(KeyCode::Char('n')));
+        assert!(session.view.permission().is_none());
+        assert!(!session
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.role == Role::Assistant && line.text.contains("must-not-run")));
+        assert!(session.agent_loop.approval_log().iter().any(|record| {
+            record.tool == SHELL_TOOL && format!("{:?}", record.decision) == "DeniedByAsk"
+        }));
+    }
+
+    /// Esc cancels only the current model plan; a later plan remains
+    /// pending and can still be answered explicitly.
+    #[test]
+    fn model_ask_esc_leaves_later_plan_pending() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for (id, command) in [
+            ("provider-esc-1", "printf first-must-not-run"),
+            ("provider-esc-2", "printf second-may-run"),
+        ] {
+            session
+                .pending_model_calls
+                .push_back(crate::turn::ToolCallPlan {
+                    id: id.to_string(),
+                    name: SHELL_TOOL.to_string(),
+                    args: format!("{{\"command\":\"{command}\"}}").into_bytes(),
+                });
+        }
+        session.process_next_model_call();
+        assert!(session.view.permission().is_some());
+        session.answer_pending(key(KeyCode::Esc));
+        assert!(
+            session.view.permission().is_some(),
+            "the next Ask is still pending"
+        );
+        session.answer_pending(key(KeyCode::Char('y')));
+        assert!(session.view.permission().is_none());
+        let text: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(text.iter().any(|line| line.contains("second-may-run")));
+        assert!(!text.iter().any(|line| line.contains("first-must-not-run")));
+    }
+
+    /// A cancelled dispatch cannot reuse the previous grant/output;
+    /// approval attribution is per dispatch, not a global last row.
+    #[test]
+    fn cancelled_dispatch_does_not_reuse_stale_approval() {
+        let dir = scratch();
+        let project = scratch();
+        let file = project.join("stale.txt");
+        std::fs::write(&file, "before").expect("fixture");
+        let mut session = session(&dir, None);
+        session.project_dir = project.clone();
+        let args = br#"{"path":"PLACEHOLDER","old":"before","new":"after"}"#.to_vec();
+        let first_args = String::from_utf8_lossy(&args)
+            .replace("PLACEHOLDER", &file.display().to_string())
+            .into_bytes();
+        session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args);
+        assert!(session
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.role == Role::Assistant && line.text.contains("after")));
+        session.agent_loop.cancel();
+        session.dispatch_tool_with_id("cancelled-call", EDIT_TOOL, &first_args);
+        assert!(banner_text(&session).contains("no approval record"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
     }
 
     /// `/policy` reports the rule; garbage is refused loudly.
