@@ -134,10 +134,12 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[1]
     );
 
-    let journal = fs::read_to_string(session_root.join("segments/seg-000001.evej"))
-        .expect("read coding journal");
-    assert!(journal.contains("call-admitted"), "journal: {journal}");
-    assert!(journal.contains("call-settled"), "journal: {journal}");
+    let journal = String::from_utf8_lossy(
+        &fs::read(session_root.join("segments/seg-000001.evej")).expect("read coding journal"),
+    )
+    .to_string();
+    assert!(journal.contains("call_admitted"), "journal: {journal}");
+    assert!(journal.contains("call_settled"), "journal: {journal}");
     assert!(journal.contains("call-edit-1"), "journal: {journal}");
     assert!(journal.contains("call-verify-1"), "journal: {journal}");
 
@@ -185,7 +187,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         "resume must append journal events: first={first_high_water}, final={final_high_water}"
     );
     assert!(
-        final_replay_text.contains("call-settled"),
+        final_replay_text.contains("call_settled"),
         "replay: {final_replay_text}"
     );
 }
