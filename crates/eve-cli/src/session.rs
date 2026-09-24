@@ -5706,21 +5706,31 @@ mod tests {
     #[test]
     fn exec_turn_rejects_a_failed_call_before_a_later_success() {
         let dir = scratch();
+        let missing = dir.join("missing.txt");
+        let present = dir.join("present.txt");
+        std::fs::write(&present, "before").expect("fixture");
         let mut session = session(&dir, None);
         session.agent_loop.set_approval_default(PolicyRule::Allow);
         session
             .agent_loop
-            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+            .set_approval_tool_rule(EDIT_TOOL, PolicyRule::Allow);
+        let edit_args = |path: &Path| {
+            format!(
+                r#"{{"path":"{}","old":"before","new":"after"}}"#,
+                path.display()
+            )
+            .into_bytes()
+        };
         session.queue.borrow_mut().extend([
             ProviderEvent::ToolCall {
                 id: "failed-call".to_string(),
-                name: SHELL_TOOL.to_string(),
-                args: encode_command("false"),
+                name: EDIT_TOOL.to_string(),
+                args: edit_args(&missing),
             },
             ProviderEvent::ToolCall {
                 id: "successful-call".to_string(),
-                name: SHELL_TOOL.to_string(),
-                args: encode_command("printf later-success"),
+                name: EDIT_TOOL.to_string(),
+                args: edit_args(&present),
             },
         ]);
         let result = session.exec_turn("headless");
@@ -5735,8 +5745,8 @@ mod tests {
         assert_eq!(
             *session.calls.borrow(),
             vec![
-                (SHELL_TOOL.to_string(), false),
-                (SHELL_TOOL.to_string(), true)
+                (EDIT_TOOL.to_string(), false),
+                (EDIT_TOOL.to_string(), true)
             ]
         );
     }
