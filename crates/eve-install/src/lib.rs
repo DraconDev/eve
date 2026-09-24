@@ -1980,6 +1980,81 @@ fn render_manifest(manifest: &Manifest) -> String {
         out.push('}');
     }
     out.push(']');
+    if let Some(abi) = &manifest.abi {
+        fn contribution_kind(kind: eve_plugin_api::registry::ContributionKind) -> &'static str {
+            use eve_plugin_api::registry::{ContributionKind, HookClass};
+            match kind {
+                ContributionKind::Tool => "tool",
+                ContributionKind::Provider => "provider",
+                ContributionKind::Hook(HookClass::Advisory) => "hook",
+                ContributionKind::Hook(HookClass::Permission) => "hook:permission",
+                ContributionKind::Hook(HookClass::Observer) => "hook:observer",
+            }
+        }
+        fn param_kind(kind: eve_plugin_api::approval::ParamKind) -> &'static str {
+            use eve_plugin_api::approval::ParamKind;
+            match kind {
+                ParamKind::String => "string",
+                ParamKind::Integer => "integer",
+                ParamKind::Number => "number",
+                ParamKind::Boolean => "boolean",
+            }
+        }
+        out.push_str(",\"abi\":{\"protocol\":");
+        out.push_str(&esc(&abi.protocol));
+        out.push_str(",\"contributions\":[");
+        for (index, contribution) in abi.contributions.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"kind\":");
+            out.push_str(&esc(contribution_kind(contribution.kind)));
+            out.push_str(",\"name\":");
+            out.push_str(&esc(&contribution.name));
+            out.push('}');
+        }
+        out.push_str("],\"tools\":[");
+        for (index, tool) in abi.tools.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            out.push_str(&esc(&tool.name));
+            out.push_str(",\"description\":");
+            out.push_str(&esc(&tool.description));
+            out.push_str(",\"params\":{\"required\":[");
+            for (field_index, field) in tool.params.required.iter().enumerate() {
+                if field_index > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                out.push_str(&esc(&field.name));
+                out.push_str(",\"kind\":");
+                out.push_str(&esc(param_kind(field.kind)));
+                out.push('}');
+            }
+            out.push_str("],\"optional\":[");
+            for (field_index, field) in tool.params.optional.iter().enumerate() {
+                if field_index > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"name\":");
+                out.push_str(&esc(&field.name));
+                out.push_str(",\"kind\":");
+                out.push_str(&esc(param_kind(field.kind)));
+                out.push('}');
+            }
+            out.push_str("]}}");
+        }
+        out.push_str("],\"args\":[");
+        for (index, arg) in abi.args.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&esc(arg));
+        }
+        out.push_str("]}");
+    }
     if let Some(binary) = &manifest.cargo_binary {
         out.push_str(",\"cargo\":{\"binary\":");
         out.push_str(&esc(binary));
