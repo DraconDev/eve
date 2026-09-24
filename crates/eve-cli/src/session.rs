@@ -6,9 +6,7 @@
 //! drive the same function without a terminal. Lines starting with
 //! `/` dispatch to slash commands; anything else submits a turn.
 
-use eve_cli::command_registry::{
-    CommandCategory, CommandId, CommandRegistry, InvocationSource,
-};
+use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::PolicyRule;
 use eve_tui::chat::{ChatView, Role};
@@ -2076,12 +2074,7 @@ impl ChatSession {
     }
 
     fn cmd_tools(&mut self) {
-        let tools: Vec<String> = self
-            .agent_loop
-            .tool_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let tools = self.agent_loop.tool_names();
         self.view.push_system(&format!(
             "tools ({}): {}",
             tools.len(),
