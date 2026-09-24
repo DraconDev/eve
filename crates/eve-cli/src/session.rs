@@ -10,7 +10,7 @@ use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
-use eve_tui::chat::{ChatView, Role};
+use eve_tui::chat::{ChatView, PaletteAction, PaletteCommand, Role};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1158,8 +1158,27 @@ impl ChatSession {
             destructive_ask,
             active_loadout,
         )?;
+        let commands = CommandRegistry::builtins()
+            .map_err(|error| format!("command registry unavailable: {error}"))?;
+        let palette_commands: Vec<PaletteCommand> = commands
+            .session_specs()
+            .into_iter()
+            .map(|spec| {
+                PaletteCommand::new(
+                    spec.canonical,
+                    spec.argument_hint,
+                    spec.summary,
+                    spec.category.as_str(),
+                    spec.surface.as_str(),
+                    spec.trust.as_str(),
+                    spec.destructive,
+                )
+            })
+            .collect();
+        let mut view = ChatView::new();
+        view.set_palette_commands(palette_commands);
         let mut session = Self {
-            view: ChatView::new(),
+            view,
             queue,
             agent_loop,
             live,
@@ -1179,8 +1198,7 @@ impl ChatSession {
             policy_rule: PolicyRule::Allow,
             destructive_ask,
             trust: None,
-            commands: CommandRegistry::builtins()
-                .map_err(|error| format!("command registry unavailable: {error}"))?,
+            commands,
             loadout_status,
             tool_defs,
         };
@@ -1792,6 +1810,8 @@ impl ChatSession {
     /// driver should quit. Approval prompts own the keyboard first;
     /// mouse events still reach the view's scrollback handler.
     pub(crate) fn handle_event(&mut self, event: &Event, draw: &mut dyn FnMut(&ChatView)) -> bool {
+        // A pending approval is modal and must win over every other
+        // keyboard owner, including an already-open palette.
         if self.pending_tool.is_some() {
             if let Event::Key(key) = event {
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1803,6 +1823,12 @@ impl ChatSession {
             return false;
         }
         match event {
+            // Escape closes palette state before it can quit the
+            // session. The palette's own key router handles the close.
+            Event::Key(key) if self.view.palette_is_open() => {
+                self.handle_key(*key, draw);
+                false
+            }
             Event::Key(key)
                 if key.code == KeyCode::Esc
                     || (key.code == KeyCode::Char('c')
@@ -1833,6 +1859,20 @@ impl ChatSession {
             draw(&self.view);
             return;
         }
+        if self.view.palette_is_open() {
+            match self.view.handle_palette_key(key) {
+                PaletteAction::Dispatch(line) => {
+                    // The palette only supplies a canonical line. The
+                    // existing ChatSession resolver and handlers remain
+                    // the sole dispatch path, preserving policy/journal
+                    // semantics for every surface.
+                    self.run_slash(&line);
+                }
+                PaletteAction::Close | PaletteAction::Updated | PaletteAction::Ignored => {}
+            }
+            draw(&self.view);
+            return;
+        }
         match key.code {
             KeyCode::Enter => {
                 let text = self.view.take_input();
@@ -1852,7 +1892,9 @@ impl ChatSession {
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                if !self
+                if c == '/' && self.view.input().is_empty() {
+                    self.view.open_palette();
+                } else if !self
                     .view
                     .handle_event(&ratatui::crossterm::event::Event::Key(key), 24)
                 {
