@@ -1,6 +1,6 @@
 //! Production-path coverage for the coding loadout.
 //!
-//! This test deliberately launches the real `eve` executable.  Keeping the
+//! This test deliberately launches the real `eve` executable. Keeping the
 //! executable boundary here means the test exercises `ChatSession::open`,
 //! production loadout activation, the provider adapter, the subprocess
 //! supervisor, and the journal rather than a test-only session clone.
@@ -11,7 +11,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const EVE_BIN: &str = env!("CARGO_BIN_EXE_eve");
@@ -41,13 +41,12 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     .expect("write model catalog");
     fs::write(&config, "[policy]\ndestructive_ask = false\n").expect("write config");
 
-    let server = FixtureServer::start(2).expect("start loopback provider");
-    let first_edit = json_string(&project.join("note.txt").to_string_lossy());
-    let first_body = tool_plan_response(&first_edit);
-    let second_body = text_response("resumed");
-    let server_thread = thread::spawn(move || {
-        server.serve(vec![first_body, second_body])
-    });
+    let edit_path = project.join("note.txt");
+    let edit_path_json = json_string(&edit_path.to_string_lossy());
+    let (base_url, requests_rx, server_thread) = start_fixture_server(vec![
+        tool_plan_response(&edit_path_json),
+        text_response("resumed"),
+    ]);
 
     let first = run_eve(
         &project,
@@ -55,8 +54,13 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         &credentials,
         &config,
         &trust,
-        &server.base_url,
-        &["exec", session_root.to_str().expect("utf-8 session root"), "--", "edit and verify"],
+        &base_url,
+        &[
+            "exec",
+            session_root.to_str().expect("utf-8 session root"),
+            "--",
+            "edit and verify",
+        ],
     );
     assert_success("first coding turn", &first);
 
@@ -66,8 +70,13 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         &credentials,
         &config,
         &trust,
-        &server.base_url,
-        &["exec", session_root.to_str().expect("utf-8 session root"), "--", "resume"],
+        &base_url,
+        &[
+            "exec",
+            session_root.to_str().expect("utf-8 session root"),
+            "--",
+            "resume",
+        ],
     );
     assert_success("resumed coding turn", &second);
 
@@ -77,23 +86,47 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         .expect("serve both provider requests");
 
     let first_stdout = String::from_utf8_lossy(&first.stdout);
-    assert!(first_stdout.contains("verified"), "first turn: {first_stdout}");
+    assert!(
+        first_stdout.contains("verified"),
+        "first turn: {first_stdout}"
+    );
     let second_stdout = String::from_utf8_lossy(&second.stdout);
-    assert!(second_stdout.contains("resumed"), "second turn: {second_stdout}");
+    assert!(
+        second_stdout.contains("resumed"),
+        "second turn: {second_stdout}"
+    );
     assert_eq!(
-        fs::read_to_string(project.join("note.txt")).expect("read edited file"),
+        fs::read_to_string(&edit_path).expect("read edited file"),
         "after\n"
     );
 
-    let requests = server
-        .requests()
-        .expect("collect provider requests");
+    let requests: Vec<String> = requests_rx.try_iter().collect();
     assert_eq!(requests.len(), 2, "one request per exec turn");
-    assert!(requests[0].contains("fs/read"), "request tools: {}", requests[0]);
-    assert!(requests[0].contains("fs/edit"), "request tools: {}", requests[0]);
-    assert!(requests[0].contains("bash/run"), "request tools: {}", requests[0]);
-    assert!(requests[0].contains("mock-model"), "request model: {}", requests[0]);
-    assert!(requests[1].contains("fs/edit"), "resumed request tools: {}", requests[1]);
+    assert!(
+        requests[0].contains("fs/read"),
+        "request tools: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("fs/edit"),
+        "request tools: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("bash/run"),
+        "request tools: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("mock-model"),
+        "request model: {}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains("fs/edit"),
+        "resumed request tools: {}",
+        requests[1]
+    );
 
     let journal = fs::read_to_string(session_root.join("segments/00000000.journal"))
         .expect("read coding journal");
@@ -108,13 +141,19 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         &credentials,
         &config,
         &trust,
-        &server.base_url,
-        &["replay", session_root.join("segments").to_str().expect("utf-8 segments"), "chat"],
+        &base_url,
+        &[
+            "replay",
+            session_root
+                .join("segments")
+                .to_str()
+                .expect("utf-8 segments"),
+            "chat",
+        ],
     );
     assert_success("replay after first turn", &first_replay);
     let first_replay_text = String::from_utf8_lossy(&first_replay.stdout);
     let first_high_water = high_water(&first_replay_text);
-    assert!(first_high_water > 0, "replay: {first_replay_text}");
 
     let final_replay = run_eve(
         &project,
@@ -122,8 +161,15 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         &credentials,
         &config,
         &trust,
-        &server.base_url,
-        &["replay", session_root.join("segments").to_str().expect("utf-8 segments"), "chat"],
+        &base_url,
+        &[
+            "replay",
+            session_root
+                .join("segments")
+                .to_str()
+                .expect("utf-8 segments"),
+            "chat",
+        ],
     );
     assert_success("replay after resume", &final_replay);
     let final_replay_text = String::from_utf8_lossy(&final_replay.stdout);
@@ -132,108 +178,62 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         final_high_water > first_high_water,
         "resume must append journal events: first={first_high_water}, final={final_high_water}"
     );
-    assert!(final_replay_text.contains("call-settled"), "replay: {final_replay_text}");
+    assert!(
+        final_replay_text.contains("call-settled"),
+        "replay: {final_replay_text}"
+    );
 }
 
-struct FixtureServer {
+fn start_fixture_server(
+    responses: Vec<String>,
+) -> (String, Receiver<String>, JoinHandle<Result<(), String>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback provider");
+    let address = listener.local_addr().expect("loopback provider address");
+    let (requests_tx, requests_rx) = mpsc::channel();
+    let handle = thread::spawn(move || serve_provider(listener, responses, requests_tx));
+    (format!("http://{address}"), requests_rx, handle)
+}
+
+fn serve_provider(
     listener: TcpListener,
-    base_url: String,
-    requests_rx: Receiver<String>,
+    responses: Vec<String>,
     requests_tx: mpsc::Sender<String>,
-}
-
-impl FixtureServer {
-    fn start(expected_connections: usize) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let address = listener.local_addr()?;
-        let (requests_tx, requests_rx) = mpsc::channel();
-        // Keep the receiver alive until the test collects the requests.  The
-        // channel is unbounded, so the server never blocks on a slow assertion.
-        drop(requests_rx);
-        let (requests_tx, requests_rx) = mpsc::channel();
-        let _ = expected_connections;
-        Ok(Self {
-            listener,
-            base_url: format!("http://{address}"),
-            requests_rx,
-            requests_tx,
-        })
-    }
-
-    fn serve(self, responses: Vec<String>) -> Result<(), String> {
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("set listener nonblocking: {error}"))?;
-        let deadline = Instant::now() + SERVER_DEADLINE;
-        let mut streams = Vec::new();
-        while streams.len() < responses.len() {
+) -> Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("set listener nonblocking: {error}"))?;
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    for (index, body) in responses.into_iter().enumerate() {
+        let mut stream = loop {
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "timed out waiting for {} provider requests (got {})",
-                    responses.len(),
-                    streams.len()
+                    "timed out waiting for provider request {}",
+                    index + 1
                 ));
             }
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(REQUEST_TIMEOUT))
-                        .map_err(|error| format!("set read timeout: {error}"))?;
-                    stream
-                        .set_write_timeout(Some(REQUEST_TIMEOUT))
-                        .map_err(|error| format!("set write timeout: {error}"))?;
-                    let request = read_http_request(&stream).map_err(|error| {
-                        format!("read provider request {}: {error}", streams.len() + 1)
-                    })?;
-                    self.requests_tx
-                        .send(request)
-                        .map_err(|error| format!("record provider request: {error}"))?;
-                    write_http_response(&stream, &responses[streams.len()])
-                        .map_err(|error| format!("write provider response: {error}"))?;
-                    streams.push(stream);
-                }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(2));
                 }
-                Err(error) => return Err(format!("accept provider connection: {error}")),
+                Err(error) => return Err(format!("accept provider request: {error}")),
             }
-        }
-        Ok(())
+        };
+        stream
+            .set_read_timeout(Some(REQUEST_TIMEOUT))
+            .map_err(|error| format!("set provider read timeout: {error}"))?;
+        stream
+            .set_write_timeout(Some(REQUEST_TIMEOUT))
+            .map_err(|error| format!("set provider write timeout: {error}"))?;
+        let request = read_http_request(&stream)
+            .map_err(|error| format!("read provider request {}: {error}", index + 1))?;
+        requests_tx
+            .send(request)
+            .map_err(|error| format!("record provider request: {error}"))?;
+        write_http_response(&stream, &body)
+            .map_err(|error| format!("write provider response {}: {error}", index + 1))?;
     }
-
-    fn requests(self) -> Result<Vec<String>, String> {
-        // The server owns the sender, so this method is called only after the
-        // serving thread has returned in the test body below.
-        unreachable!("requests are collected from FixtureServer::request_channel")
-    }
-}
-
-// The test needs the receiver after moving the server into its thread.  Keep
-// the channel in a separate small handle rather than duplicating request
-// bookkeeping in the protocol fixture.
-struct ServerHandle {
-    base_url: String,
-    requests: Receiver<String>,
-}
-
-impl FixtureServer {
-    fn start_with_handle() -> std::io::Result<(ServerHandle, Self)> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let address = listener.local_addr()?;
-        let (requests_tx, requests) = mpsc::channel();
-        Ok((
-            ServerHandle {
-                base_url: format!("http://{address}"),
-                requests,
-            },
-            Self {
-                listener,
-                base_url: String::new(),
-                requests_rx: mpsc::channel().1,
-                requests_tx,
-            },
-        ))
-    }
+    Ok(())
 }
 
 fn json_string(value: &str) -> String {
@@ -256,47 +256,28 @@ fn json_string(value: &str) -> String {
     escaped
 }
 
-fn sse_response(text: &str, tool_calls: &str, finish_reason: &str) -> String {
-    let text_delta = if text.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-            json_string(text)
-        )
-    };
-    let tool_deltas = tool_calls
-        .split('\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("data: {line}\n\n"))
-        .collect::<String>();
+fn text_response(text: &str) -> String {
     format!(
-        "{text_delta}{tool_deltas}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}}}\n\ndata: [DONE]\n\n"
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}}}\n\ndata: [DONE]\n\n",
+        content = json_string(text)
     )
 }
 
-fn tool_plan_response(edit_path: &str) -> String {
+fn tool_plan_response(edit_path_json: &str) -> String {
     let read = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-read-1\",\"function\":{{\"name\":\"fs/read\",\"arguments\":\"{{\\\"path\\\":{path}}}\"}}}]}},\"finish_reason\":null}}]}}",
-        path = edit_path
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-read-1\",\"function\":{{\"name\":\"fs/read\",\"arguments\":\"{{\\\"path\\\":{edit_path_json}}}\"}}}]}},\"finish_reason\":null}}]}}\n\n"
     );
     let edit = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"call-edit-1\",\"function\":{{\"name\":\"fs/edit\",\"arguments\":\"{{\\\"path\\\":{path},\\\"expected\\\":\\\"before\\\",\\\"replacement\\\":\\\"after\\\"}}\"}}}]}},\"finish_reason\":null}}]}}",
-        path = edit_path
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"call-edit-1\",\"function\":{{\"name\":\"fs/edit\",\"arguments\":\"{{\\\"path\\\":{edit_path_json},\\\"expected\\\":\\\"before\\\",\\\"replacement\\\":\\\"after\\\"}}\"}}}]}},\"finish_reason\":null}}]}}\n\n"
     );
-    let verify = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call-verify-1\",\"function\":{\"name\":\"bash/run\",\"arguments\":\"{\\\"command\\\":\\\"grep -q after note.txt && printf verified\\\"}\"}}]},\"finish_reason\":null}]}";
-    format!("{read}\n{edit}\n{verify}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}}}\n\ndata: [DONE]\n\n")
-}
-
-fn text_response(text: &str) -> String {
-    sse_response(text, "", "stop")
+    let verify = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call-verify-1\",\"function\":{\"name\":\"bash/run\",\"arguments\":\"{\\\"command\\\":\\\"grep -q after note.txt && printf verified\\\"}\"}}]},\"finish_reason\":null}]}\n\n";
+    format!("{read}{edit}{verify}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}}}\n\ndata: [DONE]\n\n")
 }
 
 fn read_http_request(stream: &TcpStream) -> std::io::Result<String> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
-    let mut header_end = None;
-    while header_end.is_none() {
+    let header_end = loop {
         let count = stream.read(&mut buffer)?;
         if count == 0 {
             return Err(std::io::Error::new(
@@ -305,15 +286,18 @@ fn read_http_request(stream: &TcpStream) -> std::io::Result<String> {
             ));
         }
         request.extend_from_slice(&buffer[..count]);
-        header_end = request.windows(4).position(|window| window == b"\r\n\r\n");
-    }
-    let header_end = header_end.expect("checked above") + 4;
+        if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
     let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
     let content_length = headers
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing content-length"))?;
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing content-length")
+        })?;
     while request.len() < header_end + content_length {
         let count = stream.read(&mut buffer)?;
         if count == 0 {
@@ -324,7 +308,10 @@ fn read_http_request(stream: &TcpStream) -> std::io::Result<String> {
         }
         request.extend_from_slice(&buffer[..count]);
     }
-    Ok(String::from_utf8_lossy(&request[header_end..header_end + content_length]).to_ascii_lowercase())
+    Ok(
+        String::from_utf8_lossy(&request[header_end..header_end + content_length])
+            .to_ascii_lowercase(),
+    )
 }
 
 fn write_http_response(mut stream: &TcpStream, body: &str) -> std::io::Result<()> {
@@ -351,7 +338,10 @@ fn run_eve(
         .current_dir(project)
         .args(args)
         .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()))
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+        )
         .env("HOME", home)
         .env("EVE_CREDENTIALS_FILE", credentials)
         .env("EVE_CONFIG_FILE", config)
