@@ -35,21 +35,27 @@ fn one_live_openai_compatible_request() {
     };
     let adapter = eve_provider::OpenAiAdapter::new(&config)
         .expect("live OpenAI-compatible adapter configuration is valid");
+    let request = eve_provider::ChatRequest {
+        model: model.clone(),
+        messages: vec![eve_provider::ChatMessage {
+            role: eve_provider::ChatRole::User,
+            content: "Reply with exactly: eve-live-smoke".to_string(),
+        }],
+        tools: Vec::new(),
+    };
     let mut text = String::new();
-    let outcome = eve_cli::turn::stream_turn(
-        &adapter,
-        &model,
-        "Reply with exactly: eve-live-smoke",
-        1 << 20,
-        &mut |event| {
-            if let eve_cli::turn::TurnEvent::Fragment(fragment) = event {
-                text.push_str(fragment);
+    let mut requests = 0_u32;
+    let finish = adapter
+        .stream(&request, &eve_provider::CancelFlag::new(), &mut |chunk| {
+            requests += 1;
+            if let eve_provider::Chunk::Text(fragment) = chunk {
+                text.push_str(&fragment);
             }
-        },
-    )
-    .expect("one selected live request succeeds");
+        })
+        .expect("one selected live request succeeds");
+    assert_eq!(requests > 0, true, "live provider returned no chunks");
+    assert_eq!(finish, eve_provider::FinishReason::Stop);
     assert!(!text.trim().is_empty(), "live provider returned no text");
-    assert_eq!(outcome.attempts, 1, "live smoke must not retry");
 }
 
 fn required(name: &str) -> String {
