@@ -523,3 +523,67 @@ fn loadout_clean_profile_coding_session_and_resume() {
     assert!(durable_output, "the member output is durable history");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The real `eve` host activates the production coding bundle before
+/// creating a session. An invalid git override fails during preflight;
+/// valid startup then reopens the same journal and continues numbering.
+#[test]
+fn loadout_production_host_startup_and_resume() {
+    let root = profile("production-host");
+    let project = root.join("project");
+    let home = root.join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let session_root = root.join("session");
+    let credentials = root.join("credentials");
+    let config = root.join("config");
+    let trust = root.join("trust");
+    write_config(&credentials, "");
+    write_config(&config, "policy.destructive_ask = false\n");
+    let missing_git = root.join("missing-git");
+
+    let run = |git: &Path, prompt: &str| {
+        let mut command = std::process::Command::new(sibling_bin("eve"));
+        command
+            .current_dir(&project)
+            .args(["exec", session_root.to_str().unwrap(), "--", prompt])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+            )
+            .env("HOME", &home)
+            .env("EVE_CREDENTIALS_FILE", &credentials)
+            .env("EVE_CONFIG_FILE", &config)
+            .env("EVE_TRUST_FILE", &trust)
+            .env("EVE_GIT_BINARY", git)
+            .output()
+            .expect("spawn production eve")
+    };
+
+    let rejected = run(&missing_git, "must not start");
+    assert!(!rejected.status.success());
+    let rejected_error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        rejected_error.contains("missing or not executable"),
+        "preflight error: {rejected_error}"
+    );
+
+    let first = run(&git_binary(), "production first");
+    assert!(
+        first.status.success(),
+        "first startup failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("production first"));
+
+    let second = run(&git_binary(), "production second");
+    assert!(
+        second.status.success(),
+        "resumed startup failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stdout).contains("production second"));
+    assert!(session_root.join("segments/seg-000001.evej").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
