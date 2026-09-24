@@ -5,9 +5,10 @@
 Lock in Eve's product direction as a Rust-based coding harness in the
 lineage of Pi, DeepSeek Harness (`dsh`), and `omp`: a tiny trusted core,
 an everything-is-a-plugin architecture over the existing subprocess ABI,
-first-class **cargo plugins** for distribution, Pi-leaning **YOLO by
-default** safety with opt-in gates, and an `omp`-style **default loadout**
-that works out of the box yet stays composable underneath.
+first-class **cargo plugins** for explicit-source distribution,
+Pi-leaning **YOLO by default** safety with opt-in gates, and an
+`omp`-style **default loadout** that works out of the box yet stays
+composable underneath.
 
 ## Success Criteria
 
@@ -17,9 +18,11 @@ that works out of the box yet stays composable underneath.
 - Installing a plugin is one command (`eve plugin add <source>`) with
   checksum verification and atomic rollback; no step requires hand-editing
   manifests or restarting the host by hand.
-- A fresh `eve` install ships a named default loadout (core + fs, bash,
-  git, provider, skills, TUI) that passes the existing M2-equivalent
-  mocked workflows with zero configuration.
+- A fresh `eve` install ships a named default loadout (core + fs,
+  bash, git, provider, skills, TUI) that passes the existing
+  M2-equivalent mocked workflows with zero configuration. Optional
+  local plugins are discoverable but remain off until the operator
+  explicitly enables and allowlists them.
 - Safety posture is explicit and documented: default-permissive tool
   execution, a project-trust gate for repo-local resources, an intact
   approval seam for opt-in gates, and loud container guidance. No surface
@@ -77,6 +80,16 @@ that works out of the box yet stays composable underneath.
 - Not in this plan: LSP/DAP tools (backlog item only), hosted
   multi-user/fleet execution, full driver replacement, recursive
   subagent runtime beyond EVE-37's design-only scope.
+
+## Shipped slice note
+
+Units 1–11 below are the program plan; their implementation status and
+contracts are tracked in `docs/roadmap.md`. The command-first terminal
+slice and local ABI-v0 activation bridge are canonical in
+`docs/design/pi-command-platform-v0.md`: `default` and `coding` alias
+the same seven-member manifest, local manifests use the existing
+catalog/supervisor/executor path, activation is transactional, and there
+is no hot reload or hosted registry.
 
 ## Key Decisions
 

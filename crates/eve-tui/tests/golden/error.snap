@@ -1,0 +1,30 @@
+you: open the local plugin store
+eve: The store is readable, but one manifest is invalid.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+┌tools─────────────────────────────────────────────────────────────────────────────────────────┐
+│plugin status failed                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
+error: local plugin delta: bad manifest: ABI tool descriptors do not match
+loadout=coding provider=mock model=m1 trust=ok policy=ask phase=tool status=recoverable error ·
+┌prompt────────────────────────────────────────────────────────────────────────────────────────┐
+│describe the next change                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘

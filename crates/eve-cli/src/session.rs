@@ -1728,16 +1728,24 @@ impl ChatSession {
         let start = std::time::Instant::now();
         loop {
             let (local_plugins, _) = Self::read_local_plugin_config();
-            let loadout = loadout_root
-                .map(|project_root| {
-                    loadout::activate_with_local_plugins(
-                        LoadoutName::Coding,
-                        project_root,
-                        local_plugins.as_ref(),
-                    )
-                })
-                .transpose()
-                .map_err(|error| format!("coding loadout preflight failed: {error}"))?;
+            // Unit tests intentionally use the host-only catalog, just
+            // like `ChatSession::open`; production restores must repeat
+            // the exact startup preflight so a restored loop cannot
+            // silently lose its coding loadout or local tools.
+            let loadout = if cfg!(test) {
+                None
+            } else {
+                loadout_root
+                    .map(|project_root| {
+                        loadout::activate_with_local_plugins(
+                            LoadoutName::Coding,
+                            project_root,
+                            local_plugins.as_ref(),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|error| format!("coding loadout preflight failed: {error}"))?
+            };
             match Self::open_loop_direct(
                 root,
                 queue,
@@ -4008,6 +4016,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn headless_and_palette_help_share_typed_metadata() {
+        let headless = session(&scratch(), None)
+            .exec_turn("/help")
+            .expect("headless help returns the shared projection");
+        assert!(headless.contains("/policy [allow|ask|deny]"));
+        assert!(headless.contains("surface=session; trust=approval; destructive"));
+
+        let mut interactive = session(&scratch(), None);
+        let mut noop = |_: &ChatView| {};
+        for character in "/policy".chars() {
+            interactive.handle_key(key(KeyCode::Char(character)), &mut noop);
+        }
+        assert!(
+            interactive
+                .view
+                .palette()
+                .commands()
+                .iter()
+                .all(|command| command.name != "plugin"),
+            "argv-only plugin management never enters the session palette"
+        );
+        let policy = interactive
+            .view
+            .palette_selected()
+            .expect("policy remains selected with an argument tail");
+        assert_eq!(policy.argument_hint, "[allow|ask|deny]");
+        assert_eq!(policy.surface, "session");
+        assert_eq!(policy.trust, "approval");
+        assert!(policy.destructive);
+
+        for _ in "policy".chars() {
+            interactive.handle_key(key(KeyCode::Backspace), &mut noop);
+        }
+        for character in "help".chars() {
+            interactive.handle_key(key(KeyCode::Char(character)), &mut noop);
+        }
+        interactive.handle_key(key(KeyCode::Enter), &mut noop);
+        let lines = system_lines(&interactive);
+        let shown = lines.last().expect("interactive help line");
+        assert_eq!(shown, &headless);
+    }
+
     /// `/model` without a live provider says how to get one.
     #[test]
     fn model_without_live_names_login() {
@@ -5397,6 +5448,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_approval_keeps_keyboard_priority_over_an_open_palette() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "!printf 'priority'");
+        assert!(session.view.permission().is_some());
+        session.view.open_palette();
+        let mut noop = |_: &ChatView| {};
+        session.handle_key(key(KeyCode::Char('y')), &mut noop);
+        assert!(session.view.permission().is_none());
+        assert!(
+            session.view.palette_is_open(),
+            "approval did not route into palette query"
+        );
+        assert_eq!(session.view.palette_query(), "");
+        assert!(session
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.role == Role::Assistant && line.text.contains("priority")));
+    }
+
     /// `n` refuses through the gate: the denial records
     /// `DeniedByAsk` and journals, and the next escape prompts
     /// again (refusals never cache).
@@ -5870,6 +5943,7 @@ mod tests {
     /// when the flag is off or the default is not Allow.
     #[test]
     fn destructive_gate_asks_once_then_caches() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
         // Pin the config path at a missing file: a developer config
         // with the flag off must not leak into this gate.
         let dir = scratch();
@@ -5946,6 +6020,7 @@ mod tests {
     #[test]
     fn project_trust_matrix() {
         use eve_config::trust::{canonical_key, Trust, TrustStore, TRUST_FILE_ENV};
+        let _guard = ENV_SERIAL.lock().expect("env serial");
         let dir = scratch();
         let store_path = dir.join("trust-store");
         let previous = std::env::var_os(TRUST_FILE_ENV);

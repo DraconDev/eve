@@ -1,0 +1,30 @@
+you: show the edit
+sys: --- src/registry.rs
++++ src/registry.rs
+@@ -1,1 +1,2 @@
+-registry.stage(plugin)
++let staged = registry.stage(plugin)?;
++registry.commit(staged);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+┌tools─────────────────────────────────────────────────────────────────────────────────────────┐
+│tool/edit done                                                                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
+loadout=coding provider=mock model=m1 trust=ok policy=ask phase=edit status=ready · /h y/n
+┌prompt────────────────────────────────────────────────────────────────────────────────────────┐
+│describe the next change                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘

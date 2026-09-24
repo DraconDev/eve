@@ -1,0 +1,320 @@
+# Pi command platform v0
+
+## Status and scope
+
+This document is the contract for Eve's command-first terminal slice.
+It composes the existing typed command registry, `ChatSession`, pure TUI
+view model, durable `AgentLoop`, journal/replay path, approval policy,
+ABI-v0 plugin catalog, supervisor, and executor. It does not introduce a
+second agent runtime, a second plugin protocol, a TUI-owned dispatcher, or
+a hosted plugin service.
+
+The implementation is original and offline-first. Interaction patterns
+from Pi, Codex, and xAI/Grok are conceptual references only; Eve does not
+copy upstream source, visual assets, protocol bytes, or product-specific
+branding. Public research is context, never a build or verification
+prerequisite.
+
+## One command authority
+
+```text
+eve argv ───────────────┐
+                        ▼
+                CommandRegistry
+              (name + surface only)
+                        │ raw argument tail
+                        ▼
+                ChatSession dispatch
+                        │
+        ┌───────────────┴────────────────┐
+        ▼                                ▼
+  durable AgentLoop              pure ChatView/TUI
+  policy + journal               transcript + palette
+        │
+        ▼
+ToolCatalog → ToolExecutor → Supervisor
+        ▲
+        │
+ABI-v0 default loadout + explicitly enabled local plugins
+```
+
+`CommandRegistry` is the only vocabulary. It resolves a canonical name or
+alias to a stable `CommandId`, records whether argv or an interactive
+session may use it, and carries descriptions, compact argument hints,
+trust markers, and destructive/mutating markers. The established leaf
+parser remains authoritative for the untouched argument tail. Handlers
+dispatch on `CommandId`, not an unvalidated string comparison.
+
+`ChatSession` is the single session seam used by interactive and headless
+frontends. It resolves a slash line, invokes the existing command handler,
+and owns any journal, approval, provider, or tool effects. `eve-tui`
+projects metadata into owned presentation values and returns palette
+actions; it does no filesystem, provider, plugin, or terminal I/O.
+
+### Resolution rules
+
+- A bare `/` resolves to `help`.
+- Exact names and aliases beat close-name suggestions.
+- Unknown names produce a stable `unknown session command ...` error;
+  argv uses its corresponding stable wording.
+- A known command used on the wrong surface produces a stable
+  `unavailable on argv|session` error and names the other surface.
+- Close-name suggestions are distance-ranked, then lexical, capped at
+  three, and therefore deterministic.
+- The first whitespace-delimited token selects the command. The remaining
+  tail is preserved for legacy leaf parsing, including argument values
+  that happen to resemble another command.
+- The registry's trust and destructive markers are discoverability
+  metadata. They never replace the executable `ApprovalPolicy` or
+  `ToolExecutor` checks.
+
+## Command taxonomy
+
+The table pins the current built-in contract. `both` means argv and an
+interactive session. Argument hints are compact presentation hints;
+the code remains the final syntax authority.
+
+| ID / command | Category | Surface | Aliases | Argument hint | Trust | May mutate/destroy |
+|---|---|---|---|---|---|---|
+| `chat` | session | both | — | `[session-root]` | builtin | no |
+| `exec` | session | both | — | `[session-root]` | builtin | no |
+| `usage` | session | argv | — | `[session-root]` | builtin | no |
+| `replay` | session | argv | — | `<segments-dir> <session-id>` | builtin | no |
+| `run` | session | argv | — | `--headless [session-root] [session-id]` | builtin | no |
+| `list` | session | argv | — | `[session-root]` | builtin | no |
+| `resume` | session | both | `continue` | `[session-id]` | builtin | no |
+| `version` | session | argv | — | — | builtin | no |
+| `status` (`state`) | session | session | `state` | — | builtin | no |
+| `login` | provider | argv | — | `<provider> [base-url]` | builtin | no |
+| `auth` | provider | argv | — | `check [provider]` | builtin | no |
+| `logout` | provider | argv | — | `<provider>` | builtin | no |
+| `models` | provider | argv | — | `<provider> [--refresh]` | builtin | no |
+| `model` | provider | session | — | `[id]` | builtin | no |
+| `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
+| `plugin` | loadout | argv | — | `<action>` | approval | yes |
+| `loadout` | loadout | session | — | `[default|coding]` | builtin | no |
+| `tools` | tools | session | — | — | builtin | no |
+| `help` (`h`) | navigation | both | `h` | — | builtin | no |
+| `checkpoint` | navigation | session | — | `[name]` | builtin | no |
+| `restore` | navigation | session | — | `<name>` | approval | yes |
+| `compact` | navigation | session | — | — | approval | yes |
+| `diff` | navigation | session | — | — | builtin | no |
+| `undo` | navigation | session | — | — | builtin | yes |
+| `policy` | trust/policy | session | — | `[allow|ask|deny]` | approval | yes |
+| `trust` | trust/policy | session | — | `[always|never|forget]` | project | yes |
+| `docs` | coding | session | — | — | project | no |
+| `edit` | coding | session | — | `<path> :: <old> :: <new>` | approval | yes |
+
+`/help` renders this same metadata, grouped by category, including the
+argument hint, description, surface, trust marker, and destructive marker.
+The palette is a compact projection of the session-visible subset.
+
+## Command-palette state model
+
+Typing `/` in an ordinary composer opens the palette. A pending tool
+approval owns the keyboard first, so `/` and other keys cannot leak into
+palette filtering while an operator must answer `y` or `n`.
+
+Palette state is deliberately small and deterministic:
+
+- **catalog:** an immutable, canonically ordered projection of commands
+  available in the current session; argv-only commands are absent;
+- **open:** closed by default; opening clears query and selection;
+- **query:** ordinary UTF-8 text owned by the palette while open;
+- **selection:** a bounded index into the current filtered projection, or
+  no selection when no row matches;
+- **dispatch result:** `Updated`, `Ignored`, `Close`, or a slash line for
+  the existing `ChatSession` resolver.
+
+Filtering is case-insensitive. The first query token is matched against
+the command name, summary, and category. An exact command-name token wins
+before substring matching, so `/trust never` cannot drift to a row merely
+because another row mentions trust in its summary. If the user typed the
+same name as the selected row, Enter preserves the full typed tail;
+otherwise Enter canonicalizes the selected command name. A no-match query
+still reaches the host resolver so the operator gets the stable unknown
+error instead of silent non-execution.
+
+- `Up` and `Down` wrap within the filtered rows and never index past the
+  current projection.
+- `Enter` dispatches one line and closes the palette.
+- `Escape` closes and clears without dispatching.
+- Backspace edits the query and resets selection to the first row.
+- Control/Alt chords and keys not claimed by the palette are ignored by
+  it and remain available to the host.
+
+The composer remains visible under the palette. The selected row exposes
+its argument hint, category, surface, trust marker, and destructive marker
+so an argument-taking, cross-surface, or potentially destructive command is
+informative before execution. Markers do not auto-approve or auto-deny:
+the existing approval policy remains authoritative.
+
+## Visual contract and deterministic evidence
+
+### Reading the supplied reference
+
+The supplied screenshot is a wide, dark terminal running Eve. Its useful
+interaction ideas are structural rather than cosmetic: conversation stays
+in one chronological transcript; system notices use quiet role labels;
+provider failure is explicit and recoverable; trust, loadout, provider,
+policy, and phase remain visible in one dense status line; the composer
+stays anchored at the bottom; and terminal chrome remains outside Eve's
+own drawing. Its large empty middle, undifferentiated text rhythm, and
+bottom-edge crowding are reference weaknesses, not targets.
+
+Eve borrows the information hierarchy only. The shipped design adds a
+bounded activity strip, explicit command/help surfaces, bordered palette,
+diff, and composer regions, and a recoverable-error banner so state is
+scannable without treating the screenshot as an asset. No pixels,
+trademark, proprietary glyph set, or copied source are reproduced.
+
+### Eve's original visual language
+
+Eve uses a compact terminal language: plain role-tagged transcript lines,
+a bounded tool-activity strip, a bordered diff, a single explicit approval
+question, recoverable error/cancellation banners, a persistent
+loadout/provider/model/trust/policy/phase status line, and a persistent
+composer. State arrives through `ChatView`'s existing plain view-model
+methods; styling and layout do not create a second event path.
+
+Deterministic terminal snapshots in `crates/eve-tui/tests/golden.rs` cover
+empty, streaming, tool, approval, recoverable error, palette, help, and
+diff states. Keyboard tests cover filtering, argument tails, exact-name
+precedence, wrapping, Enter, Escape, no-match dispatch, and keyboard
+priority while an approval is pending. The `ChatSession` tests compare
+interactive `/help` with the headless projection and pin the shared
+metadata. These tests use `TestBackend`; no timing, terminal size probing,
+network, provider, or filesystem input is involved.
+
+## Default coding loadout and local plugin lifecycle
+
+### Default loadout
+
+`default` and `coding` are aliases of the existing
+`dist/loadout/default.json` ABI-v0 bundle. The seven first-party members
+are `core`, `provider`, `skills`, `tui`, `fs`, `bash`, and `git`. Together
+they expose the dependable local primitives for session/provider work,
+project documents, filesystem read/write/edit, shell, and git. Optional
+plugins are not part of this curated bundle and remain off unless the
+operator explicitly enables and allows them.
+
+The bundle is strictly preflighted: exact bundle/ABI, exact expected
+members, linked-crate identity, tool descriptors, contribution names,
+absolute executable paths, and checksums are known before the first
+child starts. Activation uses the existing `Registry`, `ToolCatalog`,
+`Supervisor`, provider schema adapter, `ToolExecutor`, and approval policy.
+There is no plugin-specific runtime path.
+
+### Local catalog versus runtime activation
+
+The command catalog and `eve_plugin_api::registry::Registry` have
+different jobs. The former describes operator-facing commands. The latter
+owns runtime plugin IDs and tool/provider/hook contributions. The local
+plugin lifecycle bridges them without merging their contracts.
+
+For a user-configured local plugin directory:
+
+```text
+discover manifests (read-only)
+          │
+          ▼
+ list/status installed + enabled + ABI/static descriptor facts
+          │
+ explicit enable ── checks user allowlist before state mutation
+          │
+          ▼
+ startup: installed + enabled + user-allowlisted + static ABI-v0
+          │
+          ▼
+ complete registry/catalog preflight before first subprocess
+          │
+          ▼
+ transactional activation; reverse-order rollback on any failure
+```
+
+Discovery is inert: missing directories stay missing, invalid or legacy
+metadata remains listable with a diagnostic status, and list/status never
+execute plugin code. A normal empty allowlist is the off state. The
+`plugin enable` CLI checks that the target is user-allowlisted before it
+edits lifecycle state. Project/session configuration cannot grant this
+user-layer permission.
+
+A discovered manifest becomes eligible only when it is installed, enabled,
+present in the user allowlist, and carries the existing static ABI-v0
+runtime contract (protocol, contributions, tool descriptors, and bounded
+arguments). Startup converts those descriptors into the existing
+`PluginManifest` and `ToolCatalog`; it does not add a protocol version or
+wire shape. All bundled and local members are preflighted together, so
+cross-member ID or contribution collisions fail before the first spawn.
+Activation then commits through the existing registry/supervisor. A later
+stage, activation, or catalog failure unregisters committed IDs in reverse
+order and shuts down every spawned child. Enable/disable changes apply to
+the next session; there is no hot reload in v0.
+
+Project trust and plugin allowlisting are separate controls. Project trust
+is about repository-local content; the user plugin allowlist authorizes a
+particular installed copy to start. Neither is containment.
+
+## Safety boundary
+
+**A subprocess plugin runs with ambient user authority. It is not sandboxed.**
+It inherits the user's environment, filesystem, network
+reachability, and user id. Manifest checksums establish copy integrity;
+ABI descriptors and conformance establish protocol behavior. None of
+those facts establishes safety, certification, or isolation.
+
+The command platform adds visibility and lifecycle checks, not a new
+security boundary. Trust/destructive labels are explanatory. Tool
+execution still passes through the existing durable approval policy,
+session grants, executor, supervisor, and journal. `--sandbox` options
+govern Eve's own configured tool operations where supported; they do not
+confine plugin subprocesses. Run untrusted plugins or repositories in an
+external container, VM, or equivalent operating-system boundary.
+
+## Conceptual comparison: Pi, Codex, and Grok
+
+This comparison records interaction ideas, not copied implementation:
+
+| Reference | Pattern considered | What Eve borrows | What Eve does differently |
+|---|---|---|---|
+| Pi | command-first discoverability, small trusted core, explicit project trust, composable primitives | `/` as an entry point, a compact command vocabulary, and project-trust composition | Eve keeps a frozen subprocess ABI-v0, durable journal/replay, typed command IDs, and a session-owned pure TUI projection; it does not add in-process extension loading |
+| Codex | dense terminal status, slash-command discoverability, streamed activity, diff and approval presentation | legible metadata, bounded activity/status regions, and approval-first interaction | Eve keeps its own transcript/event/journal semantics and executable policy; visual treatment and state transitions are independently designed and golden-tested |
+| xAI/Grok harnesses | provider interchangeability and model-centric command/status presentation | the idea that provider choice is configuration rather than a separate product runtime | Eve's command vocabulary is vendor-neutral and routes effects through its existing provider matrix, durable loop, and tool catalog; no model-specific command protocol is added |
+
+The design is based on interaction concepts and verified local behavior.
+No proprietary code or asset is vendored, transcribed, or required at
+runtime. Eve's license decision (roadmap EVE-81) must be settled before
+copying upstream implementation beyond ideas; it is not a prerequisite for
+this original design.
+
+## Remote marketplace follow-up boundary
+
+The current product is local-only. A future remote marketplace is a
+possible later design direction, not a promised roadmap row and not
+current functionality. Any eventual proposal would require separate owner
+authorization and a new threat/provenance/licensing design before code.
+At minimum it would need signed immutable artifacts, explicit source
+provenance, operator-controlled trust and version policy, revocation and
+rollback semantics, availability/offline behavior, supply-chain response,
+and an explicit opt-in boundary.
+
+Until that separate design is approved, Eve ships no hosted registry,
+central index, upload service, silent auto-update, remote execution, or
+network distribution. Explicitly requested git sources and local paths
+remain operator-controlled installation inputs, not marketplace
+services. The local manifest catalog is the only discovery mechanism in
+this slice.
+
+## Contract-to-evidence map
+
+| Contract | Executable or documentary evidence |
+|---|---|
+| One typed argv/session vocabulary and stable errors | `crates/eve-cli/tests/command_registry.rs`; unit tests in `crates/eve-cli/src/command_registry.rs` |
+| Session/headless help metadata parity | `headless_and_palette_help_share_typed_metadata` in `crates/eve-cli/src/session.rs` |
+| Palette state, exact-first-token filtering, arguments, wrapping, Enter/Escape | `crates/eve-tui/tests/command_palette.rs` |
+| Approval owns keyboard priority | `pending_approval_keeps_keyboard_priority_over_an_open_palette` in `crates/eve-cli/src/session.rs` |
+| Required visual states and stable layout | `crates/eve-tui/tests/golden.rs` and `crates/eve-tui/tests/golden/*.snap` |
+| Inert discovery, allowlisting, ABI-v0 validation, shared activation, rollback | `crates/eve-cli/tests/local_plugins.rs` and `crates/eve-install/tests/install.rs` |
+| Default seven-member loadout through the production path | `crates/eve-m0/tests/loadout_gate.rs`, `crates/eve-cli/tests/coding_session.rs`, and `dist/loadout/default.json` |
+| Exact community facts and honest safety wording | `crates/eve-community/tests/guide.rs` and `docs/community/plugin-guide.md` |
+| Workspace quality, negative gates, and MSRV | `scripts/verify.sh` and `scripts/test-gates.sh` |

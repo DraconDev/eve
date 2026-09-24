@@ -1,0 +1,30 @@
+you: explain the failing test
+eve: The durable loop keeps the call admitted until the tool result settles.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+loadout=coding provider=mock model=m1 trust=ok policy=ask phase=stream status=receiving · /h y/n
+┌prompt────────────────────────────────────────────────────────────────────────────────────────┐
+│describe the next change                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘

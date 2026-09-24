@@ -502,10 +502,12 @@ pub enum PaletteAction {
 
 /// Deterministic, bounded command-palette state.
 ///
-/// Filtering is case-insensitive substring matching over the stable
-/// command fields. The selected index is always within the filtered
-/// list (or `None` for an empty result), so keyboard handling cannot
-/// dispatch a stale row after a query changes.
+/// Filtering is case-insensitive matching over the first query token
+/// and the stable command fields. An exact command-name token wins so
+/// argument tails cannot be mistaken for fuzzy matches. The selected
+/// index is always within the filtered list (or `None` for an empty
+/// result), so keyboard handling cannot dispatch a stale row after a
+/// query changes.
 #[derive(Debug, Default)]
 pub struct CommandPalette {
     commands: Vec<PaletteCommand>,
@@ -544,11 +546,21 @@ impl CommandPalette {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.commands.iter().collect();
+        }
+        let exact: Vec<&PaletteCommand> = self
+            .commands
+            .iter()
+            .filter(|command| command.name.to_ascii_lowercase() == needle)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
         self.commands
             .iter()
             .filter(|command| {
-                needle.is_empty()
-                    || command.name.to_ascii_lowercase().contains(&needle)
+                command.name.to_ascii_lowercase().contains(&needle)
                     || command.summary.to_ascii_lowercase().contains(&needle)
                     || command.category.to_ascii_lowercase().contains(&needle)
             })

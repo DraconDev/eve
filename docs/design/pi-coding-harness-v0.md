@@ -50,17 +50,20 @@ then used by both the provider schema adapter and the durable executor.
 A loadout is authorization, not containment: subprocess tools run with
 ambient user authority and are not sandboxed.
 
-## Commands
+## Commands and terminal shell
 
-One typed registry resolves both `eve` argv and interactive slash input.
-Its categories are session, provider, loadout, tools, trust/policy,
-navigation, and coding. Existing legacy names and argument tails remain
-with their leaf parsers. Unknown names produce deterministic close-name
-suggestions; session-only commands rejected on argv say so explicitly.
+The canonical taxonomy, palette state model, help metadata, cross-surface
+errors, and headless/TTY evidence are specified in
+`docs/design/pi-command-platform-v0.md`. One typed registry resolves both
+`eve` argv and interactive slash input while established leaf parsers keep
+ownership of argument tails. The pure TUI projects that registry; it never
+becomes a second dispatcher or I/O path.
 
-The first interactive commands include `/loadout`, `/tools`, and
-`/status`, alongside the established model, policy, trust, edit,
-checkpoint, diff, undo, and navigation commands.
+`/loadout`, `/tools`, and `/status` sit alongside the established model,
+policy, trust, edit, checkpoint, restore, compact, diff, undo, resume, and
+help commands. Optional local plugins are inert until explicit lifecycle,
+user-allowlist, and startup preconditions pass; enable/disable changes take
+effect in the next session because hot reload is not part of v0.
 
 ## Provider and tool protocol
 
@@ -90,11 +93,13 @@ contract without changing the existing loop or journal ABI.
 ## Safety boundary
 
 Ordinary tools are YOLO-by-default in a trusted project. Project trust
-is an explicit seam for repository-local docs/assets. Shell, filesystem
-writes/edits, and bash execution are classified as destructive and ask
-by default (configurable, with the prompt state persisted). Subprocess
-plugins are never described as sandboxed. Users should run untrusted
-repositories in a separate container or equivalent environment.
+is an explicit seam for repository-local docs/assets. The executable
+default loadout policy pins `tool/shell` to Ask while the ordinary policy
+is Allow; configured destructive policy can also cover filesystem and
+other classified operations. Command trust/destructive markers explain
+that path but never replace it. Subprocess plugins retain ambient user
+authority and are not sandboxed. Users should run untrusted plugins or
+repositories in a separate container, VM, or equivalent environment.
 
 ## Verification and rollout
 

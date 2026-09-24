@@ -22,6 +22,10 @@ bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
 registry now serves both `eve` argv and interactive slash commands.
+The command palette, original terminal visual language, deterministic
+golden states, and local-only plugin activation bridge are specified in
+`docs/design/pi-command-platform-v0.md` and covered by the
+`eve-tui`/`eve-cli` seams rather than a parallel runtime.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
@@ -37,8 +41,9 @@ sandboxed. The next phases are:
 3. **Resource trust and discovery:** extend the explicit project-trust
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
-4. **UX depth:** richer diff/checkpoint/approval views, command palette
-   metadata, and sparse status refinements over the same pure TUI model.
+4. **UX depth:** refine the shipped command palette, diff/checkpoint/
+   approval views, and sparse status over the same pure TUI model; keep
+   keyboard, help, and headless/TUI contracts stable.
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -141,21 +146,27 @@ core is hardened (workspace lints, O_EXCL placement, bounded reads,
   `eve-plugin-wasm`; the minutes-to-working story does not).
 - **EVE-83: trust for repo-local skills, templates, and community
   plugins.** Project trust currently gates foreign docs; the same
-  ask/always/never decision should cover the other
-  prompt-injection vectors Pi actually gates.
+  ask/always/never decision should cover the other prompt-injection
+  vectors Pi actually gates. The separate user allowlist already
+  controls whether an installed local subprocess copy may start.
 - **EVE-84: recursive discovery.** `AGENTS.md` per subdirectory and
   glob includes, arriving with sandbox scoping (deferred by
   `docs/design/project-docs-v0.md`).
-- **EVE-85: destructive classification beyond shell.** The gate
-  pins `tool/shell` only; file/network destructive sets need
-  per-tool policy UX that survives the YOLO default.
+- **EVE-85: destructive classification beyond shell.** The default
+  runtime gate pins `tool/shell`; file/network destructive sets need
+  per-tool policy UX that survives the YOLO default. Command
+  trust/destructive markers already expose classifications but do not
+  replace that policy.
 - **EVE-86: LSP/DAP tools.** Backlog item only — needs design +
   conformance before any implementation.
-- Guardrail (standing): any registry/index/upload work stays out
-  of scope and needs separate authorization; review each row
-  against the non-goals below.
+- Guardrail (standing): any hosted marketplace, registry/index/upload,
+  or network-distribution work stays out of scope and needs separate
+  authorization plus a provenance, revocation, licensing, and offline
+  design. The shipped local plugin catalog is not a marketplace.
 
 ## Non-goals (standing)
 
-No hosted registry, no security certification claims, no silent
-auto-update, no analytics/telemetry without explicit opt-in.
+No hosted marketplace or registry, no network distribution, no security
+certification claims, no silent auto-update, and no analytics/telemetry
+without explicit opt-in. Subprocess plugins retain ambient user
+authority and are not sandboxed.

@@ -29,6 +29,24 @@ fn registry_covers_declared_taxonomy_and_compatibility_names() {
 }
 
 #[test]
+fn help_exposes_argument_surface_trust_and_destructive_markers() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+    let help = registry.help();
+    assert!(help.contains("/policy [allow|ask|deny]"), "{help}");
+    assert!(
+        help.contains("surface=session; trust=approval; destructive"),
+        "{help}"
+    );
+    assert!(help.contains("/trust [always|never|forget]"), "{help}");
+    assert!(
+        help.contains("surface=session; trust=project; destructive"),
+        "{help}"
+    );
+    assert!(help.contains("/loadout [default|coding]"), "{help}");
+    assert!(help.contains("surface=session; trust=builtin"), "{help}");
+}
+
+#[test]
 fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
     let unknown = registry

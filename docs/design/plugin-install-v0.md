@@ -19,8 +19,10 @@ operator (path or git remote + exact commit hash).
 - Touching `eve-config` trust snapshots: install state
   (`installed` + `enabled`) is on-disk fact; config
   `plugins.allow` stays the operator-trust layer. Effective
-  availability = installed + enabled + config-allowed. The seam
-  is documented, not bridged: the installer never edits config.
+  availability = installed + enabled + config-allowed. The installer
+  never edits config. The host startup bridge and transactional
+  ABI-v0 activation contract are specified in
+  `docs/design/pi-command-platform-v0.md`.
 
 ## Layout (all under `<plugins_dir>`)
 
@@ -80,7 +82,9 @@ the fs/shell/git precedent). Shape:
 - `enable(name)` / `disable(name)` — edit `enabled` atomically
   (temp + rename + dir fsync). Enabling requires installed +
   (no unapproved build script). Idempotent: enabling an enabled
-  plugin is `Ok(Already)`.
+  plugin is `Ok(Already)`. The `eve plugin enable` CLI additionally
+  checks the user allowlist before changing state; the installer
+  library does not rewrite or infer that permission.
 - `remove(name)` — idempotent: absent plugin is
   `Ok(Removed{absent:true})`. Removes current + enabled entry;
   never touches `.backup` of another op. Removing an enabled

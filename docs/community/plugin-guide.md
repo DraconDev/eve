@@ -60,6 +60,16 @@ Effective availability is the conjunction:
 runnable = installed + enabled + config-allowed + policy-allows(call)
 ```
 
+For the command-platform slice, startup additionally requires a valid
+static ABI-v0 runtime descriptor and preflights the complete combined
+catalog before the first child starts. Discovery/list/status remain
+inert; explicit enable checks the user allowlist before changing state;
+enable/disable takes effect on the next session. The shared lifecycle and
+transactional rollback contract is documented in
+`docs/design/pi-command-platform-v0.md`. Project trust is separate from
+this user allowlist, and subprocess plugins retain ambient user authority
+and are not sandboxed.
+
 ## 2. Install permissions
 
 `eve-install` owns `<plugins_dir>/` (see

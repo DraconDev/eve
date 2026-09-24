@@ -1,15 +1,22 @@
 # Slash commands (EVE-56)
 
-`/` lines in the TUI dispatch to session commands; anything else
-submits a turn. All five commands run through `handle_key`, the
-same function the fullscreen loop forwards keystrokes to — tests
-type char-by-char plus Enter with a no-op painter, so the tested
-path and the shipped path are one function.
+This file records the original EVE-56 navigation slice. The current
+command taxonomy, `/` palette, argument hints, surface/trust/destructive
+markers, stable unknown/unavailable errors, and shared headless/TUI
+contract are canonical in `docs/design/pi-command-platform-v0.md`.
 
-## Commands
+`/` lines in the TUI dispatch to session commands; anything else submits
+a turn. Commands run through `handle_key`, the same function the fullscreen
+loop forwards keystrokes to. Tests type characters plus Enter with a
+no-op painter, while a separate pure-palette suite covers filtering,
+wrapping, Escape, argument tails, exact-name precedence, and approval
+priority.
 
-- `/` alone lists the commands. Unknown `/words` fail loudly in
-  the error banner and journal nothing.
+## EVE-56 commands
+
+- `/` alone lists help; interactive typing also opens the command
+  palette. Unknown `/words` fail loudly in the error banner and journal
+  nothing.
 - `/model [id]` — no args: current model plus cached catalog ids.
   With an id: switches the live provider's model for subsequent
   turns. Against a non-empty cached catalog the id must be listed
@@ -39,6 +46,9 @@ path and the shipped path are one function.
 
 ## Boundaries
 
+- The command metadata markers shown by `/help` are discoverability, not
+  an alternate enforcement path; existing approval policy remains
+  authoritative.
 - Slash lines never submit turns and never journal text of their own.
 - `/compact` summaries cover history for context selection; they do
   not delete or replace journaled frames.

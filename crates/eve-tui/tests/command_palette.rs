@@ -112,6 +112,41 @@ fn typed_arguments_survive_and_unknown_text_reaches_the_host_resolver() {
         PaletteAction::Dispatch("/no-such-command".to_string())
     );
     assert!(!palette.is_open());
+
+    let exact = vec![
+        PaletteCommand::new(
+            "policy",
+            "[allow|ask|deny]",
+            "set approval policy",
+            "trust/policy",
+            "session",
+            "approval",
+            true,
+        ),
+        PaletteCommand::new(
+            "trust",
+            "[always|never|forget]",
+            "set project trust",
+            "trust/policy",
+            "session",
+            "project",
+            true,
+        ),
+    ];
+    let mut exact = CommandPalette::new(exact);
+    exact.open();
+    for c in "trust never".chars() {
+        exact.handle_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        exact.selected().map(|command| command.name.as_str()),
+        Some("trust"),
+        "an exact command name wins over category/summary matches once arguments are present"
+    );
+    assert_eq!(
+        exact.handle_key(key(KeyCode::Enter)),
+        PaletteAction::Dispatch("/trust never".to_string())
+    );
 }
 
 #[test]
