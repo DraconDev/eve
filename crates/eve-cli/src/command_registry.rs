@@ -570,8 +570,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Loadout,
             CommandSurface::Argv,
-            "manage plugins and loadouts",
-            "eve plugin <new|dev|trace|add|list|loadout>",
+            "manage local plugins and loadouts",
+            "eve plugin <new|dev|trace|add|list|status|enable|disable|loadout>",
         ),
         spec(
             CommandId::Replay,
@@ -748,7 +748,11 @@ fn spec(
         CommandId::Logout => ("<provider>", CommandTrust::Builtin, false),
         CommandId::Models => ("<provider> [--refresh]", CommandTrust::Builtin, false),
         CommandId::Skills => ("<list|install|run>", CommandTrust::Builtin, false),
-        CommandId::Plugin => ("<action>", CommandTrust::Builtin, false),
+        CommandId::Plugin => (
+            "<action>",
+            CommandTrust::Approval,
+            true,
+        ),
         CommandId::Replay => ("<segments-dir> <session-id>", CommandTrust::Builtin, false),
         CommandId::Run => ("--headless [session-root] [session-id]", CommandTrust::Builtin, false),
         CommandId::Resume => ("[session-id]", CommandTrust::Builtin, false),

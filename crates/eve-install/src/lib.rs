@@ -439,6 +439,26 @@ fn clean_relpath(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Plugin names also become one store directory. `PluginId` is a
+/// wire identifier and permits `/`, so the lifecycle adds this stricter
+/// single-component boundary before any name is joined to disk.
+fn validate_store_name(name: &str) -> Result<(), InstallError> {
+    let invalid = |reason: &str| InstallError::Manifest {
+        name: name.to_string(),
+        reason: reason.to_string(),
+    };
+    PluginId::new(name).map_err(|error| invalid(&format!("bad name: {error}")))?;
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name).components().count() != 1
+    {
+        return Err(invalid("plugin name must be one store-directory component"));
+    }
+    Ok(())
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn sync_dir(path: &Path) {
@@ -730,6 +750,7 @@ fn read_enabled_set(dir: &Path) -> BTreeSet<String> {
 }
 
 fn parse_installed_manifest(dir: &Path, name: &str) -> Result<Manifest, InstallError> {
+    validate_store_name(name)?;
     let path = dir.join(name).join(MANIFEST_NAME);
     let bytes = fs::read(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -908,6 +929,13 @@ impl PluginInspector {
                     name: name.to_string(),
                 });
             }
+            let mut hasher = Sha256::new();
+            hasher.update(build.script.as_bytes());
+            if hex_bytes(&hasher.finalize()) != build.script_sha256 {
+                return Err(InstallError::BuildDenied {
+                    name: name.to_string(),
+                });
+            }
         }
         let abi = manifest.abi.clone().ok_or_else(|| InstallError::Manifest {
             name: name.to_string(),
@@ -1071,6 +1099,7 @@ impl Installer {
         source_dir: &Path,
         opts: &InstallOpts,
     ) -> Result<InstallOutcome, InstallError> {
+        validate_store_name(name)?;
         let manifest = self.read_source_manifest(name, source_dir)?;
         self.install_parsed(name, &manifest, source_dir, opts, false)
     }
@@ -1087,6 +1116,7 @@ impl Installer {
         git_binary: &Path,
         opts: &InstallOpts,
     ) -> Result<InstallOutcome, InstallError> {
+        validate_store_name(name)?;
         if !git_binary.is_absolute() {
             return Err(InstallError::Git {
                 name: name.to_string(),
@@ -1255,10 +1285,7 @@ impl Installer {
     /// upgrades to any other version fail with `PinViolation`.
     /// Pins live in `.pins/<name>` (dot-dir, invisible to `list`).
     pub fn pin(&mut self, name: &str, version: &str) -> Result<(), InstallError> {
-        PluginId::new(name).map_err(|e| InstallError::Manifest {
-            name: name.to_string(),
-            reason: format!("bad name: {e}"),
-        })?;
+        validate_store_name(name)?;
         if parse_triple(version).is_none() {
             return Err(InstallError::Manifest {
                 name: name.to_string(),
@@ -1275,10 +1302,7 @@ impl Installer {
 
     /// Remove a version pin. Idempotent.
     pub fn unpin(&mut self, name: &str) -> Result<(), InstallError> {
-        PluginId::new(name).map_err(|e| InstallError::Manifest {
-            name: name.to_string(),
-            reason: format!("bad name: {e}"),
-        })?;
+        validate_store_name(name)?;
         let _guard = self.lock()?;
         let path = self.dir.join(PINS_DIR).join(name);
         if path.exists() {
@@ -1775,10 +1799,7 @@ impl Installer {
     /// build-script plugins enable immediately. A second
     /// rollback toggles back (one generation only, documented).
     pub fn rollback(&mut self, name: &str) -> Result<RollbackOutcome, InstallError> {
-        PluginId::new(name).map_err(|e| InstallError::Manifest {
-            name: name.to_string(),
-            reason: format!("bad name: {e}"),
-        })?;
+        validate_store_name(name)?;
         let _guard = self.lock()?;
         let backup = self.dir.join(BACKUP_DIR).join(name);
         if !backup.is_dir() {
@@ -1829,6 +1850,7 @@ impl Installer {
         opts: &InstallOpts,
         keep_backup: bool,
     ) -> Result<InstallOutcome, InstallError> {
+        validate_store_name(name)?;
         let _guard = self.lock()?;
         self.check_pin(name, &manifest.version)?;
         if self.dir.join(BACKUP_DIR).join(name).exists() {
@@ -2093,6 +2115,7 @@ impl Installer {
     /// successfully. Enabled plugins are disabled first, in the
     /// same atomic `enabled` rewrite.
     pub fn remove(&mut self, name: &str) -> Result<RemoveOutcome, InstallError> {
+        validate_store_name(name)?;
         let _guard = self.lock()?;
         let current = self.dir.join(name);
         let backup = self.dir.join(BACKUP_DIR).join(name);

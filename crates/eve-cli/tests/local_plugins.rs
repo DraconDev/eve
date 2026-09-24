@@ -1,0 +1,693 @@
+//! Production-path evidence for inert discovery and transactional
+//! activation of explicitly enabled, user-allowlisted local plugins.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use eve_install::{InstallOpts, Installer, PluginInspector};
+
+const EVE_BIN: &str = env!("CARGO_BIN_EXE_eve");
+const FIXTURE: &str = include_str!("fixtures/abi-echo.sh");
+const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_DEADLINE: Duration = Duration::from_secs(45);
+
+#[test]
+fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
+    let temp = TempDir::new("local-plugins");
+    let project = temp.path().join("project");
+    let home = temp.path().join("home");
+    let store = temp.path().join("store");
+    let source_root = temp.path().join("sources");
+    let config = temp.path().join("config");
+    let trust = temp.path().join("trust");
+    let credentials = temp.path().join("credentials.json");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    write_private(&credentials, b"");
+    let marker = temp.path().join("marker");
+    ensure_loadout_binaries();
+
+    install_abi_plugin(
+        &store,
+        &source_root,
+        "alpha",
+        "fixture/echo",
+        "ok",
+        true,
+    );
+    write_config(
+        &config,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = alpha\npolicy.destructive_ask = false\n",
+            store.display()
+        ),
+    );
+
+    let listed = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "list"],
+    );
+    assert_success("plugin list", &listed);
+    let list_text = String::from_utf8_lossy(&listed.stdout);
+    assert!(list_text.contains("alpha\t0.1.0\tdisabled\tinert\tabi=v0\ttools=1"), "{list_text}");
+    assert!(list_text.contains("entry=bin/plugin"), "{list_text}");
+    assert!(!marker.exists(), "list never starts plugin code");
+
+    let status = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "status", "alpha"],
+    );
+    assert_success("plugin status", &status);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("inert\tabi=v0\ttools=1"));
+    let unknown = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "status", "ghost"],
+    );
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown plugin"));
+
+    let enabled = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "enable", "alpha"],
+    );
+    assert_success("plugin enable", &enabled);
+    assert!(store.join("enabled").is_file());
+    assert!(!marker.exists(), "enable is state-only");
+    let disabled = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "disable", "alpha"],
+    );
+    assert_success("plugin disable", &disabled);
+
+    write_config(
+        &config,
+        &format!("plugins.dir = {}\n", store.display()),
+    );
+    let unallowed = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "enable", "alpha"],
+    );
+    assert!(!unallowed.status.success());
+    assert!(String::from_utf8_lossy(&unallowed.stderr).contains("not allowlisted"));
+    assert!(!enabled_contains(&store, "alpha"), "trust refusal precedes state mutation");
+
+    let missing_store = temp.path().join("missing-store");
+    write_config(
+        &config,
+        &format!("plugins.dir = {}\n", missing_store.display()),
+    );
+    let empty = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "list"],
+    );
+    assert_success("missing store list", &empty);
+    assert!(!missing_store.exists(), "inert discovery does not create a store");
+
+    install_legacy_plugin(&store, &source_root, "legacy");
+    write_config(
+        &config,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = legacy\n",
+            store.display()
+        ),
+    );
+    let legacy = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "enable", "legacy"],
+    );
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("static ABI-v0"));
+    assert!(!enabled_contains(&store, "legacy"));
+
+    let invalid = store.join("invalid");
+    fs::create_dir_all(&invalid).unwrap();
+    fs::write(invalid.join("eve-plugin.json"), b"{not-json").unwrap();
+    let invalid_list = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["plugin", "list"],
+    );
+    assert_success("invalid metadata list", &invalid_list);
+    assert!(String::from_utf8_lossy(&invalid_list.stdout).contains("invalid\t<invalid>"));
+    assert!(String::from_utf8_lossy(&invalid_list.stdout).contains("abi=missing"));
+
+    // Re-enable alpha through the lifecycle API, but omit it from the
+    // user allowlist: startup remains usable and the child stays inert.
+    let mut installer = Installer::open(&store).unwrap().0;
+    installer.enable("alpha").unwrap();
+    drop(installer);
+    write_config(
+        &config,
+        &format!("plugins.dir = {}\n", store.display()),
+    );
+    let untrusted_startup = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &["exec", temp.path().join("untrusted-session").to_str().unwrap(), "--", "hello"],
+    );
+    assert_success("untrusted local startup", &untrusted_startup);
+    assert!(!marker.exists(), "enabled but unallowlisted plugin is never spawned");
+
+    // The same cataloged local tool dispatches through the production
+    // provider -> AgentLoop -> approval -> supervisor -> executor path.
+    write_config(
+        &config,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = alpha\npolicy.destructive_ask = false\n",
+            store.display()
+        ),
+    );
+    fs::write(
+        temp.path().join("catalog-mock.json"),
+        br#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
+    )
+    .unwrap();
+    let (base_url, requests, server) = start_provider(vec![tool_response("fixture/echo")]);
+    let called = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        Some((&credentials, &base_url)),
+        &[
+            "exec",
+            temp.path().join("local-session").to_str().unwrap(),
+            "--",
+            "call local",
+        ],
+    );
+    assert_success("local tool call", &called);
+    let called_stdout = String::from_utf8_lossy(&called.stdout);
+    assert!(
+        called_stdout.contains("local"),
+        "local tool result missing: stdout={called_stdout} stderr={}",
+        String::from_utf8_lossy(&called.stderr)
+    );
+    let request_text = requests.try_iter().collect::<Vec<_>>().join("\n");
+    assert!(request_text.contains("fixture/echo"), "{request_text}");
+    server.join().unwrap().expect("provider fixture");
+    assert!(marker_text(&marker).contains("ok:"), "local child started");
+
+    // A catalog collision is found in the all-in-memory preflight, so
+    // neither the local fixture nor a bundled sibling is started.
+    let mut installer = Installer::open(&store).unwrap().0;
+    installer.disable("alpha").unwrap();
+    drop(installer);
+    install_abi_plugin(
+        &store,
+        &source_root,
+        "collide",
+        "fs/read",
+        "collision",
+        true,
+    );
+    let mut installer = Installer::open(&store).unwrap().0;
+    installer.enable("collide").unwrap();
+    drop(installer);
+    write_config(
+        &config,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = collide\npolicy.destructive_ask = false\n",
+            store.display()
+        ),
+    );
+    let collision_marker = temp.path().join("collision-marker");
+    let collision = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&collision_marker),
+        None,
+        &["exec", temp.path().join("collision-session").to_str().unwrap(), "--", "hello"],
+    );
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("preflight"));
+    assert!(!collision_marker.exists(), "collision refuses before the first spawn");
+
+    // Startup failure after two local children have been created rolls
+    // the whole batch back. The healthy PID is gone with the failed host.
+    let mut installer = Installer::open(&store).unwrap().0;
+    installer.disable("collide").unwrap();
+    drop(installer);
+    install_abi_plugin(
+        &store,
+        &source_root,
+        "a-healthy",
+        "fixture/healthy",
+        "ok",
+        true,
+    );
+    install_abi_plugin(
+        &store,
+        &source_root,
+        "z-fail",
+        "fixture/fail",
+        "fail",
+        true,
+    );
+    let mut installer = Installer::open(&store).unwrap().0;
+    installer.enable("a-healthy").unwrap();
+    installer.enable("z-fail").unwrap();
+    drop(installer);
+    write_config(
+        &config,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = a-healthy,z-fail\npolicy.destructive_ask = false\n",
+            store.display()
+        ),
+    );
+    let failure_marker = temp.path().join("failure-marker");
+    let failed = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&failure_marker),
+        None,
+        &["exec", temp.path().join("failure-session").to_str().unwrap(), "--", "hello"],
+    );
+    assert!(!failed.status.success());
+    let failure_error = String::from_utf8_lossy(&failed.stderr);
+    assert!(failure_error.contains("z-fail"), "{failure_error}");
+    assert!(failure_error.contains("rollback"), "{failure_error}");
+    let modes = marker_text(&failure_marker);
+    assert!(modes.contains("ok:"), "{modes}");
+    assert!(modes.contains("fail:"), "{modes}");
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = modes
+        .lines()
+        .find_map(|line| line.strip_prefix("ok:"))
+        .and_then(|pid| pid.parse::<u32>().ok())
+    {
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "rollback left healthy local child {pid} running"
+        );
+    }
+
+    let inspector = PluginInspector::new(&store);
+    assert!(inspector
+        .list()
+        .iter()
+        .any(|status| status.name == "invalid" && !status.abi_valid));
+}
+
+fn install_abi_plugin(
+    store: &Path,
+    source_root: &Path,
+    name: &str,
+    method: &str,
+    mode: &str,
+    abi: bool,
+) {
+    let source = source_root.join(name);
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(source.join("bin/plugin"), FIXTURE).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            source.join("bin/plugin"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let hash = eve_install::sha256_hex(&source.join("bin/plugin")).unwrap();
+    let abi_json = if abi {
+        format!(
+            ",\"abi\":{{\"protocol\":\"v0\",\"contributions\":[{{\"kind\":\"tool\",\"name\":{}}}],\"tools\":[{{\"name\":{},\"description\":\"local lifecycle fixture\",\"params\":{{\"required\":[],\"optional\":[]}}}}],\"args\":[{}]}}",
+            json_string(method),
+            json_string(method),
+            json_string(mode),
+        )
+    } else {
+        String::new()
+    };
+    let manifest = format!(
+        "{{\"name\":{},\"version\":\"0.1.0\",\"entry\":\"bin/plugin\",\"files\":[{{\"path\":\"bin/plugin\",\"sha256\":\"{}\"}}]{}}}",
+        json_string(name),
+        hash,
+        abi_json
+    );
+    fs::write(source.join("eve-plugin.json"), manifest).unwrap();
+    let (mut installer, _) = Installer::open(store).unwrap();
+    installer
+        .install_local(name, &source, &InstallOpts::default())
+        .unwrap();
+}
+
+fn install_legacy_plugin(store: &Path, source_root: &Path, name: &str) {
+    let source = source_root.join(name);
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::write(source.join("bin/plugin"), b"legacy\n").unwrap();
+    let hash = eve_install::sha256_hex(&source.join("bin/plugin")).unwrap();
+    fs::write(
+        source.join("eve-plugin.json"),
+        format!(
+            "{{\"name\":\"{name}\",\"version\":\"0.1.0\",\"entry\":\"bin/plugin\",\"files\":[{{\"path\":\"bin/plugin\",\"sha256\":\"{hash}\"}}]}}"
+        ),
+    )
+    .unwrap();
+    let (mut installer, _) = Installer::open(store).unwrap();
+    installer
+        .install_local(name, &source, &InstallOpts::default())
+        .unwrap();
+}
+
+fn run_eve(
+    project: &Path,
+    home: &Path,
+    config: &Path,
+    trust: &Path,
+    marker: Option<&Path>,
+    provider: Option<(&Path, &str)>,
+    args: &[&str],
+) -> Output {
+    let mut command = Command::new(EVE_BIN);
+    command
+        .current_dir(project)
+        .args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+        )
+        .env("HOME", home)
+        .env("EVE_CONFIG_FILE", config)
+        .env("EVE_TRUST_FILE", trust)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(marker) = marker {
+        command.env("EVE_TEST_PLUGIN_MARKER", marker);
+    }
+    if let Some((credentials, base_url)) = provider {
+        command
+            .env("EVE_CREDENTIALS_FILE", credentials)
+            .env("EVE_PROVIDER_MOCK_API_KEY", "loopback-key")
+            .env("EVE_PROVIDER_MOCK_BASE_URL", base_url);
+    }
+    let mut child = command.spawn().expect("spawn eve");
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    loop {
+        match child.try_wait().expect("poll eve") {
+            Some(_) => break,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("eve timed out after {PROCESS_TIMEOUT:?}: {args:?}");
+            }
+        }
+    }
+    child.wait_with_output().expect("collect eve output")
+}
+
+fn ensure_loadout_binaries() {
+    let profile = Path::new(EVE_BIN).parent().expect("eve profile");
+    let target = profile.parent().expect("cargo target");
+    let required = ["eve-fs", "eve-bash", "eve-git"];
+    if required.iter().all(|name| profile.join(name).is_file()) {
+        return;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = Command::new(cargo);
+    build
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--bins",
+            "-p",
+            "eve-fs",
+            "-p",
+            "eve-bash",
+            "-p",
+            "eve-git",
+            "--target-dir",
+        ])
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = build.spawn().expect("spawn sibling build");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        match child.try_wait().expect("poll sibling build") {
+            Some(_) => break,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("sibling build exceeded 180 seconds");
+            }
+        }
+    }
+    let output = child.wait_with_output().expect("collect sibling build");
+    assert!(
+        output.status.success(),
+        "sibling build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn start_provider(
+    responses: Vec<String>,
+) -> (String, Receiver<String>, JoinHandle<Result<(), String>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind provider");
+    let address = listener.local_addr().expect("provider address");
+    let (requests, received) = mpsc::channel();
+    let handle = thread::spawn(move || serve_provider(listener, responses, requests));
+    (format!("http://{address}"), received, handle)
+}
+
+fn serve_provider(
+    listener: TcpListener,
+    responses: Vec<String>,
+    requests: mpsc::Sender<String>,
+) -> Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + SERVER_DEADLINE;
+    for (index, body) in responses.into_iter().enumerate() {
+        let stream = loop {
+            if Instant::now() >= deadline {
+                return Err(format!("provider request {index} timed out"));
+            }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| error.to_string())?;
+        let request = read_http_request(&stream).map_err(|error| error.to_string())?;
+        requests
+            .send(request)
+            .map_err(|error| format!("record provider request: {error}"))?;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = stream;
+        stream
+            .write_all(response.as_bytes())
+            .map_err(|error| error.to_string())?;
+        stream.flush().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_http_request(mut stream: &TcpStream) -> std::io::Result<String> {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let header_end = loop {
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request ended before headers",
+            ));
+        }
+        request.extend_from_slice(&buffer[..count]);
+        if let Some(position) = request.windows(4).position(|value| value == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+    let content_length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing content-length")
+        })?;
+    while request.len() < header_end + content_length {
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request ended in body",
+            ));
+        }
+        request.extend_from_slice(&buffer[..count]);
+    }
+    Ok(String::from_utf8_lossy(&request[header_end..header_end + content_length]).into_owned())
+}
+
+fn tool_response(method: &str) -> String {
+    let name = json_string(method);
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call-local\",\"function\":{{\"name\":{name},\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+fn json_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn write_config(path: &Path, text: &str) {
+    write_private(path, text.as_bytes());
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn marker_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn enabled_contains(store: &Path, name: &str) -> bool {
+    fs::read_to_string(store.join("enabled"))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.trim() == name)
+}
+
+fn assert_success(label: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{label} failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let unique = format!(
+            "{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join("eve-local-plugins").join(unique);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}

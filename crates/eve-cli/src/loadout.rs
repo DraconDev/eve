@@ -684,10 +684,6 @@ fn spawn_activator(
 /// manifest.  All validation happens before the first spawn; after a
 /// member is committed, later failure unregisters the already committed
 /// members and the `ActiveLoadout` drop shuts down their children.
-pub(crate) fn activate(name: LoadoutName, root: &Path) -> Result<ActiveLoadout, String> {
-    activate_with_local_plugins(name, root, None)
-}
-
 /// Production startup variant. The optional user-layer policy is
 /// resolved before this function; enabled names outside its allowlist
 /// remain inert and are never passed to the supervisor.

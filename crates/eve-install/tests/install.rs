@@ -278,6 +278,30 @@ fn local_install_enable_disable_status_list() {
 }
 
 #[test]
+fn store_names_cannot_escape_the_plugin_directory() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("store-name");
+    let plugins = root.join("plugins");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), b"keep").unwrap();
+    let source = make_source(&root, "alpha", "0.1.0", &[("bin/tool", "tool\n")], None);
+    let mut installer = open(&plugins);
+
+    for name in ["../outside", "..\\outside", ".", ".."] {
+        assert!(matches!(
+            installer.install_local(name, &source, &opts(false)),
+            Err(InstallError::Manifest { .. })
+        ));
+        assert!(matches!(
+            installer.remove(name),
+            Err(InstallError::Manifest { .. })
+        ));
+    }
+    assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"keep");
+}
+
+#[test]
 fn abi_metadata_is_validated_and_discovery_is_read_only() {
     let _serial = SERIAL.lock().unwrap();
     let root = workspace("abi-discovery");

@@ -34,6 +34,7 @@ fn usage() -> ! {
     eprintln!("       eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]");
     eprintln!("       eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]");
     eprintln!("       eve plugin list [plugins-dir]");
+    eprintln!("       eve plugin status <name> [plugins-dir]");
     eprintln!("       eve plugin update <name> <source> [plugins-dir] [--git-commit <sha> --git-bin <path>] [--cargo --cargo-bin <path>] [--bundle --sha256 <hex> --tar-bin <path>]");
     eprintln!("       eve plugin remove <name> [plugins-dir]");
     eprintln!("       eve plugin enable|disable <name> [plugins-dir]");
@@ -493,13 +494,54 @@ fn run_plugin_package(args: impl Iterator<Item = String>) -> ! {
 /// operator-named (local path, git remote + exact commit, cargo
 /// project); nothing is discovered, resolved, or fetched implicitly.
 /// Fresh installs are disabled until `enable` says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreAction {
     Add,
     List,
+    Status,
     Update,
     Remove,
     Enable,
     Disable,
+}
+
+fn user_plugin_settings() -> Result<(std::path::PathBuf, Vec<String>), String> {
+    let mut config = eve_config::Config::default();
+    config
+        .load(
+            &eve_config::default_config_path(),
+            eve_config::LayerKind::User,
+        )
+        .map_err(|error| format!("user plugin config failed: {error}"))?;
+    let settings = config
+        .user_plugin_settings()
+        .map_err(|error| format!("user plugin config failed: {error}"))?;
+    Ok((
+        settings
+            .dir
+            .unwrap_or_else(|| std::path::PathBuf::from(plugin::DEFAULT_PLUGINS_DIR)),
+        settings.allow,
+    ))
+}
+
+fn print_plugin_status(label: &str, status: &eve_install::PluginStatus) {
+    let state = if status.build_pending {
+        "build-pending"
+    } else if status.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    println!(
+        "{label}\t{}\t{}\t{}\tinert\tabi={}\ttools={}\tentry={}\tvalidation={}",
+        status.name,
+        status.version,
+        state,
+        status.abi.as_deref().unwrap_or("missing"),
+        status.tool_count,
+        status.entry,
+        status.validation
+    );
 }
 
 fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> ! {
@@ -608,7 +650,12 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
     } else if sha256.is_some() || tar_bin.is_some() {
         usage();
     }
-    let mut store_dir = plugin::DEFAULT_PLUGINS_DIR.to_string();
+    let (configured_store, allowed_plugins) = user_plugin_settings()
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(1);
+        });
+    let mut store_dir = configured_store.to_string_lossy().into_owned();
     let mut positional = positionals.into_iter();
     // Per-action arity: trailing positional is always the store dir.
     let (source, target_name) = match action {
@@ -698,7 +745,73 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             }
             (None, None)
         }
+        StoreAction::Status => {
+            let Some(target) = positional.next() else {
+                usage();
+            };
+            if positional.len() > 1
+                || name.is_some()
+                || replace
+                || cargo
+                || cargo_bin.is_some()
+                || git_commit.is_some()
+                || git_bin.is_some()
+            {
+                usage();
+            }
+            if let Some(dir) = positional.next() {
+                store_dir = dir;
+            }
+            (None, Some(target))
+        }
     };
+    if matches!(action, StoreAction::List | StoreAction::Status) {
+        let inspector = eve_install::PluginInspector::new(Path::new(&store_dir));
+        match action {
+            StoreAction::List => {
+                for status in inspector.list() {
+                    print_plugin_status("plugin", &status);
+                }
+                std::process::exit(0);
+            }
+            StoreAction::Status => {
+                let Some(name) = target_name else {
+                    usage();
+                };
+                match inspector.status(&name) {
+                    Ok(status) => {
+                        print_plugin_status("plugin", &status);
+                        std::process::exit(0);
+                    }
+                    Err(error) => {
+                        eprintln!("plugin status failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => unreachable!("read-only plugin action dispatch"),
+        }
+    }
+    if action == StoreAction::Enable {
+        let target = target_name.as_deref().unwrap_or_default();
+        if !allowed_plugins.iter().any(|allowed| allowed == target) {
+            eprintln!(
+                "plugin enable failed: plugin {target:?} is not allowlisted in the user layer"
+            );
+            std::process::exit(1);
+        }
+        let inspector = eve_install::PluginInspector::new(Path::new(&store_dir));
+        let status = inspector.status(target).unwrap_or_else(|error| {
+            eprintln!("plugin enable failed: {error}");
+            std::process::exit(1);
+        });
+        if !status.abi_valid || status.build_pending {
+            eprintln!(
+                "plugin enable failed: plugin {target:?} has no valid static ABI-v0 descriptor or still needs build approval"
+            );
+            std::process::exit(1);
+        }
+    }
     let (mut installer, recovery) = eve_install::Installer::open(Path::new(&store_dir))
         .unwrap_or_else(|error| {
             eprintln!("cannot open plugin store {store_dir}: {error}");
@@ -714,26 +827,6 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
         eprintln!("recovered: dropped committed backup {tag}");
     }
     match action {
-        StoreAction::List => {
-            for status in installer.list() {
-                println!(
-                    "{}\t{}\t{}{}",
-                    status.name,
-                    status.version,
-                    if status.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    if status.build_pending {
-                        "\tbuild-pending"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            std::process::exit(0);
-        }
         StoreAction::Remove => {
             let target = target_name.unwrap_or_default();
             match installer.remove(&target) {
@@ -1000,6 +1093,9 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
                 }
             }
         }
+        StoreAction::List | StoreAction::Status => {
+            unreachable!("read-only plugin actions return before installer mutation")
+        }
     }
 }
 
@@ -1181,6 +1277,7 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
         "add" => run_plugin_store(args, StoreAction::Add),
         "package" => run_plugin_package(args),
         "list" => run_plugin_store(args, StoreAction::List),
+        "status" => run_plugin_store(args, StoreAction::Status),
         "update" => run_plugin_store(args, StoreAction::Update),
         "remove" => run_plugin_store(args, StoreAction::Remove),
         "enable" => run_plugin_store(args, StoreAction::Enable),
