@@ -166,6 +166,21 @@ impl ToolCatalog {
     pub fn names(&self) -> Vec<String> {
         self.entries.keys().cloned().collect()
     }
+
+    /// Combines two already-validated catalogs without losing their
+    /// ownership metadata. A duplicate name is a collision rather than
+    /// a last-one-wins overwrite, so a loadout can never silently
+    /// shadow a host tool.
+    pub fn merge(&self, other: &Self) -> Result<Self, CatalogError> {
+        let mut entries = self.entries.clone();
+        for (name, entry) in &other.entries {
+            if entries.contains_key(name) {
+                return Err(CatalogError::DuplicateTool { name: name.clone() });
+            }
+            entries.insert(name.clone(), entry.clone());
+        }
+        Ok(Self { entries })
+    }
 }
 
 fn validate_descriptor(descriptor: &ToolDescriptor) -> Result<(), CatalogError> {

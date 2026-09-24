@@ -6,9 +6,10 @@
 //! drive the same function without a terminal. Lines starting with
 //! `/` dispatch to slash commands; anything else submits a turn.
 
+use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
-use eve_plugin_api::approval::PolicyRule;
+use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use eve_tui::chat::{ChatView, Role};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
@@ -250,6 +251,8 @@ pub(crate) struct ChatExecutor {
     limits: Rc<RefCell<ShellLimits>>,
     last_output: Rc<RefCell<Vec<u8>>>,
     sandbox: Rc<RefCell<Sandbox>>,
+    loadout_catalog: ToolCatalog,
+    loadout: Option<ActiveLoadout>,
 }
 
 impl eve_loop::ToolExecutor for ChatExecutor {
@@ -263,16 +266,43 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         // `last_output` only on grant, and a failed execution must
         // never present the previous turn's text.
         self.last_output.borrow_mut().clear();
-        if name != SHELL_TOOL && name != EDIT_TOOL {
+        if name != SHELL_TOOL && name != EDIT_TOOL && self.loadout_catalog.get(name).is_none() {
             self.calls.borrow_mut().push((name.to_string(), false));
             return Err(eve_loop::ToolError::Unavailable(
-                "chat catalogs only tool/shell and tool/edit",
+                "chat catalogs only the active coding loadout tools",
             ));
         }
         // Dispatch-time re-check: the session refuses pre-approval,
         // and the executor refuses again here, so a tool call beats
         // the sandbox only by beating the same check twice.
         let sandbox = self.sandbox.borrow().clone();
+        if let Some(catalog_entry) = self.loadout_catalog.get(name) {
+            let plugin = catalog_entry.plugin.clone();
+            let Some(loadout) = self.loadout.as_ref() else {
+                self.calls.borrow_mut().push((name.to_string(), false));
+                return Err(eve_loop::ToolError::Unavailable(
+                    "coding loadout subprocess is not active",
+                ));
+            };
+            match loadout.call(&plugin, name, args) {
+                Ok(Ok(output)) => {
+                    self.calls.borrow_mut().push((name.to_string(), true));
+                    *self.last_output.borrow_mut() = output.clone();
+                    return Ok(output);
+                }
+                Ok(Err(failure)) => {
+                    self.calls.borrow_mut().push((name.to_string(), false));
+                    return Err(eve_loop::ToolError::Failed(
+                        format!("{name} refused: {} {}", failure.code, failure.message)
+                            .into_bytes(),
+                    ));
+                }
+                Err(error) => {
+                    self.calls.borrow_mut().push((name.to_string(), false));
+                    return Err(eve_loop::ToolError::Failed(error.to_string().into_bytes()));
+                }
+            }
+        }
         let output = if name == SHELL_TOOL {
             match decode_command(args) {
                 Ok(command) => {
@@ -889,6 +919,8 @@ pub(crate) struct ChatSession {
     trust: Option<eve_config::trust::Trust>,
     /// One typed command vocabulary shared with argv dispatch.
     commands: CommandRegistry,
+    /// Executable coding profile selected at session startup.
+    loadout_status: LoadoutStatus,
 }
 
 impl ChatSession {
@@ -910,6 +942,30 @@ impl ChatSession {
             level: SandboxLevel::Off,
             root: project_dir.clone(),
         }));
+        let active_loadout = if cfg!(test) {
+            // Unit tests intentionally exercise the durable host path
+            // without requiring sibling plugin binaries. Production
+            // `eve` sessions always take the strict preflight branch.
+            None
+        } else {
+            Some(
+                loadout::activate(LoadoutName::Coding, &project_dir)
+                    .map_err(|error| format!("coding loadout preflight failed: {error}"))?,
+            )
+        };
+        let loadout_status = active_loadout
+            .as_ref()
+            .map(|active| active.status().clone())
+            .unwrap_or_else(|| LoadoutStatus {
+                name: "coding".to_string(),
+                abi: "v0".to_string(),
+                members: Vec::new(),
+                tools: Vec::new(),
+                active: false,
+                detail:
+                    "test host catalog; subprocess activation is exercised by the production gate"
+                        .to_string(),
+            });
         let agent_loop = Self::open_loop(
             root,
             &queue,
@@ -918,6 +974,7 @@ impl ChatSession {
             &shell_output,
             &sandbox,
             destructive_ask,
+            active_loadout,
         )?;
         let mut session = Self {
             view: ChatView::new(),
@@ -939,6 +996,7 @@ impl ChatSession {
             trust: None,
             commands: CommandRegistry::builtins()
                 .map_err(|error| format!("command registry unavailable: {error}"))?,
+            loadout_status,
         };
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
@@ -1394,6 +1452,7 @@ impl ChatSession {
         shell_output: &Rc<RefCell<Vec<u8>>>,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
+        loadout: Option<ActiveLoadout>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         Self::open_loop_direct(
             root,
@@ -1403,6 +1462,7 @@ impl ChatSession {
             shell_output,
             sandbox,
             destructive_ask,
+            loadout,
         )
     }
 
@@ -1422,9 +1482,14 @@ impl ChatSession {
         shell_output: &Rc<RefCell<Vec<u8>>>,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
+        loadout_root: Option<&Path>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         let start = std::time::Instant::now();
         loop {
+            let loadout = loadout_root
+                .map(|project_root| loadout::activate(LoadoutName::Coding, project_root))
+                .transpose()
+                .map_err(|error| format!("coding loadout preflight failed: {error}"))?;
             match Self::open_loop_direct(
                 root,
                 queue,
@@ -1433,6 +1498,7 @@ impl ChatSession {
                 shell_output,
                 sandbox,
                 destructive_ask,
+                loadout,
             ) {
                 Ok(loop_) => return Ok(loop_),
                 Err(error)
@@ -1455,9 +1521,14 @@ impl ChatSession {
         shell_output: &Rc<RefCell<Vec<u8>>>,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
+        loadout: Option<ActiveLoadout>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         use eve_core::segments::AdmissionConfig;
         let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let loadout_catalog = loadout
+            .as_ref()
+            .map(|active| active.catalog().clone())
+            .unwrap_or_default();
         let mut policy = eve_plugin_api::approval::ApprovalPolicy::new(
             eve_plugin_api::approval::PolicyRule::Allow,
         );
@@ -1477,7 +1548,9 @@ impl ChatSession {
             eve_core::quota::QuotaConfig {
                 budget_bytes: 1 << 26,
             },
-            chat_catalog(),
+            chat_catalog()
+                .merge(&loadout_catalog)
+                .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?,
             policy,
             LoopConfig {
                 max_turns: 1024,
@@ -1493,6 +1566,8 @@ impl ChatSession {
                 limits: Rc::clone(shell_limits),
                 last_output: Rc::clone(shell_output),
                 sandbox: Rc::clone(sandbox),
+                loadout_catalog: loadout_catalog.clone(),
+                loadout,
             },
             QueueProvider {
                 queue: Rc::clone(queue),
@@ -2020,7 +2095,9 @@ impl ChatSession {
                 let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
                 self.submit_edit(line, rest);
             }
-            CommandId::Checkpoint => self.cmd_checkpoint(invocation.args.first().map(String::as_str)),
+            CommandId::Checkpoint => {
+                self.cmd_checkpoint(invocation.args.first().map(String::as_str))
+            }
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(),
@@ -2045,7 +2122,8 @@ impl ChatSession {
             | CommandId::Run
             | CommandId::List
             | CommandId::Version => {
-                self.view.show_error("command is not available in an interactive session");
+                self.view
+                    .show_error("command is not available in an interactive session");
             }
         }
         // Slash commands mutate UI choices (`/policy`, `/model`)
@@ -2055,31 +2133,41 @@ impl ChatSession {
     }
 
     fn announce_loadout(&mut self) {
-        self.view.push_system(
-            "loadout: coding (ABI v0 default bundle; fs/bash/git subprocess members active when available)",
-        );
+        let status = &self.loadout_status;
+        self.view.push_system(&format!(
+            "loadout: {} (ABI {}; {} members; {} active tools; {})",
+            status.name,
+            status.abi,
+            status.members.len(),
+            status.tools.len(),
+            status.detail
+        ));
     }
 
     fn cmd_loadout(&mut self, requested: Option<&str>) {
         let name = requested.unwrap_or("coding");
-        if !matches!(name, "coding" | "default") {
-            self.view.show_error(&format!(
-                "unknown loadout {name:?} (available: coding, default)"
-            ));
-            return;
-        }
-        self.view.push_system(
-            "coding loadout: bundle=default abi=v0 members=core,fs,bash,git,provider,skills,tui; coding is a host alias, not a second manifest",
-        );
+        let requested = match loadout::LoadoutName::parse(name) {
+            Ok(requested) => requested,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        let status = &self.loadout_status;
+        self.view.push_system(&format!(
+            "loadout {}: ABI {}; members={}; tools={}; {}",
+            requested.as_str(),
+            status.abi,
+            status.members.join(","),
+            status.tools.join(","),
+            status.detail
+        ));
     }
 
     fn cmd_tools(&mut self) {
         let tools = self.agent_loop.tool_names();
-        self.view.push_system(&format!(
-            "tools ({}): {}",
-            tools.len(),
-            tools.join(", ")
-        ));
+        self.view
+            .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
     }
 
     fn cmd_status(&mut self) {
@@ -2373,6 +2461,7 @@ impl ChatSession {
             &self.shell_output,
             &self.sandbox,
             self.destructive_ask,
+            None,
         );
         let mut parked = match parked {
             Ok(parked) => parked,
@@ -2396,6 +2485,7 @@ impl ChatSession {
             &self.shell_output,
             &self.sandbox,
             self.destructive_ask,
+            Some(&self.project_dir),
         ) {
             Ok(loop_) => {
                 self.agent_loop = loop_;

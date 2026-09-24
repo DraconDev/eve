@@ -1,5 +1,6 @@
 //! Eve CLI: binary wiring for the core, TUI and headless hosts.
 
+mod loadout;
 mod oauth;
 mod plugin;
 mod session;
@@ -179,9 +180,9 @@ fn main() {
             replay(Path::new(&dir), &session);
         }
         CommandId::Run => {
-            let (flag, dir, session, extra) =
-                (args.next(), args.next(), args.next(), args.next());
-            let (Some("--headless"), Some(dir), session, None) = (flag.as_deref(), dir, session, extra)
+            let (flag, dir, session, extra) = (args.next(), args.next(), args.next(), args.next());
+            let (Some("--headless"), Some(dir), session, None) =
+                (flag.as_deref(), dir, session, extra)
             else {
                 usage();
             };
@@ -195,8 +196,7 @@ fn main() {
             list(Path::new(&dir));
         }
         CommandId::Resume => {
-            let (flag, dir, session, extra) =
-                (args.next(), args.next(), args.next(), args.next());
+            let (flag, dir, session, extra) = (args.next(), args.next(), args.next(), args.next());
             let (Some("--headless"), Some(dir), Some(session), None) =
                 (flag.as_deref(), dir, session, extra)
             else {

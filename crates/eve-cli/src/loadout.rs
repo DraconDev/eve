@@ -1,0 +1,649 @@
+//! Executable coding-loadout preflight and activation.
+//!
+//! The named `coding` profile is an alias over the existing
+//! `dist/loadout/default.json` bundle.  This module owns the boundary
+//! between that manifest and the already-existing registry, supervisor,
+//! and approval catalog.  It deliberately does not introduce a second
+//! manifest or a second protocol.
+
+use super::plugin::{load_default_loadout, resolve_loadout_binary, Loadout, LoadoutMember};
+use eve_core::ids::PluginId;
+use eve_plugin_api::approval::{ToolCatalog, ToolDescriptor};
+use eve_plugin_api::registry::{Activator, Disposable, Registry};
+use eve_supervise::{SuperviseConfig, Supervisor};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// User-facing names accepted by the loadout command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadoutName {
+    Default,
+    Coding,
+}
+
+impl LoadoutName {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "default" => Ok(Self::Default),
+            "coding" => Ok(Self::Coding),
+            other => Err(format!(
+                "unknown loadout {other:?} (available: coding, default)"
+            )),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Coding => "coding",
+        }
+    }
+}
+
+/// Immutable status exposed to the session and `/status` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadoutStatus {
+    pub(crate) name: String,
+    pub(crate) abi: String,
+    pub(crate) members: Vec<String>,
+    pub(crate) tools: Vec<String>,
+    pub(crate) active: bool,
+    pub(crate) detail: String,
+}
+
+/// One preflighted subprocess member.
+#[derive(Debug, Clone)]
+struct PlannedMember {
+    id: PluginId,
+    binary: PathBuf,
+    args: Vec<String>,
+    manifest: eve_plugin_api::registry::PluginManifest,
+    descriptors: Vec<ToolDescriptor>,
+}
+
+/// A member whose shape and placeholders have been checked but whose
+/// executable has not been resolved yet. Keeping this separate makes
+/// malformed manifests fail before any sibling-binary lookup.
+#[derive(Debug, Clone)]
+struct PendingMember {
+    name: String,
+    binary: String,
+    args: Vec<String>,
+    manifest: eve_plugin_api::registry::PluginManifest,
+    descriptors: Vec<ToolDescriptor>,
+}
+
+/// A fully activated, session-owned loadout.
+///
+/// The registry and supervisor are kept together deliberately: dropping
+/// this value unregisters the members and then shuts down every child.
+#[derive(Debug)]
+pub(crate) struct ActiveLoadout {
+    registry: Registry,
+    plugin_ids: Vec<PluginId>,
+    supervisor: Arc<Mutex<Supervisor>>,
+    catalog: ToolCatalog,
+    status: LoadoutStatus,
+}
+
+impl ActiveLoadout {
+    pub(crate) fn status(&self) -> &LoadoutStatus {
+        &self.status
+    }
+
+    pub(crate) fn catalog(&self) -> &ToolCatalog {
+        &self.catalog
+    }
+
+    pub(crate) fn call(
+        &self,
+        plugin: &PluginId,
+        method: &str,
+        params: &[u8],
+    ) -> Result<Result<Vec<u8>, eve_supervise::CallFailure>, eve_supervise::SuperviseError> {
+        let mut supervisor = self
+            .supervisor
+            .lock()
+            .expect("coding loadout supervisor lock is not poisoned");
+        supervisor.call(plugin, method, params, std::time::Duration::from_secs(30))
+    }
+}
+
+impl Drop for ActiveLoadout {
+    fn drop(&mut self) {
+        // Remove registry contributions first, so no callable name can
+        // outlive its child.  Disposal errors are intentionally not
+        // surfaced from Drop; the child shutdown below is the final
+        // lifetime bound.
+        for id in self.plugin_ids.iter().rev() {
+            let _ = self.registry.unregister(id);
+        }
+        if let Ok(mut supervisor) = self.supervisor.lock() {
+            supervisor.shutdown_all();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SupervisedResource {
+    supervisor: Arc<Mutex<Supervisor>>,
+    plugin: PluginId,
+}
+
+impl Disposable for SupervisedResource {
+    fn describe(&self) -> String {
+        format!("supervised plugin {}", self.plugin)
+    }
+
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        let mut supervisor = self
+            .supervisor
+            .lock()
+            .map_err(|_| "coding loadout supervisor lock poisoned".to_string())?;
+        supervisor.shutdown_plugin(&self.plugin);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct NoopResource {
+    description: &'static str,
+}
+
+impl Disposable for NoopResource {
+    fn describe(&self) -> String {
+        self.description.to_string()
+    }
+
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub(crate) fn production_supervise_config() -> SuperviseConfig {
+    SuperviseConfig {
+        handshake_deadline: std::time::Duration::from_secs(5),
+        shutdown_grace: std::time::Duration::from_secs(1),
+        stderr_cap_bytes: 64 * 1024,
+        // Startup is transactional.  Retrying a bad binary here would
+        // make a precise preflight/activation error arrive late.
+        max_restarts: 0,
+        restart_base: std::time::Duration::from_millis(10),
+        restart_max: std::time::Duration::from_millis(50),
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_git_binary() -> Result<PathBuf, String> {
+    if let Some(value) = std::env::var_os("EVE_GIT_BINARY") {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err(format!(
+                "coding loadout git binary {:?} must be absolute",
+                path.display()
+            ));
+        }
+        if !is_executable(&path) {
+            return Err(format!(
+                "coding loadout git binary {} is missing or not executable",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("git");
+        if is_executable(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err("coding loadout requires an executable git binary on PATH (or EVE_GIT_BINARY)".to_string())
+}
+
+fn resolve_member_binary(member: &LoadoutMember) -> Result<PathBuf, String> {
+    let binary = member.binary.as_deref().ok_or_else(|| {
+        format!(
+            "coding loadout member {:?} is subprocess but names no binary",
+            member.name
+        )
+    })?;
+    if binary.is_empty()
+        || binary.contains('/')
+        || binary.contains('\\')
+        || binary == ".."
+        || binary == "."
+    {
+        return Err(format!(
+            "coding loadout member {:?} binary {binary:?} must be a plain file name",
+            member.name
+        ));
+    }
+    let path = resolve_loadout_binary(binary).ok_or_else(|| {
+        format!(
+            "coding loadout member {:?} binary {binary:?} is missing beside the eve executable",
+            member.name
+        )
+    })?;
+    if !path.is_absolute() {
+        return Err(format!(
+            "coding loadout member {:?} binary {} is not absolute",
+            member.name,
+            path.display()
+        ));
+    }
+    if !is_executable(&path) {
+        return Err(format!(
+            "coding loadout member {:?} binary {} is not executable",
+            member.name,
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn expected_subprocess(
+    name: &str,
+) -> Option<(
+    &'static str,
+    Vec<ToolDescriptor>,
+    eve_plugin_api::registry::PluginManifest,
+)> {
+    match name {
+        "fs" => Some(("eve-fs", eve_fs::descriptors(), eve_fs::manifest())),
+        "bash" => Some(("eve-bash", eve_bash::descriptors(), eve_bash::manifest())),
+        "git" => Some(("eve-git", eve_git::descriptors(), eve_git::manifest())),
+        _ => None,
+    }
+}
+
+fn expected_library_crate(name: &str) -> Option<&'static str> {
+    match name {
+        "core" => Some("eve-core"),
+        "provider" => Some("eve-provider"),
+        "skills" => Some("eve-skills"),
+        "tui" => Some("eve-tui"),
+        _ => None,
+    }
+}
+
+fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<String>), String> {
+    if loadout.bundle != "default" {
+        return Err(format!(
+            "coding loadout requires bundle `default`, found {:?}",
+            loadout.bundle
+        ));
+    }
+    if loadout.abi != "v0" {
+        return Err(format!(
+            "coding loadout requires ABI v0, found {:?}",
+            loadout.abi
+        ));
+    }
+    let root = std::fs::canonicalize(root).map_err(|error| {
+        format!(
+            "coding loadout root {} cannot be resolved: {error}",
+            root.display()
+        )
+    })?;
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(format!(
+            "coding loadout root {} must be an absolute directory",
+            root.display()
+        ));
+    }
+
+    let expected = ["core", "fs", "bash", "git", "provider", "skills", "tui"];
+    if loadout.members.len() != expected.len() {
+        return Err(format!(
+            "coding loadout must contain exactly {} members, found {}",
+            expected.len(),
+            loadout.members.len()
+        ));
+    }
+
+    let mut pending = Vec::new();
+    let mut members = Vec::new();
+    let mut seen = BTreeSet::new();
+    for member in &loadout.members {
+        if !expected.contains(&member.name.as_str()) {
+            return Err(format!(
+                "coding loadout names unknown member {:?}",
+                member.name
+            ));
+        }
+        if !seen.insert(member.name.as_str()) {
+            return Err(format!(
+                "coding loadout member {:?} is duplicated",
+                member.name
+            ));
+        }
+        if member.version != env!("CARGO_PKG_VERSION") {
+            return Err(format!(
+                "coding loadout member {:?} pins version {}, workspace is {}",
+                member.name,
+                member.version,
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+        match member.kind.as_str() {
+            "library" => {
+                let expected_crate = expected_library_crate(&member.name).ok_or_else(|| {
+                    format!(
+                        "coding loadout library member {:?} has no linked crate",
+                        member.name
+                    )
+                })?;
+                if member.crate_name != expected_crate {
+                    return Err(format!(
+                        "coding loadout member {:?} names crate {:?}, expected {:?}",
+                        member.name, member.crate_name, expected_crate
+                    ));
+                }
+                if !member.methods.is_empty() || member.binary.is_some() {
+                    return Err(format!(
+                        "coding loadout library member {:?} must not name a binary or ABI methods",
+                        member.name
+                    ));
+                }
+            }
+            "subprocess" => {
+                let (expected_crate, descriptors, manifest) = expected_subprocess(&member.name)
+                    .ok_or_else(|| {
+                        format!(
+                            "coding loadout member {:?} has no linked implementation",
+                            member.name
+                        )
+                    })?;
+                if member.crate_name != expected_crate {
+                    return Err(format!(
+                        "coding loadout member {:?} names crate {:?}, expected {:?}",
+                        member.name, member.crate_name, expected_crate
+                    ));
+                }
+                let manifest_names: Vec<String> = manifest
+                    .contributions
+                    .iter()
+                    .map(|contribution| contribution.name.clone())
+                    .collect();
+                if member.methods != manifest_names {
+                    return Err(format!(
+                        "coding loadout member {:?} methods do not match its ABI manifest",
+                        member.name
+                    ));
+                }
+                let binary = member.binary.clone().ok_or_else(|| {
+                    format!(
+                        "coding loadout member {:?} is subprocess but names no binary",
+                        member.name
+                    )
+                })?;
+                if binary.is_empty()
+                    || binary.contains('/')
+                    || binary.contains('\\')
+                    || binary == ".."
+                    || binary == "."
+                {
+                    return Err(format!(
+                        "coding loadout member {:?} binary {binary:?} must be a plain file name",
+                        member.name
+                    ));
+                }
+                for arg in &member.args {
+                    match arg.as_str() {
+                        "<root>" => {}
+                        "<git-binary>" if member.name == "git" => {}
+                        value if value.starts_with('<') && value.ends_with('>') => {
+                            return Err(format!(
+                                "coding loadout member {:?} names unknown placeholder {value:?}",
+                                member.name
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                pending.push(PendingMember {
+                    name: member.name.clone(),
+                    binary,
+                    args: member.args.clone(),
+                    manifest,
+                    descriptors,
+                });
+            }
+            other => {
+                return Err(format!(
+                    "coding loadout member {:?} has unknown kind {other:?}",
+                    member.name
+                ));
+            }
+        }
+        members.push(member.name.clone());
+    }
+    let missing: Vec<&str> = expected
+        .iter()
+        .copied()
+        .filter(|name| !seen.contains(name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "coding loadout is missing member(s): {}",
+            missing.join(", ")
+        ));
+    }
+    let git = resolve_git_binary()?;
+    let mut planned = Vec::with_capacity(pending.len());
+    for member in pending {
+        let args = member
+            .args
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "<root>" => Ok(root.display().to_string()),
+                "<git-binary>" if member.name == "git" => Ok(git.display().to_string()),
+                value => Ok(value.to_string()),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let binary = resolve_member_binary(&LoadoutMember {
+            name: member.name,
+            crate_name: member.manifest.id.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            kind: "subprocess".to_string(),
+            binary: Some(member.binary),
+            args: member.args,
+            methods: member
+                .manifest
+                .contributions
+                .iter()
+                .map(|contribution| contribution.name.clone())
+                .collect(),
+        })?;
+        let id = member.manifest.id.clone();
+        planned.push(PlannedMember {
+            id,
+            binary,
+            args,
+            manifest: member.manifest,
+            descriptors: member.descriptors,
+        });
+    }
+    Ok((planned, members))
+}
+
+fn noop_activator(description: &'static str) -> Activator {
+    Box::new(move || Ok(Box::new(NoopResource { description }) as Box<dyn Disposable>))
+}
+
+fn rollback_activation(
+    registry: &mut Registry,
+    supervisor: &Arc<Mutex<Supervisor>>,
+    activated: &[PluginId],
+) -> String {
+    let mut errors = Vec::new();
+    for id in activated.iter().rev() {
+        if let Err(error) = registry.unregister(id) {
+            errors.push(error.to_string());
+        }
+    }
+    if let Ok(mut supervisor) = supervisor.lock() {
+        supervisor.shutdown_all();
+    } else {
+        errors.push("coding loadout supervisor lock poisoned".to_string());
+    }
+    if errors.is_empty() {
+        "activation rollback completed".to_string()
+    } else {
+        format!("activation rollback reported: {}", errors.join("; "))
+    }
+}
+
+fn spawn_activator(
+    supervisor: Arc<Mutex<Supervisor>>,
+    id: PluginId,
+    binary: PathBuf,
+    args: Vec<String>,
+) -> Activator {
+    Box::new(move || {
+        let resource = SupervisedResource {
+            supervisor: Arc::clone(&supervisor),
+            plugin: id.clone(),
+        };
+        let mut child_supervisor = supervisor
+            .lock()
+            .map_err(|_| "coding loadout supervisor lock poisoned".to_string())?;
+        child_supervisor
+            .spawn(id.clone(), &binary, &args)
+            .map_err(|error| error.to_string())?;
+        drop(child_supervisor);
+        Ok(Box::new(resource) as Box<dyn Disposable>)
+    })
+}
+
+/// Resolves and activates the named coding profile.
+///
+/// `coding` and `default` intentionally resolve to the same embedded
+/// manifest.  All validation happens before the first spawn; after a
+/// member is committed, later failure unregisters the already committed
+/// members and the `ActiveLoadout` drop shuts down their children.
+pub(crate) fn activate(name: LoadoutName, root: &Path) -> Result<ActiveLoadout, String> {
+    let _profile = name.as_str();
+    let loadout = load_default_loadout()?;
+    let (planned, members) = preflight(root, &loadout)?;
+    let supervisor = Arc::new(Mutex::new(Supervisor::new(production_supervise_config())));
+    let mut registry = Registry::new();
+    let mut plugin_ids = Vec::new();
+
+    for member in &planned {
+        let mut activators = Vec::with_capacity(member.manifest.contributions.len());
+        for (index, contribution) in member.manifest.contributions.iter().enumerate() {
+            if index == 0 {
+                activators.push(spawn_activator(
+                    Arc::clone(&supervisor),
+                    member.id.clone(),
+                    member.binary.clone(),
+                    member.args.clone(),
+                ));
+            } else {
+                activators.push(noop_activator("coding loadout contribution"));
+            }
+            let _ = contribution;
+        }
+        let staged = match registry.stage(member.id.clone(), member.manifest.contributions.clone())
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                let rollback = rollback_activation(&mut registry, &supervisor, &plugin_ids);
+                return Err(format!("coding loadout stage failed: {error}; {rollback}"));
+            }
+        };
+        if let Err(error) = registry.activate(staged, activators) {
+            let rollback = rollback_activation(&mut registry, &supervisor, &plugin_ids);
+            return Err(format!(
+                "coding loadout activation failed: {error}; {rollback}"
+            ));
+        }
+        plugin_ids.push(member.id.clone());
+    }
+
+    let descriptors: Vec<ToolDescriptor> = planned
+        .iter()
+        .flat_map(|member| member.descriptors.clone())
+        .collect();
+    let catalog = match ToolCatalog::build(&registry, descriptors) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            let rollback = rollback_activation(&mut registry, &supervisor, &plugin_ids);
+            return Err(format!(
+                "coding loadout catalog failed: {error}; {rollback}"
+            ));
+        }
+    };
+    let tools = catalog.names();
+    let status = LoadoutStatus {
+        name: name.as_str().to_string(),
+        abi: loadout.abi,
+        members,
+        tools,
+        active: true,
+        detail: "default manifest aliases coding; fs/bash/git supervised".to_string(),
+    };
+    Ok(ActiveLoadout {
+        registry,
+        plugin_ids,
+        supervisor,
+        catalog,
+        status,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coding_is_a_named_alias_for_default() {
+        assert_eq!(LoadoutName::parse("coding").unwrap(), LoadoutName::Coding);
+        assert_eq!(LoadoutName::parse("default").unwrap(), LoadoutName::Default);
+        assert!(LoadoutName::parse("other").is_err());
+    }
+
+    #[test]
+    fn manifest_is_the_existing_default_bundle() {
+        let loadout = load_default_loadout().expect("manifest parses");
+        assert_eq!(loadout.bundle, "default");
+        assert_eq!(loadout.abi, "v0");
+        assert_eq!(loadout.members.len(), 7);
+    }
+
+    #[test]
+    fn unknown_placeholder_is_rejected_without_spawning() {
+        let loadout = load_default_loadout().expect("manifest parses");
+        let root = std::env::current_dir().expect("cwd");
+        let mut changed = loadout;
+        if let Some(member) = changed
+            .members
+            .iter_mut()
+            .find(|member| member.name == "fs")
+        {
+            member.args = vec!["<not-a-placeholder>".to_string()];
+        }
+        let error = preflight(&root, &changed).expect_err("placeholder refuses");
+        assert!(error.contains("unknown placeholder"), "{error}");
+    }
+}

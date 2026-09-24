@@ -24,9 +24,7 @@ fn registry_covers_declared_taxonomy_and_compatibility_names() {
         .expect("legacy auth syntax resolves");
     assert_eq!(invocation.id, CommandId::Auth);
     assert_eq!(invocation.args, vec!["check", "openai"]);
-    let alias = registry
-        .resolve_session("/h")
-        .expect("help alias resolves");
+    let alias = registry.resolve_session("/h").expect("help alias resolves");
     assert_eq!(alias.id, CommandId::Help);
 }
 
@@ -47,5 +45,8 @@ fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
         unavailable.to_string(),
         "command /policy is unavailable on argv: use it from an interactive session"
     );
-    assert_eq!(registry.resolve_id("chat", InvocationSource::Session), Ok(CommandId::Chat));
+    assert_eq!(
+        registry.resolve_id("chat", InvocationSource::Session),
+        Ok(CommandId::Chat)
+    );
 }

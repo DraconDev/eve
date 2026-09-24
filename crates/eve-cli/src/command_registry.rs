@@ -46,7 +46,10 @@ pub enum CommandSurface {
 impl CommandSurface {
     pub const fn allows(self, surface: Self) -> bool {
         matches!(self, Self::Both)
-            || matches!((self, surface), (Self::Argv, Self::Argv) | (Self::Session, Self::Session))
+            || matches!(
+                (self, surface),
+                (Self::Argv, Self::Argv) | (Self::Session, Self::Session)
+            )
     }
 }
 
@@ -159,9 +162,20 @@ pub struct CommandInvocation {
 /// Registry construction and lookup failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandError {
-    InvalidSpec { name: String, reason: String },
-    Duplicate { name: String, first: CommandId, second: CommandId },
-    Unknown { source: InvocationSource, token: String, suggestions: Vec<String> },
+    InvalidSpec {
+        name: String,
+        reason: String,
+    },
+    Duplicate {
+        name: String,
+        first: CommandId,
+        second: CommandId,
+    },
+    Unknown {
+        source: InvocationSource,
+        token: String,
+        suggestions: Vec<String>,
+    },
     Unavailable {
         id: CommandId,
         source: InvocationSource,
@@ -173,7 +187,11 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSpec { name, reason } => write!(f, "invalid command {name:?}: {reason}"),
-            Self::Duplicate { name, first, second } => write!(
+            Self::Duplicate {
+                name,
+                first,
+                second,
+            } => write!(
                 f,
                 "command collision {name:?}: {} and {}",
                 first.as_str(),
@@ -254,7 +272,11 @@ impl CommandRegistry {
         self.specs.get(&id)
     }
 
-    pub fn resolve_id(&self, name: &str, source: InvocationSource) -> Result<CommandId, CommandError> {
+    pub fn resolve_id(
+        &self,
+        name: &str,
+        source: InvocationSource,
+    ) -> Result<CommandId, CommandError> {
         let Some(id) = self.names.get(name).copied() else {
             return Err(CommandError::Unknown {
                 source,
@@ -312,11 +334,13 @@ impl CommandRegistry {
 
     /// Resolve `/name ...` in a session. Bare `/` is the help command.
     pub fn resolve_session(&self, input: &str) -> Result<CommandInvocation, CommandError> {
-        let rest = input.strip_prefix('/').ok_or_else(|| CommandError::Unknown {
-            source: InvocationSource::Session,
-            token: input.to_string(),
-            suggestions: Vec::new(),
-        })?;
+        let rest = input
+            .strip_prefix('/')
+            .ok_or_else(|| CommandError::Unknown {
+                source: InvocationSource::Session,
+                token: input.to_string(),
+                suggestions: Vec::new(),
+            })?;
         let (name, tail) = match rest.find(char::is_whitespace) {
             Some(at) => (&rest[..at], rest[at..].trim_start()),
             None => (rest, ""),
@@ -417,34 +441,230 @@ fn edit_distance(left: &str, right: &str) -> usize {
 
 fn builtin_specs() -> Vec<CommandSpec> {
     vec![
-        spec(CommandId::Chat, &[], CommandCategory::Session, CommandSurface::Both, "open the interactive coding session", "eve chat [session-root]"),
-        spec(CommandId::Exec, &[], CommandCategory::Session, CommandSurface::Both, "run one headless turn", "eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"),
-        spec(CommandId::Usage, &[], CommandCategory::Session, CommandSurface::Argv, "show session usage", "eve usage [session-root]"),
-        spec(CommandId::Login, &[], CommandCategory::Provider, CommandSurface::Argv, "store a provider credential", "eve login <provider> [base-url]"),
-        spec(CommandId::Auth, &[], CommandCategory::Provider, CommandSurface::Argv, "check provider authentication", "eve auth check [provider]"),
-        spec(CommandId::Logout, &[], CommandCategory::Provider, CommandSurface::Argv, "remove a provider credential", "eve logout <provider>"),
-        spec(CommandId::Models, &[], CommandCategory::Provider, CommandSurface::Argv, "list cached provider models", "eve models <provider> [--refresh]"),
-        spec(CommandId::Skills, &[], CommandCategory::Loadout, CommandSurface::Argv, "manage local skills", "eve skills <list|install|run>"),
-        spec(CommandId::Plugin, &[], CommandCategory::Loadout, CommandSurface::Argv, "manage plugins and loadouts", "eve plugin <new|dev|trace|add|list|loadout>"),
-        spec(CommandId::Replay, &[], CommandCategory::Session, CommandSurface::Argv, "replay a durable session", "eve replay <segments-dir> <session-id>"),
-        spec(CommandId::Run, &[], CommandCategory::Session, CommandSurface::Argv, "run the headless reference session", "eve run --headless <session-root> [session-id]"),
-        spec(CommandId::List, &[], CommandCategory::Session, CommandSurface::Argv, "list durable sessions", "eve list <segments-dir>"),
-        spec(CommandId::Resume, &["continue"], CommandCategory::Session, CommandSurface::Both, "resume a session", "eve resume --headless <session-root> <session-id> · /resume"),
-        spec(CommandId::Help, &["h"], CommandCategory::Navigation, CommandSurface::Both, "show command help", "eve --help · /help"),
-        spec(CommandId::Version, &[], CommandCategory::Session, CommandSurface::Argv, "print the Eve version", "eve --version"),
-        spec(CommandId::Model, &[], CommandCategory::Provider, CommandSurface::Session, "show or switch the active model", "/model [id]"),
-        spec(CommandId::Docs, &[], CommandCategory::Coding, CommandSurface::Session, "show project context documents", "/docs"),
-        spec(CommandId::Policy, &[], CommandCategory::TrustPolicy, CommandSurface::Session, "show or set tool approval policy", "/policy [allow|ask|deny]"),
-        spec(CommandId::Trust, &[], CommandCategory::TrustPolicy, CommandSurface::Session, "show or set project trust", "/trust [always|never|forget]"),
-        spec(CommandId::Edit, &[], CommandCategory::Coding, CommandSurface::Session, "preview and dispatch a file edit", "/edit <path> :: <old> :: <new>"),
-        spec(CommandId::Checkpoint, &[], CommandCategory::Navigation, CommandSurface::Session, "snapshot the durable journal", "/checkpoint [name]"),
-        spec(CommandId::Restore, &[], CommandCategory::Navigation, CommandSurface::Session, "restore a named journal snapshot", "/restore <name>"),
-        spec(CommandId::Compact, &[], CommandCategory::Navigation, CommandSurface::Session, "compact eligible journal history", "/compact"),
-        spec(CommandId::Diff, &[], CommandCategory::Navigation, CommandSurface::Session, "show view versus journal state", "/diff"),
-        spec(CommandId::Undo, &[], CommandCategory::Navigation, CommandSurface::Session, "remove the last view exchange", "/undo"),
-        spec(CommandId::Loadout, &[], CommandCategory::Loadout, CommandSurface::Session, "show the active coding loadout", "/loadout [default|coding]"),
-        spec(CommandId::Tools, &[], CommandCategory::Tools, CommandSurface::Session, "list active tools", "/tools"),
-        spec(CommandId::Status, &["state"], CommandCategory::Session, CommandSurface::Session, "show session status", "/status"),
+        spec(
+            CommandId::Chat,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "open the interactive coding session",
+            "eve chat [session-root]",
+        ),
+        spec(
+            CommandId::Exec,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "run one headless turn",
+            "eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>",
+        ),
+        spec(
+            CommandId::Usage,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "show session usage",
+            "eve usage [session-root]",
+        ),
+        spec(
+            CommandId::Login,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Argv,
+            "store a provider credential",
+            "eve login <provider> [base-url]",
+        ),
+        spec(
+            CommandId::Auth,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Argv,
+            "check provider authentication",
+            "eve auth check [provider]",
+        ),
+        spec(
+            CommandId::Logout,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Argv,
+            "remove a provider credential",
+            "eve logout <provider>",
+        ),
+        spec(
+            CommandId::Models,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Argv,
+            "list cached provider models",
+            "eve models <provider> [--refresh]",
+        ),
+        spec(
+            CommandId::Skills,
+            &[],
+            CommandCategory::Loadout,
+            CommandSurface::Argv,
+            "manage local skills",
+            "eve skills <list|install|run>",
+        ),
+        spec(
+            CommandId::Plugin,
+            &[],
+            CommandCategory::Loadout,
+            CommandSurface::Argv,
+            "manage plugins and loadouts",
+            "eve plugin <new|dev|trace|add|list|loadout>",
+        ),
+        spec(
+            CommandId::Replay,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "replay a durable session",
+            "eve replay <segments-dir> <session-id>",
+        ),
+        spec(
+            CommandId::Run,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "run the headless reference session",
+            "eve run --headless <session-root> [session-id]",
+        ),
+        spec(
+            CommandId::List,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "list durable sessions",
+            "eve list <segments-dir>",
+        ),
+        spec(
+            CommandId::Resume,
+            &["continue"],
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "resume a session",
+            "eve resume --headless <session-root> <session-id> · /resume",
+        ),
+        spec(
+            CommandId::Help,
+            &["h"],
+            CommandCategory::Navigation,
+            CommandSurface::Both,
+            "show command help",
+            "eve --help · /help",
+        ),
+        spec(
+            CommandId::Version,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "print the Eve version",
+            "eve --version",
+        ),
+        spec(
+            CommandId::Model,
+            &[],
+            CommandCategory::Provider,
+            CommandSurface::Session,
+            "show or switch the active model",
+            "/model [id]",
+        ),
+        spec(
+            CommandId::Docs,
+            &[],
+            CommandCategory::Coding,
+            CommandSurface::Session,
+            "show project context documents",
+            "/docs",
+        ),
+        spec(
+            CommandId::Policy,
+            &[],
+            CommandCategory::TrustPolicy,
+            CommandSurface::Session,
+            "show or set tool approval policy",
+            "/policy [allow|ask|deny]",
+        ),
+        spec(
+            CommandId::Trust,
+            &[],
+            CommandCategory::TrustPolicy,
+            CommandSurface::Session,
+            "show or set project trust",
+            "/trust [always|never|forget]",
+        ),
+        spec(
+            CommandId::Edit,
+            &[],
+            CommandCategory::Coding,
+            CommandSurface::Session,
+            "preview and dispatch a file edit",
+            "/edit <path> :: <old> :: <new>",
+        ),
+        spec(
+            CommandId::Checkpoint,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "snapshot the durable journal",
+            "/checkpoint [name]",
+        ),
+        spec(
+            CommandId::Restore,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "restore a named journal snapshot",
+            "/restore <name>",
+        ),
+        spec(
+            CommandId::Compact,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "compact eligible journal history",
+            "/compact",
+        ),
+        spec(
+            CommandId::Diff,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "show view versus journal state",
+            "/diff",
+        ),
+        spec(
+            CommandId::Undo,
+            &[],
+            CommandCategory::Navigation,
+            CommandSurface::Session,
+            "remove the last view exchange",
+            "/undo",
+        ),
+        spec(
+            CommandId::Loadout,
+            &[],
+            CommandCategory::Loadout,
+            CommandSurface::Session,
+            "show the active coding loadout",
+            "/loadout [default|coding]",
+        ),
+        spec(
+            CommandId::Tools,
+            &[],
+            CommandCategory::Tools,
+            CommandSurface::Session,
+            "list active tools",
+            "/tools",
+        ),
+        spec(
+            CommandId::Status,
+            &["state"],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "show session status",
+            "/status",
+        ),
     ]
 }
 
@@ -507,9 +727,7 @@ mod tests {
     #[test]
     fn unknown_command_suggests_close_names() {
         let registry = CommandRegistry::builtins().expect("builtins build");
-        let error = registry
-            .resolve_session("/modle")
-            .expect_err("unknown");
+        let error = registry.resolve_session("/modle").expect_err("unknown");
         assert!(error.to_string().contains("did you mean model"));
     }
 }
