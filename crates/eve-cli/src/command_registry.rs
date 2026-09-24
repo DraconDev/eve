@@ -1,0 +1,511 @@
+//! Typed command vocabulary shared by argv and in-session dispatch.
+//!
+//! This module deliberately resolves the command *name* and surface;
+//! established leaf parsers remain responsible for their legacy flags
+//! and positional syntax. That keeps the registry small while making
+//! unknown, unavailable, and colliding commands deterministic.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// User-facing command families. The categories are part of the
+/// command contract and are used by generated help and discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CommandCategory {
+    Session,
+    Provider,
+    Loadout,
+    Tools,
+    TrustPolicy,
+    Navigation,
+    Coding,
+}
+
+impl CommandCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Provider => "provider",
+            Self::Loadout => "loadout",
+            Self::Tools => "tools",
+            Self::TrustPolicy => "trust/policy",
+            Self::Navigation => "navigation",
+            Self::Coding => "coding",
+        }
+    }
+}
+
+/// Where a command may be entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CommandSurface {
+    Argv,
+    Session,
+    Both,
+}
+
+impl CommandSurface {
+    pub const fn allows(self, surface: Self) -> bool {
+        matches!(self, Self::Both)
+            || matches!((self, surface), (Self::Argv, Self::Argv) | (Self::Session, Self::Session))
+    }
+}
+
+/// Stable command identifiers. A handler dispatches on this enum,
+/// never on an unvalidated string comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CommandId {
+    Chat,
+    Exec,
+    Usage,
+    Login,
+    Auth,
+    Logout,
+    Models,
+    Skills,
+    Plugin,
+    Replay,
+    Run,
+    List,
+    Resume,
+    Help,
+    Version,
+    Model,
+    Docs,
+    Policy,
+    Trust,
+    Edit,
+    Checkpoint,
+    Restore,
+    Compact,
+    Diff,
+    Undo,
+    Loadout,
+    Tools,
+    Status,
+}
+
+impl CommandId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Exec => "exec",
+            Self::Usage => "usage",
+            Self::Login => "login",
+            Self::Auth => "auth",
+            Self::Logout => "logout",
+            Self::Models => "models",
+            Self::Skills => "skills",
+            Self::Plugin => "plugin",
+            Self::Replay => "replay",
+            Self::Run => "run",
+            Self::List => "list",
+            Self::Resume => "resume",
+            Self::Help => "help",
+            Self::Version => "version",
+            Self::Model => "model",
+            Self::Docs => "docs",
+            Self::Policy => "policy",
+            Self::Trust => "trust",
+            Self::Edit => "edit",
+            Self::Checkpoint => "checkpoint",
+            Self::Restore => "restore",
+            Self::Compact => "compact",
+            Self::Diff => "diff",
+            Self::Undo => "undo",
+            Self::Loadout => "loadout",
+            Self::Tools => "tools",
+            Self::Status => "status",
+        }
+    }
+}
+
+/// Static metadata for one built-in command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub id: CommandId,
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: CommandCategory,
+    pub surface: CommandSurface,
+    pub summary: &'static str,
+    pub usage: &'static str,
+}
+
+/// Which parser produced an invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvocationSource {
+    Argv,
+    Session,
+}
+
+impl InvocationSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Argv => "argv",
+            Self::Session => "session",
+        }
+    }
+}
+
+/// A resolved command plus the untouched tail for its legacy parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInvocation {
+    pub id: CommandId,
+    pub args: Vec<String>,
+    pub raw_tail: Option<String>,
+    pub source: InvocationSource,
+}
+
+/// Registry construction and lookup failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandError {
+    InvalidSpec { name: String, reason: String },
+    Duplicate { name: String, first: CommandId, second: CommandId },
+    Unknown { source: InvocationSource, token: String, suggestions: Vec<String> },
+    Unavailable {
+        id: CommandId,
+        source: InvocationSource,
+        guidance: &'static str,
+    },
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSpec { name, reason } => write!(f, "invalid command {name:?}: {reason}"),
+            Self::Duplicate { name, first, second } => write!(
+                f,
+                "command collision {name:?}: {} and {}",
+                first.as_str(),
+                second.as_str()
+            ),
+            Self::Unknown {
+                source,
+                token,
+                suggestions,
+            } => {
+                write!(f, "unknown {} command {token:?}", source.as_str())?;
+                if !suggestions.is_empty() {
+                    write!(f, " (did you mean {})", suggestions.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::Unavailable {
+                id,
+                source,
+                guidance,
+            } => write!(
+                f,
+                "command /{} is unavailable on {}: {}",
+                id.as_str(),
+                source.as_str(),
+                guidance
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// Built-in command index. Canonical names and aliases share one
+/// deterministic map; exact lookup always wins over suggestions.
+#[derive(Debug, Clone)]
+pub struct CommandRegistry {
+    specs: BTreeMap<CommandId, CommandSpec>,
+    names: BTreeMap<String, CommandId>,
+}
+
+impl CommandRegistry {
+    /// Build and validate the built-in registry.
+    pub fn builtins() -> Result<Self, CommandError> {
+        let specs = builtin_specs();
+        let mut by_id = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for spec in specs {
+            validate_name(spec.canonical)?;
+            if by_id.insert(spec.id, spec.clone()).is_some() {
+                return Err(CommandError::InvalidSpec {
+                    name: spec.canonical.to_string(),
+                    reason: "duplicate command id".to_string(),
+                });
+            }
+            for name in std::iter::once(spec.canonical).chain(spec.aliases.iter().copied()) {
+                validate_name(name)?;
+                if let Some(previous) = names.insert(name.to_string(), spec.id) {
+                    return Err(CommandError::Duplicate {
+                        name: name.to_string(),
+                        first: previous,
+                        second: spec.id,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            specs: by_id,
+            names,
+        })
+    }
+
+    pub fn specs(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.specs.values()
+    }
+
+    pub fn spec(&self, id: CommandId) -> Option<&CommandSpec> {
+        self.specs.get(&id)
+    }
+
+    pub fn resolve_id(&self, name: &str, source: InvocationSource) -> Result<CommandId, CommandError> {
+        let Some(id) = self.names.get(name).copied() else {
+            return Err(CommandError::Unknown {
+                source,
+                token: name.to_string(),
+                suggestions: self.suggestions(name),
+            });
+        };
+        let spec = self
+            .specs
+            .get(&id)
+            .expect("registry name always has metadata");
+        if !spec.surface.allows(source) {
+            return Err(CommandError::Unavailable {
+                id,
+                source,
+                guidance: if source == InvocationSource::Argv {
+                    "use it from an interactive session"
+                } else {
+                    "run it as an eve subcommand"
+                },
+            });
+        }
+        Ok(id)
+    }
+
+    /// Resolve the first argv token. The returned tail is untouched so
+    /// existing nested command parsers keep their documented syntax.
+    pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
+        let Some(first) = args.first() else {
+            return Ok(CommandInvocation {
+                id: CommandId::Chat,
+                args: Vec::new(),
+                raw_tail: None,
+                source: InvocationSource::Argv,
+            });
+        };
+        let name = first.trim_start_matches('-');
+        let id = if first == "--version" || first == "-V" {
+            CommandId::Version
+        } else if first == "--help" || first == "-h" {
+            CommandId::Help
+        } else {
+            self.resolve_id(name, InvocationSource::Argv)?
+        };
+        Ok(CommandInvocation {
+            id,
+            args: args.iter().skip(1).cloned().collect(),
+            raw_tail: (!args.is_empty()).then(|| args[1..].join(" ")),
+            source: InvocationSource::Argv,
+        })
+    }
+
+    /// Resolve `/name ...` in a session. Bare `/` is the help command.
+    pub fn resolve_session(&self, input: &str) -> Result<CommandInvocation, CommandError> {
+        let rest = input.strip_prefix('/').ok_or_else(|| CommandError::Unknown {
+            source: InvocationSource::Session,
+            token: input.to_string(),
+            suggestions: Vec::new(),
+        })?;
+        let (name, tail) = match rest.find(char::is_whitespace) {
+            Some(at) => (&rest[..at], rest[at..].trim_start()),
+            None => (rest, ""),
+        };
+        let token = if name.is_empty() { "help" } else { name };
+        let id = self.resolve_id(token, InvocationSource::Session)?;
+        Ok(CommandInvocation {
+            id,
+            args: tail.split_whitespace().map(str::to_string).collect(),
+            raw_tail: (!tail.is_empty()).then(|| tail.to_string()),
+            source: InvocationSource::Session,
+        })
+    }
+
+    /// Stable, deterministic close-name suggestions for command errors.
+    pub fn suggestions(&self, token: &str) -> Vec<String> {
+        let mut scored: Vec<(usize, String)> = self
+            .names
+            .keys()
+            .filter_map(|name| {
+                let distance = edit_distance(token, name);
+                (distance <= 3).then_some((distance, name.clone()))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().take(3).map(|(_, name)| name).collect()
+    }
+
+    /// Render all commands in one category, sorted by canonical name.
+    pub fn help_for(&self, category: CommandCategory) -> String {
+        let mut lines: Vec<&CommandSpec> = self
+            .specs
+            .values()
+            .filter(|spec| spec.category == category)
+            .collect();
+        lines.sort_by_key(|spec| spec.canonical);
+        let mut out = format!("{} commands:\n", category.as_str());
+        for spec in lines {
+            out.push_str(&format!("  /{} — {}\n", spec.canonical, spec.summary));
+        }
+        out
+    }
+
+    /// Full built-in help, grouped by category.
+    pub fn help(&self) -> String {
+        let mut categories = [
+            CommandCategory::Session,
+            CommandCategory::Provider,
+            CommandCategory::Loadout,
+            CommandCategory::Tools,
+            CommandCategory::TrustPolicy,
+            CommandCategory::Navigation,
+            CommandCategory::Coding,
+        ];
+        categories.sort_by_key(|category| category.as_str());
+        let mut out = String::from("eve commands:\n");
+        for category in categories {
+            out.push_str(&self.help_for(category));
+        }
+        out
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), CommandError> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(CommandError::InvalidSpec {
+            name: name.to_string(),
+            reason: "name must be 1-64 bytes".to_string(),
+        });
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(CommandError::InvalidSpec {
+            name: name.to_string(),
+            reason: "name must use lowercase ASCII letters, digits, and '-'".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (row, left_char) in left.chars().enumerate() {
+        let mut current = vec![row + 1];
+        for (column, right_char) in right.chars().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != right_char);
+            current.push(std::cmp::min(
+                std::cmp::min(current[column] + 1, previous[column + 1] + 1),
+                substitution,
+            ));
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+fn builtin_specs() -> Vec<CommandSpec> {
+    vec![
+        spec(CommandId::Chat, &[], CommandCategory::Session, CommandSurface::Both, "open the interactive coding session", "eve chat [session-root]"),
+        spec(CommandId::Exec, &[], CommandCategory::Session, CommandSurface::Both, "run one headless turn", "eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"),
+        spec(CommandId::Usage, &[], CommandCategory::Session, CommandSurface::Argv, "show session usage", "eve usage [session-root]"),
+        spec(CommandId::Login, &[], CommandCategory::Provider, CommandSurface::Argv, "store a provider credential", "eve login <provider> [base-url]"),
+        spec(CommandId::Auth, &[], CommandCategory::Provider, CommandSurface::Argv, "check provider authentication", "eve auth check [provider]"),
+        spec(CommandId::Logout, &[], CommandCategory::Provider, CommandSurface::Argv, "remove a provider credential", "eve logout <provider>"),
+        spec(CommandId::Models, &[], CommandCategory::Provider, CommandSurface::Argv, "list cached provider models", "eve models <provider> [--refresh]"),
+        spec(CommandId::Skills, &[], CommandCategory::Loadout, CommandSurface::Argv, "manage local skills", "eve skills <list|install|run>"),
+        spec(CommandId::Plugin, &[], CommandCategory::Loadout, CommandSurface::Argv, "manage plugins and loadouts", "eve plugin <new|dev|trace|add|list|loadout>"),
+        spec(CommandId::Replay, &[], CommandCategory::Session, CommandSurface::Argv, "replay a durable session", "eve replay <segments-dir> <session-id>"),
+        spec(CommandId::Run, &[], CommandCategory::Session, CommandSurface::Argv, "run the headless reference session", "eve run --headless <session-root> [session-id]"),
+        spec(CommandId::List, &[], CommandCategory::Session, CommandSurface::Argv, "list durable sessions", "eve list <segments-dir>"),
+        spec(CommandId::Resume, &["continue"], CommandCategory::Session, CommandSurface::Both, "resume a session", "eve resume --headless <session-root> <session-id> · /resume"),
+        spec(CommandId::Help, &["h"], CommandCategory::Navigation, CommandSurface::Both, "show command help", "eve --help · /help"),
+        spec(CommandId::Version, &[], CommandCategory::Session, CommandSurface::Argv, "print the Eve version", "eve --version"),
+        spec(CommandId::Model, &[], CommandCategory::Provider, CommandSurface::Session, "show or switch the active model", "/model [id]"),
+        spec(CommandId::Docs, &[], CommandCategory::Coding, CommandSurface::Session, "show project context documents", "/docs"),
+        spec(CommandId::Policy, &[], CommandCategory::TrustPolicy, CommandSurface::Session, "show or set tool approval policy", "/policy [allow|ask|deny]"),
+        spec(CommandId::Trust, &[], CommandCategory::TrustPolicy, CommandSurface::Session, "show or set project trust", "/trust [always|never|forget]"),
+        spec(CommandId::Edit, &[], CommandCategory::Coding, CommandSurface::Session, "preview and dispatch a file edit", "/edit <path> :: <old> :: <new>"),
+        spec(CommandId::Checkpoint, &[], CommandCategory::Navigation, CommandSurface::Session, "snapshot the durable journal", "/checkpoint [name]"),
+        spec(CommandId::Restore, &[], CommandCategory::Navigation, CommandSurface::Session, "restore a named journal snapshot", "/restore <name>"),
+        spec(CommandId::Compact, &[], CommandCategory::Navigation, CommandSurface::Session, "compact eligible journal history", "/compact"),
+        spec(CommandId::Diff, &[], CommandCategory::Navigation, CommandSurface::Session, "show view versus journal state", "/diff"),
+        spec(CommandId::Undo, &[], CommandCategory::Navigation, CommandSurface::Session, "remove the last view exchange", "/undo"),
+        spec(CommandId::Loadout, &[], CommandCategory::Loadout, CommandSurface::Session, "show the active coding loadout", "/loadout [default|coding]"),
+        spec(CommandId::Tools, &[], CommandCategory::Tools, CommandSurface::Session, "list active tools", "/tools"),
+        spec(CommandId::Status, &["state"], CommandCategory::Session, CommandSurface::Session, "show session status", "/status"),
+    ]
+}
+
+fn spec(
+    id: CommandId,
+    aliases: &'static [&'static str],
+    category: CommandCategory,
+    surface: CommandSurface,
+    summary: &'static str,
+    usage: &'static str,
+) -> CommandSpec {
+    CommandSpec {
+        id,
+        canonical: id.as_str(),
+        aliases,
+        category,
+        surface,
+        summary,
+        usage,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtins_are_unique_and_cover_each_surface() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        assert!(registry.spec(CommandId::Chat).is_some());
+        assert!(registry.spec(CommandId::Loadout).is_some());
+        let ids: BTreeSet<_> = registry.specs().map(|spec| spec.id).collect();
+        assert_eq!(ids.len(), registry.specs().count());
+    }
+
+    #[test]
+    fn session_and_argv_share_canonical_ids() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let session = registry
+            .resolve_session("/model gpt-test")
+            .expect("session command");
+        let argv = registry
+            .resolve_argv(&["chat".to_string(), "root".to_string()])
+            .expect("argv command");
+        assert_eq!(session.id, CommandId::Model);
+        assert_eq!(session.args, vec!["gpt-test"]);
+        assert_eq!(argv.id, CommandId::Chat);
+    }
+
+    #[test]
+    fn unavailable_surface_is_stable() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let error = registry
+            .resolve_argv(&["model".to_string()])
+            .expect_err("model is session-only");
+        assert!(error.to_string().contains("unavailable on argv"));
+    }
+
+    #[test]
+    fn unknown_command_suggests_close_names() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let error = registry
+            .resolve_session("/modle")
+            .expect_err("unknown");
+        assert!(error.to_string().contains("did you mean model"));
+    }
+}
