@@ -138,8 +138,15 @@ fn arrows_wrap_empty_query_is_safe_and_escape_never_dispatches() {
     assert_eq!(palette.selected(), None);
     assert_eq!(
         palette.handle_key(key(KeyCode::Enter)),
-        PaletteAction::Updated
+        PaletteAction::Dispatch("/no-such-command".to_string())
     );
+    assert!(!palette.is_open());
+    palette.open();
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Enter)),
+        PaletteAction::Dispatch("/help".to_string())
+    );
+    palette.open();
     assert_eq!(palette.handle_key(key(KeyCode::Esc)), PaletteAction::Close);
     assert!(!palette.is_open());
 }

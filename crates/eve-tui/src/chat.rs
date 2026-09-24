@@ -620,20 +620,20 @@ impl CommandPalette {
             }
             KeyCode::Enter => {
                 let typed = self.query.trim().to_string();
-                let action = match self.selected().cloned() {
-                    Some(command) => {
-                        let typed_name = typed
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or_default();
-                        if typed_name == command.name {
-                            PaletteAction::Dispatch(format!("/{typed}"))
-                        } else {
-                            PaletteAction::Dispatch(format!("/{}", command.name))
+                let action = if typed.is_empty() {
+                    PaletteAction::Dispatch("/help".to_string())
+                } else {
+                    match self.selected().cloned() {
+                        Some(command) => {
+                            let typed_name = typed.split_whitespace().next().unwrap_or_default();
+                            if typed_name == command.name {
+                                PaletteAction::Dispatch(format!("/{typed}"))
+                            } else {
+                                PaletteAction::Dispatch(format!("/{}", command.name))
+                            }
                         }
+                        None => PaletteAction::Dispatch(format!("/{typed}")),
                     }
-                    None if typed.is_empty() => PaletteAction::Updated,
-                    None => PaletteAction::Dispatch(format!("/{typed}")),
                 };
                 self.close();
                 action
