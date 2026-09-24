@@ -719,6 +719,252 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<(), std::io::Error> {
     }
     Ok(())
 }
+fn read_enabled_set(dir: &Path) -> BTreeSet<String> {
+    fs::read_to_string(dir.join(ENABLED_NAME))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_installed_manifest(dir: &Path, name: &str) -> Result<Manifest, InstallError> {
+    let path = dir.join(name).join(MANIFEST_NAME);
+    let bytes = fs::read(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            InstallError::UnknownPlugin {
+                name: name.to_string(),
+            }
+        } else {
+            InstallError::Io(format!("read {}: {error}", path.display()))
+        }
+    })?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(InstallError::Manifest {
+            name: name.to_string(),
+            reason: "manifest past 64 KiB".to_string(),
+        });
+    }
+    let manifest = parse_manifest(name, &bytes)?;
+    if manifest.name != name {
+        return Err(InstallError::Manifest {
+            name: name.to_string(),
+            reason: format!("manifest names {:?}, installed as {name:?}", manifest.name),
+        });
+    }
+    Ok(manifest)
+}
+
+fn status_from_manifest(
+    dir: &Path,
+    name: &str,
+    manifest: &Manifest,
+    enabled: &BTreeSet<String>,
+) -> PluginStatus {
+    PluginStatus {
+        name: name.to_string(),
+        entry: manifest.entry.clone(),
+        abi: manifest.abi.as_ref().map(|abi| abi.protocol.clone()),
+        tool_count: manifest.abi.as_ref().map_or(0, |abi| abi.tools.len()),
+        abi_valid: manifest.abi.is_some(),
+        version: manifest.version.clone(),
+        enabled: enabled.contains(name),
+        build_pending: manifest
+            .build
+            .as_ref()
+            .is_some_and(|build| !build.approved || !build.ran),
+        validation: if manifest.abi.is_some() {
+            "ok".to_string()
+        } else {
+            "no static ABI descriptor".to_string()
+        },
+    }
+}
+
+fn invalid_status(name: &str, enabled: &BTreeSet<String>, validation: String) -> PluginStatus {
+    PluginStatus {
+        name: name.to_string(),
+        version: "<invalid>".to_string(),
+        entry: "<invalid>".to_string(),
+        enabled: enabled.contains(name),
+        build_pending: false,
+        abi: None,
+        tool_count: 0,
+        abi_valid: false,
+        validation,
+    }
+}
+
+fn runtime_manifest_files(root: &Path, manifest: &Manifest) -> Result<(), InstallError> {
+    for file in &manifest.files {
+        let path = root.join(&file.path);
+        let metadata = fs::symlink_metadata(&path).map_err(|error| InstallError::Manifest {
+            name: manifest.name.clone(),
+            reason: format!("cannot stat {:?}: {error}", file.path),
+        })?;
+        if !metadata.is_file() {
+            return Err(InstallError::Manifest {
+                name: manifest.name.clone(),
+                reason: format!("{:?} is not a regular file", file.path),
+            });
+        }
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(InstallError::TooLarge {
+                name: manifest.name.clone(),
+                path: file.path.clone(),
+            });
+        }
+        let actual = sha256_file(&path).map_err(|error| InstallError::Io(format!(
+            "hash installed {}: {error}",
+            path.display()
+        )))?;
+        if actual != file.sha256 {
+            return Err(InstallError::ChecksumMismatch {
+                name: manifest.name.clone(),
+                path: file.path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+impl PluginInspector {
+    /// Attach to a store without creating, locking, sweeping, or
+    /// writing anything. A missing directory is an empty store.
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// Read-only status for one installed plugin.
+    pub fn status(&self, name: &str) -> Result<PluginStatus, InstallError> {
+        let manifest = parse_installed_manifest(&self.dir, name)?;
+        Ok(status_from_manifest(
+            &self.dir,
+            name,
+            &manifest,
+            &read_enabled_set(&self.dir),
+        ))
+    }
+
+    /// Read-only listing sorted by name. Invalid trees remain visible
+    /// with a bounded diagnostic rather than silently disappearing.
+    pub fn list(&self) -> Vec<PluginStatus> {
+        let enabled = read_enabled_set(&self.dir);
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                parse_installed_manifest(&self.dir, &name)
+                    .map(|manifest| status_from_manifest(&self.dir, &name, &manifest, &enabled))
+                    .unwrap_or_else(|error| invalid_status(&name, &enabled, error.to_string()))
+            })
+            .collect()
+    }
+
+    /// Verify and return enabled + explicitly allowlisted plugins in
+    /// deterministic name order. This performs no spawn and no write.
+    pub fn enabled_runtime(
+        &self,
+        allow: &BTreeSet<String>,
+    ) -> Result<Vec<RuntimePlugin>, InstallError> {
+        if allow.is_empty() {
+            return Ok(Vec::new());
+        }
+        let enabled = read_enabled_set(&self.dir);
+        let mut names: Vec<String> = enabled
+            .into_iter()
+            .filter(|name| allow.contains(name))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|name| self.runtime_plugin(name))
+            .collect()
+    }
+
+    /// Re-read one installed manifest, re-hash every declared file, and
+    /// resolve its absolute entrypoint without executing it.
+    pub fn runtime_plugin(&self, name: &str) -> Result<RuntimePlugin, InstallError> {
+        if !self.dir.is_absolute() {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "local plugin store must be an absolute path".to_string(),
+            });
+        }
+        let manifest = parse_installed_manifest(&self.dir, name)?;
+        if let Some(build) = &manifest.build {
+            if !build.approved || !build.ran {
+                return Err(InstallError::BuildPending {
+                    name: name.to_string(),
+                });
+            }
+        }
+        let abi = manifest.abi.clone().ok_or_else(|| InstallError::Manifest {
+            name: name.to_string(),
+            reason: "no static ABI descriptor".to_string(),
+        })?;
+        let store = fs::canonicalize(&self.dir).map_err(|error| {
+            InstallError::Io(format!("resolve plugin store {}: {error}", self.dir.display()))
+        })?;
+        let root = fs::canonicalize(self.dir.join(name)).map_err(|error| {
+            InstallError::Io(format!("resolve plugin {name} root: {error}"))
+        })?;
+        if !root.starts_with(&store) {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "installed root escapes the configured plugin store".to_string(),
+            });
+        }
+        runtime_manifest_files(&root, &manifest)?;
+        let entry = fs::canonicalize(root.join(&manifest.entry)).map_err(|error| {
+            InstallError::Manifest {
+                name: name.to_string(),
+                reason: format!("entry {:?} cannot be resolved: {error}", manifest.entry),
+            }
+        })?;
+        if !entry.starts_with(&root) {
+            return Err(InstallError::Manifest {
+                name: name.to_string(),
+                reason: "entry escapes the installed plugin root".to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry)
+                .map_err(|error| InstallError::Io(format!("stat entry {}: {error}", entry.display())))?
+                .permissions()
+                .mode();
+            if mode & 0o111 == 0 {
+                return Err(InstallError::Manifest {
+                    name: name.to_string(),
+                    reason: "entry is not executable".to_string(),
+                });
+            }
+        }
+        Ok(RuntimePlugin {
+            name: name.to_string(),
+            version: manifest.version,
+            root,
+            entry,
+            args: abi.args.clone(),
+            abi,
+        })
+    }
+}
+
 /// The installer owns one `<plugins_dir>`. Single-threaded
 /// (`&mut self` on mutation); cross-process exclusion is the
 /// install lock, held only across stage+verify+commit.
