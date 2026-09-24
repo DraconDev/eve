@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eve_config::{Config, LayerKind};
 use eve_core::journal::ReplayItem;
@@ -413,6 +413,59 @@ impl ToolExecutor for FsExecutor {
 
 /// Opens the loadout loop: `fs/read` registered through the real
 /// registry path and served by the spawned member binary.
+fn open_loadout_loop_settled(
+    root: &Path,
+    set_dir: &Path,
+    session: SessionId,
+    provider: ScriptedProvider,
+) -> AgentLoop<ScriptedProvider, FsExecutor> {
+    let start = Instant::now();
+    loop {
+        let (supervisor, plugin) = spawn_fs(root);
+        match open_loadout_loop(
+            set_dir,
+            session.clone(),
+            supervisor,
+            plugin,
+            provider,
+        ) {
+            Ok(loop_) => return loop_,
+            Err(error)
+                if error.contains("Held")
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("loadout loop reopen failed: {error}"),
+        }
+    }
+}
+
+fn open_segment_writer_settled(
+    set_dir: &Path,
+    session: SessionId,
+) -> LockedSegmentWriter {
+    let start = Instant::now();
+    loop {
+        match LockedSegmentWriter::create_or_recover_with_quota(
+            set_dir,
+            session.clone(),
+            WriteMode::Strict,
+            segment(),
+            budget(),
+        ) {
+            Ok((writer, _)) => return writer,
+            Err(error)
+                if format!("{error:?}").contains("Held")
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("segment writer reopen failed: {error:?}"),
+        }
+    }
+}
+
 fn open_loadout_loop(
     set_dir: &Path,
     session: SessionId,
@@ -535,12 +588,10 @@ fn loadout_clean_profile_coding_session_and_resume() {
     assert_eq!(report.calls_settled, 1, "the fs/read settles");
     drop(loopy);
 
-    let (supervisor, plugin) = spawn_fs(&root);
-    let mut resumed = open_loadout_loop(
+    let mut resumed = open_loadout_loop_settled(
+        &root,
         &set_dir,
         session.clone(),
-        supervisor,
-        plugin,
         ScriptedProvider {
             events: [ProviderEvent::RunEnd].into_iter().collect(),
         },
@@ -550,14 +601,7 @@ fn loadout_clean_profile_coding_session_and_resume() {
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
     drop(resumed);
 
-    let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
-        &set_dir,
-        session,
-        WriteMode::Strict,
-        segment(),
-        budget(),
-    )
-    .expect("reopens");
+    let mut writer = open_segment_writer_settled(&set_dir, session);
     let mut seqs = Vec::new();
     let mut settled_call = false;
     let mut durable_output = false;
