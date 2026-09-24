@@ -70,6 +70,26 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     );
     assert_success("first coding turn", &first);
 
+    let first_replay = run_eve(
+        &project,
+        &home,
+        &credentials,
+        &config,
+        &trust,
+        &base_url,
+        &[
+            "replay",
+            session_root
+                .join("segments")
+                .to_str()
+                .expect("utf-8 segments"),
+            "chat",
+        ],
+    );
+    assert_success("replay after first turn", &first_replay);
+    let first_replay_text = String::from_utf8_lossy(&first_replay.stdout);
+    let first_high_water = high_water(&first_replay_text);
+
     let second = run_eve(
         &project,
         &home,
@@ -143,26 +163,6 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     assert!(journal.contains("call-edit-1"), "journal: {journal}");
     assert!(journal.contains("call-verify-1"), "journal: {journal}");
 
-    let first_replay = run_eve(
-        &project,
-        &home,
-        &credentials,
-        &config,
-        &trust,
-        &base_url,
-        &[
-            "replay",
-            session_root
-                .join("segments")
-                .to_str()
-                .expect("utf-8 segments"),
-            "chat",
-        ],
-    );
-    assert_success("replay after first turn", &first_replay);
-    let first_replay_text = String::from_utf8_lossy(&first_replay.stdout);
-    let first_high_water = high_water(&first_replay_text);
-
     let final_replay = run_eve(
         &project,
         &home,
@@ -187,7 +187,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         "resume must append journal events: first={first_high_water}, final={final_high_water}"
     );
     assert!(
-        final_replay_text.contains("call_settled"),
+        final_replay_text.contains("call-settled"),
         "replay: {final_replay_text}"
     );
 }
