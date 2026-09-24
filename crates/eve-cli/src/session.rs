@@ -61,7 +61,8 @@ const EDIT_DIFF_MAX: usize = 8 << 10;
 /// Loadout operations pinned to Ask by the default
 /// `policy.destructive_ask` gate. Host shell keeps its legacy Ask
 /// behavior; host edit remains user-invoked, while subprocess methods
-/// use their ABI names.
+/// use their ABI names. Model-originated host edit is additionally
+/// forced through the explicit prompt by `model_call_requires_ask`.
 const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/run"];
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
@@ -119,6 +120,10 @@ fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
 /// Converts the active validated catalog into provider tool schemas.
 /// The provider crate stays transport-neutral; this is the deliberate
 /// CLI-layer adapter from registry metadata to OpenAI function tools.
+fn model_call_requires_ask(name: &str) -> bool {
+    name == EDIT_TOOL || DESTRUCTIVE_TOOLS.contains(&name)
+}
+
 fn provider_tools(catalog: &ToolCatalog) -> Vec<eve_provider::ToolDef> {
     catalog
         .iter()
@@ -2072,7 +2077,15 @@ impl ChatSession {
             return;
         }
         let detail = model_call_detail(&plan.args);
-        let needs_prompt = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask)
+        // A provider must not turn the user-facing `/edit` preview
+        // exception into a silent write. Keep host-originated edits
+        // compatible, but force every model-originated destructive
+        // call (including `tool/edit`) through the same explicit Ask
+        // seam regardless of the Allow default or a session policy
+        // toggle. A prior session grant still applies consistently
+        // with the existing approval cache.
+        let policy_asks = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask);
+        let needs_prompt = (policy_asks || model_call_requires_ask(&plan.name))
             && !self
                 .agent_loop
                 .session_approvals()
@@ -5327,6 +5340,13 @@ mod tests {
         std::fs::write(&second_file, "two").expect("second fixture");
         let mut session = session(&dir, None);
         session.project_dir = project;
+        // Even an explicit Allow policy must not turn a model-authored
+        // host edit into a silent write; the model boundary forces
+        // the first destructive call through the same Ask seam.
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(EDIT_TOOL, PolicyRule::Allow);
         let plan = |id: &str, path: &Path, old: &str, new: &str| crate::turn::ToolCallPlan {
             id: id.to_string(),
             name: EDIT_TOOL.to_string(),
@@ -5345,6 +5365,16 @@ mod tests {
             .pending_model_calls
             .push_back(plan("provider-call-b", &second_file, "two", "TWO"));
         session.process_next_model_call();
+        assert_eq!(
+            session.view.permission().expect("model edit asks").tool,
+            EDIT_TOOL
+        );
+        session.answer_pending(key(KeyCode::Char('y')));
+        assert_eq!(
+            session.view.permission().expect("second model edit asks").tool,
+            EDIT_TOOL
+        );
+        session.answer_pending(key(KeyCode::Char('y')));
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");

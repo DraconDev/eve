@@ -73,6 +73,9 @@ on every retry. Model-originated calls retain provider call IDs and enter
 the same approval gate, supervisor, executor, journal, replay, and usage
 paths as user-initiated calls. Destructive loadout operations retain an
 explicit interactive approval seam; `exec` never silently approves one.
+The host `tool/edit` exception used by `/edit` is not inherited by a
+model-originated edit: provider-authored destructive calls (including
+`tool/edit`) are prompted even when the ordinary policy is `Allow`.
 
 A deliberately unresolved follow-up model turn is outside this first
 slice: the provider response and its complete tool plans are durable, and
