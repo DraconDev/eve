@@ -308,13 +308,19 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
             loadout.abi
         ));
     }
+    if !root.is_absolute() {
+        return Err(format!(
+            "coding loadout root {} must be an absolute directory",
+            root.display()
+        ));
+    }
     let root = std::fs::canonicalize(root).map_err(|error| {
         format!(
             "coding loadout root {} cannot be resolved: {error}",
             root.display()
         )
     })?;
-    if !root.is_absolute() || !root.is_dir() {
+    if !root.is_dir() {
         return Err(format!(
             "coding loadout root {} must be an absolute directory",
             root.display()
@@ -653,6 +659,13 @@ mod tests {
         assert_eq!(loadout.bundle, "default");
         assert_eq!(loadout.abi, "v0");
         assert_eq!(loadout.members.len(), 7);
+    }
+
+    #[test]
+    fn relative_root_is_rejected_before_canonicalization() {
+        let loadout = load_default_loadout().expect("manifest parses");
+        let error = preflight(Path::new("."), &loadout).expect_err("relative root refuses");
+        assert!(error.contains("must be an absolute directory"), "{error}");
     }
 
     #[test]

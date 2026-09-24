@@ -71,16 +71,21 @@ successful attempt is published only when the finish reason is
 are bounded JSON objects, and IDs are unique. Partial state is discarded
 on every retry. Model-originated calls retain provider call IDs and enter
 the same approval gate, supervisor, executor, journal, replay, and usage
-paths as user-initiated calls. Destructive loadout operations retain an
-explicit interactive approval seam; `exec` never silently approves one.
+paths as user-initiated calls. Destructive loadout operations ask by
+default, and `exec` fails rather than hanging on an unresolved `Ask`.
 The host `tool/edit` exception used by `/edit` is not inherited by a
-model-originated edit: provider-authored destructive calls (including
-`tool/edit`) are prompted even when the ordinary policy is `Allow`.
+model-originated edit: provider-authored `tool/edit` calls are prompted
+even when the ordinary policy is `Allow`. Other destructive loadout
+operations follow the configured policy, so an explicit headless
+`policy.destructive_ask = false` remains an operator choice; an `Ask`
+still reaches the interactive seam.
 
 A deliberately unresolved follow-up model turn is outside this first
-slice: the provider response and its complete tool plans are durable, and
-future work can add a provider follow-up contract without changing the
-existing loop or journal ABI.
+slice: provider response text and usage are journaled before dispatch,
+and each admitted call is represented by the existing durable call
+frames. A complete plan still waiting in memory when the process exits
+is not recovered in v0; future work can add a pending-plan/follow-up
+contract without changing the existing loop or journal ABI.
 
 ## Safety boundary
 

@@ -554,8 +554,22 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                     chunks.push(Chunk::Text(content.to_string()));
                 }
             }
-            if let JVal::Arr(calls) = delta.get("tool_calls").unwrap_or(&JVal::Null) {
+            if let Some(raw_calls) = delta.get("tool_calls") {
+                let calls = match raw_calls {
+                    JVal::Null => &[][..],
+                    JVal::Arr(calls) => calls.as_slice(),
+                    _ => {
+                        return Err(ProviderError::Protocol(
+                            "openai tool_calls must be an array".to_string(),
+                        ));
+                    }
+                };
                 for call in calls {
+                    if !matches!(call, JVal::Obj(_)) {
+                        return Err(ProviderError::Protocol(
+                            "openai tool-call delta must be an object".to_string(),
+                        ));
+                    }
                     let index = call.get("index").and_then(JVal::as_u64).ok_or_else(|| {
                         ProviderError::Protocol(
                             "openai tool-call delta requires a non-negative integer index"
@@ -565,13 +579,42 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                     let index = u32::try_from(index).map_err(|_| {
                         ProviderError::Protocol("openai tool-call index exceeds u32".to_string())
                     })?;
-                    let id = call.get("id").and_then(|s| s.as_str()).unwrap_or("");
-                    let function = call.get("function").unwrap_or(&JVal::Null);
-                    let name = function.get("name").and_then(|s| s.as_str()).unwrap_or("");
-                    let arguments = function
-                        .get("arguments")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("");
+                    let id = match call.get("id") {
+                        None | Some(JVal::Null) => "",
+                        Some(JVal::Str(value)) => value.as_str(),
+                        Some(_) => {
+                            return Err(ProviderError::Protocol(
+                                "openai tool-call id must be a string".to_string(),
+                            ));
+                        }
+                    };
+                    let function = match call.get("function") {
+                        None | Some(JVal::Null) => None,
+                        Some(value @ JVal::Obj(_)) => Some(value),
+                        Some(_) => {
+                            return Err(ProviderError::Protocol(
+                                "openai tool-call function must be an object".to_string(),
+                            ));
+                        }
+                    };
+                    let name = match function.and_then(|value| value.get("name")) {
+                        None | Some(JVal::Null) => "",
+                        Some(JVal::Str(value)) => value.as_str(),
+                        Some(_) => {
+                            return Err(ProviderError::Protocol(
+                                "openai tool-call function name must be a string".to_string(),
+                            ));
+                        }
+                    };
+                    let arguments = match function.and_then(|value| value.get("arguments")) {
+                        None | Some(JVal::Null) => "",
+                        Some(JVal::Str(value)) => value.as_str(),
+                        Some(_) => {
+                            return Err(ProviderError::Protocol(
+                                "openai tool-call function arguments must be a string".to_string(),
+                            ));
+                        }
+                    };
                     chunks.push(Chunk::ToolCallDelta {
                         index,
                         id: id.to_string(),

@@ -441,10 +441,7 @@ fn open_loadout_loop_settled(
     }
 }
 
-fn open_segment_writer_settled(
-    set_dir: &Path,
-    session: SessionId,
-) -> LockedSegmentWriter {
+fn open_segment_writer_settled(set_dir: &Path, session: SessionId) -> LockedSegmentWriter {
     let start = Instant::now();
     loop {
         match LockedSegmentWriter::create_or_recover_with_quota(
@@ -502,7 +499,7 @@ fn open_loadout_loop(
     };
     let catalog = ToolCatalog::build(&registry, vec![descriptor]).expect("catalog builds");
     std::fs::create_dir_all(set_dir).expect("session dir exists");
-    Ok(AgentLoop::open(
+    AgentLoop::open(
         set_dir,
         session,
         BranchId::new("b").expect("static branch"),
@@ -513,7 +510,7 @@ fn open_loadout_loop(
         loop_config(),
         FsExecutor { supervisor, plugin },
         provider,
-    )?)
+    )
 }
 
 fn spawn_fs(root: &Path) -> (Supervisor, eve_core::ids::PluginId) {

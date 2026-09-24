@@ -253,6 +253,45 @@ fn tool_call_delta_without_index_is_a_protocol_error() {
 }
 
 #[test]
+fn malformed_tool_delta_fields_are_protocol_errors() {
+    let cases = [
+        (
+            "tool_calls must be an array",
+            r#"{"choices":[{"delta":{"tool_calls":{"index":0}}}]}"#,
+        ),
+        (
+            "id must be a string",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":7,"function":{"name":"x","arguments":"{}"}}]}}]}"#,
+        ),
+        (
+            "function must be an object",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":"x"}]}}]}"#,
+        ),
+        (
+            "arguments must be a string",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":7}}]}}]}"#,
+        ),
+    ];
+    for (expected, payload) in cases {
+        let body = [sse_data(payload), "data: [DONE]\n\n".to_string()].concat();
+        let mock = serve(move |_, stream| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+        });
+        let adapter = adapter(&mock);
+        let (_, outcome) = collect(&adapter, &request(), &CancelFlag::new());
+        assert!(
+            matches!(outcome, Err(ProviderError::Protocol(ref detail)) if detail.contains(expected)),
+            "expected {expected:?}, got {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn cancel_mid_stream_reports_cancelled_with_one_chunk() {
     let mock = serve(move |_, stream| {
         stream

@@ -8,12 +8,12 @@
 
 use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
-use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
+use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use eve_tui::chat::{ChatView, Role};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -62,7 +62,9 @@ const EDIT_DIFF_MAX: usize = 8 << 10;
 /// `policy.destructive_ask` gate. Host shell keeps its legacy Ask
 /// behavior; host edit remains user-invoked, while subprocess methods
 /// use their ABI names. Model-originated host edit is additionally
-/// forced through the explicit prompt by `model_call_requires_ask`.
+/// forced through the explicit prompt by `model_call_requires_ask`;
+/// an explicit `policy.destructive_ask = false` remains the operator's
+/// choice for loadout subprocess operations.
 const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/run"];
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
@@ -121,7 +123,7 @@ fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
 /// The provider crate stays transport-neutral; this is the deliberate
 /// CLI-layer adapter from registry metadata to OpenAI function tools.
 fn model_call_requires_ask(name: &str) -> bool {
-    name == EDIT_TOOL || DESTRUCTIVE_TOOLS.contains(&name)
+    name == EDIT_TOOL
 }
 
 fn provider_tools(catalog: &ToolCatalog) -> Vec<eve_provider::ToolDef> {
@@ -1989,6 +1991,8 @@ impl ChatSession {
                     Err(error) => {
                         self.view
                             .show_error(&format!("provider turn failed: {error}"));
+                        self.update_status("provider", "failed");
+                        self.persist_ui_state();
                         return;
                     }
                 }
@@ -2024,8 +2028,8 @@ impl ChatSession {
         }
         queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
         self.queue.borrow_mut().extend(queued);
-        match self.agent_loop.run(now_ms()) {
-            Ok(_) => {
+        let turn_committed = match self.agent_loop.run(now_ms()) {
+            Ok(report) if report.outcome == Some(RunOutcome::Completed) => {
                 if self.live.is_none() {
                     self.view.begin_assistant();
                     self.view.append_chunk(&reply);
@@ -2040,25 +2044,56 @@ impl ChatSession {
                         },
                     );
                 }
+                true
             }
-            Err(error) => self.view.show_error(&format!("turn failed: {error}")),
-        }
-        if !tool_calls.is_empty() {
-            self.pending_model_calls.extend(tool_calls);
-            self.process_next_model_call();
-        }
+            Ok(report) => {
+                // A cancelled/limited run is not a committed provider
+                // response. Do not publish or execute a plan assembled
+                // from text that the loop did not finish journaling.
+                self.queue.borrow_mut().clear();
+                self.view.show_error(&format!(
+                    "turn did not complete: {:?}; tool plans were not executed",
+                    report.outcome
+                ));
+                false
+            }
+            Err(error) => {
+                // Writer/admission failures can leave terminal markers in
+                // the queue. Drop them before the next submit so a later
+                // turn cannot consume stale events or execute a plan
+                // whose response was never committed.
+                self.queue.borrow_mut().clear();
+                self.view.show_error(&format!("turn failed: {error}"));
+                false
+            }
+        };
         // Grants may have accrued mid-turn (an Ask approval): make
-        // them durable before the next keystroke can kill us.
-        self.update_status("journal", "committed");
+        // the provider response durable before the next keystroke can
+        // kill us. A failed journal settlement stays visibly failed
+        // rather than claiming that the provider turn was committed.
+        if turn_committed {
+            self.update_status("journal", "committed");
+        } else {
+            self.update_status("journal", "failed");
+        }
+        if turn_committed && !tool_calls.is_empty() {
+            self.pending_model_calls.extend(tool_calls);
+            if self.process_next_model_call() {
+                self.update_status("journal", "committed");
+            }
+        }
         self.persist_ui_state();
     }
 
-    fn process_next_model_call(&mut self) {
+    /// Dispatches the next model plan and reports whether the whole
+    /// remaining queue settled without a refusal, failed commit, or
+    /// pending approval.
+    fn process_next_model_call(&mut self) -> bool {
         if self.pending_tool.is_some() {
-            return;
+            return false;
         }
         let Some(plan) = self.pending_model_calls.pop_front() else {
-            return;
+            return true;
         };
         // Keep sandbox refusal ahead of approval and dispatch for
         // model-originated calls too; the executor repeats the check,
@@ -2074,16 +2109,15 @@ impl ChatSession {
             self.update_status("tool", "refused");
             self.view.show_error(&reason);
             self.process_next_model_call();
-            return;
+            return false;
         }
         let detail = model_call_detail(&plan.args);
         // A provider must not turn the user-facing `/edit` preview
         // exception into a silent write. Keep host-originated edits
-        // compatible, but force every model-originated destructive
-        // call (including `tool/edit`) through the same explicit Ask
-        // seam regardless of the Allow default or a session policy
-        // toggle. A prior session grant still applies consistently
-        // with the existing approval cache.
+        // compatible, but force a model-originated `tool/edit`
+        // through the same explicit Ask seam regardless of the Allow
+        // default. Other destructive calls follow the configured
+        // policy, including an explicit headless Allow choice.
         let policy_asks = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask);
         let needs_prompt = (policy_asks || model_call_requires_ask(&plan.name))
             && !self
@@ -2092,6 +2126,7 @@ impl ChatSession {
                 .iter()
                 .any(|tool| tool == &plan.name);
         if needs_prompt {
+            self.update_status("tool", "awaiting-approval");
             self.pending_tool = Some(PendingTool {
                 name: plan.name,
                 args: plan.args,
@@ -2102,11 +2137,19 @@ impl ChatSession {
                 &self.pending_tool.as_ref().expect("pending tool").name,
                 &detail,
             );
-            return;
+            return false;
         }
         self.update_status("tool", plan.name.as_str());
-        self.dispatch_tool_with_id(&plan.id, &plan.name, &plan.args);
-        self.process_next_model_call();
+        if self.dispatch_tool_with_id(&plan.id, &plan.name, &plan.args) {
+            self.process_next_model_call()
+        } else {
+            // A failed journal/admission turn invalidates the whole
+            // un-dispatched suffix. Keep no latent plan that a later
+            // keystroke could accidentally execute.
+            self.pending_model_calls.clear();
+            self.update_status("tool", "failed");
+            false
+        }
     }
 
     /// One `!command` escape: runs locally (never the model),
@@ -2284,13 +2327,21 @@ impl ChatSession {
                     self.view.clear_permission();
                     self.agent_loop
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
-                    if let Some(id) = pending.id.as_deref() {
-                        self.dispatch_tool_with_id(id, &pending.name, &pending.args);
+                    let committed = if let Some(id) = pending.id.as_deref() {
+                        self.dispatch_tool_with_id(id, &pending.name, &pending.args)
                     } else {
                         self.dispatch_tool(&pending.name, &pending.args);
-                    }
+                        true
+                    };
                     if pending.model_origin {
-                        self.process_next_model_call();
+                        if committed {
+                            if self.process_next_model_call() {
+                                self.update_status("journal", "committed");
+                            }
+                        } else {
+                            self.pending_model_calls.clear();
+                            self.update_status("tool", "failed");
+                        }
                     }
                 }
             }
@@ -2300,13 +2351,21 @@ impl ChatSession {
                     self.agent_loop.set_approver(Box::new(OneShot {
                         answer: Some(false),
                     }));
-                    if let Some(id) = pending.id.as_deref() {
-                        self.dispatch_tool_with_id(id, &pending.name, &pending.args);
+                    let committed = if let Some(id) = pending.id.as_deref() {
+                        self.dispatch_tool_with_id(id, &pending.name, &pending.args)
                     } else {
                         self.dispatch_tool(&pending.name, &pending.args);
-                    }
+                        true
+                    };
                     if pending.model_origin {
-                        self.process_next_model_call();
+                        if committed {
+                            if self.process_next_model_call() {
+                                self.update_status("journal", "committed");
+                            }
+                        } else {
+                            self.pending_model_calls.clear();
+                            self.update_status("tool", "failed");
+                        }
                     }
                 }
             }
@@ -2319,8 +2378,8 @@ impl ChatSession {
                 self.view.clear_permission();
                 self.view
                     .push_system("call cancelled: nothing ran, nothing journaled");
-                if was_model {
-                    self.process_next_model_call();
+                if was_model && self.process_next_model_call() {
+                    self.update_status("journal", "committed");
                 }
             }
             _ => {}
@@ -2352,7 +2411,10 @@ impl ChatSession {
         self.dispatch_tool_with_id(&call_id, name, args);
     }
 
-    fn dispatch_tool_with_id(&mut self, call_id: &str, name: &str, args: &[u8]) {
+    /// Dispatches one call and reports whether its turn committed.
+    /// Model-originated queues stop at the first failed commit so a
+    /// later suffix cannot execute after a writer/admission failure.
+    fn dispatch_tool_with_id(&mut self, call_id: &str, name: &str, args: &[u8]) -> bool {
         // Approval records are session-global and have no call-id field;
         // snapshot the log so this dispatch can only attribute the
         // record it actually causes.  A cancelled/failed run must not
@@ -2367,10 +2429,20 @@ impl ChatSession {
         self.queue
             .borrow_mut()
             .extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
-        if let Err(error) = self.agent_loop.run(now_ms()) {
-            self.view.show_error(&format!("turn failed: {error}"));
-            return;
-        }
+        match self.agent_loop.run(now_ms()) {
+            Ok(report) if report.outcome == Some(RunOutcome::Completed) => report,
+            Ok(report) => {
+                self.queue.borrow_mut().clear();
+                self.view
+                    .show_error(&format!("tool turn did not complete: {:?}", report.outcome));
+                return false;
+            }
+            Err(error) => {
+                self.queue.borrow_mut().clear();
+                self.view.show_error(&format!("turn failed: {error}"));
+                return false;
+            }
+        };
         self.sync_tool_strip();
         let record = self.agent_loop.approval_log().get(approval_start).cloned();
         match record {
@@ -2380,7 +2452,7 @@ impl ChatSession {
                     self.view.push_system(&format!(
                         "{name} failed: executor refused (cause in the journaled settle frame)"
                     ));
-                    return;
+                    return true;
                 }
                 let output = String::from_utf8_lossy(&output).into_owned();
                 self.view.begin_assistant();
@@ -2389,6 +2461,7 @@ impl ChatSession {
                     "[approval {name}: {:?} — {}]",
                     record.decision, record.detail
                 ));
+                true
             }
             Some(record) => {
                 let line = format!("denied {name} ({:?}): {}", record.decision, record.detail);
@@ -2398,17 +2471,32 @@ impl ChatSession {
                         .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
                 );
                 match self.agent_loop.run(now_ms()) {
-                    Ok(_) => {
+                    Ok(report) if report.outcome == Some(RunOutcome::Completed) => {
                         self.view.begin_assistant();
                         self.view.append_chunk(&line);
                         self.view.show_error(&line);
+                        true
                     }
-                    Err(error) => self.view.show_error(&format!("turn failed: {error}")),
+                    Ok(report) => {
+                        self.queue.borrow_mut().clear();
+                        self.view.show_error(&format!(
+                            "denial turn did not complete: {:?}",
+                            report.outcome
+                        ));
+                        false
+                    }
+                    Err(error) => {
+                        self.queue.borrow_mut().clear();
+                        self.view.show_error(&format!("turn failed: {error}"));
+                        false
+                    }
                 }
             }
-            None => self
-                .view
-                .show_error("tool dispatched with no approval record"),
+            None => {
+                self.view
+                    .show_error("tool dispatched with no approval record");
+                false
+            }
         }
     }
 
@@ -3042,6 +3130,18 @@ fn call_seq(name: &str) -> Option<u64> {
     name.strip_prefix("call-")?.parse().ok()
 }
 
+/// Recover the human-facing tool label written by `AgentLoop`'s
+/// admission frame. The call id remains the durable identity; the
+/// label is presentation-only, so malformed/empty legacy payloads
+/// safely fall back to that identity.
+fn replay_tool_label(payload: &[u8], call: &str) -> String {
+    let text = String::from_utf8_lossy(payload);
+    text.strip_prefix("tool=")
+        .filter(|name| !name.is_empty() && name.len() <= 256)
+        .map(str::to_string)
+        .unwrap_or_else(|| call.to_string())
+}
+
 /// Shared journal-to-view projection (EVE-67): `/resume` and session
 /// open converge through this one path. Assistant messages
 /// (including granted tool output, which the live view paints as
@@ -3064,15 +3164,13 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
         call_ids: BTreeSet::new(),
         incomplete: false,
     };
-    let mut admitted: HashSet<String> = HashSet::new();
+    let mut admitted: BTreeMap<String, String> = BTreeMap::new();
     let mut settled: HashSet<String> = HashSet::new();
     let session = eve_core::SessionId::new("chat").expect("static session id");
     eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
         let eve_core::journal::ReplayItem::Record(record) = item else {
             stats.incomplete = true;
-            view.push_system(
-                "recovered torn journal tail; the dropped frame is not projected",
-            );
+            view.push_system("recovered torn journal tail; the dropped frame is not projected");
             return true;
         };
         let event = record.event();
@@ -3106,8 +3204,9 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
                     if let Some(seq) = call_seq(&call) {
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
-                    view.set_tool(&call, eve_tui::chat::ToolStatus::Running);
-                    admitted.insert(call);
+                    let label = replay_tool_label(&event.payload, &call);
+                    view.set_tool(&label, eve_tui::chat::ToolStatus::Running);
+                    admitted.insert(call, label);
                 }
             }
             eve_core::EventKind::CallSettled => {
@@ -3119,8 +3218,12 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
                     let done = eve_core::segments::terminal_outcome(record.raw_bytes()).is_ok_and(
                         |outcome| matches!(outcome, eve_core::segments::CallOutcome::Settled),
                     );
+                    let label = admitted
+                        .get(&call)
+                        .cloned()
+                        .unwrap_or_else(|| replay_tool_label(&event.payload, &call));
                     view.set_tool(
-                        &call,
+                        &label,
                         if done {
                             eve_tui::chat::ToolStatus::Done
                         } else {
@@ -3141,9 +3244,11 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
         true
     })
     .map_err(|error| error.to_string())?;
-    for call in admitted.difference(&settled) {
-        view.set_tool(call, eve_tui::chat::ToolStatus::Failed);
-        stats.admitted_failed += 1;
+    for (call, label) in admitted {
+        if !settled.contains(&call) {
+            view.set_tool(&label, eve_tui::chat::ToolStatus::Failed);
+            stats.admitted_failed += 1;
+        }
     }
     Ok(stats)
 }
@@ -4714,8 +4819,12 @@ mod tests {
             "assistant line restored: {lines:?}"
         );
         assert!(
-            reopened.view.tools().iter().any(|tool| tool.name == "call-1"
-                && tool.status == eve_tui::chat::ToolStatus::Done),
+            reopened
+                .view
+                .tools()
+                .iter()
+                .any(|tool| tool.name == "tool/shell"
+                    && tool.status == eve_tui::chat::ToolStatus::Done),
             "settled tool standing restored: {:?}",
             reopened.view.tools()
         );
@@ -4728,9 +4837,6 @@ mod tests {
         );
         // Call ids continue past the journaled max, never reused:
         // the dispatch consumes call-2, leaving next_call at 3.
-        // (The live strip keys rows by tool name — a pre-existing
-        // session choice — while the restored rows keep the
-        // contract's call-id keys, so the counter is the proof.)
         // The pre-kill `y` persisted the shell grant, so the
         // reopened escape runs without re-prompting.
         type_line(&mut reopened, "!printf 'again'");
@@ -4822,7 +4928,7 @@ mod tests {
                 .view
                 .tools()
                 .iter()
-                .any(|tool| tool.name == "call-7"
+                .any(|tool| tool.name == "tool/shell"
                     && tool.status == eve_tui::chat::ToolStatus::Failed),
             "unsettled admission fails closed: {:?}",
             reopened.view.tools()
@@ -4911,10 +5017,8 @@ mod tests {
         );
         assert_eq!(stats.max_call_seq, 7, "seeding sees past the dead call");
         assert!(
-            view.tools()
-                .iter()
-                .any(|tool| tool.name == "call-7"
-                    && tool.status == eve_tui::chat::ToolStatus::Failed),
+            view.tools().iter().any(|tool| tool.name == "tool/shell"
+                && tool.status == eve_tui::chat::ToolStatus::Failed),
             "strip fails closed: {:?}",
             view.tools()
         );
@@ -5371,7 +5475,11 @@ mod tests {
         );
         session.answer_pending(key(KeyCode::Char('y')));
         assert_eq!(
-            session.view.permission().expect("second model edit asks").tool,
+            session
+                .view
+                .permission()
+                .expect("second model edit asks")
+                .tool,
             EDIT_TOOL
         );
         session.answer_pending(key(KeyCode::Char('y')));
@@ -5537,6 +5645,33 @@ mod tests {
             .collect();
         assert!(text.iter().any(|line| line.contains("second-may-run")));
         assert!(!text.iter().any(|line| line.contains("first-must-not-run")));
+    }
+
+    #[test]
+    fn cancelled_model_dispatch_drops_the_uncommitted_suffix() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        for id in ["cancelled-plan-1", "cancelled-plan-2"] {
+            session
+                .pending_model_calls
+                .push_back(crate::turn::ToolCallPlan {
+                    id: id.to_string(),
+                    name: SHELL_TOOL.to_string(),
+                    args: br#"{"command":"printf must-not-run"}"#.to_vec(),
+                });
+        }
+        session.agent_loop.cancel();
+        session.process_next_model_call();
+        assert!(
+            session.pending_model_calls.is_empty(),
+            "a non-committed dispatch must not leave latent plans behind"
+        );
+        assert!(session.calls.borrow().is_empty());
+        assert!(banner_text(&session).contains("did not complete"));
     }
 
     /// A cancelled dispatch cannot reuse the previous grant/output;

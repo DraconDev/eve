@@ -263,6 +263,24 @@ pub fn stream_turn_with_tools(
                 name,
                 arguments,
             } => {
+                // Keep the assembly bounded while the stream is still in
+                // flight, not only once a terminal finish arrives. Once
+                // a bound or shape error is recorded, stop touching the
+                // map entirely: a provider could otherwise keep sending
+                // continuation deltas and grow one already-rejected call
+                // without limit while the transport drains the response.
+                if assembly_error.is_some() {
+                    return;
+                }
+                // A provider can otherwise allocate one map entry per
+                // sparse index before the finalizer sees the count
+                // violation.
+                if !partial_calls.contains_key(&index) && partial_calls.len() >= MAX_TOOL_CALLS {
+                    assembly_error = Some(ProviderError::Protocol(format!(
+                        "provider emitted more than {MAX_TOOL_CALLS} tool calls"
+                    )));
+                    return;
+                }
                 let call = partial_calls.entry(index).or_default();
                 if !id.is_empty() {
                     if call.id.is_empty() {
@@ -271,10 +289,19 @@ pub fn stream_turn_with_tools(
                         assembly_error = Some(ProviderError::Protocol(format!(
                             "tool call index {index} changed id"
                         )));
+                        return;
                     }
                 }
                 call.name.push_str(&name);
                 call.arguments.push_str(&arguments);
+                if call.id.len() > MAX_TOOL_ID_BYTES
+                    || call.name.len() > MAX_TOOL_NAME_BYTES
+                    || call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES
+                {
+                    assembly_error = Some(ProviderError::Protocol(format!(
+                        "tool call index {index} exceeds the assembly size limit"
+                    )));
+                }
             }
             Chunk::Finish(_) => {}
         });
@@ -586,6 +613,42 @@ mod tests {
             .expect_err("sparse index")
             .to_string()
             .contains("not contiguous"));
+    }
+
+    #[test]
+    fn oversized_delta_stops_later_tool_deltas() {
+        // Keep each SSE line below the transport's 64 KiB line cap;
+        // the second continuation crosses the assembly argument bound.
+        let first_chunk = "a".repeat(40_000);
+        let second_chunk = "b".repeat(30_000);
+        let first = format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"call_1","function":{{"name":"fs/read","arguments":"{}"}}}}]}},"finish_reason":null}}]}}"#,
+            first_chunk
+        );
+        let second = format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"function":{{"name":"","arguments":"{}"}}}}]}},"finish_reason":null}}]}}"#,
+            second_chunk
+        );
+        let third = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"fs/read","arguments":"{}"}}]},"finish_reason":null}]}"#;
+        let parts = [first.as_str(), second.as_str(), third];
+        let body = tool_body(&parts, "tool_calls");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = serve_multi(1, Arc::clone(&hits), move |_, stream| reply(stream, &body));
+        let error = stream_turn_with_tools(
+            &adapter(&base),
+            "mock",
+            "inspect",
+            1 << 20,
+            &[],
+            &mut |_| {},
+        )
+        .expect_err("oversized delta refuses the plan");
+        let message = error.to_string();
+        assert!(message.contains("assembly size limit"), "{message}");
+        assert!(
+            !message.contains("changed id"),
+            "later deltas must not overwrite the first assembly error: {message}"
+        );
     }
 
     #[test]
