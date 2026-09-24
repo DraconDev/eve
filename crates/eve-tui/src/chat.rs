@@ -445,6 +445,202 @@ impl PermissionPrompt {
 /// truncated while the transcript still has rows to yield.
 pub const INPUT_HEIGHT: u16 = 3;
 
+/// Metadata for one command in the interactive palette.
+///
+/// This type intentionally lives in `eve-tui` rather than depending on
+/// `eve-cli`: the TUI owns presentation and keyboard state, while the
+/// CLI/session layer projects its typed command registry into these
+/// owned strings. Keeping the boundary generic makes the palette
+/// useful to other frontends without creating another dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub name: String,
+    pub argument_hint: String,
+    pub summary: String,
+    pub category: String,
+    pub surface: String,
+    pub trust: String,
+    pub destructive: bool,
+}
+
+impl PaletteCommand {
+    pub fn new(
+        name: impl Into<String>,
+        argument_hint: impl Into<String>,
+        summary: impl Into<String>,
+        category: impl Into<String>,
+        surface: impl Into<String>,
+        trust: impl Into<String>,
+        destructive: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            argument_hint: argument_hint.into(),
+            summary: summary.into(),
+            category: category.into(),
+            surface: surface.into(),
+            trust: trust.into(),
+            destructive,
+        }
+    }
+}
+
+/// Result of routing one key while the command palette is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    /// The key changed palette state and should be redrawn.
+    Updated,
+    /// The key was not consumed by the palette.
+    Ignored,
+    /// Close without dispatching anything.
+    Close,
+    /// Dispatch this canonical slash line through the host session.
+    Dispatch(String),
+}
+
+/// Deterministic, bounded command-palette state.
+///
+/// Filtering is case-insensitive substring matching over the stable
+/// command fields. The selected index is always within the filtered
+/// list (or `None` for an empty result), so keyboard handling cannot
+/// dispatch a stale row after a query changes.
+#[derive(Debug, Default)]
+pub struct CommandPalette {
+    commands: Vec<PaletteCommand>,
+    query: String,
+    selected: usize,
+    open: bool,
+}
+
+impl CommandPalette {
+    pub fn new(commands: Vec<PaletteCommand>) -> Self {
+        Self {
+            commands,
+            query: String::new(),
+            selected: 0,
+            open: false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn commands(&self) -> &[PaletteCommand] {
+        &self.commands
+    }
+
+    pub fn filtered(&self) -> Vec<&PaletteCommand> {
+        let needle = self.query.to_ascii_lowercase();
+        self.commands
+            .iter()
+            .filter(|command| {
+                needle.is_empty()
+                    || command.name.to_ascii_lowercase().contains(&needle)
+                    || command.summary.to_ascii_lowercase().contains(&needle)
+                    || command.category.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn selected(&self) -> Option<&PaletteCommand> {
+        self.filtered().get(self.selected).copied()
+    }
+
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    pub fn open(&mut self) {
+        self.query.clear();
+        self.selected = 0;
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn set_commands(&mut self, commands: Vec<PaletteCommand>) {
+        self.commands = commands;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        if self.open {
+            self.query.push(c);
+            self.selected = 0;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.open {
+            self.query.pop();
+            self.selected = 0;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let count = self.filtered().len();
+        if count == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(count - 1) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        self.selected = next;
+    }
+
+    /// Route a palette key. Callers must check approval state before
+    /// invoking this method: an active tool prompt owns the keyboard.
+    pub fn handle_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> PaletteAction {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        if !self.open {
+            return PaletteAction::Ignored;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.close();
+                PaletteAction::Close
+            }
+            KeyCode::Enter => match self.selected().cloned() {
+                Some(command) => {
+                    self.close();
+                    PaletteAction::Dispatch(format!("/{}", command.name))
+                }
+                None => PaletteAction::Updated,
+            },
+            KeyCode::Up => {
+                self.move_selection(-1);
+                PaletteAction::Updated
+            }
+            KeyCode::Down => {
+                self.move_selection(1);
+                PaletteAction::Updated
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                PaletteAction::Updated
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.insert_char(c);
+                PaletteAction::Updated
+            }
+            _ => PaletteAction::Ignored,
+        }
+    }
+}
+
 /// Minimal chat view: transcript, tool strip, banner, prompt input.
 #[derive(Debug, Default)]
 pub struct ChatView {
@@ -459,6 +655,8 @@ pub struct ChatView {
     cursor: usize,
     /// Lines scrolled up from the bottom; 0 pins to latest output.
     scrollback: u16,
+    /// Generic command palette state; populated by the host session.
+    palette: CommandPalette,
     /// Width-keyed wrap counts (see `ensure_wrap_cache`): integer
     /// math locates the visible window, so `render` wraps only the
     /// lines it draws and never materializes the whole transcript.
@@ -479,6 +677,50 @@ struct WrapCache {
 impl ChatView {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replace the palette catalog without opening it. The host owns
+    /// command resolution; this only supplies presentation metadata.
+    pub fn set_palette_commands(&mut self, commands: Vec<PaletteCommand>) {
+        self.palette.set_commands(commands);
+    }
+
+    /// Open the command palette and clear any stale filter.
+    pub fn open_palette(&mut self) {
+        self.palette.open();
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette.close();
+    }
+
+    pub fn palette_is_open(&self) -> bool {
+        self.palette.is_open()
+    }
+
+    pub fn palette_query(&self) -> &str {
+        self.palette.query()
+    }
+
+    pub fn palette_selected(&self) -> Option<&PaletteCommand> {
+        self.palette.selected()
+    }
+
+    pub fn palette(&self) -> &CommandPalette {
+        &self.palette
+    }
+
+    pub fn palette_mut(&mut self) -> &mut CommandPalette {
+        &mut self.palette
+    }
+
+    /// Route a key through the palette. The session must call this
+    /// only after its pending approval check.
+    pub fn handle_palette_key(
+        &mut self,
+        key: ratatui::crossterm::event::KeyEvent,
+    ) -> PaletteAction {
+        self.palette.handle_key(key)
     }
 
     /// Append one system notice line (slash-command results live
@@ -1018,6 +1260,17 @@ impl ChatView {
         };
         let status_h = u16::from(self.status.is_some());
         let banner_h = u16::from(self.banner.is_some());
+        // The palette is a bounded overlay. It yields to the input
+        // first, then to the persistent status/permission regions;
+        // the transcript is the only area that may disappear under
+        // pressure. A no-match query still gets a visible row.
+        let palette_h = if self.palette.is_open() {
+            (self.palette.filtered().len() as u16)
+                .saturating_add(2)
+                .clamp(3, 10)
+        } else {
+            0
+        };
         // The permission ask wraps to at most two rows, never more:
         // a bounded prompt, not a growing transcript of asks.
         let permission_h = match &self.permission {
@@ -1030,6 +1283,8 @@ impl ChatView {
         // Carve from the bottom so the input box survives shrinkage.
         // Priority: input > permission > banner > tools > transcript.
         let rest = area.height.saturating_sub(input_h);
+        let palette_take = palette_h.min(rest);
+        let rest = rest.saturating_sub(palette_take);
         let status_take = status_h.min(rest);
         let rest = rest.saturating_sub(status_take);
         let permission_take = permission_h.min(rest);
@@ -1041,6 +1296,8 @@ impl ChatView {
 
         let mut y = area.height.saturating_sub(input_h);
         let input_area = Rect::new(area.x, y, area.width, input_h);
+        y = y.saturating_sub(palette_take);
+        let palette_area = Rect::new(area.x, y, area.width, palette_take);
         y = y.saturating_sub(status_take);
         let status_area = Rect::new(area.x, y, area.width, status_take);
         y = y.saturating_sub(permission_take);
@@ -1093,6 +1350,49 @@ impl ChatView {
         // Skip whole rows: every row costs exactly one, by construction.
         let shown: Vec<Line> = rows;
         frame.render_widget(Paragraph::new(shown), transcript_area);
+
+        if palette_take > 0 {
+            let filtered = self.palette.filtered();
+            let selected = self.palette.selected_index();
+            let query = if self.palette.query().is_empty() {
+                "type to filter".to_string()
+            } else {
+                format!("/{}", self.palette.query())
+            };
+            let mut items = Vec::with_capacity(filtered.len());
+            if filtered.is_empty() {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled("  no matching commands", Style::default().fg(Color::DarkGray)),
+                ])));
+            } else {
+                for (index, command) in filtered.iter().enumerate() {
+                    let marker = if index == selected { "› " } else { "  " };
+                    let destructive = if command.destructive { " destructive" } else { "" };
+                    let line = format!(
+                        "{marker}/{} {} · {} · trust:{}{}",
+                        command.name,
+                        command.argument_hint,
+                        command.surface,
+                        command.trust,
+                        destructive
+                    );
+                    let style = if index == selected {
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    items.push(ListItem::new(Line::from(Span::styled(line, style))));
+                }
+            }
+            frame.render_widget(
+                List::new(items).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!("commands · {query}")),
+                ),
+                palette_area,
+            );
+        }
 
         if tools_take > 0 {
             // Squeezed to border-only height, the strip shows no rows

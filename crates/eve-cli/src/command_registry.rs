@@ -44,6 +44,14 @@ pub enum CommandSurface {
 }
 
 impl CommandSurface {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Argv => "argv",
+            Self::Session => "session",
+            Self::Both => "argv+session",
+        }
+    }
+
     pub const fn allows(self, surface: Self) -> bool {
         matches!(self, Self::Both)
             || matches!(
@@ -122,6 +130,27 @@ impl CommandId {
     }
 }
 
+/// Trust/effect marker shown by help and the interactive palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTrust {
+    /// Host-owned command with no extra project trust decision.
+    Builtin,
+    /// Reads or changes the explicit project-trust decision.
+    Project,
+    /// Reaches the durable approval seam before a side effect.
+    Approval,
+}
+
+impl CommandTrust {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Project => "project",
+            Self::Approval => "approval",
+        }
+    }
+}
+
 /// Static metadata for one built-in command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -132,6 +161,12 @@ pub struct CommandSpec {
     pub surface: CommandSurface,
     pub summary: &'static str,
     pub usage: &'static str,
+    /// Compact argument hint shown without the command prefix.
+    pub argument_hint: &'static str,
+    /// Trust marker shown before execution.
+    pub trust: CommandTrust,
+    /// Whether execution may mutate/destroy user or journal state.
+    pub destructive: bool,
 }
 
 /// Which parser produced an invocation.
@@ -268,6 +303,19 @@ impl CommandRegistry {
         self.specs.values()
     }
 
+    /// Session-visible commands in canonical order. The palette uses
+    /// this same projection, so unavailable argv-only commands cannot
+    /// be selected and dispatched through the interactive surface.
+    pub fn session_specs(&self) -> Vec<&CommandSpec> {
+        let mut specs: Vec<_> = self
+            .specs
+            .values()
+            .filter(|spec| spec.surface.allows(CommandSurface::Session))
+            .collect();
+        specs.sort_by_key(|spec| spec.canonical);
+        specs
+    }
+
     pub fn spec(&self, id: CommandId) -> Option<&CommandSpec> {
         self.specs.get(&id)
     }
@@ -379,7 +427,19 @@ impl CommandRegistry {
         lines.sort_by_key(|spec| spec.canonical);
         let mut out = format!("{} commands:\n", category.as_str());
         for spec in lines {
-            out.push_str(&format!("  /{} — {}\n", spec.canonical, spec.summary));
+            out.push_str(&format!(
+                "  /{} {} — {} [surface={}; trust={}{}]\n",
+                spec.canonical,
+                spec.argument_hint,
+                spec.summary,
+                spec.surface.as_str(),
+                spec.trust.as_str(),
+                if spec.destructive {
+                    "; destructive"
+                } else {
+                    ""
+                }
+            ));
         }
         out
     }
@@ -676,6 +736,36 @@ fn spec(
     summary: &'static str,
     usage: &'static str,
 ) -> CommandSpec {
+    // Keep the leaf parser's canonical usage untouched while exposing
+    // compact, stable metadata to discovery surfaces. The match is
+    // intentionally exhaustive: adding a command cannot silently omit
+    // its trust/effect classification.
+    let (argument_hint, trust, destructive) = match id {
+        CommandId::Chat | CommandId::Exec => ("[session-root]", CommandTrust::Builtin, false),
+        CommandId::Usage | CommandId::List => ("[session-root]", CommandTrust::Builtin, false),
+        CommandId::Login => ("<provider> [base-url]", CommandTrust::Builtin, false),
+        CommandId::Auth => ("check [provider]", CommandTrust::Builtin, false),
+        CommandId::Logout => ("<provider>", CommandTrust::Builtin, false),
+        CommandId::Models => ("<provider> [--refresh]", CommandTrust::Builtin, false),
+        CommandId::Skills => ("<list|install|run>", CommandTrust::Builtin, false),
+        CommandId::Plugin => ("<action>", CommandTrust::Builtin, false),
+        CommandId::Replay => ("<segments-dir> <session-id>", CommandTrust::Builtin, false),
+        CommandId::Run => ("--headless [session-root] [session-id]", CommandTrust::Builtin, false),
+        CommandId::Resume => ("[session-id]", CommandTrust::Builtin, false),
+        CommandId::Help | CommandId::Version => ("", CommandTrust::Builtin, false),
+        CommandId::Model => ("[id]", CommandTrust::Builtin, false),
+        CommandId::Docs => ("", CommandTrust::Project, false),
+        CommandId::Policy => ("[allow|ask|deny]", CommandTrust::Approval, true),
+        CommandId::Trust => ("[always|never|forget]", CommandTrust::Project, true),
+        CommandId::Edit => ("<path> :: <old> :: <new>", CommandTrust::Approval, true),
+        CommandId::Checkpoint => ("[name]", CommandTrust::Builtin, false),
+        CommandId::Restore => ("<name>", CommandTrust::Approval, true),
+        CommandId::Compact => ("", CommandTrust::Approval, true),
+        CommandId::Diff => ("", CommandTrust::Builtin, false),
+        CommandId::Undo => ("", CommandTrust::Builtin, true),
+        CommandId::Loadout => ("[default|coding]", CommandTrust::Builtin, false),
+        CommandId::Tools | CommandId::Status => ("", CommandTrust::Builtin, false),
+    };
     CommandSpec {
         id,
         canonical: id.as_str(),
@@ -684,6 +774,9 @@ fn spec(
         surface,
         summary,
         usage,
+        argument_hint,
+        trust,
+        destructive,
     }
 }
 
