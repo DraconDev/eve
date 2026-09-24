@@ -161,6 +161,11 @@ impl ToolCatalog {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Cataloged tool names in deterministic discovery order.
+    pub fn names(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
 }
 
 fn validate_descriptor(descriptor: &ToolDescriptor) -> Result<(), CatalogError> {
@@ -605,6 +610,11 @@ impl ApprovalGate {
     /// the dispatched `check` still records exactly one audit row.
     pub fn rule_for(&self, tool: &str) -> PolicyRule {
         self.policy.rule_for(tool)
+    }
+
+    /// Names currently admitted by this gate's catalog.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.catalog.names()
     }
 
     /// Replaces the default rule mid-session (per-tool overrides

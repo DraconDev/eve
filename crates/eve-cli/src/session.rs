@@ -6,6 +6,9 @@
 //! drive the same function without a terminal. Lines starting with
 //! `/` dispatch to slash commands; anything else submits a turn.
 
+use eve_cli::command_registry::{
+    CommandCategory, CommandId, CommandRegistry, InvocationSource,
+};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::PolicyRule;
 use eve_tui::chat::{ChatView, Role};
@@ -886,6 +889,8 @@ pub(crate) struct ChatSession {
     /// is undecided — docs still load YOLO-style, and the host says
     /// so instead of inventing an answer.
     trust: Option<eve_config::trust::Trust>,
+    /// One typed command vocabulary shared with argv dispatch.
+    commands: CommandRegistry,
 }
 
 impl ChatSession {
@@ -934,6 +939,8 @@ impl ChatSession {
             policy_rule: PolicyRule::Allow,
             destructive_ask,
             trust: None,
+            commands: CommandRegistry::builtins()
+                .map_err(|error| format!("command registry unavailable: {error}"))?,
         };
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
@@ -979,6 +986,7 @@ impl ChatSession {
         }
         session.announce_project_docs();
         session.announce_provider();
+        session.announce_loadout();
         session.apply_project_trust();
         let posture = session.posture_line();
         session.view.push_system(&posture);
@@ -1977,43 +1985,112 @@ impl ChatSession {
     }
 
     fn run_slash(&mut self, line: &str) {
-        // Slash input is a control-plane action, not a user-note
-        // event. Unknown and malformed commands must not leave a
-        // durable note behind.
-        let mut parts = line[1..].split_whitespace();
-        match parts.next().unwrap_or("") {
-            "" => self.view.push_system(
-                "commands: /model [id] — switch model; /compact — summarize old history now; \
-                 /resume — rebuild view from journal; /diff — view vs journal; /undo — revert view one exchange. \
-                 /docs — project docs feeding context. \
-                 /policy [allow|ask|deny] — tool approval rule. \
-                 /trust [always|never|forget] — project trust. \
-                 /edit <path> :: <old> :: <new> — propose a file edit (diffed, approved, journaled). \
-                 /checkpoint <name> — snapshot the journal; /restore <name> — restore it byte-exact. \
-                 @path inlines a file (budgeted); !cmd runs a shell command (bounded, journaled)",
-            ),
-            "model" => self.cmd_model(parts.collect()),
-            "docs" => self.cmd_docs(),
-            "policy" => self.cmd_policy(parts.next()),
-            "trust" => self.cmd_trust(parts.next()),
-            "edit" => {
+        // The registry is the only name resolver on this surface.
+        // Existing handlers receive their untouched tail, preserving
+        // legacy syntax while keeping unknown/unavailable errors stable.
+        let invocation = match self.commands.resolve_session(line) {
+            Ok(invocation) => invocation,
+            Err(error) => {
+                self.view.show_error(&error.to_string());
+                return;
+            }
+        };
+        match invocation.id {
+            CommandId::Help => {
+                self.view.push_system(
+                    "commands: /model [id] — switch model; /compact — summarize old history now; \
+                     /resume — rebuild view from journal; /diff — view vs journal; /undo — revert view one exchange. \
+                     /docs — project docs feeding context. /loadout — active coding profile; /tools — active tool catalog. \
+                     /policy [allow|ask|deny] — tool approval rule. /trust [always|never|forget] — project trust. \
+                     /edit <path> :: <old> :: <new> — propose a file edit (diffed, approved, journaled). \
+                     /checkpoint <name> — snapshot the journal; /restore <name> — restore it byte-exact. \
+                     @path inlines a file (budgeted); !cmd runs a shell command (bounded, journaled)",
+                );
+            }
+            CommandId::Model => {
+                let args: Vec<&str> = line
+                    .strip_prefix("/model")
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                self.cmd_model(args);
+            }
+            CommandId::Docs => self.cmd_docs(),
+            CommandId::Policy => self.cmd_policy(invocation.args.first().map(String::as_str)),
+            CommandId::Trust => self.cmd_trust(invocation.args.first().map(String::as_str)),
+            CommandId::Edit => {
                 let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
                 self.submit_edit(line, rest);
             }
-            "checkpoint" => self.cmd_checkpoint(parts.next()),
-            "restore" => self.cmd_restore(parts.next()),
-            "compact" => self.cmd_compact(),
-            "resume" => self.cmd_resume(),
-            "diff" => self.cmd_diff(),
-            "undo" => self.cmd_undo(),
-            unknown => self.view.show_error(&format!(
-                "unknown command /{unknown} (try /model /compact /resume /diff /undo)"
-            )),
+            CommandId::Checkpoint => self.cmd_checkpoint(invocation.args.first().map(String::as_str)),
+            CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
+            CommandId::Compact => self.cmd_compact(),
+            CommandId::Resume => self.cmd_resume(),
+            CommandId::Diff => self.cmd_diff(),
+            CommandId::Undo => self.cmd_undo(),
+            CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
+            CommandId::Tools => self.cmd_tools(),
+            CommandId::Status => self.cmd_status(),
+            // These IDs are deliberately session-only in argv, but
+            // exhaustive dispatch keeps future additions from being
+            // silently accepted.
+            CommandId::Chat
+            | CommandId::Exec
+            | CommandId::Usage
+            | CommandId::Login
+            | CommandId::Auth
+            | CommandId::Logout
+            | CommandId::Models
+            | CommandId::Skills
+            | CommandId::Plugin
+            | CommandId::Replay
+            | CommandId::Run
+            | CommandId::List
+            | CommandId::Version => {
+                self.view.show_error("command is not available in an interactive session");
+            }
         }
         // Slash commands mutate UI choices (`/policy`, `/model`)
         // or the journal; persist regardless — the write is tiny
         // and idempotent.
         self.persist_ui_state();
+    }
+
+    fn announce_loadout(&mut self) {
+        self.view.push_system(
+            "loadout: coding (ABI v0 default bundle; fs/bash/git subprocess members active when available)",
+        );
+    }
+
+    fn cmd_loadout(&mut self, requested: Option<&str>) {
+        let name = requested.unwrap_or("coding");
+        if !matches!(name, "coding" | "default") {
+            self.view.show_error(&format!(
+                "unknown loadout {name:?} (available: coding, default)"
+            ));
+            return;
+        }
+        self.view.push_system(
+            "coding loadout: bundle=default abi=v0 members=core,fs,bash,git,provider,skills,tui; coding is a host alias, not a second manifest",
+        );
+    }
+
+    fn cmd_tools(&mut self) {
+        let tools: Vec<String> = self
+            .agent_loop
+            .tool_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.view.push_system(&format!(
+            "tools ({}): {}",
+            tools.len(),
+            tools.join(", ")
+        ));
+    }
+
+    fn cmd_status(&mut self) {
+        self.view.push_system(&self.posture_line());
     }
 
     /// `/model [id]`: show the current model plus cached options, or

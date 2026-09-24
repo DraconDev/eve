@@ -511,6 +511,11 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.gate.rule_for(tool)
     }
 
+    /// Names currently exposed through the approval catalog.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.gate.tool_names()
+    }
+
     /// Tools approved for this session so far (asked and allowed).
     /// A second call needs no prompt; its dispatch still records
     /// `AllowedBySession`.
