@@ -7,7 +7,7 @@
 use eve_core::lock::SessionLock;
 use eve_install::{
     DisableOutcome, EnableOutcome, InstallError, InstallOpts, InstallOutcome, Installer,
-    RemoveOutcome,
+    PluginInspector, RemoveOutcome,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -106,6 +106,28 @@ fn make_source(
         )
     };
     std::fs::write(dir.join("eve-plugin.json"), manifest.as_bytes()).unwrap();
+    dir
+}
+
+fn make_abi_source(root: &Path, name: &str, method: &str, executable: bool) -> PathBuf {
+    let dir = root.join(format!("abi-{name}"));
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let entry = bin_dir.join("plugin");
+    std::fs::write(&entry, b"inert ABI fixture\n").unwrap();
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let manifest = format!(
+        "{{\"name\":{},\"version\":\"0.1.0\",\"entry\":\"bin/plugin\",\"files\":[{{\"path\":\"bin/plugin\",\"sha256\":\"{}\"}}],\"abi\":{{\"protocol\":\"v0\",\"contributions\":[{{\"kind\":\"tool\",\"name\":{}}}],\"tools\":[{{\"name\":{},\"description\":\"inert ABI fixture\",\"params\":{{\"required\":[],\"optional\":[]}}}}],\"args\":[]}}}}",
+        esc(name),
+        sha256_hex(b"inert ABI fixture\n"),
+        esc(method),
+        esc(method),
+    );
+    std::fs::write(dir.join("eve-plugin.json"), manifest).unwrap();
     dir
 }
 
@@ -253,6 +275,103 @@ fn local_install_enable_disable_status_list() {
         installer.status("ghost"),
         Err(InstallError::UnknownPlugin { .. })
     ));
+}
+
+#[test]
+fn abi_metadata_is_validated_and_discovery_is_read_only() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("abi-discovery");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let alpha = make_abi_source(&root, "alpha", "fixture/alpha", true);
+    let beta = make_abi_source(&root, "beta", "fixture/beta", true);
+    installer.install_local("beta", &beta, &opts(false)).unwrap();
+    installer.install_local("alpha", &alpha, &opts(false)).unwrap();
+    installer.enable("beta").unwrap();
+
+    let before = std::fs::read_dir(&plugins)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    let inspector = PluginInspector::new(&plugins);
+    let listed = inspector.list();
+    assert_eq!(
+        listed.iter().map(|status| status.name.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert!(listed.iter().all(|status| status.abi.as_deref() == Some("v0")));
+    assert!(listed.iter().all(|status| status.abi_valid));
+    assert!(listed.iter().all(|status| status.tool_count == 1));
+    assert!(!listed[0].enabled);
+    assert!(listed[1].enabled);
+    assert_eq!(listed[0].entry, "bin/plugin");
+
+    let runtime = inspector
+        .runtime_plugin("beta")
+        .expect("installed ABI metadata verifies");
+    assert_eq!(runtime.name, "beta");
+    assert_eq!(runtime.version, "0.1.0");
+    assert!(runtime.entry.is_absolute());
+    assert!(runtime.entry.starts_with(&runtime.root));
+    assert_eq!(runtime.abi.protocol, "v0");
+
+    let after = std::fs::read_dir(&plugins)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(before, after, "inert discovery creates no files");
+}
+
+#[test]
+fn enabled_runtime_requires_explicit_allow_and_revalidates_bytes() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("abi-runtime");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_abi_source(&root, "gamma", "fixture/gamma", true);
+    installer
+        .install_local("gamma", &source, &opts(false))
+        .unwrap();
+    installer.enable("gamma").unwrap();
+    let inspector = PluginInspector::new(&plugins);
+    assert!(inspector.enabled_runtime(&Default::default()).unwrap().is_empty());
+
+    let allow = ["gamma".to_string()].into_iter().collect();
+    assert_eq!(inspector.enabled_runtime(&allow).unwrap().len(), 1);
+
+    std::fs::write(plugins.join("gamma/bin/plugin"), b"tampered\n").unwrap();
+    assert!(matches!(
+        inspector.runtime_plugin("gamma"),
+        Err(InstallError::ChecksumMismatch { ref name, .. }) if name == "gamma"
+    ));
+}
+
+#[test]
+fn malformed_abi_is_reported_without_execution_or_repair() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("abi-invalid");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_abi_source(&root, "delta", "fixture/delta", true);
+    installer
+        .install_local("delta", &source, &opts(false))
+        .unwrap();
+    let marker = plugins.join("delta/PWNED");
+    let manifest_path = plugins.join("delta/eve-plugin.json");
+    let raw = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        raw.replacen("fixture/delta", "fixture/delta\\\"}]} invalid", 1),
+    )
+    .unwrap();
+
+    let status = PluginInspector::new(&plugins).status("delta").unwrap_err();
+    assert!(matches!(status, InstallError::Manifest { .. }), "{status:?}");
+    assert!(!marker.exists());
+    let listed = PluginInspector::new(&plugins).list();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].abi_valid);
+    assert!(listed[0].validation.contains("bad manifest"));
 }
 
 #[test]

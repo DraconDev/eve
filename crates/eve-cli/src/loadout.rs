@@ -7,7 +7,9 @@
 //! manifest or a second protocol.
 
 use super::plugin::{load_default_loadout, resolve_loadout_binary, Loadout};
+use eve_config::{Config, LayerKind};
 use eve_core::ids::PluginId;
+use eve_install::PluginInspector;
 use eve_plugin_api::approval::{ToolCatalog, ToolDescriptor};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use eve_supervise::{SuperviseConfig, Supervisor};
@@ -20,6 +22,14 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum LoadoutName {
     Default,
     Coding,
+}
+
+/// User-layer local-plugin policy. An empty allowlist is the normal
+/// off state; project/session config cannot contribute either field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalPluginConfig {
+    pub(crate) dir: PathBuf,
+    pub(crate) allow: BTreeSet<String>,
 }
 
 impl LoadoutName {
@@ -70,6 +80,15 @@ struct PendingMember {
     name: String,
     binary: String,
     args: Vec<String>,
+    manifest: eve_plugin_api::registry::PluginManifest,
+    descriptors: Vec<ToolDescriptor>,
+}
+
+/// One enabled + user-allowlisted local plugin after checksumming and
+/// absolute entrypoint resolution. No subprocess exists yet.
+#[derive(Debug, Clone)]
+struct PlannedLocalMember {
+    runtime: eve_install::RuntimePlugin,
     manifest: eve_plugin_api::registry::PluginManifest,
     descriptors: Vec<ToolDescriptor>,
 }
@@ -172,6 +191,25 @@ pub(crate) fn production_supervise_config() -> SuperviseConfig {
         restart_base: std::time::Duration::from_millis(10),
         restart_max: std::time::Duration::from_millis(50),
     }
+}
+
+/// Load only the user layer: local plugin paths and allow names are an
+/// operator trust decision. Provider resolution and credentials are
+/// intentionally not part of this inert read.
+pub(crate) fn load_local_plugin_config(
+    config_path: &Path,
+) -> Result<Option<LocalPluginConfig>, String> {
+    let mut config = Config::default();
+    config
+        .load(config_path, LayerKind::User)
+        .map_err(|error| format!("user plugin config failed: {error}"))?;
+    let settings = config
+        .user_plugin_settings()
+        .map_err(|error| format!("user plugin config failed: {error}"))?;
+    Ok(settings.dir.map(|dir| LocalPluginConfig {
+        dir,
+        allow: settings.allow.into_iter().collect(),
+    }))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -520,6 +558,81 @@ fn noop_activator(description: &'static str) -> Activator {
     Box::new(move || Ok(Box::new(NoopResource { description }) as Box<dyn Disposable>))
 }
 
+fn preflight_local_plugins(
+    config: Option<&LocalPluginConfig>,
+) -> Result<Vec<PlannedLocalMember>, String> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let inspector = PluginInspector::new(&config.dir);
+    let runtimes = inspector
+        .enabled_runtime(&config.allow)
+        .map_err(|error| format!("local plugin {error}"))?;
+    let mut ids = BTreeSet::new();
+    let mut contributions: BTreeSet<(u8, String)> = BTreeSet::new();
+    let mut planned = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let id = PluginId::new(runtime.name.clone())
+            .map_err(|error| format!("local plugin id {:?} is invalid: {error}", runtime.name))?;
+        if !ids.insert(id.to_string()) {
+            return Err(format!("local plugin id {:?} is duplicated", runtime.name));
+        }
+        let mut manifest = eve_plugin_api::registry::PluginManifest {
+            id: id.clone(),
+            contributions: runtime.abi.contributions.clone(),
+        };
+        manifest
+            .contributions
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        for contribution in &manifest.contributions {
+            let namespace = match contribution.kind {
+                eve_plugin_api::registry::ContributionKind::Tool => 0,
+                eve_plugin_api::registry::ContributionKind::Provider => 1,
+                eve_plugin_api::registry::ContributionKind::Hook(_) => 2,
+            };
+            if !contributions.insert((namespace, contribution.name.clone())) {
+                return Err(format!(
+                    "local plugins collide on contribution {:?}",
+                    contribution.name
+                ));
+            }
+        }
+        let mut descriptors = runtime.abi.tools.clone();
+        descriptors.sort_by(|left, right| left.name.cmp(&right.name));
+        planned.push(PlannedLocalMember {
+            runtime,
+            manifest,
+            descriptors,
+        });
+    }
+    Ok(planned)
+}
+
+fn preflight_registry(members: &[PlannedMember]) -> Result<(), String> {
+    let mut registry = Registry::new();
+    for member in members {
+        let staged = registry
+            .stage(member.id.clone(), member.manifest.contributions.clone())
+            .map_err(|error| format!("loadout registry preflight failed: {error}"))?;
+        let activators = member
+            .manifest
+            .contributions
+            .iter()
+            .map(|_| noop_activator("loadout registry preflight"))
+            .collect();
+        registry
+            .activate(staged, activators)
+            .map_err(|error| format!("loadout registry preflight failed: {error}"))?;
+    }
+    let descriptors = members
+        .iter()
+        .flat_map(|member| member.descriptors.clone())
+        .collect();
+    ToolCatalog::build(&registry, descriptors)
+        .map_err(|error| format!("loadout catalog preflight failed: {error}"))?;
+    Ok(())
+}
+
 fn rollback_activation(
     registry: &mut Registry,
     supervisor: &Arc<Mutex<Supervisor>>,
@@ -572,9 +685,40 @@ fn spawn_activator(
 /// member is committed, later failure unregisters the already committed
 /// members and the `ActiveLoadout` drop shuts down their children.
 pub(crate) fn activate(name: LoadoutName, root: &Path) -> Result<ActiveLoadout, String> {
+    activate_with_local_plugins(name, root, None)
+}
+
+/// Production startup variant. The optional user-layer policy is
+/// resolved before this function; enabled names outside its allowlist
+/// remain inert and are never passed to the supervisor.
+pub(crate) fn activate_with_local_plugins(
+    name: LoadoutName,
+    root: &Path,
+    local: Option<&LocalPluginConfig>,
+) -> Result<ActiveLoadout, String> {
     let _profile = name.as_str();
     let loadout = load_default_loadout()?;
-    let (planned, members) = preflight(root, &loadout)?;
+    let (mut planned, mut members) = preflight(root, &loadout)?;
+    let local_members = preflight_local_plugins(local)?;
+    let local_count = local_members.len();
+    for member in local_members {
+        members.push(member.runtime.name.clone());
+        let PlannedLocalMember {
+            runtime,
+            manifest,
+            descriptors,
+        } = member;
+        planned.push(PlannedMember {
+            id: manifest.id.clone(),
+            binary: runtime.entry,
+            args: runtime.args,
+            manifest,
+            descriptors,
+        });
+    }
+    // All registry ids, contribution names, descriptors, executable
+    // paths, and checksums are known before the first child exists.
+    preflight_registry(&planned)?;
     let supervisor = Arc::new(Mutex::new(Supervisor::new(production_supervise_config())));
     let mut registry = Registry::new();
     let mut plugin_ids = Vec::new();
@@ -631,7 +775,9 @@ pub(crate) fn activate(name: LoadoutName, root: &Path) -> Result<ActiveLoadout, 
         members,
         tools,
         active: true,
-        detail: "default manifest aliases coding; fs/bash/git supervised".to_string(),
+        detail: format!(
+            "default manifest aliases coding; bundled fs/bash/git plus {local_count} enabled+allowlisted local plugin(s) supervised"
+        ),
     };
     Ok(ActiveLoadout {
         registry,

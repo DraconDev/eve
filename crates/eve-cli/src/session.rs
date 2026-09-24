@@ -1110,6 +1110,7 @@ impl ChatSession {
         // journal the loop writer guards against foreign files.
         let project_dir = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
         let (destructive_ask, flag_notice) = Self::read_destructive_flag();
+        let (local_plugins, local_plugin_notice) = Self::read_local_plugin_config();
         let project_docs = load_project_docs(&project_dir);
         let sandbox: Rc<RefCell<Sandbox>> = Rc::new(RefCell::new(Sandbox {
             level: SandboxLevel::Off,
@@ -1122,8 +1123,12 @@ impl ChatSession {
             None
         } else {
             Some(
-                loadout::activate(LoadoutName::Coding, &project_dir)
-                    .map_err(|error| format!("coding loadout preflight failed: {error}"))?,
+                loadout::activate_with_local_plugins(
+                    LoadoutName::Coding,
+                    &project_dir,
+                    local_plugins.as_ref(),
+                )
+                .map_err(|error| format!("coding loadout preflight failed: {error}"))?,
             )
         };
         let tool_catalog = chat_catalog()
@@ -1205,6 +1210,9 @@ impl ChatSession {
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
         }
+        if let Some(notice) = local_plugin_notice {
+            session.view.push_system(&notice);
+        }
         // Resume across restarts (EVE-67): an existing journal
         // rebuilds the transcript through the shared projection, so
         // a killed-and-reopened session shows what the dead one
@@ -1273,6 +1281,19 @@ impl ChatSession {
     /// fails closed to prompting with a one-line notice.
     fn read_destructive_flag() -> (bool, Option<String>) {
         Self::destructive_flag_from_file(&eve_config::default_config_path())
+    }
+
+    /// Read only user-owned plugin path/allowlist facts. A malformed
+    /// trust file disables local subprocess activation but leaves the
+    /// bundled coding profile usable and visible.
+    fn read_local_plugin_config() -> (Option<loadout::LocalPluginConfig>, Option<String>) {
+        match loadout::load_local_plugin_config(&eve_config::default_config_path()) {
+            Ok(config) => (config, None),
+            Err(error) => (
+                None,
+                Some(format!("local plugins disabled ({error})")),
+            ),
+        }
     }
 
     /// Pure flag reader over one config file, so the matrix is
@@ -1709,8 +1730,15 @@ impl ChatSession {
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         let start = std::time::Instant::now();
         loop {
+            let (local_plugins, _) = Self::read_local_plugin_config();
             let loadout = loadout_root
-                .map(|project_root| loadout::activate(LoadoutName::Coding, project_root))
+                .map(|project_root| {
+                    loadout::activate_with_local_plugins(
+                        LoadoutName::Coding,
+                        project_root,
+                        local_plugins.as_ref(),
+                    )
+                })
                 .transpose()
                 .map_err(|error| format!("coding loadout preflight failed: {error}"))?;
             match Self::open_loop_direct(

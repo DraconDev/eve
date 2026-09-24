@@ -367,6 +367,35 @@ fn repo_suggested_plugins_never_execute() {
 }
 
 #[test]
+fn user_plugin_settings_need_no_provider_resolution() {
+    let root = scratch("plugin-settings");
+    let user = root.join("user");
+    write(
+        &user,
+        &format!(
+            "plugins.dir = {}\nplugins.allow = alpha, beta\n",
+            root.join("store").display()
+        ),
+    );
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    let settings = config.user_plugin_settings().expect("plugin settings resolve");
+    assert_eq!(settings.dir, Some(root.join("store")));
+    assert_eq!(settings.allow, vec!["alpha", "beta"]);
+
+    let mut project = base();
+    project
+        .load(&root.join("project"), LayerKind::Project)
+        .unwrap();
+    project.load(&user, LayerKind::User).unwrap();
+    assert_eq!(
+        project.user_plugin_settings().unwrap().dir,
+        Some(root.join("store")),
+        "lower-trust layers cannot redirect the store"
+    );
+}
+
+#[test]
 fn allowlist_trust_ignores_layer_load_order() {
     let root = scratch("loadorder");
     let user = root.join("user");
