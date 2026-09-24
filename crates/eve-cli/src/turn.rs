@@ -9,14 +9,24 @@
 //! refused before any socket opens.
 
 use eve_provider::{
-    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, OpenAiAdapter, ProviderError,
+    CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
+    ProviderError, ToolDef,
 };
+use std::collections::BTreeMap;
 
 /// Total attempts per turn (1 initial + 2 retries).
 pub const MAX_ATTEMPTS: u32 = 3;
 /// Outbound chat input ceiling per turn (context budget v0:
 /// single-message turns; history truncation lands with resume).
 pub const MAX_CHAT_INPUT_BYTES: usize = 1 << 18;
+/// Assembled tool-call plan bounds. These are deliberately separate
+/// from provider response limits: a provider must not make the loop
+/// allocate an unbounded number of calls or argument strings.
+pub const MAX_TOOL_CALLS: usize = 32;
+pub const MAX_TOOL_ID_BYTES: usize = eve_core::ids::MAX_ID_LEN;
+pub const MAX_TOOL_NAME_BYTES: usize = 128;
+pub const MAX_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+
 /// Extended input ceiling for known long-window model families.
 /// v0 policy, deliberately conservative: input only, never a
 /// claimed window size. Unknown ids fall back to standard.
@@ -50,6 +60,8 @@ pub const BACKOFF_MS: [u64; 2] = [100, 200];
 pub struct TurnOutcome {
     /// Concatenated text fragments (what the UI showed).
     pub text: String,
+    /// Complete tool calls assembled from this successful attempt.
+    pub tool_calls: Vec<ToolCallPlan>,
     /// `on_text` invocations (streaming proof: fixtures send >1).
     pub chunks: usize,
     /// Attempts used (1 when the first try succeeds).
@@ -62,6 +74,100 @@ pub struct TurnOutcome {
     pub elapsed_ms: u64,
 }
 
+/// One complete provider-originated call ready for the durable loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallPlan {
+    pub id: String,
+    pub name: String,
+    pub args: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn finish_tool_calls(
+    partial_calls: BTreeMap<u32, PartialToolCall>,
+    finish: FinishReason,
+    assembly_error: Option<ProviderError>,
+) -> Result<Vec<ToolCallPlan>, ProviderError> {
+    if let Some(error) = assembly_error {
+        return Err(error);
+    }
+    if partial_calls.len() > MAX_TOOL_CALLS {
+        return Err(ProviderError::Protocol(format!(
+            "provider emitted {} tool calls; maximum is {MAX_TOOL_CALLS}",
+            partial_calls.len()
+        )));
+    }
+    if partial_calls.is_empty() {
+        return match finish {
+            FinishReason::Stop | FinishReason::Length => Ok(Vec::new()),
+            FinishReason::ToolCalls => Err(ProviderError::Protocol(
+                "provider finished with tool_calls but emitted no tool deltas".to_string(),
+            )),
+        };
+    }
+    if finish != FinishReason::ToolCalls {
+        return Err(ProviderError::Protocol(
+            "provider emitted tool deltas without a tool_calls finish".to_string(),
+        ));
+    }
+    let mut plans = Vec::with_capacity(partial_calls.len());
+    for (expected, (index, call)) in partial_calls.into_iter().enumerate() {
+        if index != expected as u32 {
+            return Err(ProviderError::Protocol(format!(
+                "tool call indexes are not contiguous at {index}"
+            )));
+        }
+        if call.id.is_empty() || call.name.is_empty() {
+            return Err(ProviderError::Protocol(format!(
+                "tool call index {index} is missing an id or name"
+            )));
+        }
+        if call.id.len() > MAX_TOOL_ID_BYTES || eve_core::CallId::new(&call.id).is_err() {
+            return Err(ProviderError::Protocol(format!(
+                "tool call index {index} has an invalid id"
+            )));
+        }
+        let value = eve_provider::parse_json(call.arguments.as_bytes()).map_err(|error| {
+            ProviderError::Protocol(format!(
+                "tool call index {index} arguments are not valid JSON: {error}"
+            ))
+        })?;
+        if !matches!(value, eve_provider::JVal::Obj(_)) {
+            return Err(ProviderError::Protocol(format!(
+                "tool call index {index} arguments are not a JSON object"
+            )));
+        }
+        if call.name.len() > MAX_TOOL_NAME_BYTES {
+            return Err(ProviderError::Protocol(format!(
+                "tool call index {index} name exceeds {MAX_TOOL_NAME_BYTES} bytes"
+            )));
+        }
+        if call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
+            return Err(ProviderError::Protocol(format!(
+                "tool call index {index} arguments exceed {MAX_TOOL_ARGUMENT_BYTES} bytes"
+            )));
+        }
+        if plans.iter().any(|plan: &ToolCallPlan| plan.id == call.id) {
+            return Err(ProviderError::Protocol(format!(
+                "tool call id {:?} appears more than once",
+                call.id
+            )));
+        }
+        plans.push(ToolCallPlan {
+            id: call.id,
+            name: call.name,
+            args: call.arguments.into_bytes(),
+        });
+    }
+    Ok(plans)
+}
+
 fn retryable(error: &ProviderError) -> bool {
     match error {
         ProviderError::Transport(_) | ProviderError::Timeout => true,
@@ -72,9 +178,9 @@ fn retryable(error: &ProviderError) -> bool {
     }
 }
 
-/// Streams one user line; `on_text` sees every fragment live.
-/// Tool-call deltas are ignored (no tools advertised in v0 chat):
-/// text shown is text journaled.
+/// Streams one user line without advertising tools. This compatibility
+/// wrapper preserves the original text-only API; live chat uses
+/// [`stream_turn_with_tools`] so complete tool plans can reach the loop.
 ///
 /// One event sink (not two closures) so a single `&mut` capture
 /// serves both fragments and retries without borrow fights.
@@ -93,11 +199,26 @@ pub enum TurnEvent<'a> {
 /// painted; `TurnEvent::Retry` fires before every retry so the
 /// caller can reset its line (e.g. `ChatView::restart_assistant`)
 /// and the retry repaints clean.
+#[allow(dead_code)]
 pub fn stream_turn(
     adapter: &OpenAiAdapter,
     model: &str,
     user_text: &str,
     max_context_bytes: usize,
+    on_event: &mut dyn FnMut(TurnEvent<'_>),
+) -> Result<TurnOutcome, ProviderError> {
+    stream_turn_with_tools(adapter, model, user_text, max_context_bytes, &[], on_event)
+}
+
+/// Stream one turn and assemble only complete, successful tool plans.
+/// Assembly state is recreated for every attempt, so a truncated or
+/// failed attempt can never leak a partial call into execution.
+pub fn stream_turn_with_tools(
+    adapter: &OpenAiAdapter,
+    model: &str,
+    user_text: &str,
+    max_context_bytes: usize,
+    tools: &[ToolDef],
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
     if user_text.len() > max_context_bytes {
@@ -112,7 +233,7 @@ pub fn stream_turn(
             role: ChatRole::User,
             content: user_text.to_string(),
         }],
-        tools: Vec::new(),
+        tools: tools.to_vec(),
     };
     let started = std::time::Instant::now();
     let mut attempt: u32 = 0;
@@ -121,6 +242,8 @@ pub fn stream_turn(
         attempt += 1;
         let mut text = String::new();
         let mut chunks = 0;
+        let mut partial_calls: BTreeMap<u32, PartialToolCall> = BTreeMap::new();
+        let mut assembly_error = None;
         let result = adapter.stream(&request, &CancelFlag::new(), &mut |chunk| match chunk {
             Chunk::Text(fragment) => {
                 text.push_str(&fragment);
@@ -134,13 +257,33 @@ pub fn stream_turn(
                     .saturating_add(report.completion_tokens);
                 usage.total_tokens = usage.total_tokens.saturating_add(report.total_tokens);
             }
-            // Tool deltas are ignored (no tools in v0 chat).
-            _ => {}
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => {
+                let call = partial_calls.entry(index).or_default();
+                if !id.is_empty() {
+                    if call.id.is_empty() {
+                        call.id = id;
+                    } else if call.id != id {
+                        assembly_error = Some(ProviderError::Protocol(format!(
+                            "tool call index {index} changed id"
+                        )));
+                    }
+                }
+                call.name.push_str(&name);
+                call.arguments.push_str(&arguments);
+            }
+            Chunk::Finish(_) => {}
         });
         match result {
-            Ok(_) => {
+            Ok(finish_reason) => {
+                let tool_calls = finish_tool_calls(partial_calls, finish_reason, assembly_error)?;
                 return Ok(TurnOutcome {
                     text,
+                    tool_calls,
                     chunks,
                     attempts: attempt,
                     usage,
@@ -255,6 +398,18 @@ mod tests {
         format!("http://127.0.0.1:{port}/")
     }
 
+    fn tool_body(parts: &[&str], finish: &str) -> String {
+        let mut body = String::new();
+        for part in parts {
+            body.push_str(&sse_data(part));
+        }
+        body.push_str(&sse_data(&format!(
+            "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}"
+        )));
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
     fn chat_body(words: &[&str]) -> String {
         let mut body = String::new();
         for word in words {
@@ -361,6 +516,131 @@ mod tests {
         ) -> Result<Vec<u8>, eve_loop::ToolError> {
             Err(eve_loop::ToolError::Unavailable("not scripted"))
         }
+    }
+
+    #[test]
+    fn assembles_indexed_tool_call_deltas() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let body = tool_body(
+            &[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"fs/","arguments":"{\"pa"}}]},"finish_reason":null}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"bash/run","arguments":"{\"command\":\"pwd\"}"}}]},"finish_reason":null}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"th\":\"x\"}"}}]},"finish_reason":null}]}"#,
+            ],
+            "tool_calls",
+        );
+        let base = serve_multi(1, Arc::clone(&hits), move |_, stream| reply(stream, &body));
+        let outcome = stream_turn_with_tools(
+            &adapter(&base),
+            "mock",
+            "inspect",
+            1 << 20,
+            &[ToolDef {
+                name: "fs/read".to_string(),
+                description: "read".to_string(),
+                parameters_json: "{}".to_string(),
+            }],
+            &mut |_| {},
+        )
+        .expect("assembles");
+        assert_eq!(outcome.tool_calls.len(), 2);
+        assert_eq!(outcome.tool_calls[0].id, "call_1");
+        assert_eq!(outcome.tool_calls[0].name, "fs/read");
+        assert_eq!(outcome.tool_calls[0].args, br#"{"path":"x"}"#.to_vec());
+        assert_eq!(outcome.tool_calls[1].name, "bash/run");
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_noncontiguous_indexes() {
+        let duplicate = BTreeMap::from([
+            (
+                0,
+                PartialToolCall {
+                    id: "call_1".into(),
+                    name: "a".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+            (
+                1,
+                PartialToolCall {
+                    id: "call_1".into(),
+                    name: "b".into(),
+                    arguments: "{}".into(),
+                },
+            ),
+        ]);
+        assert!(finish_tool_calls(duplicate, FinishReason::ToolCalls, None)
+            .expect_err("duplicate id")
+            .to_string()
+            .contains("more than once"));
+        let sparse = BTreeMap::from([(
+            1,
+            PartialToolCall {
+                id: "call_1".into(),
+                name: "a".into(),
+                arguments: "{}".into(),
+            },
+        )]);
+        assert!(finish_tool_calls(sparse, FinishReason::ToolCalls, None)
+            .expect_err("sparse index")
+            .to_string()
+            .contains("not contiguous"));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_oversized_tool_plans() {
+        let incomplete = BTreeMap::from([(
+            0,
+            PartialToolCall {
+                id: String::new(),
+                name: "a".into(),
+                arguments: "{}".into(),
+            },
+        )]);
+        assert!(finish_tool_calls(incomplete, FinishReason::ToolCalls, None).is_err());
+        let bad_json = BTreeMap::from([(
+            0,
+            PartialToolCall {
+                id: "call_1".into(),
+                name: "a".into(),
+                arguments: "not-json".into(),
+            },
+        )]);
+        assert!(finish_tool_calls(bad_json, FinishReason::ToolCalls, None).is_err());
+        let long_args = "a".repeat(MAX_TOOL_ARGUMENT_BYTES + 1);
+        let oversized = BTreeMap::from([(
+            0,
+            PartialToolCall {
+                id: "call_1".into(),
+                name: "a".into(),
+                arguments: format!("\"{long_args}\""),
+            },
+        )]);
+        assert!(finish_tool_calls(oversized, FinishReason::ToolCalls, None).is_err());
+    }
+
+    #[test]
+    fn retry_discards_partial_tool_state() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let first = sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad","function":{"name":"a","arguments":"{"}}]},"finish_reason":null}]}"#,
+        );
+        let second = tool_body(
+            &[
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"good","function":{"name":"b","arguments":"{}"}}]},"finish_reason":null}]}"#,
+            ],
+            "tool_calls",
+        );
+        let base = serve_multi(2, Arc::clone(&hits), move |n, stream| {
+            reply(stream, if n == 1 { &first } else { &second })
+        });
+        let outcome =
+            stream_turn_with_tools(&adapter(&base), "mock", "x", 1 << 20, &[], &mut |_| {})
+                .expect("second attempt succeeds");
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(outcome.tool_calls[0].id, "good");
+        assert_eq!(outcome.tool_calls[0].name, "b");
     }
 
     #[test]

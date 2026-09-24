@@ -58,6 +58,11 @@ const EDIT_TOOL: &str = "tool/edit";
 const EDIT_FILE_MAX: usize = 1 << 20;
 /// Rendered edit diffs truncate here with a marker.
 const EDIT_DIFF_MAX: usize = 8 << 10;
+/// Loadout operations pinned to Ask by the default
+/// `policy.destructive_ask` gate. Host shell keeps its legacy Ask
+/// behavior; host edit remains user-invoked, while subprocess methods
+/// use their ABI names.
+const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/run"];
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
 const PERMISSION_DETAIL_MAX: usize = 2048;
@@ -107,6 +112,63 @@ fn load_project_docs(dir: &std::path::Path) -> Vec<ProjectDoc> {
             foreign: doc.foreign,
             len: doc.len,
             mtime: doc.mtime,
+        })
+        .collect()
+}
+
+/// Converts the active validated catalog into provider tool schemas.
+/// The provider crate stays transport-neutral; this is the deliberate
+/// CLI-layer adapter from registry metadata to OpenAI function tools.
+fn provider_tools(catalog: &ToolCatalog) -> Vec<eve_provider::ToolDef> {
+    catalog
+        .iter()
+        .map(|(_, entry)| {
+            let descriptor = &entry.descriptor;
+            let mut properties = String::from("{");
+            let mut required = Vec::new();
+            for (index, field) in descriptor
+                .params
+                .required
+                .iter()
+                .chain(descriptor.params.optional.iter())
+                .enumerate()
+            {
+                if index > 0 {
+                    properties.push(',');
+                }
+                let kind = match field.kind {
+                    eve_plugin_api::approval::ParamKind::String => "string",
+                    eve_plugin_api::approval::ParamKind::Integer => "integer",
+                    eve_plugin_api::approval::ParamKind::Number => "number",
+                    eve_plugin_api::approval::ParamKind::Boolean => "boolean",
+                };
+                properties.push_str(&eve_provider::esc(&field.name));
+                properties.push_str(":{\"type\":\"");
+                properties.push_str(kind);
+                properties.push_str("\"}");
+                if descriptor
+                    .params
+                    .required
+                    .iter()
+                    .any(|required_field| required_field.name == field.name)
+                {
+                    required.push(eve_provider::esc(&field.name));
+                }
+            }
+            properties.push('}');
+            let required = if required.is_empty() {
+                String::new()
+            } else {
+                format!(",\"required\":[{}]", required.join(","))
+            };
+            eve_provider::ToolDef {
+                name: descriptor.name.clone(),
+                description: descriptor.description.clone(),
+                parameters_json: format!(
+                    "{{\"type\":\"object\",\"properties\":{}{required}}}",
+                    properties
+                ),
+            }
         })
         .collect()
 }
@@ -684,6 +746,11 @@ const COMPACT_BUDGET_BYTES: u64 = 64 << 10;
 struct PendingTool {
     name: String,
     args: Vec<u8>,
+    /// Provider-originated calls keep their wire id; user slash/escape
+    /// calls receive the session's monotonic id at dispatch time.
+    id: Option<String>,
+    /// A model call may have more complete plans waiting behind it.
+    model_origin: bool,
 }
 
 /// One named journal snapshot: every segment file's bytes, sorted
@@ -877,6 +944,43 @@ impl ChatSession {
             .as_ref()
             .map(|live| (live.name.as_str(), live.model.as_str()))
     }
+
+    fn update_status(&mut self, phase: &str, status: &str) {
+        let (provider, model) = self
+            .live
+            .as_ref()
+            .map(|live| (live.name.clone(), live.model.clone()))
+            .unwrap_or_else(|| ("echo".to_string(), "local".to_string()));
+        let trust = match self.trust {
+            Some(eve_config::trust::Trust::Always) => "trusted",
+            Some(eve_config::trust::Trust::Never) => "untrusted",
+            None => "undecided",
+        };
+        let policy = match self.policy_rule {
+            PolicyRule::Allow if self.destructive_ask => "allow+destructive-ask",
+            PolicyRule::Allow => "allow",
+            PolicyRule::Ask => "ask",
+            PolicyRule::Deny => "deny",
+        };
+        self.view.set_status(eve_tui::chat::StatusSnapshot {
+            loadout: format!(
+                "{}{}",
+                self.loadout_status.name,
+                if self.loadout_status.active {
+                    ""
+                } else {
+                    " (inactive)"
+                }
+            ),
+            provider,
+            model,
+            trust: trust.to_string(),
+            policy: policy.to_string(),
+            phase: phase.to_string(),
+            status: status.to_string(),
+            hints: "/help · y/n approvals".to_string(),
+        });
+    }
 }
 
 pub(crate) struct ChatSession {
@@ -894,6 +998,8 @@ pub(crate) struct ChatSession {
     pending_tool: Option<PendingTool>,
     /// Monotonic call counter: journaled call ids stay unique.
     next_call: u64,
+    /// Complete provider plans waiting after an interactive Ask.
+    pending_model_calls: VecDeque<super::turn::ToolCallPlan>,
     /// Project dir whose docs feed context (defaults to the
     /// process working dir at open; tests override it).
     project_dir: PathBuf,
@@ -921,6 +1027,9 @@ pub(crate) struct ChatSession {
     commands: CommandRegistry,
     /// Executable coding profile selected at session startup.
     loadout_status: LoadoutStatus,
+    /// Provider-facing schemas derived from the same merged catalog
+    /// passed to the durable approval gate.
+    tool_defs: Vec<eve_provider::ToolDef>,
 }
 
 impl ChatSession {
@@ -953,6 +1062,15 @@ impl ChatSession {
                     .map_err(|error| format!("coding loadout preflight failed: {error}"))?,
             )
         };
+        let tool_catalog = chat_catalog()
+            .merge(
+                &active_loadout
+                    .as_ref()
+                    .map(|active| active.catalog().clone())
+                    .unwrap_or_default(),
+            )
+            .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?;
+        let tool_defs = provider_tools(&tool_catalog);
         let loadout_status = active_loadout
             .as_ref()
             .map(|active| active.status().clone())
@@ -990,6 +1108,7 @@ impl ChatSession {
             shell_output,
             pending_tool: None,
             next_call: 1,
+            pending_model_calls: VecDeque::new(),
             checkpoints: std::collections::HashMap::new(),
             policy_rule: PolicyRule::Allow,
             destructive_ask,
@@ -997,6 +1116,7 @@ impl ChatSession {
             commands: CommandRegistry::builtins()
                 .map_err(|error| format!("command registry unavailable: {error}"))?,
             loadout_status,
+            tool_defs,
         };
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
@@ -1044,6 +1164,7 @@ impl ChatSession {
         session.announce_provider();
         session.announce_loadout();
         session.apply_project_trust();
+        session.update_status("startup", "ready");
         let posture = session.posture_line();
         session.view.push_system(&posture);
         Ok(session)
@@ -1111,17 +1232,22 @@ impl ChatSession {
         self.agent_loop.clear_approval_tool_rule(SHELL_TOOL);
     }
 
-    /// Applies one approval default plus the destructive-ask gate:
-    /// shell stays Ask while the default is Allow and the gate is
-    /// on; any other default owns every tool (deny means deny).
+    /// Applies one approval default plus the destructive-ask gate.
+    /// Under the default Allow policy, writes and arbitrary commands
+    /// remain Ask when the gate is enabled. Other defaults own every
+    /// tool, so `/policy deny` can never be relaxed by a pin.
     fn apply_policy_rule(&mut self, rule: PolicyRule) {
         self.agent_loop.set_approval_default(rule);
         self.policy_rule = rule;
         if self.destructive_ask && rule == PolicyRule::Allow {
-            self.agent_loop
-                .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Ask);
+            for tool in DESTRUCTIVE_TOOLS {
+                self.agent_loop
+                    .set_approval_tool_rule(tool, PolicyRule::Ask);
+            }
         } else {
-            self.agent_loop.clear_approval_tool_rule(SHELL_TOOL);
+            for tool in DESTRUCTIVE_TOOLS {
+                self.agent_loop.clear_approval_tool_rule(tool);
+            }
         }
     }
 
@@ -1186,10 +1312,13 @@ impl ChatSession {
             PolicyRule::Ask => "tools ask first",
             PolicyRule::Deny => "tools denied",
         };
-        let shell = if self.agent_loop.approval_rule(SHELL_TOOL) == PolicyRule::Ask
+        let destructive = if self.destructive_ask
             && self.policy_rule == PolicyRule::Allow
+            && DESTRUCTIVE_TOOLS
+                .iter()
+                .all(|tool| self.agent_loop.approval_rule(tool) == PolicyRule::Ask)
         {
-            "; shell asks (destructive gate)"
+            "; loadout writes + shell ask (destructive gate)"
         } else {
             ""
         };
@@ -1199,7 +1328,7 @@ impl ChatSession {
             None => "project trust undecided",
         };
         format!(
-            "posture: {approvals}{shell}; {trust}; Eve is not a sandbox — run untrusted repos in a container"
+            "posture: {approvals}{destructive}; {trust}; Eve is not a sandbox — run untrusted repos in a container"
         )
     }
 
@@ -1533,10 +1662,10 @@ impl ChatSession {
             eve_plugin_api::approval::PolicyRule::Allow,
         );
         if destructive_ask {
-            policy = policy.with_rule(
-                SHELL_TOOL.to_string(),
-                eve_plugin_api::approval::PolicyRule::Ask,
-            );
+            for tool in DESTRUCTIVE_TOOLS {
+                policy =
+                    policy.with_rule(tool.to_string(), eve_plugin_api::approval::PolicyRule::Ask);
+            }
         }
         AgentLoop::open(
             &root.join("segments"),
@@ -1706,6 +1835,7 @@ impl ChatSession {
             return;
         }
         self.refresh_project_docs();
+        self.update_status("input", "receiving");
         self.view.push_user(text);
         for mention in &expanded.mentions {
             self.view.push_system(&format!(
@@ -1716,14 +1846,19 @@ impl ChatSession {
             ));
         }
         let context = format!("{}{}", self.docs_prefix(), expanded.text);
-        let (reply, billed) = match &self.live {
+        let live_selected = self.live.is_some();
+        if live_selected {
+            self.update_status("provider", "streaming");
+        }
+        let (reply, billed, tool_calls) = match &self.live {
             Some(provider) => {
                 self.view.begin_assistant();
-                match super::turn::stream_turn(
+                match super::turn::stream_turn_with_tools(
                     &provider.adapter,
                     &provider.model,
                     &context,
                     super::turn::context_budget(&provider.model),
+                    &self.tool_defs,
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
@@ -1770,7 +1905,7 @@ impl ChatSession {
                             attempts: outcome.attempts,
                             pricing_version,
                         };
-                        (outcome.text, Some(billed))
+                        (outcome.text, Some(billed), outcome.tool_calls)
                     }
                     Err(error) => {
                         self.view
@@ -1782,8 +1917,12 @@ impl ChatSession {
             None => (
                 format!("echo: {context} (run `eve login` for live chat)"),
                 None,
+                Vec::new(),
             ),
         };
+        if live_selected {
+            self.update_status("provider", "received");
+        }
         // One journaled turn per submitted line.
         let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
         if let Some(record) = billed {
@@ -1810,9 +1949,51 @@ impl ChatSession {
             }
             Err(error) => self.view.show_error(&format!("turn failed: {error}")),
         }
+        if !tool_calls.is_empty() {
+            self.pending_model_calls.extend(tool_calls);
+            self.process_next_model_call();
+        }
         // Grants may have accrued mid-turn (an Ask approval): make
         // them durable before the next keystroke can kill us.
+        self.update_status("journal", "committed");
         self.persist_ui_state();
+    }
+
+    fn process_next_model_call(&mut self) {
+        if self.pending_tool.is_some() {
+            return;
+        }
+        let Some(plan) = self.pending_model_calls.pop_front() else {
+            return;
+        };
+        let detail = String::from_utf8_lossy(&plan.args);
+        let detail = if detail.len() > PERMISSION_DETAIL_MAX {
+            format!("{}…", &detail[..PERMISSION_DETAIL_MAX])
+        } else {
+            detail.into_owned()
+        };
+        let needs_prompt = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask)
+            && !self
+                .agent_loop
+                .session_approvals()
+                .iter()
+                .any(|tool| tool == &plan.name);
+        if needs_prompt {
+            self.pending_tool = Some(PendingTool {
+                name: plan.name,
+                args: plan.args,
+                id: Some(plan.id),
+                model_origin: true,
+            });
+            self.view.show_permission(
+                &self.pending_tool.as_ref().expect("pending tool").name,
+                &detail,
+            );
+            return;
+        }
+        self.update_status("tool", plan.name.as_str());
+        self.dispatch_tool_with_id(&plan.id, &plan.name, &plan.args);
+        self.process_next_model_call();
     }
 
     /// One `!command` escape: runs locally (never the model),
@@ -1934,6 +2115,8 @@ impl ChatSession {
             self.pending_tool = Some(PendingTool {
                 name: name.to_string(),
                 args,
+                id: None,
+                model_origin: false,
             });
             self.view.show_permission(name, &detail);
             return;
@@ -1953,7 +2136,14 @@ impl ChatSession {
                     self.view.clear_permission();
                     self.agent_loop
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
-                    self.dispatch_tool(&pending.name, &pending.args);
+                    if let Some(id) = pending.id.as_deref() {
+                        self.dispatch_tool_with_id(id, &pending.name, &pending.args);
+                    } else {
+                        self.dispatch_tool(&pending.name, &pending.args);
+                    }
+                    if pending.model_origin {
+                        self.process_next_model_call();
+                    }
                 }
             }
             KeyCode::Char('n') => {
@@ -1962,14 +2152,28 @@ impl ChatSession {
                     self.agent_loop.set_approver(Box::new(OneShot {
                         answer: Some(false),
                     }));
-                    self.dispatch_tool(&pending.name, &pending.args);
+                    if let Some(id) = pending.id.as_deref() {
+                        self.dispatch_tool_with_id(id, &pending.name, &pending.args);
+                    } else {
+                        self.dispatch_tool(&pending.name, &pending.args);
+                    }
+                    if pending.model_origin {
+                        self.process_next_model_call();
+                    }
                 }
             }
             KeyCode::Esc => {
+                let was_model = self
+                    .pending_tool
+                    .as_ref()
+                    .is_some_and(|pending| pending.model_origin);
                 self.pending_tool = None;
                 self.view.clear_permission();
                 self.view
                     .push_system("call cancelled: nothing ran, nothing journaled");
+                if was_model {
+                    self.process_next_model_call();
+                }
             }
             _ => {}
         }
@@ -1989,8 +2193,12 @@ impl ChatSession {
     fn dispatch_tool(&mut self, name: &str, args: &[u8]) {
         let call_id = format!("call-{}", self.next_call);
         self.next_call += 1;
+        self.dispatch_tool_with_id(&call_id, name, args);
+    }
+
+    fn dispatch_tool_with_id(&mut self, call_id: &str, name: &str, args: &[u8]) {
         self.queue.borrow_mut().push_back(ProviderEvent::ToolCall {
-            id: call_id,
+            id: call_id.to_string(),
             name: name.to_string(),
             args: args.to_vec(),
         });

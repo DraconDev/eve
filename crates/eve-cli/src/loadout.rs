@@ -6,7 +6,7 @@
 //! and approval catalog.  It deliberately does not introduce a second
 //! manifest or a second protocol.
 
-use super::plugin::{load_default_loadout, resolve_loadout_binary, Loadout, LoadoutMember};
+use super::plugin::{load_default_loadout, resolve_loadout_binary, Loadout};
 use eve_core::ids::PluginId;
 use eve_plugin_api::approval::{ToolCatalog, ToolDescriptor};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
@@ -219,13 +219,7 @@ pub(crate) fn resolve_git_binary() -> Result<PathBuf, String> {
     Err("coding loadout requires an executable git binary on PATH (or EVE_GIT_BINARY)".to_string())
 }
 
-fn resolve_member_binary(member: &LoadoutMember) -> Result<PathBuf, String> {
-    let binary = member.binary.as_deref().ok_or_else(|| {
-        format!(
-            "coding loadout member {:?} is subprocess but names no binary",
-            member.name
-        )
-    })?;
+fn resolve_member_binary(name: &str, binary: &str) -> Result<PathBuf, String> {
     if binary.is_empty()
         || binary.contains('/')
         || binary.contains('\\')
@@ -233,27 +227,23 @@ fn resolve_member_binary(member: &LoadoutMember) -> Result<PathBuf, String> {
         || binary == "."
     {
         return Err(format!(
-            "coding loadout member {:?} binary {binary:?} must be a plain file name",
-            member.name
+            "coding loadout member {name:?} binary {binary:?} must be a plain file name"
         ));
     }
     let path = resolve_loadout_binary(binary).ok_or_else(|| {
         format!(
-            "coding loadout member {:?} binary {binary:?} is missing beside the eve executable",
-            member.name
+            "coding loadout member {name:?} binary {binary:?} is missing beside the eve executable"
         )
     })?;
     if !path.is_absolute() {
         return Err(format!(
-            "coding loadout member {:?} binary {} is not absolute",
-            member.name,
+            "coding loadout member {name:?} binary {} is not absolute",
             path.display()
         ));
     }
     if !is_executable(&path) {
         return Err(format!(
-            "coding loadout member {:?} binary {} is not executable",
-            member.name,
+            "coding loadout member {name:?} binary {} is not executable",
             path.display()
         ));
     }
@@ -448,7 +438,10 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
             missing.join(", ")
         ));
     }
-    let git = resolve_git_binary()?;
+    let needs_git = pending
+        .iter()
+        .any(|member| member.args.iter().any(|arg| arg == "<git-binary>"));
+    let git = needs_git.then(resolve_git_binary).transpose()?;
     let mut planned = Vec::with_capacity(pending.len());
     for member in pending {
         let args = member
@@ -456,24 +449,16 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
             .iter()
             .map(|arg| match arg.as_str() {
                 "<root>" => Ok(root.display().to_string()),
-                "<git-binary>" if member.name == "git" => Ok(git.display().to_string()),
+                "<git-binary>" if member.name == "git" => git
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .ok_or_else(|| {
+                        "coding loadout git placeholder has no resolved binary".to_string()
+                    }),
                 value => Ok(value.to_string()),
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let binary = resolve_member_binary(&LoadoutMember {
-            name: member.name,
-            crate_name: member.manifest.id.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            kind: "subprocess".to_string(),
-            binary: Some(member.binary),
-            args: member.args,
-            methods: member
-                .manifest
-                .contributions
-                .iter()
-                .map(|contribution| contribution.name.clone())
-                .collect(),
-        })?;
+        let binary = resolve_member_binary(&member.name, &member.binary)?;
         let id = member.manifest.id.clone();
         planned.push(PlannedMember {
             id,
@@ -632,7 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_placeholder_is_rejected_without_spawning() {
+    fn unknown_placeholder_is_rejected_before_member_resolution() {
         let loadout = load_default_loadout().expect("manifest parses");
         let root = std::env::current_dir().expect("cwd");
         let mut changed = loadout;
@@ -645,5 +630,29 @@ mod tests {
         }
         let error = preflight(&root, &changed).expect_err("placeholder refuses");
         assert!(error.contains("unknown placeholder"), "{error}");
+    }
+
+    #[test]
+    fn sibling_binary_resolution_rejects_non_plain_names() {
+        let error = resolve_member_binary("fs", "../eve-fs")
+            .expect_err("path syntax is rejected before lookup");
+        assert!(error.contains("plain file name"), "{error}");
+    }
+
+    #[test]
+    fn linked_library_crate_is_validated_without_subprocess_shape() {
+        let loadout = load_default_loadout().expect("manifest parses");
+        let root = std::env::current_dir().expect("cwd");
+        let mut changed = loadout;
+        let core = changed
+            .members
+            .iter_mut()
+            .find(|member| member.name == "core")
+            .expect("core member");
+        assert!(core.binary.is_none());
+        assert!(core.methods.is_empty());
+        core.crate_name = "not-eve-core".to_string();
+        let error = preflight(&root, &changed).expect_err("wrong linked crate refuses");
+        assert!(error.contains("expected \"eve-core\""), "{error}");
     }
 }

@@ -556,7 +556,15 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
             }
             if let JVal::Arr(calls) = delta.get("tool_calls").unwrap_or(&JVal::Null) {
                 for call in calls {
-                    let index = call.get("index").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                    let index = call.get("index").and_then(JVal::as_u64).ok_or_else(|| {
+                        ProviderError::Protocol(
+                            "openai tool-call delta requires a non-negative integer index"
+                                .to_string(),
+                        )
+                    })?;
+                    let index = u32::try_from(index).map_err(|_| {
+                        ProviderError::Protocol("openai tool-call index exceeds u32".to_string())
+                    })?;
                     let id = call.get("id").and_then(|s| s.as_str()).unwrap_or("");
                     let function = call.get("function").unwrap_or(&JVal::Null);
                     let name = function.get("name").and_then(|s| s.as_str()).unwrap_or("");

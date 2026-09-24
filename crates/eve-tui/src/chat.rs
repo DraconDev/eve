@@ -379,6 +379,49 @@ fn styled_rows(
 /// Rows moved per mouse wheel notch.
 pub const WHEEL_ROWS: u16 = 3;
 
+/// Plain state for the persistent Pi-like status line. The view owns
+/// no provider, policy, trust, or terminal I/O; the session fills this
+/// snapshot when those decisions change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusSnapshot {
+    pub loadout: String,
+    pub provider: String,
+    pub model: String,
+    pub trust: String,
+    pub policy: String,
+    pub phase: String,
+    pub status: String,
+    pub hints: String,
+}
+
+impl StatusSnapshot {
+    /// Compact one-line projection used by the renderer and copy text.
+    pub fn line(&self) -> String {
+        let fields = [
+            ("loadout", &self.loadout),
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("trust", &self.trust),
+            ("policy", &self.policy),
+            ("phase", &self.phase),
+            ("status", &self.status),
+        ];
+        let mut line = fields
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !self.hints.is_empty() {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&self.hints);
+        }
+        line
+    }
+}
+
 /// One pending tool-approval question. The driver serializes
 /// approvals, so the view holds at most one: a second prompt
 /// replaces the first rather than stacking modals.
@@ -409,6 +452,8 @@ pub struct ChatView {
     tools: Vec<ToolRow>,
     banner: Option<Banner>,
     permission: Option<PermissionPrompt>,
+    /// Persistent session status, rendered above the prompt when set.
+    status: Option<StatusSnapshot>,
     input: String,
     /// Cursor as a char index into `input`, never a byte index.
     cursor: usize,
@@ -454,6 +499,16 @@ impl ChatView {
         self.tools.clear();
         self.banner = None;
         self.stick_to_bottom();
+    }
+
+    /// Replace the persistent status snapshot. Status is deliberately
+    /// plain data so headless and TUI callers cannot diverge.
+    pub fn set_status(&mut self, status: StatusSnapshot) {
+        self.status = Some(status);
+    }
+
+    pub fn status(&self) -> Option<&StatusSnapshot> {
+        self.status.as_ref()
     }
 
     /// Revert the view to before the last user line (`/undo`):
@@ -573,6 +628,11 @@ impl ChatView {
         for line in &self.lines {
             out.push_str(line.role.tag());
             out.push_str(&line.text);
+            out.push('\n');
+        }
+        if let Some(status) = &self.status {
+            out.push_str("status: ");
+            out.push_str(&status.line());
             out.push('\n');
         }
         if !self.tools.is_empty() {
@@ -956,6 +1016,7 @@ impl ChatView {
         } else {
             (self.tools.len() as u16 + 2).min(6)
         };
+        let status_h = u16::from(self.status.is_some());
         let banner_h = u16::from(self.banner.is_some());
         // The permission ask wraps to at most two rows, never more:
         // a bounded prompt, not a growing transcript of asks.
@@ -969,6 +1030,8 @@ impl ChatView {
         // Carve from the bottom so the input box survives shrinkage.
         // Priority: input > permission > banner > tools > transcript.
         let rest = area.height.saturating_sub(input_h);
+        let status_take = status_h.min(rest);
+        let rest = rest.saturating_sub(status_take);
         let permission_take = permission_h.min(rest);
         let rest = rest.saturating_sub(permission_take);
         let banner_take = banner_h.min(rest);
@@ -978,6 +1041,8 @@ impl ChatView {
 
         let mut y = area.height.saturating_sub(input_h);
         let input_area = Rect::new(area.x, y, area.width, input_h);
+        y = y.saturating_sub(status_take);
+        let status_area = Rect::new(area.x, y, area.width, status_take);
         y = y.saturating_sub(permission_take);
         let permission_area = Rect::new(area.x, y, area.width, permission_take);
         y = y.saturating_sub(banner_take);
@@ -1061,6 +1126,15 @@ impl ChatView {
         if banner_take > 0 {
             if let Some(banner) = &self.banner {
                 frame.render_widget(Paragraph::new(banner.line()), banner_area);
+            }
+        }
+
+        if status_take > 0 {
+            if let Some(status) = &self.status {
+                frame.render_widget(
+                    Paragraph::new(status.line()).style(Style::default().fg(Color::DarkGray)),
+                    status_area,
+                );
             }
         }
 

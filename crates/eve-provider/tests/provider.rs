@@ -229,6 +229,30 @@ fn streams_tool_call_deltas_over_chunked_framing() {
 }
 
 #[test]
+fn tool_call_delta_without_index_is_a_protocol_error() {
+    let body = [
+        sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"fs_read","arguments":"{}"}}]}}]}"#,
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let mock = serve(move |_, stream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+    });
+    let adapter = adapter(&mock);
+    let (_, outcome) = collect(&adapter, &request(), &CancelFlag::new());
+    assert!(
+        matches!(outcome, Err(ProviderError::Protocol(ref detail)) if detail.contains("requires"))
+    );
+}
+
+#[test]
 fn cancel_mid_stream_reports_cancelled_with_one_chunk() {
     let mock = serve(move |_, stream| {
         stream

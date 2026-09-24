@@ -2,7 +2,7 @@
 //! `TestBackend` at several areas. No TTY, no sleeps, no wall clock.
 
 use eve_frontend::FrontendEvent;
-use eve_tui::chat::{cursor_xy, ChatView, Role, ToolStatus};
+use eve_tui::chat::{cursor_xy, ChatView, Role, StatusSnapshot, ToolStatus};
 use eve_tui::term::TerminalGuard;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Position;
@@ -79,6 +79,35 @@ fn empty_transcript_still_shows_input_chrome() {
     assert_eq!(rows[7], "┌prompt────────────────┐");
     assert_eq!(rows[8], "│                      │");
     assert_eq!(rows[9], "└──────────────────────┘");
+}
+
+#[test]
+fn status_snapshot_renders_compact_session_state() {
+    let mut view = ChatView::new();
+    view.set_status(StatusSnapshot {
+        loadout: "coding".to_string(),
+        provider: "openai".to_string(),
+        model: "gpt-test".to_string(),
+        trust: "undecided".to_string(),
+        policy: "allow+destructive-ask".to_string(),
+        phase: "idle".to_string(),
+        status: "ready".to_string(),
+        hints: "/ for commands".to_string(),
+    });
+    let terminal = draw(&view, 220, 10);
+    let rows = all_text(&terminal);
+    assert!(rows.iter().any(|row| row.contains("loadout=coding")));
+    assert!(rows.iter().any(|row| row.contains("provider=openai")));
+    assert!(rows.iter().any(|row| row.contains("model=gpt-test")));
+    assert!(rows.iter().any(|row| row.contains("trust=undecided")));
+    assert!(rows
+        .iter()
+        .any(|row| row.contains("policy=allow+destructive-ask")));
+    assert!(rows.iter().any(|row| row.contains("phase=idle")));
+    assert!(rows.iter().any(|row| row.contains("status=ready")));
+    assert!(rows.iter().any(|row| row.contains("/ for commands")));
+    let copy = view.copy_text();
+    assert!(copy.contains("status: loadout=coding"));
 }
 
 #[test]

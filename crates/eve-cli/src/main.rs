@@ -1475,42 +1475,72 @@ fn replay(dir: &Path, session: &str) {
 /// `EVE_PROVIDER_<NAME>_BASE_URL`) needs no file at all);
 /// otherwise the echo fallback stays (none: configure first;
 /// many: pick one mid-session with /model).
-fn discover_live() -> Option<session::LiveProvider> {
-    let path = eve_config::credentials::default_path().ok()?;
-    let entries = eve_config::credentials::load_file(&path).ok()?;
+fn discover_live() -> Result<Option<session::LiveProvider>, String> {
+    let path = eve_config::credentials::default_path()
+        .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+    let entries = eve_config::credentials::load_file(&path)
+        .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
     let mut names = eve_config::credentials::list_providers(&entries);
     names.extend(eve_config::credentials::env_providers());
     names.sort();
     names.dedup();
-    let mut ready = names
-        .into_iter()
-        .filter_map(|name| {
-            // Expired OAuth grants refresh here (one attempt,
-            // written back), so a rebooted session resumes live
-            // instead of silently dropping to echo.
-            let creds = resolve_live(&path, &entries, &name).ok()?;
-            let url = if creds.base_url.trim().is_empty() {
-                eve_provider::default_base_url(&name)?
-            } else {
-                creds.base_url.trim()
-            };
-            let adapter = eve_provider::OpenAiAdapter::with_shape(
-                &eve_provider::ProviderConfig::new(url, &creds.api_key, "chat"),
-                eve_provider::shape_for_provider(&name),
-            )
-            .ok()?;
-            let model = session::read_catalog(&name).into_iter().next()?;
-            Some(session::LiveProvider {
-                name,
-                model,
-                adapter,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut ready = Vec::new();
+    let mut failures = Vec::new();
+    for name in names {
+        // Expired OAuth grants refresh here (one attempt, written
+        // back), so a rebooted session resumes live instead of silently
+        // dropping to echo.
+        let creds = match resolve_live(&path, &entries, &name) {
+            Ok(creds) => creds,
+            Err(error) => {
+                failures.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        let url = if creds.base_url.trim().is_empty() {
+            match eve_provider::default_base_url(&name) {
+                Some(url) => url,
+                None => {
+                    failures.push(format!("{name}: no base URL configured"));
+                    continue;
+                }
+            }
+        } else {
+            creds.base_url.trim()
+        };
+        let adapter = match eve_provider::OpenAiAdapter::with_shape(
+            &eve_provider::ProviderConfig::new(url, &creds.api_key, "chat"),
+            eve_provider::shape_for_provider(&name),
+        ) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                failures.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        let Some(model) = session::read_catalog(&name).into_iter().next() else {
+            failures.push(format!(
+                "{name}: credentials selected but no cached model; run `eve models {name}`"
+            ));
+            continue;
+        };
+        ready.push(session::LiveProvider {
+            name,
+            model,
+            adapter,
+        });
+    }
     if ready.len() == 1 {
-        ready.pop()
+        Ok(ready.pop())
+    } else if ready.is_empty() && !failures.is_empty() {
+        Err(format!(
+            "live provider selected but unavailable: {}",
+            failures.join("; ")
+        ))
     } else {
-        None
+        // No provider selected, several providers are ready, or no
+        // credentials exist: echo is an intentional local mode.
+        Ok(None)
     }
 }
 
@@ -1523,7 +1553,11 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let mut chat = session::ChatSession::open(root, discover_live()).unwrap_or_else(|error| {
+    let live = discover_live().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
@@ -1560,7 +1594,10 @@ fn run_chat(root: &Path) {
     // Live provider when exactly one stored provider has a base URL;
     // otherwise the echo fallback stays (none: `eve login` first;
     // many: mid-session switching lands with EVE-60).
-    let live: Option<session::LiveProvider> = discover_live();
+    let live = discover_live().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
     let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
