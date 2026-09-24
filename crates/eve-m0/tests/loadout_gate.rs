@@ -367,7 +367,7 @@ impl Disposable for NullHandle {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ScriptedProvider {
     events: VecDeque<ProviderEvent>,
 }
@@ -427,11 +427,11 @@ fn open_loadout_loop_settled(
             session.clone(),
             supervisor,
             plugin,
-            provider,
+            provider.clone(),
         ) {
             Ok(loop_) => return loop_,
             Err(error)
-                if error.contains("Held")
+                if error.to_string().contains("Held")
                     && start.elapsed() < Duration::from_secs(5) =>
             {
                 std::thread::sleep(Duration::from_millis(2));
@@ -472,7 +472,7 @@ fn open_loadout_loop(
     supervisor: Supervisor,
     plugin: eve_core::ids::PluginId,
     provider: ScriptedProvider,
-) -> AgentLoop<ScriptedProvider, FsExecutor> {
+) -> Result<AgentLoop<ScriptedProvider, FsExecutor>, eve_core::writer::WriterError> {
     let plugin_id = eve_core::ids::PluginId::new("p-fs").expect("static id");
     assert_eq!(plugin, plugin_id, "executor serves the staged plugin");
     let mut registry = Registry::new();
@@ -502,7 +502,7 @@ fn open_loadout_loop(
     };
     let catalog = ToolCatalog::build(&registry, vec![descriptor]).expect("catalog builds");
     std::fs::create_dir_all(set_dir).expect("session dir exists");
-    AgentLoop::open(
+    Ok(AgentLoop::open(
         set_dir,
         session,
         BranchId::new("b").expect("static branch"),
@@ -513,8 +513,7 @@ fn open_loadout_loop(
         loop_config(),
         FsExecutor { supervisor, plugin },
         provider,
-    )
-    .expect("loop opens")
+    )?)
 }
 
 fn spawn_fs(root: &Path) -> (Supervisor, eve_core::ids::PluginId) {
@@ -581,7 +580,8 @@ fn loadout_clean_profile_coding_session_and_resume() {
     };
 
     let (supervisor, plugin) = spawn_fs(&root);
-    let mut loopy = open_loadout_loop(&set_dir, session.clone(), supervisor, plugin, script());
+    let mut loopy = open_loadout_loop(&set_dir, session.clone(), supervisor, plugin, script())
+        .expect("loop opens");
     let report = loopy.run(0).expect("run completes");
     assert_eq!(report.outcome, Some(RunOutcome::Completed));
     assert_eq!(report.turns_completed, 1);
