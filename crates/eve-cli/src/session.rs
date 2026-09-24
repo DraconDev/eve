@@ -5706,10 +5706,12 @@ mod tests {
     #[test]
     fn exec_turn_rejects_a_failed_call_before_a_later_success() {
         let dir = scratch();
-        let missing = dir.join("missing.txt");
-        let present = dir.join("present.txt");
+        let project = scratch();
+        let missing = project.join("missing.txt");
+        let present = project.join("present.txt");
         std::fs::write(&present, "before").expect("fixture");
         let mut session = session(&dir, None);
+        session.project_dir = project;
         session.agent_loop.set_approval_default(PolicyRule::Allow);
         session
             .agent_loop
