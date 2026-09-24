@@ -1519,13 +1519,8 @@ impl ChatSession {
         if self.pending_tool.is_some() {
             return Err("approval required: exec runs headless (use /policy allow or --sandbox read-only scoping)".to_string());
         }
-        if self.calls.borrow().len() > calls_before
-            && self
-                .calls
-                .borrow()
-                .last()
-                .is_some_and(|(_, success)| !success)
-        {
+        let submitted_calls = &self.calls.borrow()[calls_before..];
+        if submitted_calls.iter().any(|(_, success)| !success) {
             return Err("tool execution failed or was refused".to_string());
         }
         if let Some(banner) = self.view.banner() {
@@ -5694,10 +5689,51 @@ mod tests {
             .lines()
             .iter()
             .any(|line| line.role == Role::Assistant && line.text.contains("after")));
+        let approval_count = session.agent_loop.approval_log().len();
         session.agent_loop.cancel();
-        session.dispatch_tool_with_id("cancelled-call", EDIT_TOOL, &first_args);
-        assert!(banner_text(&session).contains("no approval record"));
+        assert!(!session.dispatch_tool_with_id("cancelled-call", EDIT_TOOL, &first_args));
+        assert_eq!(
+            session.agent_loop.approval_log().len(),
+            approval_count,
+            "a pre-admission cancellation must not append an approval record"
+        );
+        let banner = banner_text(&session);
+        assert!(banner.contains("tool turn did not complete"), "{banner}");
+        assert!(banner.contains("Cancelled"), "{banner}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    }
+
+    #[test]
+    fn exec_turn_rejects_a_failed_call_before_a_later_success() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        session.queue.borrow_mut().extend([
+            ProviderEvent::ToolCall {
+                id: "failed-call".to_string(),
+                name: SHELL_TOOL.to_string(),
+                args: encode_command("false"),
+            },
+            ProviderEvent::ToolCall {
+                id: "successful-call".to_string(),
+                name: SHELL_TOOL.to_string(),
+                args: encode_command("printf later-success"),
+            },
+        ]);
+        assert_eq!(
+            session.exec_turn("headless"),
+            Err("tool execution failed or was refused".to_string())
+        );
+        assert_eq!(
+            *session.calls.borrow(),
+            vec![
+                (SHELL_TOOL.to_string(), false),
+                (SHELL_TOOL.to_string(), true)
+            ]
+        );
     }
 
     /// `/policy` reports the rule; garbage is refused loudly.
