@@ -45,7 +45,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         r#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
     )
     .expect("write model catalog");
-    fs::write(&config, "[policy]\ndestructive_ask = false\n").expect("write config");
+    fs::write(&config, "policy.destructive_ask = false\n").expect("write config");
 
     let edit_path = project.join("note.txt");
     let edit_path_json = json_string(&edit_path.to_string_lossy());
@@ -134,7 +134,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[1]
     );
 
-    let journal = fs::read_to_string(session_root.join("segments/00000000.journal"))
+    let journal = fs::read_to_string(session_root.join("segments/seg-000001.evej"))
         .expect("read coding journal");
     assert!(journal.contains("call-admitted"), "journal: {journal}");
     assert!(journal.contains("call-settled"), "journal: {journal}");
