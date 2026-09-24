@@ -231,6 +231,16 @@ fn derive_cargo_manifest(project_dir: &Path) -> Result<PathBuf, InstallError> {
     if binary.is_some() && files.iter().any(|file: &ManifestFile| file.path == entry) {
         return Err(bad("cargo entry must be built, not listed"));
     }
+    // A generated cargo manifest does not invent ABI metadata. If an
+    // operator-maintained manifest already carried a validated block,
+    // preserve it across a metadata-driven regeneration; the host
+    // still treats the block as untrusted input and reparses it on
+    // every install. This keeps package/approval commits lossless
+    // without making Cargo.toml a second ABI schema.
+    let abi = fs::read(&manifest_path)
+        .ok()
+        .and_then(|bytes| parse_manifest_bytes(&bytes).ok())
+        .and_then(|manifest| manifest.abi);
     let manifest = Manifest {
         name: name.clone(),
         version,
@@ -238,7 +248,7 @@ fn derive_cargo_manifest(project_dir: &Path) -> Result<PathBuf, InstallError> {
         files,
         build: None,
         cargo_binary: binary,
-        abi: None,
+        abi,
     };
     let rendered = render_manifest(&manifest);
     let destination = project_dir.join(MANIFEST_NAME);
@@ -257,6 +267,8 @@ pub struct BundleSpec {
     pub entry: String,
     pub files: Vec<ManifestFile>,
     pub cargo_binary: Option<String>,
+    /// Static ABI-v0 metadata, preserved for packagers and hosts.
+    pub abi: Option<super::AbiDescriptor>,
     pub project_dir: PathBuf,
 }
 
@@ -273,6 +285,7 @@ pub fn read_bundle_spec(project_dir: &Path) -> Result<BundleSpec, InstallError> 
         entry: manifest.entry,
         files: manifest.files,
         cargo_binary: manifest.cargo_binary,
+        abi: manifest.abi,
         project_dir: project_dir.to_path_buf(),
     })
 }
