@@ -5,6 +5,7 @@ mod plugin;
 mod session;
 mod turn;
 
+use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
 use std::path::Path;
 
 fn usage() -> ! {
@@ -45,154 +46,187 @@ fn usage() -> ! {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let first = args.next();
-    // Version probe for packaged-artifact smoke tests (EVE-43).
-    if matches!(first.as_deref(), Some("--version") | Some("-V")) {
-        println!("eve {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    // Bare `eve` (or `eve chat`) opens the interactive TUI; `cargo r` is the shortcut.
-    if first.is_none() {
-        run_chat(Path::new(".eve-chat"));
-        return;
-    }
-    if matches!(first.as_deref(), Some("chat")) {
-        let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
-        if args.next().is_some() {
-            usage();
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let registry = CommandRegistry::builtins().unwrap_or_else(|error| {
+        eprintln!("command registry failed: {error}");
+        std::process::exit(2);
+    });
+    let invocation = match registry.resolve_argv(&argv) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
         }
-        run_chat(Path::new(&dir));
-        return;
-    }
-    if matches!(first.as_deref(), Some("exec")) {
-        // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
-        // crossing `--` keeps prompts starting with `--` intact.
-        let rest: Vec<String> = args.collect();
-        let mut root = ".eve-chat".to_string();
-        let mut level = session::SandboxLevel::Off;
-        let mut words: Vec<String> = Vec::new();
-        let mut index = 0;
-        let mut flags_done = false;
-        while index < rest.len() {
-            let arg = &rest[index];
-            if !flags_done && arg == "--sandbox" {
-                index += 1;
-                let Some(name) = rest.get(index) else {
-                    usage();
-                };
-                level = session::Sandbox::parse(name).unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    std::process::exit(2);
-                });
-            } else if !flags_done && arg == "--" {
-                flags_done = true;
-            } else if !flags_done && arg.starts_with("--") {
+    };
+    let mut args = invocation.args.into_iter();
+    match invocation.id {
+        CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
+        CommandId::Help => print!("{}", registry.help()),
+        CommandId::Chat => {
+            let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
+            if args.next().is_some() {
                 usage();
-            } else if words.is_empty() && index == 0 && !arg.starts_with('-') {
-                // A leading non-flag token is the session root when
-                // more tokens follow; a lone token is the prompt.
-                if rest.len() > 1 {
-                    root = arg.clone();
+            }
+            run_chat(Path::new(&dir));
+        }
+        CommandId::Exec => {
+            // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
+            // crossing `--` keeps prompts starting with `--` intact.
+            let rest: Vec<String> = args.collect();
+            let mut root = ".eve-chat".to_string();
+            let mut level = session::SandboxLevel::Off;
+            let mut words: Vec<String> = Vec::new();
+            let mut index = 0;
+            let mut flags_done = false;
+            while index < rest.len() {
+                let arg = &rest[index];
+                if !flags_done && arg == "--sandbox" {
+                    index += 1;
+                    let Some(name) = rest.get(index) else {
+                        usage();
+                    };
+                    level = session::Sandbox::parse(name).unwrap_or_else(|error| {
+                        eprintln!("{error}");
+                        std::process::exit(2);
+                    });
+                } else if !flags_done && arg == "--" {
+                    flags_done = true;
+                } else if !flags_done && arg.starts_with("--") {
+                    usage();
+                } else if words.is_empty() && index == 0 && !arg.starts_with('-') {
+                    if rest.len() > 1 {
+                        root = arg.clone();
+                    } else {
+                        words.push(arg.clone());
+                    }
                 } else {
                     words.push(arg.clone());
                 }
-            } else {
-                words.push(arg.clone());
+                index += 1;
             }
-            index += 1;
+            if words.is_empty() {
+                usage();
+            }
+            run_exec(Path::new(&root), level, &words.join(" "));
         }
-        if words.is_empty() {
-            usage();
+        CommandId::Login => {
+            let rest: Vec<String> = args.collect();
+            if rest.iter().any(|arg| arg == "--oauth") {
+                run_oauth_login(&rest);
+                return;
+            }
+            let mut items = rest.into_iter();
+            let (provider, base_url, extra) = (items.next(), items.next(), items.next());
+            let (Some(provider), extra) = (provider, extra) else {
+                usage();
+            };
+            if extra.is_some() {
+                usage();
+            }
+            run_login(&provider, base_url.as_deref());
         }
-        run_exec(Path::new(&root), level, &words.join(" "));
-        return;
-    }
-    if matches!(first.as_deref(), Some("login")) {
-        let rest: Vec<String> = args.collect();
-        if rest.iter().any(|arg| arg == "--oauth") {
-            run_oauth_login(&rest);
-            return;
+        CommandId::Auth => {
+            let rest: Vec<String> = args.collect();
+            match rest
+                .iter()
+                .map(|arg| arg.as_str())
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["check"] => run_auth_check(None),
+                ["check", provider] => run_auth_check(Some(provider)),
+                _ => usage(),
+            }
         }
-        let mut items = rest.into_iter();
-        let (provider, base_url, extra) = (items.next(), items.next(), items.next());
-        let (Some(provider), extra) = (provider, extra) else {
-            usage();
-        };
-        if extra.is_some() {
-            usage();
+        CommandId::Logout => {
+            let (provider, extra) = (args.next(), args.next());
+            let Some(provider) = provider else {
+                usage();
+            };
+            if extra.is_some() {
+                usage();
+            }
+            run_logout(&provider);
         }
-        run_login(&provider, base_url.as_deref());
-        return;
-    }
-    if matches!(first.as_deref(), Some("auth")) {
-        let rest: Vec<String> = args.collect();
-        match rest
-            .iter()
-            .map(|arg| arg.as_str())
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            ["check"] => run_auth_check(None),
-            ["check", provider] => run_auth_check(Some(provider)),
-            _ => usage(),
+        CommandId::Usage => {
+            let (dir, extra) = (args.next(), args.next());
+            if extra.is_some() {
+                usage();
+            }
+            run_usage(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
         }
-        return;
-    }
-    if matches!(first.as_deref(), Some("logout")) {
-        let (provider, extra) = (args.next(), args.next());
-        let Some(provider) = provider else {
-            usage();
-        };
-        if extra.is_some() {
-            usage();
+        CommandId::Models => {
+            let rest: Vec<String> = args.collect();
+            let (provider, force_refresh) = match rest
+                .iter()
+                .map(|arg| arg.as_str())
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [provider] => (*provider, false),
+                [provider, "--refresh"] => (*provider, true),
+                _ => usage(),
+            };
+            run_models(provider, force_refresh);
         }
-        run_logout(&provider);
-        return;
-    }
-    if matches!(first.as_deref(), Some("usage")) {
-        let (dir, extra) = (args.next(), args.next());
-        if extra.is_some() {
-            usage();
-        }
-        run_usage(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
-        return;
-    }
-    if matches!(first.as_deref(), Some("models")) {
-        let rest: Vec<String> = args.collect();
-        let (provider, force_refresh) = match rest
-            .iter()
-            .map(|arg| arg.as_str())
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            [provider] => (*provider, false),
-            [provider, "--refresh"] => (*provider, true),
-            _ => usage(),
-        };
-        run_models(provider, force_refresh);
-        return;
-    }
-    if matches!(first.as_deref(), Some("skills")) {
-        run_skills(args);
-    }
-    if matches!(first.as_deref(), Some("plugin")) {
-        run_plugin(args);
-    }
-    match (first.as_deref(), args.next(), args.next(), args.next()) {
-        (Some("replay"), Some(dir), Some(session), None) => {
+        CommandId::Skills => run_skills(args),
+        CommandId::Plugin => run_plugin(args),
+        CommandId::Replay => {
+            let (dir, session, extra) = (args.next(), args.next(), args.next());
+            let (Some(dir), Some(session), None) = (dir, session, extra) else {
+                usage();
+            };
             replay(Path::new(&dir), &session);
         }
-        (Some("run"), Some(flag), Some(dir), session) if flag == "--headless" => {
+        CommandId::Run => {
+            let (flag, dir, session, extra) =
+                (args.next(), args.next(), args.next(), args.next());
+            let (Some("--headless"), Some(dir), session, None) = (flag.as_deref(), dir, session, extra)
+            else {
+                usage();
+            };
             run_headless(Path::new(&dir), session.as_deref(), false);
         }
-        (Some("list"), Some(dir), None, None) => {
+        CommandId::List => {
+            let (dir, extra) = (args.next(), args.next());
+            let (Some(dir), None) = (dir, extra) else {
+                usage();
+            };
             list(Path::new(&dir));
         }
-        (Some("resume"), Some(flag), Some(dir), Some(session)) if flag == "--headless" => {
+        CommandId::Resume => {
+            let (flag, dir, session, extra) =
+                (args.next(), args.next(), args.next(), args.next());
+            let (Some("--headless"), Some(dir), Some(session), None) =
+                (flag.as_deref(), dir, session, extra)
+            else {
+                usage();
+            };
             run_headless(Path::new(&dir), Some(&session), true);
         }
-        _ => usage(),
+        CommandId::Model
+        | CommandId::Docs
+        | CommandId::Policy
+        | CommandId::Trust
+        | CommandId::Edit
+        | CommandId::Checkpoint
+        | CommandId::Restore
+        | CommandId::Compact
+        | CommandId::Diff
+        | CommandId::Undo
+        | CommandId::Loadout
+        | CommandId::Tools
+        | CommandId::Status => {
+            eprintln!(
+                "{}",
+                CommandError::Unavailable {
+                    id: invocation.id,
+                    source: InvocationSource::Argv,
+                    guidance: "use it from an interactive session",
+                }
+            );
+            std::process::exit(2);
+        }
     }
 }
 

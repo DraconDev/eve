@@ -21,6 +21,10 @@ eve-tui = { path = "../eve-tui" }
 eve-frontend = { path = "../eve-frontend" }
 eve-loop = { path = "../eve-loop" }
 eve-skills = { path = "../eve-skills" }
+eve-supervise = { path = "../eve-supervise" }
+eve-fs = { path = "../eve-fs" }
+eve-bash = { path = "../eve-bash" }
+eve-git = { path = "../eve-git" }
 
 [lints]
 workspace = true
