@@ -1191,7 +1191,12 @@ impl ChatSession {
                 Ok(stats) => {
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
                     session.model_call_ids = stats.call_ids;
-                    session.model_call_ids_complete = true;
+                    session.model_call_ids_complete = !stats.incomplete;
+                    if stats.incomplete {
+                        session.view.push_system(
+                            "journal replay included a recovered torn tail; model tool calls remain paused until the journal is repaired",
+                        );
+                    }
                     if stats.users + stats.turns + stats.summaries > 0 {
                         session.view.push_system(&format!(
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
@@ -2901,7 +2906,7 @@ impl ChatSession {
             Ok(stats) => {
                 self.next_call = self.next_call.max(stats.max_call_seq.saturating_add(1));
                 self.model_call_ids = stats.call_ids;
-                self.model_call_ids_complete = true;
+                self.model_call_ids_complete = !stats.incomplete;
                 self.view.push_system(&format!(
                     "resumed {} user line(s), {} assistant turn(s), {} summar(ies), {} tool call(s) settled, {} never settled from journal",
                     stats.users,
@@ -2910,6 +2915,11 @@ impl ChatSession {
                     stats.settled_done + stats.settled_failed,
                     stats.admitted_failed
                 ));
+                if stats.incomplete {
+                    self.view.push_system(
+                        "resume replay included a recovered torn tail; model tool calls remain paused until the journal is repaired",
+                    );
+                }
             }
             Err(error) => {
                 self.model_call_ids_complete = false;
@@ -3009,6 +3019,10 @@ struct RebuildStats {
     max_call_seq: u64,
     /// Every durable call id, including provider-originated ids.
     call_ids: BTreeSet<String>,
+    /// Whether replay saw a recovered torn tail. A repair can leave a
+    /// valid prefix while still hiding an unknown call-id frame, so the
+    /// provider-call namespace must remain fail-closed.
+    incomplete: bool,
 }
 
 fn call_seq(name: &str) -> Option<u64> {
@@ -3035,13 +3049,17 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
         admitted_failed: 0,
         max_call_seq: 0,
         call_ids: BTreeSet::new(),
+        incomplete: false,
     };
     let mut admitted: HashSet<String> = HashSet::new();
     let mut settled: HashSet<String> = HashSet::new();
     let session = eve_core::SessionId::new("chat").expect("static session id");
     eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
         let eve_core::journal::ReplayItem::Record(record) = item else {
-            view.push_system("recovered history gap");
+            stats.incomplete = true;
+            view.push_system(
+                "recovered torn journal tail; the dropped frame is not projected",
+            );
             return true;
         };
         let event = record.event();
@@ -5360,6 +5378,38 @@ mod tests {
         };
         assert!(error.contains("already used"), "{error}");
         assert!(session.queue.borrow().is_empty());
+    }
+
+    #[test]
+    fn incomplete_replay_pauses_model_ids_until_repaired_resume() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let extra = dir.join("segments/seg-000002.evej");
+        std::fs::write(&extra, b"not a journal frame").expect("corrupt fixture");
+        let plan = crate::turn::ToolCallPlan {
+            id: "provider-after-replay".to_string(),
+            name: "fs/read".to_string(),
+            args: b"{}".to_vec(),
+        };
+        session.cmd_resume();
+        assert!(
+            !session.model_call_ids_complete,
+            "a failed replay must not make the ID namespace look fresh"
+        );
+        let error = match session.register_model_call_ids(std::slice::from_ref(&plan)) {
+            Ok(()) => panic!("model calls must pause after failed replay"),
+            Err(error) => error,
+        };
+        assert!(error.contains("paused"), "{error}");
+        std::fs::remove_file(&extra).expect("repair replay fixture");
+        session.cmd_resume();
+        assert!(
+            session.model_call_ids_complete,
+            "a successful repair replay must restore model-call admission"
+        );
+        session
+            .register_model_call_ids(std::slice::from_ref(&plan))
+            .expect("model call admitted after repaired replay");
     }
 
     /// A model-originated Ask is handled by the same explicit modal as
