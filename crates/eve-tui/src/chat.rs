@@ -541,7 +541,6 @@ impl CommandPalette {
     pub fn filtered(&self) -> Vec<&PaletteCommand> {
         let needle = self
             .query
-            .trim_start()
             .split_whitespace()
             .next()
             .unwrap_or_default()
