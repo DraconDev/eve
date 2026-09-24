@@ -470,6 +470,7 @@ fn spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn builtins_are_unique_and_cover_each_surface() {
