@@ -5136,9 +5136,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
         let log = session.agent_loop.approval_log();
         assert_eq!(log.len(), 2, "one approval row per plan: {log:?}");
-        let journal = String::from_utf8_lossy(
-            &std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads"),
-        );
+        let journal_bytes =
+            std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads");
+        let journal = String::from_utf8_lossy(&journal_bytes);
         let first_at = journal.find("provider-call-a").expect("first id journaled");
         let second_at = journal
             .find("provider-call-b")
@@ -5172,9 +5172,9 @@ mod tests {
         assert!(session.view.lines().iter().any(|line| {
             line.role == Role::System && line.text.contains("[approval tool/shell")
         }));
-        let journal = String::from_utf8_lossy(
-            &std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads"),
-        );
+        let journal_bytes =
+            std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads");
+        let journal = String::from_utf8_lossy(&journal_bytes);
         assert!(journal.contains("provider-ask-1"), "{journal}");
     }
 

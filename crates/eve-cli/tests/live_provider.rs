@@ -8,7 +8,7 @@
 //! EVE_LIVE_TEST_BASE_URL=https://.../v1/ \
 //! EVE_LIVE_TEST_MODEL=... \
 //! EVE_LIVE_TEST_API_KEY=... \
-//! cargo test -p eve-cli --test live_provider_smoke --locked --offline -- --ignored
+//! cargo test -p eve-cli --test live_provider --locked --offline -- --ignored
 //! ```
 //!
 //! Missing opt-in/configuration is an explicit skip; a selected but
@@ -53,7 +53,7 @@ fn one_live_openai_compatible_request() {
             }
         })
         .expect("one selected live request succeeds");
-    assert_eq!(requests > 0, true, "live provider returned no chunks");
+    assert!(requests > 0, "live provider returned no chunks");
     assert_eq!(finish, eve_provider::FinishReason::Stop);
     assert!(!text.trim().is_empty(), "live provider returned no text");
 }
