@@ -90,6 +90,31 @@ fn open_filter_select_and_dispatch_are_deterministic() {
 }
 
 #[test]
+fn typed_arguments_survive_and_unknown_text_reaches_the_host_resolver() {
+    let mut palette = CommandPalette::new(commands());
+    palette.open();
+    for c in "model gpt-test".chars() {
+        palette.handle_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(palette.filtered().len(), 1);
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Enter)),
+        PaletteAction::Dispatch("/model gpt-test".to_string())
+    );
+
+    palette.open();
+    for c in "no-such-command".chars() {
+        palette.handle_key(key(KeyCode::Char(c)));
+    }
+    assert!(palette.filtered().is_empty());
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Enter)),
+        PaletteAction::Dispatch("/no-such-command".to_string())
+    );
+    assert!(!palette.is_open());
+}
+
+#[test]
 fn arrows_wrap_empty_query_is_safe_and_escape_never_dispatches() {
     let mut palette = CommandPalette::new(commands());
     palette.open();

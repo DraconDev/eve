@@ -102,7 +102,7 @@ fn fields(name: &str, value: Option<&JVal>, key: &str) -> Result<Vec<ParamField>
     for item in items {
         let field_name = string(name, item, "name")?.to_string();
         if field_name.is_empty() || field_name.len() > 128 {
-            return Err(bad(name, format!("ABI parameter name is too long")));
+            return Err(bad(name, "ABI parameter name is too long"));
         }
         PluginId::new(&field_name).map_err(|error| {
             bad(

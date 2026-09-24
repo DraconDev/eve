@@ -494,7 +494,9 @@ pub enum PaletteAction {
     Ignored,
     /// Close without dispatching anything.
     Close,
-    /// Dispatch this canonical slash line through the host session.
+    /// Dispatch this resolved slash line through the host session.
+    /// It is canonical for a palette choice, or preserves a typed
+    /// command tail when the selected row matches the typed name.
     Dispatch(String),
 }
 
@@ -535,7 +537,13 @@ impl CommandPalette {
     }
 
     pub fn filtered(&self) -> Vec<&PaletteCommand> {
-        let needle = self.query.to_ascii_lowercase();
+        let needle = self
+            .query
+            .trim_start()
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         self.commands
             .iter()
             .filter(|command| {
@@ -610,13 +618,26 @@ impl CommandPalette {
                 self.close();
                 PaletteAction::Close
             }
-            KeyCode::Enter => match self.selected().cloned() {
-                Some(command) => {
-                    self.close();
-                    PaletteAction::Dispatch(format!("/{}", command.name))
-                }
-                None => PaletteAction::Updated,
-            },
+            KeyCode::Enter => {
+                let typed = self.query.trim().to_string();
+                let action = match self.selected().cloned() {
+                    Some(command) => {
+                        let typed_name = typed
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default();
+                        if typed_name == command.name {
+                            PaletteAction::Dispatch(format!("/{typed}"))
+                        } else {
+                            PaletteAction::Dispatch(format!("/{}", command.name))
+                        }
+                    }
+                    None if typed.is_empty() => PaletteAction::Updated,
+                    None => PaletteAction::Dispatch(format!("/{typed}")),
+                };
+                self.close();
+                action
+            }
             KeyCode::Up => {
                 self.move_selection(-1);
                 PaletteAction::Updated
