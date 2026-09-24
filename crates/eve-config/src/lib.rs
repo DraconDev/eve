@@ -272,6 +272,17 @@ pub fn parse_layer(text: &str, path: &Path) -> Result<Vec<Entry>, ConfigError> {
 
 /// Merged multi-layer configuration. Per-key merge: a higher layer
 /// replaces the whole value; layers never delete keys.
+/// User-layer-only plugin settings. This deliberately does not call
+/// [`Config::resolve`], so a missing provider model or credential
+/// cannot prevent an inert local-plugin discovery/status command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSettings {
+    /// Absolute install-store directory from the user layer, if set.
+    pub dir: Option<PathBuf>,
+    /// Plugin names explicitly trusted by the user layer.
+    pub allow: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     values: HashMap<String, (String, LayerKind, u32)>,
@@ -571,6 +582,31 @@ impl Config {
             plugins_dir,
             quota_bytes,
             destructive_ask,
+        })
+    }
+
+    /// Read only the user-layer plugin directory and allowlist.
+    /// Provider settings are intentionally not resolved here. Project
+    /// and session suggestions cannot change either trust fact.
+    pub fn user_plugin_settings(&self) -> Result<PluginSettings, ConfigError> {
+        let dir = self
+            .user_dir
+            .clone()
+            .map(PathBuf::from)
+            .map(|path| {
+                if path.is_absolute() {
+                    Ok(path)
+                } else {
+                    Err(self.invalid(
+                        "plugins.dir",
+                        "must be an absolute path".to_string(),
+                    ))
+                }
+            })
+            .transpose()?;
+        Ok(PluginSettings {
+            dir,
+            allow: self.user_allow.clone(),
         })
     }
 
