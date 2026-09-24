@@ -470,7 +470,10 @@ impl TempDir {
         let unique = format!(
             "{label}-{}-{}",
             std::process::id(),
-            Instant::now().elapsed().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time after epoch")
+                .as_nanos()
         );
         let path = std::env::temp_dir().join("eve-coding-session").join(unique);
         fs::create_dir_all(&path).expect("create temp root");

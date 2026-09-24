@@ -28,9 +28,14 @@ open.
 | Level | Shell | Edit | Reads/chat |
 |---|---|---|---|
 | `off` (default) | normal process CWD, no checks | no checks | unaffected |
-| `workspace` | Linux private namespace: minimal tmpfs root, read-only system binds, project mounted **read-only** at `/workspace` | canonical actual target must stay under root; symlink escapes and hardlink aliases refuse | unaffected |
-| `read-only` | refused before dispatch | refused before preview/dispatch | unaffected |
+| `workspace` | host shell uses a Linux private namespace: minimal tmpfs root, read-only system binds, project mounted **read-only** at `/workspace`; loadout subprocesses remain ambient and are not contained | canonical host-edit target must stay under root; symlink escapes and hardlink aliases refuse; scoped loadout filesystem calls retain their plugin-root check | unaffected |
+| `read-only` | host shell and mutating loadout calls are refused before dispatch | host and loadout edits/writes are refused before preview/dispatch | unaffected |
 
+`workspace` is enforceable for the host shell, not a claim of
+subprocess isolation. The active loadout's `bash/run` child retains
+ambient user authority even in this mode; use an external container
+when that boundary matters. `read-only` is a separate fail-closed
+refusal and does reject those mutating loadout calls before they run.
 `workspace` is enforceable, not a CWD hint. On Linux `unshare`
 creates a user+mount namespace, a private tmpfs root is populated
 only with read-only runtime directories needed by `/bin/sh`, and

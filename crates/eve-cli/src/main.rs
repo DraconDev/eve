@@ -1467,14 +1467,52 @@ fn replay(dir: &Path, session: &str) {
     );
 }
 
+/// Selects exactly one ready provider without silently choosing an
+/// arbitrary credential. An empty discovery is the intentional local
+/// echo mode; multiple ready providers are ambiguous, and any named
+/// failure alongside a ready provider is surfaced rather than hidden.
+fn select_live_provider(
+    mut ready: Vec<session::LiveProvider>,
+    failures: &[String],
+) -> Result<Option<session::LiveProvider>, String> {
+    if ready.len() > 1 {
+        ready.sort_by(|left, right| left.name.cmp(&right.name));
+        let names = ready
+            .iter()
+            .map(|provider| provider.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "live provider selection is ambiguous: {names}; configure exactly one provider before starting"
+        ));
+    }
+    if let Some(provider) = ready.pop() {
+        if !failures.is_empty() {
+            return Err(format!(
+                "live provider configuration is partially unavailable; ready provider: {}; failed provider(s): {}; fix or remove the failed configuration before starting",
+                provider.name,
+                failures.join("; ")
+            ));
+        }
+        return Ok(Some(provider));
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "live provider selected but unavailable: {}",
+            failures.join("; ")
+        ));
+    }
+    Ok(None)
+}
+
 /// Interactive TUI: fullscreen chat over a durable session loop with a
 /// local echo provider (no model configured yet). `Esc` or Ctrl-C quits.
 /// Live provider when exactly one configured provider is ready —
 /// from the credentials file or plain environment (`eve login`
 /// writes the file; `EVE_PROVIDER_<NAME>_API_KEY` (+ optional
-/// `EVE_PROVIDER_<NAME>_BASE_URL`) needs no file at all);
-/// otherwise the echo fallback stays (none: configure first;
-/// many: pick one mid-session with /model).
+/// `EVE_PROVIDER_<NAME>_BASE_URL`) needs no file at all). No
+/// credentials intentionally stays in local echo; several ready
+/// providers fail visibly rather than selecting one arbitrarily.
 fn discover_live() -> Result<Option<session::LiveProvider>, String> {
     let path = eve_config::credentials::default_path()
         .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
@@ -1530,18 +1568,7 @@ fn discover_live() -> Result<Option<session::LiveProvider>, String> {
             adapter,
         });
     }
-    if ready.len() == 1 {
-        Ok(ready.pop())
-    } else if ready.is_empty() && !failures.is_empty() {
-        Err(format!(
-            "live provider selected but unavailable: {}",
-            failures.join("; ")
-        ))
-    } else {
-        // No provider selected, several providers are ready, or no
-        // credentials exist: echo is an intentional local mode.
-        Ok(None)
-    }
+    select_live_provider(ready, &failures)
 }
 
 /// Non-interactive single turn for CI: opens the session, applies
@@ -2481,7 +2508,7 @@ fn run_models(provider: &str, force_refresh: bool) {
 mod registry_tests {
     use super::{
         dollars_per_million_to_micro, extract_overlay_rates, parse_registry_ids,
-        registry_cache_fresh, registry_url,
+        registry_cache_fresh, registry_url, select_live_provider, session,
     };
 
     #[test]
@@ -2580,5 +2607,51 @@ mod registry_tests {
             vec!["d".to_string()]
         );
         assert!(parse_registry_ids("any", br#"{"nope":[]}"#).is_err());
+    }
+
+    fn fake_live(name: &str) -> session::LiveProvider {
+        let adapter = eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+            "http://127.0.0.1:1",
+            "test-key",
+            "test-model",
+        ))
+        .expect("test adapter config");
+        session::LiveProvider {
+            name: name.to_string(),
+            model: "test-model".to_string(),
+            adapter,
+        }
+    }
+
+    #[test]
+    fn multiple_ready_live_providers_fail_actionably() {
+        let error = match select_live_provider(vec![fake_live("zeta"), fake_live("alpha")], &[]) {
+            Ok(_) => panic!("ambiguous selection must not fall back to echo"),
+            Err(error) => error,
+        };
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("alpha, zeta"), "{error}");
+        assert!(error.contains("exactly one"), "{error}");
+    }
+
+    #[test]
+    fn no_ready_live_provider_keeps_local_echo() {
+        assert!(select_live_provider(Vec::new(), &[])
+            .expect("empty discovery is intentional echo")
+            .is_none());
+    }
+
+    #[test]
+    fn one_ready_provider_with_named_failures_is_not_silent() {
+        let error = match select_live_provider(
+            vec![fake_live("ready")],
+            &["stale: no cached model".to_string()],
+        ) {
+            Ok(_) => panic!("partial configuration must be actionable"),
+            Err(error) => error,
+        };
+        assert!(error.contains("partially unavailable"), "{error}");
+        assert!(error.contains("ready provider: ready"), "{error}");
+        assert!(error.contains("stale: no cached model"), "{error}");
     }
 }

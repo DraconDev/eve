@@ -250,17 +250,37 @@ fn resolve_member_binary(name: &str, binary: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn expected_subprocess(
-    name: &str,
-) -> Option<(
-    &'static str,
-    Vec<ToolDescriptor>,
-    eve_plugin_api::registry::PluginManifest,
-)> {
+struct ExpectedSubprocess {
+    crate_name: &'static str,
+    binary: &'static str,
+    args: &'static [&'static str],
+    descriptors: Vec<ToolDescriptor>,
+    manifest: eve_plugin_api::registry::PluginManifest,
+}
+
+fn expected_subprocess(name: &str) -> Option<ExpectedSubprocess> {
     match name {
-        "fs" => Some(("eve-fs", eve_fs::descriptors(), eve_fs::manifest())),
-        "bash" => Some(("eve-bash", eve_bash::descriptors(), eve_bash::manifest())),
-        "git" => Some(("eve-git", eve_git::descriptors(), eve_git::manifest())),
+        "fs" => Some(ExpectedSubprocess {
+            crate_name: "eve-fs",
+            binary: "eve-fs",
+            args: &["<root>"],
+            descriptors: eve_fs::descriptors(),
+            manifest: eve_fs::manifest(),
+        }),
+        "bash" => Some(ExpectedSubprocess {
+            crate_name: "eve-bash",
+            binary: "eve-bash",
+            args: &[],
+            descriptors: eve_bash::descriptors(),
+            manifest: eve_bash::manifest(),
+        }),
+        "git" => Some(ExpectedSubprocess {
+            crate_name: "eve-git",
+            binary: "eve-git",
+            args: &["<git-binary>"],
+            descriptors: eve_git::descriptors(),
+            manifest: eve_git::manifest(),
+        }),
         _ => None,
     }
 }
@@ -348,28 +368,30 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
                         member.name, member.crate_name, expected_crate
                     ));
                 }
-                if !member.methods.is_empty() || member.binary.is_some() {
+                if !member.args.is_empty() || !member.methods.is_empty() || member.binary.is_some()
+                {
                     return Err(format!(
-                        "coding loadout library member {:?} must not name a binary or ABI methods",
+                        "coding loadout library member {:?} must not name args, a binary, or ABI methods",
                         member.name
                     ));
                 }
             }
             "subprocess" => {
-                let (expected_crate, descriptors, manifest) = expected_subprocess(&member.name)
-                    .ok_or_else(|| {
-                        format!(
-                            "coding loadout member {:?} has no linked implementation",
-                            member.name
-                        )
-                    })?;
+                let expected = expected_subprocess(&member.name).ok_or_else(|| {
+                    format!(
+                        "coding loadout member {:?} has no linked implementation",
+                        member.name
+                    )
+                })?;
+                let expected_crate = expected.crate_name;
                 if member.crate_name != expected_crate {
                     return Err(format!(
                         "coding loadout member {:?} names crate {:?}, expected {:?}",
                         member.name, member.crate_name, expected_crate
                     ));
                 }
-                let manifest_names: Vec<String> = manifest
+                let manifest_names: Vec<String> = expected
+                    .manifest
                     .contributions
                     .iter()
                     .map(|contribution| contribution.name.clone())
@@ -386,6 +408,12 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
                         member.name
                     )
                 })?;
+                if binary != expected.binary {
+                    return Err(format!(
+                        "coding loadout member {:?} names binary {:?}, expected {:?}",
+                        member.name, binary, expected.binary
+                    ));
+                }
                 if binary.is_empty()
                     || binary.contains('/')
                     || binary.contains('\\')
@@ -410,12 +438,23 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
                         _ => {}
                     }
                 }
+                if member
+                    .args
+                    .iter()
+                    .map(String::as_str)
+                    .ne(expected.args.iter().copied())
+                {
+                    return Err(format!(
+                        "coding loadout member {:?} args do not match its ABI manifest",
+                        member.name
+                    ));
+                }
                 pending.push(PendingMember {
                     name: member.name.clone(),
                     binary,
                     args: member.args.clone(),
-                    manifest,
-                    descriptors,
+                    manifest: expected.manifest,
+                    descriptors: expected.descriptors,
                 });
             }
             other => {
@@ -654,5 +693,20 @@ mod tests {
         core.crate_name = "not-eve-core".to_string();
         let error = preflight(&root, &changed).expect_err("wrong linked crate refuses");
         assert!(error.contains("expected \"eve-core\""), "{error}");
+    }
+
+    #[test]
+    fn subprocess_args_are_exact_profile_shape() {
+        let loadout = load_default_loadout().expect("manifest parses");
+        let root = std::env::current_dir().expect("cwd");
+        let mut changed = loadout;
+        let bash = changed
+            .members
+            .iter_mut()
+            .find(|member| member.name == "bash")
+            .expect("bash member");
+        bash.args = vec!["--unexpected".to_string()];
+        let error = preflight(&root, &changed).expect_err("extra argv refuses");
+        assert!(error.contains("args do not match"), "{error}");
     }
 }

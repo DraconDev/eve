@@ -13,7 +13,7 @@ use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use eve_tui::chat::{ChatView, Role};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -236,6 +236,21 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Refuses mutating loadout subprocess calls at `ReadOnly`.
+    /// This is a pre-dispatch policy refusal, not a claim that the
+    /// subprocess is contained; `workspace` still cannot sandbox an
+    /// ambient child and is documented as such.
+    fn check_loadout_tool(&self, name: &str) -> Result<(), String> {
+        if self.level == SandboxLevel::ReadOnly
+            && matches!(name, "fs/edit" | "fs/write" | "bash/run")
+        {
+            return Err(format!(
+                "sandbox read-only: loadout tool {name} is disabled"
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuses edit dispatch outside the project root. Workspace
     /// checks canonicalize the actual target and reject symlink
     /// escapes plus multiply-linked files (hardlink aliases).
@@ -339,6 +354,10 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         // the sandbox only by beating the same check twice.
         let sandbox = self.sandbox.borrow().clone();
         if let Some(catalog_entry) = self.loadout_catalog.get(name) {
+            if let Err(reason) = sandbox.check_loadout_tool(name) {
+                self.calls.borrow_mut().push((name.to_string(), false));
+                return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
+            }
             let plugin = catalog_entry.plugin.clone();
             let Some(loadout) = self.loadout.as_ref() else {
                 self.calls.borrow_mut().push((name.to_string(), false));
@@ -937,6 +956,36 @@ fn excerpt_detail(diff: &str) -> String {
     head
 }
 
+/// Returns the largest UTF-8 prefix no longer than `max_bytes`.
+/// Provider arguments are UTF-8, but a byte-indexed display cap can
+/// still land in the middle of a multibyte character.  Walk complete
+/// scalar values so approval rendering never panics on that boundary.
+fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = 0;
+    for (index, character) in value.char_indices() {
+        let next = index + character.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &value[..end]
+}
+
+/// Bounded, lossy-safe detail for a model-originated approval. The
+/// full arguments remain in the call/journal path; this projection is
+/// display-only and must not slice through UTF-8.
+fn model_call_detail(args: &[u8]) -> String {
+    let detail = String::from_utf8_lossy(args);
+    if detail.len() <= PERMISSION_DETAIL_MAX {
+        return detail.into_owned();
+    }
+    format!("{}…", utf8_prefix(&detail, PERMISSION_DETAIL_MAX))
+}
+
 impl ChatSession {
     /// Live provider identity for the greeting: `(name, model)`.
     pub(crate) fn live_identity(&self) -> Option<(&str, &str)> {
@@ -1000,6 +1049,14 @@ pub(crate) struct ChatSession {
     next_call: u64,
     /// Complete provider plans waiting after an interactive Ask.
     pending_model_calls: VecDeque<super::turn::ToolCallPlan>,
+    /// Every call id already admitted or reserved by this session.
+    /// Provider ids are preserved verbatim, so a reused id is refused
+    /// rather than allowing core's duplicate-admission invariant to
+    /// surface as a writer error.
+    model_call_ids: BTreeSet<String>,
+    /// False after a journal replay failure. Tool-call admission stays
+    /// fail-closed until a complete replay proves the ID namespace.
+    model_call_ids_complete: bool,
     /// Project dir whose docs feed context (defaults to the
     /// process working dir at open; tests override it).
     project_dir: PathBuf,
@@ -1109,6 +1166,8 @@ impl ChatSession {
             pending_tool: None,
             next_call: 1,
             pending_model_calls: VecDeque::new(),
+            model_call_ids: BTreeSet::new(),
+            model_call_ids_complete: true,
             checkpoints: std::collections::HashMap::new(),
             policy_rule: PolicyRule::Allow,
             destructive_ask,
@@ -1131,6 +1190,8 @@ impl ChatSession {
             match rebuild_view_from_journal(&mut session.view, &root) {
                 Ok(stats) => {
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
+                    session.model_call_ids = stats.call_ids;
+                    session.model_call_ids_complete = true;
                     if stats.users + stats.turns + stats.summaries > 0 {
                         session.view.push_system(&format!(
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
@@ -1144,9 +1205,16 @@ impl ChatSession {
                         ));
                     }
                 }
-                Err(error) => session.view.push_system(&format!(
-                    "history re-read failed: {error}; starting empty (journal intact)"
-                )),
+                Err(error) => {
+                    // Keep the session usable for text, but never infer
+                    // that a provider call id is fresh after a partial
+                    // replay. A later successful `/resume` can restore
+                    // the namespace after the journal is repaired.
+                    session.model_call_ids_complete = false;
+                    session.view.push_system(&format!(
+                        "history re-read failed: {error}; model tool calls paused until a successful resume (journal intact)"
+                    ));
+                }
             }
         }
         // Durable UI choices (EVE-67): approval default, session
@@ -1573,6 +1641,7 @@ impl ChatSession {
     /// catalog, default-allow policy, factual compaction. Shared by
     /// fresh opens and checkpoint restores — one construction path,
     /// so a restored loop behaves exactly like a reopened session.
+    #[allow(clippy::too_many_arguments)]
     fn open_loop(
         root: &Path,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
@@ -1923,6 +1992,21 @@ impl ChatSession {
         if live_selected {
             self.update_status("provider", "received");
         }
+        let tool_calls = if live_selected {
+            match self.register_model_call_ids(&tool_calls) {
+                Ok(()) => tool_calls,
+                Err(error) => {
+                    for plan in &tool_calls {
+                        self.view
+                            .set_tool(&plan.name, eve_tui::chat::ToolStatus::Failed);
+                    }
+                    self.view.show_error(&error);
+                    Vec::new()
+                }
+            }
+        } else {
+            tool_calls
+        };
         // One journaled turn per submitted line.
         let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
         if let Some(record) = billed {
@@ -1966,12 +2050,23 @@ impl ChatSession {
         let Some(plan) = self.pending_model_calls.pop_front() else {
             return;
         };
-        let detail = String::from_utf8_lossy(&plan.args);
-        let detail = if detail.len() > PERMISSION_DETAIL_MAX {
-            format!("{}…", &detail[..PERMISSION_DETAIL_MAX])
-        } else {
-            detail.into_owned()
-        };
+        // Keep sandbox refusal ahead of approval and dispatch for
+        // model-originated calls too; the executor repeats the check,
+        // but a prompt must never be shown for a call that is already
+        // known to be forbidden.
+        if let Err(reason) = self.check_tool_sandbox(&plan.name, &plan.args) {
+            // A sandbox refusal is deliberately fail-before-billing:
+            // no approval record or tool-call frame is journaled. It is
+            // still visible in the transient tool strip and banner so
+            // a model-authored refusal is not mistaken for success.
+            self.view
+                .set_tool(&plan.name, eve_tui::chat::ToolStatus::Failed);
+            self.update_status("tool", "refused");
+            self.view.show_error(&reason);
+            self.process_next_model_call();
+            return;
+        }
+        let detail = model_call_detail(&plan.args);
         let needs_prompt = matches!(self.agent_loop.approval_rule(&plan.name), PolicyRule::Ask)
             && !self
                 .agent_loop
@@ -2077,6 +2172,52 @@ impl ChatSession {
         self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview));
     }
 
+    /// Reserve provider-originated call ids before any plan can enter
+    /// the queue. Core rejects a duplicate admission as a journal
+    /// corruption; refusing it here keeps the provider boundary
+    /// actionable and, importantly, refuses the complete ambiguous
+    /// response instead of executing only its non-colliding suffix.
+    fn register_model_call_ids(
+        &mut self,
+        plans: &[super::turn::ToolCallPlan],
+    ) -> Result<(), String> {
+        if !self.model_call_ids_complete {
+            return Err(
+                "provider tool calls are paused because the journal replay was incomplete; run /resume after repairing the journal"
+                    .to_string(),
+            );
+        }
+        let mut fresh = BTreeSet::new();
+        for plan in plans {
+            if self.model_call_ids.contains(&plan.id) || !fresh.insert(plan.id.clone()) {
+                return Err(format!(
+                    "provider tool call id {:?} was already used in this session; response refused",
+                    plan.id
+                ));
+            }
+        }
+        self.model_call_ids.extend(fresh);
+        Ok(())
+    }
+
+    /// Applies the session's pre-approval sandbox check to both host
+    /// tools and active loadout tool names. The executor repeats the
+    /// host/loadout checks at dispatch time; this first pass keeps a
+    /// known refusal from opening an approval prompt.
+    fn check_tool_sandbox(&self, name: &str, args: &[u8]) -> Result<(), String> {
+        let sandbox = self.sandbox.borrow();
+        if name == SHELL_TOOL {
+            sandbox.check_shell()
+        } else if name == EDIT_TOOL {
+            match decode_edit(args) {
+                Ok(edit) => sandbox.checked_edit(&edit).map(|_| ()),
+                Err(reason) => Err(reason.to_string()),
+            }
+        } else {
+            sandbox.check_loadout_tool(name)
+        }
+    }
+
     /// Shared tool submission: `Allow` and session-approved `Ask`
     /// dispatch at once; fresh `Ask` parks the call and prompts
     /// (answered with `y`/`n`, `Esc` backs out journaling nothing);
@@ -2090,18 +2231,7 @@ impl ChatSession {
         // Sandbox first: refusal precedes approval, so a denied
         // call never prompts and never writes an audit row — the
         // same fail-before-billing as mention refusals.
-        let sandbox = self.sandbox.borrow().clone();
-        let blocked = if name == SHELL_TOOL {
-            sandbox.check_shell()
-        } else if name == EDIT_TOOL {
-            match decode_edit(&args) {
-                Ok(edit) => sandbox.checked_edit(&edit).map(|_| ()),
-                Err(reason) => Err(reason.to_string()),
-            }
-        } else {
-            Ok(())
-        };
-        if let Err(reason) = blocked {
+        if let Err(reason) = self.check_tool_sandbox(name, &args) {
             self.view.show_error(&reason);
             return;
         }
@@ -2191,8 +2321,16 @@ impl ChatSession {
     /// `/diff`. Denials journal the approval record as their own
     /// turn and show it back verbatim so view and journal converge.
     fn dispatch_tool(&mut self, name: &str, args: &[u8]) {
-        let call_id = format!("call-{}", self.next_call);
-        self.next_call += 1;
+        // Provider ids live in the same durable call namespace. Keep
+        // generated ids clear of a reserved provider id even when it
+        // happens to look like the local `call-N` shape.
+        let call_id = loop {
+            let candidate = format!("call-{}", self.next_call);
+            self.next_call = self.next_call.saturating_add(1);
+            if self.model_call_ids.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
         self.dispatch_tool_with_id(&call_id, name, args);
     }
 
@@ -2284,15 +2422,10 @@ impl ChatSession {
         };
         match invocation.id {
             CommandId::Help => {
-                self.view.push_system(
-                    "commands: /model [id] — switch model; /compact — summarize old history now; \
-                     /resume — rebuild view from journal; /diff — view vs journal; /undo — revert view one exchange. \
-                     /docs — project docs feeding context. /loadout — active coding profile; /tools — active tool catalog. \
-                     /policy [allow|ask|deny] — tool approval rule. /trust [always|never|forget] — project trust. \
-                     /edit <path> :: <old> :: <new> — propose a file edit (diffed, approved, journaled). \
-                     /checkpoint <name> — snapshot the journal; /restore <name> — restore it byte-exact. \
-                     @path inlines a file (budgeted); !cmd runs a shell command (bounded, journaled)",
-                );
+                // Help is projected from the same metadata used for
+                // resolution, so a newly registered command cannot be
+                // silently absent from discovery.
+                self.view.push_system(self.commands.help().trim_end());
             }
             CommandId::Model => {
                 let args: Vec<&str> = line
@@ -2385,6 +2518,9 @@ impl ChatSession {
     }
 
     fn cmd_status(&mut self) {
+        if let Some(status) = self.view.status() {
+            self.view.push_system(&format!("status: {}", status.line()));
+        }
         self.view.push_system(&self.posture_line());
     }
 
@@ -2451,6 +2587,7 @@ impl ChatSession {
                 ""
             }
         ));
+        self.update_status("session", "ready");
         self.persist_ui_state();
     }
 
@@ -2510,6 +2647,7 @@ impl ChatSession {
                 };
                 self.apply_policy_rule(rule);
                 self.view.push_system(&format!("shell approval: {rule:?}"));
+                self.update_status("session", "ready");
                 self.persist_ui_state();
             }
             Some(other) => self
@@ -2581,6 +2719,7 @@ impl ChatSession {
                 }
                 self.trust = decision;
                 self.refresh_project_docs();
+                self.update_status("session", "ready");
             }
             Some(other) => self
                 .view
@@ -2761,6 +2900,8 @@ impl ChatSession {
         match rebuild_view_from_journal(&mut self.view, &root) {
             Ok(stats) => {
                 self.next_call = self.next_call.max(stats.max_call_seq.saturating_add(1));
+                self.model_call_ids = stats.call_ids;
+                self.model_call_ids_complete = true;
                 self.view.push_system(&format!(
                     "resumed {} user line(s), {} assistant turn(s), {} summar(ies), {} tool call(s) settled, {} never settled from journal",
                     stats.users,
@@ -2770,9 +2911,12 @@ impl ChatSession {
                     stats.admitted_failed
                 ));
             }
-            Err(error) => self
-                .view
-                .show_error(&format!("resume replay failed: {error}")),
+            Err(error) => {
+                self.model_call_ids_complete = false;
+                self.view.show_error(&format!(
+                    "resume replay failed: {error}; model tool calls remain paused"
+                ));
+            }
         }
     }
 
@@ -2863,6 +3007,8 @@ struct RebuildStats {
     admitted_failed: usize,
     /// Highest `call-N` sequence seen, for post-resume id seeding.
     max_call_seq: u64,
+    /// Every durable call id, including provider-originated ids.
+    call_ids: BTreeSet<String>,
 }
 
 fn call_seq(name: &str) -> Option<u64> {
@@ -2888,6 +3034,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
         settled_failed: 0,
         admitted_failed: 0,
         max_call_seq: 0,
+        call_ids: BTreeSet::new(),
     };
     let mut admitted: HashSet<String> = HashSet::new();
     let mut settled: HashSet<String> = HashSet::new();
@@ -2924,6 +3071,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
             }
             eve_core::EventKind::CallAdmitted => {
                 if let Some(call) = event.call.as_ref().map(|call| call.as_str().to_string()) {
+                    stats.call_ids.insert(call.clone());
                     if let Some(seq) = call_seq(&call) {
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
@@ -2933,6 +3081,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
             }
             eve_core::EventKind::CallSettled => {
                 if let Some(call) = event.call.as_ref().map(|call| call.as_str().to_string()) {
+                    stats.call_ids.insert(call.clone());
                     if let Some(seq) = call_seq(&call) {
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
@@ -3519,6 +3668,19 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn model_approval_detail_truncates_at_utf8_boundary() {
+        let mut args = "a".repeat(PERMISSION_DETAIL_MAX - 1);
+        args.push('é');
+        let detail = model_call_detail(args.as_bytes());
+        assert_eq!(
+            detail,
+            format!("{}…", "a".repeat(PERMISSION_DETAIL_MAX - 1)),
+            "the multibyte character must not be partially rendered"
+        );
+        assert!(detail.len() <= PERMISSION_DETAIL_MAX + '…'.len_utf8());
+    }
+
     fn banner_text(session: &ChatSession) -> String {
         match session.view.banner() {
             Some(eve_tui::chat::Banner::Error(text)) => text.clone(),
@@ -3987,6 +4149,40 @@ mod tests {
                 .any(|line| line.role == Role::Assistant),
             "chat unaffected"
         );
+    }
+
+    #[test]
+    fn read_only_refuses_mutating_loadout_tools_before_dispatch() {
+        let sandbox = Sandbox {
+            level: SandboxLevel::ReadOnly,
+            root: scratch(),
+        };
+        assert!(sandbox.check_loadout_tool("bash/run").is_err());
+        assert!(sandbox.check_loadout_tool("fs/edit").is_err());
+        assert!(sandbox.check_loadout_tool("fs/write").is_err());
+        assert!(sandbox.check_loadout_tool("fs/read").is_ok());
+    }
+
+    #[test]
+    fn model_sandbox_refusal_is_visible_without_an_approval_record() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.set_sandbox(SandboxLevel::ReadOnly);
+        let approval_before = session.agent_loop.approval_log().len();
+        session
+            .pending_model_calls
+            .push_back(crate::turn::ToolCallPlan {
+                id: "call-sandboxed".to_string(),
+                name: "bash/run".to_string(),
+                args: br#"{"command":"echo nope"}"#.to_vec(),
+            });
+        session.process_next_model_call();
+        assert_eq!(session.agent_loop.approval_log().len(), approval_before);
+        assert!(session.queue.borrow().is_empty());
+        assert!(session.view.tools().iter().any(|tool| {
+            tool.name == "bash/run" && tool.status == eve_tui::chat::ToolStatus::Failed
+        }));
+        assert!(banner_text(&session).contains("read-only"));
     }
 
     /// Workspace runs contained shells but refuses edits outside
@@ -5144,6 +5340,26 @@ mod tests {
             .find("provider-call-b")
             .expect("second id journaled");
         assert!(first_at < second_at, "provider order is durable");
+    }
+
+    #[test]
+    fn reused_provider_call_id_refuses_the_complete_plan() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let plan = crate::turn::ToolCallPlan {
+            id: "provider-reused".to_string(),
+            name: "fs/read".to_string(),
+            args: b"{}".to_vec(),
+        };
+        session
+            .register_model_call_ids(std::slice::from_ref(&plan))
+            .expect("first provider id reserves");
+        let error = match session.register_model_call_ids(&[plan.clone(), plan.clone()]) {
+            Ok(()) => panic!("duplicate provider ids must refuse"),
+            Err(error) => error,
+        };
+        assert!(error.contains("already used"), "{error}");
+        assert!(session.queue.borrow().is_empty());
     }
 
     /// A model-originated Ask is handled by the same explicit modal as
