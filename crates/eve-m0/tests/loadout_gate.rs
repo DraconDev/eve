@@ -4,8 +4,9 @@
 //! same ABI third-party plugins use, and a clean-profile mocked
 //! coding session calls the real `eve-fs` member with no extra
 //! config, then resumes. Temp dirs only; no network, no paid
-//! providers. Member binaries resolve as workspace sibling binaries
-//! (`cargo test --workspace` builds every bin before tests run).
+//! providers. Member binaries resolve as workspace sibling binaries;
+//! the fixture builds missing siblings with locked/offline Cargo when a
+//! package-only test command is used.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -137,14 +138,78 @@ fn loadout_pins_match_workspace() {
 
 fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test executable path");
-    let bin = exe
+    let profile_dir = exe
         .parent()
         .expect("deps dir")
         .parent()
-        .expect("profile dir")
-        .join(name);
+        .expect("profile dir");
+    let bin = profile_dir.join(name);
+    if !bin.is_file() {
+        ensure_workspace_binaries(profile_dir.parent().expect("Cargo target directory"));
+    }
     assert!(bin.is_file(), "sibling binary built: {}", bin.display());
     bin
+}
+
+fn ensure_workspace_binaries(target_dir: &Path) {
+    use std::sync::OnceLock;
+    static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = RESULT.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut command = std::process::Command::new(cargo);
+        command
+            .current_dir(workspace_root())
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "--bins",
+                "-p",
+                "eve-cli",
+                "-p",
+                "eve-fs",
+                "-p",
+                "eve-bash",
+                "-p",
+                "eve-git",
+                "--target-dir",
+            ])
+            .arg(target_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = command.spawn().map_err(|error| format!("spawn sibling build: {error}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        loop {
+            match child
+                .try_wait()
+                .map_err(|error| format!("poll sibling build: {error}"))?
+            {
+                Some(_) => break,
+                None if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("sibling build exceeded 180 seconds".to_string());
+                }
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|error| format!("reap sibling build: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "locked offline sibling build failed: {status}; run cargo build --workspace --bins --locked --offline"
+            ))
+        }
+    });
+    if let Err(error) = result {
+        panic!("{error}");
+    }
 }
 
 fn profile(name: &str) -> PathBuf {

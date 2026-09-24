@@ -46,6 +46,7 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     )
     .expect("write model catalog");
     fs::write(&config, "policy.destructive_ask = false\n").expect("write config");
+    ensure_loadout_binaries();
 
     let edit_path = project.join("note.txt");
     let edit_path_json = json_string(&edit_path.to_string_lossy());
@@ -190,6 +191,62 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         final_replay_text.contains("call-settled"),
         "replay: {final_replay_text}"
     );
+}
+
+fn ensure_loadout_binaries() {
+    let profile_dir = Path::new(EVE_BIN)
+        .parent()
+        .expect("eve executable profile directory");
+    let target_dir = profile_dir.parent().expect("Cargo target directory");
+    let required = ["eve-fs", "eve-bash", "eve-git"];
+    if required.iter().all(|name| profile_dir.join(name).is_file()) {
+        return;
+    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--bins",
+            "-p",
+            "eve-fs",
+            "-p",
+            "eve-bash",
+            "-p",
+            "eve-git",
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("spawn locked offline sibling build");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        match child.try_wait().expect("poll sibling build") {
+            Some(_) => break,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("sibling loadout build exceeded 180 seconds");
+            }
+        }
+    }
+    let status = child.wait().expect("reap sibling build");
+    assert!(
+        status.success(),
+        "locked offline sibling build failed: {status}; run cargo build --workspace --bins --locked --offline"
+    );
+    for name in required {
+        assert!(
+            profile_dir.join(name).is_file(),
+            "production loadout member binary missing after build: {name}"
+        );
+    }
 }
 
 fn start_fixture_server(
