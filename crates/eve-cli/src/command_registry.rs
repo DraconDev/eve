@@ -5,7 +5,7 @@
 //! and positional syntax. That keeps the registry small while making
 //! unknown, unavailable, and colliding commands deterministic.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// User-facing command families. The categories are part of the
@@ -266,7 +266,10 @@ impl CommandRegistry {
             .specs
             .get(&id)
             .expect("registry name always has metadata");
-        if !spec.surface.allows(source) {
+        if !spec.surface.allows(match source {
+            InvocationSource::Argv => CommandSurface::Argv,
+            InvocationSource::Session => CommandSurface::Session,
+        }) {
             return Err(CommandError::Unavailable {
                 id,
                 source,

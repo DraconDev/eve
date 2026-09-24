@@ -447,15 +447,19 @@ dependencies = [
 name = "eve-cli"
 version = "0.1.0"
 dependencies = [
+ "eve-bash",
  "eve-config",
  "eve-conformance",
  "eve-core",
  "eve-frontend",
+ "eve-fs",
+ "eve-git",
  "eve-install",
  "eve-loop",
  "eve-plugin-api",
  "eve-provider",
  "eve-skills",
+ "eve-supervise",
  "eve-tui",
  "ratatui",
 ]
