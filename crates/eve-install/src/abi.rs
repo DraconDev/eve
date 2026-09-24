@@ -4,9 +4,9 @@
 //! catalog, approval, and supervisor paths accept it.
 
 use super::InstallError;
+use eve_core::ids::PluginId;
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
 use eve_plugin_api::registry::{Contribution, ContributionKind, HookClass};
-use eve_core::ids::PluginId;
 use eve_provider::JVal;
 use std::collections::BTreeSet;
 
@@ -49,8 +49,14 @@ fn strings(name: &str, object: &JVal, key: &str) -> Result<Vec<String>, InstallE
             if value.is_empty() || value.len() > MAX_ABI_TEXT {
                 return Err(bad(name, format!("abi.{key} entry has invalid length")));
             }
-            if value.bytes().any(|byte| byte == 0 || byte.is_ascii_control()) {
-                return Err(bad(name, format!("abi.{key} entry contains a control byte")));
+            if value
+                .bytes()
+                .any(|byte| byte == 0 || byte.is_ascii_control())
+            {
+                return Err(bad(
+                    name,
+                    format!("abi.{key} entry contains a control byte"),
+                ));
             }
             Ok(value.to_string())
         })
@@ -64,7 +70,10 @@ fn contribution_kind(name: &str, value: &str) -> Result<ContributionKind, Instal
         "hook" => Ok(ContributionKind::Hook(HookClass::Advisory)),
         "hook:permission" => Ok(ContributionKind::Hook(HookClass::Permission)),
         "hook:observer" => Ok(ContributionKind::Hook(HookClass::Observer)),
-        _ => Err(bad(name, format!("unknown ABI contribution kind {value:?}"))),
+        _ => Err(bad(
+            name,
+            format!("unknown ABI contribution kind {value:?}"),
+        )),
     }
 }
 
@@ -96,7 +105,10 @@ fn fields(name: &str, value: Option<&JVal>, key: &str) -> Result<Vec<ParamField>
             return Err(bad(name, format!("ABI parameter name is too long")));
         }
         PluginId::new(&field_name).map_err(|error| {
-            bad(name, format!("ABI parameter name {field_name:?} is invalid: {error}"))
+            bad(
+                name,
+                format!("ABI parameter name {field_name:?} is invalid: {error}"),
+            )
         })?;
         if !seen.insert(field_name.clone()) {
             return Err(bad(name, format!("duplicate ABI parameter {field_name:?}")));
@@ -114,20 +126,30 @@ fn descriptor(name: &str, value: &JVal) -> Result<ToolDescriptor, InstallError> 
     let required_params = fields(name, params_value.get("required"), "required")?;
     let optional_params = fields(name, params_value.get("optional"), "optional")?;
     if required_params.len() + optional_params.len() > MAX_PARAM_FIELDS {
-        return Err(bad(name, "ABI descriptor has more than 32 parameter fields"));
+        return Err(bad(
+            name,
+            "ABI descriptor has more than 32 parameter fields",
+        ));
     }
     let mut all_names = BTreeSet::new();
     for field in required_params.iter().chain(optional_params.iter()) {
         if !all_names.insert(field.name.clone()) {
-            return Err(bad(name, format!("duplicate ABI parameter {:?}", field.name)));
+            return Err(bad(
+                name,
+                format!("duplicate ABI parameter {:?}", field.name),
+            ));
         }
     }
     let tool_name = string(name, value, "name")?.to_string();
     if tool_name.is_empty() || tool_name.len() > 128 {
         return Err(bad(name, "ABI tool name has invalid length"));
     }
-    PluginId::new(&tool_name)
-        .map_err(|error| bad(name, format!("ABI tool name {tool_name:?} is invalid: {error}")))?;
+    PluginId::new(&tool_name).map_err(|error| {
+        bad(
+            name,
+            format!("ABI tool name {tool_name:?} is invalid: {error}"),
+        )
+    })?;
     let description = string(name, value, "description")?.to_string();
     if description.is_empty() || description.len() > MAX_ABI_TEXT {
         return Err(bad(name, "ABI tool description must be 1-1024 bytes"));
@@ -179,10 +201,16 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
             return Err(bad(name, "ABI contribution name has invalid length"));
         }
         PluginId::new(&contribution_name).map_err(|error| {
-            bad(name, format!("ABI contribution name {contribution_name:?} is invalid: {error}"))
+            bad(
+                name,
+                format!("ABI contribution name {contribution_name:?} is invalid: {error}"),
+            )
         })?;
         if !contribution_names.insert(contribution_name.clone()) {
-            return Err(bad(name, format!("duplicate ABI contribution {contribution_name:?}")));
+            return Err(bad(
+                name,
+                format!("duplicate ABI contribution {contribution_name:?}"),
+            ));
         }
         contributions.push(Contribution {
             kind,
@@ -218,8 +246,14 @@ pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallEr
         ));
     }
     let args = strings(name, value, "args")?;
-    if args.iter().any(|arg| arg.starts_with('<') && arg.ends_with('>')) {
-        return Err(bad(name, "ABI args must be literal values, not host placeholders"));
+    if args
+        .iter()
+        .any(|arg| arg.starts_with('<') && arg.ends_with('>'))
+    {
+        return Err(bad(
+            name,
+            "ABI args must be literal values, not host placeholders",
+        ));
     }
     Ok(super::AbiDescriptor {
         protocol: protocol.to_string(),

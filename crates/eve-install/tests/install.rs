@@ -309,8 +309,12 @@ fn abi_metadata_is_validated_and_discovery_is_read_only() {
     let mut installer = open(&plugins);
     let alpha = make_abi_source(&root, "alpha", "fixture/alpha", true);
     let beta = make_abi_source(&root, "beta", "fixture/beta", true);
-    installer.install_local("beta", &beta, &opts(false)).unwrap();
-    installer.install_local("alpha", &alpha, &opts(false)).unwrap();
+    installer
+        .install_local("beta", &beta, &opts(false))
+        .unwrap();
+    installer
+        .install_local("alpha", &alpha, &opts(false))
+        .unwrap();
     installer.enable("beta").unwrap();
 
     let before = std::fs::read_dir(&plugins)
@@ -320,10 +324,15 @@ fn abi_metadata_is_validated_and_discovery_is_read_only() {
     let inspector = PluginInspector::new(&plugins);
     let listed = inspector.list();
     assert_eq!(
-        listed.iter().map(|status| status.name.as_str()).collect::<Vec<_>>(),
+        listed
+            .iter()
+            .map(|status| status.name.as_str())
+            .collect::<Vec<_>>(),
         vec!["alpha", "beta"]
     );
-    assert!(listed.iter().all(|status| status.abi.as_deref() == Some("v0")));
+    assert!(listed
+        .iter()
+        .all(|status| status.abi.as_deref() == Some("v0")));
     assert!(listed.iter().all(|status| status.abi_valid));
     assert!(listed.iter().all(|status| status.tool_count == 1));
     assert!(!listed[0].enabled);
@@ -358,7 +367,10 @@ fn enabled_runtime_requires_explicit_allow_and_revalidates_bytes() {
         .unwrap();
     installer.enable("gamma").unwrap();
     let inspector = PluginInspector::new(&plugins);
-    assert!(inspector.enabled_runtime(&Default::default()).unwrap().is_empty());
+    assert!(inspector
+        .enabled_runtime(&Default::default())
+        .unwrap()
+        .is_empty());
 
     let allow = ["gamma".to_string()].into_iter().collect();
     assert_eq!(inspector.enabled_runtime(&allow).unwrap().len(), 1);
@@ -390,7 +402,10 @@ fn malformed_abi_is_reported_without_execution_or_repair() {
     .unwrap();
 
     let status = PluginInspector::new(&plugins).status("delta").unwrap_err();
-    assert!(matches!(status, InstallError::Manifest { .. }), "{status:?}");
+    assert!(
+        matches!(status, InstallError::Manifest { .. }),
+        "{status:?}"
+    );
     assert!(!marker.exists());
     let listed = PluginInspector::new(&plugins).list();
     assert_eq!(listed.len(), 1);

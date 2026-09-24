@@ -597,10 +597,7 @@ impl Config {
                 if path.is_absolute() {
                     Ok(path)
                 } else {
-                    Err(self.invalid(
-                        "plugins.dir",
-                        "must be an absolute path".to_string(),
-                    ))
+                    Err(self.invalid("plugins.dir", "must be an absolute path".to_string()))
                 }
             })
             .transpose()?;

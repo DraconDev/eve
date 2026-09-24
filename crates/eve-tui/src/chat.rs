@@ -1361,13 +1361,18 @@ impl ChatView {
             };
             let mut items = Vec::with_capacity(filtered.len());
             if filtered.is_empty() {
-                items.push(ListItem::new(Line::from(vec![
-                    Span::styled("  no matching commands", Style::default().fg(Color::DarkGray)),
-                ])));
+                items.push(ListItem::new(Line::from(vec![Span::styled(
+                    "  no matching commands",
+                    Style::default().fg(Color::DarkGray),
+                )])));
             } else {
                 for (index, command) in filtered.iter().enumerate() {
                     let marker = if index == selected { "› " } else { "  " };
-                    let destructive = if command.destructive { " destructive" } else { "" };
+                    let destructive = if command.destructive {
+                        " destructive"
+                    } else {
+                        ""
+                    };
                     let line = format!(
                         "{marker}/{} {} · {} · trust:{}{}",
                         command.name,
@@ -1377,7 +1382,9 @@ impl ChatView {
                         destructive
                     );
                     let style = if index == selected {
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default()
                     };

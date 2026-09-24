@@ -379,7 +379,9 @@ fn user_plugin_settings_need_no_provider_resolution() {
     );
     let mut config = Config::default();
     config.load(&user, LayerKind::User).unwrap();
-    let settings = config.user_plugin_settings().expect("plugin settings resolve");
+    let settings = config
+        .user_plugin_settings()
+        .expect("plugin settings resolve");
     assert_eq!(settings.dir, Some(root.join("store")));
     assert_eq!(settings.allow, vec!["alpha", "beta"]);
 

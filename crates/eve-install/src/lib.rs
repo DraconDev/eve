@@ -835,10 +835,9 @@ fn runtime_manifest_files(root: &Path, manifest: &Manifest) -> Result<(), Instal
                 path: file.path.clone(),
             });
         }
-        let actual = sha256_file(&path).map_err(|error| InstallError::Io(format!(
-            "hash installed {}: {error}",
-            path.display()
-        )))?;
+        let actual = sha256_file(&path).map_err(|error| {
+            InstallError::Io(format!("hash installed {}: {error}", path.display()))
+        })?;
         if actual != file.sha256 {
             return Err(InstallError::ChecksumMismatch {
                 name: manifest.name.clone(),
@@ -907,10 +906,7 @@ impl PluginInspector {
             .filter(|name| allow.contains(name))
             .collect();
         names.sort();
-        names
-            .iter()
-            .map(|name| self.runtime_plugin(name))
-            .collect()
+        names.iter().map(|name| self.runtime_plugin(name)).collect()
     }
 
     /// Re-read one installed manifest, re-hash every declared file, and
@@ -942,11 +938,13 @@ impl PluginInspector {
             reason: "no static ABI descriptor".to_string(),
         })?;
         let store = fs::canonicalize(&self.dir).map_err(|error| {
-            InstallError::Io(format!("resolve plugin store {}: {error}", self.dir.display()))
+            InstallError::Io(format!(
+                "resolve plugin store {}: {error}",
+                self.dir.display()
+            ))
         })?;
-        let root = fs::canonicalize(self.dir.join(name)).map_err(|error| {
-            InstallError::Io(format!("resolve plugin {name} root: {error}"))
-        })?;
+        let root = fs::canonicalize(self.dir.join(name))
+            .map_err(|error| InstallError::Io(format!("resolve plugin {name} root: {error}")))?;
         if !root.starts_with(&store) {
             return Err(InstallError::Manifest {
                 name: name.to_string(),
@@ -970,7 +968,9 @@ impl PluginInspector {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&entry)
-                .map_err(|error| InstallError::Io(format!("stat entry {}: {error}", entry.display())))?
+                .map_err(|error| {
+                    InstallError::Io(format!("stat entry {}: {error}", entry.display()))
+                })?
                 .permissions()
                 .mode();
             if mode & 0o111 == 0 {

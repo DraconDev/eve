@@ -33,14 +33,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     let marker = temp.path().join("marker");
     ensure_loadout_binaries();
 
-    install_abi_plugin(
-        &store,
-        &source_root,
-        "alpha",
-        "fixture/echo",
-        "ok",
-        true,
-    );
+    install_abi_plugin(&store, &source_root, "alpha", "fixture/echo", "ok", true);
     write_config(
         &config,
         &format!(
@@ -60,7 +53,10 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     );
     assert_success("plugin list", &listed);
     let list_text = String::from_utf8_lossy(&listed.stdout);
-    assert!(list_text.contains("alpha\t0.1.0\tdisabled\tinert\tabi=v0\ttools=1"), "{list_text}");
+    assert!(
+        list_text.contains("alpha\t0.1.0\tdisabled\tinert\tabi=v0\ttools=1"),
+        "{list_text}"
+    );
     assert!(list_text.contains("entry=bin/plugin"), "{list_text}");
     assert!(!marker.exists(), "list never starts plugin code");
 
@@ -110,10 +106,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     );
     assert_success("plugin disable", &disabled);
 
-    write_config(
-        &config,
-        &format!("plugins.dir = {}\n", store.display()),
-    );
+    write_config(&config, &format!("plugins.dir = {}\n", store.display()));
     let unallowed = run_eve(
         &project,
         &home,
@@ -125,7 +118,10 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     );
     assert!(!unallowed.status.success());
     assert!(String::from_utf8_lossy(&unallowed.stderr).contains("not allowlisted"));
-    assert!(!enabled_contains(&store, "alpha"), "trust refusal precedes state mutation");
+    assert!(
+        !enabled_contains(&store, "alpha"),
+        "trust refusal precedes state mutation"
+    );
 
     let missing_store = temp.path().join("missing-store");
     write_config(
@@ -142,7 +138,10 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         &["plugin", "list"],
     );
     assert_success("missing store list", &empty);
-    assert!(!missing_store.exists(), "inert discovery does not create a store");
+    assert!(
+        !missing_store.exists(),
+        "inert discovery does not create a store"
+    );
 
     install_legacy_plugin(&store, &source_root, "legacy");
     write_config(
@@ -186,10 +185,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     let mut installer = Installer::open(&store).unwrap().0;
     installer.enable("alpha").unwrap();
     drop(installer);
-    write_config(
-        &config,
-        &format!("plugins.dir = {}\n", store.display()),
-    );
+    write_config(&config, &format!("plugins.dir = {}\n", store.display()));
     let untrusted_startup = run_eve(
         &project,
         &home,
@@ -197,10 +193,18 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         &trust,
         Some(&marker),
         None,
-        &["exec", temp.path().join("untrusted-session").to_str().unwrap(), "--", "hello"],
+        &[
+            "exec",
+            temp.path().join("untrusted-session").to_str().unwrap(),
+            "--",
+            "hello",
+        ],
     );
     assert_success("untrusted local startup", &untrusted_startup);
-    assert!(!marker.exists(), "enabled but unallowlisted plugin is never spawned");
+    assert!(
+        !marker.exists(),
+        "enabled but unallowlisted plugin is never spawned"
+    );
 
     // The same cataloged local tool dispatches through the production
     // provider -> AgentLoop -> approval -> supervisor -> executor path.
@@ -274,11 +278,19 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         &trust,
         Some(&collision_marker),
         None,
-        &["exec", temp.path().join("collision-session").to_str().unwrap(), "--", "hello"],
+        &[
+            "exec",
+            temp.path().join("collision-session").to_str().unwrap(),
+            "--",
+            "hello",
+        ],
     );
     assert!(!collision.status.success());
     assert!(String::from_utf8_lossy(&collision.stderr).contains("preflight"));
-    assert!(!collision_marker.exists(), "collision refuses before the first spawn");
+    assert!(
+        !collision_marker.exists(),
+        "collision refuses before the first spawn"
+    );
 
     // Startup failure after two local children have been created rolls
     // the whole batch back. The healthy PID is gone with the failed host.
@@ -293,14 +305,7 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         "ok",
         true,
     );
-    install_abi_plugin(
-        &store,
-        &source_root,
-        "z-fail",
-        "fixture/fail",
-        "fail",
-        true,
-    );
+    install_abi_plugin(&store, &source_root, "z-fail", "fixture/fail", "fail", true);
     let mut installer = Installer::open(&store).unwrap().0;
     installer.enable("a-healthy").unwrap();
     installer.enable("z-fail").unwrap();
@@ -320,7 +325,12 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         &trust,
         Some(&failure_marker),
         None,
-        &["exec", temp.path().join("failure-session").to_str().unwrap(), "--", "hello"],
+        &[
+            "exec",
+            temp.path().join("failure-session").to_str().unwrap(),
+            "--",
+            "hello",
+        ],
     );
     assert!(!failed.status.success());
     let failure_error = String::from_utf8_lossy(&failed.stderr);
@@ -362,11 +372,7 @@ fn install_abi_plugin(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            source.join("bin/plugin"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        fs::set_permissions(source.join("bin/plugin"), fs::Permissions::from_mode(0o755)).unwrap();
     }
     let hash = eve_install::sha256_hex(&source.join("bin/plugin")).unwrap();
     let abi_json = if abi {

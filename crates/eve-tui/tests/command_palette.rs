@@ -63,15 +63,24 @@ fn all_text(terminal: &Terminal<TestBackend>) -> String {
 #[test]
 fn open_filter_select_and_dispatch_are_deterministic() {
     let mut palette = CommandPalette::new(commands());
-    assert_eq!(palette.handle_key(key(KeyCode::Char('x'))), PaletteAction::Ignored);
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Char('x'))),
+        PaletteAction::Ignored
+    );
     palette.open();
     assert!(palette.is_open());
     for c in "mode".chars() {
-        assert_eq!(palette.handle_key(key(KeyCode::Char(c))), PaletteAction::Updated);
+        assert_eq!(
+            palette.handle_key(key(KeyCode::Char(c))),
+            PaletteAction::Updated
+        );
     }
     assert_eq!(palette.query(), "mode");
     assert_eq!(palette.filtered().len(), 1);
-    assert_eq!(palette.selected().map(|command| command.name.as_str()), Some("model"));
+    assert_eq!(
+        palette.selected().map(|command| command.name.as_str()),
+        Some("model")
+    );
     assert_eq!(
         palette.handle_key(key(KeyCode::Enter)),
         PaletteAction::Dispatch("/model".to_string())
@@ -89,7 +98,10 @@ fn arrows_wrap_empty_query_is_safe_and_escape_never_dispatches() {
         palette.selected().map(|command| command.name.as_str()),
         Some("edit")
     );
-    assert_eq!(palette.handle_key(key(KeyCode::Down)), PaletteAction::Updated);
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Down)),
+        PaletteAction::Updated
+    );
     assert_eq!(
         palette.selected().map(|command| command.name.as_str()),
         Some("help")
@@ -99,7 +111,10 @@ fn arrows_wrap_empty_query_is_safe_and_escape_never_dispatches() {
     }
     assert!(palette.filtered().is_empty());
     assert_eq!(palette.selected(), None);
-    assert_eq!(palette.handle_key(key(KeyCode::Enter)), PaletteAction::Updated);
+    assert_eq!(
+        palette.handle_key(key(KeyCode::Enter)),
+        PaletteAction::Updated
+    );
     assert_eq!(palette.handle_key(key(KeyCode::Esc)), PaletteAction::Close);
     assert!(!palette.is_open());
 }

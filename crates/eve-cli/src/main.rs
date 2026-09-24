@@ -650,11 +650,10 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
     } else if sha256.is_some() || tar_bin.is_some() {
         usage();
     }
-    let (configured_store, allowed_plugins) = user_plugin_settings()
-        .unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(1);
-        });
+    let (configured_store, allowed_plugins) = user_plugin_settings().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
     let mut store_dir = configured_store.to_string_lossy().into_owned();
     let mut positional = positionals.into_iter();
     // Per-action arity: trailing positional is always the store dir.

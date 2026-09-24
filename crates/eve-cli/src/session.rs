@@ -1289,10 +1289,7 @@ impl ChatSession {
     fn read_local_plugin_config() -> (Option<loadout::LocalPluginConfig>, Option<String>) {
         match loadout::load_local_plugin_config(&eve_config::default_config_path()) {
             Ok(config) => (config, None),
-            Err(error) => (
-                None,
-                Some(format!("local plugins disabled ({error})")),
-            ),
+            Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
         }
     }
 
