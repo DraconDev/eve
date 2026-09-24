@@ -9,6 +9,8 @@
 use eve_bash::{run_command, CancelState};
 use eve_core::ids::PluginId;
 use eve_core::lock::{LockError, SessionLock};
+use eve_plugin_api::approval::ToolDescriptor;
+use eve_plugin_api::registry::Contribution;
 use eve_provider::{parse_json, JVal};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -20,7 +22,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+mod abi;
 mod cargo_manifest;
+pub use abi::parse as parse_abi_descriptor;
 pub use cargo_manifest::{materialize_cargo_manifest, read_bundle_spec, sha256_hex, BundleSpec};
 
 pub const MANIFEST_NAME: &str = "eve-plugin.json";
@@ -209,6 +213,19 @@ pub struct Manifest {
     /// Cargo-built plugins: the binary name; `entry` is then
     /// `bin/<name>` (built, never listed). `None` for file plugins.
     pub cargo_binary: Option<String>,
+    /// Host-readable ABI-v0 contribution and tool metadata. This is
+    /// deliberately static: discovery and enable validation never ask
+    /// an unapproved subprocess what it provides.
+    pub abi: Option<AbiDescriptor>,
+}
+
+/// Static host-side ABI-v0 metadata carried by a local manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbiDescriptor {
+    pub protocol: String,
+    pub contributions: Vec<Contribution>,
+    pub tools: Vec<ToolDescriptor>,
+    pub args: Vec<String>,
 }
 
 /// What `install_*` did.
@@ -580,6 +597,10 @@ fn parse_manifest_inner(
             Some(binary.to_string())
         }
     };
+    let abi = match value.get("abi") {
+        None | Some(JVal::Null) => None,
+        Some(spec) => Some(parse_abi_descriptor(name, spec)?),
+    };
     let build = match value.get("build") {
         None | Some(JVal::Null) => None,
         Some(spec) => {
@@ -623,6 +644,7 @@ fn parse_manifest_inner(
         files,
         build,
         cargo_binary,
+        abi,
     })
 }
 

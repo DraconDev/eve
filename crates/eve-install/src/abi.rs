@@ -1,0 +1,215 @@
+//! Static host-side ABI-v0 descriptor parsing for local plugin
+//! manifests. This module is deliberately independent of any child
+//! process: a manifest is inert data until the existing registry,
+//! catalog, approval, and supervisor paths accept it.
+
+use super::InstallError;
+use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::registry::{Contribution, ContributionKind, HookClass};
+use eve_provider::JVal;
+use std::collections::BTreeSet;
+
+const MAX_ABI_ITEMS: usize = 256;
+const MAX_ABI_TEXT: usize = 1024;
+const MAX_PARAM_FIELDS: usize = 32;
+
+fn bad(name: &str, reason: impl Into<String>) -> InstallError {
+    InstallError::Manifest {
+        name: name.to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn required<'a>(name: &str, object: &'a JVal, key: &str) -> Result<&'a JVal, InstallError> {
+    object
+        .get(key)
+        .ok_or_else(|| bad(name, format!("abi missing {key:?}")))
+}
+
+fn string<'a>(name: &str, object: &'a JVal, key: &str) -> Result<&'a str, InstallError> {
+    required(name, object, key)?
+        .as_str()
+        .ok_or_else(|| bad(name, format!("abi.{key} must be a string")))
+}
+
+fn strings(name: &str, object: &JVal, key: &str) -> Result<Vec<String>, InstallError> {
+    let JVal::Arr(items) = required(name, object, key)? else {
+        return Err(bad(name, format!("abi.{key} must be an array")));
+    };
+    if items.len() > MAX_ABI_ITEMS {
+        return Err(bad(name, format!("abi.{key} has too many entries")));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let value = item
+                .as_str()
+                .ok_or_else(|| bad(name, format!("abi.{key} entries must be strings")))?;
+            if value.is_empty() || value.len() > MAX_ABI_TEXT {
+                return Err(bad(name, format!("abi.{key} entry has invalid length")));
+            }
+            Ok(value.to_string())
+        })
+        .collect()
+}
+
+fn contribution_kind(name: &str, value: &str) -> Result<ContributionKind, InstallError> {
+    match value {
+        "tool" => Ok(ContributionKind::Tool),
+        "provider" => Ok(ContributionKind::Provider),
+        "hook" => Ok(ContributionKind::Hook(HookClass::Advisory)),
+        "hook:permission" => Ok(ContributionKind::Hook(HookClass::Permission)),
+        "hook:observer" => Ok(ContributionKind::Hook(HookClass::Observer)),
+        _ => Err(bad(name, format!("unknown ABI contribution kind {value:?}"))),
+    }
+}
+
+fn param_kind(name: &str, value: &str) -> Result<ParamKind, InstallError> {
+    match value {
+        "string" => Ok(ParamKind::String),
+        "integer" => Ok(ParamKind::Integer),
+        "number" => Ok(ParamKind::Number),
+        "boolean" => Ok(ParamKind::Boolean),
+        _ => Err(bad(name, format!("unknown parameter kind {value:?}"))),
+    }
+}
+
+fn fields(name: &str, value: Option<&JVal>, key: &str) -> Result<Vec<ParamField>, InstallError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let JVal::Arr(items) = value else {
+        return Err(bad(name, format!("abi.{key} must be an array")));
+    };
+    if items.len() > MAX_PARAM_FIELDS {
+        return Err(bad(name, format!("abi.{key} has too many fields")));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let field_name = string(name, item, "name")?.to_string();
+        if field_name.is_empty() || field_name.len() > 128 {
+            return Err(bad(name, format!("ABI parameter name is too long")));
+        }
+        if !seen.insert(field_name.clone()) {
+            return Err(bad(name, format!("duplicate ABI parameter {field_name:?}")));
+        }
+        out.push(ParamField {
+            name: field_name,
+            kind: param_kind(name, string(name, item, "kind")?)?,
+        });
+    }
+    Ok(out)
+}
+
+fn descriptor(name: &str, value: &JVal) -> Result<ToolDescriptor, InstallError> {
+    let params_value = required(name, value, "params")?;
+    let required_params = fields(name, params_value.get("required"), "required")?;
+    let optional_params = fields(name, params_value.get("optional"), "optional")?;
+    if required_params.len() + optional_params.len() > MAX_PARAM_FIELDS {
+        return Err(bad(name, "ABI descriptor has more than 32 parameter fields"));
+    }
+    let mut all_names = BTreeSet::new();
+    for field in required_params.iter().chain(optional_params.iter()) {
+        if !all_names.insert(field.name.clone()) {
+            return Err(bad(name, format!("duplicate ABI parameter {:?}", field.name)));
+        }
+    }
+    let tool_name = string(name, value, "name")?.to_string();
+    if tool_name.is_empty() || tool_name.len() > 128 {
+        return Err(bad(name, "ABI tool name has invalid length"));
+    }
+    let description = string(name, value, "description")?.to_string();
+    if description.is_empty() || description.len() > MAX_ABI_TEXT {
+        return Err(bad(name, "ABI tool description must be 1-1024 bytes"));
+    }
+    Ok(ToolDescriptor {
+        name: tool_name,
+        description,
+        params: ParamSchema {
+            required: required_params,
+            optional: optional_params,
+        },
+    })
+}
+
+/// Parse the optional static `abi` object carried by a plugin manifest.
+///
+/// The shape is intentionally small and strict:
+///
+/// ```json
+/// "abi": {
+///   "protocol": "v0",
+///   "contributions": [{"kind":"tool", "name":"example/read"}],
+///   "tools": [{"name":"example/read", "description":"...", "params": {
+///     "required":[{"name":"path", "kind":"string"}], "optional":[]}}],
+///   "args": []
+/// }
+/// ```
+///
+/// Every tool contribution must have exactly one descriptor, and no
+/// descriptor may claim a non-tool contribution. This is checked here
+/// before the manifest can be enabled, without starting its entrypoint.
+pub fn parse(name: &str, value: &JVal) -> Result<super::AbiDescriptor, InstallError> {
+    let protocol = string(name, value, "protocol")?;
+    if protocol != "v0" {
+        return Err(bad(name, format!("unsupported ABI protocol {protocol:?}")));
+    }
+    let JVal::Arr(contribution_values) = required(name, value, "contributions")? else {
+        return Err(bad(name, "abi.contributions must be an array"));
+    };
+    if contribution_values.is_empty() || contribution_values.len() > MAX_ABI_ITEMS {
+        return Err(bad(name, "abi.contributions length is out of range"));
+    }
+    let mut contributions = Vec::with_capacity(contribution_values.len());
+    let mut contribution_names = BTreeSet::new();
+    for item in contribution_values {
+        let kind = contribution_kind(name, string(name, item, "kind")?)?;
+        let contribution_name = string(name, item, "name")?.to_string();
+        if contribution_name.is_empty() || contribution_name.len() > 128 {
+            return Err(bad(name, "ABI contribution name has invalid length"));
+        }
+        if !contribution_names.insert(contribution_name.clone()) {
+            return Err(bad(name, format!("duplicate ABI contribution {contribution_name:?}")));
+        }
+        contributions.push(Contribution {
+            kind,
+            name: contribution_name,
+        });
+    }
+
+    let JVal::Arr(tool_values) = required(name, value, "tools")? else {
+        return Err(bad(name, "abi.tools must be an array"));
+    };
+    if tool_values.len() > MAX_ABI_ITEMS {
+        return Err(bad(name, "abi.tools has too many entries"));
+    }
+    let mut tools = Vec::with_capacity(tool_values.len());
+    let mut tool_names = BTreeSet::new();
+    for item in tool_values {
+        let tool = descriptor(name, item)?;
+        if !tool_names.insert(tool.name.clone()) {
+            return Err(bad(name, format!("duplicate ABI tool {:?}", tool.name)));
+        }
+        tools.push(tool);
+    }
+    let tool_contributions: BTreeSet<&str> = contributions
+        .iter()
+        .filter(|contribution| contribution.kind == ContributionKind::Tool)
+        .map(|contribution| contribution.name.as_str())
+        .collect();
+    let descriptor_names: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    if tool_contributions != descriptor_names {
+        return Err(bad(
+            name,
+            "ABI tool contributions and descriptors must match exactly",
+        ));
+    }
+    let args = strings(name, value, "args")?;
+    Ok(super::AbiDescriptor {
+        protocol: protocol.to_string(),
+        contributions,
+        tools,
+        args,
+    })
+}
