@@ -238,6 +238,7 @@ fn derive_cargo_manifest(project_dir: &Path) -> Result<PathBuf, InstallError> {
         files,
         build: None,
         cargo_binary: binary,
+        abi: None,
     };
     let rendered = render_manifest(&manifest);
     let destination = project_dir.join(MANIFEST_NAME);

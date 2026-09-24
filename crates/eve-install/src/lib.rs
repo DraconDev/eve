@@ -306,6 +306,13 @@ pub struct PluginStatus {
     pub version: String,
     pub enabled: bool,
     pub build_pending: bool,
+    /// Declared ABI protocol, if the manifest carries static runtime
+    /// metadata. `None` means the legacy file-only shape.
+    pub abi: Option<String>,
+    /// Number of tool descriptors declared by the static ABI block.
+    pub tool_count: usize,
+    /// True when the manifest has a complete, host-validated ABI block.
+    pub abi_valid: bool,
 }
 
 /// Knobs for `install_*`. `fail_after_files` is a test-only hook
@@ -1859,6 +1866,9 @@ impl Installer {
                 })?;
         Ok(PluginStatus {
             name: name.to_string(),
+            abi: manifest.abi.as_ref().map(|abi| abi.protocol.clone()),
+            tool_count: manifest.abi.as_ref().map_or(0, |abi| abi.tools.len()),
+            abi_valid: manifest.abi.is_some(),
             version: manifest.version,
             enabled: self.enabled_set().contains(name),
             build_pending: manifest
