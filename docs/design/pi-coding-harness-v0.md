@@ -1,0 +1,99 @@
+# Pi-like coding harness v0
+
+## Scope and architecture
+
+Eve's first coding-harness slice joins existing seams instead of
+introducing a second agent runtime:
+
+```text
+argv / interactive command registry
+              │
+              ▼
+       ChatSession / exec_turn
+              │  OpenAI-compatible SSE + indexed tool deltas
+              ▼
+  complete ToolCallPlan + text/usage
+              │
+              ▼
+ AgentLoop → approval policy → journal/replay → usage
+              │
+              ▼
+ Registry → ToolCatalog → Supervisor → ToolExecutor
+```
+
+The durable `AgentLoop` remains authoritative for turn admission, tool
+approval, journaling, replay, and usage. The TUI and headless `exec`
+surface both submit through `ChatSession`; the TUI package itself only
+renders plain view-model data and performs no I/O.
+
+## The `coding` loadout
+
+`coding` is a named compatibility profile over the existing ABI-v0
+bundle at `dist/loadout/default.json`; it is not a second manifest and
+does not change the frozen protocol. Startup preflights the complete
+bundle before spawning anything:
+
+- bundle name and ABI are exact (`default`, `v0`);
+- all seven expected members are present exactly once, with pinned
+  versions and matching linked crate names;
+- library members are linked first-party crates and have no subprocess
+  descriptors;
+- subprocess descriptors match their ABI manifests;
+- placeholders and plain executable names are validated before lookup;
+- sibling binaries are absolute and executable, while git is resolved
+  from `EVE_GIT_BINARY` or `PATH`.
+
+Activation is transactional. A registry or supervisor failure removes
+already committed plugin IDs in reverse order and shuts down children.
+The active catalog is merged with the host shell/edit catalog and is
+then used by both the provider schema adapter and the durable executor.
+A loadout is authorization, not containment: subprocess tools run with
+ambient user authority and are not sandboxed.
+
+## Commands
+
+One typed registry resolves both `eve` argv and interactive slash input.
+Its categories are session, provider, loadout, tools, trust/policy,
+navigation, and coding. Existing legacy names and argument tails remain
+with their leaf parsers. Unknown names produce deterministic close-name
+suggestions; session-only commands rejected on argv say so explicitly.
+
+The first interactive commands include `/loadout`, `/tools`, and
+`/status`, alongside the established model, policy, trust, edit,
+checkpoint, diff, undo, and navigation commands.
+
+## Provider and tool protocol
+
+The OpenAI-compatible adapter streams text, usage, and tool-call deltas.
+Tool deltas are assembled per provider attempt in an indexed map. A
+successful attempt is published only when the finish reason is
+`tool_calls`, indexes are contiguous, IDs and names are valid, arguments
+are bounded JSON objects, and IDs are unique. Partial state is discarded
+on every retry. Model-originated calls retain provider call IDs and enter
+the same approval gate, supervisor, executor, journal, replay, and usage
+paths as user-initiated calls. Destructive loadout operations retain an
+explicit interactive approval seam; `exec` never silently approves one.
+
+A deliberately unresolved follow-up model turn is outside this first
+slice: the provider response and its complete tool plans are durable, and
+future work can add a provider follow-up contract without changing the
+existing loop or journal ABI.
+
+## Safety boundary
+
+Ordinary tools are YOLO-by-default in a trusted project. Project trust
+is an explicit seam for repository-local docs/assets. Shell, filesystem
+writes/edits, and bash execution are classified as destructive and ask
+by default (configurable, with the prompt state persisted). Subprocess
+plugins are never described as sandboxed. Users should run untrusted
+repositories in a separate container or equivalent environment.
+
+## Verification and rollout
+
+Offline gates use deterministic loopback OpenAI-compatible fixtures. A
+credential-gated, ignored live smoke performs exactly one real request
+when explicitly enabled; ordinary CI and credential-free gates never
+need network access. The phased roadmap in `docs/roadmap.md` tracks
+follow-up model turns, richer provider strategy, recursive project
+resources, and broader orchestration while LSP/DAP, remote execution,
+hosted distribution, and multi-user fleet operation remain out of scope.

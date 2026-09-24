@@ -13,6 +13,35 @@ frontend parity, starter templates, community guide, observability,
 bounded soak harness, local packaging + smoke, provider auth +
 model catalog.
 
+## Coding-harness vertical slice (shipped seam)
+
+The first Pi-like coding slice is documented in
+`docs/design/pi-coding-harness-v0.md`. The named `coding` loadout is a
+compatibility profile over the existing ABI-v0 `dist/loadout/default.json`
+bundle; it is strictly preflighted and transactionally activated, then
+its active catalog feeds the provider schema adapter and the existing
+`AgentLoop` approval/executor/journal/replay/usage path. One typed command
+registry now serves both `eve` argv and interactive slash commands.
+
+The current slice deliberately ends at a durable provider response plus
+complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
+execution, hosted distribution, and multi-user fleet operation remain
+future work. Subprocess tools run with ambient user authority and are not
+sandboxed. The next phases are:
+
+1. **Model follow-up contract:** return structured tool results to the
+   provider and resume the same durable loop without changing ABI v0.
+2. **Provider strategy:** retain one OpenAI-compatible contract while
+   adding cached model switching, explicit timeout/budget policy, and
+   recorded per-model evals.
+3. **Resource trust and discovery:** extend the explicit project-trust
+   seam to repo-local skills/templates/plugins, then add scoped recursive
+   `AGENTS.md` discovery.
+4. **UX depth:** richer diff/checkpoint/approval views, command palette
+   metadata, and sparse status refinements over the same pure TUI model.
+5. **Orchestration:** bounded background tasks, fresh-context review,
+   and session-owned goal/checkpoint workflows over the existing journal.
+
 ## Where Eve stands vs the field (honest, Sept 2026)
 
 - **Codex (Rust) — the pace car.** Ahead on everything a daily
