@@ -5723,9 +5723,14 @@ mod tests {
                 args: encode_command("printf later-success"),
             },
         ]);
+        let result = session.exec_turn("headless");
         assert_eq!(
-            session.exec_turn("headless"),
-            Err("tool execution failed or was refused".to_string())
+            result,
+            Err("tool execution failed or was refused".to_string()),
+            "calls: {:?}; queue: {:?}; banner: {}",
+            *session.calls.borrow(),
+            session.queue.borrow(),
+            banner_text(&session)
         );
         assert_eq!(
             *session.calls.borrow(),
