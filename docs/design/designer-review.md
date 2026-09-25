@@ -28,7 +28,7 @@ All findings were either accepted (applied to the documents, noted where) or exp
 
 - **D1 — v1 enforcement posture.** Default: approval-policy-only + process separation; capability manifests advisory until M3; OS sandbox as explicit post-M3 backlog decision. *Owner sign-off requested at next review because it changes install-time trust copy; safest contract-preserving default chosen meanwhile.*
 - **D2 — first-party fast lane.** Permit in-process first-party tools behind identical traits after conformance covers the seams (default: permit; subprocess at M1 as contract validation).
-- **D3 — TUI base.** ratatui default confirmed by Codex precedent (pinned `fcf05456`, separate tui crate); existing revisit trigger at M0/M5 suffices.
+- **D3 — frontend renderer.** The former ratatui/TUI choice is historical; current work targets the web/RPC and headless projections.
 - **D4 — Grok reference.** Owner confirmation outstanding; no design dependency. `xai-org/grok-build` remains the recorded candidate only.
 
 ## Disposition completeness

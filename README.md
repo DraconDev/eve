@@ -1,7 +1,9 @@
 # Eve
 
-A Rust coding-agent harness with a default TUI, extensive community-oriented
-runtime plugin support, and a tiny trusted core.
+A Rust coding-agent harness with a local web workbench, headless/CLI
+frontends, extensive community-oriented runtime plugin support, and a
+tiny trusted core. The former TUI is retired and is not a supported
+product surface.
 
 This repository currently contains the **bootstrap workspace** (EVE-02) and the
 approved research/design documents. The implementation follows the gated
@@ -15,12 +17,12 @@ with the dependency roadmap in
 |---|---|---|
 | `eve-core` | Trusted kernel contracts (event spine, journal, agent loop) | nothing |
 | `eve-plugin-api` | Public subprocess plugin protocol (v0 framing, byte caps) | nothing |
-| `eve-tui` | Default frontend host (no business logic, no core imports) | nothing |
-| `eve-cli` | Binary wiring across the three contracts | all three |
+| `eve-web` | Localhost web transport and neutral session projection | eve-frontend, eve-core |
+| `eve-cli` | Binary wiring across core, web, and headless contracts | workspace runtime crates |
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,
-UI libraries or each other; the CLI is the only composition point. The
-dependency graph is checked on every change to these manifests.
+UI libraries or each other; `eve-cli`/`eve-web` are composition points.
+The dependency graph is checked on every change to these manifests.
 
 ## Toolchain policy
 

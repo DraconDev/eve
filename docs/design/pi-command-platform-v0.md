@@ -337,6 +337,6 @@ this slice.
 | Approval owns keyboard priority | `pending_approval_keeps_keyboard_priority_over_an_open_palette` in `crates/eve-cli/src/session.rs` |
 | Web projection and durable replay | `crates/eve-web` tests and `crates/eve-cli` web adapter |
 | Inert discovery, allowlisting, ABI-v0 validation, shared activation, rollback | `crates/eve-cli/tests/local_plugins.rs` and `crates/eve-install/tests/install.rs` |
-| Default seven-member loadout through the production path | `crates/eve-m0/tests/loadout_gate.rs`, `crates/eve-cli/tests/coding_session.rs`, and `dist/loadout/default.json` |
+| Default six-member loadout through the production path | `crates/eve-m0/tests/loadout_gate.rs`, `crates/eve-cli/tests/coding_session.rs`, and `dist/loadout/default.json` |
 | Exact community facts and honest safety wording | `crates/eve-community/tests/guide.rs` and `docs/community/plugin-guide.md` |
 | Workspace quality, negative gates, and MSRV | `scripts/verify.sh` and `scripts/test-gates.sh` |

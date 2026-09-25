@@ -63,9 +63,8 @@ only. No sleeps; every wait is a supervisor deadline or a bounded
    in-band on the command call; the outcome is `Cancelled`; after
    close and reopen the history is dense, high-water matches, and
    the cancelled call is settled (no phantom re-dispatch on a
-   resumed run). `HeadlessRunner` replay plus `ChatView::apply_event`
-   over the same events must surface the same session text, and the
-   `TestBackend` render must contain it: TUI and headless agree.
+   resumed run). `HeadlessRunner` replay plus the web/RPC projection over
+   the same events must surface the same session text and tool state.
 5. **Evidence report** `docs/design/reviews/eve30-evidence/`: gate
    disposition table plus `verify.sh` logs and checksums, same shape
    as prior gates.

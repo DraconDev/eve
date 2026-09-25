@@ -1,5 +1,9 @@
 # Eve implementation backlog
 
+> **Current implementation note:** rows that mention the former TUI are
+> historical planning records. The TUI is retired; current frontend
+> acceptance is CLI/web/headless projection and durable replay.
+
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
 Sources: [architecture](eve-architecture.md), [milestone plan](implementation-plan.md), [Designer dispositions](designer-review.md), and the queued EVE-01–EVE-51 objectives. The research/design goal was approved at **2026-09-17T17:30:43.319Z**, after two repair rounds: [archived verdict](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history). Approval covers the research and design, not unbuilt software.
@@ -56,7 +60,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-18 | Public tool registry and approval policy | EVE-17 | M0 | Denial and unavailable approval prevent dispatch |
 | EVE-19 | Fake-provider core agent loop | EVE-18 | M0 | Deterministic turn/tool/cancel/restart behaviors |
 | EVE-20 | Library-independent frontend host contract | EVE-19 | M0 | Headless reference consumer and capabilities |
-| EVE-21 | Minimal ratatui chat interface | EVE-20 | M0 | Render/resize/Unicode/restoration tests |
+| EVE-21 | Former TUI interface (retired; historical) | EVE-20 | M0 (retired) | Superseded by CLI/web/headless projection gates |
 | EVE-22 | M0 integrated exit gate | EVE-21 | M0 exit | All M0 (a–l) and quality gates pass |
 | EVE-23 | Filesystem subprocess plugin | EVE-22 | M1 | Temporary-workspace edits, conflicts, paths and limits |
 | EVE-24 | Shell subprocess plugin | EVE-23 | M1 | Harmless command, exit, saturation and cancellation tests |
@@ -69,7 +73,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-31 | Configuration precedence and secret handling | EVE-30 | M2 | Invalid/missing config and redaction fixtures |
 | EVE-32 | MCP stdio/HTTP adapter | EVE-31 | M2 | Negotiation, permission, timeout and no replay on death |
 | EVE-33 | Local/pinned-source plugin installation lifecycle | EVE-32 | M2 | Locking, checksum, approval and atomic rollback |
-| EVE-34 | Markdown, viewport and input usability | EVE-33 | M2 | Long-transcript/resize/Unicode/parity tests |
+| EVE-34 | Markdown, viewport and input usability (CLI/web projection) | EVE-33 | M2 | Long-transcript/Unicode/parity tests |
 | EVE-35 | Declarative commands/prompts and session navigation | EVE-34 | M2 | Discovery/collision/resume and branch semantics |
 | EVE-36 | Bounded model context and compaction hooks | EVE-35 | M2 | Context reduction preserves journal provenance |
 | EVE-37 | Optional orchestration contract design only | EVE-36 | M2 | Ownership/budget/cancel design; no recursive runtime |
@@ -80,8 +84,8 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-42 | WASM host-call and resource failure verification | EVE-41 | M3 exit | Blocked-call cancellation and repeat reclamation |
 | EVE-43 | Local release artifact pipelines | EVE-42 | M4 | Artifact/checksum/notices/supported-target smoke tests |
 | EVE-44 | Distribution upgrade and rollback verification | EVE-43 | M4 exit | Channel/version/checksum/interruption tests |
-| EVE-45 | Declarative UI contributions | EVE-44 | M5 | Ownership, quota, updates, disposal and mode fixtures |
-| EVE-46 | Independent fixture frontend | EVE-45 | M5 | Public-only control/approval/cancel/resync conformance |
+| EVE-45 | Declarative UI contributions (RPC/web + headless contract) | EVE-44 | M5 | Ownership, quota, updates, disposal and mode fixtures |
+| EVE-46 | Independent fixture frontend (headless/RPC) | EVE-45 | M5 | Public-only control/approval/cancel/resync conformance |
 | EVE-47 | Rust/TS/Python plugin starter templates | EVE-46 | M5 | Clean-directory applicable conformance in all three |
 | EVE-48 | Community, compatibility and catalog guides | EVE-47 | M5 exit | Implemented-contract examples; no hosted registry |
 | EVE-49 | Process-tree and storage measurement harness | EVE-48 | M6 | Short attributable runs and missing-metric reporting |
@@ -101,7 +105,7 @@ All code-changing items inherit bounded `cargo fmt --check`, `cargo check --work
 | M0 (a) | EVE-05, EVE-19 | Scripted model drives deterministic multi-turn tool behavior |
 | M0 (b) | EVE-04, EVE-08–EVE-10 | Crash/resume, torn tail, version and branch/parent fields preserve durable prefix |
 | M0 (c) | EVE-06, EVE-16–EVE-17 | Handshake/invocation/cancel/crash plus cancel-ignored escalation and outcome-unknown |
-| M0 (d) | EVE-20–EVE-21 | TUI and headless exercise identical frontend contract with test render backend |
+| M0 (d) | EVE-20–EVE-21 | Web/RPC and headless exercise the identical frontend contract; former TUI gate is retired |
 | M0 (e) | EVE-06–EVE-07 | Bounded queues, lag markers, frame-size and output-byte caps |
 | M0 (f) | EVE-09, EVE-15–EVE-17 | Startup cancellation drops stalled contributor and leaves writer reopenable |
 | M0 (g) | EVE-09, EVE-17, EVE-19 | Shutdown drains durably in both persistence/loop mount orders |

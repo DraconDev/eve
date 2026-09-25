@@ -88,7 +88,7 @@ Units 1–11 below are the program plan; their implementation status and
 contracts are tracked in `docs/roadmap.md`. The command-first terminal
 slice and local ABI-v0 activation bridge are canonical in
 `docs/design/pi-command-platform-v0.md`: `default` and `coding` alias
-the same seven-member manifest, local manifests use the existing
+the same six-member manifest, local manifests use the existing
 catalog/supervisor/executor path, activation is transactional, and there
 is no hot reload or hosted registry.
 
@@ -181,7 +181,7 @@ rules). Each unit is independently shippable and gated.
   `eve-conformance`. Rust SDK first (Units 1–2 unblock authors).
 - **Unit 7 — Default loadout bundle.**
   Surfaces: bundle definition (core + fs/bash/git/provider/skills/
-  TUI, pinned versions), clean-profile mocked workflows, bundle
+  web/headless projections, pinned versions), clean-profile mocked workflows, bundle
   conformance test. Built-ins stay behind the public ABI.
 - **Unit 8 — Zero-migration discovery (read-only).**
   Surfaces: `crates/eve-config` (native `AGENTS.md` + known-dirs

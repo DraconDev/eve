@@ -46,7 +46,7 @@ Three bounds, all marked in the journaled verdict line:
 - Per-stream caps (8 KiB stdout, 8 KiB stderr): each truncates
   with a marker. Pipes drain on reader threads — a child filling
   its pipe cannot deadlock the waiter, and an infinite emitter
-  cannot OOM the TUI (readers stop past the cap and drop the
+  cannot OOM the active projection (readers stop past the cap and drop the
   pipe).
 - Verdict: `[exit 0]`, `[exit N]`, or the timeout note. Failing
   commands journal output plus code — the output is the result,

@@ -4,7 +4,7 @@ Proves frontend replacement: a minimal separate frontend consuming
 only public contracts — `eve-frontend` (session reads, UI
 contributions), `eve-plugin-api` (approval catalog/gate), and
 `eve-supervise` (structured cancellation). It names no `eve-core`
-module, no `eve-tui` item, and no rendering library; the contract
+module, no frontend-runtime item, and no rendering library; the contract
 parameter types it needs (`SessionId`, `Sequence`, `SpineEvent`,
 `ResyncReducer`, `PluginId`, …) are re-exported from `eve-frontend`
 precisely so an independent frontend depends on the contract crate
@@ -58,8 +58,9 @@ fixture library itself never names `eve-core`.
 
 ## Non-goals
 
-- No pixels, no TTY, no ratatui TestBackend: TUI widget behavior
-  stays in `eve-tui`'s suite; this crate proves the contract seam.
+- No pixels, no TTY, and no rendering-library dependency: this crate
+  proves the contract seam independently of the supported web/RPC and
+  headless projections.
 - No new protocol: every call the fixture makes already exists in
   the v0/v1 contracts; the only additive change is the
   `eve-frontend` re-export block, which names no new API.

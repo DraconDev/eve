@@ -19,10 +19,9 @@ log is append-only truth.
   converge. The loop itself journals nothing on deny — a pinned
   core invariant — so the session transcripts the decision
   exactly once at its own layer.
-- **Ask**: the first escape pauses for a TUI prompt
-  (`y allow / n deny: allow tool/shell <command>?`), rendered
-  from the existing `PermissionPrompt` with the decision hint
-  first. `y` seeds one approval and dispatches — the gate caches
+- **Ask**: the first escape pauses for the active frontend approval prompt
+  (`y allow / n deny: allow tool/shell <command>?`), rendered from the
+  existing `PermissionPrompt` with the decision hint first. `y` seeds one approval and dispatches — the gate caches
   it, so later escapes skip the prompt and record
   `AllowedBySession`. `n` seeds one refusal and still dispatches,
   so the `DeniedByAsk` row exists before it journals; refusals

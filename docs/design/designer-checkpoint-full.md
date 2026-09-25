@@ -18,7 +18,7 @@ Scope: eve-architecture.md, implementation-plan.md, harnesses.md vs evidence in 
 12. **P2 — "MCP-compatible subset" framing risks freezing MCP tool-schema assumptions into Eve's ceiling** (research correction #5; reviews show MCP as tool/resource/prompt interop only). Fix: define Eve's own versioned tool schema; keep MCP mapping in the eve-mcp adapter.
 
 ## B. Trusted-core vs plugin boundary (per evidence)
-13. Core list is defensible as-is (loader/spine/journal invariants/capability brokering are trusted in every reviewed project — Codex core crates, Cordis machinery, pi core). Boundary changes required: add journal schema versioning + branch/parent fields to core invariants (5 above); add explicit v1 enforcement-posture statement (2); ensure protocol codec and negotiation stay core but TUI types/styling never enter core contracts (Codex app-server lesson; zerostack Engine↔TUI counterexample). Compaction stays a core-executed operation with policy hooks only.
+13. Core list is defensible as-is (loader/spine/journal invariants/capability brokering are trusted in every reviewed project — Codex core crates, Cordis machinery, pi core). Boundary changes required: add journal schema versioning + branch/parent fields to core invariants (5 above); add explicit v1 enforcement-posture statement (2); ensure protocol codec and negotiation stay core but frontend types/styling never enter core contracts (Codex app-server lesson; zerostack Engine↔frontend counterexample). Compaction stays a core-executed operation with policy hooks only.
 
 ## C. Claims the evidence does not support
 14. "Single most effective community-support lever observed across ecosystems" (conformance suite) — reviews infer conformance tests are valuable; nothing ranks levers. Soften to "highest-leverage practice inferred from the reviewed ecosystems' own test seams."
@@ -34,7 +34,7 @@ Scope: eve-architecture.md, implementation-plan.md, harnesses.md vs evidence in 
 ## Open decisions (recommended defaults)
 - D1: v1 enforcement posture = approval-policy-only, OS sandbox as explicit post-M3 backlog decision — needs owner sign-off (changes install-time trust copy).
 - D2: first-party tools subprocess at M1, in-process fast lane permitted later behind identical traits (default: permit).
-- D3: ratatui default confirmed by Codex precedent (C5); existing revisit trigger suffices.
+- D3: the former TUI renderer choice is historical; current frontend work uses the web/RPC and headless projections.
 - D4: Grok candidate confirmation — owner action outstanding; not a design dependency.
 
 BLOCKERS: none

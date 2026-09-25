@@ -20,7 +20,7 @@ in-flight turn — usage is never journaled without its text.
 
 `stream_turn` sums `Chunk::Usage` across all attempts (failed
 attempts still consumed tokens: they bill too) and times the whole
-turn. The TUI driver pushes one `ProviderEvent::Usage` per
+turn. The active frontend driver pushes one `ProviderEvent::Usage` per
 submitted line between the text chunk and `TurnEnd`; the echo
 fallback pushes none (no provider call, nothing to bill), and a
 failed turn journals nothing (no facts to record). The parser

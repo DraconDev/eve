@@ -5,7 +5,7 @@
 | M2 acceptance | Coverage |
 | --- | --- |
 | Local/pinned install lifecycle | `eve-install/tests/install.rs` (12): interruption, conflicts, checksums, idempotent removal, build approval, no ambient scripts, pinned git, lock contention, recovery sweep |
-| Markdown/viewport/input + headless parity | `eve-tui/tests/chat.rs` (26) + `eve-frontend` parity legs in M1-D |
+| Markdown/viewport/input + headless/web parity | `eve-frontend`/`eve-web` projection legs in M1-D |
 | Commands/prompts + resume/list + branches | `eve-commands/tests/discover.rs` (8+2), `eve-core/tests/segments.rs` listing (3), `eve-loop/tests/nav.rs` (2), `eve-cli/tests/nav.rs` (3) |
 | Bounded context + compaction | `eve-core` context units (3), `eve-loop/tests/compact.rs` (6) |
 | Config precedence/secrets/redaction | `eve-config/tests/config.rs` |
@@ -30,10 +30,9 @@ No sleeps; every wait is a client deadline.
    (contribution + descriptor from live `list_tools`); the echo
    settles with durable output; reopen continues numbering and the
    five-fact history replays dense.
-3. **M2-C parity** (`headless_and_tui_agree_on_alpha_session`):
-   `HeadlessRunner` replay drives `ChatView`; session text, tool
-   standing, and turn marker surface in the view and in the
-   `TestBackend` render.
+3. **M2-C parity** (`headless_and_web_agree_on_alpha_session`):
+   `HeadlessRunner` replay and the web/RPC projection agree on session
+   text, tool state, and turn markers.
 4. **Evidence report** `docs/design/reviews/eve38-evidence/`:
    disposition table separating tested behavior, portability gaps,
    and deferred features.

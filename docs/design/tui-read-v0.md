@@ -1,9 +1,13 @@
-# TUI read path v0 (`eve-tui`, EVE-34)
+# TUI read path v0 — superseded historical design
+
+> **Superseded:** `eve-tui` was retired. The current read path is the
+> local web/RPC projection plus headless replay; this document is kept
+> only as historical contract context.
 
 Readable sessions: bounded markdown, windowed transcript, keyboard/mouse
 navigation, copy-friendly export, explicit permission/error states. Pixels
 only — no journal, lock, quota, provider, or dispatch state, per
-`tui-chat-v0.md`. Headless parity is projection parity: the same event
+`tui-chat-v0.md`. Historical headless parity is projection parity: the same event
 stream projected into `ChatView` must carry the same facts, in order, as
 the headless `TranscriptReducer` consumes — asserted, not folklore.
 

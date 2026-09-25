@@ -22,9 +22,9 @@ argv / interactive command registry
 ```
 
 The durable `AgentLoop` remains authoritative for turn admission, tool
-approval, journaling, replay, and usage. The TUI and headless `exec`
-surface both submit through `ChatSession`; the TUI package itself only
-renders plain view-model data and performs no I/O.
+approval, journaling, replay, and usage. The local web/RPC and headless
+`exec` surfaces both submit through `ChatSession`; the web adapter
+projects plain view-model data and performs no independent runtime I/O.
 
 ## The `coding` loadout
 
@@ -34,7 +34,7 @@ does not change the frozen protocol. Startup preflights the complete
 bundle before spawning anything:
 
 - bundle name and ABI are exact (`default`, `v0`);
-- all seven expected members are present exactly once, with pinned
+- all six expected members are present exactly once, with pinned
   versions and matching linked crate names;
 - library members are linked first-party crates and have no subprocess
   descriptors;
@@ -56,8 +56,8 @@ The canonical taxonomy, palette state model, help metadata, cross-surface
 errors, and headless/TTY evidence are specified in
 `docs/design/pi-command-platform-v0.md`. One typed registry resolves both
 `eve` argv and interactive slash input while established leaf parsers keep
-ownership of argument tails. The pure TUI projects that registry; it never
-becomes a second dispatcher or I/O path.
+ownership of argument tails. The web/RPC and headless projections share
+that registry; neither becomes a second dispatcher or I/O path.
 
 `/loadout`, `/tools`, and `/status` sit alongside the established model,
 policy, trust, edit, checkpoint, restore, compact, diff, undo, resume, and

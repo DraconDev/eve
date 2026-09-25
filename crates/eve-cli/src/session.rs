@@ -16,6 +16,7 @@ use eve_web::view::{
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -1116,6 +1117,10 @@ pub(crate) struct ChatSession {
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
+    #[cfg(test)]
+    /// Number of deliberate real-root reopen failures for restore
+    /// rollback tests. Production has no fault-injection state.
+    restore_open_failures: usize,
 }
 
 impl ChatSession {
@@ -1229,6 +1234,8 @@ impl ChatSession {
             commands,
             loadout_status,
             tool_defs,
+            #[cfg(test)]
+            restore_open_failures: 0,
         };
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
@@ -1798,6 +1805,107 @@ impl ChatSession {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn open_restore_loop(
+        &mut self,
+        root: &Path,
+        queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
+    ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
+        #[cfg(test)]
+        if root == self.root && self.restore_open_failures > 0 {
+            self.restore_open_failures -= 1;
+            return Err("injected restore open failure".to_string());
+        }
+        Self::open_loop_settled(
+            root,
+            queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.sandbox,
+            self.destructive_ask,
+            Some(&self.project_dir),
+        )
+    }
+
+    /// Last-resort restore path: materialize the exact pre-restore
+    /// journal in a fresh sibling root and open a real loop there.
+    /// This is used only when both the replacement and the real-root
+    /// rollback cannot be opened; it prevents a failed restore from
+    /// leaving the live loop attached to a deleted parking directory.
+    fn open_restore_fallback(
+        &self,
+        original: &[(String, Vec<u8>)],
+    ) -> Result<
+        (
+            PathBuf,
+            AgentLoop<QueueProvider, ChatExecutor>,
+            Rc<RefCell<VecDeque<ProviderEvent>>>,
+        ),
+        String,
+    > {
+        let seq = RESTORE_PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let parent = self.root.parent().unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session");
+        let root = parent.join(format!(
+            "{stem}.restore-recovery-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root)
+            .map_err(|error| format!("cannot create recovery root {}: {error}", root.display()))?;
+        let segments = root.join("segments");
+        std::fs::create_dir(&segments).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&root);
+            format!("cannot create recovery segments: {error}")
+        })?;
+        for (name, bytes) in original {
+            let path = segments.join(name);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| {
+                    let _ = std::fs::remove_dir_all(&root);
+                    format!(
+                        "cannot materialize recovery segment {}: {error}",
+                        path.display()
+                    )
+                })?;
+            file.write_all(bytes).map_err(|error| {
+                let _ = std::fs::remove_dir_all(&root);
+                format!("cannot write recovery segment {}: {error}", path.display())
+            })?;
+            file.sync_all().map_err(|error| {
+                let _ = std::fs::remove_dir_all(&root);
+                format!("cannot sync recovery segment {}: {error}", path.display())
+            })?;
+        }
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        match Self::open_loop_settled(
+            &root,
+            &queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.sandbox,
+            self.destructive_ask,
+            Some(&self.project_dir),
+        ) {
+            Ok(loop_) => Ok((root, loop_, queue)),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&root);
+                Err(error)
             }
         }
     }
@@ -3005,18 +3113,9 @@ impl ChatSession {
         drop(old_loop);
 
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
-        let restore_result = restore_segments(&self.root, &snapshot).and_then(|()| {
-            Self::open_loop_settled(
-                &self.root,
-                &queue,
-                &self.calls,
-                &self.shell_limits,
-                &self.shell_output,
-                &self.sandbox,
-                self.destructive_ask,
-                Some(&self.project_dir),
-            )
-        });
+        let root = self.root.clone();
+        let restore_result =
+            restore_segments(&root, &snapshot).and_then(|()| self.open_restore_loop(&root, &queue));
         match restore_result {
             Ok(loop_) => {
                 self.agent_loop = loop_;
@@ -3030,21 +3129,13 @@ impl ChatSession {
                 // changing files. Restore the exact pre-operation
                 // bytes and reopen the original journal before
                 // reporting the failed restore.
-                let rollback = restore_segments(&self.root, &original);
+                let rollback = restore_segments(&root, &original);
                 let rollback_queue: Rc<RefCell<VecDeque<ProviderEvent>>> =
                     Rc::new(RefCell::new(VecDeque::new()));
-                let reopened = rollback.and_then(|()| {
-                    Self::open_loop_settled(
-                        &self.root,
-                        &rollback_queue,
-                        &self.calls,
-                        &self.shell_limits,
-                        &self.shell_output,
-                        &self.sandbox,
-                        self.destructive_ask,
-                        Some(&self.project_dir),
-                    )
-                });
+                let reopened = match rollback {
+                    Ok(()) => self.open_restore_loop(&root, &rollback_queue),
+                    Err(error) => Err(error),
+                };
                 match reopened {
                     Ok(loop_) => {
                         self.agent_loop = loop_;
@@ -3053,14 +3144,44 @@ impl ChatSession {
                         self.view.show_error(&format!(
                             "restore failed; original session reopened: {reason}"
                         ));
+                        let _ = std::fs::remove_dir_all(&park);
                     }
                     Err(rollback_reason) => {
-                        self.view.show_error(&format!(
-                            "restore failed ({reason}); original session could not be reopened: {rollback_reason}"
-                        ));
+                        // If the real root cannot be reopened after the
+                        // rollback, move the proven pre-restore journal to
+                        // a fresh sibling session root rather than leaving
+                        // the live loop attached to a soon-deleted parking
+                        // directory. The fallback is a valid live session;
+                        // the error names its recovery path explicitly.
+                        let recovery_root = self.open_restore_fallback(&original);
+                        match recovery_root {
+                            Ok((fallback_root, loop_, fallback_queue)) => {
+                                self.root = fallback_root;
+                                self.agent_loop = loop_;
+                                self.queue = fallback_queue;
+                                self.apply_policy_rule(rule);
+                                self.view.show_error(&format!(
+                                    "restore failed ({reason}); original reopen failed ({rollback_reason}); live session recovered at {}",
+                                    self.root.display()
+                                ));
+                                let _ = std::fs::remove_dir_all(&park);
+                            }
+                            Err(fallback_reason) => {
+                                // Keep the parking directory and its live
+                                // loop as the last-resort writable session;
+                                // deleting it would turn an already failed
+                                // recovery into writes to a missing path. The
+                                // configured root must follow the loop so a
+                                // later restart targets the same journal.
+                                self.root = park.clone();
+                                self.view.show_error(&format!(
+                                    "restore failed ({reason}); original reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session remains at {}",
+                                    self.root.display()
+                                ));
+                            }
+                        }
                     }
                 }
-                let _ = std::fs::remove_dir_all(&park);
                 return;
             }
         }
@@ -6359,6 +6480,38 @@ mod tests {
                 .any(|line| line.contains("view matches journal")),
             "post-restore turns converge"
         );
+    }
+
+    /// A failed replacement and failed real-root rollback must still leave
+    /// a writable live loop on a fresh recovery root, never on a deleted
+    /// parking directory.
+    #[test]
+    fn restore_failure_keeps_a_live_recovery_root() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before restore");
+        type_line(&mut session, "/checkpoint safe");
+        session.restore_open_failures = 2;
+        let original_root = session.root.clone();
+        type_line(&mut session, "/restore safe");
+        assert_ne!(session.root, original_root, "fallback root is distinct");
+        assert!(
+            session.root.join("segments").is_dir(),
+            "fallback journal exists"
+        );
+        assert!(
+            session
+                .view
+                .banner()
+                .is_some_and(|banner| matches!(banner, Banner::Error(text) if text.contains("live session recovered at"))),
+            "fallback is reported: {:?}",
+            session.view.banner()
+        );
+        type_line(&mut session, "after fallback");
+        type_line(&mut session, "/diff");
+        assert!(system_lines(&session)
+            .iter()
+            .any(|line| line.contains("view matches journal")));
     }
 
     /// Unknown checkpoint names refuse with the state untouched.

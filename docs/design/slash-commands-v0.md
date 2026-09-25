@@ -2,10 +2,10 @@
 
 This file records the original EVE-56 navigation slice. The current
 command taxonomy, `/` palette, argument hints, surface/trust/destructive
-markers, stable unknown/unavailable errors, and shared headless/TUI
+markers, stable unknown/unavailable errors, and shared headless/web/RPC
 contract are canonical in `docs/design/pi-command-platform-v0.md`.
 
-`/` lines in the TUI dispatch to session commands; anything else submits
+`/` lines in the active frontend dispatch to session commands; anything else submits
 a turn. Commands run through `handle_key`, the same function the fullscreen
 loop forwards keystrokes to. Tests type characters plus Enter with a
 no-op painter, while a separate pure-palette suite covers filtering,

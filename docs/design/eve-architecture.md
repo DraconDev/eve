@@ -1,10 +1,19 @@
 # Eve architecture
 
+> **Current implementation note:** the supported frontend direction is
+> CLI + localhost web with a headless/event-log seam. TUI references in
+> this historical architecture document are superseded unless explicitly
+> labelled as future or research context.
+
 Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
 
 ## Goal shape
 
-Eve is a Rust coding-agent harness: a terminal application that orchestrates LLM-driven agent sessions with tools, plus headless/automation modes. Priority order from the owner: (1) extensive community-oriented runtime plugin support from day one, (2) a default TUI, (3) a tiny trusted core, (4) bounded long-session resource behavior. Plugin-first wins ties.
+Eve is a Rust coding-agent harness: a CLI and local web application
+that orchestrates LLM-driven agent sessions with tools, plus
+headless/automation modes. The former default TUI is retired; current
+priority is the CLI/web contract, a tiny trusted core, and bounded
+long-session resource behavior.
 
 ## Recommended architecture
 
@@ -20,9 +29,9 @@ Only the following, all versioned and auditable:
 4. **Agent loop + provider contract** — the turn engine as the default `AgentDriver` implementation, behind a versioned trait; loop-policy hooks follow DeepSeek's pattern where plugins interpose on turn boundaries without replacing the driver (`dsh-loop-continue` steering on `agent/turn-stopping`, pinned `a4c7a47`); full driver replacement stays possible through the same trait but is not promised at v1 compatibility level.
 5. **Tool registry + permission gate** — capability declarations, approval policy, deny/allow decisions recorded to the session log.
 6. **Plugin host(s)** — loader, manifest validation, lifecycle (install/enable/disable/remove), protocol negotiation, resource quotas.
-7. **Headless host + default TUI host** — both are consumers of the same public contracts; the TUI is replaceable (see "Frontend" below).
+7. **Headless host + local web host** — both are consumers of the same public contracts; the browser projection is replaceable (see "Frontend" below).
 
-Also core-owned: compaction (core-executed operation with policy hooks only), protocol codec and version negotiation. **TUI types and styling never enter core contracts** (Codex app-server lesson; zerostack's Engine↔TUI import cycle is the counterexample).
+Also core-owned: compaction (core-executed operation with policy hooks only), protocol codec and version negotiation. **Frontend-specific types and styling never enter core contracts** (Codex app-server lesson; zerostack's Engine↔frontend import cycle is the counterexample).
 Explicitly **not** in core: specific providers, bash/fs/git tools, MCP client, web search, memory, subagents, UI widgets, skills/prompts, packaging client logic beyond minimal manifest validation.
 
 ### First-party features as plugins
@@ -48,7 +57,7 @@ Subprocess is the deliberate default over WASM for v1: it is what lets a Python 
 - **Providers**: `Provider`/`Model` traits for chat/completion backends; first-party OpenAI/Anthropic/OpenRouter/Ollama support ships as trusted modules implementing the same traits, with at least one shipped as an external subprocess plugin to keep the contract honest. Provider-class conformance (streaming chunk semantics, mid-stream cancellation, transport-death → outcome-unknown, usage/finish events, backpressure byte caps) is a day-one gate — no reviewed project ships a provider cross-process, so this seam is Eve's own validated novelty, not a copied pattern.
 - **Agent policy / loop interposition**: turn-boundary hooks (pre/post tool, permission asks, turn-stopping observers) with explicit ordering and failure semantics — DeepSeek's serial vs `next()` waterfall contracts and Pi's first-`{block:true}`-wins, fail-safe `tool_call` dispatch (both pinned) are the references; modeled loosely on OpenCode's hook names (pinned `5a833585`) but with specified per-class error policy rather than log-and-ignore.
 - **Session observers / persistence projections**: durable event subscription with reconstruction from the journal; projections as separate versioned plugins (DeepSeek's persistence/projections split is the reference). The journal's format invariants stay core-owned (writer policy, torn-tail recovery, format version, segmentation/retention and snapshot-boundary policy); what plugins may replace is projection/custom-entry behavior — full persistence-engine replacement is not a v1 promise.
-- **Frontend**: declarative UI contributions (panels, status items, prompt widgets) from any plugin class. The contribution contract specifies, already at the M0 seam freeze: **ownership** (host owns all rendering; a contribution is declarative content plus typed update events, never a draw loop), **update/disposal semantics** (updates arrive as typed events; a contribution is disposed with its owning plugin in reverse registration order), **validation and quotas** (host validates schema and enforces per-plugin item/byte budgets before display), and **mode fallback** (every contribution declares its full-TUI / RPC-dialog / headless-null representation; headless is explicit absence, never silent — closing pi's mode-dependent UI gap at `a8b3dd1`). Widget schema details are deliberately deferred to M5; the lifecycle contract above is not. Full frontend replacement is a separate, explicitly versioned "frontend contract" — Codex's app-server-client (init/capability handshake, typed request/notification flow, in-process/remote transports, pinned `fcf05456`) is the strongest observed seam and the model to beat, while avoiding its `legacy_core` leak. The ratatui-based default TUI and the headless mode are the two reference consumers of the identical contract (zerostack's Engine↔TUI import cycle at `9744dbd` is the parity counterexample).
+- **Frontend**: declarative UI contributions (panels, status items, prompt widgets) from any plugin class. The contribution contract specifies, already at the M0 seam freeze: **ownership** (host owns all rendering; a contribution is declarative content plus typed update events, never a draw loop), **update/disposal semantics** (updates arrive as typed events; a contribution is disposed with its owning plugin in reverse registration order), **validation and quotas** (host validates schema and enforces per-plugin item/byte budgets before display), and **mode fallback** (every contribution declares its full-TUI / RPC-dialog / headless-null representation; headless is explicit absence, never silent — closing pi's mode-dependent UI gap at `a8b3dd1`). Widget schema details are deliberately deferred to M5; the lifecycle contract above is not. Full frontend replacement is a separate, explicitly versioned "frontend contract" — Codex's app-server-client (init/capability handshake, typed request/notification flow, in-process/remote transports, pinned `fcf05456`) is the strongest observed seam and the model to beat, while avoiding its `legacy_core` leak. The current web/RPC and headless modes are the reference consumers of the identical contract (zerostack's Engine↔TUI import cycle at `9744dbd` is the parity counterexample).
 - **Slash commands / prompts / skills**: declarative manifest entries, no code required for the simple cases.
 
 ### Permission and trust model
@@ -90,14 +99,14 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 - **"WASM-only plugins from day one"** — strongest isolation story, but blocks the JS/Python community at launch and couples the whole API to a young toolchain; chosen as phase 2 instead.
 - **"Native dylib plugins"** — ABI churn + host crash blast radius; Codex's `Arc<dyn ToolContributor>` registry shows the honest version of this is trusted composition, not isolation (research doc correction #6); not the default path.
 - **"MCP as the only plugin API"** — MCP covers tools/resources/prompts, not provider/policy/session/frontend extension; using it as the sole contract would hard-code today's tool-schema assumptions into Eve's ceiling.
-- **"Ratatui widgets exposed directly to plugins"** — couples plugin ABI to a UI library version; declarative contributions keep the render loop trusted. Pi's render(width) contract is a useful reference for the contribution surface.
+- **"Renderer widgets exposed directly to plugins"** — couples plugin ABI to a UI library version; declarative contributions keep the render loop trusted. Pi's render(width) contract is a useful reference for the contribution surface.
 - **"Cargo as the only distribution"** — crates.io is source-only and Rust-only; fine as a channel for Rust-executable plugins, inadequate as the whole story (see research doc distribution table).
 - **"DeepSeek-style total service composition"** — the strongest plugin-first statement in the field (driver, registry, persistence, adapters as config rows), but it makes the loader/composition machinery itself a large trusted substrate and its dev-preview compatibility posture is not yet an ecosystem stability guarantee; Eve adopts its contracts (replaceable driver trait, projection plugins) while keeping a smaller, explicitly versioned substrate.
 
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. Whether the default TUI is ratatui-based from the start (recommended, matches Codex) or a custom crossterm renderer like zerostack's (claimed smaller binary per its README — an unverified project claim — at higher owner maintenance) — revisit at M0.
+2. The former TUI renderer decision is historical; the supported web/RPC and headless projections are the current frontend seam.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: start with git+manifest install and a curated list; own registry deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).

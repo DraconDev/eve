@@ -59,5 +59,5 @@ trust lives in a local `TrustSet` of public keys, never a registry.
 ## What this does NOT do
 
 No discovery, no revocation lists, no key rotation protocol: removing
-a pubkey from the local trust file is the revocation story. No TUI
+a pubkey from the local trust file is the revocation story. No frontend
 surface: fleet status renders as text rows for operators who ask.

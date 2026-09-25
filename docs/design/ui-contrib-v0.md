@@ -1,5 +1,10 @@
 # Declarative UI contributions v0 (`eve-frontend::contrib`)
 
+> **Current surface note:** the supported production frontend is the
+> local web workbench plus headless consumers. The TUI-specific rendering
+> language below is historical; RPC/web rows remain the transport-neutral
+> contract, and headless remains explicit absence.
+
 Panels, status items, and prompt widgets contributed by plugins under
 host-owned rendering. A contribution is declarative content plus
 typed update events — never a draw loop. The host validates schema,
@@ -28,9 +33,9 @@ schema test alongside the frontend-host tags.
 - `Panel`: titled multi-line block (diagnostics, summaries).
 - `StatusItem`: one-line badge (`label: value`), composed into the
   status strip in registration order.
-- `PromptWidget`: question with bounded options; the host renders it
-  as an inline prompt (TUI), a dialog request (RPC), or explicit
-  absence (headless) — never a silent skip.
+- `PromptWidget`: question with bounded options; the host projects it
+  as a dialog request (RPC/web) or explicit absence (headless) — never
+  a silent skip.
 
 ## Registration and identity
 
@@ -83,11 +88,10 @@ notice per entry, in disposal order, so tests observe the order.
 
 `UiRegistry::render(kind: FrontendKind) -> ModeView`:
 
-- `ModeView::Rows(Vec<UiRow>)` for TUI and RPC. `UiRow { owner,
+- `ModeView::Rows(Vec<UiRow>)` for RPC/web. `UiRow { owner,
   name, kind: &'static str, title, body }` — plain data, no widget
-  handles. The TUI projects rows into its viewport; RPC serializes
-  rows into dialog payloads (`PromptWidget` rows carry the
-  `prompt-widget` tag so the RPC peer renders a dialog).
+  handles. Web/RPC serializes rows into dialog payloads
+  (`PromptWidget` rows carry the `prompt-widget` tag).
 - `ModeView::Null` for headless: explicit absence, never silent.
   Headless callers see `Null`, not an empty row list that could be
   mistaken for "no contributions".

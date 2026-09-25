@@ -1,4 +1,4 @@
-//! M0 integration gate plan (EVE-22).
+//! M0 integration gate plan (EVE-22; current CLI/web/headless surface).
 //!
 //! Maps implementation-plan M0 gates (a)–(l) plus startup cancellation
 //! and shutdown drain to existing per-crate coverage, then names the
@@ -14,7 +14,7 @@
 | (a) loop + scripted fake provider | `eve-loop/tests/loop.rs`: multi-turn settle, tool error, deny/schema journal nothing, mid-call cancel → durable unknown |
 | (b) crash/resume, torn tail, version/branch | `eve-core/tests/recovery.rs` (5), `journal.rs` (version/order/refusal), `segments.rs` (gap refusal, lossless rollover) |
 | (c) handshake/invoke/cancel/crash + cancel-ignored escalation | `eve-supervise/tests/supervise.rs` (9), `cancel.rs::ignored_cancel_escalates_to_bounded_kill_and_durable_unknown` |
-| (d) TUI/headless parity | `eve-frontend/tests/host.rs` parity tests; `eve-tui/tests/chat.rs` (15) backend seam |
+| (d) web/RPC/headless projection parity | `eve-frontend/tests/host.rs` parity tests; `eve-web` projection tests |
 | (e) bounded queue/lag + byte/frame caps | `eve-core/tests/spine.rs` (2), `eve-plugin-api/tests/framing.rs` |
 | (h) transactional registration rollback | `eve-plugin-api/tests/registry.rs` (7) |
 | (i) lag→resync reconstruction | `eve-core/tests/resync.rs::lagging_reducer_matches_uninterrupted_consumer` + snapshot fallback variants |

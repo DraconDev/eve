@@ -8,7 +8,7 @@ journal the loop writer guards against foreign files.
 Discovery is read-only and zero-migration: rival files load
 natively but are never executed, rewritten, or converted. The
 canonical reader is `eve_config::discover::discover_project_docs`;
-the session delegates to it so headless and TUI agree. Foreign
+the session delegates to it so headless and web/RPC projections agree. Foreign
 docs (`AGENTS.md`, `CLAUDE.md`) carry `foreign: true` — untrusted
 input until project trust allows them (Unit 9 seam); only `EVE.md`
 is first-party content.
