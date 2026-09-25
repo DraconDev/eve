@@ -159,3 +159,9 @@ dist/loadout/*/
 # Cargo build output at any depth, except the vendored source directory.
 target/
 !vendor/cc/src/target/
+
+# The managed block's bare `build/` and `gen/` also match vendored crate
+# sources (vendor/object/src/build/, vendor/syn*/src/gen/, vendor/*/build/).
+# Those are tracked inputs, so re-include them after the block.
+!vendor/**/build/
+!vendor/**/gen/
