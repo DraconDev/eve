@@ -200,8 +200,6 @@ pub struct SessionInfo {
 pub struct ReplayResult {
     pub events: Vec<FrontendEvent>,
     pub truncated: bool,
-    /// Recovery notices observed while projecting this replay page.
-    pub recovery_notices: Vec<RecoveryNotice>,
 }
 
 /// Catch-up report: durable events folded plus the new top.
@@ -209,10 +207,6 @@ pub struct ReplayResult {
 pub struct CatchUpReport {
     pub applied: usize,
     pub high_water: Option<u64>,
-    /// Recovery notices observed while projecting this catch-up page.
-    /// They are returned separately because they are host facts, not
-    /// journal records and therefore have no sequence for the reducer.
-    pub recovery_notices: Vec<RecoveryNotice>,
 }
 
 /// Read-only session handle. Owns the resync cursor; every consumer —
