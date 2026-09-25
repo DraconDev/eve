@@ -1858,17 +1858,17 @@ impl ChatSession {
         match event {
             // Escape closes palette state before it can quit the
             // session. The palette's own key router handles the close.
+            Event::Key(key)
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                true
+            }
             Event::Key(key) if self.view.palette_is_open() => {
                 self.handle_key(*key, draw);
                 false
             }
-            Event::Key(key)
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL)) =>
-            {
-                true
-            }
+            Event::Key(key) if key.code == KeyCode::Esc => true,
             Event::Key(key) => {
                 self.handle_key(*key, draw);
                 false
@@ -5959,6 +5959,18 @@ mod tests {
     /// The destructive gate asks once per session for shell under
     /// the Allow default, caches the grant, and releases fully
     /// when the flag is off or the default is not Allow.
+    #[test]
+    fn ctrl_c_quits_even_when_palette_is_open() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.view.open_palette();
+        let mut noop = |_: &ChatView| {};
+        assert!(session.handle_event(
+            &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &mut noop
+        ));
+    }
+
     #[test]
     fn destructive_gate_asks_once_then_caches() {
         let _guard = ENV_SERIAL.lock().expect("env serial");

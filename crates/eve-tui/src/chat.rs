@@ -580,10 +580,7 @@ impl CommandPalette {
             return (0, 0);
         }
         let height = height.min(count);
-        let start = self
-            .selected
-            .saturating_sub(height - 1)
-            .min(count - height);
+        let start = self.selected.saturating_sub(height - 1).min(count - height);
         (start, start + height)
     }
 

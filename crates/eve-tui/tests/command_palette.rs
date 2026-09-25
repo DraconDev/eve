@@ -187,6 +187,34 @@ fn arrows_wrap_empty_query_is_safe_and_escape_never_dispatches() {
 }
 
 #[test]
+fn palette_window_keeps_the_selected_command_visible() {
+    let many = (0..12)
+        .map(|index| {
+            PaletteCommand::new(
+                format!("command-{index:02}"),
+                "",
+                "test command",
+                "test",
+                "session",
+                "builtin",
+                false,
+            )
+        })
+        .collect();
+    let mut view = ChatView::new();
+    view.set_palette_commands(many);
+    view.open_palette();
+    for _ in 0..11 {
+        view.handle_palette_key(key(KeyCode::Down));
+    }
+    let mut terminal = Terminal::new(TestBackend::new(100, 14)).expect("test terminal");
+    terminal.draw(|frame| view.render(frame)).expect("renders");
+    let text = all_text(&terminal);
+    assert!(text.contains("› /command-11"), "{text}");
+    assert!(!text.contains("› /command-00"), "{text}");
+}
+
+#[test]
 fn palette_renders_markers_without_hiding_the_prompt() {
     let mut view = ChatView::new();
     view.set_palette_commands(commands());
