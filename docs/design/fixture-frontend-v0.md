@@ -20,7 +20,7 @@ projection, answers approval prompts through a scripted `Approver`,
 and observes cancellation through `CancelSession::outcome` /
 `pending` plus its own `trigger_cancel` passthrough.
 
-It is deliberately not a second TUI: there are no pixels, no event
+It is deliberately not a second frontend renderer: there are no pixels, no event
 loop, no input handling. Replacement is proven at the contract
 seam — identical observable outcomes from an independent
 implementation — not by re-skinning widgets.

@@ -14,7 +14,6 @@ use std::sync::Mutex;
 
 pub struct CliWebService {
     session: Mutex<ChatSession>,
-    root: std::path::PathBuf,
 }
 
 impl CliWebService {
@@ -23,7 +22,6 @@ impl CliWebService {
             .map_err(|error| ServiceError::new("session-open-failed", error))?;
         Ok(Self {
             session: Mutex::new(session),
-            root: root.to_path_buf(),
         })
     }
 
@@ -100,8 +98,8 @@ impl SessionService for CliWebService {
         }])
     }
 
-    fn replay(&self, session: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError> {
-        if session != "chat" {
+    fn replay(&self, session_id: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError> {
+        if session_id != "chat" {
             return Err(ServiceError::new("not-found", "unknown session"));
         }
         let state = self
@@ -109,7 +107,7 @@ impl SessionService for CliWebService {
             .lock()
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
         let (reader, _) = eve_frontend::Session::handshake(
-            &self.root.join("segments"),
+            &state.root().join("segments"),
             eve_core::SessionId::new("chat")
                 .map_err(|error| ServiceError::new("invalid-request", error.to_string()))?,
             &eve_frontend::FrontendHello {

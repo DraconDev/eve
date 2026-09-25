@@ -201,7 +201,7 @@ methods; styling and layout do not create a second event path.
 Deterministic web/headless tests cover the same state transitions:
 empty, streaming, tool, approval, recoverable error, help, diff, replay
 pagination, and approval actions. Keyboard-oriented tests remain as
-compatibility coverage while the TUI is removed, but they are not a
+compatibility coverage while the former TUI is removed, but they are not a
 supported product gate. The web crate's JSON escaping, request bounds,
 loopback binding, and durable replay tests are the current frontend
 contract. No timing, terminal probing, network provider, or user-file
@@ -299,7 +299,7 @@ This comparison records interaction ideas, not copied implementation:
 
 | Reference | Pattern considered | What Eve borrows | What Eve does differently |
 |---|---|---|---|
-| Pi | command-first discoverability, small trusted core, explicit project trust, composable primitives | `/` as an entry point, a compact command vocabulary, and project-trust composition | Eve keeps a frozen subprocess ABI-v0, durable journal/replay, typed command IDs, and a session-owned pure TUI projection; it does not add in-process extension loading |
+| Pi | command-first discoverability, small trusted core, explicit project trust, composable primitives | `/` as an entry point, a compact command vocabulary, and project-trust composition | Eve keeps a frozen subprocess ABI-v0, durable journal/replay, typed command IDs, and a session-owned web/RPC projection; it does not add in-process extension loading |
 | Codex | dense terminal status, slash-command discoverability, streamed activity, diff and approval presentation | legible metadata, bounded activity/status regions, and approval-first interaction | Eve keeps its own transcript/event/journal semantics and executable policy; visual treatment and state transitions are independently designed and golden-tested |
 | xAI/Grok harnesses | provider interchangeability and model-centric command/status presentation | the idea that provider choice is configuration rather than a separate product runtime | Eve's command vocabulary is vendor-neutral and routes effects through its existing provider matrix, durable loop, and tool catalog; no model-specific command protocol is added |
 
@@ -322,10 +322,9 @@ and an explicit opt-in boundary.
 
 Until that separate design is approved, Eve ships no hosted registry,
 central index, upload service, silent auto-update, remote execution, or
-network distribution. Explicitly requested git sources and local paths
-remain operator-controlled installation inputs, not marketplace
-services. The local manifest catalog is the only discovery mechanism in
-this slice.
+network distribution. Explicitly requested local paths and bundles remain
+operator-controlled installation inputs, not marketplace services. The
+local manifest catalog is the only discovery mechanism in this slice.
 
 ## Contract-to-evidence map
 

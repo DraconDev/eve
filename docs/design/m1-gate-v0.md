@@ -6,7 +6,7 @@
 //! whole mocked coding session: read a fixture file, apply an
 //! approved edit, run a harmless fixture command, inspect Git diff —
 //! with denials never dispatching, cancellation settling durable,
-//! and TUI/headless transcripts agreeing.
+//! and web/RPC/headless transcripts agreeing.
 
 # M1 integration gate (EVE-30)
 

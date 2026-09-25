@@ -32,7 +32,7 @@ process working directory.
 A line starting with `!` never touches the model. It dispatches
 as the `tool/shell` tool call through the approval gate (see
 `approval-prompts-v0.md`): policy `Allow` runs at once, `Deny`
-refuses without running, `Ask` prompts in the TUI first. Grants run with stdin closed. In `off` they use the normal
+refuses without running, `Ask` prompts in the active frontend first. Grants run with stdin closed. In `off` they use the normal
 process `sh -c`; in `workspace` they use the Linux private
 namespace described in `exec-sandbox-v0.md` (and fail closed if
 that namespace cannot be created). The bounded output journals as

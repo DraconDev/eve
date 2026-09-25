@@ -1001,6 +1001,13 @@ impl ChatSession {
         self.agent_loop.high_water().map(|sequence| sequence.get())
     }
 
+    /// Current durable session root. Restore recovery may move the live
+    /// loop to a fresh sibling root, so adapters must not cache the
+    /// constructor path independently.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
     }

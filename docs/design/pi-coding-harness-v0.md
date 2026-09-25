@@ -53,7 +53,7 @@ ambient user authority and are not sandboxed.
 ## Commands and terminal shell
 
 The canonical taxonomy, palette state model, help metadata, cross-surface
-errors, and headless/TTY evidence are specified in
+errors, and headless/CLI/web evidence are specified in
 `docs/design/pi-command-platform-v0.md`. One typed registry resolves both
 `eve` argv and interactive slash input while established leaf parsers keep
 ownership of argument tails. The web/RPC and headless projections share
