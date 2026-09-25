@@ -37,7 +37,7 @@
 - [x] FIX: HIGH: unknown durable approval state maps to allow instead of failing closed (crates/eve-cli/src/session.rs:1488-1500) — fixed in 6c20b1f
 - [x] FIX: HIGH: local plugin checksum verification is separated from activation, allowing a verified entrypoint to be replaced before spawn (crates/eve-install/src/lib.rs:894-990,crates/eve-cli/src/loadout.rs:568-750) — fixed in feff6c8
 - [x] FIX: HIGH: parent-directory symlinks can escape the installed plugin root during runtime file verification (crates/eve-install/src/lib.rs:819-855,946-989) — fixed in feff6c8
-- [ ] FIX: MEDIUM: package target triples are interpolated into output paths without component validation (crates/eve-cli/src/plugin.rs:535-593)
+- [x] FIX: MEDIUM: package target triples are interpolated into output paths without component validation (crates/eve-cli/src/plugin.rs:535-593) — fixed in 2f6e417c
 - [x] FIX: MEDIUM: the CLI and installer expose remote git installation despite the offline no-network distribution contract (crates/eve-cli/src/main.rs:24-31,crates/eve-install/src/lib.rs:1107-1190,docs/design/plugin-install-v0.md:1-80) — fixed in e9a761e
 - [x] FIX: LOW: generated command help omits implemented plugin package, update, and remove actions (crates/eve-cli/src/command_registry.rs:569-580,crates/eve-cli/src/main.rs:24-41) — fixed in e9a761e
 - [ ] FIX: HIGH: terminal setup and later process-exit paths can strand raw or alternate-screen state because teardown is not guaranteed (crates/eve-tui/src/term.rs:30-72,crates/eve-cli/src/main.rs:1708-1796)
