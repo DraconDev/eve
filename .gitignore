@@ -45,15 +45,19 @@ artifacts/krita/*.kra
 artifacts/krita/*.kra~
 background_results.jsonl
 booking.json
-build/
+# Scoped to the workspace root: a bare `build/` also matched vendored crate
+# build scripts such as vendor/cc/build/*.rs, which are tracked build inputs.
+/build/
 calendar.json
 chat_history.json
 decision_ledger.json
-dist/
-# Build inputs that must stay tracked: `include_str!` embeds the loadout
-# manifest into eve-cli and the M0 loadout gate reads both files, so ignoring
-# them would let a `git add -A` stage their deletion and break a clean
-# checkout while local builds still pass off the ignored worktree copies.
+# Build outputs are ignored, but `dist/loadout` is a tracked build INPUT:
+# eve-cli embeds default.json via include_str! and the M0 loadout gate reads
+# both files. The exclusion must be `dist/*`, not `dist/` — git cannot
+# re-include a file whose parent directory is itself excluded, so a bare
+# `dist/` plus negations silently leaves these untracked and a clean checkout
+# cannot compile.
+dist/*
 !dist/loadout/
 !dist/loadout/default.json
 !dist/loadout/README.md
@@ -63,7 +67,6 @@ fleet.db
 fleet_run_latest.json
 fleet_scheduler_latest.json
 fleet_scheduler_state.json
-gen/
 global_recipes.json
 keys/master.age
 learnings.json
@@ -76,7 +79,11 @@ repo-runtime/
 repo-scanner/
 state/
 state/fleet/*.db
+# Cargo build output at any depth (templates/*/target/ and the workspace
+# target/), EXCEPT the vendored crate source directory vendor/cc/src/target/,
+# which is a tracked build input.
 target/
+!vendor/cc/src/target/
 tasks*.json
 web/games/audit-evidence/
 web/games/wip/football-forever/audit-evidence/
