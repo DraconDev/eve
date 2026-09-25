@@ -695,6 +695,18 @@ pub(crate) fn activate_with_local_plugins(
     let _profile = name.as_str();
     let loadout = load_default_loadout()?;
     let (mut planned, mut members) = preflight(root, &loadout)?;
+    // Hold the installer mutation lock across local verification and every
+    // subsequent child spawn. Without this guard a cooperating update could
+    // replace a checksum-verified entrypoint in the handoff window.
+    let _local_lock = if let Some(config) = local {
+        Some(
+            PluginInspector::new(&config.dir)
+                .lock()
+                .map_err(|error| format!("local plugin lock failed: {error}"))?,
+        )
+    } else {
+        None
+    };
     let local_members = preflight_local_plugins(local)?;
     let local_count = local_members.len();
     for member in local_members {

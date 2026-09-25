@@ -819,7 +819,40 @@ fn invalid_status(name: &str, enabled: &BTreeSet<String>, validation: String) ->
 fn runtime_manifest_files(root: &Path, manifest: &Manifest) -> Result<(), InstallError> {
     for file in &manifest.files {
         let path = root.join(&file.path);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| InstallError::Manifest {
+        let relative = Path::new(&file.path);
+        let mut current = root.to_path_buf();
+        for component in relative.components() {
+            let Component::Normal(component) = component else {
+                return Err(InstallError::Manifest {
+                    name: manifest.name.clone(),
+                    reason: format!("file path {:?} is not relative", file.path),
+                });
+            };
+            current.push(component);
+            let metadata = fs::symlink_metadata(&current).map_err(|error| {
+                InstallError::Manifest {
+                    name: manifest.name.clone(),
+                    reason: format!("cannot stat {:?}: {error}", file.path),
+                }
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(InstallError::Manifest {
+                    name: manifest.name.clone(),
+                    reason: format!("file path {:?} contains a symlink", file.path),
+                });
+            }
+        }
+        let canonical = fs::canonicalize(&path).map_err(|error| InstallError::Manifest {
+            name: manifest.name.clone(),
+            reason: format!("cannot resolve {:?}: {error}", file.path),
+        })?;
+        if !canonical.starts_with(root) {
+            return Err(InstallError::Manifest {
+                name: manifest.name.clone(),
+                reason: format!("file path {:?} escapes the plugin root", file.path),
+            });
+        }
+        let metadata = fs::metadata(&canonical).map_err(|error| InstallError::Manifest {
             name: manifest.name.clone(),
             reason: format!("cannot stat {:?}: {error}", file.path),
         })?;
@@ -835,7 +868,7 @@ fn runtime_manifest_files(root: &Path, manifest: &Manifest) -> Result<(), Instal
                 path: file.path.clone(),
             });
         }
-        let actual = sha256_file(&path).map_err(|error| {
+        let actual = sha256_file(&canonical).map_err(|error| {
             InstallError::Io(format!("hash installed {}: {error}", path.display()))
         })?;
         if actual != file.sha256 {
@@ -855,6 +888,15 @@ impl PluginInspector {
         Self {
             dir: dir.to_path_buf(),
         }
+    }
+
+    /// Acquire the installer mutation lock for a runtime preflight.
+    /// Discovery/status remain lock-free; session activation holds this
+    /// guard from checksum verification through every child spawn so a
+    /// cooperating install/update/remove cannot replace a verified tree
+    /// in the handoff window.
+    pub fn lock(&self) -> Result<SessionLock, InstallError> {
+        acquire_install_lock(&self.dir)
     }
 
     /// Read-only status for one installed plugin.
