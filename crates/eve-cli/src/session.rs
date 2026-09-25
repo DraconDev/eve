@@ -1836,6 +1836,7 @@ impl ChatSession {
     /// This is used only when both the replacement and the real-root
     /// rollback cannot be opened; it prevents a failed restore from
     /// leaving the live loop attached to a deleted parking directory.
+    #[allow(clippy::type_complexity)]
     fn open_restore_fallback(
         &self,
         original: &[(String, Vec<u8>)],
