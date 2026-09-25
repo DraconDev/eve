@@ -1185,6 +1185,7 @@ impl ChatSession {
             destructive_ask,
             active_loadout,
         )?;
+        let recovery_notice = agent_loop.recovery_notice();
         let commands = CommandRegistry::builtins()
             .map_err(|error| format!("command registry unavailable: {error}"))?;
         let palette_commands: Vec<PaletteCommand> = commands
@@ -1234,6 +1235,16 @@ impl ChatSession {
         }
         if let Some(notice) = local_plugin_notice {
             session.view.push_system(&notice);
+        }
+        if let Some(notice) = recovery_notice {
+            session.view.push_system(&format!(
+                "recovered journal tail: dropped {} byte(s) after sequence {}",
+                notice.original_bytes - notice.retained_bytes,
+                notice
+                    .last_complete
+                    .map(|sequence| sequence.get())
+                    .unwrap_or(0)
+            ));
         }
         // Resume across restarts (EVE-67): an existing journal
         // rebuilds the transcript through the shared projection, so

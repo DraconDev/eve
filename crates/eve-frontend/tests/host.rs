@@ -477,13 +477,14 @@ fn recovery_notices_are_visible_to_readers() {
     assert!(saw_tail, "repair happened");
     drop(w);
 
-    let runner = HeadlessRunner::open(&set_dir, session(), "recovered").unwrap();
+    let mut runner = HeadlessRunner::open(&set_dir, session(), "recovered").unwrap();
     let replay = runner.replay(None).unwrap();
     let kinds: Vec<&str> = replay.events.iter().map(|e| e.kind).collect();
     assert!(
         kinds.contains(&"recovered-tail"),
         "repair notice visible, got {kinds:?}"
     );
+    assert_eq!(replay.recovery_notices.len(), 1);
     let seqs: Vec<u64> = replay
         .events
         .iter()
@@ -491,4 +492,9 @@ fn recovery_notices_are_visible_to_readers() {
         .map(|e| e.sequence)
         .collect();
     assert_eq!(seqs, vec![1, 2], "durable prefix intact");
+    let mut reducer = TranscriptReducer::default();
+    let first = runner.catch_up(&mut reducer).unwrap();
+    assert_eq!(first.recovery_notices.len(), 1);
+    let second = runner.catch_up(&mut reducer).unwrap();
+    assert!(second.recovery_notices.is_empty(), "notice is not replayed");
 }

@@ -379,6 +379,10 @@ pub struct AgentLoop<P, E> {
     parent: Option<Sequence>,
     next_turn: u32,
     compactor: Option<Compactor>,
+    /// Recovery evidence observed while opening the durable journal.
+    /// The CLI projects this into its visible transcript; lower-level
+    /// embedders can inspect it without losing the notice.
+    recovery_notice: Option<eve_core::journal::RecoveryNotice>,
 }
 
 impl<P, E> core::fmt::Debug for AgentLoop<P, E> {
@@ -408,7 +412,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         executor: E,
         provider: P,
     ) -> Result<Self, WriterError> {
-        let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+        let (mut writer, recovery_notice) = LockedSegmentWriter::create_or_recover_with_quota(
             dir,
             session.clone(),
             WriteMode::Strict,
@@ -429,7 +433,13 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             parent,
             next_turn,
             compactor: None,
+            recovery_notice,
         })
+    }
+
+    /// Returns recovery evidence observed while opening the journal.
+    pub fn recovery_notice(&self) -> Option<eve_core::journal::RecoveryNotice> {
+        self.recovery_notice
     }
 
     /// Attaches context budgeting with a host compaction policy. Recovers

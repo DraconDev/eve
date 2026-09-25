@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eve_core::journal::ReplayItem;
+use eve_core::journal::{RecoveredTail, ReplayItem};
 use eve_core::resync::ResyncCursor;
 use eve_core::segments::replay_session_dir;
 
@@ -200,13 +200,21 @@ pub struct SessionInfo {
 pub struct ReplayResult {
     pub events: Vec<FrontendEvent>,
     pub truncated: bool,
+    /// Recovery notices observed while projecting this replay page.
+    /// The anchor is the last complete sequence before the repaired
+    /// tail, when one exists; callers can use it to deduplicate pages.
+    pub recovery_notices: Vec<RecoveredTail>,
 }
 
 /// Catch-up report: durable events folded plus the new top.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatchUpReport {
     pub applied: usize,
     pub high_water: Option<u64>,
+    /// Recovery notices observed for the first time during this catch-up.
+    /// They are host facts rather than journal records, so they are kept
+    /// out of the reducer and cursor.
+    pub recovery_notices: Vec<RecoveredTail>,
 }
 
 /// Read-only session handle. Owns the resync cursor; every consumer —
@@ -219,6 +227,7 @@ pub struct Session {
     kind: FrontendKind,
     granted: Vec<Capability>,
     cursor: ResyncCursor,
+    seen_recovery: Vec<RecoveredTail>,
 }
 
 impl Session {
@@ -250,6 +259,7 @@ impl Session {
             kind: hello.kind,
             granted: hello.want.clone(),
             cursor: ResyncCursor::new(session),
+            seen_recovery: Vec::new(),
         };
         Ok((handle, grant))
     }
@@ -297,6 +307,7 @@ impl Session {
     pub fn replay(&self, after: Option<Sequence>) -> Result<ReplayResult, HostError> {
         self.require(Capability::History)?;
         let mut events = Vec::new();
+        let mut recovery_notices = Vec::new();
         let mut truncated = false;
         let after_n = after.map(|s| s.get()).unwrap_or(0);
         replay_session_dir(&self.dir, &self.session, |item| {
@@ -312,6 +323,7 @@ impl Session {
                     }
                 }
                 ReplayItem::RecoveredTail(tail) => {
+                    recovery_notices.push(tail);
                     if !truncated && events.len() < MAX_REPLAY_EVENTS {
                         events.push(FrontendEvent {
                             sequence: 0,
@@ -329,7 +341,11 @@ impl Session {
             true
         })
         .map_err(map_storage)?;
-        Ok(ReplayResult { events, truncated })
+        Ok(ReplayResult {
+            events,
+            truncated,
+            recovery_notices,
+        })
     }
 
     /// Folds durable history through the consumer's reducer exactly
@@ -341,9 +357,11 @@ impl Session {
     ) -> Result<CatchUpReport, HostError> {
         self.require(Capability::History)?;
         let mut replayed: Vec<EventEnvelope> = Vec::new();
+        let mut notices = Vec::new();
         replay_session_dir(&self.dir, &self.session, |item| {
-            if let ReplayItem::Record(record) = item {
-                replayed.push(record.event().clone());
+            match item {
+                ReplayItem::Record(record) => replayed.push(record.event().clone()),
+                ReplayItem::RecoveredTail(tail) => notices.push(tail),
             }
             true
         })
@@ -353,9 +371,15 @@ impl Session {
             .cursor
             .catch_up(reducer, replayed, high)
             .map_err(|_| HostError::HistoryCorrupt("foreign session in history"))?;
+        let recovery_notices = notices
+            .into_iter()
+            .filter(|notice| !self.seen_recovery.iter().any(|seen| seen == notice))
+            .collect::<Vec<_>>();
+        self.seen_recovery.extend(recovery_notices.iter().copied());
         Ok(CatchUpReport {
             applied,
             high_water: high.map(|s| s.get()),
+            recovery_notices,
         })
     }
 

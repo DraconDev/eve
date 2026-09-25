@@ -123,6 +123,10 @@ impl JournalRecord {
 pub struct RecoveredTail {
     /// Bytes of the unfinished frame the recorded repair dropped.
     pub dropped_bytes: u32,
+    /// Last complete sequence before the repaired tail, when one exists.
+    /// This gives readers a stable cursor anchor for deduplicating a
+    /// recovery notice across catch-up calls.
+    pub last_complete: Option<Sequence>,
 }
 
 /// Visitor payload for `replay`: original records plus typed recovery notices.
@@ -293,6 +297,7 @@ impl RepairEvidence {
     fn notice(&self) -> RecoveredTail {
         RecoveredTail {
             dropped_bytes: self.dropped_bytes().expect("validated at parse"),
+            last_complete: self.last_complete,
         }
     }
 }
