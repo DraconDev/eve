@@ -341,6 +341,19 @@ impl ToolExecutor for FsExecutor {
     }
 }
 
+/// Transient lock contention is retried: a sibling test's spawn
+/// inherits open lock fds process-wide until exec, so a
+/// drop+reopen landing in that window reports Held with our own
+/// pid. Typed match, never string matching: `WriterError`'s
+/// Display renders the variant as lowercase "held", which a
+/// `contains("Held")` check on the Display string never matches.
+fn is_transient_held(error: &eve_core::writer::WriterError) -> bool {
+    matches!(
+        error,
+        eve_core::writer::WriterError::Lock(eve_core::lock::LockError::Held(_))
+    )
+}
+
 /// Opens the loadout loop: `fs/read` registered through the real
 /// registry path and served by the spawned member binary.
 fn open_loadout_loop_settled(
@@ -360,10 +373,7 @@ fn open_loadout_loop_settled(
             provider.clone(),
         ) {
             Ok(loop_) => return loop_,
-            Err(error)
-                if error.to_string().contains("Held")
-                    && start.elapsed() < Duration::from_secs(5) =>
-            {
+            Err(error) if is_transient_held(&error) && start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(error) => panic!("loadout loop reopen failed: {error}"),
@@ -382,15 +392,23 @@ fn open_segment_writer_settled(set_dir: &Path, session: SessionId) -> LockedSegm
             budget(),
         ) {
             Ok((writer, _)) => return writer,
-            Err(error)
-                if format!("{error:?}").contains("Held")
-                    && start.elapsed() < Duration::from_secs(5) =>
-            {
+            Err(error) if is_transient_held(&error) && start.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(error) => panic!("segment writer reopen failed: {error:?}"),
         }
     }
+}
+
+/// The reopen retry recognizes a Held lock and only a Held lock.
+/// A Display-string check silently broke this before: Display
+/// renders the variant as lowercase "held".
+#[test]
+fn loadout_reopen_retry_recognizes_held_locks() {
+    use eve_core::lock::LockError;
+    use eve_core::writer::WriterError;
+    assert!(is_transient_held(&WriterError::Lock(LockError::Held(None))));
+    assert!(!is_transient_held(&WriterError::InvalidMetadata));
 }
 
 fn open_loadout_loop(
