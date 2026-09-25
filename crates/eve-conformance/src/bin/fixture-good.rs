@@ -144,8 +144,10 @@ fn main() {
                                     Payload::Result {
                                         id,
                                         outcome: Err(eve_plugin_api::RpcError {
-                                            code: -32602,
-                                            message: "missing now_ms".to_string(),
+                                            code: eve_conformance::PROVIDER_MISSING_NOW_MS.0,
+                                            message: eve_conformance::PROVIDER_MISSING_NOW_MS
+                                                .1
+                                                .to_string(),
                                         }),
                                     },
                                 )

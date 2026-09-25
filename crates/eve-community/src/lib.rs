@@ -39,8 +39,6 @@ pub enum CatalogError {
     Description { name: String },
     SourceKind { name: String },
     LocalPath { name: String, reason: String },
-    GitRemote { name: String },
-    GitCommit { name: String },
     Entry { name: String, reason: String },
     EntryNotListed { name: String, entry: String },
     Files { name: String, reason: String },
@@ -68,8 +66,6 @@ impl core::fmt::Display for CatalogError {
             Self::LocalPath { name, reason } => {
                 write!(f, "plugin {name:?}: bad local-path: {reason}")
             }
-            Self::GitRemote { name } => write!(f, "plugin {name:?}: bad git remote"),
-            Self::GitCommit { name } => write!(f, "plugin {name:?}: bad git commit pin"),
             Self::Entry { name, reason } => write!(f, "plugin {name:?}: bad entry: {reason}"),
             Self::EntryNotListed { name, entry } => {
                 write!(f, "plugin {name:?}: entry {entry:?} not listed in files")
@@ -251,20 +247,6 @@ pub fn validate_catalog(bytes: &[u8]) -> Result<ValidatedCatalog, CatalogError> 
                     name: name.to_string(),
                     reason,
                 })?;
-            }
-            "git" => {
-                let remote = source.get("remote").and_then(|v| v.as_str()).unwrap_or("");
-                if !printable_capped(remote, MAX_PATH_BYTES) {
-                    return Err(CatalogError::GitRemote {
-                        name: name.to_string(),
-                    });
-                }
-                let commit = source.get("commit").and_then(|v| v.as_str()).unwrap_or("");
-                if !(is_hex(commit, 40) || is_hex(commit, 64)) {
-                    return Err(CatalogError::GitCommit {
-                        name: name.to_string(),
-                    });
-                }
             }
             _ => {
                 return Err(CatalogError::SourceKind {

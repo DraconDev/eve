@@ -77,10 +77,7 @@ impl CallOutputBudget {
     pub fn charge(&mut self, bytes: usize) -> Result<(), RpcError> {
         if self.failed || bytes > MAX_CALL_OUTPUT_BYTES - self.used {
             self.failed = true;
-            return Err(RpcError {
-                code: -32002,
-                message: "call_output_limit".into(),
-            });
+            return Err(RpcError::call_output_limit());
         }
         self.used += bytes;
         Ok(())
@@ -156,10 +153,7 @@ impl PluginProtocol {
                         FrameKind::Response,
                         Payload::Result {
                             id: id.clone(),
-                            outcome: Err(RpcError {
-                                code: -32603,
-                                message: "invalid_handler_output".into(),
-                            }),
+                            outcome: Err(RpcError::invalid_handler_output()),
                         },
                     )?)),
                 }

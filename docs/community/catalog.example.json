@@ -10,10 +10,10 @@
       "files": [{"path": "bin/echo-tool", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]
     },
     {
-      "name": "echo-git",
+      "name": "echo-bundle",
       "version": "0.1.0",
-      "description": "Same tool pinned to an exact git commit.",
-      "source": {"kind": "git", "remote": "/srv/plugins/echo-tool", "commit": "0123456789abcdef0123456789abcdef01234567"},
+      "description": "Same tool materialized as a local prebuilt bundle.",
+      "source": {"kind": "local-path", "path": "/opt/plugins/echo-bundle"},
       "entry": "bin/echo-tool",
       "files": [{"path": "bin/echo-tool", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
     }

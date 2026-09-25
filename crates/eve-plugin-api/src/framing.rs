@@ -48,6 +48,22 @@ impl RpcError {
             message: "unknown_method".into(),
         }
     }
+
+    /// The stable output-budget error emitted by [`CallOutputBudget`].
+    pub fn call_output_limit() -> Self {
+        Self {
+            code: -32002,
+            message: "call_output_limit".into(),
+        }
+    }
+
+    /// The stable error emitted when a handler result cannot be encoded.
+    pub fn invalid_handler_output() -> Self {
+        Self {
+            code: -32603,
+            message: "invalid_handler_output".into(),
+        }
+    }
 }
 /// A validated message; encoding validates again because fields are public.
 #[derive(Debug, Clone, PartialEq, Eq)]

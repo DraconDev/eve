@@ -29,6 +29,8 @@ pub const UNKNOWN_EVENT: &str = "eve/conform-note";
 pub const CANCEL_EVENT: &str = "eve/cancel";
 /// Provider event names (EVE-27 wire, re-stated).
 pub const PROVIDER_EVENTS: &[&str] = &["text", "tool_call", "finish", "usage", "idle", "run_end"];
+/// Stable provider-fixture error for a poll without its clock field.
+pub const PROVIDER_MISSING_NOW_MS: (i32, &str) = (-32602, "missing now_ms");
 
 /// Binary under test. The path MUST be absolute: the host
 /// never searches `PATH`.

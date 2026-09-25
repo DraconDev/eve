@@ -12,6 +12,7 @@ eve-plugin-api = { path = "../eve-plugin-api" }
 
 [dev-dependencies]
 eve-cli = { path = "../eve-cli" }
+eve-conformance = { path = "../eve-conformance" }
 eve-install = { path = "../eve-install" }
 
 [lints]

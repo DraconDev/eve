@@ -1,8 +1,8 @@
 # Curated local catalog format (EVE-48)
 
 A catalog is a **local JSON file you curate by hand**. It lists
-plugins available for explicit install from local or pinned-git
-sources. It is not a registry: nothing serves it, nothing resolves
+plugins available for explicit install from local paths or local
+prebuilt bundles. It is not a registry: nothing serves it, nothing resolves
 versions from it, and nothing in it implies review, endorsement, or
 security certification. The `eve-community` crate validates the
 shape; the operator still decides what to install.
@@ -22,10 +22,10 @@ shape; the operator still decides what to install.
       "files": [{"path": "src/main.rs", "sha256": "<64 lowercase hex>"}]
     },
     {
-      "name": "echo-git",
+      "name": "echo-bundle",
       "version": "0.1.0",
-      "description": "Same tool pinned to a git commit.",
-      "source": {"kind": "git", "remote": "/srv/plugins/echo-tool", "commit": "<40 or 64 hex>"},
+      "description": "Same tool materialized as a local prebuilt bundle.",
+      "source": {"kind": "local-path", "path": "/opt/plugins/echo-bundle"},
       "entry": "bin/echo-tool",
       "files": [{"path": "bin/echo-tool", "sha256": "<64 lowercase hex>"}]
     }
@@ -42,13 +42,12 @@ shape; the operator still decides what to install.
   and `\`, at most 128 bytes).
 - `version`: non-empty, at most 64 bytes, printable ASCII.
 - `description`: at most 1024 bytes.
-- `source.kind` is `local-path` or `git`, nothing else.
+- `source.kind` is `local-path`; remote Git sources are not an
+  installation input in the offline contract. A catalog may describe
+  only an already-materialized local checkout or bundle.
   - `local-path`: `path` is absolute, at most 1024 bytes, with
     `Component::Normal` segments only (no `..`, no embedded
     empty or current-dir segments that escape the root).
-  - `git`: `remote` is non-empty (at most 1024 bytes);
-    `commit` is 40- or 64-character lowercase hex — a full object
-    name, never a branch or tag.
 - `entry`: relative path with `Component::Normal` segments only,
   at most 1024 bytes, and listed in `files`.
 - `files`: non-empty, at most 1024 entries; each `path` follows
