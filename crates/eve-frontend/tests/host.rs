@@ -182,7 +182,6 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
 #[test]
 fn wire_tags_are_pinned() {
     assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
-    assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
     assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
     assert_eq!(Capability::History.wire_tag(), "history");
     assert_eq!(Capability::LiveEvents.wire_tag(), "live-events");
