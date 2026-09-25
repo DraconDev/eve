@@ -28,7 +28,7 @@ Initial development and local alpha validation target Linux on the available hos
 | File locks, fsync/directory sync, atomic replacement and allocation accounting | EVE-09–EVE-13 | EVE-22, EVE-50, EVE-51 | Native filesystem crash/locking/quota tests; disclose unsupported guarantees |
 | Process trees, shell argv and termination | EVE-16–EVE-17, EVE-24 | EVE-22, EVE-30, EVE-51 | Native descendant cleanup and cancel-ignored tests; no SIGKILL assumption in portable API |
 | Paths, symlinks and filesystem case behavior | EVE-23, EVE-33 | EVE-30, EVE-38, EVE-44 | Temporary-directory path/conflict/install rollback tests on each claimed OS |
-| Terminal lifecycle, Unicode, resize and input | EVE-21, EVE-34 | EVE-38, EVE-46, EVE-51 | Render tests plus native terminal restoration/input evidence |
+| CLI/web viewport, Unicode, resize and input | EVE-34 | EVE-38, EVE-46, EVE-51 | Projection tests plus supported CLI/web input evidence; former TUI terminal evidence is historical |
 | WASM toolchain and host import support | EVE-40–EVE-42 | EVE-43, EVE-51 | Supported guest SDK/host-target matrix and native fixture conformance |
 | Process-tree RSS/CPU/FD metrics | EVE-49 | EVE-50, EVE-51 | Attributable native measurements; unavailable metrics explicitly unverified |
 

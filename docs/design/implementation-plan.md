@@ -32,7 +32,7 @@ Deliverable: `eve-fs`, `eve-bash`, `eve-git` ship as subprocess plugins consumin
 
 ## M2 — MCP adapter + usability
 
-Deliverable: `eve-mcp` client plugin (stdio + streamable HTTP); config file with provider keys; slash commands; markdown rendering; mouse scrollback; local plugin installation from an already-materialized path or bundle (manifest validation, checksum, enable/disable/remove — no registry yet).
+Deliverable: `eve-mcp` client plugin (stdio + streamable HTTP); config file with provider keys; slash commands; markdown rendering; CLI/web viewport and scrollback behavior; local plugin installation from an already-materialized path or bundle (manifest validation, checksum, enable/disable/remove — no registry yet).
 
 **Acceptance gates:** MCP fixture server tests (tools/resources/prompts negotiation, timeout, server crash → tool marked failed, session continues; no auto-replay of non-idempotent calls on transport failure — zerostack counterexample); install/uninstall idempotency and rollback tests (DeepSeek plugin-manager patterns: manifest/lockfile rollback, build-script approval gate, profile lock); headless mode runs scripted sessions end-to-end in CI.
 
