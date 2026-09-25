@@ -50,8 +50,8 @@
 - [ ] FIX: MEDIUM: resumed replay repeats recovery notices on every page because synthesized sequence zero ignores the page cursor (crates/eve-frontend/src/lib.rs:290-336)
 - [ ] FIX: MEDIUM: declarative UI contribution projection is not integrated into the shipped production TUI despite the contract claiming it is (crates/eve-frontend/src/contrib.rs:438-460,docs/design/ui-contrib-v0.md:70-92)
 - [ ] FIX: MEDIUM: transcript windowing still materializes every row of an unbounded individual line (crates/eve-tui/src/chat.rs:1166-1203,1371-1431)
-- [ ] FIX: HIGH: a crash-left session-state scratch filename is rejected as foreign by quota scanning and blocks later session opens (crates/eve-core/src/session_state.rs:299-330,crates/eve-core/src/quota.rs:60-89)
-- [ ] FIX: HIGH: resync advances its consumed cursor across an unresolved live gap, making dropped durable records unrecoverable (crates/eve-core/src/resync.rs:125-158)
+- [x] FIX: HIGH: a crash-left session-state scratch filename is rejected as foreign by quota scanning and blocks later session opens (crates/eve-core/src/session_state.rs:299-330,crates/eve-core/src/quota.rs:60-89) — fixed in d78f354
+- [x] FIX: HIGH: resync advances its consumed cursor across an unresolved live gap, making dropped durable records unrecoverable (crates/eve-core/src/resync.rs:125-158) — fixed in d78f354
 - [ ] FIX: HIGH: relaxed segment high-water reports flushed-only records as durable (crates/eve-core/src/segments.rs:364-450,981-1030)
 - [ ] FIX: MEDIUM: snapshot quota settlement double-charges replacements and subtracts costs for failed supersedes (crates/eve-core/src/snapshots.rs:263-343,crates/eve-core/src/quota.rs:190-205)
 - [ ] FIX: MEDIUM: AgentLoop discards recovery notices returned while repairing a torn segment (crates/eve-loop/src/lib.rs:383-420)
