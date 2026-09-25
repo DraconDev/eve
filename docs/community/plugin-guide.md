@@ -1,9 +1,10 @@
 # Eve community plugin guide (EVE-48)
 
 How to write, install, debug, and report on Eve subprocess plugins —
-using only implemented contracts. Every constant, frame, error code,
-and command below is asserted by the `eve-community` doc-accuracy
-gate; if the code changes, the gate fails until this guide follows.
+using only implemented contracts. The numeric limits, error taxonomy,
+wire frames, and local plugin command family below are asserted by the
+`eve-community` doc-accuracy gate; if those production contracts
+change, the gate fails until this guide follows.
 
 > **No certification.** A passing conformance run means the binary
 > honours the wire on the exercised checks. It is not a security
