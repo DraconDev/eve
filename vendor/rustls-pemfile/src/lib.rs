@@ -24,7 +24,7 @@
 #![cfg_attr(not(feature = "std"), doc = "```ignore")]
 //! use std::iter;
 //! use rustls_pemfile::{Item, read_one};
-//! # let mut reader = std::io::BufReader::new(&b"junk\n[DRACON_SECRET:YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSAweEtpUFovZnREY1FNMHRsMEhvanJDaXJQQWs1d21BK2FMcDVIWHIzaTBZCisvem5SY1plRG9heFN6d2I3QmhmaDVZRGplQmNOK081b2toYVJRSTNaQ1EKLT4gWDI1NTE5IDlRNVZpRW9YTnB4UjhYUEVsdnp4WmNNMm8yNlpJNEhTTERZb21ZTUN3bG8KNzFtd2tFZ2tGU0dKa0ZrTWlhRDRVTHE1RlNEMzVMdE1WcmF0MGg0QmlrYwotPiBYMjU1MTkgVTFwVVlhWU1QVk1KV3J0ajAwSFEzMkZOZU43U2JldWhDMkFIZFlEUUlCZwpOaVplNXM0Q3EwMHkxdEtudWFNSHZLMmIyWWtRcmtueTEvUGVoaTJMb1VJCi0+IFgyNTUxOSBncHVnMnVpalBOTHJHbXBRZ2NIdnExVE50TmFCK0JONEZWT0pqOXcxcHlrCjJ6bzIzc24vS1ZSd3N5R0NWMzJKMVllUkU4Nlh2ekEwR1EyRkRDcjE3TmcKLT4gWDI1NTE5IGpsTk9Bbkl3QUlLeTIxVWludFRvRUJQQURDWE0xNWpTQVRtQ1Nvc2cxbUEKWFI0bm9obmVRWUJMcHBXbWVPMWNQamlManVjdzhoWk91djBTZ3Y2SmFIYwotPiArcHJzR3YtZ3JlYXNlIHJhcXQ9ClVMcVB1Z3ZjV0g0OGd3OCtIYzAvenEveEVsMTNGbWNtdXNIMzVRcnZZMG9iZWdvcm9hZTRMVnZrN3hYRkl6RHEKdzV3L2NteHp5WVdXY241WFFrTQotLS0gNWVMV3QvK3A1d2ZMejRielpKYTd6bVNPY2tSTFRJR0c2eWpkbkp6WlNVZwq1EuPUwdpPNl7e6wAvt2k4zfyshA+4ml+4S1RwLSGZsn5S+vZlr7vlc3APbrW79lvST42+2PIII75erw10meukYk8J6EQYo5kpNGfbUs7hCUEHSDIcnZLJafx4isJjwzL3Iw==]\n"[..]);
+//! # let mut reader = std::io::BufReader::new(&b"junk\n-----BEGIN RSA PRIVATE KEY-----\nqw\n-----END RSA PRIVATE KEY-----\n"[..]);
 //! // Assume `reader` is any std::io::BufRead implementor
 //! for item in iter::from_fn(|| read_one(&mut reader).transpose()) {
 //!     match item.unwrap() {
