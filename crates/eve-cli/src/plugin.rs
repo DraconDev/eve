@@ -117,6 +117,9 @@ fn cargo_build(dir: &Path) -> Result<String, String> {
     let output = Command::new("cargo")
         .arg("build")
         .arg("--offline")
+        // Authoring builds follow the same locked/offline policy as the
+        // workspace gates, so a plugin build cannot silently drift its lockfile.
+        .arg("--locked")
         .current_dir(dir)
         .output()
         .map_err(|error| format!("cannot run cargo: {error} (is Rust installed?)"))?;
@@ -420,6 +423,16 @@ pub fn package_plugin(
     }
     let spec = eve_install::read_bundle_spec(project_dir)
         .map_err(|error| format!("cannot read plugin manifest: {error}"))?;
+    // Name and version are interpolated into the stage directory and the
+    // bundle file name, so they get the same component validation as the
+    // target triple: otherwise a manifest could steer writes out of out_dir.
+    for (field, value) in [("name", &spec.name), ("version", &spec.version)] {
+        if !valid_target_component(value) {
+            return Err(format!(
+                "plugin manifest {field} must be a safe ASCII component"
+            ));
+        }
+    }
     std::fs::create_dir_all(out_dir)
         .map_err(|error| format!("cannot create {}: {error}", out_dir.display()))?;
     let stage = out_dir.join(format!("stage-{}-{}", spec.name, std::process::id()));
@@ -903,6 +916,24 @@ mod tests {
         assert!(!valid_target_component("../outside"));
         assert!(!valid_target_component("x/y"));
         assert!(!valid_target_component(""));
+    }
+
+    /// Name and version reach the stage path and bundle file name, so they
+    /// are held to the same component rule as the target triple.
+    #[test]
+    fn manifest_name_and_version_reject_path_syntax() {
+        for value in ["../escape", "a/b", "..", ".", "", "na me"] {
+            assert!(
+                !valid_target_component(value),
+                "{value:?} must be rejected as a manifest field"
+            );
+        }
+        for value in ["my-plugin", "eve_fs", "0.1.0", "v1.2.3-rc1"] {
+            assert!(
+                valid_target_component(value),
+                "{value:?} is a legitimate manifest field"
+            );
+        }
     }
 
     #[test]

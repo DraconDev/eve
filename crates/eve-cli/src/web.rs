@@ -118,10 +118,22 @@ impl SessionService for CliWebService {
             },
         )
         .map_err(|error| ServiceError::new("history-unavailable", error.to_string()))?;
+        // 0 is the reserved "no sequence" value, so the workbench's own
+        // `after=0` request means "replay from the beginning" rather than an
+        // error. Every other invalid value is a client mistake and is
+        // reported as one instead of panicking.
+        let after = match after {
+            None => None,
+            Some(raw) => match eve_core::Sequence::new(raw) {
+                Ok(sequence) => Some(sequence),
+                Err(eve_core::SequenceError::Reserved) => None,
+                Err(error) => {
+                    return Err(ServiceError::new("invalid-request", error.to_string()))
+                }
+            },
+        };
         let page = reader
-            .replay(after.map(|sequence| {
-                eve_core::Sequence::new(sequence).expect("web sequence is bounded")
-            }))
+            .replay(after)
             .map_err(|error| ServiceError::new("history-unavailable", error.to_string()))?;
         let events = page
             .events
@@ -231,6 +243,47 @@ mod tests {
                 .iter()
                 .any(|event| event.payload.contains("before restore")),
             "web replay must follow the live fallback root"
+        );
+    }
+
+    /// The workbench's own page issues `after=0` on first load, and zero is
+    /// the reserved invalid sequence. That must mean "replay from the
+    /// beginning", not a panic on untrusted input.
+    #[test]
+    fn replay_treats_reserved_zero_after_as_from_the_beginning() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        {
+            let mut session = service.session.lock().expect("session lock");
+            session.submit_web("first durable fact");
+        }
+        let page = service
+            .replay("chat", Some(0))
+            .expect("reserved zero must replay rather than panic");
+        assert!(
+            page.events
+                .iter()
+                .any(|event| event.payload.contains("first durable fact")),
+            "after=0 must replay the whole session"
+        );
+    }
+
+    /// Only the reserved zero is a client mistake. The terminal sequence is
+    /// a valid cursor that legitimately replays nothing.
+    #[test]
+    fn replay_treats_only_the_reserved_zero_as_a_client_error() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        {
+            let mut session = service.session.lock().expect("session lock");
+            session.submit_web("a durable fact");
+        }
+        let page = service
+            .replay("chat", Some(u64::MAX))
+            .expect("the terminal sequence is a valid cursor");
+        assert!(
+            page.events.is_empty(),
+            "replaying from the terminal sequence yields nothing"
         );
     }
 }

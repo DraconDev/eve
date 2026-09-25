@@ -11,7 +11,7 @@ use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, Invoca
 use std::path::Path;
 
 fn usage() -> ! {
-    eprintln!("usage: eve [chat [session-root]]");
+    eprintln!("usage: eve [web [session-root] [--port <port>]]");
     eprintln!(
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
@@ -46,6 +46,7 @@ fn usage() -> ! {
     eprintln!("       eve resume --headless <session-root> <session-id>");
     eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!("With no subcommand, eve starts the local web workbench.");
+    eprintln!("`eve chat` is retired; it prints that notice and exits 2.");
     std::process::exit(2);
 }
 
