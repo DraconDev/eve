@@ -175,6 +175,14 @@ impl Response {
             body: body.into(),
         }
     }
+
+    fn html(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8",
+            body: body.into(),
+        }
+    }
 }
 
 fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> io::Result<()> {
@@ -201,8 +209,12 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().ok_or("missing method")?.to_ascii_uppercase();
     let path = parts.next().ok_or("missing path")?.to_string();
+    let version = parts.next().ok_or("missing HTTP version")?;
     if parts.next().is_some() {
         return Err("malformed request line".to_string());
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err("unsupported HTTP version".to_string());
     }
     let mut headers = BTreeMap::new();
     for _ in 0..MAX_HEADERS {
@@ -245,7 +257,7 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
         .split_once('?')
         .unwrap_or((request.path.as_str(), ""));
     let response = match (request.method.as_str(), path) {
-        ("GET", "/") => Response::text(200, INDEX_HTML),
+        ("GET", "/") => Response::html(200, INDEX_HTML),
         ("GET", "/api/v1/health") => Response::json(200, "{\"ok\":true}\n".to_string()),
         ("GET", "/api/v1/sessions") => match service.list_sessions() {
             Ok(sessions) => Response::json(200, json_sessions(&sessions)),
@@ -606,6 +618,79 @@ mod tests {
             body: String::new(),
         };
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
+    }
+
+    fn serve_fake() -> u16 {
+        let workbench = Workbench::new(Fake::default());
+        let (port, listener) = workbench.bind(0).expect("loopback binds");
+        std::thread::spawn(move || workbench.serve(listener));
+        port
+    }
+
+    fn round_trip(port: u16, raw: &str) -> String {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("workbench accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout sets");
+        stream.write_all(raw.as_bytes()).expect("request writes");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("response reads");
+        out
+    }
+
+    /// A real browser request line (`GET / HTTP/1.1`) must serve the
+    /// workbench page as HTML. The parser once accepted only
+    /// two-part lines, so every browser hit 400 "malformed request
+    /// line"; and the page was once served as text/plain, which
+    /// renders as source under `nosniff` instead of running the UI.
+    #[test]
+    fn browser_request_line_serves_the_workbench_page() {
+        let port = serve_fake();
+        let response = round_trip(
+            port,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "browser GET / succeeds: {response:?}"
+        );
+        assert!(
+            response.contains("Content-Type: text/html; charset=utf-8\r\n"),
+            "page renders as HTML: {response:?}"
+        );
+        assert!(
+            response.contains("<title>Eve Workbench</title>"),
+            "page body served: {response:?}"
+        );
+    }
+
+    /// HTTP/1.0 and HTTP/1.1 request lines are accepted; anything
+    /// else on the line fails closed with 400.
+    #[test]
+    fn http_versions_are_checked_and_garbage_is_rejected() {
+        let port = serve_fake();
+        let ok = round_trip(
+            port,
+            "GET /api/v1/health HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            ok.starts_with("HTTP/1.1 200 OK\r\n"),
+            "HTTP/1.0 accepted: {ok:?}"
+        );
+        for raw in [
+            "GET /api/v1/health HTTP/9.9\r\nHost: x\r\n\r\n",
+            "GET /api/v1/health\r\nHost: x\r\n\r\n",
+            "GET /api/v1/health extra HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            let response = round_trip(port, raw);
+            assert!(
+                response.starts_with("HTTP/1.1 400 "),
+                "rejected with 400: {raw:?} -> {response:?}"
+            );
+        }
     }
 
     #[test]
