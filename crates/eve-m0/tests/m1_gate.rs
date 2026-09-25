@@ -4,7 +4,7 @@
 //! a fixture file, applies an approved edit, runs a harmless fixture
 //! command, and inspects Git diff; a denied tool never dispatches, a
 //! hook denial never touches the plugin, cancellation settles
-//! durable, and TUI/headless transcripts agree.
+//! durable, and web/headless transcripts agree.
 //!
 //! Sibling binaries resolve from the test executable's build
 //! directory, so the gate requires a workspace build (`verify.sh`
@@ -870,14 +870,14 @@ fn cancel_settles_durable_unknown() {
     );
 }
 
-/// M1-E: TUI and headless agree on the session journal. The same
-/// replayed events drive `ChatView` and the `TestBackend` render;
+/// M1-E: web and headless agree on the session journal. The same
+/// replayed events drive the transport-neutral view;
 /// session text, tool activity, and the turn marker all surface in
 /// both projections.
 #[test]
-fn headless_and_tui_agree() {
+fn headless_and_web_agree() {
     let _serial = gate_guard();
-    use eve_tui::chat::{ChatView, ToolStatus};
+    use eve_web::view::{SessionView as ChatView, ToolStatus};
     let base = scratch("parity");
     let git = git_binary();
     let repo = init_repo(&git, &base);
@@ -964,20 +964,6 @@ fn headless_and_tui_agree() {
         "view projects all kinds"
     );
 
-    let backend = ratatui::backend::TestBackend::new(60, 20);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| view.render(frame))
-        .expect("render never fails");
-    let mut screen = String::new();
-    for y in 0..20 {
-        for x in 0..60 {
-            screen.push_str(
-                terminal.backend().buffer()[ratatui::layout::Position::new(x, y)].symbol(),
-            );
-        }
-        screen.push('\n');
-    }
-    assert!(screen.contains("m1 parity session"), "transcript renders");
-    assert!(screen.contains("prompt"), "input chrome renders");
+    // The same durable events project into the transport-neutral view.
+    assert!(view.copy_text().contains("m1 parity session"));
 }

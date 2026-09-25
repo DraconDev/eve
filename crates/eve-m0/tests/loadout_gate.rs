@@ -103,7 +103,7 @@ fn loadout_pins_match_workspace() {
         Some(JVal::Arr(items)) => items,
         _ => panic!("loadout names a members array"),
     };
-    assert_eq!(members.len(), 7, "core + fs/bash/git/provider/skills/tui");
+    assert_eq!(members.len(), 6, "core + fs/bash/git/provider/skills");
     for item in members {
         let name = member_str(item, "?", "name");
         names.push(name.to_string());
@@ -131,7 +131,7 @@ fn loadout_pins_match_workspace() {
     }
     assert_eq!(
         names,
-        vec!["core", "fs", "bash", "git", "provider", "skills", "tui"],
+        vec!["core", "fs", "bash", "git", "provider", "skills"],
         "{names:?}"
     );
 }
@@ -541,7 +541,7 @@ fn loadout_clean_profile_needs_no_extra_config() {
     );
     let mut config = Config::default();
     config.load(&user, LayerKind::User).expect("config loads");
-    for name in ["core", "fs", "bash", "git", "provider", "skills", "tui"] {
+    for name in ["core", "fs", "bash", "git", "provider", "skills"] {
         config.require_plugin(name).expect("loadout member allowed");
     }
     let effective = config.resolve().expect("profile resolves");

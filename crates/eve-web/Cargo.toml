@@ -5,5 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+eve-frontend = { path = "../eve-frontend" }
+
 [lints]
 workspace = true

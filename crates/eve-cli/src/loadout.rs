@@ -328,7 +328,6 @@ fn expected_library_crate(name: &str) -> Option<&'static str> {
         "core" => Some("eve-core"),
         "provider" => Some("eve-provider"),
         "skills" => Some("eve-skills"),
-        "tui" => Some("eve-tui"),
         _ => None,
     }
 }
@@ -365,7 +364,7 @@ fn preflight(root: &Path, loadout: &Loadout) -> Result<(Vec<PlannedMember>, Vec<
         ));
     }
 
-    let expected = ["core", "fs", "bash", "git", "provider", "skills", "tui"];
+    let expected = ["core", "fs", "bash", "git", "provider", "skills"];
     if loadout.members.len() != expected.len() {
         return Err(format!(
             "coding loadout must contain exactly {} members, found {}",
@@ -812,7 +811,7 @@ mod tests {
         let loadout = load_default_loadout().expect("manifest parses");
         assert_eq!(loadout.bundle, "default");
         assert_eq!(loadout.abi, "v0");
-        assert_eq!(loadout.members.len(), 7);
+        assert_eq!(loadout.members.len(), 6);
     }
 
     #[test]

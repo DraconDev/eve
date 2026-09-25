@@ -803,21 +803,7 @@ mod tests {
         use eve_core::journal::ReplayItem;
         use eve_core::segments::SegmentConfig;
         use eve_core::{BranchId, EventKind, SessionId};
-        use eve_tui::chat::ChatView;
-        use ratatui::backend::TestBackend;
-        use ratatui::layout::Position;
-        use ratatui::Terminal;
-
-        fn assistant_row(terminal: &Terminal<TestBackend>) -> String {
-            let mut row = String::new();
-            for x in 0..terminal.backend().buffer().area.width {
-                let symbol = terminal.backend().buffer()[Position::new(x, 1)].symbol();
-                if !symbol.is_empty() {
-                    row.push_str(symbol);
-                }
-            }
-            row.trim_end().to_string()
-        }
+        use eve_web::view::SessionView as ChatView;
 
         let hits = Arc::new(AtomicUsize::new(0));
         let base = serve_multi(2, Arc::clone(&hits), |n, stream| {
@@ -839,8 +825,6 @@ mod tests {
         let mut view = ChatView::new();
         view.push_user("hi");
         view.begin_assistant();
-        let mut terminal = Terminal::new(TestBackend::new(30, 10)).expect("backend");
-        let mut frames = Vec::new();
         let mut retries = 0;
         let outcome = stream_turn(
             &adapter(&base),
@@ -850,13 +834,10 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => {
                     view.append_chunk(fragment);
-                    terminal.draw(|frame| view.render(frame)).expect("draws");
-                    frames.push(assistant_row(&terminal));
                 }
                 TurnEvent::Retry => {
                     retries += 1;
                     view.restart_assistant();
-                    terminal.draw(|frame| view.render(frame)).expect("draws");
                 }
             },
         )
@@ -866,18 +847,10 @@ mod tests {
         assert_eq!(retries, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(outcome.text, "Hello, live world");
-        // Attempt 1 painted its partial chunk, the retry reset the
-        // line, and attempt 2 repainted every fragment separately.
-        assert!(frames.iter().any(|row| row == "eve: Hello,"));
-        assert_eq!(
-            frames,
-            vec![
-                "eve: Hello,".to_string(),
-                "eve: Hello,".to_string(),
-                "eve: Hello, live".to_string(),
-                "eve: Hello, live world".to_string(),
-            ]
-        );
+        // The retry reset the partial line and the final view contains
+        // only the successful response.
+        assert_eq!(view.lines().len(), 2);
+        assert_eq!(view.lines()[1].text, "Hello, live world");
         assert_eq!(view.lines().len(), 2);
         assert_eq!(view.lines()[1].text, "Hello, live world");
 

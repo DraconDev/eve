@@ -10,8 +10,7 @@ eve-core = { path = "../eve-core" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-loop = { path = "../eve-loop" }
 eve-frontend = { path = "../eve-frontend" }
-eve-tui = { path = "../eve-tui" }
-ratatui = "0.29.0"
+eve-web = { path = "../eve-web" }
 
 [dev-dependencies]
 eve-conformance = { path = "../eve-conformance" }

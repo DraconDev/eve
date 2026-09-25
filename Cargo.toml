@@ -5,7 +5,6 @@ members = [
     "crates/eve-plugin-api",
     "crates/eve-plugin-sdk",
     "crates/eve-supervise",
-    "crates/eve-tui",
     "crates/eve-cli",
     "crates/eve-loop",
     "crates/eve-frontend",

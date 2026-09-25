@@ -872,7 +872,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["core", "fs", "bash", "git", "provider", "skills", "tui"],
+            vec!["core", "fs", "bash", "git", "provider", "skills"],
             "{names:?}"
         );
         // Every pin tracks the workspace release line: a drifted pin

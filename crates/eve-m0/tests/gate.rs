@@ -1,8 +1,8 @@
 //! M0 integration gate: the loop, persistence, headless consumer,
-//! TUI view, quota ledger, and snapshot store wired together over real
+//! web-neutral view, quota ledger, and snapshot store wired together over real
 //! session roots. Per-crate suites prove the seams; these tests prove
 //! the wiring: shutdown drain in both cancel orders, the
-//! loop→headless→TUI chain, quota exhaustion, and snapshot failure.
+//! loop→headless→web projection, quota exhaustion, and snapshot failure.
 //! No sleeps; all waits are dealer-side (atomics, join, deadlines).
 
 use eve_core::journal::ReplayItem;
@@ -19,7 +19,7 @@ use eve_plugin_api::approval::{
     ApprovalPolicy, ParamField, ParamKind, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
 };
 use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
-use eve_tui::chat::{ChatView, ToolStatus};
+use eve_web::view::{SessionView as ChatView, ToolStatus};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -307,10 +307,10 @@ fn shutdown_drain_turn_limit_abandon_then_close() {
 }
 
 /// Gates (d)(i) end to end: the loop journals, the headless reference
-/// consumer replays read-only, and the TUI view projects the same
+/// consumer replays read-only, and the web-neutral view projects the same
 /// events an uninterrupted live consumer would apply.
 #[test]
-fn loop_headless_tui_chain_matches() {
+fn loop_headless_web_chain_matches() {
     let root = root("chain");
     let session = session("s-chain");
     let mut agent_loop = open_loop(
@@ -336,7 +336,7 @@ fn loop_headless_tui_chain_matches() {
     assert!(!replay.truncated);
     assert_eq!(replay.events.len(), 5);
 
-    // The TUI view projects every replayed event without loss.
+    // The web-neutral view projects every replayed event without loss.
     let mut view = ChatView::new();
     for event in &replay.events {
         view.apply_event(event);
@@ -362,23 +362,8 @@ fn loop_headless_tui_chain_matches() {
     }
     assert!(seen_text && seen_tool && seen_marker);
 
-    // And the same events render through the TestBackend chrome.
-    let backend = ratatui::backend::TestBackend::new(40, 12);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal
-        .draw(|frame| view.render(frame))
-        .expect("render never fails");
-    let mut screen = String::new();
-    for y in 0..12 {
-        for x in 0..40 {
-            screen.push_str(
-                terminal.backend().buffer()[ratatui::layout::Position::new(x, y)].symbol(),
-            );
-        }
-        screen.push('\n');
-    }
-    assert!(screen.contains("m0 gate run"), "transcript renders");
-    assert!(screen.contains("prompt"), "input chrome renders");
+    // The same durable events project into the transport-neutral view.
+    assert!(view.copy_text().contains("m0 gate run"));
 }
 
 /// Gates (j)(l) wired: a small budget exhausts mid-run, new admissions

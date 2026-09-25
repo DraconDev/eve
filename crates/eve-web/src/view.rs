@@ -4,6 +4,8 @@
 //! types. It is the small state contract that a daemon can serialize and
 //! multiple frontends can consume without owning runtime effects.
 
+use eve_frontend::FrontendEvent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKey {
     Char(char),
@@ -389,6 +391,28 @@ impl SessionView {
             | InputKey::ControlC => {}
         }
         false
+    }
+
+    pub fn apply_event(&mut self, event: &FrontendEvent) {
+        let text = String::from_utf8_lossy(&event.payload);
+        match event.kind {
+            "message" => self.append_chunk(&text),
+            "call-admitted" => {
+                self.set_tool(event.call.as_deref().unwrap_or("?"), ToolStatus::Running);
+            }
+            "call-settled" => {
+                let status = if event.payload.get(1) == Some(&0) {
+                    ToolStatus::Done
+                } else {
+                    ToolStatus::Failed
+                };
+                self.set_tool(event.call.as_deref().unwrap_or("?"), status);
+            }
+            "usage" => self.push_system(&format!("usage: {text}")),
+            "custom" => self.push_system(&format!("custom: {text}")),
+            "recovered-tail" => self.push_system(&format!("recovered history gap ({text})")),
+            other => self.push_system(&format!("unknown kind {other}: {text}")),
+        }
     }
 
     pub fn lines(&self) -> &[ChatLine] {
