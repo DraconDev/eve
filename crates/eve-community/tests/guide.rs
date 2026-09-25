@@ -7,7 +7,10 @@
 use std::path::PathBuf;
 
 use eve_community::validate_catalog;
-use eve_plugin_api::{encode_frame, Frame, FrameKind, HostHandshake, Payload, RpcError};
+use eve_plugin_api::{
+    encode_frame, Frame, FrameKind, HostHandshake, Payload, RpcError, MAX_CALL_OUTPUT_BYTES,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION,
+};
 
 fn guide() -> String {
     let path: PathBuf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +51,7 @@ fn guide_quotes_exact_wire_frames() {
         FrameKind::HandshakeResponse,
         Payload::Handshake {
             id: "h1".to_string(),
-            protocol: "0.1.0".to_string(),
+            protocol: PROTOCOL_VERSION.to_string(),
         },
     )
     .expect("handshake response builds");
@@ -101,16 +104,24 @@ fn guide_quotes_exact_wire_frames() {
 #[test]
 fn guide_states_exact_limits_and_codes() {
     let text = guide();
+    let unknown = RpcError::unknown_method();
+    let output_limit = format!("{MAX_CALL_OUTPUT_BYTES}");
     let exact_claims = [
-        "(`MAX_FRAME_BYTES = 1048576` including LF)",
-        "Per-call success payload: 65,536 decoded bytes",
-        "| -32601 | `unknown_method` | Valid call, unsupported method. Ordinary; child stays alive. |",
-        "| -32002 | `call_output_limit` | Success bytes exceeded 65536; never truncated, child reaped. |",
-        "Build scripts run **only** after explicit `approve_build(name)`",
-        "changed after approval voids it (`BuildDenied`, re-approval needed).",
+        format!("(`MAX_FRAME_BYTES = {MAX_FRAME_BYTES}` including LF)"),
+        format!("Per-call success payload: {output_limit} decoded bytes"),
+        format!(
+            "| {} | `{}` | Valid call, unsupported method. Ordinary; child stays alive. |",
+            unknown.code, unknown.message
+        ),
+        format!(
+            "| -32002 | `call_output_limit` | Success bytes exceeded {output_limit}; never truncated, child reaped. |"
+        ),
+        format!("Protocol string: `\"{PROTOCOL_VERSION}\"`"),
+        "Build scripts run **only** after explicit `approve_build(name)`".to_string(),
+        "changed after approval voids it (`BuildDenied`, re-approval needed).".to_string(),
     ];
     for claim in exact_claims {
-        assert!(text.contains(claim), "guide states exact claim: {claim}");
+        assert!(text.contains(&claim), "guide states exact claim: {claim}");
     }
     assert!(
         !text.to_lowercase().contains("security certif") || text.contains("No certification"),
@@ -119,6 +130,14 @@ fn guide_states_exact_limits_and_codes() {
     assert!(
         text.contains("eve plugin add ./echo-tool --name echo-tool"),
         "guide keeps the exact install command"
+    );
+    assert!(
+        text.contains("eve plugin approve-build <name> [plugins-dir]"),
+        "guide documents the public build-approval command"
+    );
+    assert!(
+        text.contains("Remote git installation is disabled"),
+        "guide states remote installation is disabled"
     );
 }
 

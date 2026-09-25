@@ -105,7 +105,8 @@ Rules the installer enforces (and the catalog validator re-states):
 - Limits: single file 8 MiB, at most 1024 files, manifest 64 KiB,
   path 1024 bytes.
 
-Build scripts run **only** after explicit `approve_build(name)`
+Build scripts run **only** after explicit `approve_build(name)` or
+`eve plugin approve-build <name> [plugins-dir]`
 (this mirrors the `approvedBuilds` posture: declaration is not
 permission). Files named `postinstall`, hooks, or dot-scripts are
 inert data — copied and hashed, never executed. Enabling a plugin
@@ -176,7 +177,7 @@ Three independent caps, three different owners:
 
 - Wire frame: 1,048,576 bytes including LF (codec; oversize frames
   are rejected before parsing and poison the connection).
-- Per-call success payload: 65,536 decoded bytes (plugin must
+- Per-call success payload: 65536 decoded bytes (plugin must
   refuse with -32002 rather than truncate; host re-checks with
   `CallOutputBudget` and kills on breach).
 - Stderr: last-N-bytes ring (4096 in the conformance runner);
