@@ -1,0 +1,25 @@
+<!doctype html><html><head><meta charset=utf-8><title>Subagents and fresh-context review (v0)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Subagents and fresh-context review (v0)</h1>
+<p>Status: implemented in <code>eve-subagents</code> for EVE-63. This is a host-side session-orchestration contract, not a process sandbox or a provider adapter. The host supplies the child runtime and reviewer; the coordinator supplies fresh context, bounds, and durable lifecycle records.</p>
+<h2>Contract</h2>
+<p>A parent opens a <code>HandoffJournal</code> and wraps it in a <code>HandoffCoordinator</code>. <code>spawn(child_dir, request, spawner)</code> performs these steps in order:</p>
+<p>1. Validate that the child has a different session identity, that task plus explicit context fit the request budget, and that the review prompt fits its cap. 2. Commit a <code>Spawned</code> record to the parent journal before invoking a child. 3. Open a separate child journal and commit <code>ChildStarted</code>, including the parent identity. A child never receives the parent&#x27;s journal or transcript through the API. 4. Pass only <code>FreshContext { task, context }</code> and the immutable <code>HandoffBudget</code> to <code>ChildSpawner</code>. 5. Pull child events one at a time. The coordinator, not the runner, counts output bytes, completed turns, tool calls, and stream events. Crossing any bound records <code>Failed</code> in both journals and returns an error. 6. On <code>Complete</code>, commit the bounded output, summary, and measured counters as <code>ChildCompleted</code> in both journals.</p>
+<p>The supported bounds are:</p>
+<ul>
+<li>combined task/context input: 64 KiB hard cap;</li>
+<li>output plus terminal summary: 96 KiB hard cap, configurable lower per</li>
+</ul>
+<p>handoff;</p>
+<ul>
+<li>completed turns, tool-call events, and stream events: explicit per-handoff</li>
+</ul>
+<p>counters; and</p>
+<ul>
+<li>review summary: explicit per-handoff byte bound (with a 96 KiB hard cap).</li>
+</ul>
+<p>There is no implicit wall-clock or process containment claim. A host that uses a blocking runtime must add its own cancellation/deadline mechanism and place it in the same sandbox/trust class as other tool execution.</p>
+<h2>Fresh review</h2>
+<p><code>review(result, reviewer)</code> commits <code>ReviewStarted</code>, then constructs a new <code>FreshReviewContext</code> containing only the child identity, task, bounded output, child summary, and explicit review prompt. The context has no parent journal, parent transcript, or mutable coordinator handle. The host should construct a new reviewer instance for each call. A successful decision is committed as <code>ReviewCompleted</code>; reviewer failure is committed as <code>Failed(stage=review)</code>.</p>
+<p>Review is advisory until its durable <code>ReviewCompleted</code> record is present. A crash before that record leaves the earlier child result intact and a replay can show that review is incomplete.</p>
+<h2>Durable wire form</h2>
+<p>All lifecycle facts are <code>EventKind::Custom</code> envelopes with plugin <code>eve-subagents</code> and schema <code>eve/subagent-handoff-v0</code>. The body is a versioned, space-delimited field record; identifiers and byte fields are hex encoded so spaces, newlines, NUL bytes, and delimiter characters cannot alter parsing. Records are committed individually and replayed in sequence order. Unknown or malformed records from this plugin fail review rather than being silently skipped.</p>
+<p>The crate also exposes registry metadata for host approval catalogs: <code>subagent/spawn</code> and <code>subagent/review</code>. These descriptors do not create a runner; execution remains parent-owned and therefore testable with a fresh runtime/reviewer implementation.</p></body></html>

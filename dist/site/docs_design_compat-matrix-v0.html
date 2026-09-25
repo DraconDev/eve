@@ -1,0 +1,44 @@
+<!doctype html><html><head><meta charset=utf-8><title>Version stability: v0 to v1 (EVE-39)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Version stability: v0 to v1 (EVE-39)</h1>
+<h2>What &quot;v1&quot; means</h2>
+<p>v1 is the v0 wire formats **declared stable**, with explicit version constants and a previous-version acceptance policy on every surface. There is no wire-format break: v0-to-v1 is a label promotion plus negotiation, so every v0 fixture keeps passing unchanged. Anything outside the matrix below is refused fast with a named error — never a silent hang, never a silent downgrade.</p>
+<h2>Compatibility matrix</h2>
+<p>| Surface | v0 identifier | v1 identifier | v1 reader accepts | Otherwise | | --- | --- | --- | --- | --- | | Core journal schema | <code>SchemaVersion</code> 0.1 | <code>SchemaVersion::V1</code> 1.0 | v0 and v1 records (same shape; promotion, no migration) | <code>VersionMismatch</code>-style refusal; v0 reader accepts v0 only | | Core minor revisions | 1.x | 1.y | same major, candidate minor ≤ reader minor | newer minor or other major refused | | Plugin protocol | <code>&quot;0.1.0&quot;</code> | <code>&quot;1.0.0&quot;</code> | handshake reply <code>&quot;0.1.0&quot;</code> or <code>&quot;1.0.0&quot;</code>; negotiated version recorded | <code>FrameError::VersionMismatch</code>, connection terminal | | Plugin manifest | absent <code>manifest_version</code> | <code>&quot;manifest_version&quot;: 1</code> | absent (v0) or <code>1</code>, same shape | any other value refused explicitly | | Provider wire | implicit v0 (no version field) | same | exact struct match; unknown fields, duplicates, bad values fail | refused by the wire validator | | MCP | protocolVersion <code>2025-03-26</code> | same (external spec, pinned) | exact echo only | negotiate fails, no calls issued | | Frontend contract | — | <code>CONTRACT_VERSION = 1</code> | exact match; unknown capability tags fail the hello | <code>Version</code>/<code>Capability</code> refusal, no session |</p>
+<h2>Capability negotiation (explicit on every surface)</h2>
+<ul>
+<li>Plugin: handshake carries the protocol string both ways; the host</li>
+</ul>
+<p>records the negotiated version and gates calls on a completed handshake. Unknown methods return <code>unknown_method</code>, never silence.</p>
+<ul>
+<li>Provider: contributions declare provider names and shapes up</li>
+</ul>
+<p>front; <code>UnknownProvider</code> is refused before any spawn or call.</p>
+<ul>
+<li>MCP: <code>initialize</code> negotiates the pinned version, then the server&#x27;s</li>
+</ul>
+<p><code>capabilities</code> decide which families may be called; unknown tools fail in <code>execute</code> without a round trip when the name is unmapped.</p>
+<ul>
+<li>Frontend: <code>want</code> lists capability tags; unknown tags fail the</li>
+</ul>
+<p>hello. No defaulted kinds, no assumed versions.</p>
+<h2>No silent hangs</h2>
+<p>Every wait has a deadline: provider <code>poll_deadline</code> / <code>cancel_deadline</code>, MCP <code>handshake_deadline</code> / <code>op_deadline</code>, supervision call deadlines with terminate-after-drain, and framed reads with byte limits. Unknown operations resolve to typed errors inside those bounds — this is covered by fixtures, not by review.</p>
+<h2>Migration notes (v0 → v1, operator view)</h2>
+<p>1. Nothing stored changes shape: journals, segments, and manifests written by v0 readers load under v1 readers untouched. 2. Plugin authors may keep speaking <code>&quot;0.1.0&quot;</code> indefinitely; speaking <code>&quot;1.0.0&quot;</code> is accepted and means the same framing. A future breaking wire change would introduce <code>&quot;2.0.0&quot;</code> and refuse older versions explicitly — never silently. 3. Manifests without <code>manifest_version</code> remain valid v0 manifests. Authors may add <code>&quot;manifest_version&quot;: 1</code> to opt into the explicit label; validation is otherwise identical. 4. The frontend contract is already at version 1; its exact-match rule is unchanged. 5. MCP tracks the pinned external spec; a pin bump is a deliberate code change with its own migration note, not an automatic follow.</p>
+<h2>Parameterized conformance</h2>
+<p>Each surface carries a version-parameterized fixture matrix, not a handful of one-off tests:</p>
+<ul>
+<li>core: <code>(reader ∈ {V0, V1, 1.2-style}) × (record ∈ {V0, V1, other})</code></li>
+</ul>
+<p>→ accept/refuse per the table.</p>
+<ul>
+<li>plugin framing: handshake <code>protocol ∈ {&quot;0.1.0&quot;, &quot;1.0.0&quot;, &quot;9.9.9&quot;}</code></li>
+</ul>
+<p>→ accept/accept/refuse; unknown method → <code>unknown_method</code> error.</p>
+<ul>
+<li>install manifest: <code>manifest_version ∈ {absent, 1, 2}</code> →</li>
+</ul>
+<p>accept/accept/refuse.</p>
+<ul>
+<li>MCP/provider/frontend: existing negotiate/refuse/unknown-tag</li>
+</ul>
+<p>fixtures are the matrix rows; this spec adds the missing unknown-op refusal legs where absent.</p></body></html>

@@ -1,0 +1,109 @@
+<!doctype html><html><head><meta charset=utf-8><title>Local plugin installation lifecycle v0 (`eve-install`)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Local plugin installation lifecycle v0 (<code>eve-install</code>)</h1>
+<h2>Scope</h2>
+<p><code>eve-install</code> owns the on-disk lifecycle of first/subprocess plugins under one operator-chosen <code>&lt;plugins_dir&gt;</code>: install from explicitly requested local-path or pinned git sources, SHA-256 checksums, enable/disable/remove, install locking, and atomic rollback. No registry service, no network distribution, no version resolution: every source is named explicitly by the operator (path or git remote + exact commit hash).</p>
+<h2>Non-goals</h2>
+<ul>
+<li>Distribution checksums and upgrade channels live at EVE-43/44;</li>
+</ul>
+<p>v0 checks tamper-evidence *of the copy* (source → staging → current), not provenance of the source itself.</p>
+<ul>
+<li>WASM guests (EVE-41/42) and declarative UI/commands (EVE-35/45).</li>
+<li>Touching <code>eve-config</code> trust snapshots: install state</li>
+</ul>
+<p>(<code>installed</code> + <code>enabled</code>) is on-disk fact; config <code>plugins.allow</code> stays the operator-trust layer. Effective availability = installed + enabled + config-allowed. The seam is documented, not bridged: the installer never edits config.</p>
+<h2>Layout (all under <code>&lt;plugins_dir&gt;</code>)</h2>
+<pre><code>&lt;plugins_dir&gt;/
+  .install.lock            # exclusive install lock (fail-fast)
+  &lt;name&gt;/                  # current install: eve-plugin.json + files
+  .staging/&lt;name&gt;.&lt;pid&gt;/   # in-progress copy + install.intent
+  .backup/&lt;name&gt;/          # previous current, during commit only
+  enabled                  # newline names, atomic replace, fsync
+</code></pre>
+<p>Only the installer writes here. Foreign files are ignored, never scanned (the EVE-22 ledger lesson: refuse foreign files, don&#x27;t interpret them).</p>
+<h2>Manifest (<code>eve-plugin.json</code>, in source root and installed copy)</h2>
+<p>Parsed with the <code>eve-provider</code> bounded JSON reader (no serde, the fs/shell/git precedent). Shape:</p>
+<pre><code>{
+  &quot;name&quot;: &quot;my-tool&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;entry&quot;: &quot;bin/my-tool&quot;,
+  &quot;files&quot;: [{&quot;path&quot;: &quot;bin/my-tool&quot;, &quot;sha256&quot;: &quot;&lt;hex&gt;&quot;}],
+  &quot;build&quot;: {&quot;script&quot;: &quot;make plugin&quot;, &quot;approved&quot;: false}
+}
+</code></pre>
+<ul>
+<li><code>name</code>: <code>PluginId</code> rules (shared validator).</li>
+<li><code>entry</code>: relative path, <code>Component::Normal</code> segments only, no</li>
+</ul>
+<p><code>..</code>, no absolute, must be in <code>files</code>.</p>
+<ul>
+<li><code>files[].path</code>: same lexical rules; <code>sha256</code> is 64 lowercase</li>
+</ul>
+<p>hex of the source file bytes.</p>
+<ul>
+<li><code>build</code> is optional. <code>approved:false</code> (or absent) means the</li>
+</ul>
+<p>script MUST NOT run. The installer never flips it; only an explicit <code>approve_build(name)</code> operator call does.</p>
+<h2>Operations (all take <code>&amp;mut Installer</code>; single-threaded, no races)</h2>
+<ul>
+<li><code>install_local(name, source_dir, opts)</code> — copy <code>files</code> from an</li>
+</ul>
+<p>absolute existing <code>source_dir</code> into staging, hashing each copy.</p>
+<ul>
+<li><code>install_git(name, remote, commit, git_binary, opts)</code> —</li>
+</ul>
+<p><code>git_binary</code> must be absolute (the <code>eve-git</code> rule); <code>remote</code> is a local path in tests (real deployments pass URLs, which the operator explicitly requested); <code>commit</code> is a full 40-hex (or 64-hex SHA-256) object name, never a branch/tag. Clone <code>--no-checkout</code> into staging, <code>checkout &lt;commit&gt;</code>, verify the manifest exists, then proceed as local.</p>
+<ul>
+<li><code>approve_build(name)</code> — records operator approval for the</li>
+</ul>
+<p>installed manifest&#x27;s build script; runs it via <code>eve-bash</code> (<code>/bin/sh</code>, timeout, group kill) with output capped; failure is an error, never silent. Without approval the install completes but the plugin is inert until approval+build.</p>
+<ul>
+<li><code>enable(name)</code> / <code>disable(name)</code> — edit <code>enabled</code> atomically</li>
+</ul>
+<p>(temp + rename + dir fsync). Enabling requires installed + (no unapproved build script). Idempotent: enabling an enabled plugin is <code>Ok(Already)</code>.</p>
+<ul>
+<li><code>remove(name)</code> — idempotent: absent plugin is</li>
+</ul>
+<p><code>Ok(Removed{absent:true})</code>. Removes current + enabled entry; never touches <code>.backup</code> of another op. Removing an enabled plugin disables first, atomically.</p>
+<ul>
+<li><code>status(name)</code> / <code>list()</code> — read-only views for hosts.</li>
+</ul>
+<p><code>opts</code>: <code>{ replace: bool }</code>. Name collision with different content and <code>replace:false</code> → <code>Conflict</code> naming both versions. <code>replace:true</code> is the explicit operator override.</p>
+<h2>Atomicity: stage → verify → commit</h2>
+<p>1. **Stage**: create <code>.staging/&lt;name&gt;.&lt;pid&gt;/</code>, write <code>install.intent</code> (<code>{name, version, source}</code>) + fsync file and staging dir. Copy + hash every manifest file (streaming reads, 8 KiB chunks; files larger than <code>MAX_FILE_BYTES</code> (8 MiB) refused before copy). 2. **Verify**: re-hash staged files against the manifest; any mismatch → abort (staging removed), <code>ChecksumMismatch</code> naming the path. For git sources, <code>rev-parse HEAD</code> must equal the pinned commit. 3. **Commit**: <code>rename &lt;name&gt; → .backup/&lt;name&gt;</code> (if present), <code>rename staging → &lt;name&gt;</code>, write commit marker, fsync parent, remove backup. Failure between the renames leaves <code>.backup/&lt;name&gt;</code> + no commit marker.</p>
+<p>**Crash recovery** (<code>Installer::open</code> runs it): staging dirs with an intent but no commit marker are discarded; a <code>.backup</code> with no commit marker is renamed back over current. Every recovery is reported (<code>Recovered{discarded, restored}</code>), never silent. Interrupted installation therefore always resolves to the previous working tree or a clean absent — pinned by the interrupted-install test (failure hook after N files, then reopen + assert old version intact and staging gone).</p>
+<p>**Locking**: <code>.install.lock</code> via <code>try_lock_exclusive</code> (the kernel-mutex doctrine). Contention fails fast with <code>Locked{holder}</code> (PID/boot diagnostics only) — no waiting, no deadlines. The lock is held for stage+verify+commit only; <code>status</code>/<code>list</code> never lock.</p>
+<h2>Build scripts: approval is the boundary, never sandbox</h2>
+<ul>
+<li>Manifest-declared <code>build.script</code> runs ONLY after explicit</li>
+</ul>
+<p><code>approve_build(name)</code>; install/enable/remove never execute anything. No ambient lifecycle scripts exist: files named <code>postinstall</code>, hooks, or dot-scripts are inert data (copied + hashed like any file, never scanned for executability).</p>
+<ul>
+<li>Execution reuses <code>eve-bash::run_command</code> (absolute</li>
+</ul>
+<p><code>/bin/sh -c</code>, <code>DEFAULT_TIMEOUT</code>, group kill, capped output). The script runs with cwd = installed dir, inherited env.</p>
+<ul>
+<li><code>enable</code> refuses <code>BuildPending</code> (script declared, no</li>
+</ul>
+<p>approval yet) with an actionable error; after approval + successful build the manifest on disk records <code>build.approved=true</code> + <code>build.ran=true</code> (atomic rewrite + fsync) so the state survives reopen.</p>
+<h2>Errors (<code>InstallError</code>)</h2>
+<p><code>Io</code>, <code>Locked{holder}</code>, <code>Conflict{name, installed_version, wanted_version}</code>, <code>ChecksumMismatch{path}</code>, <code>Manifest{reason}</code>, <code>UnknownPlugin</code>, <code>BuildPending</code>, <code>BuildDenied</code> (script changed after approval → approval voided, re-approval required), <code>BuildFailed{head}</code>, <code>Git{head}</code>, <code>TooLarge{path}</code>, <code>NotEmpty</code> (staging collision — never reuse). Every variant names the plugin and the decisive fact; remote output only as token-cleaned heads.</p>
+<h2>Limits</h2>
+<p><code>MAX_FILE_BYTES = 8 MiB</code>, <code>MAX_FILES = 1024</code>, <code>MAX_MANIFEST_BYTES = 64 KiB</code>, <code>MAX_PATH_BYTES = 1024</code>. Build output capped by <code>eve-bash</code> (<code>MAX_OUTPUT_BYTES</code>).</p>
+<h2>Tests (local fixtures only, no network)</h2>
+<ul>
+<li>interrupted install (failure hook → reopen → old tree intact)</li>
+<li>name/version conflict (<code>replace:false</code> errors, <code>:true</code> swaps)</li>
+<li>idempotent remove (absent → <code>Ok</code>, enabled → disabled+gone)</li>
+<li>build approval (no marker after install/enable-refused;</li>
+</ul>
+<p>approve → marker; tampered script after approval → <code>BuildDenied</code>)</p>
+<ul>
+<li>no ambient scripts (decoy <code>postinstall.sh</code> copied, never run)</li>
+<li>git source from a local fixture repo (init + commit via the</li>
+</ul>
+<p>absolute git binary, <code>GIT_CONFIG_NOSYSTEM=1</code>, repo-local identity; clone by path; wrong pin → <code>Git</code> error; unborn HEAD refused)</p>
+<ul>
+<li>lock contention (second <code>Installer</code> on same dir → <code>Locked</code>)</li>
+<li>recovery sweep (orphan staging discarded, backup restored,</li>
+</ul>
+<p>reported)</p></body></html>

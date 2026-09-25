@@ -1,0 +1,52 @@
+<!doctype html><html><head><meta charset=utf-8><title>Core agent loop v0 (`eve-loop`)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Core agent loop v0 (<code>eve-loop</code>)</h1>
+<p>Minimal core-owned turn engine. It orchestrates scripted provider streams, tool dispatch through the existing approval and admission contracts, bounded per-turn output, and durable per-turn settlement. It invents no new durability, authorization, or concurrency primitive: every guarantee below names the contract that already provides it.</p>
+<h2>Non-goals</h2>
+<ul>
+<li>No real model transport. The provider is a dependency-injected event</li>
+</ul>
+<p>source; production transports arrive later behind the same trait.</p>
+<ul>
+<li>No autonomous retry, planning, or prompt construction. v0 is an</li>
+</ul>
+<p>open-loop turn engine: it executes the scripted stream exactly once, in order, and settles what happened.</p>
+<ul>
+<li>No sandbox or containment claim. Tool effects run in the injected</li>
+</ul>
+<p>executor; authorization (EVE-18) is not containment.</p>
+<ul>
+<li>No history rewrite. Turns append; restart replays.</li>
+</ul>
+<h2>Components</h2>
+<ul>
+<li><code>Provider</code> (injected): <code>poll(now_ms) -&gt; ProviderEvent</code>,</li>
+</ul>
+<p><code>cancel()</code>. Events: <code>TextChunk(Vec&lt;u8&gt;)</code>, <code>ToolCall{id, name, args}</code>, <code>TurnEnd</code>, <code>RunEnd</code>. <code>now_ms</code> comes from the caller&#x27;s clock (tests: <code>ManualClock</code>); the loop never reads wall time.</p>
+<ul>
+<li><code>ToolExecutor</code> (injected): <code>execute(ctx, name, args) -&gt;</code></li>
+</ul>
+<p>Result&lt;Vec&lt;u8&gt;, ToolError&gt;<code> with </code>ctx.cancel()<code> available, so a tool can request cancellation. </code>ToolError::Failed(Vec&lt;u8&gt;)<code> (tool-reported) vs </code>ToolError::Unavailable(&amp;&#x27;static str)<code> (host-side: binary missing, spawn refused) — both close the call as </code>Failed<code>; neither retries.</code></p>
+<ul>
+<li><code>AgentLoop</code> (core): owns one <code>LockedSegmentWriter</code> (EVE-09/10),</li>
+</ul>
+<p>one <code>ApprovalGate</code> + <code>ToolCatalog</code> (EVE-18), the executor, and the provider. <code>LoopConfig { max_turns: u32, max_turn_bytes: u32, admission: AdmissionConfig }</code>.</p>
+<h2>Turn lifecycle</h2>
+<p>1. Poll provider until <code>TurnEnd</code> / <code>RunEnd</code> / cancel / limit. 2. <code>TextChunk</code>: append as <code>Message</code> frame while the turn&#x27;s text total stays within <code>max_turn_bytes</code>; the first chunk that would cross the bound ends the turn as <code>OutputBound</code> (chunk dropped, nothing partially journaled for it). 3. <code>ToolCall</code>: approval <code>check</code> (schema first, EVE-18) BEFORE any admission. Denied/unknown/schema-rejected calls journal nothing; the denial lives in the approval audit log and the turn&#x27;s report. Approved calls follow EVE-12 exactly: <code>admit_call</code> (branch = loop branch, intent worst-case = frame bytes) → <code>dispatch_intent</code> → executor → <code>settle_output</code> (oversize output fails closed via <code>fail_call</code>) → <code>settle_terminal(Settled)</code>; an executor error closes via <code>fail_call(Failed)</code>. 4. Turn end: journal one <code>Custom</code> frame, schema <code>eve/loop-turn-v0</code>, payload <code>turn=&lt;N&gt; outcome=&lt;o&gt;</code> where <code>o</code> is <code>completed | output-bound | cancelled | quota-halted</code>, then <code>commit()</code> (group-commit fsync, EVE-08). Markers carry <code>plugin: eve-loop</code> provenance — the journal requires provenance on custom entries, and this names the core loop as the producer for forensics (no sandbox claimed, nothing granted). <code>TurnEnd</code> with no new facts still journals its marker so restart numbering cannot slip.</p>
+<h2>Cancellation</h2>
+<p><code>AgentLoop::cancel()</code> sets a flag the executor can also set via <code>ctx</code>. Checkpoints: before every provider poll, before dispatch, after the executor returns. Cancelling with an admitted call in flight runs <code>abandon_unknown</code> + <code>settle_unknown(b&quot;cancelled&quot;)</code> (EVE-17 pattern, in-process): the journal gains a durable Unknown terminal, never a phantom success. Cancelling with nothing admitted journals only the <code>cancelled</code> turn marker. Cancel-before-run polls the provider zero times. <code>cancel()</code> is idempotent.</p>
+<h2>Restart and initialization order</h2>
+<ul>
+<li>The writer is opened (created or recovered, EVE-09) in</li>
+</ul>
+<p><code>AgentLoop::open</code>, before the provider is ever polled. A second opener on the same directory fails loudly on the session lock (EVE-09 single-writer); the loop adds no second lock.</p>
+<ul>
+<li><code>run()</code> replays the journal before the first poll: it counts</li>
+</ul>
+<p><code>eve/loop-turn-v0</code> markers to resume numbering (no duplicate turn numbers) and relies on the writer&#x27;s open-time unknown reconciliation (EVE-12) for crash-orphaned intents. Replay takes a read-only visitor and never re-dispatches (EVE-12). Dense sequencing is read live from the writer&#x27;s high-water mark — the journal is the single source of truth, so core-built terminal frames (which consume sequences inside the admission contract) can never slip the loop&#x27;s cursor, and a refused frame burns no sequence number.</p>
+<ul>
+<li>Crash between commit and marker is impossible by construction:</li>
+</ul>
+<p>the marker is part of the committed turn. A crash before commit loses at most the uncommitted turn tail (Strict mode acknowledges only <code>commit</code>).</p>
+<h2>Quota exhaustion</h2>
+<p><code>admit_call</code> refusing with <code>QuotaExceeded</code> ends the run with <code>RunOutcome::QuotaExhausted</code>: no new turns start, already-admitted calls settle within their reservations first, and the journal stays readable (EVE-11/12). The refused call journals nothing. Quota failure while journaling turn text or markers (after admission succeeded) is NOT a graceful halt: <code>run</code> returns <code>Err</code>, because a run that cannot afford its marker cannot honestly mark. Committed facts stay replayable; uncommitted tails follow the crash rule.</p>
+<h2>Run report</h2>
+<p><code>run()</code> returns a <code>RunReport { turns_completed, outcome, calls_settled, calls_failed, calls_unknown, calls_denied }</code> where <code>outcome</code> is <code>Completed | Cancelled | TurnLimit | QuotaExhausted</code>. Counts are loop-observed (journaled facts plus approval-log denials); the journal remains the authority on what is durable.</p></body></html>

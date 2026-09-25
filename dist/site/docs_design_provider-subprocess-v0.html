@@ -1,0 +1,64 @@
+<!doctype html><html><head><meta charset=utf-8><title>Provider-over-subprocess conformance (v0)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Provider-over-subprocess conformance (v0)</h1>
+<h2>Claim</h2>
+<p>A provider implementation runs through the SAME external plugin lifecycle as every tool plugin — supervised spawn, handshake, framed <code>call</code>, <code>eve/cancel</code> notify, death reaping — and the SAME public provider contract the loop polls (<code>eve_loop::Provider</code>). No provider-specific branch exists in <code>eve-core</code>, <code>eve-supervise</code>, <code>eve-plugin-api</code>, or <code>eve-loop</code> (all four untouched; the reviewer verifies by reading).</p>
+<h2>New crate: <code>eve-provider-host</code></h2>
+<p>Host-side driver + scripted fixture + conformance tests:</p>
+<ul>
+<li><code>SubprocessProvider</code> (lib): implements <code>eve_loop::Provider</code></li>
+</ul>
+<p>over <code>Supervisor::call</code> + <code>Supervisor::control_for</code> + <code>Registry::provider_owner</code> + <code>ChildControl::try_notify</code> only.</p>
+<ul>
+<li><code>fixture-provider</code> (bin): scripted provider plugin speaking</li>
+</ul>
+<p>the wire contract below; argv-driven modes for death, oversize, and cancel behaviors (<code>&lt;script&gt; [die-after=N] [big]</code>; no env reads, parallel-safe).</p>
+<ul>
+<li><code>tests/conformance.rs</code>: the six published fixture groups</li>
+</ul>
+<p>(thirteen supervised-subprocess cases); <code>src/wire.rs</code> carries four parser unit tests pinning the adversarial shapes.</p>
+<h2>Wire contract (public, versioned by method names)</h2>
+<ul>
+<li>Registration: <code>ContributionKind::Provider</code> under a name</li>
+</ul>
+<p>(fixture: <code>scripted-provider</code>); the driver resolves the owner via <code>Registry::provider_owner</code> — unregistered names refuse before any spawn.</p>
+<ul>
+<li><code>provider/poll</code> with strict params <code>{&quot;now_ms&quot;:&lt;int&gt;}</code> →</li>
+</ul>
+<p>exactly one event object (strict subset, no unknown fields, padded base64 with padding placement enforced): - <code>{&quot;event&quot;:&quot;text&quot;,&quot;data&quot;:&quot;&lt;base64&gt;&quot;}</code> - <code>{&quot;event&quot;:&quot;tool_call&quot;,&quot;id&quot;:s,&quot;name&quot;:s,&quot;args&quot;:&quot;&lt;base64&gt;&quot;}</code> - <code>{&quot;event&quot;:&quot;finish&quot;,&quot;reason&quot;:&quot;stop|length|tool_calls|cancelled&quot;}</code> (ends one TURN; the stream stays open) - <code>{&quot;event&quot;:&quot;usage&quot;,&quot;prompt&quot;:u,&quot;completion&quot;:u,&quot;total&quot;:u}</code> - <code>{&quot;event&quot;:&quot;idle&quot;}</code> (nothing yet; poll again) - <code>{&quot;event&quot;:&quot;run_end&quot;}</code> (ends the RUN; implies the turn&#x27;s finish — the loop closes a dirty turn as completed)</p>
+<ul>
+<li><code>provider/cancel</code> with <code>{}</code> → <code>{&quot;cancelled&quot;:&lt;saw-notify&gt;}</code></li>
+</ul>
+<p>(usually <code>true</code>; <code>false</code> when the notify raced the call — the tests pin the <code>true</code> arm); the next poll after a cancel returns <code>finish/cancelled</code>.</p>
+<ul>
+<li>Plugin errors are ordinary <code>CallFailure</code>s; transport faults</li>
+</ul>
+<p>are <code>SuperviseError</code>s. Both mean the same thing to the driver: no finish will ever arrive for this turn.</p>
+<h2>Driver semantics</h2>
+<ul>
+<li><code>poll</code>: cancelled-latched, run-ended, or failed → <code>TurnEnd</code></li>
+</ul>
+<p>(drained, no plugin call). A bare <code>finish</code> ends one turn but leaves the stream OPEN (the next poll reaches the plugin for the next turn&#x27;s events). Else <code>provider/poll</code> round-trip: <code>text</code> (non-empty → <code>TextChunk</code>; empty data counts as idle) → <code>TextChunk</code>; <code>tool_call</code> → <code>ToolCall</code>; <code>finish</code> → latch reason, <code>TurnEnd</code>, outcome <code>Complete</code> (ANY reason: a provider-sent <code>cancelled</code> means the provider ended the turn itself — only the driver&#x27;s own <code>cancel()</code> ever sets <code>Cancelled</code>); <code>usage</code> → accumulate, reset the idle budget, keep polling; <code>idle</code> → re-poll (more than <code>max_idle_polls</code> consecutive idles stalls: default 1000, tests use 50), then latch <code>Stalled</code> → <code>TurnEnd</code> with outcome <code>Unknown</code> (liveness bound, never a hang); <code>run_end</code> → latch finished, outcome <code>Complete</code>, return the loop&#x27;s <code>RunEnd</code>. Any failed poll (transport OR <code>CallFailure</code> OR oversize-output refusal) → latch error, <code>TurnEnd</code>, outcome <code>Unknown</code>.</p>
+<ul>
+<li><code>cancel</code>: latch cancelled; best-effort <code>try_notify</code></li>
+</ul>
+<p>(<code>eve/cancel</code>); best-effort short-deadline <code>provider/cancel</code>. Outcome <code>Cancelled</code>. Later polls drain <code>TurnEnd</code>. The notify and the call share the stdin pipe, so FIFO order proves the plugin saw the notify first (asserted via a follow-up <code>provider/cancel</code> ack).</p>
+<ul>
+<li>Accessors: <code>usage()</code> (accumulated counters, missing = 0),</li>
+</ul>
+<p><code>last_finish()</code>, <code>take_error()</code> (latched transport/plugin failure, human string, no secrets — poll params carry none), <code>turn_outcome()</code> (<code>Pending</code>/<code>Complete</code>/<code>Cancelled</code>/<code>Unknown</code>, per-turn: a finished turn with an open stream resets to <code>Pending</code> on the next turn&#x27;s first poll, so a later turn&#x27;s failure is never masked by an earlier <code>Complete</code>).</p>
+<ul>
+<li><code>finish/cancelled</code> from a NON-cancelled driver is a clean</li>
+</ul>
+<p><code>Complete</code> (the provider ended the turn itself); <code>Cancelled</code> comes exclusively from the driver&#x27;s own <code>cancel()</code>.</p>
+<h2>Known v0 limitation: loop-level failure visibility</h2>
+<p>The <code>Provider</code> trait carries no error signal by design (the loop stays provider-agnostic — no provider branch in <code>eve-loop</code>). A driver-failure <code>TurnEnd</code> is therefore indistinguishable from a clean one at the loop layer: a failed provider turn plugged into <code>AgentLoop</code> journals as <code>Completed</code>, and drained <code>TurnEnd</code>s repeat until <code>TurnLimit</code> (never <code>Completed</code>). Hosts MUST consult the driver&#x27;s <code>turn_outcome()</code>/<code>take_error()</code> side-channel; the journal alone cannot tell a failed provider turn from a clean one. <code>provider_death_through_loop_journals_completed_until_turn_limit</code> pins this behavior. Lifting it (an error-bearing provider event) is post-v0 work.</p>
+<h2>The six fixture groups</h2>
+<p>1. <code>streams_scripted_turn</code> + <code>provider_drives_agent_loop_unchanged</code>: text×2 + tool_call + usage + finish/stop + run_end → exact <code>ProviderEvent</code> sequence, usage counters, <code>Complete</code>, then one <code>AgentLoop</code> smoke turn proving the driver plugs into the loop unchanged (the loop test keeps its session root in a separate scratch dir: the quota ledger scans the segments dir&#x27;s parent, so script files must never sit beside it). 2. <code>mid_stream_cancel</code>: 2 texts, <code>cancel()</code>, drain → <code>Cancelled</code>; plugin observed BOTH <code>eve/cancel</code> notify AND <code>provider/cancel</code> (asserted via a follow-up poll through the supervisor); no further events leak. 3. <code>transport_death_ends_turn_unknown</code>: <code>die-after-2</code> → two texts, third poll fails, <code>TurnEnd</code>, error latched, outcome <code>Unknown</code>, supervisor reports the child dead (pinned: <code>ExitedDuringCall</code>). Plus <code>second_turn_failure_reports_unknown</code>: a clean first turn resets the outcome, so a second-turn death reports <code>Unknown</code> — never masked by the earlier <code>Complete</code>. 4. <code>exhaustion_without_finish_is_unknown</code>: script ends with no finish → idle budget (50) burns without sleeps → <code>TurnEnd</code>, <code>Stalled</code> latched, outcome <code>Unknown</code>. 5. <code>finish_and_usage_reported</code>: finish/length + two usage frames accumulate exactly; <code>last_finish()</code> is <code>Length</code>. Plus <code>usage_frames_do_not_burn_idle_budget</code> (60 usage frames under a budget of 50 never stall) and <code>provider_sent_finish_cancelled_is_complete</code> (provider-sent <code>cancelled</code> with no driver <code>cancel()</code> is a clean <code>Complete</code>). 6. <code>backpressure_bounds_host_memory</code>: 200-event script, 5 polls → only 5 consumed, plugin alive, rest intact (host holds ≤ 1 event; pull, never push). Plus <code>oversize_event_refuses_without_phantom_finish</code>: a 128 KiB text event (frame-legal, over the 64 KiB call budget) → <code>CallOutputLimit</code> latched, outcome <code>Unknown</code>, the over-budget child reaped while the supervisor stays healthy. Plus <code>provider_death_through_loop_...</code> (see the v0 limitation above).</p>
+<h2>Non-goals</h2>
+<ul>
+<li>No OpenAI bridge in v0 (blocking-stream→poll needs an</li>
+</ul>
+<p>in-plugin pump thread; M1). The scripted fixture IS the provider implementation under test.</p>
+<ul>
+<li>No <code>https</code>, no retries, no multi-turn provider memory:</li>
+</ul>
+<p>each <code>SubprocessProvider</code> serves one turn sequence; the host constructs a fresh driver per run.</p></body></html>

@@ -1,0 +1,64 @@
+<!doctype html><html><head><meta charset=utf-8><title>Subprocess supervision v0 — owned child lifetimes (EVE-16)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Subprocess supervision v0 — owned child lifetimes (EVE-16)</h1>
+<p>The supervisor spawns plugin executables, drives the EVE-06 handshake over their stdio, issues sequential calls with deadlines, and owns every child lifetime: unexpected death, malformed output, or a missed deadline kills, reaps, and unregisters the child while the host stays usable. Crash, hang, malformed-output, and shutdown fixtures prove host responsiveness. This is **not a sandbox** (see Ambient authority).</p>
+<h2>Activation is explicit</h2>
+<ul>
+<li><code>spawn</code> takes an **absolute executable path** plus argv. Relative</li>
+</ul>
+<p>programs are refused before any process exists: the host never searches <code>PATH</code>, so activation cannot resolve to a surprise binary.</p>
+<ul>
+<li>Spawn wires piped stdin/stdout/stderr, writes one handshake request,</li>
+</ul>
+<p>and reads exactly one frame back within <code>handshake_deadline</code>. Anything else (timeout, EOF/exit, rejection, malformed bytes) kills and reaps the child and returns a provenanced error. No half-open child is ever registered.</p>
+<ul>
+<li>One child per plugin id. A second spawn for a running id is</li>
+</ul>
+<p><code>AlreadyRunning</code>, not a replacement: replacement would orphan the first child&#x27;s lifetime.</p>
+<h2>Calls are sequential with deadlines</h2>
+<ul>
+<li>v0 issues one outstanding call per child (<code>&amp;mut self</code> enforces it).</li>
+</ul>
+<p>Each call carries a caller deadline; the pump loop ignores advisory events and returns only the correlated response id. A response for an unknown id, a missed deadline, EOF, or a decoder fault kills, reaps, and unregisters the child with its bounded stderr tail attached.</p>
+<ul>
+<li>Success bytes are charged to a per-call <code>CallOutputBudget</code> (64 KiB).</li>
+</ul>
+<p>Over-limit output kills the child and fails the call: truncation would be a silent lie, and the connection is no longer trustworthy.</p>
+<ul>
+<li>Plugin error responses (<code>CallFailed</code> with code/message) are ordinary</li>
+</ul>
+<p>outcomes, not supervision failures: the child stays registered.</p>
+<h2>Bounded pipes</h2>
+<ul>
+<li>Stdout parses through the production <code>FrameDecoder</code>: the 1 MiB wire</li>
+</ul>
+<p>cap bounds the pump buffer, and any framing fault poisons that connection only.</p>
+<ul>
+<li>Stderr drains on its own thread into a last-N-bytes ring</li>
+</ul>
+<p>(<code>stderr_cap_bytes</code>, default 64 KiB) with a truncation flag, so a flooding child cannot grow the host. The tail rides along on fatal errors for diagnosis.</p>
+<ul>
+<li>The frame channel holds at most 16 frames: a chatty child backs up on</li>
+</ul>
+<p>its own full pipe (natural backpressure), never on host memory.</p>
+<h2>Restarts are bounded</h2>
+<p><code>spawn_supervised</code> retries spawn-plus-handshake at most <code>max_restarts</code> times with <code>base * 2^attempt</code> capped at <code>restart_max</code> between attempts (pure <code>BackoffPolicy</code>, unit-tested without sleeping). Exhaustion returns <code>RestartBudgetExhausted</code> with the attempt count and the last error. Calls never auto-restart: redelivery is a caller decision with journal semantics (EVE-12), not a supervision reflex.</p>
+<h2>Shutdown owns the lifetime</h2>
+<ul>
+<li><code>shutdown_plugin</code> is idempotent: unknown ids report <code>was_running:</code></li>
+</ul>
+<p>false<code>. Otherwise it closes stdin, waits up to </code>shutdown_grace<code> for a clean exit (polled </code>try_wait<code>; production-only pacing, no test timing depends on it), then kills and reaps. The report states </code>graceful<code>, the exit status when known, whether kill was used, and that the child was reaped.</code></p>
+<ul>
+<li><code>shutdown_all</code> tears down a whole session; <code>Drop</code> kills any remainder</li>
+</ul>
+<p>best-effort. Only explicit shutdown reaps: prefer it in tests and session teardown so no zombie is left for init.</p>
+<ul>
+<li>Every fatal path (deadline, malformed, unexpected exit) performs the</li>
+</ul>
+<p>same kill–reap–remove sequence, so the registry never holds a dead child and a dead child never holds a pipe thread: pump threads exit on the EOF that follows the kill.</p>
+<ul>
+<li>Exit statuses come from a blocking reap wherever death is already</li>
+</ul>
+<p>evidenced (EOF or EPIPE on the child&#x27;s pipes), never from a non-blocking probe: file descriptors close before the zombie transition, so a probe can report &quot;alive&quot; for a child with no status yet. The reap&#x27;s kill fallback also covers hostile live children that closed their pipes; <code>None</code> then honestly means signaled.</p>
+<h2>Provenance</h2>
+<p>Every error leads with the plugin id, then the phase (handshake/call), the call id where relevant, the deadline or exit status, and the bounded stderr tail on fatal paths. <code>Display</code> renders this in one line for log attribution.</p>
+<h2>Ambient authority (not a sandbox)</h2>
+<p>The supervisor makes **no sandbox claim**. A spawned child inherits the host&#x27;s environment variables, working directory, file descriptors, and user id; CPU and memory inside the child are unbounded (caps bound host pipes, not child allocation); termination is best-effort kill. Future hardening (env scrubbing, rlimits, namespaces) layers on this explicit ownership without changing the API shape. Anything that calls this a sandbox is wrong.</p></body></html>

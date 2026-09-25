@@ -1,0 +1,43 @@
+<!doctype html><html><head><meta charset=utf-8><title>Distribution upgrade and rollback (EVE-44)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Distribution upgrade and rollback (EVE-44)</h1>
+<p>Staged upgrades with atomic swap, version ordering and pinning, explicit rollback, and a lifecycle-script policy — all local, no registry, no publication. Built on the EVE-33 stage → verify → commit core (<code>docs/design/plugin-install-v0.md</code>).</p>
+<h2>Upgrade semantics</h2>
+<p><code>upgrade_local / upgrade_prebuilt / upgrade_cargo</code> share one gate, then funnel into the existing staged path with <code>replace: true</code>:</p>
+<p>1. The plugin must already be installed, else <code>UnknownPlugin</code> (upgrade is not install). 2. The new version must parse as <code>X.Y.Z</code> integers and compare greater than the current version, else <code>DowngradeDenied</code> (or <code>Manifest</code> for unorderable versions). Equal versions report <code>AlreadyCurrent</code>. Explicit downgrades pass <code>allow_downgrade: true</code> — the rollback path uses it, never the default. 3. A pin file (<code>.pins/&lt;name&gt;</code>, exact version string) refuses any other version with <code>PinViolation</code>. Pins are operator-written via <code>pin</code> / removed via <code>unpin</code>; every install and upgrade honors them. 4. The staged tree is verified (checksums re-hashed from staged bytes) and committed by atomic rename; the previous tree is **retained** in <code>.backup/</code> (installs drop it, upgrades keep it) so <code>rollback</code> has something to restore.</p>
+<p>Outcome is <code>Upgraded { old_version, version }</code>.</p>
+<h2>Rollback</h2>
+<p><code>rollback(name)</code> needs a retained backup, else <code>RollbackUnavailable</code>. Under the install lock it swaps the current tree and the backup, fsyncs, and reports <code>RolledBack { version }</code>. The <code>enabled</code> set is untouched by the swap, and the backup manifest carries its own approval state — so rolling back a build-script plugin restores the old approved+ran record and <code>enable</code> works immediately. A second rollback toggles back (documented, fixture-pinned); there is exactly one generation of backup, never a history.</p>
+<h2>Failure preservation</h2>
+<p>Every failure below leaves the previous installed tree, its manifest, and its enabled state byte-identical:</p>
+<ul>
+<li>**Checksum mismatch** (staged re-hash or tarball hash):</li>
+</ul>
+<p>staging is removed, backup untouched.</p>
+<ul>
+<li>**Incompatible version** (unsupported <code>manifest_version</code>,</li>
+</ul>
+<p>unorderable version, downgrade): refused before staging.</p>
+<ul>
+<li>**Interrupted upgrade** (<code>fail_after_files</code> hook standing in</li>
+</ul>
+<p>for a crash): intent-marked staging plus a parked backup are swept by the next <code>open</code> — backup restored, staging discarded, all reported in <code>RecoveryReport</code>.</p>
+<ul>
+<li>**Uninstall**: removes the tree and scrubs the enabled entry;</li>
+</ul>
+<p>other plugins are untouched, and the same source reinstalls cleanly afterward.</p>
+<h2>Lifecycle-script policy</h2>
+<p>1. Lifecycle scripts (manifest <code>build.script</code>, cargo builds) run only through explicit operator calls: <code>approve_build</code> for declared scripts, <code>install_cargo / upgrade_cargo</code> for cargo builds (the call itself is the approval, recorded with the exact command hash). 2. Approval is per (version, script hash). Upgrades void it: the new manifest starts unapproved and <code>enable</code> refuses with <code>BuildPending</code> until re-approval. 3. Rollback restores the old manifest verbatim, approval included — no re-approval after rolling back. 4. <code>remove</code> never executes anything. Nothing else in a plugin tree ever executes: postinstall decoys and dotfiles ride along as inert hashed data or not at all.</p>
+<h2>Packaging workflows (all local)</h2>
+<ul>
+<li>**Prebuilt** (<code>install_prebuilt / upgrade_prebuilt</code>): a local</li>
+</ul>
+<p><code>.tar.gz</code> holding <code>eve-plugin.json</code> plus files, gated by an expected sha256 of the tarball itself, extracted with an operator-supplied absolute <code>tar</code> binary (the <code>install_git</code> rule: absolute binary, tests pass the system tar). Entries are listed first and validated through the same relative-path gate; only manifest-named files are staged.</p>
+<ul>
+<li>**Cargo** (<code>install_cargo / upgrade_cargo</code>): a local cargo</li>
+</ul>
+<p>project dir with <code>eve-plugin.json</code> (carrying a <code>&quot;cargo&quot;: {&quot;binary&quot;: &quot;&lt;name&gt;&quot;}</code> field) plus sources. The project is copied to scratch, built there with <code>cargo build --offline</code> (plus <code>--locked</code> when the project carries a lockfile) via an operator-supplied absolute cargo binary, and the built binary is staged at the manifest <code>entry</code> (<code>bin/&lt;name&gt;</code>). The exact build command is recorded approved+ran, so <code>enable</code> works immediately. No network: <code>--offline</code> always.</p>
+<ul>
+<li>**Script (JS/Python)**: plain files via <code>install_local</code> — no</li>
+</ul>
+<p>build step, no approval gate, <code>enable</code> immediate. Supported and fixture-proven (node + python3 entries); the manifest <code>entry</code> is data until a host executes it.</p>
+<h2>Non-goals</h2>
+<p>Registries, publication, multi-generation history, and cross-machine distribution. Unavailable platforms stay explicit per the EVE-43 matrix.</p></body></html>

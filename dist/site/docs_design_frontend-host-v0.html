@@ -1,0 +1,55 @@
+<!doctype html><html><head><meta charset=utf-8><title>Frontend host contract v0 (`eve-frontend`)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Frontend host contract v0 (<code>eve-frontend</code>)</h1>
+<p>Versioned, transport-independent contract between the session host and its frontends (TUI, RPC, headless). It describes WHO may read a session, WHAT they receive, and HOW versions stay compatible. It is not a widget toolkit: ratatui arrives with EVE-21 behind this same contract, and the contract never names a rendering library.</p>
+<h2>Non-goals</h2>
+<ul>
+<li>No rendering, input handling, or RPC bytes. v0 is an in-process</li>
+</ul>
+<p>Rust contract with versioned wire tags; byte transports are a later version&#x27;s job and must not be assumed from these types.</p>
+<ul>
+<li>No writes. Frontends are readers (EVE-08): the host takes no</li>
+</ul>
+<p>session lock and journals nothing. A frontend that needs effects goes through the plugin/tool contracts, never through this one.</p>
+<ul>
+<li>No containment claim. Reading a session exposes its facts to the</li>
+</ul>
+<p>frontend process; the contract promises shape and order, not secrecy from the reader.</p>
+<h2>Handshake and capabilities</h2>
+<ul>
+<li><code>CONTRACT_VERSION: u32 = 1</code>. <code>FrontendHello { name, kind,</code></li>
+</ul>
+<p>contract_version, want }<code>; the host grants only an exact version match — anything else fails as </code>IncompatibleContract { have, want }<code>. Strict v0: forward compatibility is a named future version&#x27;s job, not a silent assumption.</code></p>
+<ul>
+<li><code>FrontendKind::{Tui, Rpc, Headless}</code> with wire tags</li>
+</ul>
+<p><code>&quot;tui&quot; | &quot;rpc&quot; | &quot;headless&quot;</code>. Unknown kind strings are refused visibly (<code>UnknownKind</code>); the negotiated kind is echoed back and stays attached to the session.</p>
+<ul>
+<li><code>Capability::{History, LiveEvents, SessionInfo}</code> with wire tags</li>
+</ul>
+<p><code>&quot;history&quot; | &quot;live-events&quot; | &quot;session-info&quot;</code>. Unknown capability strings are refused (<code>UnknownCapability</code>). Calls without the matching grant fail as <code>MissingCapability</code> — never as empty success.</p>
+<ul>
+<li>Per-kind obligations (documented, enforced where checkable):</li>
+</ul>
+<p>TUI honors <code>truncated</code> by re-requesting with <code>after</code> (viewport discipline); RPC surfaces version errors to its peer verbatim; headless never blocks on input. v0 checks: kind echoed, unknown kinds refused, truncation flagged.</p>
+<h2>Session reads (all through the resync paths, EVE-14)</h2>
+<ul>
+<li><code>Session::info()</code> (needs <code>SessionInfo</code>): session identity plus</li>
+</ul>
+<p>durable high-water. Lock-free full scan that tracks only the top sequence — no event allocation.</p>
+<ul>
+<li><code>Session::replay(after)</code> (needs <code>History</code>): durable events above</li>
+</ul>
+<p><code>after</code> projected to <code>FrontendEvent { sequence, kind, call, payload }</code>, capped at <code>MAX_REPLAY_EVENTS = 4096</code> with <code>truncated: true</code> past the cap. Kind tags are exactly <code>&quot;message&quot; | &quot;call-admitted&quot; | &quot;call-settled&quot; | &quot;custom&quot; | &quot;recovered-tail&quot;</code>; scripted bytes can never elect <code>custom</code> or <code>recovered-tail</code> (kind comes from the journaled envelope, and recovery notices are host-synthesized).</p>
+<ul>
+<li><code>Session::catch_up(reducer)</code> (needs <code>History</code>) and</li>
+</ul>
+<p><code>Session::join_live(reducer, batch)</code> (needs <code>LiveEvents</code>): the SAME <code>ResyncCursor</code>/<code>ResyncReducer</code> paths every consumer drives. The host owns the cursor; the consumer owns the reducer. Replay takes a read-only visitor and never re-dispatches (EVE-12).</p>
+<ul>
+<li>Reader storage failures map to <code>StorageUnavailable</code> (I/O, missing</li>
+</ul>
+<p>dir), <code>HistoryCorrupt(&amp;&#x27;static str)</code> (gap, foreign session, torn sealed tail), or <code>RecoveryPending</code> (head torn tail awaiting writer recovery) — all fail-visible, never silent prefix truncation.</p>
+<h2>Lock-free reads (<code>replay_session_dir</code>, eve-core additive)</h2>
+<p>New <code>eve_core::segments::replay_session_dir(dir, session, visit)</code>: dense-order validation identical to writer open (gap/missing-start refuse), base-relative continuations threaded across files, no session lock, no quota ledger, no unknown reconciliation (readers observe terminals as journaled; reconciliation is the writer&#x27;s job). Empty (not yet written) directories read as empty history.</p>
+<h2>Headless reference consumer</h2>
+<p><code>eve_frontend::headless::HeadlessRunner</code>: handshakes as Headless, <code>catch_up</code> then <code>join_live</code> batches through a transcript reducer. It drives the identical <code>Session</code> methods as any test frontend, so parity is structural, not asserted folklore. <code>eve replay &lt;session-segments-dir&gt; &lt;session-id&gt;</code> wires the runner into the CLI as the non-test consumer.</p>
+<h2>Compatibility promise</h2>
+<p>v1 readers accept exactly v1 tags. Any future version bumps <code>CONTRACT_VERSION</code>, keeps this module&#x27;s v1 tags frozen, and negotiates — v1 frontends keep working against a v1-capable host. The schema test pins every wire tag byte-for-byte.</p></body></html>

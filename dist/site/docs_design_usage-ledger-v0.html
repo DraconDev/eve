@@ -1,0 +1,20 @@
+<!doctype html><html><head><meta charset=utf-8><title>Usage ledger (EVE-55)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Usage ledger (EVE-55)</h1>
+<p>Every live provider call journals one usage record; <code>eve usage</code> reads them back. Tokens are exact provider-reported facts; dollars are labeled estimates, never quotes.</p>
+<h2>Record</h2>
+<p><code>EventKind::Usage</code> frames carry [<code>CallUsage</code>][cu] JSON, one object per line: schema <code>v</code>, model id, prompt/completion/total tokens, <code>cost_usd_micro</code> (number or null), turn wall <code>latency_ms</code> (including retry backoff), <code>attempts</code>, and the pricing table version behind the estimate. The loop journals the frame inside the turn&#x27;s commit, so a crash before commit loses at most the in-flight turn — usage is never journaled without its text.</p>
+<p>[cu]: ../../../crates/eve-loop/src/lib.rs</p>
+<h2>Capture path</h2>
+<p><code>stream_turn</code> sums <code>Chunk::Usage</code> across all attempts (failed attempts still consumed tokens: they bill too) and times the whole turn. The TUI driver pushes one <code>ProviderEvent::Usage</code> per submitted line between the text chunk and <code>TurnEnd</code>; the echo fallback pushes none (no provider call, nothing to bill), and a failed turn journals nothing (no facts to record). The parser refuses version drift, truncation, and overflowing counters — a corrupt usage line is skipped and counted by the summary, never fatal.</p>
+<h2>Pricing</h2>
+<p><code>cost_estimate_usd_micro</code> prices the v1 table (<code>PRICING_VERSION = 1</code>): well-known families as micro-USD per million tokens, first substring match wins (specific ids precede family prefixes). Unknown models yield <code>None</code> — the record still journals tokens and latency with cost null — rather than a fabricated number. Arithmetic saturates instead of wrapping.</p>
+<h2><code>eve usage [session-root]</code></h2>
+<p>Read-only replay of the <code>chat</code> session (default <code>.eve-chat</code>): billed turns, token totals, estimated cost in dollars, summed latency, a per-model turn/token breakdown, the unpriced-turn count, and the skipped-corrupt count. An empty session reports zeros.</p>
+<h2>Boundaries</h2>
+<ul>
+<li><code>eve models</code> catalog fetches are not session calls: they journal</li>
+</ul>
+<p>nothing.</p>
+<ul>
+<li>Poll-based providers (scripted M1 queues, the subprocess</li>
+</ul>
+<p>provider-host driver) journal usage only if they yield <code>ProviderEvent::Usage</code>. The driver accumulates plugin-reported counters but does not synthesize ledger facts from them: its wire carries no model id or pricing version, so it cannot build a <code>CallUsage</code> — extending the poll wire is EVE-68 SDK scope.</p></body></html>

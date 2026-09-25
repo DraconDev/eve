@@ -1,0 +1,119 @@
+<!doctype html><html><head><meta charset=utf-8><title>Eve community plugin guide (EVE-48)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Eve community plugin guide (EVE-48)</h1>
+<p>How to write, install, debug, and report on Eve subprocess plugins — using only implemented contracts. Every constant, frame, error code, and command below is asserted by the <code>eve-community</code> doc-accuracy gate; if the code changes, the gate fails until this guide follows.</p>
+<p>&gt; **No certification.** A passing conformance run means the binary &gt; honours the wire on the exercised checks. It is not a security &gt; audit, not a sandbox proof, and not an endorsement. There is no &gt; hosted registry and no awarded badge; the catalog in &gt; <code>catalog-format.md</code> is a local file you curate yourself.</p>
+<h2>1. Trust classes</h2>
+<p>Four separate layers. Confusing them is the most common mistake.</p>
+<p>| # | Layer | What it decides | Where it lives | |---|-------|-----------------|----------------| | 1 | Execution class | Containment of the plugin process | Subprocess (v0) vs in-process (first-party only) vs WASM (future) | | 2 | Capability grants | Which tool/provider/hook names exist | Registry contributions + approval catalog | | 3 | Runtime policy | What happens at call time | Allow / Ask / Deny per tool, session allowlists, hook interposition | | 4 | Install trust | Whether this copy may run at all | Checksums, pinned sources, build approval, enabled flag, config allowlist |</p>
+<p>**A subprocess plugin runs with your ambient authority.** It inherits environment, files, network, and user id. Checksums prove the copy matches its source; they do not make it safe. Install trust (layer 4) is never runtime authorization (layers 2–3): an installed, enabled, config-allowed plugin can still be denied at every call by policy.</p>
+<p>Effective availability is the conjunction:</p>
+<pre><code>runnable = installed + enabled + config-allowed + policy-allows(call)
+</code></pre>
+<h2>2. Install permissions</h2>
+<p><code>eve-install</code> owns <code>&lt;plugins_dir&gt;/</code> (see <code>docs/design/plugin-install-v0.md</code>). Sources are explicit only:</p>
+<ul>
+<li><code>local-path</code>: an absolute existing source directory.</li>
+<li><code>git</code>: a remote plus an exact commit hash (40-hex SHA-1 or 64-hex</li>
+</ul>
+<p>SHA-256). Branches and tags are never accepted.</p>
+<p>The source carries <code>eve-plugin.json</code>:</p>
+<pre><code>{
+  &quot;name&quot;: &quot;echo-tool&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;entry&quot;: &quot;bin/echo-tool&quot;,
+  &quot;files&quot;: [{&quot;path&quot;: &quot;bin/echo-tool&quot;, &quot;sha256&quot;: &quot;&lt;64 lowercase hex&gt;&quot;}]
+}
+</code></pre>
+<p>Rules the installer enforces (and the catalog validator re-states):</p>
+<ul>
+<li><code>name</code> follows the identifier rules: non-empty printable ASCII</li>
+</ul>
+<p>except <code>&quot;</code> and <code>\</code>, at most 128 bytes.</p>
+<ul>
+<li><code>entry</code> and every <code>files[].path</code> are relative <code>Component::Normal</code></li>
+</ul>
+<p>segments only: no <code>..</code>, no absolute paths; <code>entry</code> must be listed in <code>files</code>.</p>
+<ul>
+<li>Every staged file is re-hashed against the manifest; any mismatch</li>
+</ul>
+<p>aborts with <code>ChecksumMismatch</code> naming the path.</p>
+<ul>
+<li>Limits: single file 8 MiB, at most 1024 files, manifest 64 KiB,</li>
+</ul>
+<p>path 1024 bytes.</p>
+<p>Build scripts run **only** after explicit <code>approve_build(name)</code> (this mirrors the <code>approvedBuilds</code> posture: declaration is not permission). Files named <code>postinstall</code>, hooks, or dot-scripts are inert data — copied and hashed, never executed. Enabling a plugin with an unapproved build script fails with <code>BuildPending</code>; a script changed after approval voids it (<code>BuildDenied</code>, re-approval needed).</p>
+<p>Enable/disable/remove are idempotent and atomic (temp + rename + fsync). Removing an enabled plugin disables it first. A second <code>Installer</code> on the same directory fails fast with <code>Locked{holder}</code>.</p>
+<h2>3. Lifecycle and errors</h2>
+<h3>Wire</h3>
+<p>One UTF-8 JSON object per LF-terminated line (<code>MAX_FRAME_BYTES = 1048576</code> including LF). Canonical encoding: alphabetical members, no whitespace, padded base64, one LF. Protocol string: <code>&quot;0.1.0&quot;</code> (v1 <code>&quot;1.0.0&quot;</code> accepts the same framing; see section 5).</p>
+<p>Handshake (host sends first, plugin echoes id and version exactly once; a second opening or a version mismatch closes the connection):</p>
+<pre><code>{&quot;id&quot;:&quot;h1&quot;,&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;method&quot;:&quot;eve/handshake&quot;,&quot;params&quot;:{&quot;protocol&quot;:&quot;0.1.0&quot;}}
+{&quot;id&quot;:&quot;h1&quot;,&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;result&quot;:{&quot;protocol&quot;:&quot;0.1.0&quot;}}
+</code></pre>
+<p>Tool call and success (params and results are opaque bytes inside <code>data</code>; here the params bytes are <code>{&quot;msg&quot;:&quot;hi&quot;}</code>):</p>
+<pre><code>{&quot;id&quot;:&quot;c-1&quot;,&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;method&quot;:&quot;tool/echo&quot;,&quot;params&quot;:{&quot;data&quot;:&quot;eyJtc2ciOiJoaSJ9&quot;}}
+{&quot;id&quot;:&quot;c-1&quot;,&quot;jsonrpc&quot;:&quot;2.0&quot;,&quot;result&quot;:{&quot;data&quot;:&quot;eyJtc2ciOiJoaSJ9&quot;}}
+</code></pre>
+<p>Unknown method with an id answers a correlated error and the child stays alive; notifications (no id) are never answered:</p>
+<pre><code>{&quot;error&quot;:{&quot;code&quot;:-32601,&quot;message&quot;:&quot;unknown_method&quot;},&quot;id&quot;:&quot;c-1&quot;,&quot;jsonrpc&quot;:&quot;2.0&quot;}
+</code></pre>
+<h3>Error taxonomy (exact codes)</h3>
+<p>| Code | Name | Meaning | |------|------|---------| | -32601 | <code>unknown_method</code> | Valid call, unsupported method. Ordinary; child stays alive. | | -32002 | <code>call_output_limit</code> | Success bytes exceeded 65536; never truncated, child reaped. | | -32603 | <code>invalid_handler_output</code> | Handler returned an unusable marker; original id kept. | | -32602 | provider <code>missing now_ms</code> (fixture convention) | Poll without its clock field; resend correctly. |</p>
+<p>Transport failures (<code>HandshakeTimeout</code>, <code>ExitedDuringCall</code>, <code>CallTimeout</code>, <code>MalformedOutput</code>, …) kill, reap, and unregister the child; the host settles open calls instead of waiting. Every supervision error leads with the plugin id and carries the bounded stderr tail for diagnosis.</p>
+<h3>Shutdown</h3>
+<p>Cooperative plugins exit 0 on stdin EOF (<code>clean-eof</code>). Anything still parked after <code>shutdown_grace</code> (500 ms in the conformance runner) is killed and reaped (<code>kill-after-grace</code>).</p>
+<h2>4. Bounded output</h2>
+<p>Three independent caps, three different owners:</p>
+<ul>
+<li>Wire frame: 1,048,576 bytes including LF (codec; oversize frames</li>
+</ul>
+<p>are rejected before parsing and poison the connection).</p>
+<ul>
+<li>Per-call success payload: 65,536 decoded bytes (plugin must</li>
+</ul>
+<p>refuse with -32002 rather than truncate; host re-checks with <code>CallOutputBudget</code> and kills on breach).</p>
+<ul>
+<li>Stderr: last-N-bytes ring (4096 in the conformance runner);</li>
+</ul>
+<p>diagnostics only, never call output.</p>
+<p>Admission and quota caps (<code>eve-core</code> segments) sit below all of this: a refused call journals nothing and never dispatches.</p>
+<h2>5. Version migration (v0 → v1)</h2>
+<p>v1 is the v0 formats declared stable — same shapes, explicit labels. Full matrix: <code>docs/design/compat-matrix-v0.md</code>.</p>
+<ul>
+<li>Plugin wire: speak <code>&quot;0.1.0&quot;</code> indefinitely; <code>&quot;1.0.0&quot;</code> means the</li>
+</ul>
+<p>same framing. Anything else is <code>VersionMismatch</code>, terminal.</p>
+<ul>
+<li>Manifests without <code>manifest_version</code> remain valid v0 manifests;</li>
+</ul>
+<p>authors may add <code>&quot;manifest_version&quot;: 1</code>. Any other value is refused explicitly.</p>
+<ul>
+<li>A future breaking wire change would introduce <code>&quot;2.0.0&quot;</code> and</li>
+</ul>
+<p>refuse older versions loudly — never silently downgrade.</p>
+<h2>6. Debugging</h2>
+<p>1. **Run the shared suite first.** From the Eve repo: <code>cargo build -p eve-conformance --offline</code>, then <code>eve-conformance --protocol --lifecycle --tool tool/echo --params &#x27;{&quot;msg&quot;:&quot;hi&quot;}&#x27; --expect-ok &#x27;{&quot;msg&quot;:&quot;hi&quot;}&#x27; --tool tool/nope --params &#x27;{}&#x27; --expect-err &#x27;-32601:unknown_method&#x27; --cancel tool/wait --params &#x27;{}&#x27; --code -32000 --output-limit tool/echo --params &quot;$BIG&quot; --provider 2:finish -- /abs/binary [args...]</code> (<code>$BIG</code> is a ~70 KiB <code>{&quot;msg&quot;:&quot;xxx…&quot;}</code> payload; <code>--stubborn</code> is not passed — it only fits a binary that ignores EOF.) Expect <code>9 passed, 0 failed</code>; each failure names the check, the expected vs observed fact, and the fix hint. 2. **Read stderr.** Supervision errors carry the bounded tail; <code>stderr_tail</code> shows the last bytes the child wrote. 3. **Bisect with the broken fixtures.** <code>fixture-broken</code> modes (<code>bad-version</code>, <code>garbage</code>, <code>hang-handshake</code>, <code>exit-early</code>, <code>exit-on-call</code>, <code>hang-call</code>, <code>oversize</code>, <code>wrong-id</code>, <code>error-always</code>) each fail exactly their catalogued checks — compare your failure signature against theirs. 4. **Start from a starter.** <code>templates/plugin-{rust,typescript, python}/</code> each pass the same nine checks from a clean directory: a vendored SDK module (<code>sdk.rs</code>, <code>eve_sdk.mjs</code>, <code>eve_sdk.py</code>) owns the wire and the plugin file registers <code>tool/echo</code>, <code>tool/wait</code>, and the provider walk on top; diff your framing against the SDK in your language.</p>
+<h2>7. Reporting conformance failures</h2>
+<p>File plugin issues against the plugin repository (there is no central tracker and no registry operator). Include all of:</p>
+<ul>
+<li>The failing check line verbatim (<code>check &#x27;&lt;name&gt;&#x27;: expected</code></li>
+</ul>
+<p>&lt;E&gt;, observed &lt;O&gt; (hint: &lt;H&gt;)<code>).</code></p>
+<ul>
+<li>The wire fragment (ids, codes, versions) and the exact command</li>
+</ul>
+<p>(absolute binary path plus args).</p>
+<ul>
+<li>Toolchain versions (Rust / Node.js / Python) and OS.</li>
+<li>The deadline that fired, if any (<code>handshake_ms</code>, <code>call_ms</code>,</li>
+</ul>
+<p><code>grace_ms</code> when non-default).</p>
+<ul>
+<li>Whether the starter template in the same language passes in</li>
+</ul>
+<p>the same environment (isolates your bug from a host bug).</p>
+<h2>8. Local CI instructions (no badge claimed)</h2>
+<p>Run the same gates the workspace uses — locally, no remote required:</p>
+<pre><code>bash scripts/verify.sh        # fmt, check, clippy, test, msrv
+bash scripts/test-gates.sh    # negative gate fixtures (standalone)
+</code></pre>
+<p><code>templates/*/test.sh</code> takes the absolute <code>eve-conformance</code> binary path and reproduces the author-side suite offline. Configuring a CI badge is out of scope for this guide: no external service has awarded one, and none is implied.</p></body></html>

@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset=utf-8><title>Transactional registration v0 — stage, activate, dispose</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Transactional registration v0 — stage, activate, dispose</h1>
+<p>Plugin registration is transactional: tool/provider/hook contributions are **staged** (validated, no side effects), then **activated** in order, and **committed** only after every activation succeeds. Owned resources dispose in reverse registration order. A failed activation or a failed disposal never leaves ghost tools, subscriptions, or undisposed resources, and every failure carries plugin provenance.</p>
+<p>Real subprocess supervision (pipes, deadlines, killing) is EVE-16. Here a &quot;child process&quot; is an owned handle behind the <code>Disposable</code> seam; the registry guarantees each disposer runs exactly once in reverse order and reports failures with provenance. Tests use fake handles (including a fake child whose dispose marks it killed) — no real processes.</p>
+<h2>Staged vs committed</h2>
+<ul>
+<li><code>stage(manifest)</code> validates shape only: contribution names are 1–128</li>
+</ul>
+<p>bytes of printable ASCII minus quote/backslash (the protocol&#x27;s method discipline), unique within the manifest. It runs no activators, touches no global state, and allocates nothing observable. Invalid manifests are typed errors with the plugin id, never panics.</p>
+<ul>
+<li><code>activate(staged, activators)</code> runs one activator per contribution, in</li>
+</ul>
+<p>manifest order. Each activator either yields an owned resource or fails with a reason string. Re-activating an already-registered plugin id is refused (<code>AlreadyRegistered</code>) — unregister before re-registering — so the prior entry&#x27;s resources and index rows can never be orphaned.</p>
+<ul>
+<li>Commit happens only after all activators succeed **and** no staged</li>
+</ul>
+<p>name collides with an already-committed contribution. Commit publishes tools, providers, and hook subscriptions atomically (one map batch — no half-visible plugin).</p>
+<h2>Activation failure: rollback</h2>
+<p>When activator <code>k</code> fails, resources <code>k-1..=0</code> dispose in reverse order, each exactly once, and activation returns <code>ActivationFailed</code> with the plugin id, the failing contribution name, and the reason. Activators after <code>k</code> never run. The registry is unchanged: lookups for the failed plugin&#x27;s names resolve to nothing (no ghosts), and earlier plugins are untouched.</p>
+<h2>Disposal: reverse order, ghosts removed first</h2>
+<p><code>unregister(plugin)</code> removes the plugin&#x27;s tools, providers, and hook subscriptions from every index **before** disposing resources, so even a failing disposer cannot leave a callable ghost. Resources then dispose in reverse registration order, each exactly once, even when one fails: failures are collected and returned as <code>DisposalFailed</code> with the plugin id and every failed resource&#x27;s description. A failed disposal still consumes the handles (Rust ownership — nothing leaks in memory); the provenance tells the owner (EVE-16 supervision) what needs escalation. Unregistering an unknown plugin is <code>UnknownPlugin</code>, not a silent no-op.</p>
+<h2>Provenance</h2>
+<p>Every error carries the plugin id. Activation failures add the contribution name and reason; disposal failures add each failed resource&#x27;s <code>describe()</code> string; collisions name the staged plugin, the taken name, and its current owner. <code>Display</code> renders the plugin id first, so logs attribute without parsing.</p>
+<h2>Hook classes</h2>
+<p>Contributions declare <code>Tool</code>, <code>Provider</code>, or <code>Hook(class)</code> with <code>Permission</code> / <code>Advisory</code> / <code>Observer</code> classes carried as data for provenance and future per-class failure semantics. v0 treats all hooks as subscriptions for staging/disposal purposes; per-class dispatch failure semantics stay in the protocol spec.</p></body></html>

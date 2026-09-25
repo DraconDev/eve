@@ -1,0 +1,30 @@
+<!doctype html><html><head><meta charset=utf-8><title>@-mentions and !-escapes (EVE-57)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>@-mentions and !-escapes (EVE-57)</h1>
+<p>Chat input carries two expansions before it becomes a turn. Both run through <code>handle_key</code> like everything else, so keystroke tests prove them.</p>
+<h2>@path mentions</h2>
+<p><code>@</code> at start-of-line or after whitespace opens a path token (read to whitespace or closing punctuation, trailing <code>.</code>, <code>!</code> and kin stripped). Mid-word <code>@</code> stays literal — <code>user@host</code> never matches.</p>
+<p>Each mention appends a fenced <code>&lt;file path=&quot;…&quot;&gt;…&lt;/file&gt;</code> block to the provider-bound text; the user&#x27;s own words stay verbatim up front, and the view names every inclusion (<code>included @path (N bytes)</code>). The echo fallback echoes the expanded text, which is what makes mentions testable without a live provider.</p>
+<p>Budgets (bytes, enforced before any provider call):</p>
+<ul>
+<li>Per file: truncate at 32 KiB with a <code>[…truncated at …]</code> marker;</li>
+</ul>
+<p>the turn still submits.</p>
+<ul>
+<li>Per turn: refuse past 64 KiB total — never bill half-context.</li>
+</ul>
+<p>Refusals (loud banner, turn aborted, nothing journaled): missing or unreadable paths, directories, and NUL-bearing (binary) files. No tilde expansion in v0; relative paths resolve against the process working directory.</p>
+<h2>!command escapes</h2>
+<p>A line starting with <code>!</code> never touches the model. It dispatches as the <code>tool/shell</code> tool call through the approval gate (see <code>approval-prompts-v0.md</code>): policy <code>Allow</code> runs at once, <code>Deny</code> refuses without running, <code>Ask</code> prompts in the TUI first. Grants run with stdin closed. In <code>off</code> they use the normal process <code>sh -c</code>; in <code>workspace</code> they use the Linux private namespace described in <code>exec-sandbox-v0.md</code> (and fail closed if that namespace cannot be created). The bounded output journals as the call&#x27;s output frames; denials journal one approval-record turn, so <code>/resume</code> and <code>/diff</code> see exactly what the user saw.</p>
+<p>Three bounds, all marked in the journaled verdict line:</p>
+<ul>
+<li>Wall timeout (10 s): the child is killed and reaped (no</li>
+</ul>
+<p>zombie), pre-kill output kept, <code>[timed out after …]</code> recorded.</p>
+<ul>
+<li>Per-stream caps (8 KiB stdout, 8 KiB stderr): each truncates</li>
+</ul>
+<p>with a marker. Pipes drain on reader threads — a child filling its pipe cannot deadlock the waiter, and an infinite emitter cannot OOM the TUI (readers stop past the cap and drop the pipe).</p>
+<ul>
+<li>Verdict: <code>[exit 0]</code>, <code>[exit N]</code>, or the timeout note. Failing</li>
+</ul>
+<p>commands journal output plus code — the output is the result, not an error banner. Stderr journals labeled, only when non-empty. Spawn failures become journaled text, never panics.</p>
+<p>Empty <code>!</code> lines error without running anything.</p></body></html>

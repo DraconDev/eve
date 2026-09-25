@@ -1,0 +1,34 @@
+<!doctype html><html><head><meta charset=utf-8><title>EVE-70 — Recorded-fixture regression evals per provider and model</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>EVE-70 — Recorded-fixture regression evals per provider and model</h1>
+<h2>Goal</h2>
+<p>A model swap that regresses behavior fails the eval gate. Fixtures are recorded offline (no network, no live providers); the gate replays each fixture through the real <code>AgentLoop</code> and requires an event-sequence match. Deviation fails the suite — <code>cargo test</code> is the gate, so red means regressed.</p>
+<h2>Fixture (<code>eve-eval</code>)</h2>
+<p>One fixture = one versioned file image (<code>EVEEVL01</code>, v1, 64KiB cap): <code>record()</code> runs a provider script once through a real loop and captures the observed sequence as <code>expect</code>; the gate later <code>load()</code>s the image and replays the same script, requiring an exact sequence match. Tests round-trip images through temp files, so the file path itself is covered.</p>
+<ul>
+<li>Header: <code>provider</code> (e.g. <code>scripted-openai</code>), <code>model</code> (e.g.</li>
+</ul>
+<p><code>gpt-x</code>) — plain labels selecting which recorded pair runs, envelope <code>EVEEVL01</code> version 1. No provider registry: any script replays through the scripted provider.</p>
+<ul>
+<li><code>script</code>: the provider event stream (text chunks, tool calls with</li>
+</ul>
+<p>id/name/args, turn ends, run end) — the *input* the model once produced, recorded verbatim.</p>
+<ul>
+<li><code>expect</code>: the normalized event sequence the loop must emit:</li>
+</ul>
+<p>tool-call admissions by <code>name</code> (<code>Admit</code>), assistant text and tool-output hashes (FNV-1a-64, call ids normalized by first appearance), settlement discriminant bytes, turn markers, terminal <code>RunOutcome</code> tag, and the settled / failed / denied call counts (<code>calls_unknown</code> excluded — it also journals a <code>CallSettled</code> frame, so the discriminant pins it).</p>
+<p>Normalization is deliberate: exact text chunks hash per turn (order matters, whitespace matters), but journal paths, timestamps, and session ids never enter the expectation. What the model *did* must match; where it ran must not.</p>
+<h2>Verdicts (<code>EvalReport</code>)</h2>
+<p><code>run_fixture</code> replays the script through a fresh <code>AgentLoop</code> (own scratch root, echo executor, <code>Allow</code> policy — same bones as <code>eve-fleet</code> sessions) and compares the emitted sequence to <code>expect</code>:</p>
+<ul>
+<li><code>Match</code> — every element equal.</li>
+<li><code>Mismatch { at, expected, observed }</code> — first divergence, with the</li>
+</ul>
+<p>sequence index. The gate fails the test on any mismatch.</p>
+<ul>
+<li>Fixture files that fail to parse or exceed caps (64KiB per</li>
+</ul>
+<p>file, 256 fixtures per run, decoded element counts bounded by remaining bytes) fail closed too — a corrupt eval is a failed eval, never a skipped one.</p>
+<p><code>run_suite</code> aggregates per-fixture verdicts into <code>EvalReport</code>, whose <code>passed()</code> is asserted directly by the test gate.</p>
+<h2>Regression proof</h2>
+<p>The suite ships a deliberately regressed variant: same provider, <code>model: gpt-x-regressed</code>, whose recorded script drops a tool call the expectation still requires. That fixture MUST fail — a test asserts <code>!passed()</code> on the regressed pair, so a gate that silently passes everything fails itself. Green on healthy pairs + red on the regressed pair = the gate discriminates.</p>
+<h2>What this does NOT do</h2>
+<p>No live providers, no network, no scoring/grading of text quality: the gate checks behavioral regression (did the model do the same things), not quality (did it do them well). No flake retries: replay is deterministic, so a mismatch is signal, never retried away.</p></body></html>

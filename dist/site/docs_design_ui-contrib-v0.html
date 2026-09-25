@@ -1,0 +1,83 @@
+<!doctype html><html><head><meta charset=utf-8><title>Declarative UI contributions v0 (`eve-frontend::contrib`)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Declarative UI contributions v0 (<code>eve-frontend::contrib</code>)</h1>
+<p>Panels, status items, and prompt widgets contributed by plugins under host-owned rendering. A contribution is declarative content plus typed update events — never a draw loop. The host validates schema, enforces per-plugin item/byte budgets before display, projects every contribution into each surface mode itself, and disposes contributions with their owning plugin in reverse registration order.</p>
+<h2>Non-goals</h2>
+<ul>
+<li>No rendering library, no sockets, no wire bytes. v0 is an</li>
+</ul>
+<p>in-process Rust contract beside <code>frontend-host-v0.md</code>; byte transports are a later version&#x27;s job.</p>
+<ul>
+<li>No plugin draw calls. The host owns all pixels; contributions that</li>
+</ul>
+<p>need effects go through the tool/approval contracts, never through this one.</p>
+<ul>
+<li>No frontend replacement. Full frontend replacement stays a</li>
+</ul>
+<p>separate, explicitly versioned contract (EVE-46).</p>
+<h2>Contribution classes</h2>
+<p><code>UiKind::{Panel, StatusItem, PromptWidget}</code> with wire tags <code>&quot;panel&quot; | &quot;status-item&quot; | &quot;prompt-widget&quot;</code>. Unknown kind strings are refused visibly (<code>UnknownKind</code>); the tag set is pinned by the schema test alongside the frontend-host tags.</p>
+<ul>
+<li><code>Panel</code>: titled multi-line block (diagnostics, summaries).</li>
+<li><code>StatusItem</code>: one-line badge (<code>label: value</code>), composed into the</li>
+</ul>
+<p>status strip in registration order.</p>
+<ul>
+<li><code>PromptWidget</code>: question with bounded options; the host renders it</li>
+</ul>
+<p>as an inline prompt (TUI), a dialog request (RPC), or explicit absence (headless) — never a silent skip.</p>
+<h2>Registration and identity</h2>
+<p><code>UiRegistry::register(plugin, name, kind, spec)</code>:</p>
+<ul>
+<li><code>plugin: PluginId</code> must be a registered plugin (the caller passes</li>
+</ul>
+<p>the id; the host checks it against the plugin registry — an id with no committed plugin fails as <code>UnknownPlugin</code>, so orphaned plugins can never contribute).</p>
+<ul>
+<li><code>name</code> follows the protocol method discipline shared with</li>
+</ul>
+<p><code>registry.rs</code>: 1–128 bytes, printable ASCII minus quote/backslash. Violations fail as <code>InvalidName</code>.</p>
+<ul>
+<li>One <code>(plugin, name)</code> pair commits once: a repeat fails as</li>
+</ul>
+<p><code>DuplicateContribution</code>. Names are per-plugin (two plugins may each own <code>&quot;status&quot;</code>); cross-plugin collision is impossible by construction, and the renderer prefixes every row with the owner.</p>
+<ul>
+<li><code>spec: UiSpec { title, body }</code> is validated before commit:</li>
+</ul>
+<p>title 1–64 chars printable, body at most <code>MAX_SPEC_BYTES = 4096</code>. Violations fail as <code>InvalidSpec(&amp;&#x27;static str)</code> with the rule named.</p>
+<p>Registration order is commit order: a monotonically increasing sequence per entry. Unregistration disposes in reverse commit order (mirror of <code>registry.rs</code>), each entry exactly once; disposal here is removal from every host index plus one <code>UiDisposed { plugin, name }</code> notice per entry, in disposal order, so tests observe the order.</p>
+<h2>Quotas (checked before display, never after)</h2>
+<ul>
+<li>Per-spec bytes: <code>body.len() &lt;= MAX_SPEC_BYTES</code> (4096).</li>
+<li>Per-plugin items: <code>MAX_ITEMS_PER_PLUGIN = 16</code> contributions.</li>
+<li>Host-wide items: <code>MAX_CONTRIBUTIONS = 128</code> contributions.</li>
+<li>Past any cap the register/update fails as <code>QuotaExceeded { what,</code></li>
+</ul>
+<p>limit }<code> — the committed set never changes on a refused call.</code></p>
+<h2>Typed updates</h2>
+<p><code>UiRegistry::update(plugin, name, update)</code>:</p>
+<ul>
+<li><code>UiUpdate::{SetBody(Vec&lt;u8&gt;), SetTitle(String), SetBadge(String)}</code></li>
+</ul>
+<p>— <code>SetBadge</code> only for <code>StatusItem</code>, <code>SetTitle</code> only for <code>Panel</code>/<code>PromptWidget</code>; a mistyped update fails as <code>MistypedUpdate { kind, update }</code>, never a silent no-op.</p>
+<ul>
+<li>Updates re-run the byte quota (<code>SetBody</code> past 4096 fails</li>
+</ul>
+<p><code>QuotaExceeded</code>); the old content is kept on refusal.</p>
+<ul>
+<li>Updates to unknown <code>(plugin, name)</code> fail as</li>
+</ul>
+<p><code>UnknownContribution { plugin, name }</code> — orphaned updates are refused visibly, never buffered for a future registration.</p>
+<h2>Mode representations (host-owned projection)</h2>
+<p><code>UiRegistry::render(kind: FrontendKind) -&gt; ModeView</code>:</p>
+<ul>
+<li><code>ModeView::Rows(Vec&lt;UiRow&gt;)</code> for TUI and RPC. <code>UiRow { owner,</code></li>
+</ul>
+<p>name, kind: &amp;&#x27;static str, title, body }<code> — plain data, no widget handles. The TUI projects rows into its viewport; RPC serializes rows into dialog payloads (</code>PromptWidget<code> rows carry the </code>prompt-widget<code> tag so the RPC peer renders a dialog).</code></p>
+<ul>
+<li><code>ModeView::Null</code> for headless: explicit absence, never silent.</li>
+</ul>
+<p>Headless callers see <code>Null</code>, not an empty row list that could be mistaken for &quot;no contributions&quot;.</p>
+<ul>
+<li>Rendering never fails: rows are projections of already-validated</li>
+</ul>
+<p>state, so <code>render</code> returns no <code>Result</code>.</p>
+<h2>Compatibility promise</h2>
+<p><code>UI_SCHEMA_VERSION: u32 = 1</code>, echoed in every <code>UiRow</code> set via <code>ModeView::version()</code>. A future version bumps the constant, keeps v1 tags frozen, and negotiates — same rule as <code>CONTRACT_VERSION</code>. The schema test pins every wire tag byte-for-byte, including the three UI kind tags and the <code>Null</code> marker.</p></body></html>

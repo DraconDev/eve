@@ -1,0 +1,85 @@
+<!doctype html><html><head><meta charset=utf-8><title>Eve roadmap: from alpha to Codex/Pi parity and beyond</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Eve roadmap: from alpha to Codex/Pi parity and beyond</h1>
+<p>Standing rule: **take aggressively from the best, reimplement cleanly.** Ideas, protocols, and UX patterns are fair game; verbatim code is not — check licenses before porting, and keep every take behind Eve&#x27;s own contracts and gates. When Codex, Pi, or anyone else ships something better, the response is a roadmap row and a conformance test, not envy.</p>
+<p>Status: alpha verified on <code>x86_64-unknown-linux-gnu</code> (see <code>docs/release/alpha-readiness.md</code>). EVE-01–EVE-52 done: durable journal core, subprocess plugin protocol + conformance, fixture frontend parity, starter templates, community guide, observability, bounded soak harness, local packaging + smoke, provider auth + model catalog.</p>
+<h2>Where Eve stands vs the field (honest, Sept 2026)</h2>
+<ul>
+<li>**Codex (Rust) — the pace car.** Ahead on everything a daily</li>
+</ul>
+<p>driver touches: multi-provider auth, model switching, streaming render, slash commands, approvals UX, <code>exec</code> mode for CI, sandboxing, project docs. Eve&#x27;s answers: EVE-53–EVE-62 close the chat gap one contract at a time; Eve&#x27;s edge to build is the durable journal underneath (every turn replayable, every byte budgeted) — Codex can&#x27;t reconstruct what it didn&#x27;t record.</p>
+<ul>
+<li>**Pi (this harness) — the orchestration bar.** Subagents,</li>
+</ul>
+<p>skills, hooks, checkpoints, long-run supervision. Eve&#x27;s plugin protocol + conformance rig is arguably *stricter* than Pi&#x27;s extension story; what&#x27;s missing is the agent layer on top (EVE-63–EVE-70). Take the patterns (bounded handoffs, frontmatter skill manifests, fresh-context review), reimplement the loaders.</p>
+<ul>
+<li>**DeepSeek / Grok harnesses — model shops.** They compete on</li>
+</ul>
+<p>weights and price behind thin clients. Lesson, not threat: providers are interchangeable commodities, so Eve must make swapping one a config change, not a migration (EVE-54 matrix + EVE-76 evals pin behavior per model).</p>
+<ul>
+<li>**Eve&#x27;s unfair advantages to press:** the journal (replay,</li>
+</ul>
+<p>audit, resume for free), the conformance culture (fixture frontends, negative gates), offline-first std-only builds. Nobody else can <code>replay</code> a Tuesday. Double down there while closing the chat gap.</p>
+<h2>Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)</h2>
+<ul>
+<li>**EVE-52 (active): provider auth + model catalog.** Key storage</li>
+</ul>
+<p>with tight permissions, <code>eve login/logout/models</code>, per-provider model list on the OpenAI HTTP/SSE bones. Keys never in logs.</p>
+<ul>
+<li>**EVE-53: real chat completions.** Streaming POST, SSE parsing</li>
+</ul>
+<p>into the TUI renderer, retries with backoff, timeouts, per-model context budgets. Manual-key first, catalog-driven right after.</p>
+<ul>
+<li>**EVE-54: provider matrix.** OpenAI-compatible base + Anthropic,</li>
+</ul>
+<p>DeepSeek, xAI (Grok), Gemini mappings. Take: Codex&#x27;s provider table approach — one auth shape, per-provider request shaping.</p>
+<ul>
+<li>**EVE-55: cost/latency ledger.** Per-call usage records in the</li>
+</ul>
+<p>session journal; <code>eve usage</code> summary. Needed before agents can spend money unattended.</p>
+<h2>Phase 2 — Chat parity with Codex (EVE-56–EVE-62)</h2>
+<ul>
+<li>Slash commands (<code>/model</code>, <code>/compact</code>, <code>/resume</code>, <code>/diff</code>,</li>
+</ul>
+<p><code>/undo</code>), <code>@</code>-file mentions, <code>!</code> shell escapes.</p>
+<ul>
+<li>Streaming markdown cells, diff view for edits, approval prompts</li>
+</ul>
+<p>wired to the existing Allow/Ask/Deny policy (the policy exists — take Codex&#x27;s *presentation*, keep Eve&#x27;s *semantics*).</p>
+<ul>
+<li>Model switcher fed by the EVE-52 catalog, project docs</li>
+</ul>
+<p>(<code>AGENTS.md</code>-style context files), checkpoint/restore of session state, non-interactive <code>exec</code> mode for CI (take: <code>codex exec</code>).</p>
+<ul>
+<li>Sandboxing ladder for tool execution (take the shape, adapt the</li>
+</ul>
+<p>mechanism to Linux namespaces/containers).</p>
+<h2>Phase 3 — Orchestration depth vs Pi (EVE-63–EVE-70)</h2>
+<ul>
+<li>Subagents with bounded handoffs and fresh-context review.</li>
+<li>Skills system (EVE-64 implemented in <code>eve-skills</code>: directory-scoped</li>
+</ul>
+<p>capabilities, bounded frontmatter manifests, local atomic install, and approval-catalog projection).</p>
+<ul>
+<li>EVE-65 implemented: session lifecycle hooks and a bounded,</li>
+</ul>
+<p>session-owned background task manager (see <code>docs/design/hooks-tasks-v0.md</code>); MCP client remains next (the <code>fixture-mcp</code> bones exist).</p>
+<ul>
+<li>Session persistence + resume across restarts, goal ledger</li>
+</ul>
+<p>import (what Pi&#x27;s GLLA does for long runs — Eve&#x27;s journal is the natural substrate).</p>
+<h2>Phase 4 — Ecosystem (EVE-71–EVE-76)</h2>
+<ul>
+<li>Plugin SDK polish per language, WASM tools stable, signed</li>
+</ul>
+<p>catalog sharing between operators (still no central registry).</p>
+<ul>
+<li>Headless fleet mode: many sessions, one observer.</li>
+<li>Evals: recorded-fixture regression per provider/model so a</li>
+</ul>
+<p>model swap can&#x27;t silently regress behavior.</p>
+<h2>Phase 5 — Beta exit (EVE-77–EVE-80)</h2>
+<ul>
+<li>Cross-platform runners (aarch64 Linux, macOS, Windows) with the</li>
+</ul>
+<p>same smoke contract; the 8-hour soak for real; docs site; <code>cargo install eve</code> as the headline channel.</p>
+<h2>Non-goals (standing)</h2>
+<p>No hosted registry, no security certification claims, no silent auto-update, no analytics/telemetry without explicit opt-in.</p></body></html>

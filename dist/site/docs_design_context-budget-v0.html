@@ -1,0 +1,54 @@
+<!doctype html><html><head><meta charset=utf-8><title>Bounded context and compaction hooks v0 (EVE-36)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Bounded context and compaction hooks v0 (EVE-36)</h1>
+<p>Model context is a bounded view over history, never history itself. The journal only grows: compaction appends a summary entry and narrows future views; it never deletes, rewrites, or seals past records. Any test that confuses the two — asserting the journal shrank, or replaying fewer authoritative facts after compaction — fails the item.</p>
+<h2>Budgeting (core-owned, <code>eve_core::context</code>)</h2>
+<p><code>ContextBudget { max_bytes: u64 }</code> (zero refuses everything except the root marker — a degenerate config, still total). Given oldest-first <code>ContextEvent { sequence, branch, bytes, protected }</code> slices, core selects the view:</p>
+<ul>
+<li>Walk from the most recent event backward, admitting while the byte</li>
+</ul>
+<p>sum fits; the view is the admitted suffix in original order.</p>
+<ul>
+<li><code>protected</code> entries (turn markers, compaction summaries, and the</li>
+</ul>
+<p>session root) are always admitted even when the budget is blown — protection is about navigability, not size: an oversized input is still journaled whole, and the view degrades to protected-only rather than lying about coverage.</p>
+<ul>
+<li>The result is <code>ContextWindow { included, dropped }</code> where <code>dropped</code></li>
+</ul>
+<p>counts events (and bytes) excluded from the view. <code>dropped &gt; 0</code> is the exact signal that compaction is due — never a guess, never a heuristic about content.</p>
+<p>Selection is pure: no I/O, no locks, no policy. Hosts feed it replayed facts; core returns which facts fit.</p>
+<h2>Compaction summaries (journaled provenance)</h2>
+<p>A compaction summary is a <code>Custom</code> entry like any other, with schema <code>eve/loop-compact-v0</code> and plugin <code>eve-loop</code>:</p>
+<pre><code>eve/loop-compact-v0\nfirst=&lt;seq&gt; last=&lt;seq&gt; branch=&lt;id&gt; bytes=&lt;n&gt;\n&lt;summary&gt;
+</code></pre>
+<ul>
+<li><code>first..=last</code> is the covered sequence range (contiguous,</li>
+</ul>
+<p>session-wide); <code>bytes</code> is the covered byte total being summarized.</p>
+<ul>
+<li>The summary body is host-produced text, bounded like any admission</li>
+</ul>
+<p>(<code>max_output_bytes</code>); oversize summaries fail closed — the hook error path, not a truncated provenance claim.</p>
+<ul>
+<li>Summaries are <code>protected</code> in every future selection, and custom</li>
+</ul>
+<p>entries from other plugins are never eligible for coverage: only the loop may summarize, and only message/admission/settlement/turn facts fall inside a covered range. Foreign custom entries always survive outside summaries.</p>
+<h2>The hook (explicit, fallible, host-owned)</h2>
+<pre><code>trait CompactPolicy {
+    fn summarize(&amp;mut self, covered: &amp;[ContextEvent], detail: &amp;[u8]) -&gt; Result&lt;Vec&lt;u8&gt;, String&gt;;
+}
+</code></pre>
+<ul>
+<li>The loop calls the hook exactly when a turn&#x27;s post-commit window</li>
+</ul>
+<p>reports <code>dropped &gt; 0</code> and no summary already covers the dropped prefix. One hook call per turn at most; the hook sees event metadata plus the covered payload bytes (<code>detail</code>, bounded by the same admission cap — the hook never gets an unbounded dump).</p>
+<ul>
+<li>Hook failure (error return) is ordinary: the turn still commits,</li>
+</ul>
+<p>the next view falls back to protected-plus-tail, and the failure is counted in <code>RunReport.compactions_failed</code>. No retry storm, no blocked loop, no missing history — the dropped prefix stays journaled and becomes eligible again next turn.</p>
+<ul>
+<li><code>RunReport</code> gains <code>compactions_done</code> and <code>compactions_failed</code>.</li>
+</ul>
+<p>Resume rebuilds nothing: the next <code>open</code> replays, the window is recomputed from durable facts, and an already-journaled summary suppresses re-compaction of its range (provenance survives restart).</p>
+<h2>Branch context</h2>
+<p>Selection walks session-wide sequence order across branches (branches are labels with ancestry, EVE-35): a fork&#x27;s view includes the shared prefix tail it fits, and a summary covering <code>first..=last</code> covers both branches&#x27; facts in that range. The summary header records the branch the loop was bound to when compacting — advisory, not a boundary.</p>
+<h2>Gates (no network, no paid calls)</h2>
+<p>Oversized-input fixture (one event past budget journals whole; view degrades to protected-only), branch-context fixture (fork shares the covered prefix), failed-compaction fixture (hook errors every turn: loop completes, history intact, failures counted), resume fixture (summary journaled before restart suppresses re-compaction after), journal-intact proofs (high-water and record counts identical before and after every compaction path), plus the workspace-wide EVE-03 gates and repeated default-parallel runs.</p></body></html>

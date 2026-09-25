@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset=utf-8><title>TUI read path v0 (`eve-tui`, EVE-34)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>TUI read path v0 (<code>eve-tui</code>, EVE-34)</h1>
+<p>Readable sessions: bounded markdown, windowed transcript, keyboard/mouse navigation, copy-friendly export, explicit permission/error states. Pixels only — no journal, lock, quota, provider, or dispatch state, per <code>tui-chat-v0.md</code>. Headless parity is projection parity: the same event stream projected into <code>ChatView</code> must carry the same facts, in order, as the headless <code>TranscriptReducer</code> consumes — asserted, not folklore.</p>
+<h2>Markdown subset (assistant lines only)</h2>
+<p>Single pass, O(chars), no nesting, no allocation beyond the cleaned string plus style runs. Markers inside <code></code> <code>code</code> <code></code> are literal; an unclosed marker renders literally (never swallows the line). <code>_</code> is always literal (snake_case stays intact); only <code>*</code> italicizes.</p>
+<p>| Syntax | Renders as | |---|---| | <code># text</code>, <code>## text</code> (line start) | bold heading line, markers stripped | | <code>**bold**</code> | bold run | | <code>*italic*</code> | italic run | | <code></code> <code>code</code> <code></code> | code run (distinct color), contents literal | | <code> </code><code></code> <code> fence lines | fence markers hidden; fenced rows literal | | </code>- item<code> (line start) | bullet row, marker kept | | </code>&gt; quote<code> (line start) | dimmed prefix run |</code></p>
+<p>Bounds: fences pair **within one <code>ChatLine</code>** — an unclosed fence is literal text, so windowed rendering never needs cross-line fence state. User/system lines render plain (never interpreted).</p>
+<h2>Windowed transcript (never materializes)</h2>
+<p><code>render</code> must not build styled rows for the whole transcript. A width-keyed wrap-count cache (<code>Vec&lt;u32&gt;</code> per line + total, interior mutable, reconciled in <code>render</code>) locates the visible window with integer math; only intersecting lines are wrapped into styled rows and the loop breaks once the viewport is full. Allocation per frame is O(viewport), never O(transcript). <code>transcript_rows(width)</code> exposes the cached total for gates. Lines are append-only, so the cache only ever extends — except on width change, which rebuilds once per resize.</p>
+<h2>Navigation (pure event mapping, no I/O)</h2>
+<p><code>handle_event(&amp;Event, view_height) -&gt; bool</code> maps input to view actions and reports whether a redraw is needed:</p>
+<ul>
+<li><code>Up</code> / <code>k</code> → 1 row up; <code>Down</code> / <code>j</code> → 1 row down</li>
+<li><code>PageUp</code> / <code>PageDown</code> → <code>view_height</code> rows</li>
+<li><code>Home</code> / <code>g</code> → top (<code>scroll_up(u16::MAX)</code>); <code>End</code> / <code>G</code> → re-stick</li>
+<li>Mouse wheel up/down → 3 rows; all else → no-op (<code>false</code>)</li>
+<li>Any <code>push_*</code> / <code>append_chunk</code> / <code>apply_event</code> re-sticks (unchanged)</li>
+</ul>
+<p>The production guard enables mouse capture alongside raw mode and releases it in teardown (best-effort, idempotent).</p>
+<h2>Copy-friendly export</h2>
+<p><code>copy_text()</code> returns the whole transcript as plain <code>tag + raw source text</code> lines (markdown source, never styles or borders), then a <code>tools:</code> section of <code>name status</code> rows, then any banner/permission line. What the operator copies is what the model said — no wrap artifacts, no ANSI.</p>
+<h2>Permission and error states</h2>
+<p>Errors and cancels keep their banner line (<code>error: …</code>, <code>cancelled …</code>). Tool permission is a distinct owned region above the banner:</p>
+<pre><code>y allow / n deny: allow shell &quot;rm -rf /tmp/x&quot;?
+</code></pre>
+<p>The hint leads so narrow widths clip detail, never the actionable words. <code>show_permission(tool, detail)</code> / <code>clear_permission()</code>; only one prompt at a time (a second replaces the first — the driver serializes approvals). Priority under pressure: input &gt; permission &gt; banner &gt; tools &gt; transcript.</p>
+<h2>Gates (no TTY anywhere)</h2>
+<p>Long-transcript render (tens of thousands of lines: latest pinned, scrolled window exact, top reachable), resize matrix incl. degenerate, Unicode widths/cursor, headless projection parity (same events → same ordered facts in <code>copy_text</code>), guard restoration, <code>clippy</code>/<code>fmt</code>, and repeated default-parallel runs.</p></body></html>

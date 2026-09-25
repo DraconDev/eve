@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset=utf-8><title>All-files quota accounting v0 — EVE-11</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>All-files quota accounting v0 — EVE-11</h1>
+<p>Companion to <code>session-journal-v0.md</code> (EVE-08), <code>session-writer-v0.md</code> (EVE-09), and <code>segment-rollover-v0.md</code> (EVE-10). This milestone puts a finite, configurable session budget under every core-managed byte. Same lossless policy: exhaustion stops admissions with a typed refusal, never deletes history. No real session data is touched; tests use fixture roots only.</p>
+<h2>Budget</h2>
+<p>One finite budget per session: <code>QuotaConfig { budget_bytes: u64 }</code> with a recommended default of 1 GiB (an engineering choice, not a measured target; see <code>eve-architecture.md</code>). The budget is explicit host configuration on every open: only the durability mode persists in header metadata, so reopening with a different <code>QuotaConfig</code> enforces the new limit. A quota change is an explicit owner action, never automatic.</p>
+<h2>Categories and session-root scan</h2>
+<p>The accounted set is everything under the session root:</p>
+<ul>
+<li>segments (<code>seg-*.evej</code>) and their sizes as sealed plus active head;</li>
+<li>recovery evidence sidecars (<code>*.recovery</code>) and lock files (<code>*.lock</code>);</li>
+<li>snapshots old and new (<code>snap-*</code>), snapshot scratch (<code>*.tmp</code>), and reserved</li>
+</ul>
+<p>snapshot output not yet written;</p>
+<ul>
+<li>rollover/snapshot temporary files and projection/index caches;</li>
+<li>per-file metadata and allocation overhead (below);</li>
+<li>outstanding reservations for admitted-but-unsettled work.</li>
+</ul>
+<p>Opening a session scans the whole root and classifies every file. Crash leftovers (<code>*.tmp</code>, orphan sidecars, empty trailing segments) are counted, never ignored: restart accounting equals pre-crash accounting plus any torn-tail truncation delta. A file matching no known category refuses the open visibly (<code>Corrupt(&quot;foreign file in session root&quot;)</code>) — the root is core-managed, and silent strangers would break the budget promise.</p>
+<h2>Overhead rule</h2>
+<p>Accounting must be deterministic without <code>stat</code> block-size dependence, so overhead is a fixed rule, not a filesystem measurement: every accounted file contributes <code>len.next_multiple_of(4096)</code> for allocation plus 256 bytes of dirent/inode metadata. Tests compute expectations exactly from lengths.</p>
+<h2>Reservation protocol</h2>
+<p>No side-effecting admission happens without a prior reservation:</p>
+<p>1. Before dispatch, reserve the worst case: frame bytes plus a fresh segment header when rollover will trigger, plus overhead for any new file. 2. If <code>accounted_total + reservation &gt; budget</code>, reject with <code>storage_quota_exceeded</code> before any admission I/O; the failed admission leaves no files, no empty segments, and no reservations behind. (Lock acquisition and root-directory creation precede quota on open for safety; their bytes are counted in the opening scan.) 3. On settle, replace the reservation with actuals and release the difference; on admission failure, release the whole reservation.</p>
+<p>Outstanding reservations count toward the budget until settled or released, so concurrent admissions cannot overshoot through interleaving.</p>
+<h2>Exhaustion behavior</h2>
+<p>A budget-exhausted session stops new turns, settles already-admitted work within its reservations, and exposes the session read-only for replay/export. <code>append</code> (and segment rollover that would need a new file) returns the typed refusal; <code>replay</code>, <code>summaries</code>, and <code>high_water</code> keep working. Regaining capacity requires explicit owner-authorized deletion/export or a quota change; external exports and ambient-authority plugin writes are outside the core-managed budget.</p></body></html>

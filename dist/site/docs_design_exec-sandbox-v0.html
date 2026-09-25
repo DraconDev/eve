@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset=utf-8><title>Exec mode and tool sandbox (EVE-62)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Exec mode and tool sandbox (EVE-62)</h1>
+<h2><code>eve exec</code></h2>
+<p><code>eve exec [session-root] [--sandbox off|workspace|read-only] [--] &lt;prompt...&gt;</code> runs one headless turn: no TUI, the reply prints on stdout, and the exit code says what happened.</p>
+<ul>
+<li>Exit 0: the turn completed (reply on stdout).</li>
+<li>Exit 1: the turn was refused or failed (reason on stderr) —</li>
+</ul>
+<p>unknown slashes, mention refusals, sandbox denials, provider failures, or a stuck Ask approval (no keyboard exists to answer it, so pending approval fails the run instead of hanging CI).</p>
+<ul>
+<li>Exit 2: CLI usage (no prompt, unknown flag, bad sandbox name).</li>
+</ul>
+<p>A single bare token is always the prompt; naming a root needs a prompt too. The turn journals exactly like its interactive twin, so <code>eve usage</code> and <code>/resume</code> see exec turns. Without a logged-in provider the echo fallback answers (exit 0) — CI over real models needs <code>eve login</code> first.</p>
+<h2>Sandbox ladder</h2>
+<p>One <code>Sandbox { level, root }</code> is shared by the session and tool executor; the root is the canonical project directory captured at open.</p>
+<p>| Level | Shell | Edit | Reads/chat | |---|---|---|---| | <code>off</code> (default) | normal process CWD, no checks | no checks | unaffected | | <code>workspace</code> | Linux private namespace: minimal tmpfs root, read-only system binds, project mounted **read-only** at <code>/workspace</code> | canonical actual target must stay under root; symlink escapes and hardlink aliases refuse | unaffected | | <code>read-only</code> | refused before dispatch | refused before preview/dispatch | unaffected |</p>
+<p><code>workspace</code> is enforceable, not a CWD hint. On Linux <code>unshare</code> creates a user+mount namespace, a private tmpfs root is populated only with read-only runtime directories needed by <code>/bin/sh</code>, and the project is the only host directory mounted at <code>/workspace</code>, and that bind is read-only for shell commands. Therefore absolute paths, <code>cd ..</code>, symlinks, and hardlink aliases cannot modify host files: they reach only read-only runtime binds or the namespace&#x27;s disposable tmpfs root. Persistent project writes use <code>tool/edit</code>, which performs the actual-target checks below. Namespace setup is fail-closed: if <code>unshare</code>, mounts, or <code>chroot</code> are unavailable, the tool returns a sandbox error and does not run. Non-Linux builds reject <code>workspace</code> rather than silently degrading it to a CWD change.</p>
+<p>Edit checks use <code>canonicalize</code> on the root and existing target, then require a component-safe root prefix. Existing target metadata rejects directories and files with multiple links (<code>nlink &gt; 1</code>), so a symlink escape or hardlink alias cannot redirect the write. Preview and executor dispatch both re-resolve the target; preview runs only after the first check, and the executor checks again before applying.</p>
+<p>Enforcement is two-deep: the session refuses before approval (no prompt, no audit row — fail-before-billing), and the executor re-checks at dispatch. This is a deliberate defense against stale approval state and ordinary TOCTOU movement; a future kernel API can tighten the final write primitive without changing the ladder.</p>
+<p>Recommended CI: <code>eve exec &lt;root&gt; --sandbox workspace -- &lt;prompt&gt;</code>.</p></body></html>

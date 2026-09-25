@@ -1,0 +1,30 @@
+<!doctype html><html><head><meta charset=utf-8><title>Eve local release packaging (EVE-43)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Eve local release packaging (EVE-43)</h1>
+<p>Build native + WASM artifacts on the local machine. Nothing here touches the network (apart from the toolchain you already have) and nothing publishes or uploads.</p>
+<h2>Quick start</h2>
+<pre><code>./dist/package.sh /tmp/eve-dist        # debug profile (fast)
+./dist/package.sh --release /tmp/eve-dist
+./dist/smoke.sh /tmp/eve-dist
+</code></pre>
+<p>Output:</p>
+<ul>
+<li><code>eve-&lt;version&gt;-&lt;target&gt;.tar.gz</code> — <code>bin/eve</code>,</li>
+</ul>
+<p><code>THIRD-PARTY-NOTICES</code>, <code>README</code>, <code>manifest.json</code>.</p>
+<ul>
+<li><code>eve-wasm-&lt;version&gt;.tar.gz</code> — <code>eve-guest-fixture.wasm</code>,</li>
+</ul>
+<p><code>plugin.wit</code>, notices, manifest. Platform-independent.</p>
+<ul>
+<li><code>SHA256SUMS</code>, <code>THIRD-PARTY-NOTICES</code>.</li>
+</ul>
+<p>The shipped binary is named <code>eve</code> (built from the <code>eve-cli</code> crate). Its version probe is <code>eve --version</code>.</p>
+<h2>Reproducible builds</h2>
+<p>1. Pinned toolchain: <code>rust-toolchain.toml</code> (currently 1.97.1). 2. Vendored dependencies: <code>.cargo/config.toml</code> replaces crates-io with <code>vendor/</code>; builds run <code>cargo build --locked</code>. 3. Deterministic tarballs: <code>--sort-name</code>, fixed owner/group, <code>--mtime</code> from <code>SOURCE_DATE_EPOCH</code> (default: <code>Cargo.lock</code> mtime). 4. Compare <code>manifest.json</code> (<code>cargo_lock_sha256</code>, toolchain, target) before trusting a rebuild.</p>
+<h2>Install (headline channel)</h2>
+<pre><code>cargo install --locked --offline --path crates/eve-cli
+eve --version   # matches workspace version in Cargo.toml
+</code></pre>
+<p>Local-only: installs from this checkout with vendored deps (<code>--offline</code>), nothing published, no registry involved. Verified from a clean checkout on Linux x86_64; the macOS and Windows runners in <code>dist/runners/</code> repeat the same command.</p>
+<h2>Cargo-install channel (exercise in smoke)</h2>
+<h2>Platforms</h2>
+<p>Only the build machine&#x27;s target is validated (single-Linux-host alpha). See <code>docs/design/release-artifacts-v0.md</code> for the validation matrix and the rules for adding a platform.</p></body></html>

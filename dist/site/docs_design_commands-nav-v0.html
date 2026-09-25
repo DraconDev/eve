@@ -1,0 +1,66 @@
+<!doctype html><html><head><meta charset=utf-8><title>Commands, prompt assets and session navigation v0 (EVE-35)</title><style>body{max-width:62em;margin:2em auto;font-family:sans-serif;line-height:1.5;padding:0 1em}pre{background:#f4f4f4;padding:1em;overflow-x:auto}code{background:#f4f4f4}pre code{background:none}nav{border-bottom:1px solid #ccc;padding-bottom:.5em;margin-bottom:1em}</style></head><body><nav><a href=index.html>index</a></nav><h1>Commands, prompt assets and session navigation v0 (EVE-35)</h1>
+<p>Declarative slash-commands (<code>/name args</code>) resolve to prompt-asset text. Assets are data: discovery reads files, resolution substitutes text, and nothing in this item executes plugins, shells, or models. Storage invariants stay core-owned: listing scans through core&#x27;s segment-header readers, and resume reopens through the existing <code>create_or_recover</code>/<code>AgentLoop::open</code> path — never hand-parsed bytes.</p>
+<h2>Asset format (one file per command, <code>&lt;name&gt;.md</code>, ≤ 64 KiB)</h2>
+<pre><code># review
+&gt; Review the working diff for correctness.
+---
+Look at {args} and report issues in priority order.
+</code></pre>
+<ul>
+<li>Line 1 must be <code># &lt;name&gt;</code> where <code>&lt;name&gt;</code> matches the file stem and</li>
+</ul>
+<p>the command-name rules (lowercase ASCII alnum + <code>-</code>, 1..=64 chars).</p>
+<ul>
+<li>Optional <code>&gt; description</code> lines (each ≤ 256 chars) follow.</li>
+<li>A <code>---</code> separator ends the header; the remainder is the prompt body.</li>
+<li><code>{args}</code> in the body expands to the invocation&#x27;s argument text</li>
+</ul>
+<p>(verbatim, no quoting or shell interpretation). Unknown <code>{...}</code> tokens are left literal — never an error, never executed.</p>
+<ul>
+<li>No frontmatter, no YAML, no includes, no directives: anything beyond</li>
+</ul>
+<p>the shape above is body text, not behavior.</p>
+<h2>Discovery and collisions (<code>eve-commands</code>)</h2>
+<p><code>CommandIndex::discover(dirs)</code> takes explicit operator-named directories only — no ambient search, no <code>$PATH</code>, no recursion into nested dirs (one level: <code>&lt;dir&gt;/*.md</code>). Per file: oversize, bad name, stem/name mismatch, missing separator, empty body → typed <code>AssetError</code> naming the file and the reason.</p>
+<ul>
+<li>Same name + byte-identical body in two dirs → deduped (first dir</li>
+</ul>
+<p>wins, recorded as <code>shadowed_identical</code> — convergent, not an error).</p>
+<ul>
+<li>Same name + different body → <code>Collision</code> naming both files; the</li>
+</ul>
+<p>index keeps the first and reports every collision. There is no merge and no precedence magic beyond first-dir-wins.</p>
+<ul>
+<li>Resolution <code>resolve(&quot;/name rest&quot;)</code> requires the <code>/</code> prefix and a</li>
+</ul>
+<p>known name; unknown names and bare words are typed errors, never prefix-guessed. <code>apply</code> returns the expanded prompt string.</p>
+<p>Discovery opens no subprocess and imports no plugin code: the no-implicit-execution fixture asserts resolution output while a decoy executable asset sits undiscovered (wrong extension) and unexecuted.</p>
+<h2>Session navigation (explicit resume/list flows)</h2>
+<ul>
+<li><code>resume</code> = reopen what exists: <code>AgentLoop::open</code> (or</li>
+</ul>
+<p><code>LockedSegmentWriter::create_or_recover</code>) on an existing session dir replays first — provider polling never precedes persistence — and continues turn numbering (<code>next_turn</code>) with <code>parent</code> set to the recovered high-water mark. Restart navigation fixtures assert: run → drop → reopen reports the same <code>next_turn</code> continuation and the second run&#x27;s first event parents onto the first run&#x27;s tail.</p>
+<ul>
+<li><code>list</code> = read-only core scan: <code>sessions_in_dir</code> reads segment</li>
+</ul>
+<p>headers only (no session lock, no quota ledger), returning distinct session ids in sorted order. Foreign/corrupt files are skipped with a count, never fatal, never interpreted. The CLI prints one id per line plus the skip count to stderr.</p>
+<ul>
+<li>CLI surface: <code>eve list &lt;segments-dir&gt;</code> and</li>
+</ul>
+<p><code>eve resume --headless &lt;root&gt; &lt;session-id&gt;</code> (the latter reopens the existing session through the same scripted loop as <code>run</code> and fails when the session has no history — resuming nothing is an error, not a fresh session in disguise).</p>
+<h2>Branch semantics (as implemented, not as wished)</h2>
+<p>Envelopes carry <code>branch: BranchId</code> plus <code>parent: Option&lt;Sequence&gt;</code> (session-wide ancestry, absent at root). v0 enforcement is narrow and explicit:</p>
+<ul>
+<li>The writer binds every appended event to the session it was opened</li>
+</ul>
+<p>with; cross-session events fail loudly (<code>replay_session_dir</code> rejects them rather than leaking across).</p>
+<ul>
+<li><code>AgentLoop::open</code> binds one branch for the process lifetime; every</li>
+</ul>
+<p>event it journals carries that branch with <code>parent</code> chaining onto the previous sequence (recovered high-water at open, then the last ack). Replay returns session-wide sequence order across branches — branches are labels with ancestry, not isolated logs.</p>
+<ul>
+<li>There is no branch creation, deletion, or merge API in v0, and no</li>
+</ul>
+<p>validation that a branch&#x27;s parents stay on-branch: a host may resume a session under a new branch id, in which case the new branch&#x27;s root parents onto the old branch&#x27;s tail (documented fork pattern, asserted by fixture). Anything stronger is a later item.</p>
+<h2>Gates (no network, no paid calls)</h2>
+<p>Discovery/collision/malformed-asset fixtures, restart-navigation fixtures (numbering + parentage across reopen), branch fork-pattern fixture, no-implicit-execution fixture, CLI <code>list</code>/<code>resume</code> fixtures over scripted sessions, plus the workspace-wide EVE-03 gates (<code>fmt --check</code>, <code>check --workspace</code>, <code>clippy --workspace --all-targets -- -D warnings</code>, <code>test --workspace</code>) and repeated default-parallel runs.</p></body></html>
