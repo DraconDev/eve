@@ -35,14 +35,17 @@ of `.gitignore` deliberately re-state the correct patterns *after* the
 `dracon-sync` managed block, because gitignore is last-match-wins.
 
 **The host `dracon-sync` daemon strips TRACKED files under the directory names
-in its global `exclude_dir_names` list** (`target`, `dist`, `build`, `gen`,
-…). It has done so four times here, always leaving the worktree intact, so
-local builds stay green while a clean checkout cannot compile. The durable fix
-is the tracked per-repository override at `.dracon/dracon-sync.toml`, which
-narrows `exclude_dir_names` for this repo. `dracon-sync pause` does **not**
-hold (the freeze marker is transient), and adding the repo to the global
-`exclude_repos` does not either (that list only affects discovery, not the
-strip step). After any bulk commit, or if these files look untracked, verify:
+in its global `exclude_dir_names` list.** It did so four times here, always
+leaving the worktree intact, so local builds stayed green while a clean
+checkout could not compile. The fix removed `dist`, `build`, and `target` from
+that global list (after confirming no other synced repo tracks content under
+those names); `.gitignore` in each repo still keeps real build output
+untracked. Three earlier mitigations did **not** hold and should not be retried:
+`dracon-sync pause` (the freeze marker is transient), adding the repo to global
+`exclude_repos` (discovery only, not the strip step), and a per-repo
+`exclude_dir_names` override at `.dracon/dracon-sync.toml` (not honored by this
+daemon version). After any bulk commit, or if these files look untracked,
+verify:
 
 ```sh
 git status --porcelain=v2                 # expect empty
@@ -51,7 +54,9 @@ git worktree add /tmp/cc HEAD && (cd /tmp/cc && cargo check -p eve-cli --offline
 ```
 
 If a strip event is reported (`🧹 removed N tracked excluded dir(s)`), restore
-with `git add -f dist/ vendor/**` and re-commit.
+with `git add -f dist/ vendor/**` and re-commit. The daemon policy lives at
+`~/.dracon/utilities/sync/dracon-sync.toml`; backups from this repair are
+`dracon-sync.toml.bak-eve-audit` and `dracon-sync.toml.bak-eve-audit2`.
 
 
 ## Rules that bite
