@@ -57,7 +57,6 @@ rust-toolchain.toml -filter
 rustfmt.toml -filter
 state/events/*.jsonl -filter
 # --- END DRACON MANAGED BLOCK ---
-
 # --- vendored dependency sources are byte-exact inputs ---
 # Cargo verifies every vendored file against .cargo-checksum.json, so a
 # clean/smudge filter that rewrites them (for example the host's `dracon`

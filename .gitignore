@@ -40,23 +40,24 @@ __pycache__/
 .dracon/*
 .git/
 .venv/
+/build/
 __pycache__/
 artifacts/krita/*.kra
 artifacts/krita/*.kra~
 background_results.jsonl
 booking.json
-# Scoped to the workspace root: a bare `build/` also matched vendored crate
-# build scripts such as vendor/cc/build/*.rs, which are tracked build inputs.
-/build/
+build/
 calendar.json
 chat_history.json
 decision_ledger.json
+dist/
 events.jsonl
 executive_state.json
 fleet.db
 fleet_run_latest.json
 fleet_scheduler_latest.json
 fleet_scheduler_state.json
+gen/
 global_recipes.json
 keys/master.age
 learnings.json
@@ -69,11 +70,7 @@ repo-runtime/
 repo-scanner/
 state/
 state/fleet/*.db
-# Cargo build output at any depth (templates/*/target/ and the workspace
-# target/), EXCEPT the vendored crate source directory vendor/cc/src/target/,
-# which is a tracked build input.
 target/
-!vendor/cc/src/target/
 tasks*.json
 web/games/audit-evidence/
 web/games/wip/football-forever/audit-evidence/
@@ -133,12 +130,7 @@ web/games/wip/football-forever/docs/audit/
 !rust-toolchain.toml
 !rustfmt.toml
 !state/events/*.jsonl
-# Large files (auto-added by dracon-sync)
-build/
-dist/
-gen/
 # --- END DRACON MANAGED BLOCK ---
-
 # --- corrections that MUST win over the managed block above ---
 # Gitignore is last-match-wins, and the managed block re-adds bare `build/`,
 # `dist/`, `gen/`, and `target/` patterns that also match vendored crate
