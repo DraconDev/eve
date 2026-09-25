@@ -10,7 +10,8 @@ use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
-use eve_tui::chat::{ChatView, PaletteAction, PaletteCommand, Role};
+pub(crate) use eve_tui::chat::Role;
+use eve_tui::chat::{ChatView, PaletteAction, PaletteCommand};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2664,7 +2665,8 @@ impl ChatSession {
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
-            CommandId::Chat
+            CommandId::Web
+            | CommandId::Chat
             | CommandId::Exec
             | CommandId::Usage
             | CommandId::Login

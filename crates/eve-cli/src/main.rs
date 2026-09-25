@@ -69,7 +69,10 @@ fn main() {
         CommandId::Web => {
             let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
             let rest: Vec<String> = args.collect();
-            let port = parse_web_port(&rest)?;
+            let port = parse_web_port(&rest).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            });
             let live = discover_live().unwrap_or_else(|error| {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -77,7 +80,7 @@ fn main() {
             web::run(Path::new(&dir), live, port);
         }
         CommandId::Chat => {
-            let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
+            let _ = args.next();
             if args.next().is_some() {
                 usage();
             }

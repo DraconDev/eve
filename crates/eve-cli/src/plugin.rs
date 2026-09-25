@@ -533,14 +533,7 @@ fn package_inner(inputs: PackageInputs<'_>) -> Result<PackageReport, String> {
     let triple = target_triple
         .map(str::to_string)
         .unwrap_or_else(detect_target_triple);
-    if triple.is_empty()
-        || triple == "."
-        || triple == ".."
-        || triple.len() > 64
-        || !triple
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
+    if !valid_target_component(&triple) {
         return Err("target triple must be a safe ASCII component".to_string());
     }
     let bundle_name = format!("{}-{}-{}.tar.gz", spec.name, spec.version, triple);

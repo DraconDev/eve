@@ -4,18 +4,16 @@
 //! `ChatSession` and translates its plain view/journal state into the
 //! transport-neutral `eve-web` service contract.
 
-use crate::session::{ChatSession, LiveProvider, SandboxLevel};
+use crate::session::{ChatSession, LiveProvider};
 use eve_web::{
     CommandReceipt, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
     SessionState, SessionSummary, ToolState, TranscriptLine,
 };
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 pub struct CliWebService {
     session: Mutex<ChatSession>,
-    root: std::path::PathBuf,
-    live: Option<LiveProvider>,
 }
 
 impl CliWebService {
@@ -24,16 +22,7 @@ impl CliWebService {
             .map_err(|error| ServiceError::new("session-open-failed", error))?;
         Ok(Self {
             session: Mutex::new(session),
-            root: root.to_path_buf(),
-            live,
         })
-    }
-
-    pub fn set_sandbox(&self, level: SandboxLevel) {
-        self.session
-            .lock()
-            .expect("web session lock")
-            .set_sandbox(level);
     }
 
     fn state_locked(session: &ChatSession) -> SessionState {
@@ -195,17 +184,17 @@ impl SessionService for CliWebService {
 
 pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {
     let service = match CliWebService::open(root, live) {
-        Ok(service) => Arc::new(service),
+        Ok(service) => service,
         Err(error) => {
             eprintln!("web session failed: {error}");
             std::process::exit(1);
         }
     };
-    let workbench = eve_web::Workbench::from_arc(service);
-    match workbench.bind_and_serve(port) {
-        Ok((port, handle)) => {
+    let workbench = eve_web::Workbench::new(service);
+    match workbench.bind(port) {
+        Ok((port, listener)) => {
             println!("Eve web workbench: http://127.0.0.1:{port}/");
-            let _ = handle.join();
+            workbench.serve(listener);
         }
         Err(error) => {
             eprintln!("web workbench failed: {error}");
