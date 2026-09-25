@@ -5,6 +5,7 @@ mod oauth;
 mod plugin;
 mod session;
 mod turn;
+mod web;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
 use std::path::Path;
@@ -43,7 +44,8 @@ fn usage() -> ! {
     eprintln!("       eve run --headless <session-root> [session-id]");
     eprintln!("       eve list <session-segments-dir>");
     eprintln!("       eve resume --headless <session-root> <session-id>");
-    eprintln!("With no subcommand, eve opens the interactive TUI.");
+    eprintln!("       eve web [session-root] [--port <port>]");
+    eprintln!("With no subcommand, eve starts the local web workbench.");
     std::process::exit(2);
 }
 
@@ -64,12 +66,23 @@ fn main() {
     match invocation.id {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
         CommandId::Help => print!("{}", registry.help()),
+        CommandId::Web => {
+            let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
+            let rest: Vec<String> = args.collect();
+            let port = parse_web_port(&rest)?;
+            let live = discover_live().unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(1);
+            });
+            web::run(Path::new(&dir), live, port);
+        }
         CommandId::Chat => {
             let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
             if args.next().is_some() {
                 usage();
             }
-            run_chat(Path::new(&dir));
+            eprintln!("eve chat is retired; use `eve web` for the interactive workbench or `eve exec` for one-shot CLI turns");
+            std::process::exit(2);
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -229,6 +242,29 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn parse_web_port(args: &[String]) -> Result<u16, String> {
+    let mut port = 4317_u16;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--port" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--port requires a value".to_string())?;
+                port = value
+                    .parse::<u16>()
+                    .map_err(|_| "--port must be a valid TCP port".to_string())?;
+                if port == 0 {
+                    return Err("--port must be between 1 and 65535".to_string());
+                }
+                index += 2;
+            }
+            other => return Err(format!("unknown web option {other:?}")),
+        }
+    }
+    Ok(port)
 }
 
 /// Local, offline skill management. Installation validates a skill, writes

@@ -66,6 +66,7 @@ impl CommandSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
     Chat,
+    Web,
     Exec,
     Usage,
     Login,
@@ -99,6 +100,7 @@ impl CommandId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chat => "chat",
+            Self::Web => "web",
             Self::Exec => "exec",
             Self::Usage => "usage",
             Self::Login => "login",
@@ -358,7 +360,7 @@ impl CommandRegistry {
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
-                id: CommandId::Chat,
+                id: CommandId::Web,
                 args: Vec::new(),
                 raw_tail: None,
                 source: InvocationSource::Argv,
@@ -505,9 +507,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Chat,
             &[],
             CommandCategory::Session,
-            CommandSurface::Both,
-            "open the interactive coding session",
+            CommandSurface::Argv,
+            "retired TUI compatibility command",
             "eve chat [session-root]",
+        ),
+        spec(
+            CommandId::Web,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "serve the local web workbench",
+            "eve web [session-root] [--port <port>]",
         ),
         spec(
             CommandId::Exec,
@@ -742,6 +752,11 @@ fn spec(
     // its trust/effect classification.
     let (argument_hint, trust, destructive) = match id {
         CommandId::Chat | CommandId::Exec => ("[session-root]", CommandTrust::Builtin, false),
+        CommandId::Web => (
+            "[session-root] [--port <port>]",
+            CommandTrust::Builtin,
+            false,
+        ),
         CommandId::Usage | CommandId::List => ("[session-root]", CommandTrust::Builtin, false),
         CommandId::Login => ("<provider> [base-url]", CommandTrust::Builtin, false),
         CommandId::Auth => ("check [provider]", CommandTrust::Builtin, false),

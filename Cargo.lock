@@ -461,6 +461,7 @@ dependencies = [
  "eve-skills",
  "eve-supervise",
  "eve-tui",
+ "eve-web",
  "ratatui",
 ]
 
@@ -737,6 +738,10 @@ dependencies = [
  "ratatui",
  "unicode-width 0.2.0",
 ]
+
+[[package]]
+name = "eve-web"
+version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"

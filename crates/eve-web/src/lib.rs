@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 
 pub const FRONTEND_NAME: &str = "eve-web";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -21,7 +20,7 @@ const LOOPBACK: &str = "127.0.0.1";
 /// Methods are synchronous so the first web slice can sit in front of
 /// the existing `AgentLoop` without introducing a second runtime. A
 /// later daemon may serialize calls onto its session worker.
-pub trait SessionService: Send + Sync {
+pub trait SessionService {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError>;
     fn replay(&self, session: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError>;
     fn state(&self, session: &str) -> Result<SessionState, ServiceError>;
@@ -114,37 +113,32 @@ pub struct CommandReceipt {
 
 /// A localhost HTTP server. Binding is restricted to the IPv4 loopback
 /// address; callers cannot accidentally expose the workbench on LAN.
+#[derive(Debug)]
 pub struct Workbench<S: SessionService> {
-    service: Arc<S>,
+    service: S,
 }
 
 impl<S: SessionService> Workbench<S> {
     pub fn new(service: S) -> Self {
-        Self {
-            service: Arc::new(service),
-        }
-    }
-
-    pub fn from_arc(service: Arc<S>) -> Self {
         Self { service }
     }
 
-    /// Bind and serve until the process is stopped. The listener is
-    /// created before the loop so callers receive the actual port.
-    pub fn bind_and_serve(self, port: u16) -> io::Result<(u16, std::thread::JoinHandle<()>)> {
+    /// Bind a loopback listener without starting a worker thread. The
+    /// caller receives the actual port and can report it before the
+    /// blocking `serve` call.
+    pub fn bind(&self, port: u16) -> io::Result<(u16, TcpListener)> {
         let listener = TcpListener::bind((LOOPBACK, port))?;
         let local = listener.local_addr()?.port();
-        let handle = std::thread::spawn(move || self.serve(listener));
-        Ok((local, handle))
+        Ok((local, listener))
     }
 
-    fn serve(self, listener: TcpListener) {
+    /// Serve requests in the calling thread. The first web slice keeps
+    /// one owner for the durable session; a future daemon worker can
+    /// replace this loop without changing the HTTP contract.
+    pub fn serve(self, listener: TcpListener) {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            let service = Arc::clone(&self.service);
-            std::thread::spawn(move || {
-                let _ = handle_connection(stream, service.as_ref());
-            });
+            let _ = handle_connection(stream, &self.service);
         }
     }
 }
@@ -153,7 +147,6 @@ impl<S: SessionService> Workbench<S> {
 struct Request {
     method: String,
     path: String,
-    headers: BTreeMap<String, String>,
     body: String,
 }
 
@@ -240,7 +233,6 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     Ok(Request {
         method,
         path,
-        headers,
         body: String::from_utf8(body).map_err(|_| "body is not UTF-8")?,
     })
 }
@@ -261,7 +253,7 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
             let Some(session) = query_value(query, "session") else {
                 return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
             };
-            match service.state(session) {
+            match service.state(&session) {
                 Ok(state) => Response::json(200, json_state(&state)),
                 Err(error) => error_response(error),
             }
@@ -271,7 +263,7 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
                 return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
             };
             let after = query_value(query, "after").and_then(|value| value.parse().ok());
-            match service.replay(session, after) {
+            match service.replay(&session, after) {
                 Ok(page) => Response::json(200, json_replay(&page)),
                 Err(error) => error_response(error),
             }
@@ -282,7 +274,7 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
             let Some(session) = query_value(query, "session") else {
                 return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
             };
-            match service.cancel(session) {
+            match service.cancel(&session) {
                 Ok(receipt) => Response::json(202, json_receipt(&receipt)),
                 Err(error) => error_response(error),
             }
@@ -300,12 +292,12 @@ fn submit_request<S: SessionService>(request: &Request, service: &S, approval: b
         let Some(decision) = form_value(&request.body, "decision") else {
             return Response::json(400, "{\"error\":\"missing decision\"}\n".to_string());
         };
-        service.answer(session, &decision)
+        service.answer(&session, &decision)
     } else {
         let Some(text) = form_value(&request.body, "text") else {
             return Response::json(400, "{\"error\":\"missing text\"}\n".to_string());
         };
-        service.submit(session, &text)
+        service.submit(&session, &text)
     };
     match result {
         Ok(receipt) => Response::json(202, json_receipt(&receipt)),
@@ -313,7 +305,7 @@ fn submit_request<S: SessionService>(request: &Request, service: &S, approval: b
     }
 }
 
-fn query_value(query: &str, key: &str) -> Option<&str> {
+fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
         (name == key).then(|| percent_decode(value))
@@ -584,7 +576,10 @@ mod tests {
 
     #[test]
     fn query_and_form_values_are_bounded_and_decoded() {
-        assert_eq!(query_value("session=chat&after=3", "session"), Some("chat"));
+        assert_eq!(
+            query_value("session=chat&after=3", "session").as_deref(),
+            Some("chat")
+        );
         assert_eq!(
             form_value("text=hello+world%21", "text").as_deref(),
             Some("hello world!")
@@ -598,7 +593,6 @@ mod tests {
         let request = Request {
             method: "GET".into(),
             path: "/api/v1/health".into(),
-            headers: BTreeMap::new(),
             body: String::new(),
         };
         let response = route(&request, &fake);
@@ -607,7 +601,6 @@ mod tests {
         let request = Request {
             method: "GET".into(),
             path: "/api/v1/session?session=chat".into(),
-            headers: BTreeMap::new(),
             body: String::new(),
         };
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
@@ -619,7 +612,6 @@ mod tests {
         let request = Request {
             method: "POST".into(),
             path: "/api/v1/prompt".into(),
-            headers: BTreeMap::new(),
             body: "session=chat&text=inspect".into(),
         };
         let response = route(&request, &fake);

@@ -20,9 +20,8 @@ pub struct CliWebService {
 
 impl CliWebService {
     pub fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, ServiceError> {
-        let session = ChatSession::open(root, live.clone()).map_err(|error| {
-            ServiceError::new("session-open-failed", error)
-        })?;
+        let session = ChatSession::open(root, live.clone())
+            .map_err(|error| ServiceError::new("session-open-failed", error))?;
         Ok(Self {
             session: Mutex::new(session),
             root: root.to_path_buf(),
@@ -31,7 +30,10 @@ impl CliWebService {
     }
 
     pub fn set_sandbox(&self, level: SandboxLevel) {
-        self.session.lock().expect("web session lock").set_sandbox(level);
+        self.session
+            .lock()
+            .expect("web session lock")
+            .set_sandbox(level);
     }
 
     fn state_locked(session: &ChatSession) -> SessionState {
@@ -94,9 +96,10 @@ impl CliWebService {
 
 impl SessionService for CliWebService {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
-        let session = self.session.lock().map_err(|_| {
-            ServiceError::new("session-lock-failed", "web session lock poisoned")
-        })?;
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
         let state = Self::state_locked(&session);
         Ok(vec![SessionSummary {
             id: state.id,
@@ -169,7 +172,10 @@ impl SessionService for CliWebService {
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
         let accepted = matches!(decision, "allow" | "deny" | "cancel");
         if !accepted {
-            return Err(ServiceError::new("invalid-request", "decision must be allow, deny, or cancel"));
+            return Err(ServiceError::new(
+                "invalid-request",
+                "decision must be allow, deny, or cancel",
+            ));
         }
         session.answer_web(decision);
         Ok(Self::receipt(&session, "answered"))

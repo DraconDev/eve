@@ -498,6 +498,13 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.next_turn
     }
 
+    /// Highest durable journal sequence currently owned by this loop.
+    /// Frontends use this as a projection watermark; it never implies
+    /// that an unflushed relaxed frame is durable.
+    pub fn high_water(&self) -> Option<Sequence> {
+        self.writer.high_water()
+    }
+
     /// Session approval/denial log. Read-only view over the gate's
     /// audit trail in decision order, so integration gates can
     /// assert denials were logged without touching dispatch.

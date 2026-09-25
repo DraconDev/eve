@@ -1001,6 +1001,38 @@ impl ChatSession {
             .map(|live| (live.name.as_str(), live.model.as_str()))
     }
 
+    pub(crate) fn high_water(&self) -> Option<u64> {
+        self.agent_loop.high_water().map(|sequence| sequence.get())
+    }
+
+    pub(crate) fn submit_web(&mut self, text: &str) {
+        let mut draw = |_: &ChatView| {};
+        if text.starts_with('/') {
+            self.run_slash(text);
+        } else {
+            self.submit(text, &mut draw);
+        }
+    }
+
+    pub(crate) fn answer_web(&mut self, decision: &str) {
+        let key = match decision {
+            "allow" => KeyCode::Char('y'),
+            "deny" => KeyCode::Char('n'),
+            _ => KeyCode::Esc,
+        };
+        let mut draw = |_: &ChatView| {};
+        self.handle_key(KeyEvent::new(key, KeyModifiers::empty()), &mut draw);
+    }
+
+    pub(crate) fn cancel_web(&mut self) {
+        self.agent_loop.cancel();
+        if self.pending_tool.take().is_some() {
+            self.view.clear_permission();
+            self.view
+                .push_system("call cancelled: nothing ran, nothing journaled");
+        }
+    }
+
     fn update_status(&mut self, phase: &str, status: &str) {
         let (provider, model) = self
             .live
