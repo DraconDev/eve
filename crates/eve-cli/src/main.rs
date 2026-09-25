@@ -30,7 +30,6 @@ fn usage() -> ! {
     eprintln!("       eve plugin dev [dir] [--watch]");
     eprintln!("       eve plugin trace <binary> <frames-file> [--timeout <secs>]");
     eprintln!("       eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]");
-    eprintln!("       eve plugin add <source> --name <n> [plugins-dir] [--replace]");
     eprintln!("       eve plugin add <local-path> --name <n> [plugins-dir] [--replace]");
     eprintln!("       eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]");
     eprintln!("       eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]");
@@ -38,6 +37,7 @@ fn usage() -> ! {
     eprintln!("       eve plugin status <name> [plugins-dir]");
     eprintln!("       eve plugin update <name> <local-path> [plugins-dir]");
     eprintln!("       eve plugin remove <name> [plugins-dir]");
+    eprintln!("       eve plugin approve-build <name> [plugins-dir]");
     eprintln!("       eve plugin enable|disable <name> [plugins-dir]");
     eprintln!("       eve plugin loadout");
     eprintln!("       eve replay <session-segments-dir> <session-id>");
@@ -542,6 +542,7 @@ enum StoreAction {
     Remove,
     Enable,
     Disable,
+    ApproveBuild,
 }
 
 fn user_plugin_settings() -> Result<(std::path::PathBuf, Vec<String>), String> {
@@ -745,7 +746,10 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             }
             (Some(source), Some(target))
         }
-        StoreAction::Remove | StoreAction::Enable | StoreAction::Disable => {
+        StoreAction::Remove
+        | StoreAction::Enable
+        | StoreAction::Disable
+        | StoreAction::ApproveBuild => {
             let Some(target) = positional.next() else {
                 usage();
             };
@@ -904,6 +908,22 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
                 }
                 Err(error) => {
                     eprintln!("plugin disable failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        StoreAction::ApproveBuild => {
+            let target = target_name.unwrap_or_default();
+            match installer.approve_build(&target) {
+                Ok(output) => {
+                    if !output.is_empty() {
+                        print!("{}", String::from_utf8_lossy(&output));
+                    }
+                    println!("approved build for plugin {target}");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("plugin approve-build failed: {error}");
                     std::process::exit(1);
                 }
             }
@@ -1320,6 +1340,7 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
         "remove" => run_plugin_store(args, StoreAction::Remove),
         "enable" => run_plugin_store(args, StoreAction::Enable),
         "disable" => run_plugin_store(args, StoreAction::Disable),
+        "approve-build" => run_plugin_store(args, StoreAction::ApproveBuild),
         _ => usage(),
     }
 }
