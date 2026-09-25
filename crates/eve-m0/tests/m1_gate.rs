@@ -39,15 +39,9 @@ use eve_supervise::{SuperviseConfig, Supervisor};
 /// running any test). Absolute by construction: `current_exe` is
 /// absolute, so the supervisor's absolute-path rule holds.
 fn sibling_bin(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().expect("test executable path");
-    let bin = exe
-        .parent()
-        .expect("deps dir")
-        .parent()
-        .expect("profile dir")
-        .join(name);
-    assert!(bin.is_file(), "sibling binary built: {}", bin.display());
-    bin
+    // Shared resolver: builds the workspace bins once if the test package was
+    // built alone, instead of asserting on whatever happened to be compiled.
+    eve_test_support::binaries::sibling_bin(name)
 }
 
 fn pid(name: &str) -> PluginId {

@@ -24,6 +24,7 @@ eve-install = { path = "../eve-install" }
 eve-config = { path = "../eve-config" }
 eve-provider = { path = "../eve-provider" }
 eve-mcp = { path = "../eve-mcp" }
+eve-test-support = { path = "../eve-test-support" }
 sha2 = "0.10"
 
 [lints]

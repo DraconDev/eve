@@ -552,6 +552,7 @@ dependencies = [
  "eve-provider",
  "eve-provider-host",
  "eve-supervise",
+ "eve-test-support",
  "eve-web",
  "sha2",
 ]
