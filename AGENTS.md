@@ -16,6 +16,38 @@ Rust 1.97.1 pinned, MSRV floor 1.95. Locked + offline builds only.
 Production code uses `.expect("reason")`, never `.unwrap()`
 (tests only). Every crate carries `[lints] workspace = true`.
 
+## Tracked build inputs (do not let a tool "clean" these)
+
+`dist/` and `vendor/` hold **build inputs**, not build output, and a clean
+checkout cannot compile without them:
+
+- `crates/eve-cli` embeds `dist/loadout/default.json` via `include_str!`.
+- `crates/eve-m0/tests/loadout_gate.rs` reads both `dist/loadout/` files.
+- `dist/*.sh` are the release, smoke, soak, and site scripts.
+- `vendor/**` is the vendored crate tree; cargo verifies every file against
+  `.cargo-checksum.json`, and `vendor/cc/src/target/`, `vendor/*/build/`, and
+  `vendor/syn*/src/gen/` are real crate sources.
+
+Bare ignore patterns (`dist/`, `build/`, `gen/`, `target/`) match at any depth
+and will exclude them. Git also cannot re-include a file whose parent directory
+is excluded, so a negation under a bare `dist/` is inert. The rules at the end
+of `.gitignore` deliberately re-state the correct patterns *after* the
+`dracon-sync` managed block, because gitignore is last-match-wins.
+
+**The host `dracon-sync` daemon has twice committed a "cleanup" that deleted
+these files from the index** while leaving the worktree intact, which makes
+local builds pass and a clean checkout fail. After any bulk commit, verify:
+
+```sh
+git status --porcelain=v2                 # expect empty
+git ls-files --error-unmatch dist/loadout/default.json vendor/cc/src/target/llvm.rs
+git worktree add /tmp/cc HEAD && (cd /tmp/cc && cargo check -p eve-cli --offline)
+```
+
+If the daemon is running, pause it with `dracon-sync pause` and keep
+`.pi-glla/.pause-auto-commit` in place while working here.
+
+
 ## Rules that bite
 
 - Contracts first: protocol v0 ABI is frozen; new behavior ships
