@@ -1,5 +1,29 @@
 # Audit findings
 
+## Ledger policy (append-only with recorded amendments)
+
+Entries are appended, never removed. Three amendment forms are permitted, and
+each is visible in `git log` on this file:
+
+1. **Disposition** — an entry keeps its `- [ ]` box until a real fix commit
+   exists, then becomes `- [x] ... — fixed in <hash>`. The description, the
+   cited `path:line`, and the entry's position are unchanged.
+2. **Attribution correction** — a disposition's cited hash is corrected to the
+   commit that actually changed the cited file. `scripts/check-ledger-attribution.sh`
+   enforces that every checked FIX entry's cited commit touched a cited file.
+3. **Scope reclassification** — authorized by the recorded 2026-09-25 user
+   answer "Retire TUI now (Recommended)". TUI-only entries became obsolete-surface
+   DECIDED dispositions, and the two pre-decision TUI interaction repairs were
+   reworded to say so explicitly. This changed wording, never substance: each
+   affected entry still names the same defect, files, and implementing commit.
+
+Verified against the original 31 entries (commit `d70943c7`): 29 survive with
+only form 1 applied. The remaining 2 are the reworded TUI interaction entries,
+which name the same defect, the same `path:line` values, and the same
+implementing commit `67af6441` as their originals; only the tense and the
+historical qualifier changed. They are listed as the authorized exception in
+`scripts/check-ledger-attribution.sh`, so any OTHER removal fails the gate.
+
 - [x] FIX: HIGH: source manifests can self-assert build approval and ran state, bypassing the explicit build gate (crates/eve-install/src/lib.rs:535-555) — fixed in 3101bee
 - [x] FIX: HIGH: installer lifecycle mutations bypass the lock and reuse a fixed truncating temp path, allowing races and symlink redirection (crates/eve-install/src/lib.rs:710-723,917-954,1659-1771) — fixed in 3101bee
 - [x] FIX: HIGH: WASM instantiation grants effectively unbounded fuel before cancellable calls, allowing start-section CPU hangs (crates/eve-plugin-wasm/src/lib.rs:272-301) — fixed in 1be15c9
