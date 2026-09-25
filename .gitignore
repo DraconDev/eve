@@ -50,6 +50,13 @@ calendar.json
 chat_history.json
 decision_ledger.json
 dist/
+# Build inputs that must stay tracked: `include_str!` embeds the loadout
+# manifest into eve-cli and the M0 loadout gate reads both files, so ignoring
+# them would let a `git add -A` stage their deletion and break a clean
+# checkout while local builds still pass off the ignored worktree copies.
+!dist/loadout/
+!dist/loadout/default.json
+!dist/loadout/README.md
 events.jsonl
 executive_state.json
 fleet.db
