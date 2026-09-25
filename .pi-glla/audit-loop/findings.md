@@ -42,9 +42,9 @@
 - [ ] FIX: LOW: generated command help omits implemented plugin package, update, and remove actions (crates/eve-cli/src/command_registry.rs:569-580,crates/eve-cli/src/main.rs:24-41)
 - [ ] FIX: HIGH: terminal setup and later process-exit paths can strand raw or alternate-screen state because teardown is not guaranteed (crates/eve-tui/src/term.rs:30-72,crates/eve-cli/src/main.rs:1708-1796)
 - [ ] FIX: HIGH: untrusted model, plugin, and custom-event bytes reach terminal rendering without control-character sanitization (crates/eve-tui/src/chat.rs:151-169,1063-1147)
-- [ ] FIX: MEDIUM: synchronous provider streaming monopolizes the only terminal event reader, delaying cancellation and input (crates/eve-cli/src/main.rs:1774-1796,crates/eve-cli/src/session.rs:1976-2018)
-- [ ] FIX: MEDIUM: Ctrl-C is swallowed while the command palette owns the keyboard (crates/eve-cli/src/session.rs:1855-1874,crates/eve-tui/src/chat.rs:573-588)
-- [ ] FIX: MEDIUM: palette selection can move below the clipped viewport and dispatch an unseen command (crates/eve-tui/src/chat.rs:1295-1310,1365-1423)
+- [x] FIX: MEDIUM: synchronous provider streaming monopolizes the only terminal event reader, delaying cancellation and input (crates/eve-cli/src/main.rs:1774-1796,crates/eve-cli/src/session.rs:1976-2018) — fixed in 1cc7ba7
+- [x] FIX: MEDIUM: Ctrl-C is swallowed while the command palette owns the keyboard (crates/eve-cli/src/session.rs:1855-1874,crates/eve-tui/src/chat.rs:573-588) — fixed in 1cc7ba7
+- [x] FIX: MEDIUM: palette selection can move below the clipped viewport and dispatch an unseen command (crates/eve-tui/src/chat.rs:1295-1310,1365-1423) — fixed in 1cc7ba7
 - [ ] FIX: MEDIUM: public call-settled projection always reports done and discards failed outcome evidence (crates/eve-tui/src/chat.rs:1063-1081,crates/eve-frontend/src/headless.rs:27-44)
 - [ ] FIX: MEDIUM: frontend catch-up drops recovery-gap notices instead of projecting them (crates/eve-frontend/src/lib.rs:341-364,crates/eve-frontend/src/headless.rs:91-97)
 - [ ] FIX: MEDIUM: resumed replay repeats recovery notices on every page because synthesized sequence zero ignores the page cursor (crates/eve-frontend/src/lib.rs:290-336)
