@@ -199,7 +199,7 @@ fn orphaned_updates_refused_and_state_kept() {
         eve_frontend::contrib::UiError::QuotaExceeded { .. }
     ));
     let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
-        panic!("TUI renders rows");
+        panic!("RPC projection renders rows");
     };
     assert_eq!(rows[0].body, b"old");
 }
@@ -241,7 +241,7 @@ fn mistyped_updates_refused() {
         .update(&id, "panel", UiUpdate::SetBody(b"nb".to_vec()))
         .expect("body applies");
     let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
-        panic!("TUI renders rows");
+        panic!("RPC projection renders rows");
     };
     assert_eq!(rows[0].title, "new");
     assert_eq!(rows[1].title, "new");
@@ -280,7 +280,7 @@ fn cross_plugin_names_never_collide() {
         .register(plugin("bbb"), "status", UiKind::StatusItem, spec("B", "2"))
         .expect("bbb commits");
     let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
-        panic!("TUI renders rows");
+        panic!("RPC projection renders rows");
     };
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].owner, plugin("aaa"));
@@ -289,7 +289,7 @@ fn cross_plugin_names_never_collide() {
     let notices = registry.unregister_plugin(&plugin("aaa"));
     assert_eq!(notices.len(), 1);
     let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
-        panic!("TUI renders rows");
+        panic!("RPC projection renders rows");
     };
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].owner, plugin("bbb"));
@@ -315,11 +315,11 @@ fn mode_behavior() {
             spec("Approve?", "yes/no"),
         )
         .expect("commits");
-    // TUI: rows in commit order with owner, kind tags, schema version.
-    let tui = registry.render(FrontendKind::Rpc);
-    assert_eq!(tui.version(), UI_SCHEMA_VERSION);
-    let ModeView::Rows(rows) = tui else {
-        panic!("TUI renders rows");
+    // RPC/web projection: rows in commit order with owner, kind tags, schema version.
+    let projection = registry.render(FrontendKind::Rpc);
+    assert_eq!(projection.version(), UI_SCHEMA_VERSION);
+    let ModeView::Rows(rows) = projection else {
+        panic!("RPC projection renders rows");
     };
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].kind, "panel");
