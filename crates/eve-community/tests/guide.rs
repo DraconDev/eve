@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_community::validate_catalog;
 use eve_conformance::{RunnerConfig, PROVIDER_MISSING_NOW_MS};
+use eve_core::ids::MAX_ID_LEN;
 use eve_install::{BUILD_TIMEOUT, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_PATH_BYTES};
 use eve_plugin_api::{
     encode_frame, Frame, FrameKind, HostHandshake, Payload, RpcError, MAX_CALL_OUTPUT_BYTES,
@@ -131,6 +132,7 @@ fn guide_states_exact_limits_and_codes() {
             "| {} | provider `{}` (fixture convention) | Poll without its clock field; resend correctly. |",
             PROVIDER_MISSING_NOW_MS.0, PROVIDER_MISSING_NOW_MS.1
         ),
+        format!("at most {MAX_ID_LEN} bytes"),
         format!("Protocol string: `\"{PROTOCOL_VERSION}\"`"),
         format!(
             "shutdown_grace` ({} ms in the conformance\nrunner)",

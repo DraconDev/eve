@@ -4,7 +4,8 @@ How to write, install, debug, and report on Eve subprocess plugins —
 using only implemented contracts. The numeric limits, error taxonomy,
 wire frames, and local plugin command family below are asserted by the
 `eve-community` doc-accuracy gate; if those production contracts
-change, the gate fails until this guide follows.
+change, the gate fails until this guide follows. The conformance count
+and illustrative payload-size prose are examples, not contract limits.
 
 > **No certification.** A passing conformance run means the binary
 > honours the wire on the exercised checks. It is not a security
