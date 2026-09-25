@@ -4750,6 +4750,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unknown_stored_approval_rule_fails_closed() {
+        let dir = scratch();
+        let state = eve_core::session_state::SessionState {
+            approval_default: "allow-ish".to_string(),
+            ..Default::default()
+        };
+        eve_core::session_state::save(&dir, &state).expect("state saves");
+        let reopened = session(&dir, None);
+        assert_eq!(reopened.agent_loop.approval_rule(SHELL_TOOL), PolicyRule::Deny);
+        assert!(system_lines(&reopened)
+            .iter()
+            .any(|line| line.contains("unknown; using deny")));
+    }
+
     /// `/restore` drops the future's grants durably: reopening after
     /// a restore re-prompts, never resurrecting the dropped grant.
     #[test]
