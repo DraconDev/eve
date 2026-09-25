@@ -195,6 +195,46 @@ impl SessionService for CliWebService {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn root() -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("eve-web-restore-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("web test root");
+        path
+    }
+
+    #[test]
+    fn replay_uses_the_post_fallback_session_root() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        {
+            let mut session = service.session.lock().expect("session lock");
+            session.submit_web("before restore");
+            session.submit_web("/checkpoint safe");
+            session.force_restore_open_failures(2);
+            session.submit_web("/restore safe");
+        }
+        let page = service
+            .replay("chat", None)
+            .expect("fallback journal replays");
+        assert!(
+            page.events
+                .iter()
+                .any(|event| event.payload.contains("before restore")),
+            "web replay must follow the live fallback root"
+        );
+    }
+}
+
 pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {
     let service = match CliWebService::open(root, live) {
         Ok(service) => service,

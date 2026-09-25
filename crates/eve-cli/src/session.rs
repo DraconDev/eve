@@ -1008,6 +1008,11 @@ impl ChatSession {
         &self.root
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_restore_open_failures(&mut self, count: usize) {
+        self.restore_open_failures = count;
+    }
+
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
     }
