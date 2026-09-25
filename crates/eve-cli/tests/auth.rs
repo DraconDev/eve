@@ -17,6 +17,53 @@ use std::time::Duration;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static ENV_SERIAL: Mutex<()> = Mutex::new(());
 
+/// Acquires the env-var serialization lock.
+///
+/// A panic while holding this lock poisons it, and `expect` would then turn
+/// one real failure into every later test failing with `PoisonError`, hiding
+/// the actual defect. Recover the guard so a single failure reports once.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    ENV_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `eve exec` preflights the coding loadout, which resolves each member
+/// binary beside the `eve` executable. `cargo test -p eve-cli` builds only
+/// this package's targets, so those sibling binaries are not guaranteed to
+/// exist; the workspace gate builds them. Skip with an explicit reason rather
+/// than failing on a missing build artifact.
+macro_rules! require_loadout_binaries {
+    () => {
+        let dir = match eve().parent() {
+            Some(dir) => dir.to_path_buf(),
+            None => return,
+        };
+        // `resolve_loadout_binary` probes the exe dir and then its parent,
+        // so a binary is available if either location holds it.
+        let parent = dir.parent().map(|up| up.to_path_buf());
+        let available = |binary: &str| {
+            dir.join(binary).is_file()
+                || parent
+                    .as_ref()
+                    .is_some_and(|up| up.join(binary).is_file())
+        };
+        let missing: Vec<&str> = ["eve-fs", "eve-bash", "eve-git"]
+            .into_iter()
+            .filter(|binary| !available(binary))
+            .collect();
+        if !missing.is_empty() {
+            eprintln!(
+                "skipping: loadout member binaries {:?} are not built beside {}; \
+                 run the workspace gate or build eve-cli with its loadout members",
+                missing,
+                dir.display()
+            );
+            return;
+        }
+    };
+}
+
 fn eve() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_eve"))
 }
@@ -98,7 +145,7 @@ fn mode(path: &PathBuf) -> u32 {
 
 #[test]
 fn login_models_logout_cycle() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
@@ -135,7 +182,7 @@ fn login_models_logout_cycle() {
 
 #[test]
 fn login_refuses_empty_key_and_unknown_logout_fails() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
@@ -189,7 +236,7 @@ fn serve_models_shaped(
 
 #[test]
 fn models_uses_provider_wire_shape() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
@@ -276,7 +323,7 @@ fn dead_base() -> String {
 
 #[test]
 fn auth_check_reports_ok_and_fail_per_provider() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
@@ -337,7 +384,7 @@ fn auth_check_reports_ok_and_fail_per_provider() {
 
 #[test]
 fn registry_models_keyless_with_stale_fallback() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let var = "EVE_PROVIDER_REGCAT_CATALOG_URL";
     let previous = std::env::var_os(var);
     let dir = scratch();
@@ -377,7 +424,8 @@ fn registry_models_keyless_with_stale_fallback() {
 /// a live `exec` turn end to end — no Eve-side gateway logic.
 #[test]
 fn gateway_namespaced_models_drive_exec() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    require_loadout_binaries!();
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
@@ -482,7 +530,7 @@ fn gateway_namespaced_models_drive_exec() {
 /// public), and an unknown provider fails loud with a count.
 #[test]
 fn models_dev_registry_filters_by_provider() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let var = "EVE_PROVIDER_DEVPROV_CATALOG_URL";
     let previous = std::env::var_os(var);
     let dir = scratch();
@@ -534,7 +582,7 @@ fn now_secs() -> u64 {
 /// forces the pull, and an ancient stamp pulls again.
 #[test]
 fn registry_ttl_skips_fetch_until_refresh() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    let _guard = serial();
     let var = "EVE_PROVIDER_TTLPROV_CATALOG_URL";
     let previous = std::env::var_os(var);
     let dir = scratch();
@@ -596,7 +644,8 @@ fn registry_ttl_skips_fetch_until_refresh() {
 /// nothing static), and `eve usage` shows the overlay number.
 #[test]
 fn registry_pricing_overlay_bills_live_turn() {
-    let _guard = ENV_SERIAL.lock().expect("serial");
+    require_loadout_binaries!();
+    let _guard = serial();
     let dir = scratch();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let creds = dir.join("credentials.env");
