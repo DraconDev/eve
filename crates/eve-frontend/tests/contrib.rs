@@ -198,7 +198,7 @@ fn orphaned_updates_refused_and_state_kept() {
         err,
         eve_frontend::contrib::UiError::QuotaExceeded { .. }
     ));
-    let ModeView::Rows(rows) = registry.render(FrontendKind::Tui) else {
+    let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
         panic!("TUI renders rows");
     };
     assert_eq!(rows[0].body, b"old");
@@ -240,7 +240,7 @@ fn mistyped_updates_refused() {
     registry
         .update(&id, "panel", UiUpdate::SetBody(b"nb".to_vec()))
         .expect("body applies");
-    let ModeView::Rows(rows) = registry.render(FrontendKind::Tui) else {
+    let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
         panic!("TUI renders rows");
     };
     assert_eq!(rows[0].title, "new");
@@ -279,7 +279,7 @@ fn cross_plugin_names_never_collide() {
     registry
         .register(plugin("bbb"), "status", UiKind::StatusItem, spec("B", "2"))
         .expect("bbb commits");
-    let ModeView::Rows(rows) = registry.render(FrontendKind::Tui) else {
+    let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
         panic!("TUI renders rows");
     };
     assert_eq!(rows.len(), 2);
@@ -288,7 +288,7 @@ fn cross_plugin_names_never_collide() {
     // Unregistering one owner leaves the other intact.
     let notices = registry.unregister_plugin(&plugin("aaa"));
     assert_eq!(notices.len(), 1);
-    let ModeView::Rows(rows) = registry.render(FrontendKind::Tui) else {
+    let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
         panic!("TUI renders rows");
     };
     assert_eq!(rows.len(), 1);
@@ -316,7 +316,7 @@ fn mode_behavior() {
         )
         .expect("commits");
     // TUI: rows in commit order with owner, kind tags, schema version.
-    let tui = registry.render(FrontendKind::Tui);
+    let tui = registry.render(FrontendKind::Rpc);
     assert_eq!(tui.version(), UI_SCHEMA_VERSION);
     let ModeView::Rows(rows) = tui else {
         panic!("TUI renders rows");

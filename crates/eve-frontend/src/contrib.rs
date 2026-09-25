@@ -441,7 +441,7 @@ impl<'a> UiRegistry<'a> {
     pub fn render(&self, kind: FrontendKind) -> ModeView {
         match kind {
             FrontendKind::Headless => ModeView::Null,
-            FrontendKind::Tui | FrontendKind::Rpc => {
+            FrontendKind::Rpc => {
                 let mut ordered: Vec<(&(PluginId, String), &Entry)> = self.entries.iter().collect();
                 ordered.sort_by_key(|(_, entry)| entry.seq);
                 ModeView::Rows(

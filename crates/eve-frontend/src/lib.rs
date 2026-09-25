@@ -37,7 +37,6 @@ pub const MAX_REPLAY_EVENTS: usize = 4096;
 /// the grant, and attached to the session for the host log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontendKind {
-    Tui,
     Rpc,
     Headless,
 }
@@ -47,7 +46,6 @@ impl FrontendKind {
     /// contract version, never a silent rename.
     pub fn wire_tag(self) -> &'static str {
         match self {
-            Self::Tui => "tui",
             Self::Rpc => "rpc",
             Self::Headless => "headless",
         }
@@ -57,7 +55,6 @@ impl FrontendKind {
     /// never defaulted.
     pub fn parse(tag: &str) -> Result<Self, HostError> {
         match tag {
-            "tui" => Ok(Self::Tui),
             "rpc" => Ok(Self::Rpc),
             "headless" => Ok(Self::Headless),
             _ => Err(HostError::UnknownKind(tag.to_string())),

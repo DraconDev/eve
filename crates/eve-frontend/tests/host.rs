@@ -148,7 +148,7 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
             Session::handshake(
                 &set_dir,
                 session(),
-                &hello(FrontendKind::Tui, bad, all_caps())
+                &hello(FrontendKind::Rpc, bad, all_caps())
             )
             .unwrap_err(),
             HostError::IncompatibleContract {
@@ -181,7 +181,7 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
 
 #[test]
 fn wire_tags_are_pinned() {
-    assert_eq!(FrontendKind::Tui.wire_tag(), "tui");
+    assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
     assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
     assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
     assert_eq!(Capability::History.wire_tag(), "history");
@@ -230,11 +230,11 @@ fn missing_capability_fails_never_empty() {
     let (mut session, grant) = Session::handshake(
         &set_dir,
         session(),
-        &hello(FrontendKind::Tui, CONTRACT_VERSION, vec![]),
+        &hello(FrontendKind::Rpc, CONTRACT_VERSION, vec![]),
     )
     .expect("empty want still handshakes");
     assert!(grant.granted.is_empty());
-    assert_eq!(session.kind(), FrontendKind::Tui);
+    assert_eq!(session.kind(), FrontendKind::Rpc);
     assert_eq!(
         session.info().unwrap_err(),
         HostError::MissingCapability(Capability::SessionInfo)
@@ -270,7 +270,7 @@ fn headless_and_test_frontend_share_session_and_resync_paths() {
     let (mut test_session, _) = Session::handshake(
         &set_dir,
         session(),
-        &hello(FrontendKind::Tui, CONTRACT_VERSION, all_caps()),
+        &hello(FrontendKind::Rpc, CONTRACT_VERSION, all_caps()),
     )
     .unwrap();
     let mut t_headless = TranscriptReducer::default();
