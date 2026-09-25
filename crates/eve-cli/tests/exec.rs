@@ -3,19 +3,34 @@
 //! no live provider is ever discovered).
 
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The eve binary under test plus an isolated credentials path so
 /// `discover_live` finds nothing and every turn is echo.
+///
+/// Each call gets a private root, created O_EXCL and retried on
+/// collision. A clock-only name is not unique enough: two harness
+/// threads can read the same nanosecond, and a shared root lets two
+/// `eve` children contend for one session kernel lock — the loser
+/// fails with `session kernel lock held` instead of exercising its
+/// own sandbox.
 fn eve() -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!(
-        "eve-exec-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let dir = loop {
+        let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+            .as_nanos();
+        let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("eve-exec-{pid}-{nanos}-{attempt}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("scratch root {}: {error}", candidate.display()),
+        }
+    };
     let creds = dir.join("no-credentials.env");
     (dir, creds)
 }
@@ -29,6 +44,17 @@ fn run(dir: &std::path::Path, creds: &std::path::Path, args: &[&str]) -> std::pr
         .env("EVE_CREDENTIALS_FILE", creds)
         .output()
         .expect("eve runs")
+}
+
+#[test]
+fn exec_roots_are_unique_per_test() {
+    // Pins the fixture invariant the kernel lock depends on: two roots
+    // must never coincide, or sibling `eve` children serialize on one
+    // session lock instead of running their own sandbox.
+    let (first, _) = eve();
+    let (second, _) = eve();
+    assert_ne!(first, second, "each test gets a private session root");
+    assert!(first.is_dir() && second.is_dir(), "roots exist");
 }
 
 #[test]
