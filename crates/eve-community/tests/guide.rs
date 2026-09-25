@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_community::validate_catalog;
-use eve_conformance::PROVIDER_MISSING_NOW_MS;
+use eve_conformance::{RunnerConfig, PROVIDER_MISSING_NOW_MS};
 use eve_install::{BUILD_TIMEOUT, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_PATH_BYTES};
 use eve_plugin_api::{
     encode_frame, Frame, FrameKind, HostHandshake, Payload, RpcError, MAX_CALL_OUTPUT_BYTES,
@@ -107,6 +107,7 @@ fn guide_quotes_exact_wire_frames() {
 #[test]
 fn guide_states_exact_limits_and_codes() {
     let text = guide();
+    let config = RunnerConfig::default();
     let unknown = RpcError::unknown_method();
     let output_limit_error = RpcError::call_output_limit();
     let handler_output_error = RpcError::invalid_handler_output();
@@ -131,6 +132,14 @@ fn guide_states_exact_limits_and_codes() {
             PROVIDER_MISSING_NOW_MS.0, PROVIDER_MISSING_NOW_MS.1
         ),
         format!("Protocol string: `\"{PROTOCOL_VERSION}\"`"),
+        format!(
+            "shutdown_grace` ({} ms in the conformance\nrunner)",
+            config.shutdown_grace.as_millis()
+        ),
+        format!(
+            "Stderr: last-N-bytes ring ({} in the conformance runner);",
+            config.stderr_cap_bytes
+        ),
         format!(
             "Build timeout: {} seconds",
             BUILD_TIMEOUT.as_secs()

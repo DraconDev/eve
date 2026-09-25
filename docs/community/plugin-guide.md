@@ -170,7 +170,8 @@ stderr tail for diagnosis.
 
 Cooperative plugins exit 0 on stdin EOF (`clean-eof`). Anything
 still parked after `shutdown_grace` (500 ms in the conformance
-runner) is killed and reaped (`kill-after-grace`).
+runner) is killed and reaped (`kill-after-grace`). The gate derives this
+value from `RunnerConfig::default()`.
 
 ## 4. Bounded output
 
@@ -182,7 +183,8 @@ Three independent caps, three different owners:
   refuse with -32002 rather than truncate; host re-checks with
   `CallOutputBudget` and kills on breach).
 - Stderr: last-N-bytes ring (4096 in the conformance runner);
-  diagnostics only, never call output.
+  diagnostics only, never call output. The gate derives this value
+  from `RunnerConfig::default()`.
 
 Admission and quota caps (`eve-core` segments) sit below all of
 this: a refused call journals nothing and never dispatches.
