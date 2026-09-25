@@ -1,4 +1,4 @@
-//! Eve CLI: binary wiring for the core, TUI and headless hosts.
+//! Eve CLI: binary wiring for the core, web workbench, and headless hosts.
 
 mod loadout;
 mod oauth;
@@ -2371,7 +2371,7 @@ fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
 }
 
 /// Writes the `{"ids": [...]}` cache both catalog paths share.
-/// Registry and vendor agree on bytes so `/model` and the TUI
+/// Registry and vendor agree on bytes so `/model` and the web
 /// never care which refresh wrote them.
 fn write_model_cache(provider: &str, ids: &[String]) {
     let mut cached = String::from("{\"ids\":[");
@@ -2465,7 +2465,7 @@ fn run_usage(root: &Path) {
 }
 
 /// `eve models <provider>`: fetches the live catalog, prints ids,
-/// and caches them for the TUI. The wire shape follows the provider
+/// and caches them for the web and headless projections. The wire shape follows the provider
 /// name; an empty stored URL falls back to the documented `https://`
 /// default served by the vendored TLS stack.
 /// `eve models <provider> [--refresh]`: refreshes the model

@@ -1,6 +1,6 @@
 //! Interactive chat session driver (EVE-56).
 //!
-//! `ChatSession` owns the TUI view, the queued provider stream, and
+//! `ChatSession` owns the web-neutral view, the queued provider stream, and
 //! the durable loop for one `eve chat` run. `handle_key` is the whole
 //! keystroke path — the fullscreen loop forwards keys, and tests
 //! drive the same function without a terminal. Lines starting with
@@ -26,7 +26,7 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Queue-backed provider for the interactive TUI: the driver pushes one
+/// Queue-backed provider for the interactive session: the driver pushes one
 /// turn (`TextChunk`s, `TurnEnd`, `RunEnd`) per submitted line, so each
 /// `AgentLoop::run` call completes exactly that turn.
 pub(crate) struct QueueProvider {
@@ -50,7 +50,7 @@ impl eve_loop::Provider for QueueProvider {
 
 /// The one tool the chat loop catalogs: local shell escapes.
 /// Routed through the approval gate like any plugin tool — policy
-/// `Allow` runs, `Deny` refuses, `Ask` prompts in the TUI.
+/// `Allow` runs, `Deny` refuses, `Ask` prompts through the active frontend.
 const SHELL_TOOL: &str = "tool/shell";
 /// File edits proposed through `/edit`, dispatched through the
 /// same gate: the Ask prompt shows the unified diff, the grant
@@ -1645,7 +1645,7 @@ impl ChatSession {
 
     /// Per-submit freshness: re-reads docs whose size or mtime
     /// moved and reports what reloaded. A poll on submit — not a
-    /// background watcher — keeps the single-threaded TUI loop
+    /// background watcher — keeps the single-threaded session loop
     /// dependency-free and exactly testable.
     fn refresh_project_docs(&mut self) {
         let mut fresh = load_project_docs(&self.project_dir);
@@ -3301,7 +3301,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
 }
 
 /// Catalog cache: last-known model ids per provider, written by
-/// `eve models`, read by the TUI greeting and `/model`.
+/// `eve models`, read by the web greeting and `/model`.
 pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
     let creds = eve_config::credentials::default_path()
         .unwrap_or_else(|_| std::path::PathBuf::from("credentials.env"));
@@ -3413,7 +3413,7 @@ static SANDBOX_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// bytes, then stops (dropping the pipe: the child sees EPIPE).
 /// Concurrent draining is load-bearing: a child filling its pipe
 /// while the waiter only polls `try_wait` would deadlock to the
-/// timeout, and an unbounded reader would let `yes` OOM the TUI.
+/// timeout, and an unbounded reader would let `yes` OOM the web projection.
 fn drain_capped(
     pipe: Option<impl std::io::Read + Send + 'static>,
     cap: usize,
@@ -5427,7 +5427,7 @@ mod tests {
         );
     }
 
-    /// `Ask` pauses for the TUI prompt: nothing dispatches until
+    /// `Ask` pauses for the active frontend prompt: nothing dispatches until
     /// `y`/`n`, and the prompt names the tool plus the command.
     #[test]
     fn ask_pauses_for_prompt() {

@@ -1,7 +1,7 @@
 //! Headless reference consumer: the non-interactive frontend that
 //! proves the host contract by driving it. It handshakes as Headless
 //! and runs the identical `Session` methods (`info`, `replay`,
-//! `catch_up`, `join_live`) as any TUI, RPC, or test frontend —
+//! `catch_up`, `join_live`) as any CLI, web, RPC, or test frontend —
 //! parity is structural, not asserted folklore.
 
 use std::path::Path;

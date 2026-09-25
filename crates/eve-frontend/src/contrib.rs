@@ -75,7 +75,7 @@ pub enum UiUpdate {
     SetBadge(String),
 }
 
-/// One host-projected row. Plain data, no widget handles: the TUI
+/// One host-projected row. Plain data, no widget handles: the web
 /// lays rows into its viewport, RPC serializes them into dialog
 /// payloads, and every row carries its owner so cross-plugin names
 /// can never collide visually.
@@ -435,7 +435,7 @@ impl<'a> UiRegistry<'a> {
             .collect()
     }
 
-    /// Host-owned projection for one surface mode. TUI and RPC
+    /// Host-owned projection for one surface mode. Web/RPC
     /// receive rows in commit order; headless receives explicit
     /// absence. Infallible: rows project already-validated state.
     pub fn render(&self, kind: FrontendKind) -> ModeView {

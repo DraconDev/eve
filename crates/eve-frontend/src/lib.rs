@@ -1,6 +1,6 @@
 //! Public frontend host contract v0 (EVE-20): versioned handshake,
-//! capabilities, and read-only session/resync paths shared by the TUI,
-//! RPC, and headless frontends. Transport-independent: no rendering
+//! capabilities, and read-only session/resync paths shared by the CLI,
+//! web, RPC, and headless frontends. Transport-independent: no rendering
 //! library, no socket, no bytes on the wire at v0.
 //!
 //! Frontends are readers. The host takes no session lock and journals
@@ -210,7 +210,7 @@ pub struct CatchUpReport {
 }
 
 /// Read-only session handle. Owns the resync cursor; every consumer —
-/// TUI, RPC, headless, test — drives the same `catch_up` / `join_live`
+/// CLI, web, RPC, headless, test — drives the same `catch_up` / `join_live`
 /// paths through its own reducer.
 #[derive(Debug)]
 pub struct Session {
@@ -255,7 +255,7 @@ impl Session {
     }
 
     /// The negotiated frontend kind, for host logs and per-kind
-    /// obligations (viewport discipline for TUI, verbatim version
+    /// obligations (viewport discipline for web/RPC, verbatim version
     /// errors for RPC, no input blocking for headless).
     pub fn kind(&self) -> FrontendKind {
         self.kind
