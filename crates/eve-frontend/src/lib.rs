@@ -172,7 +172,10 @@ pub struct FrontendEvent {
 
 fn recovery_notice_visible(after: Option<Sequence>, notice: &RecoveredTail) -> bool {
     let after_n = after.map(|sequence| sequence.get()).unwrap_or(0);
-    after_n < notice.last_complete.map_or(1, |sequence| sequence.get())
+    match notice.last_complete {
+        Some(last_complete) => after_n <= last_complete.get(),
+        None => after_n == 0,
+    }
 }
 
 fn project(event: &EventEnvelope) -> FrontendEvent {
