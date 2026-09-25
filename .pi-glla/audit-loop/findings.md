@@ -58,7 +58,7 @@
 - [x] FIX: HIGH: the plugin-loadout plan claims project trust covers repo-local skills, templates, and plugins before that gate ships (docs/design/plugin-loadout-v0.md:24-29,101-108,docs/roadmap.md:147-151) — fixed in a6e5594
 - [x] FIX: HIGH: the roadmap makes an unqualified sandboxing claim that contradicts the shipped ambient-authority boundary (docs/roadmap.md:50-58,30-34,169-172) — fixed in a6e5594
 - [x] FIX: MEDIUM: the public plugin guide presents the future WASM authoring tier as currently available (docs/community/plugin-guide.md:258-268,docs/roadmap.md:144-146) — fixed in a6e5594
-- [x] FIX: HIGH: the community guide gate does not derive most quoted limits, codes, and commands from production contracts (docs/community/plugin-guide.md:3-6,crates/eve-community/tests/guide.rs:36-123) — fixed in 3dc062c
+- [x] FIX: HIGH: the community guide gate does not derive most quoted limits, codes, and commands from production contracts (docs/community/plugin-guide.md:3-6,crates/eve-community/tests/guide.rs:36-123) — fixed in 4fa8c31
 - [x] FIX: MEDIUM: documented build approval has no public CLI action (docs/community/plugin-guide.md:105-114,crates/eve-cli/src/main.rs:28-40,crates/eve-install/src/lib.rs:2022-2023) — fixed in e9a761e
 - [x] FIX: MEDIUM: the mandatory production unwrap policy is not enabled by the standard workspace clippy gate (Cargo.toml:46-48,tests/fixtures/quality/clippy.rs:1-3,scripts/test-gates.sh:33-39) — fixed in 2d541f7
 - [x] DECIDED: retire the TUI as a supported surface; make CLI plus a local web workbench primary, with a headless daemon/event-log seam and DeepSeek Harness as conceptual reference (2026-09-25)
