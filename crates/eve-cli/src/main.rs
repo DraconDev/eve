@@ -1640,14 +1640,9 @@ fn select_live_provider(
     Ok(None)
 }
 
-/// Interactive TUI: fullscreen chat over a durable session loop with a
-/// local echo provider (no model configured yet). `Esc` or Ctrl-C quits.
-/// Live provider when exactly one configured provider is ready —
-/// from the credentials file or plain environment (`eve login`
-/// writes the file; `EVE_PROVIDER_<NAME>_API_KEY` (+ optional
-/// `EVE_PROVIDER_<NAME>_BASE_URL`) needs no file at all). No
-/// credentials intentionally stays in local echo; several ready
-/// providers fail visibly rather than selecting one arbitrarily.
+/// Discover the single configured live provider for either the web
+/// workbench or one-shot CLI execution. The session runtime remains
+/// owned by `ChatSession`; the web transport is only a projection.
 fn discover_live() -> Result<Option<session::LiveProvider>, String> {
     let path = eve_config::credentials::default_path()
         .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
