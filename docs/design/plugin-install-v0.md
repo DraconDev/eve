@@ -4,11 +4,11 @@
 
 `eve-install` owns the on-disk lifecycle of first/subprocess
 plugins under one operator-chosen `<plugins_dir>`: install from
-explicitly requested local-path or pinned git sources, SHA-256
-checksums, enable/disable/remove, install locking, and atomic
-rollback. No registry service, no network distribution, no
-version resolution: every source is named explicitly by the
-operator (path or git remote + exact commit hash).
+explicitly requested local paths, SHA-256 checksums,
+enable/disable/remove, install locking, and atomic rollback. No
+registry service, no network distribution, no remote git fetch, and
+no version resolution: the operator materializes any checkout or
+bundle before invoking the installer.
 
 ## Non-goals
 
@@ -67,13 +67,10 @@ the fs/shell/git precedent). Shape:
 
 - `install_local(name, source_dir, opts)` — copy `files` from an
   absolute existing `source_dir` into staging, hashing each copy.
-- `install_git(name, remote, commit, git_binary, opts)` —
-  `git_binary` must be absolute (the `eve-git` rule); `remote`
-  is a local path in tests (real deployments pass URLs, which
-  the operator explicitly requested); `commit` is a full 40-hex
-  (or 64-hex SHA-256) object name, never a branch/tag. Clone
-  `--no-checkout` into staging, `checkout <commit>`, verify the
-  manifest exists, then proceed as local.
+- Remote git installation is disabled. `install_git(...)` returns a
+  visible `Manifest` error naming the plugin and directs the caller
+  to `install_local` with an already-materialized checkout. The CLI
+  exposes no `--git-commit` or `--git-bin` path.
 - `approve_build(name)` — records operator approval for the
   installed manifest's build script; runs it via `eve-bash`
   (`/bin/sh`, timeout, group kill) with output capped; failure
@@ -104,8 +101,7 @@ content and `replace:false` → `Conflict` naming both versions.
    (8 MiB) refused before copy).
 2. **Verify**: re-hash staged files against the manifest;
    any mismatch → abort (staging removed), `ChecksumMismatch`
-   naming the path. For git sources, `rev-parse HEAD` must equal
-   the pinned commit.
+   naming the path.
 3. **Commit**: `rename <name> → .backup/<name>` (if present),
    `rename staging → <name>`, write commit marker, fsync
    parent, remove backup. Failure between the renames leaves
@@ -148,10 +144,10 @@ deadlines. The lock is held for stage+verify+commit only;
 wanted_version}`, `ChecksumMismatch{path}`, `Manifest{reason}`,
 `UnknownPlugin`, `BuildPending`, `BuildDenied` (script changed
 after approval → approval voided, re-approval required),
-`BuildFailed{head}`, `Git{head}`, `TooLarge{path}`,
+`BuildFailed{head}`, `TooLarge{path}`,
 `NotEmpty` (staging collision — never reuse). Every variant
-names the plugin and the decisive fact; remote output only as
-token-cleaned heads.
+names the plugin and the decisive fact; command output is retained
+only as token-cleaned heads.
 
 ## Limits
 
@@ -168,10 +164,7 @@ Build output capped by `eve-bash` (`MAX_OUTPUT_BYTES`).
   approve → marker; tampered script after approval →
   `BuildDenied`)
 - no ambient scripts (decoy `postinstall.sh` copied, never run)
-- git source from a local fixture repo (init + commit via the
-  absolute git binary, `GIT_CONFIG_NOSYSTEM=1`, repo-local
-  identity; clone by path; wrong pin → `Git` error; unborn HEAD
-  refused)
+- remote git installation is visibly refused without spawning git
 - lock contention (second `Installer` on same dir → `Locked`)
 - recovery sweep (orphan staging discarded, backup restored,
   reported)

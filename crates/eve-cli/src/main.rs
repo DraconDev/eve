@@ -530,8 +530,8 @@ fn run_plugin_package(args: impl Iterator<Item = String>) -> ! {
 }
 
 /// Install-store management over `eve-install`. Every source is
-/// operator-named (local path, git remote + exact commit, cargo
-/// project); nothing is discovered, resolved, or fetched implicitly.
+/// operator-named (local path, local bundle, or cargo project);
+/// nothing is discovered, resolved, or fetched implicitly.
 /// Fresh installs are disabled until `enable` says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreAction {
@@ -588,8 +588,6 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
     let mut positionals: Vec<String> = Vec::new();
     let mut name: Option<String> = None;
     let mut replace = false;
-    let mut git_commit: Option<String> = None;
-    let mut git_bin: Option<String> = None;
     let mut cargo = false;
     let mut cargo_bin: Option<String> = None;
     let mut bundle: Option<String> = None;
@@ -635,24 +633,6 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
                 };
                 tar_bin = Some(value);
             }
-            "--git-commit" => {
-                if git_commit.is_some() {
-                    usage();
-                }
-                let Some(value) = rest.next() else {
-                    usage();
-                };
-                git_commit = Some(value);
-            }
-            "--git-bin" => {
-                if git_bin.is_some() {
-                    usage();
-                }
-                let Some(value) = rest.next() else {
-                    usage();
-                };
-                git_bin = Some(value);
-            }
             "--cargo" => cargo = true,
             "--cargo-bin" => {
                 if cargo_bin.is_some() {
@@ -667,15 +647,11 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             _ => positionals.push(argument),
         }
     }
-    if cargo && git_commit.is_some() {
-        usage();
-    }
-    if (cargo_bin.is_some() && !cargo) || (git_bin.is_some() && git_commit.is_none()) {
+    if cargo_bin.is_some() && !cargo {
         usage();
     }
     // Source kinds are exclusive; bundles carry their own checksum.
-    let kinds =
-        usize::from(bundle.is_some()) + usize::from(cargo) + usize::from(git_commit.is_some());
+    let kinds = usize::from(bundle.is_some()) + usize::from(cargo);
     if kinds > 1 {
         usage();
     }
@@ -684,7 +660,7 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             Some(hex) if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => {}
             _ => usage(),
         }
-        if cargo_bin.is_some() || git_bin.is_some() {
+        if cargo_bin.is_some() {
             usage();
         }
     } else if sha256.is_some() || tar_bin.is_some() {
@@ -756,13 +732,7 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             if positional.len() > 1 {
                 usage();
             }
-            if name.is_some()
-                || replace
-                || cargo
-                || cargo_bin.is_some()
-                || git_commit.is_some()
-                || git_bin.is_some()
-            {
+            if name.is_some() || replace || cargo || cargo_bin.is_some() {
                 usage();
             }
             if let Some(dir) = positional.next() {
@@ -772,14 +742,7 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
         }
         StoreAction::List => {
             // `list` takes only the optional store dir.
-            if positional.len() > 1
-                || name.is_some()
-                || replace
-                || cargo
-                || cargo_bin.is_some()
-                || git_commit.is_some()
-                || git_bin.is_some()
-            {
+            if positional.len() > 1 || name.is_some() || replace || cargo || cargo_bin.is_some() {
                 usage();
             }
             if let Some(dir) = positional.next() {
@@ -791,14 +754,7 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             let Some(target) = positional.next() else {
                 usage();
             };
-            if positional.len() > 1
-                || name.is_some()
-                || replace
-                || cargo
-                || cargo_bin.is_some()
-                || git_commit.is_some()
-                || git_bin.is_some()
-            {
+            if positional.len() > 1 || name.is_some() || replace || cargo || cargo_bin.is_some() {
                 usage();
             }
             if let Some(dir) = positional.next() {
@@ -933,23 +889,7 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             let source = source.unwrap_or_default();
             let is_update = matches!(action, StoreAction::Update);
             // Resolve operator binaries up front so misuse fails
-            // before any staging or fetching starts.
-            let git_binary = git_bin
-                .as_deref()
-                .map(|bin| {
-                    plugin::resolve_tool_binary(bin).unwrap_or_else(|error| {
-                        eprintln!("{error}");
-                        std::process::exit(2);
-                    })
-                })
-                .or_else(|| {
-                    git_commit.as_ref().map(|_| {
-                        plugin::resolve_tool_binary("git").unwrap_or_else(|error| {
-                            eprintln!("{error}");
-                            std::process::exit(2);
-                        })
-                    })
-                });
+            // before any staging starts.
             let cargo_binary = cargo_bin
                 .as_deref()
                 .map(|bin| {
@@ -1029,34 +969,6 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
                             }
                         })
                 }
-            } else if let Some(commit) = git_commit {
-                // No `upgrade_git` exists by design: git updates are
-                // explicit replace-installs against a new pinned
-                // commit, with the previous tree retained for
-                // `rollback` when replacing.
-                let opts = eve_install::InstallOpts {
-                    replace: is_update || replace,
-                    fail_after_files: None,
-                };
-                installer
-                    .install_git(
-                        &target,
-                        &source,
-                        &commit,
-                        &git_binary.unwrap_or_default(),
-                        &opts,
-                    )
-                    .map(|outcome| match outcome {
-                        eve_install::InstallOutcome::Installed { version } => {
-                            format!("installed plugin {target} {version}")
-                        }
-                        eve_install::InstallOutcome::Replaced { version, .. } => {
-                            format!("updated plugin {target} to {version}")
-                        }
-                        eve_install::InstallOutcome::AlreadyCurrent { version } => {
-                            format!("plugin {target} already at {version}")
-                        }
-                    })
             } else if cargo {
                 let project = plugin::canonical_source_dir(&source).unwrap_or_else(|error| {
                     eprintln!("{error}");

@@ -1,8 +1,7 @@
 //! `eve-install` lifecycle against local fixtures only: no network,
 //! no registry, no ambient script execution. Every install source is
-//! an explicitly requested local path (or a local-path git remote
-//! standing in for the operator-named URL). Repo-local `-c`
-//! identity flags only; `--global` never appears.
+//! an explicitly requested local path. Repo-local `-c` identity flags
+//! only; `--global` never appears.
 
 use eve_core::lock::SessionLock;
 use eve_install::{
@@ -15,13 +14,12 @@ use std::sync::Mutex;
 
 /// Serializes every test in this binary. Rationale: the install
 /// lock is an `flock` advisory lock, and `flock` locks live on the
-/// open file description — a sibling thread's `fork` (git clone,
-/// build script) inherits the holder's fd, so the holder's `close`
-/// does not release the lock until the child `exec`s. Parallel
-/// tests therefore see phantom `Locked` errors on their own
-/// private dirs. Production never forks while holding the install
-/// lock (git fetch runs pre-lock, builds run unlocked), so the
-/// suite — not the product — is where serialization belongs.
+/// open file description — a sibling thread's build script inherits
+/// the holder's fd, so the holder's `close` does not release the lock
+/// until the child `exec`s. Parallel tests therefore see phantom
+/// `Locked` errors on their own private dirs. Production never forks
+/// while holding the install lock, so the suite — not the product —
+/// is where serialization belongs.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn workspace(name: &str) -> PathBuf {
@@ -138,79 +136,6 @@ fn opts(replace: bool) -> InstallOpts {
     }
 }
 
-fn open(dir: &Path) -> Installer {
-    let (installer, report) = Installer::open(dir).expect("open works");
-    assert!(report.discarded_staging.is_empty());
-    assert!(report.restored_from_backup.is_empty());
-    assert!(report.dropped_backup.is_empty());
-    installer
-}
-
-/// Test-harness PATH lookup (the installer itself takes an
-/// absolute git binary and never searches).
-fn git_binary() -> PathBuf {
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        let candidate = dir.join("git");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("git binary not on PATH");
-}
-
-fn git_fixture(git: &Path, repo: &Path, args: &[&str]) -> String {
-    let mut full = vec![
-        "-c",
-        "user.name=eve-test",
-        "-c",
-        "user.email=eve-test@example.com",
-    ];
-    full.extend_from_slice(args);
-    let out = std::process::Command::new(git)
-        .args(&full)
-        .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("fixture git runs");
-    assert!(
-        out.status.success(),
-        "fixture {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
-
-/// Commits a plugin source tree into a fixture repo; returns the
-/// repo path and the pinned full commit hash.
-fn init_plugin_repo(
-    git: &Path,
-    root: &Path,
-    name: &str,
-    version: &str,
-    files: &[(&str, &str)],
-) -> (PathBuf, String) {
-    let repo = root.join(format!("repo-{name}"));
-    std::fs::create_dir_all(&repo).unwrap();
-    git_fixture(git, &repo, &["init", "-b", "main", "-q"]);
-    let source = make_source(root, name, version, files, None);
-    for entry in std::fs::read_dir(&source).unwrap() {
-        let entry = entry.unwrap();
-        let dest = repo.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &dest);
-        } else {
-            std::fs::copy(entry.path(), &dest).unwrap();
-        }
-    }
-    git_fixture(git, &repo, &["add", "-A"]);
-    git_fixture(git, &repo, &["commit", "-qm", "plugin"]);
-    let head = git_fixture(git, &repo, &["rev-parse", "HEAD"]);
-    assert_eq!(head.len(), 40);
-    (repo, head)
-}
-
 fn copy_dir(src: &Path, dest: &Path) {
     std::fs::create_dir_all(dest).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {
@@ -222,6 +147,14 @@ fn copy_dir(src: &Path, dest: &Path) {
             std::fs::copy(entry.path(), &target).unwrap();
         }
     }
+}
+
+fn open(dir: &Path) -> Installer {
+    let (installer, report) = Installer::open(dir).expect("open works");
+    assert!(report.discarded_staging.is_empty());
+    assert!(report.restored_from_backup.is_empty());
+    assert!(report.dropped_backup.is_empty());
+    installer
 }
 
 #[test]
@@ -532,6 +465,31 @@ fn interrupted_install_resolves_to_old_tree() {
 }
 
 #[test]
+fn remote_git_install_is_refused_without_spawning() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("no-remote-git");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let missing_git = root.join("missing-git");
+    let err = installer
+        .install_git(
+            "remote",
+            "https://example.invalid/plugin.git",
+            &"a".repeat(40),
+            &missing_git,
+            &opts(false),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, InstallError::Manifest { name, reason }
+            if name == "remote" && reason.contains("disabled")),
+        "unexpected: {err:?}"
+    );
+    assert!(!missing_git.exists());
+    assert!(installer.status("remote").is_err());
+}
+
+#[test]
 fn recovery_sweep_reports_every_leftover() {
     let _serial = SERIAL.lock().unwrap();
     let root = workspace("recovery");
@@ -545,7 +503,7 @@ fn recovery_sweep_reports_every_leftover() {
     let orphan = plugins.join(".staging/eps.99999");
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(orphan.join("install.intent"), "{}").unwrap();
-    // Stale fetch scratch without intent (killed during clone).
+    // Stale legacy fetch scratch without intent.
     let stale_fetch = plugins.join(".staging/.gitfetch-eps.99998");
     std::fs::create_dir_all(&stale_fetch).unwrap();
     // Committed-but-unswept backup beside a valid current.
@@ -682,59 +640,6 @@ fn ambient_lifecycle_scripts_never_run() {
     assert!(!installed.join("PWNED_POSTINSTALL").exists());
     assert!(!installed.join("PWNED_HOOK").exists());
     assert!(!installed.join("bin/PWNED_POSTINSTALL").exists());
-}
-
-#[test]
-fn git_source_installs_at_pinned_commit() {
-    let _serial = SERIAL.lock().unwrap();
-    let git = git_binary();
-    let root = workspace("gitsource");
-    let plugins = root.join("plugins");
-    let mut installer = open(&plugins);
-    let (repo, head) = init_plugin_repo(
-        &git,
-        &root,
-        "iota",
-        "0.3.0",
-        &[("bin/tool", "tool from git\n")],
-    );
-
-    assert_eq!(
-        installer.install_git("iota", &repo.to_string_lossy(), &head, &git, &opts(false)),
-        Ok(InstallOutcome::Installed {
-            version: "0.3.0".to_string()
-        })
-    );
-    assert_eq!(
-        std::fs::read(plugins.join("iota/bin/tool")).unwrap(),
-        b"tool from git\n"
-    );
-    // The clone scratch never enters the install tree.
-    assert!(!plugins.join("iota/.git").exists());
-    assert_eq!(installer.enable("iota"), Ok(EnableOutcome::Enabled));
-
-    // A branch name is not a pin.
-    let err = installer
-        .install_git("iota", &repo.to_string_lossy(), "main", &git, &opts(true))
-        .unwrap_err();
-    assert!(
-        matches!(err, InstallError::Git { .. }),
-        "unexpected: {err:?}"
-    );
-    // A well-formed but unknown object name fails at checkout.
-    let err = installer
-        .install_git(
-            "iota",
-            &repo.to_string_lossy(),
-            &"0".repeat(40),
-            &git,
-            &opts(true),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(err, InstallError::Git { .. }),
-        "unexpected: {err:?}"
-    );
 }
 
 #[test]

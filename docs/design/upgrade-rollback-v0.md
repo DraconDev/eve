@@ -80,8 +80,7 @@ its manifest, and its enabled state byte-identical:
 - **Prebuilt** (`install_prebuilt / upgrade_prebuilt`): a local
   `.tar.gz` holding `eve-plugin.json` plus files, gated by an
   expected sha256 of the tarball itself, extracted with an
-  operator-supplied absolute `tar` binary (the `install_git`
-  rule: absolute binary, tests pass the system tar). Entries
+  operator-supplied absolute `tar` binary. Entries
   are listed first and validated through the same relative-path
   gate; only manifest-named files are staged.
 - **Cargo** (`install_cargo / upgrade_cargo`): a local cargo

@@ -1,8 +1,8 @@
 //! Local plugin installation lifecycle (EVE-33).
 //!
 //! See `docs/design/plugin-install-v0.md`. The installer owns one
-//! `<plugins_dir>`: explicit local-path or pinned git sources are
-//! staged, checksum-verified, and committed with atomic rollback.
+//! `<plugins_dir>`: explicit local-path sources are staged,
+//! checksum-verified, and committed with atomic rollback.
 //! Build scripts run only after explicit operator approval; nothing
 //! else in a plugin tree ever executes.
 
@@ -44,11 +44,11 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_PATH_BYTES: usize = 1024;
 /// Build script wall clock (the `eve-bash` default discipline).
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
-/// Cap on a build/remote message kept in diagnostics.
+/// Cap on a build message kept in diagnostics.
 pub const MAX_HEAD_CHARS: usize = 1024;
 
 /// Installer failure. Every variant names the plugin and the
-/// decisive fact; remote output only as token-cleaned heads.
+/// decisive fact; command output is kept only as token-cleaned heads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallError {
     Io(String),
@@ -77,10 +77,6 @@ pub enum InstallError {
         name: String,
     },
     BuildFailed {
-        name: String,
-        head: String,
-    },
-    Git {
         name: String,
         head: String,
     },
@@ -146,9 +142,6 @@ impl fmt::Display for InstallError {
             }
             InstallError::BuildFailed { name, head } => {
                 write!(f, "install {name:?}: build failed: {head}")
-            }
-            InstallError::Git { name, head } => {
-                write!(f, "install {name:?}: git failed: {head}")
             }
             InstallError::TooLarge { name, path } => {
                 write!(f, "install {name:?}: {path:?} past {MAX_FILE_BYTES} bytes")
@@ -354,7 +347,7 @@ pub struct InstallOpts {
     pub fail_after_files: Option<usize>,
 }
 
-/// Token-cleaned head of remote output (the `eve-bash` pattern).
+/// Token-cleaned head of command output (the `eve-bash` pattern).
 fn head_line(message: &str) -> String {
     let mut head = String::new();
     for line in message.split(['\n', '\r']) {
@@ -1054,8 +1047,8 @@ impl Installer {
         let mut report = RecoveryReport::default();
         // Staging: the lock is free (we hold no lock yet and any
         // crashed owner is gone), so every intent dir is dead.
-        // Fetch scratch (`.gitfetch-*`, no intent) from a crashed
-        // `install_git` is dead for the same reason: sweep it too.
+        // Legacy fetch scratch (`.gitfetch-*`, no intent) from an
+        // older build is dead for the same reason: sweep it too.
         let staging = dir.join(STAGING_DIR);
         let mut staged: Vec<_> = fs::read_dir(&staging)
             .map_err(io)?
@@ -1145,142 +1138,22 @@ impl Installer {
         self.install_parsed(name, &manifest, source_dir, opts, false)
     }
 
-    /// Install from a git remote pinned to an exact commit. The git
-    /// binary must be absolute (the `eve-git` rule); tests pass a
-    /// local path remote (real deployments pass the operator-named
-    /// URL — always explicitly requested, never discovered).
+    /// Git source installation is intentionally unavailable in the
+    /// offline distribution contract. Use `install_local` with an
+    /// already-materialized checkout instead.
     pub fn install_git(
         &mut self,
         name: &str,
-        remote: &str,
-        commit: &str,
-        git_binary: &Path,
-        opts: &InstallOpts,
+        _remote: &str,
+        _commit: &str,
+        _git_binary: &Path,
+        _opts: &InstallOpts,
     ) -> Result<InstallOutcome, InstallError> {
         validate_store_name(name)?;
-        if !git_binary.is_absolute() {
-            return Err(InstallError::Git {
-                name: name.to_string(),
-                head: "git binary must be an absolute path".to_string(),
-            });
-        }
-        let pinned = commit.trim().to_ascii_lowercase();
-        let full_hash = (pinned.len() == 40 || pinned.len() == 64)
-            && pinned.bytes().all(|b| b.is_ascii_hexdigit());
-        if !full_hash {
-            return Err(InstallError::Git {
-                name: name.to_string(),
-                head: "commit must be a full 40/64-hex object name, never a branch or tag"
-                    .to_string(),
-            });
-        }
-        if remote.is_empty() {
-            return Err(InstallError::Git {
-                name: name.to_string(),
-                head: "remote must not be empty".to_string(),
-            });
-        }
-        // Fetch outside the install lock (network can wait);
-        // locking starts at staging. A scratch clone dir beside
-        // staging keeps failures out of the sweep sets.
-        let scratch = self.dir.join(format!(
-            "{STAGING_DIR}/.gitfetch-{name}.{}",
-            std::process::id()
-        ));
-        if scratch.exists() {
-            fs::remove_dir_all(&scratch).map_err(|e| self.io("clear fetch scratch", e))?;
-        }
-        let run = |args: &[&str], cwd: Option<&Path>| -> Result<Vec<u8>, InstallError> {
-            let mut cmd = Command::new(git_binary);
-            cmd.args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            if let Some(dir) = cwd {
-                cmd.current_dir(dir);
-            }
-            let output = cmd.output().map_err(|e| InstallError::Git {
-                name: name.to_string(),
-                head: format!("spawn failed: {e}"),
-            })?;
-            if !output.status.success() {
-                let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
-                detail.push_str(&String::from_utf8_lossy(&output.stdout));
-                return Err(InstallError::Git {
-                    name: name.to_string(),
-                    head: head_line(&detail),
-                });
-            }
-            Ok(output.stdout)
-        };
-        run(
-            &[
-                "clone",
-                "--no-checkout",
-                "--",
-                remote,
-                &scratch.to_string_lossy(),
-            ],
-            None,
-        )?;
-        let checkout = run(
-            &[
-                "-C",
-                &scratch.to_string_lossy(),
-                "checkout",
-                "--detach",
-                &pinned,
-            ],
-            None,
-        );
-        if checkout.is_err() {
-            fs::remove_dir_all(&scratch).ok();
-        }
-        checkout?;
-        let head = run(
-            &["-C", &scratch.to_string_lossy(), "rev-parse", "HEAD"],
-            None,
-        )?;
-        let head = String::from_utf8_lossy(&head).trim().to_ascii_lowercase();
-        if head != pinned && !(pinned.len() == 40 && head.starts_with(&pinned)) {
-            fs::remove_dir_all(&scratch).ok();
-            return Err(InstallError::Git {
-                name: name.to_string(),
-                head: format!("checkout landed on {head:?}, wanted {pinned:?}"),
-            });
-        }
-        // `checkout <full-hash>` always lands exactly; the prefix
-        // arm above is belt-and-braces for short-hash servers.
-        let manifest_bytes = fs::read(scratch.join(MANIFEST_NAME)).map_err(|e| {
-            let _ = fs::remove_dir_all(&scratch);
-            InstallError::Manifest {
-                name: name.to_string(),
-                reason: format!("no manifest at pinned commit: {e}"),
-            }
-        })?;
-        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err(InstallError::Manifest {
-                name: name.to_string(),
-                reason: "manifest past 64 KiB".to_string(),
-            });
-        }
-        let manifest = parse_source_manifest(name, &manifest_bytes)?;
-        if manifest.name != name {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err(InstallError::Manifest {
-                name: name.to_string(),
-                reason: format!("manifest names {:?}, requested {name:?}", manifest.name),
-            });
-        }
-        // Stage from the checkout; `.git` never enters the install
-        // (only manifest-named files are copied).
-        let outcome = self.install_parsed(name, &manifest, &scratch, opts, false);
-        fs::remove_dir_all(&scratch).ok();
-        outcome
+        Err(InstallError::Manifest {
+            name: name.to_string(),
+            reason: "remote git installation is disabled; use a local checkout".to_string(),
+        })
     }
 
     /// Read + validate a source-dir manifest (shared by the local
@@ -1437,8 +1310,7 @@ impl Installer {
             .map(|outcome| Self::map_upgraded(old, outcome))
     }
 
-    /// Run an operator-supplied absolute `tar` binary (the
-    /// `install_git` rule: absolute binary, never PATH-resolved).
+    /// Run an operator-supplied absolute `tar` binary.
     fn run_tar(
         &self,
         name: &str,
