@@ -364,6 +364,11 @@ fn error_response(error: ServiceError) -> Response {
         "not-found" => 404,
         "invalid-request" => 400,
         "conflict" => 409,
+        // A failed prompt submit reaches here after the session
+        // attempted it (journal, provider, or turn failure), so it
+        // is a server-side failure, not a malformed request. Finer
+        // 4xx/5xx classification awaits typed submission outcomes.
+        "submit-failed" => 500,
         _ => 500,
     };
     Response::json(
@@ -691,6 +696,13 @@ mod tests {
                 "rejected with 400: {raw:?} -> {response:?}"
             );
         }
+    }
+
+    #[test]
+    fn submit_failed_maps_to_server_error() {
+        let response = error_response(ServiceError::new("submit-failed", "turn failed"));
+        assert_eq!(response.status, 500);
+        assert!(response.body.contains("submit-failed"));
     }
 
     #[test]

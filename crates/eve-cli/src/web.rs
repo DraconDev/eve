@@ -169,7 +169,9 @@ impl SessionService for CliWebService {
             .session
             .lock()
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        session.submit_web(text);
+        session
+            .submit_web(text)
+            .map_err(|detail| ServiceError::new("submit-failed", detail))?;
         Ok(Self::receipt(&session, "queued"))
     }
 
@@ -228,10 +230,20 @@ mod tests {
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
             let mut session = service.session.lock().expect("session lock");
-            session.submit_web("before restore");
-            session.submit_web("/checkpoint safe");
+            session
+                .submit_web("before restore")
+                .expect("submit succeeds");
+            session
+                .submit_web("/checkpoint safe")
+                .expect("checkpoint succeeds");
             session.force_restore_open_failures(2);
-            session.submit_web("/restore safe");
+            let error = session
+                .submit_web("/restore safe")
+                .expect_err("injected failure surfaces in the receipt");
+            assert!(
+                error.contains("live session recovered"),
+                "the receipt narrates the fallback recovery: {error:?}"
+            );
         }
         let page = service
             .replay("chat", None)
@@ -253,7 +265,9 @@ mod tests {
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
             let mut session = service.session.lock().expect("session lock");
-            session.submit_web("first durable fact");
+            session
+                .submit_web("first durable fact")
+                .expect("submit succeeds");
         }
         let page = service
             .replay("chat", Some(0))
@@ -274,7 +288,9 @@ mod tests {
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
             let mut session = service.session.lock().expect("session lock");
-            session.submit_web("a durable fact");
+            session
+                .submit_web("a durable fact")
+                .expect("submit succeeds");
         }
         let page = service
             .replay("chat", Some(u64::MAX))
@@ -283,6 +299,24 @@ mod tests {
             page.events.is_empty(),
             "replaying from the terminal sequence yields nothing"
         );
+    }
+
+    /// A failed prompt submit must not report queued success: the
+    /// service returns the failure, and a stale banner from that
+    /// failure must not fail the next good submit.
+    #[test]
+    fn submit_reports_failure_and_clears_stale_banners() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        let error = service
+            .submit("chat", "/nope-not-a-command")
+            .expect_err("unknown slash must fail the receipt");
+        assert_eq!(error.code, "submit-failed");
+        assert!(!error.message.is_empty(), "the receipt carries the reason");
+        let receipt = service
+            .submit("chat", "a good prompt")
+            .expect("the next submit succeeds");
+        assert!(receipt.accepted);
     }
 }
 

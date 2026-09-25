@@ -1017,13 +1017,29 @@ impl ChatSession {
         self.agent_loop.cancel();
     }
 
-    pub(crate) fn submit_web(&mut self, text: &str) {
+    /// Web prompt submission with a truthful outcome. Failures
+    /// inside `submit`/`run_slash` paint a view banner and return,
+    /// so — like `exec_turn` — observe the banner after dispatch
+    /// and report it instead of claiming success. The banner is
+    /// cleared first so a stale error from an earlier submit cannot
+    /// fail this one; the web surface owns this session and never
+    /// projects the banner elsewhere.
+    pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), String> {
         let mut draw = |_: &ChatView| {};
+        self.view.clear_banner();
         if text.starts_with('/') {
             self.run_slash(text);
         } else {
             self.submit(text, &mut draw);
         }
+        if let Some(banner) = self.view.banner() {
+            let detail = match banner {
+                Banner::Error(text) => text.clone(),
+                Banner::Cancelled(text) => text.clone(),
+            };
+            return Err(detail);
+        }
+        Ok(())
     }
 
     pub(crate) fn answer_web(&mut self, decision: &str) {
