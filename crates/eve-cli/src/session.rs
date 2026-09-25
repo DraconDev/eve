@@ -10,9 +10,10 @@ use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
-pub(crate) use eve_tui::chat::Role;
-use eve_tui::chat::{ChatView, PaletteAction, PaletteCommand};
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use eve_web::view::{
+    Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView, StatusSnapshot,
+    ToolStatus,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -678,7 +679,7 @@ fn apply_edit(edit: &Edit) -> Result<String, String> {
     let updated = current.replacen(&edit.old, &edit.new, 1);
     std::fs::write(&edit.path, updated.as_bytes())
         .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
-    let mut diff = eve_tui::chat::render_unified_diff(&edit.path, &current, &updated);
+    let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
         diff.truncate(EDIT_DIFF_MAX);
         diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
@@ -945,7 +946,7 @@ fn preview_edit(edit: &Edit) -> Result<String, String> {
         }
     }
     let updated = current.replacen(&edit.old, &edit.new, 1);
-    let mut diff = eve_tui::chat::render_unified_diff(&edit.path, &current, &updated);
+    let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
         diff.truncate(EDIT_DIFF_MAX);
         diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
@@ -995,15 +996,12 @@ fn model_call_detail(args: &[u8]) -> String {
 }
 
 impl ChatSession {
-    /// Live provider identity for the greeting: `(name, model)`.
-    pub(crate) fn live_identity(&self) -> Option<(&str, &str)> {
-        self.live
-            .as_ref()
-            .map(|live| (live.name.as_str(), live.model.as_str()))
-    }
-
     pub(crate) fn high_water(&self) -> Option<u64> {
         self.agent_loop.high_water().map(|sequence| sequence.get())
+    }
+
+    pub(crate) fn agent_loop_cancel(&mut self) {
+        self.agent_loop.cancel();
     }
 
     pub(crate) fn submit_web(&mut self, text: &str) {
@@ -1017,21 +1015,12 @@ impl ChatSession {
 
     pub(crate) fn answer_web(&mut self, decision: &str) {
         let key = match decision {
-            "allow" => KeyCode::Char('y'),
-            "deny" => KeyCode::Char('n'),
-            _ => KeyCode::Esc,
+            "allow" => InputKey::Char('y'),
+            "deny" => InputKey::Char('n'),
+            _ => InputKey::Esc,
         };
         let mut draw = |_: &ChatView| {};
-        self.handle_key(KeyEvent::new(key, KeyModifiers::empty()), &mut draw);
-    }
-
-    pub(crate) fn cancel_web(&mut self) {
-        self.agent_loop.cancel();
-        if self.pending_tool.take().is_some() {
-            self.view.clear_permission();
-            self.view
-                .push_system("call cancelled: nothing ran, nothing journaled");
-        }
+        self.handle_key(key, &mut draw);
     }
 
     fn update_status(&mut self, phase: &str, status: &str) {
@@ -1051,7 +1040,7 @@ impl ChatSession {
             PolicyRule::Ask => "ask",
             PolicyRule::Deny => "deny",
         };
-        self.view.set_status(eve_tui::chat::StatusSnapshot {
+        self.view.set_status(StatusSnapshot {
             loadout: format!(
                 "{}{}",
                 self.loadout_status.name,
@@ -1594,8 +1583,8 @@ impl ChatSession {
         }
         if let Some(banner) = self.view.banner() {
             let detail = match banner {
-                eve_tui::chat::Banner::Error(text) => text.clone(),
-                eve_tui::chat::Banner::Cancelled(text) => text.clone(),
+                Banner::Error(text) => text.clone(),
+                Banner::Cancelled(text) => text.clone(),
             };
             return Err(detail);
         }
@@ -1606,11 +1595,12 @@ impl ChatSession {
         lines
             .iter()
             .rev()
-            .find(|line| line.role == eve_tui::chat::Role::Assistant)
+            .find(|line| line.role == Role::Assistant)
             .or_else(|| {
-                lines.iter().rev().find(|line| {
-                    line.role == eve_tui::chat::Role::System && !line.text.starts_with("[approval ")
-                })
+                lines
+                    .iter()
+                    .rev()
+                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
             })
             .map(|line| line.text.clone())
             .ok_or_else(|| "no reply recorded".to_string())
@@ -1872,106 +1862,61 @@ impl ChatSession {
         .map_err(|error| format!("compaction attach failed: {error}"))
     }
 
-    /// Routes one terminal event. Returns true when the fullscreen
-    /// driver should quit. Approval prompts own the keyboard first;
-    /// mouse events still reach the view's scrollback handler.
-    pub(crate) fn handle_event(&mut self, event: &Event, draw: &mut dyn FnMut(&ChatView)) -> bool {
-        // A pending approval is modal and must win over every other
-        // keyboard owner, including an already-open palette.
+    /// Routes one transport-neutral input event. The web service does
+    /// not expose terminal events; this method remains the shared
+    /// keyboard/session seam for deterministic clients and tests.
+    pub(crate) fn handle_input(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) -> bool {
         if self.pending_tool.is_some() {
-            if let Event::Key(key) = event {
-                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    return true;
-                }
-                self.answer_pending(*key);
-                draw(&self.view);
+            if key == InputKey::ControlC {
+                return true;
             }
-            return false;
-        }
-        match event {
-            // Escape closes palette state before it can quit the
-            // session. The palette's own key router handles the close.
-            Event::Key(key)
-                if key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                true
-            }
-            Event::Key(key) if self.view.palette_is_open() => {
-                self.handle_key(*key, draw);
-                false
-            }
-            Event::Key(key) if key.code == KeyCode::Esc => true,
-            Event::Key(key) => {
-                self.handle_key(*key, draw);
-                false
-            }
-            Event::Mouse(_) => {
-                if self.view.handle_event(event, 24) {
-                    draw(&self.view);
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// One keystroke through the same path the fullscreen loop uses.
-    /// `draw` repaints the view (the loop passes the terminal draw;
-    /// tests pass a no-op).
-    pub(crate) fn handle_key(&mut self, key: KeyEvent, draw: &mut dyn FnMut(&ChatView)) {
-        if self.pending_tool.is_some() {
             self.answer_pending(key);
             draw(&self.view);
-            return;
+            return false;
+        }
+        if key == InputKey::ControlC {
+            return true;
         }
         if self.view.palette_is_open() {
             match self.view.handle_palette_key(key) {
-                PaletteAction::Dispatch(line) => {
-                    // The palette only supplies a canonical line. The
-                    // existing ChatSession resolver and handlers remain
-                    // the sole dispatch path, preserving policy/journal
-                    // semantics for every surface.
-                    self.run_slash(&line);
-                }
+                PaletteAction::Dispatch(line) => self.run_slash(&line),
                 PaletteAction::Close | PaletteAction::Updated | PaletteAction::Ignored => {}
             }
             draw(&self.view);
-            return;
+            return false;
         }
-        match key.code {
-            KeyCode::Enter => {
+        match key {
+            InputKey::Enter => {
                 let text = self.view.take_input();
                 if text.trim().is_empty() {
-                    return;
+                    return false;
                 }
                 if text.starts_with('/') {
                     self.run_slash(&text);
-                    return;
+                } else {
+                    self.submit(&text, draw);
                 }
-                self.submit(&text, draw);
             }
-            KeyCode::Backspace => self.view.backspace(),
-            KeyCode::Left => self.view.move_left(),
-            KeyCode::Right => self.view.move_right(),
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                if c == '/' && self.view.input().is_empty() {
+            InputKey::Backspace => self.view.backspace(),
+            InputKey::Left => self.view.move_left(),
+            InputKey::Right => self.view.move_right(),
+            InputKey::Char(character) => {
+                if character == '/' && self.view.input().is_empty() {
                     self.view.open_palette();
-                } else if !self
-                    .view
-                    .handle_event(&ratatui::crossterm::event::Event::Key(key), 24)
-                {
-                    self.view.insert_char(c);
+                } else {
+                    self.view.insert_char(character);
                 }
             }
-            _ => {
-                self.view
-                    .handle_event(&ratatui::crossterm::event::Event::Key(key), 24);
-            }
+            InputKey::Esc | InputKey::Up | InputKey::Down => {}
+            InputKey::ControlC => return true,
         }
+        false
+    }
+
+    /// Compatibility wrapper for callers that still name the old
+    /// keyboard method; no TUI/rendering type crosses this boundary.
+    pub(crate) fn handle_key(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) -> bool {
+        self.handle_input(key, draw)
     }
 
     /// One submitted user line: `!` escapes run locally and journal
@@ -2114,8 +2059,7 @@ impl ChatSession {
                 Ok(()) => tool_calls,
                 Err(error) => {
                     for plan in &tool_calls {
-                        self.view
-                            .set_tool(&plan.name, eve_tui::chat::ToolStatus::Failed);
+                        self.view.set_tool(&plan.name, ToolStatus::Failed);
                     }
                     self.view.show_error(&error);
                     Vec::new()
@@ -2141,9 +2085,9 @@ impl ChatSession {
                     self.view.set_tool(
                         name,
                         if *ok {
-                            eve_tui::chat::ToolStatus::Done
+                            ToolStatus::Done
                         } else {
-                            eve_tui::chat::ToolStatus::Failed
+                            ToolStatus::Failed
                         },
                     );
                 }
@@ -2207,8 +2151,7 @@ impl ChatSession {
             // no approval record or tool-call frame is journaled. It is
             // still visible in the transient tool strip and banner so
             // a model-authored refusal is not mistaken for success.
-            self.view
-                .set_tool(&plan.name, eve_tui::chat::ToolStatus::Failed);
+            self.view.set_tool(&plan.name, ToolStatus::Failed);
             self.update_status("tool", "refused");
             self.view.show_error(&reason);
             self.process_next_model_call();
@@ -2423,9 +2366,9 @@ impl ChatSession {
     /// one refusal and dispatches so the denial records, `Esc`
     /// backs out with nothing journaled. Any other key is swallowed
     /// — the modal owns the keyboard until it settles.
-    fn answer_pending(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('y') => {
+    fn answer_pending(&mut self, key: InputKey) {
+        match key {
+            InputKey::Char('y') => {
                 if let Some(pending) = self.pending_tool.take() {
                     self.view.clear_permission();
                     self.agent_loop
@@ -2448,7 +2391,7 @@ impl ChatSession {
                     }
                 }
             }
-            KeyCode::Char('n') => {
+            InputKey::Char('n') => {
                 if let Some(pending) = self.pending_tool.take() {
                     self.view.clear_permission();
                     self.agent_loop.set_approver(Box::new(OneShot {
@@ -2472,7 +2415,7 @@ impl ChatSession {
                     }
                 }
             }
-            KeyCode::Esc => {
+            InputKey::Esc => {
                 let was_model = self
                     .pending_tool
                     .as_ref()
@@ -2610,9 +2553,9 @@ impl ChatSession {
             self.view.set_tool(
                 name,
                 if *ok {
-                    eve_tui::chat::ToolStatus::Done
+                    ToolStatus::Done
                 } else {
-                    eve_tui::chat::ToolStatus::Failed
+                    ToolStatus::Failed
                 },
             );
         }
@@ -3309,7 +3252,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
                         stats.max_call_seq = stats.max_call_seq.max(seq);
                     }
                     let label = replay_tool_label(&event.payload, &call);
-                    view.set_tool(&label, eve_tui::chat::ToolStatus::Running);
+                    view.set_tool(&label, ToolStatus::Running);
                     admitted.insert(call, label);
                 }
             }
@@ -3329,9 +3272,9 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
                     view.set_tool(
                         &label,
                         if done {
-                            eve_tui::chat::ToolStatus::Done
+                            ToolStatus::Done
                         } else {
-                            eve_tui::chat::ToolStatus::Failed
+                            ToolStatus::Failed
                         },
                     );
                     if done {
@@ -3350,7 +3293,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
     .map_err(|error| error.to_string())?;
     for (call, label) in admitted {
         if !settled.contains(&call) {
-            view.set_tool(&label, eve_tui::chat::ToolStatus::Failed);
+            view.set_tool(&label, ToolStatus::Failed);
             stats.admitted_failed += 1;
         }
     }
@@ -3827,7 +3770,6 @@ fn excerpt(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::sync::Mutex;
 
     static ENV_SERIAL: Mutex<()> = Mutex::new(());
@@ -3847,8 +3789,12 @@ mod tests {
         })
     }
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::empty())
+    fn key(code: char) -> InputKey {
+        InputKey::Char(code)
+    }
+
+    fn special(code: InputKey) -> InputKey {
+        code
     }
 
     fn scratch() -> PathBuf {
@@ -3893,9 +3839,9 @@ mod tests {
     fn type_line(session: &mut ChatSession, text: &str) {
         let mut noop = |_: &ChatView| {};
         for char in text.chars() {
-            session.handle_key(key(KeyCode::Char(char)), &mut noop);
+            session.handle_key(key(char), &mut noop);
         }
-        session.handle_key(key(KeyCode::Enter), &mut noop);
+        session.handle_key(special(InputKey::Enter), &mut noop);
     }
 
     fn system_lines(session: &ChatSession) -> Vec<&str> {
@@ -3923,8 +3869,8 @@ mod tests {
 
     fn banner_text(session: &ChatSession) -> String {
         match session.view.banner() {
-            Some(eve_tui::chat::Banner::Error(text)) => text.clone(),
-            Some(eve_tui::chat::Banner::Cancelled(text)) => text.clone(),
+            Some(Banner::Error(text)) => text.clone(),
+            Some(Banner::Cancelled(text)) => text.clone(),
             None => String::new(),
         }
     }
@@ -4061,7 +4007,7 @@ mod tests {
         let mut interactive = session(&scratch(), None);
         let mut noop = |_: &ChatView| {};
         for character in "/policy".chars() {
-            interactive.handle_key(key(KeyCode::Char(character)), &mut noop);
+            interactive.handle_key(key(character), &mut noop);
         }
         assert!(
             interactive
@@ -4082,12 +4028,12 @@ mod tests {
         assert!(policy.destructive);
 
         for _ in "policy".chars() {
-            interactive.handle_key(key(KeyCode::Backspace), &mut noop);
+            interactive.handle_key(special(InputKey::Backspace), &mut noop);
         }
         for character in "help".chars() {
-            interactive.handle_key(key(KeyCode::Char(character)), &mut noop);
+            interactive.handle_key(key(character), &mut noop);
         }
-        interactive.handle_key(key(KeyCode::Enter), &mut noop);
+        interactive.handle_key(special(InputKey::Enter), &mut noop);
         let lines = system_lines(&interactive);
         let shown = lines.last().expect("interactive help line");
         assert_eq!(shown, &headless);
@@ -4462,9 +4408,11 @@ mod tests {
         session.process_next_model_call();
         assert_eq!(session.agent_loop.approval_log().len(), approval_before);
         assert!(session.queue.borrow().is_empty());
-        assert!(session.view.tools().iter().any(|tool| {
-            tool.name == "bash/run" && tool.status == eve_tui::chat::ToolStatus::Failed
-        }));
+        assert!(session
+            .view
+            .tools()
+            .iter()
+            .any(|tool| { tool.name == "bash/run" && tool.status == ToolStatus::Failed }));
         assert!(banner_text(&session).contains("read-only"));
     }
 
@@ -4988,8 +4936,7 @@ mod tests {
                 .view
                 .tools()
                 .iter()
-                .any(|tool| tool.name == "tool/shell"
-                    && tool.status == eve_tui::chat::ToolStatus::Done),
+                .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Done),
             "settled tool standing restored: {:?}",
             reopened.view.tools()
         );
@@ -5093,8 +5040,7 @@ mod tests {
                 .view
                 .tools()
                 .iter()
-                .any(|tool| tool.name == "tool/shell"
-                    && tool.status == eve_tui::chat::ToolStatus::Failed),
+                .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Failed),
             "unsettled admission fails closed: {:?}",
             reopened.view.tools()
         );
@@ -5103,7 +5049,7 @@ mod tests {
                 .view
                 .tools()
                 .iter()
-                .all(|tool| tool.status != eve_tui::chat::ToolStatus::Running),
+                .all(|tool| tool.status != ToolStatus::Running),
             "nothing left running: {:?}",
             reopened.view.tools()
         );
@@ -5182,8 +5128,9 @@ mod tests {
         );
         assert_eq!(stats.max_call_seq, 7, "seeding sees past the dead call");
         assert!(
-            view.tools().iter().any(|tool| tool.name == "tool/shell"
-                && tool.status == eve_tui::chat::ToolStatus::Failed),
+            view.tools()
+                .iter()
+                .any(|tool| tool.name == "tool/shell" && tool.status == ToolStatus::Failed),
             "strip fails closed: {:?}",
             view.tools()
         );
@@ -5508,7 +5455,7 @@ mod tests {
         assert!(session.view.permission().is_some());
         session.view.open_palette();
         let mut noop = |_: &ChatView| {};
-        session.handle_key(key(KeyCode::Char('y')), &mut noop);
+        session.handle_key(special(InputKey::Char('y')), &mut noop);
         assert!(session.view.permission().is_none());
         assert!(
             session.view.palette_is_open(),
@@ -5604,7 +5551,7 @@ mod tests {
         type_line(&mut session, "/policy ask");
         type_line(&mut session, "!printf 'ask-cancel'");
         let mut noop = |_: &ChatView| {};
-        session.handle_key(key(KeyCode::Esc), &mut noop);
+        session.handle_key(special(InputKey::Esc), &mut noop);
         assert!(session.view.permission().is_none(), "prompt cleared");
         assert!(
             session.agent_loop.approval_log().is_empty(),
@@ -5660,7 +5607,7 @@ mod tests {
             session.view.permission().expect("model edit asks").tool,
             EDIT_TOOL
         );
-        session.answer_pending(key(KeyCode::Char('y')));
+        session.answer_pending(special(InputKey::Char('y')));
         assert_eq!(
             session
                 .view
@@ -5669,7 +5616,7 @@ mod tests {
                 .tool,
             EDIT_TOOL
         );
-        session.answer_pending(key(KeyCode::Char('y')));
+        session.answer_pending(special(InputKey::Char('y')));
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
@@ -5753,7 +5700,7 @@ mod tests {
         session.process_next_model_call();
         let prompt = session.view.permission().expect("model Ask prompts");
         assert_eq!(prompt.tool, SHELL_TOOL);
-        session.answer_pending(key(KeyCode::Char('y')));
+        session.answer_pending(special(InputKey::Char('y')));
         assert!(session.view.permission().is_none());
         assert!(session
             .view
@@ -5784,7 +5731,7 @@ mod tests {
             });
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
-        session.answer_pending(key(KeyCode::Char('n')));
+        session.answer_pending(special(InputKey::Char('n')));
         assert!(session.view.permission().is_none());
         assert!(!session
             .view
@@ -5816,12 +5763,12 @@ mod tests {
         }
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
-        session.answer_pending(key(KeyCode::Esc));
+        session.answer_pending(special(InputKey::Esc));
         assert!(
             session.view.permission().is_some(),
             "the next Ask is still pending"
         );
-        session.answer_pending(key(KeyCode::Char('y')));
+        session.answer_pending(special(InputKey::Char('y')));
         assert!(session.view.permission().is_none());
         let text: Vec<&str> = session
             .view
@@ -5999,10 +5946,7 @@ mod tests {
         let mut session = session(&dir, None);
         session.view.open_palette();
         let mut noop = |_: &ChatView| {};
-        assert!(session.handle_event(
-            &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            &mut noop
-        ));
+        assert!(session.handle_input(special(InputKey::ControlC), &mut noop));
     }
 
     #[test]

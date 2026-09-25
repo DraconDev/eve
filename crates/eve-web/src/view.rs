@@ -1,0 +1,621 @@
+//! Transport-neutral session projection used by CLI and web frontends.
+//!
+//! This module deliberately contains no terminal, browser, or rendering
+//! types. It is the small state contract that a daemon can serialize and
+//! multiple frontends can consume without owning runtime effects.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKey {
+    Char(char),
+    Enter,
+    Esc,
+    Up,
+    Down,
+    Backspace,
+    Left,
+    Right,
+    ControlC,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub name: String,
+    pub argument_hint: String,
+    pub summary: String,
+    pub category: String,
+    pub surface: String,
+    pub trust: String,
+    pub destructive: bool,
+}
+
+impl PaletteCommand {
+    pub fn new(
+        name: impl Into<String>,
+        argument_hint: impl Into<String>,
+        summary: impl Into<String>,
+        category: impl Into<String>,
+        surface: impl Into<String>,
+        trust: impl Into<String>,
+        destructive: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            argument_hint: argument_hint.into(),
+            summary: summary.into(),
+            category: category.into(),
+            surface: surface.into(),
+            trust: trust.into(),
+            destructive,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    Updated,
+    Ignored,
+    Close,
+    Dispatch(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommandPalette {
+    commands: Vec<PaletteCommand>,
+    query: String,
+    selected: usize,
+    open: bool,
+}
+
+impl CommandPalette {
+    pub fn new(commands: Vec<PaletteCommand>) -> Self {
+        Self {
+            commands,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    pub fn commands(&self) -> &[PaletteCommand] {
+        &self.commands
+    }
+
+    pub fn filtered(&self) -> Vec<&PaletteCommand> {
+        let needle = self
+            .query
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.commands.iter().collect();
+        }
+        let exact: Vec<_> = self
+            .commands
+            .iter()
+            .filter(|command| command.name.to_ascii_lowercase() == needle)
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        self.commands
+            .iter()
+            .filter(|command| {
+                command.name.to_ascii_lowercase().contains(&needle)
+                    || command.summary.to_ascii_lowercase().contains(&needle)
+                    || command.category.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    pub fn selected(&self) -> Option<&PaletteCommand> {
+        self.filtered().get(self.selected).copied()
+    }
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+    pub fn set_commands(&mut self, commands: Vec<PaletteCommand>) {
+        self.commands = commands;
+        self.query.clear();
+        self.selected = 0;
+    }
+    pub fn open(&mut self) {
+        self.query.clear();
+        self.selected = 0;
+        self.open = true;
+    }
+    pub fn close(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selected = 0;
+    }
+
+    pub fn handle_key(&mut self, key: InputKey) -> PaletteAction {
+        if !self.open {
+            return PaletteAction::Ignored;
+        }
+        match key {
+            InputKey::Esc => {
+                self.close();
+                PaletteAction::Close
+            }
+            InputKey::Enter => {
+                let typed = self.query.trim().to_string();
+                let line = if typed.is_empty() {
+                    "/help".to_string()
+                } else if let Some(command) = self.selected() {
+                    if typed.split_whitespace().next() == Some(command.name.as_str()) {
+                        format!("/{typed}")
+                    } else {
+                        format!("/{}", command.name)
+                    }
+                } else {
+                    format!("/{typed}")
+                };
+                self.close();
+                PaletteAction::Dispatch(line)
+            }
+            InputKey::Up => {
+                self.move_selection(-1);
+                PaletteAction::Updated
+            }
+            InputKey::Down => {
+                self.move_selection(1);
+                PaletteAction::Updated
+            }
+            InputKey::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+                PaletteAction::Updated
+            }
+            InputKey::Char(character) => {
+                self.query.push(character);
+                self.selected = 0;
+                PaletteAction::Updated
+            }
+            InputKey::ControlC | InputKey::Left | InputKey::Right => PaletteAction::Ignored,
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.filtered().len();
+        if count == 0 {
+            self.selected = 0;
+            return;
+        }
+        let current = self.selected.min(count - 1) as isize;
+        self.selected = (current + delta).rem_euclid(count as isize) as usize;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+}
+
+impl Role {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::User => "you: ",
+            Self::Assistant => "eve: ",
+            Self::System => "sys: ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+impl ToolStatus {
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatLine {
+    pub role: Role,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRow {
+    pub name: String,
+    pub status: ToolStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Banner {
+    Error(String),
+    Cancelled(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusSnapshot {
+    pub loadout: String,
+    pub provider: String,
+    pub model: String,
+    pub trust: String,
+    pub policy: String,
+    pub phase: String,
+    pub status: String,
+    pub hints: String,
+}
+
+impl StatusSnapshot {
+    pub fn line(&self) -> String {
+        let fields = [
+            ("loadout", &self.loadout),
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("trust", &self.trust),
+            ("policy", &self.policy),
+            ("phase", &self.phase),
+            ("status", &self.status),
+        ];
+        let mut line = fields
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !self.hints.is_empty() {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&self.hints);
+        }
+        line
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionPrompt {
+    pub tool: String,
+    pub detail: String,
+}
+
+impl PermissionPrompt {
+    pub fn ask(&self) -> String {
+        format!("y allow / n deny: allow {} {}?", self.tool, self.detail)
+    }
+}
+
+/// The daemon-owned, presentation-neutral view state.
+#[derive(Debug, Default)]
+pub struct SessionView {
+    lines: Vec<ChatLine>,
+    tools: Vec<ToolRow>,
+    banner: Option<Banner>,
+    permission: Option<PermissionPrompt>,
+    status: Option<StatusSnapshot>,
+    input: String,
+    cursor: usize,
+    palette: CommandPalette,
+}
+
+impl SessionView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_palette_commands(&mut self, commands: Vec<PaletteCommand>) {
+        self.palette.set_commands(commands);
+    }
+
+    pub fn open_palette(&mut self) {
+        self.palette.open();
+    }
+    pub fn close_palette(&mut self) {
+        self.palette.close();
+    }
+    pub fn palette_is_open(&self) -> bool {
+        self.palette.is_open()
+    }
+    pub fn palette_query(&self) -> &str {
+        self.palette.query()
+    }
+    pub fn palette(&self) -> &CommandPalette {
+        &self.palette
+    }
+    pub fn palette_mut(&mut self) -> &mut CommandPalette {
+        &mut self.palette
+    }
+    pub fn palette_selected(&self) -> Option<&PaletteCommand> {
+        self.palette.selected()
+    }
+    pub fn handle_palette_key(&mut self, key: InputKey) -> PaletteAction {
+        self.palette.handle_key(key)
+    }
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+    pub fn take_input(&mut self) -> String {
+        std::mem::take(&mut self.input)
+    }
+    pub fn insert_char(&mut self, character: char) {
+        self.input.push(character);
+        self.cursor = self.input.chars().count();
+    }
+    pub fn backspace(&mut self) {
+        self.input.pop();
+        self.cursor = self.input.chars().count();
+    }
+    pub fn move_left(&mut self) {
+        self.cursor = self
+            .cursor
+            .saturating_sub(1)
+            .min(self.input.chars().count());
+    }
+    pub fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.input.chars().count());
+    }
+    pub fn handle_key(&mut self, key: InputKey) -> bool {
+        if self.palette.is_open() {
+            let _ = self.palette.handle_key(key);
+            return false;
+        }
+        match key {
+            InputKey::Char(character) => {
+                if character == '/' && self.input.is_empty() {
+                    self.palette.open();
+                } else {
+                    self.insert_char(character);
+                }
+            }
+            InputKey::Backspace => self.backspace(),
+            InputKey::Left => self.move_left(),
+            InputKey::Right => self.move_right(),
+            InputKey::Up
+            | InputKey::Down
+            | InputKey::Enter
+            | InputKey::Esc
+            | InputKey::ControlC => {}
+        }
+        false
+    }
+
+    pub fn lines(&self) -> &[ChatLine] {
+        &self.lines
+    }
+
+    pub fn tools(&self) -> &[ToolRow] {
+        &self.tools
+    }
+
+    pub fn banner(&self) -> Option<&Banner> {
+        self.banner.as_ref()
+    }
+
+    pub fn status(&self) -> Option<&StatusSnapshot> {
+        self.status.as_ref()
+    }
+
+    pub fn permission(&self) -> Option<&PermissionPrompt> {
+        self.permission.as_ref()
+    }
+
+    pub fn push_system(&mut self, text: &str) {
+        self.lines.push(ChatLine {
+            role: Role::System,
+            text: text.to_string(),
+        });
+    }
+
+    pub fn push_user(&mut self, text: &str) {
+        self.lines.push(ChatLine {
+            role: Role::User,
+            text: text.to_string(),
+        });
+    }
+
+    pub fn begin_assistant(&mut self) {
+        self.lines.push(ChatLine {
+            role: Role::Assistant,
+            text: String::new(),
+        });
+    }
+
+    pub fn restart_assistant(&mut self) {
+        if self
+            .lines
+            .last()
+            .is_some_and(|line| line.role == Role::Assistant)
+        {
+            if let Some(line) = self.lines.last_mut() {
+                line.text.clear();
+            }
+        }
+    }
+
+    pub fn append_chunk(&mut self, chunk: &str) {
+        if !self
+            .lines
+            .last()
+            .is_some_and(|line| line.role == Role::Assistant)
+        {
+            self.begin_assistant();
+        }
+        if let Some(line) = self.lines.last_mut() {
+            line.text.push_str(chunk);
+        }
+    }
+
+    pub fn set_tool(&mut self, name: &str, status: ToolStatus) {
+        if let Some(row) = self.tools.iter_mut().find(|row| row.name == name) {
+            row.status = status;
+        } else {
+            self.tools.push(ToolRow {
+                name: name.to_string(),
+                status,
+            });
+        }
+    }
+
+    pub fn show_error(&mut self, text: &str) {
+        self.banner = Some(Banner::Error(text.to_string()));
+    }
+
+    pub fn show_cancelled(&mut self, text: &str) {
+        self.banner = Some(Banner::Cancelled(text.to_string()));
+    }
+
+    pub fn clear_banner(&mut self) {
+        self.banner = None;
+    }
+
+    pub fn show_permission(&mut self, tool: &str, detail: &str) {
+        self.permission = Some(PermissionPrompt {
+            tool: tool.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    pub fn clear_permission(&mut self) {
+        self.permission = None;
+    }
+
+    pub fn set_status(&mut self, status: StatusSnapshot) {
+        self.status = Some(status);
+    }
+
+    pub fn clear_transcript(&mut self) {
+        self.lines.clear();
+        self.tools.clear();
+        self.banner = None;
+    }
+
+    pub fn undo_last_exchange(&mut self) -> bool {
+        let Some(index) = self.lines.iter().rposition(|line| line.role == Role::User) else {
+            return false;
+        };
+        self.lines.truncate(index);
+        true
+    }
+
+    pub fn copy_text(&self) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(line.role.tag());
+            out.push_str(&line.text);
+            out.push('\n');
+        }
+        if let Some(status) = &self.status {
+            out.push_str("status: ");
+            out.push_str(&status.line());
+            out.push('\n');
+        }
+        if !self.tools.is_empty() {
+            out.push_str("tools:\n");
+            for row in &self.tools {
+                out.push_str(&row.name);
+                out.push(' ');
+                out.push_str(row.status.token());
+                out.push('\n');
+            }
+        }
+        if let Some(banner) = &self.banner {
+            match banner {
+                Banner::Error(text) => {
+                    out.push_str("error: ");
+                    out.push_str(text);
+                    out.push('\n');
+                }
+                Banner::Cancelled(text) => {
+                    out.push_str("cancelled ");
+                    out.push_str(text);
+                    out.push('\n');
+                }
+            }
+        }
+        if let Some(permission) = &self.permission {
+            out.push_str(&permission.ask());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Render a bounded, transport-neutral unified diff for approval and
+/// transcript projections. The web and CLI surfaces consume the same
+/// text; neither owns a terminal renderer.
+pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
+    const MAX_DIFF_LINES: usize = 200;
+    const CONTEXT: usize = 3;
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    if prefix == old_lines.len() && prefix == new_lines.len() {
+        return "(no changes)".to_string();
+    }
+    let context_prefix = prefix.min(CONTEXT);
+    let context_suffix = suffix.min(CONTEXT);
+    let old_start = prefix - context_prefix + 1;
+    let new_start = prefix - context_prefix + 1;
+    let old_count = context_prefix + (old_lines.len() - prefix - suffix) + context_suffix;
+    let new_count = context_prefix + (new_lines.len() - prefix - suffix) + context_suffix;
+    let mut out = format!(
+        "--- {name}\n+++ {name}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    );
+    let mut body = 0;
+    let mut truncated = false;
+    let push =
+        |marker: char, line: &str, out: &mut String, body: &mut usize, truncated: &mut bool| {
+            if *body >= MAX_DIFF_LINES {
+                *truncated = true;
+                return;
+            }
+            out.push(marker);
+            out.push_str(line);
+            out.push('\n');
+            *body += 1;
+        };
+    for line in &old_lines[prefix - context_prefix..prefix] {
+        push(' ', line, &mut out, &mut body, &mut truncated);
+    }
+    for line in &old_lines[prefix..old_lines.len() - suffix] {
+        push('-', line, &mut out, &mut body, &mut truncated);
+    }
+    for line in &new_lines[prefix..new_lines.len() - suffix] {
+        push('+', line, &mut out, &mut body, &mut truncated);
+    }
+    for line in &new_lines[new_lines.len() - suffix..new_lines.len() - suffix + context_suffix] {
+        push(' ', line, &mut out, &mut body, &mut truncated);
+    }
+    if truncated {
+        out.push_str(&format!("[…diff truncated at {MAX_DIFF_LINES} lines]"));
+    }
+    out
+}
+
+/// Compatibility name for early adopters; new code should use `SessionView`.
+pub type ChatView = SessionView;

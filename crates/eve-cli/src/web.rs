@@ -6,8 +6,8 @@
 
 use crate::session::{ChatSession, LiveProvider};
 use eve_web::{
-    CommandReceipt, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
-    SessionState, SessionSummary, ToolState, TranscriptLine,
+    view::Role, CommandReceipt, PendingApproval, ReplayPage, ServiceError, SessionEvent,
+    SessionService, SessionState, SessionSummary, ToolState, TranscriptLine,
 };
 use std::path::Path;
 use std::sync::Mutex;
@@ -43,9 +43,9 @@ impl CliWebService {
             .iter()
             .map(|line| TranscriptLine {
                 role: match line.role {
-                    crate::session::Role::User => "user".to_string(),
-                    crate::session::Role::Assistant => "assistant".to_string(),
-                    crate::session::Role::System => "system".to_string(),
+                    Role::User => "user".to_string(),
+                    Role::Assistant => "assistant".to_string(),
+                    Role::System => "system".to_string(),
                 },
                 text: line.text.clone(),
             })
@@ -174,10 +174,11 @@ impl SessionService for CliWebService {
         if session != "chat" {
             return Err(ServiceError::new("not-found", "unknown session"));
         }
-        let session = self
+        let mut session = self
             .session
             .lock()
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        session.agent_loop_cancel();
         Ok(Self::receipt(&session, "cancelled"))
     }
 }
