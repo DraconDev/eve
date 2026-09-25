@@ -73,11 +73,14 @@ and are not sandboxed.
 ## 2. Install permissions
 
 `eve-install` owns `<plugins_dir>/` (see
-`docs/design/plugin-install-v0.md`). Sources are explicit only:
+`docs/design/plugin-install-v0.md`). Sources are explicit local inputs only:
 
 - `local-path`: an absolute existing source directory.
-- `git`: a remote plus an exact commit hash (40-hex SHA-1 or 64-hex
-  SHA-256). Branches and tags are never accepted.
+- A prebuilt bundle: a local tarball plus its expected SHA-256.
+- Cargo: a local project directory built offline.
+
+Remote git installation is disabled. If an operator has a checkout,
+they materialize it locally and use the ordinary local-path flow.
 
 The source carries `eve-plugin.json`:
 
@@ -257,22 +260,22 @@ external service has awarded one, and none is implied.
 
 ## 9. Authoring tiers and the default loadout
 
-One manifest shape, four tiers — sandboxing is a trust decision
-orthogonal to the tier:
+One manifest shape, three supported authoring tiers. The WASM
+substrate is experimental; no authoring tier implies sandboxing:
 
 | Tier | What you write | Command |
 |------|----------------|---------|
 | Skill | `SKILL.md` + scripts, minutes | `eve skills list/install/run` |
 | Script plugin | Manifest-declared tools + one script per tool | `eve plugin new/dev/add` |
 | Cargo plugin | Rust crate compiling to a v0-speaking binary (`[package.metadata.eve]`) | `eve plugin package`, `add --cargo/--bundle` |
-| WASM | Sandboxed component (fuel/memory/allowlist caps) | Same ABI, capability-gated |
+| WASM (future) | Experimental component substrate; no public authoring flow yet | Not available in v0 |
 
 `eve plugin loadout` prints the first-party bundle (core, fs,
-bash, git, provider, skills, TUI) with pinned versions: proof
+bash, git, provider, skills) with pinned versions: proof
 that built-ins stay behind the same v0 ABI you use — nothing is
 reserved. Your tools run under the host's policy seam (§1 layer
 3): Allow/Ask/Deny per tool, with headless callers denying Ask
 instead of prompting. The host safety posture (YOLO default, the
-shell gate, project trust, container boundary) is stated in
-`docs/design/safety-yolo-v0.md`; your plugin inherits the user's
-ambient authority, so say what your tools do plainly.
+shell gate, project trust, and the absence of shipped sandboxing)
+is stated in `docs/design/safety-yolo-v0.md`; your plugin inherits
+the user's ambient authority, so say what your tools do plainly.

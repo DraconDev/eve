@@ -101,8 +101,8 @@ closing the chat gap.
 - Model switcher fed by the EVE-52 catalog, project docs
   (`AGENTS.md`-style context files), checkpoint/restore of session
   state, non-interactive `exec` mode for CI (take: `codex exec`).
-- Sandboxing ladder for tool execution (take the shape, adapt the
-  mechanism to Linux namespaces/containers).
+- Optional future containment work may explore Linux namespaces or
+  containers; no shipped subprocess tool is sandboxed.
 
 ## Phase 3 — Orchestration depth vs Pi (EVE-63–EVE-70)
 
@@ -145,7 +145,8 @@ core is hardened (workspace lints, O_EXCL placement, bounded reads,
   beyond ideas — and before any distribution beyond local builds.
 - **EVE-82: WASM authoring tier.** SDK-shaped guest authoring over
   the proven v0 semantics (fuel/memory/allowlist caps exist in
-  `eve-plugin-wasm`; the minutes-to-working story does not).
+  `eve-plugin-wasm`; the minutes-to-working story does not). This is
+  future work, not an available plugin-authoring workflow today.
 - **EVE-83: trust for repo-local skills, templates, and community
   plugins.** Project trust currently gates foreign docs; the same
   ask/always/never decision should cover the other prompt-injection

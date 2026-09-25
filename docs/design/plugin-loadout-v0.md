@@ -19,7 +19,7 @@ composable underneath.
   checksum verification and atomic rollback; no step requires hand-editing
   manifests or restarting the host by hand.
 - A fresh `eve` install ships a named default loadout (core + fs,
-  bash, git, provider, skills, TUI) that passes the existing
+  bash, git, provider, skills) that passes the existing
   M2-equivalent mocked workflows with zero configuration. Optional
   local plugins are discoverable but remain off until the operator
   explicitly enables and allowlists them.
@@ -71,7 +71,8 @@ composable underneath.
   means packaging + explicit sources (path, git pin, crate file), not a
   new package index.
 - No in-process plugin loading (`cdylib` or equivalent): the subprocess
-  / WASM boundary is the isolation story and the differentiator.
+  boundary is the supported execution boundary and the differentiator.
+  The WASM substrate is experimental and is not yet an authoring tier.
 - No verbatim code from Pi, `dsh`, or `omp`: reimplement behind Eve's
   contracts; `dsh`/`omp` are MIT but Eve's license is undecided, and
   Pi's license was not verified.
@@ -99,10 +100,12 @@ is no hot reload or hosted registry.
    crash coupling) and inventing a second wire format. The 1 MiB
    frames-over-stdio cost is unobservable next to LLM latency.
 2. **YOLO by default, Pi-style, with three honest mechanisms.**
-   Default-permissive tool execution; project-trust gate
-   (`ask`/`always`/`never`) for repo-local skills, templates, and
-   community plugins (the prompt-injection vector Pi actually gates);
-   container/VM guidance stated loudly in docs and `eve` startup copy.
+   Default-permissive tool execution; project trust currently gates
+   foreign project docs, while repo-local skills, templates, and
+   community plugins remain an explicit follow-up (EVE-83). The
+   user allowlist separately controls installed local plugin startup;
+   neither mechanism sandboxes a subprocess. Container/VM guidance is
+   stated loudly in docs and startup copy.
    Rejected: default-deny (against the stated product leaning) and
    silent permissiveness (no documented boundary at all).
 3. **Policy is a seam, `dsh`-style, never compiled out.**
@@ -110,10 +113,11 @@ is no hot reload or hosted registry.
    and replaceable so gates turn on via config without forking core.
    The minimal shippable gate is destructive-tool prompting (the one
    gate `omp` kept).
-4. **One manifest shape across four authoring tiers.**
+4. **One manifest shape across the supported authoring tiers.**
    Skill (markdown + scripts, minutes) → script plugin (SDK, no
-   protocol code) → cargo plugin (compiled Rust) → WASM (sandboxed).
-   Sandboxing is a trust decision orthogonal to authoring tier.
+   protocol code) → cargo plugin (compiled Rust). The WASM substrate
+   is an experimental execution substrate; a public WASM authoring
+   tier remains EVE-82. No authoring tier implies sandboxing.
    Rejected: separate manifest per tier (fragments the ecosystem).
 5. **Loadout is a named bundle, not the core.**
    `eve-core` stays minimal; the default install composes versioned
