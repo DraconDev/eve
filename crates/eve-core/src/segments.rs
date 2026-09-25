@@ -334,9 +334,14 @@ pub struct SegmentSet {
     config: SegmentConfig,
     summaries: Vec<SegmentSummary>,
     active: SessionWriter<File>,
-    /// Global durable high-water across all segments (the head alone
-    /// regresses to empty right after a rollover).
+    /// Global durable high-water across all segments. This is distinct
+    /// from `written_high`: relaxed appends may be flushed before they
+    /// become durable.
     high: Option<Sequence>,
+    /// Highest physically written sequence, including relaxed frames
+    /// awaiting an explicit or threshold commit. Used for dense ordering
+    /// and parent links; never exposed as durable high-water.
+    written_high: Option<Sequence>,
     /// Session budget ledger: disk truth plus outstanding reservations.
     ledger: QuotaLedger,
     /// In-flight call admissions (EVE-12): lifecycle, reservation
@@ -352,7 +357,7 @@ impl SegmentSet {
     }
 
     fn expected_next(&self) -> Result<Option<Sequence>, WriterError> {
-        match self.high {
+        match self.written_high {
             None => Ok(Some(Sequence::FIRST)),
             Some(high) => Ok(Some(
                 high.next().map_err(|_| JournalError::SequenceExhausted)?,
@@ -362,7 +367,7 @@ impl SegmentSet {
 
     /// Highest durably acknowledged sequence across all segments.
     pub fn high_water(&self) -> Option<Sequence> {
-        self.high
+        self.active.high_water()
     }
 
     pub fn session(&self) -> &SessionId {
@@ -385,7 +390,11 @@ impl SegmentSet {
     /// Commits relaxed pending frames on the active head. Sealed segments are
     /// always committed before sealing, so replay never meets pending tails.
     pub fn commit(&mut self) -> Result<Option<Sequence>, WriterError> {
-        self.active.commit()
+        let through = self.active.commit()?;
+        if through.is_some() {
+            self.high = through;
+        }
+        Ok(through)
     }
 
     /// Appends one envelope, rolling over first when the frame would exceed
@@ -447,7 +456,12 @@ impl SegmentSet {
             self.ledger.release(reservation);
             return Err(error);
         }
-        self.high = Some(event.sequence);
+        self.written_high = Some(event.sequence);
+        match &ack {
+            Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
+            Ack::GroupDurable(receipt) => self.high = Some(receipt.through()),
+            Ack::FlushedNotDurable(_) => {}
+        }
         let head = self.summaries.last_mut().expect("head after rollover");
         head.bytes = head
             .bytes
@@ -484,8 +498,12 @@ impl SegmentSet {
             .write(true)
             .create_new(true)
             .open(&path)?;
-        let active =
-            SessionWriter::create_continuing(storage, self.session.clone(), self.mode, self.high)?;
+        let active = SessionWriter::create_continuing(
+            storage,
+            self.session.clone(),
+            self.mode,
+            self.written_high,
+        )?;
         crate::lock::sync_parent(&path)?;
         let bytes = fs::metadata(&path)?.len();
         self.summaries.push(SegmentSummary {
@@ -962,7 +980,7 @@ impl SegmentSet {
             session: self.session.clone(),
             branch,
             sequence,
-            parent: self.high,
+            parent: self.written_high,
             kind: EventKind::CallSettled,
             call: Some(id.clone()),
             plugin: None,
@@ -1026,7 +1044,12 @@ impl SegmentSet {
             return Err(error);
         }
         self.consume_earmark(id, earmark);
-        self.high = Some(event.sequence);
+        self.written_high = Some(event.sequence);
+        match &ack {
+            Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
+            Ack::GroupDurable(receipt) => self.high = Some(receipt.through()),
+            Ack::FlushedNotDurable(_) => {}
+        }
         let head = self.summaries.last_mut().expect("head after rollover");
         head.bytes = head
             .bytes
@@ -1149,6 +1172,7 @@ impl LockedSegmentWriter {
                 }],
                 active,
                 high: None,
+                written_high: None,
                 ledger,
                 calls: HashMap::new(),
             };
@@ -1286,6 +1310,7 @@ impl LockedSegmentWriter {
             summaries: checked,
             active: head.expect("head writer"),
             high,
+            written_high: high,
             ledger,
             calls: HashMap::new(),
         };

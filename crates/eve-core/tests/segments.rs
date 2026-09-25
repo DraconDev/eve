@@ -1,7 +1,7 @@
 //! Segment rollover keeps every acknowledged byte and replays incrementally.
 use eve_core::journal::{Journal, JournalError, ReplayItem};
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
-use eve_core::writer::WriteMode;
+use eve_core::writer::{Ack, RelaxedLimits, WriteMode};
 use eve_core::{
     encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
 };
@@ -148,6 +148,28 @@ fn rollover_is_lossless_and_byte_exact_across_segments() {
         })
         .unwrap();
     assert_eq!(bytes, single_bytes);
+}
+
+#[test]
+fn relaxed_segment_high_water_excludes_flushed_only_frames() {
+    let root = dir("relaxed-high-water");
+    let set_dir = root.join("set.segments");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+        &set_dir,
+        session(),
+        WriteMode::Relaxed(RelaxedLimits {
+            max_bytes: 1 << 20,
+            max_records: 16,
+        }),
+        config(),
+    )
+    .unwrap();
+    let ack = writer.append(&raw(1)).unwrap();
+    assert!(matches!(ack, Ack::FlushedNotDurable(_)));
+    assert_eq!(writer.high_water(), None, "flush is not durability");
+    assert!(matches!(writer.append(&raw(2)), Ok(Ack::FlushedNotDurable(_))));
+    assert_eq!(writer.commit().unwrap().map(|sequence| sequence.get()), Some(2));
+    assert_eq!(writer.high_water().map(|sequence| sequence.get()), Some(2));
 }
 
 #[test]
