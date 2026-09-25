@@ -533,6 +533,16 @@ fn package_inner(inputs: PackageInputs<'_>) -> Result<PackageReport, String> {
     let triple = target_triple
         .map(str::to_string)
         .unwrap_or_else(detect_target_triple);
+    if triple.is_empty()
+        || triple == "."
+        || triple == ".."
+        || triple.len() > 64
+        || !triple
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("target triple must be a safe ASCII component".to_string());
+    }
     let bundle_name = format!("{}-{}-{}.tar.gz", spec.name, spec.version, triple);
     let bundle = out_dir.join(&bundle_name);
     let mtime_epoch = epoch
@@ -602,6 +612,16 @@ fn package_inner(inputs: PackageInputs<'_>) -> Result<PackageReport, String> {
 }
 
 /// Best-effort host triple via `rustc -vV`; never fails packaging.
+fn valid_target_component(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 fn detect_target_triple() -> String {
     std::process::Command::new("rustc")
         .arg("-vV")
@@ -882,6 +902,14 @@ mod tests {
             assert!(member.binary.is_some(), "{} names a binary", member.name);
             assert!(!member.methods.is_empty(), "{} names its ABI", member.name);
         }
+    }
+
+    #[test]
+    fn package_target_component_rejects_path_syntax() {
+        assert!(valid_target_component("x86_64-unknown-linux-gnu"));
+        assert!(!valid_target_component("../outside"));
+        assert!(!valid_target_component("x/y"));
+        assert!(!valid_target_component(""));
     }
 
     #[test]

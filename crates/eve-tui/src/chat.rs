@@ -574,6 +574,19 @@ impl CommandPalette {
         self.selected
     }
 
+    pub fn visible_window(&self, height: usize) -> (usize, usize) {
+        let count = self.filtered().len();
+        if count == 0 || height == 0 {
+            return (0, 0);
+        }
+        let height = height.min(count);
+        let start = self
+            .selected
+            .saturating_sub(height - 1)
+            .min(count - height);
+        (start, start + height)
+    }
+
     pub fn open(&mut self) {
         self.query.clear();
         self.selected = 0;
@@ -1392,13 +1405,15 @@ impl ChatView {
                 format!("/{}", self.palette.query())
             };
             let mut items = Vec::with_capacity(filtered.len());
+            let content_height = palette_take.saturating_sub(2) as usize;
+            let (start, end) = self.palette.visible_window(content_height);
             if filtered.is_empty() {
                 items.push(ListItem::new(Line::from(vec![Span::styled(
                     "  no matching commands",
                     Style::default().fg(Color::DarkGray),
                 )])));
             } else {
-                for (index, command) in filtered.iter().enumerate() {
+                for (index, command) in filtered.iter().enumerate().take(end).skip(start) {
                     let marker = if index == selected { "› " } else { "  " };
                     let destructive = if command.destructive {
                         " destructive"

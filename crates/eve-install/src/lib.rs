@@ -829,12 +829,11 @@ fn runtime_manifest_files(root: &Path, manifest: &Manifest) -> Result<(), Instal
                 });
             };
             current.push(component);
-            let metadata = fs::symlink_metadata(&current).map_err(|error| {
-                InstallError::Manifest {
+            let metadata =
+                fs::symlink_metadata(&current).map_err(|error| InstallError::Manifest {
                     name: manifest.name.clone(),
                     reason: format!("cannot stat {:?}: {error}", file.path),
-                }
-            })?;
+                })?;
             if metadata.file_type().is_symlink() {
                 return Err(InstallError::Manifest {
                     name: manifest.name.clone(),

@@ -30,12 +30,12 @@ fn usage() -> ! {
     eprintln!("       eve plugin trace <binary> <frames-file> [--timeout <secs>]");
     eprintln!("       eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]");
     eprintln!("       eve plugin add <source> --name <n> [plugins-dir] [--replace]");
-    eprintln!("       eve plugin add <remote> --git-commit <sha> --name <n> [plugins-dir] [--replace] [--git-bin <path>]");
+    eprintln!("       eve plugin add <local-path> --name <n> [plugins-dir] [--replace]");
     eprintln!("       eve plugin add --cargo <project-dir> --name <n> [plugins-dir] [--replace] [--cargo-bin <path>]");
     eprintln!("       eve plugin add --bundle <file> --sha256 <hex> --name <n> [plugins-dir] [--replace] [--tar-bin <path>]");
     eprintln!("       eve plugin list [plugins-dir]");
     eprintln!("       eve plugin status <name> [plugins-dir]");
-    eprintln!("       eve plugin update <name> <source> [plugins-dir] [--git-commit <sha> --git-bin <path>] [--cargo --cargo-bin <path>] [--bundle --sha256 <hex> --tar-bin <path>]");
+    eprintln!("       eve plugin update <name> <local-path> [plugins-dir]");
     eprintln!("       eve plugin remove <name> [plugins-dir]");
     eprintln!("       eve plugin enable|disable <name> [plugins-dir]");
     eprintln!("       eve plugin loadout");

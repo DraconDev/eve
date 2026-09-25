@@ -4759,7 +4759,10 @@ mod tests {
         };
         eve_core::session_state::save(&dir, &state).expect("state saves");
         let reopened = session(&dir, None);
-        assert_eq!(reopened.agent_loop.approval_rule(SHELL_TOOL), PolicyRule::Deny);
+        assert_eq!(
+            reopened.agent_loop.approval_rule(SHELL_TOOL),
+            PolicyRule::Deny
+        );
         assert!(system_lines(&reopened)
             .iter()
             .any(|line| line.contains("unknown; using deny")));

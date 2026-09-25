@@ -571,7 +571,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandCategory::Loadout,
             CommandSurface::Argv,
             "manage local plugins and loadouts",
-            "eve plugin <new|dev|trace|add|list|status|enable|disable|loadout>",
+            "eve plugin <new|dev|trace|package|add|update|list|status|remove|enable|disable|loadout>",
         ),
         spec(
             CommandId::Replay,

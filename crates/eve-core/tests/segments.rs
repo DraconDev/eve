@@ -167,8 +167,14 @@ fn relaxed_segment_high_water_excludes_flushed_only_frames() {
     let ack = writer.append(&raw(1)).unwrap();
     assert!(matches!(ack, Ack::FlushedNotDurable(_)));
     assert_eq!(writer.high_water(), None, "flush is not durability");
-    assert!(matches!(writer.append(&raw(2)), Ok(Ack::FlushedNotDurable(_))));
-    assert_eq!(writer.commit().unwrap().map(|sequence| sequence.get()), Some(2));
+    assert!(matches!(
+        writer.append(&raw(2)),
+        Ok(Ack::FlushedNotDurable(_))
+    ));
+    assert_eq!(
+        writer.commit().unwrap().map(|sequence| sequence.get()),
+        Some(2)
+    );
     assert_eq!(writer.high_water().map(|sequence| sequence.get()), Some(2));
 }
 
