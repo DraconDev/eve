@@ -127,9 +127,7 @@ impl SessionService for CliWebService {
             Some(raw) => match eve_core::Sequence::new(raw) {
                 Ok(sequence) => Some(sequence),
                 Err(eve_core::SequenceError::Reserved) => None,
-                Err(error) => {
-                    return Err(ServiceError::new("invalid-request", error.to_string()))
-                }
+                Err(error) => return Err(ServiceError::new("invalid-request", error.to_string())),
             },
         };
         let page = reader

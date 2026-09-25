@@ -44,9 +44,7 @@ macro_rules! require_loadout_binaries {
         let parent = dir.parent().map(|up| up.to_path_buf());
         let available = |binary: &str| {
             dir.join(binary).is_file()
-                || parent
-                    .as_ref()
-                    .is_some_and(|up| up.join(binary).is_file())
+                || parent.as_ref().is_some_and(|up| up.join(binary).is_file())
         };
         let missing: Vec<&str> = ["eve-fs", "eve-bash", "eve-git"]
             .into_iter()
