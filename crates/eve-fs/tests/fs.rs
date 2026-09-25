@@ -2,6 +2,7 @@
 //! subprocess path: exact edits, stale/ambiguous conflicts, denial
 //! before dispatch, limits, and failures. No sleeps: every wait is a
 //! supervisor-side deadline.
+#![allow(clippy::unwrap_used)]
 
 use eve_core::ids::PluginId;
 use eve_fs::{descriptors, manifest, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, METHODS};

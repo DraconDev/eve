@@ -47,5 +47,10 @@ publish = false
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 
+[workspace.lints.clippy]
+# Production targets are checked with `-D warnings`; test-only
+# fixtures may use unwrap/expect for concise assertions.
+unwrap_used = "deny"
+
 [profile.release]
 lto = "thin"

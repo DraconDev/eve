@@ -10,8 +10,8 @@ fn child() -> FixtureProcess {
         Path::new(env!("CARGO_BIN_EXE_eve-fixture-child")),
         Duration::from_secs(5),
     )
-    .unwrap();
-    assert_eq!(child.receive().unwrap(), Reply::Ready);
+    .expect("fixture child starts");
+    assert_eq!(child.receive().expect("fixture child ready"), Reply::Ready);
     child
 }
 

@@ -54,10 +54,12 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   use `.expect("reason")` with a message naming the invariant, or return
   a typed error; `.unwrap()` appears only in tests. Shared lints come
   from `[lints] workspace = true` in every crate (`unsafe_code =
-  "forbid"`, `missing_debug_implementations = "warn"`, clippy `-D
-  warnings` over `--all-targets`). `tests/fixtures/quality/clippy.rs`
-  is the standing proof the gate catches `clippy::unwrap_used` where a
-  crate opts in.
+  "forbid"`, `missing_debug_implementations = "warn"`, and
+  `clippy::unwrap_used = "deny"`). The standard clippy gate checks
+  workspace libraries and binaries with `-D warnings`; integration
+  tests remain ordinary Rust tests and may use concise `unwrap`/`expect`
+  assertions. `tests/fixtures/quality/clippy.rs` is the standing proof
+  the gate catches `clippy::unwrap_used` in a crate that opts in.
 - MSRV floor is 1.95 (`rust-version.workspace`), checked by the
   `verify.sh` msrv gate on the pinned toolchain: no post-1.95 language
   or library features, no new dependencies without vendoring.

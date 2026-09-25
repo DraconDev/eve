@@ -1,5 +1,6 @@
 //! Capped core snapshots: valid snapshots accelerate, every defect falls
 //! back to journal replay, and old/new/temp allocations charge one budget.
+#![allow(clippy::unwrap_used)]
 use eve_core::journal::ReplayItem;
 use eve_core::quota::{accounted_len, QuotaConfig, QuotaLedger};
 use eve_core::segments::{AdmissionConfig, CallOutcome, LockedSegmentWriter, SegmentConfig};

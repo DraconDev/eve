@@ -1,6 +1,7 @@
 //! Unit 8 discovery gate: rival context files load read-only in a
 //! fixed order, and discovery never executes, writes, or converts
 //! anything. Temp dirs only; no ambient files.
+#![allow(clippy::unwrap_used)]
 
 use eve_config::discover::{discover_project_docs, DOC_FILE_MAX, DOC_TOTAL_MAX, PROJECT_DOC_NAMES};
 use std::path::{Path, PathBuf};

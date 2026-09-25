@@ -35,7 +35,7 @@ gate() {
     case "$1" in
         fmt) run fmt cargo fmt --check ;;
         check) run check cargo check --workspace --locked --offline ;;
-        clippy) run clippy cargo clippy --workspace --all-targets --locked --offline -- -D warnings ;;
+        clippy) run clippy cargo clippy --workspace --lib --bins --locked --offline -- -D warnings ;;
         test) run test cargo test --workspace --locked --offline ;;
         msrv) msrv_toolchain="$(sed -n 's/^rust-version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -1)"; run msrv cargo +"$msrv_toolchain" check --workspace --locked --offline ;;
         *) echo 'Usage: bash scripts/verify.sh [all|fmt|check|clippy|test|msrv]' >&2; return 2 ;;

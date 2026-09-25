@@ -2,6 +2,7 @@
 //! secrets, redaction, and no automatic execution of
 //! repo-suggested plugins. Temp files only; no environment
 //! mutation (credential lookups use injected fixtures).
+#![allow(clippy::unwrap_used)]
 
 use eve_config::{parse_layer, Config, ConfigError, EffectiveConfig, LayerKind, MAX_CONFIG_BYTES};
 use std::collections::HashMap;

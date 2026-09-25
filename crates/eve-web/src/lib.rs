@@ -373,7 +373,7 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()>
         409 => "Conflict",
         _ => "Internal Server Error",
     };
-    write!(stream, "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}", response.status, response.content_type, response.body.as_bytes().len(), response.body)
+    write!(stream, "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}", response.status, response.content_type, response.body.len(), response.body)
 }
 
 fn json_escape(value: &str) -> String {
