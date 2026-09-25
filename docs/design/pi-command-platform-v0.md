@@ -1,41 +1,43 @@
-# Pi command platform v0
+# CLI + web command platform v0
 
 ## Status and scope
 
-This document is the contract for Eve's command-first terminal slice.
-It composes the existing typed command registry, `ChatSession`, pure TUI
-view model, durable `AgentLoop`, journal/replay path, approval policy,
-ABI-v0 plugin catalog, supervisor, and executor. It does not introduce a
-second agent runtime, a second plugin protocol, a TUI-owned dispatcher, or
-a hosted plugin service.
+This document is the contract for Eve's command-first local harness.
+Eve supports a plain CLI and a localhost web workbench. The TUI is
+retired as a product surface and removed from the supported runtime. The
+shared runtime is the existing typed command registry, `ChatSession`,
+durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
+catalog, supervisor, and executor. It does not introduce a second agent
+runtime, a second plugin protocol, a frontend-owned dispatcher, or a
+hosted plugin service.
 
 The implementation is original and offline-first. Interaction patterns
-from Pi, Codex, and xAI/Grok are conceptual references only; Eve does not
-copy upstream source, visual assets, protocol bytes, or product-specific
-branding. Public research is context, never a build or verification
-prerequisite.
+from Pi, DeepSeek Harness, Codex, and xAI/Grok are conceptual references
+only; Eve does not copy upstream source, visual assets, protocol bytes,
+or product-specific branding. Public research is context, never a build
+or verification prerequisite.
 
 ## One command authority
 
 ```text
-eve argv ───────────────┐
-                        ▼
-                CommandRegistry
-              (name + surface only)
-                        │ raw argument tail
-                        ▼
-                ChatSession dispatch
-                        │
-        ┌───────────────┴────────────────┐
-        ▼                                ▼
-  durable AgentLoop              pure ChatView/TUI
-  policy + journal               transcript + palette
-        │
-        ▼
-ToolCatalog → ToolExecutor → Supervisor
-        ▲
-        │
-ABI-v0 default loadout + explicitly enabled local plugins
+eve argv / web API ───────────┐
+                              ▼
+                      CommandRegistry
+                    (name + surface only)
+                              │ raw argument tail
+                              ▼
+                      ChatSession dispatch
+                              │
+                    ┌─────────┴─────────┐
+                    ▼                   ▼
+              durable AgentLoop       web projection
+              policy + journal       transcript/events
+                    │
+                    ▼
+          ToolCatalog → ToolExecutor → Supervisor
+                    ▲
+                    │
+       ABI-v0 default loadout + enabled local plugins
 ```
 
 `CommandRegistry` is the only vocabulary. It resolves a canonical name or
@@ -45,11 +47,12 @@ trust markers, and destructive/mutating markers. The established leaf
 parser remains authoritative for the untouched argument tail. Handlers
 dispatch on `CommandId`, not an unvalidated string comparison.
 
-`ChatSession` is the single session seam used by interactive and headless
+`ChatSession` is the single session seam used by CLI and web
 frontends. It resolves a slash line, invokes the existing command handler,
-and owns any journal, approval, provider, or tool effects. `eve-tui`
-projects metadata into owned presentation values and returns palette
-actions; it does no filesystem, provider, plugin, or terminal I/O.
+and owns any journal, approval, provider, or tool effects. The web
+adapter projects the neutral `SessionView` and reads durable replay data;
+it does no filesystem, provider, plugin, or rendering work beyond the
+local HTTP transport.
 
 ### Resolution rules
 
@@ -149,7 +152,25 @@ so an argument-taking, cross-surface, or potentially destructive command is
 informative before execution. Markers do not auto-approve or auto-deny:
 the existing approval policy remains authoritative.
 
-## Visual contract and deterministic evidence
+## Web workbench state model
+
+The web client is a projection, not a second dispatcher. The daemon owns
+one `ChatSession` per local session root and serializes commands onto it.
+The browser receives bounded JSON projections for session state, replay
+events, approvals, and tool status. `GET /api/v1/events` reads the
+canonical journal through `eve-frontend`; it never synthesizes a second
+event log. The local HTTP listener binds only to `127.0.0.1`, caps
+request bodies, and returns explicit JSON errors. Browser state must
+converge after reload because the journal and session watermark remain
+authoritative.
+
+The first web slice is intentionally small: a session list, live
+transcript projection, prompt submission, approval/cancel actions, and
+replay pagination. PTY/command attachment and multi-session mission
+control are follow-up work over the same service contract, not a parallel
+runtime.
+
+## Transport contract and deterministic evidence
 
 ### Reading the supplied reference
 
@@ -177,22 +198,23 @@ loadout/provider/model/trust/policy/phase status line, and a persistent
 composer. State arrives through `ChatView`'s existing plain view-model
 methods; styling and layout do not create a second event path.
 
-Deterministic terminal snapshots in `crates/eve-tui/tests/golden.rs` cover
-empty, streaming, tool, approval, recoverable error, palette, help, and
-diff states. Keyboard tests cover filtering, argument tails, exact-name
-precedence, wrapping, Enter, Escape, no-match dispatch, and keyboard
-priority while an approval is pending. The `ChatSession` tests compare
-interactive `/help` with the headless projection and pin the shared
-metadata. These tests use `TestBackend`; no timing, terminal size probing,
-network, provider, or filesystem input is involved.
+Deterministic web/headless tests cover the same state transitions:
+empty, streaming, tool, approval, recoverable error, help, diff, replay
+pagination, and approval actions. Keyboard-oriented tests remain as
+compatibility coverage while the TUI is removed, but they are not a
+supported product gate. The web crate's JSON escaping, request bounds,
+loopback binding, and durable replay tests are the current frontend
+contract. No timing, terminal probing, network provider, or user-file
+input is involved.
 
 ## Default coding loadout and local plugin lifecycle
 
 ### Default loadout
 
 `default` and `coding` are aliases of the existing
-`dist/loadout/default.json` ABI-v0 bundle. The seven first-party members
-are `core`, `provider`, `skills`, `tui`, `fs`, `bash`, and `git`. Together
+`dist/loadout/default.json` ABI-v0 bundle. The curated runtime members
+are `core`, `provider`, `skills`, `fs`, `bash`, and `git`; the retired
+`tui` member is no longer a product loadout component. Together
 they expose the dependable local primitives for session/provider work,
 project documents, filesystem read/write/edit, shell, and git. Optional
 plugins are not part of this curated bundle and remain off unless the
@@ -311,9 +333,9 @@ this slice.
 |---|---|
 | One typed argv/session vocabulary and stable errors | `crates/eve-cli/tests/command_registry.rs`; unit tests in `crates/eve-cli/src/command_registry.rs` |
 | Session/headless help metadata parity | `headless_and_palette_help_share_typed_metadata` in `crates/eve-cli/src/session.rs` |
-| Palette state, exact-first-token filtering, arguments, wrapping, Enter/Escape | `crates/eve-tui/tests/command_palette.rs` |
+| Palette state and exact-first-token filtering | `crates/eve-web/src/view.rs` and CLI/session tests |
 | Approval owns keyboard priority | `pending_approval_keeps_keyboard_priority_over_an_open_palette` in `crates/eve-cli/src/session.rs` |
-| Required visual states and stable layout | `crates/eve-tui/tests/golden.rs` and `crates/eve-tui/tests/golden/*.snap` |
+| Web projection and durable replay | `crates/eve-web` tests and `crates/eve-cli` web adapter |
 | Inert discovery, allowlisting, ABI-v0 validation, shared activation, rollback | `crates/eve-cli/tests/local_plugins.rs` and `crates/eve-install/tests/install.rs` |
 | Default seven-member loadout through the production path | `crates/eve-m0/tests/loadout_gate.rs`, `crates/eve-cli/tests/coding_session.rs`, and `dist/loadout/default.json` |
 | Exact community facts and honest safety wording | `crates/eve-community/tests/guide.rs` and `docs/community/plugin-guide.md` |

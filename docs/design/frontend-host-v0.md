@@ -1,10 +1,10 @@
 # Frontend host contract v0 (`eve-frontend`)
 
 Versioned, transport-independent contract between the session host
-and its frontends (TUI, RPC, headless). It describes WHO may read a
+and its CLI, web, and headless frontends. It describes WHO may read a
 session, WHAT they receive, and HOW versions stay compatible. It is
-not a widget toolkit: ratatui arrives with EVE-21 behind this same
-contract, and the contract never names a rendering library.
+not a widget toolkit or a rendering library; the retired TUI is not a
+supported surface.
 
 ## Non-goals
 
@@ -25,18 +25,17 @@ contract, and the contract never names a rendering library.
   match — anything else fails as `IncompatibleContract { have, want
   }`. Strict v0: forward compatibility is a named future version's
   job, not a silent assumption.
-- `FrontendKind::{Tui, Rpc, Headless}` with wire tags
-  `"tui" | "rpc" | "headless"`. Unknown kind strings are refused
-  visibly (`UnknownKind`); the negotiated kind is echoed back and
-  stays attached to the session.
+- `FrontendKind::{Rpc, Headless}` with wire tags `"rpc" | "headless"`.
+  Unknown kind strings are refused visibly (`UnknownKind`); the
+  negotiated kind is echoed back and stays attached to the session.
+  The web adapter uses the RPC/read projection contract.
 - `Capability::{History, LiveEvents, SessionInfo}` with wire tags
   `"history" | "live-events" | "session-info"`. Unknown capability
   strings are refused (`UnknownCapability`). Calls without the
   matching grant fail as `MissingCapability` — never as empty
   success.
-- Per-kind obligations (documented, enforced where checkable):
-  TUI honors `truncated` by re-requesting with `after` (viewport
-  discipline); RPC surfaces version errors to its peer verbatim;
+- Per-kind obligations (documented, enforced where checkable): the
+  web/RPC projection honors `truncated` by re-requesting with `after`;
   headless never blocks on input. v0 checks: kind echoed, unknown
   kinds refused, truncation flagged.
 
@@ -76,9 +75,8 @@ Empty (not yet written) directories read as empty history.
 
 `eve_frontend::headless::HeadlessRunner`: handshakes as Headless,
 `catch_up` then `join_live` batches through a transcript reducer.
-It drives the identical `Session` methods as any test frontend, so
-parity is structural, not asserted folklore. `eve replay <session-segments-dir> <session-id>`
-wires the runner into the CLI as the non-test consumer.
+The CLI web adapter and replay command use the same canonical journal
+path; web presentation state is a projection, not a second event source.
 
 ## Compatibility promise
 

@@ -22,10 +22,11 @@ bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
 registry now serves both `eve` argv and interactive slash commands.
-The command palette, original terminal visual language, deterministic
-golden states, and local-only plugin activation bridge are specified in
+The command palette, web workbench, deterministic projection states, and
+local-only plugin activation bridge are specified in
 `docs/design/pi-command-platform-v0.md` and covered by the
-`eve-tui`/`eve-cli` seams rather than a parallel runtime.
+`eve-web`/`eve-cli` seams rather than a parallel runtime. The TUI is
+retired from the supported product surface.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
@@ -42,8 +43,8 @@ sandboxed. The next phases are:
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
 4. **UX depth:** refine the shipped command palette, diff/checkpoint/
-   approval views, and sparse status over the same pure TUI model; keep
-   keyboard, help, and headless/TUI contracts stable.
+   approval views, and sparse status over the same web-neutral model; keep
+   CLI, help, headless, and web contracts stable.
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -52,10 +53,10 @@ sandboxed. The next phases are:
 - **Codex (Rust) — the pace car.** Ahead on everything a daily
 driver touches: multi-provider auth, model switching, streaming
 render, slash commands, approvals UX, `exec` mode for CI,
-sandboxing, project docs. Eve's answers: EVE-53–EVE-62 close
-the chat gap one contract at a time; Eve's edge to build is
-the durable journal underneath (every turn replayable, every
-byte budgeted) — Codex can't reconstruct what it didn't record.
+project docs, and local web workbenches. Eve's answers: EVE-53–EVE-62
+close the chat gap one contract at a time; Eve's edge to build is
+the durable journal underneath (every turn replayable, every byte
+budgeted) — Codex can't reconstruct what it didn't record.
 - **Pi (this harness) — the orchestration bar.** Subagents,
 skills, hooks, checkpoints, long-run supervision. Eve's
 plugin protocol + conformance rig is arguably *stricter* than
@@ -80,8 +81,9 @@ closing the chat gap.
   with tight permissions, `eve login/logout/models`, per-provider
   model list on the OpenAI HTTP/SSE bones. Keys never in logs.
 - **EVE-53: real chat completions.** Streaming POST, SSE parsing
-  into the TUI renderer, retries with backoff, timeouts, per-model
-  context budgets. Manual-key first, catalog-driven right after.
+  into the web/headless projections, retries with backoff, timeouts,
+  per-model context budgets. Manual-key first, catalog-driven right
+  after.
 - **EVE-54: provider matrix.** OpenAI-compatible base + Anthropic,
   DeepSeek, xAI (Grok), Gemini mappings. Take: Codex's provider
   table approach — one auth shape, per-provider request shaping.
@@ -134,7 +136,7 @@ closing the chat gap.
 
 Decided in the plugin-loadout program (`docs/design/plugin-loadout-v0.md`,
 Units 1–11 shipped): the v0 ABI is frozen with SDK-first authoring, the
-default loadout is core + fs/bash/git/provider/skills/TUI behind the
+default loadout is core + fs/bash/git/provider/skills behind the
 public ABI, safety is YOLO with the shell gate + project trust, and the
 core is hardened (workspace lints, O_EXCL placement, bounded reads,
 0600-atomic secret stores, 1.95 MSRV). Left for owners:
