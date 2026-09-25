@@ -2937,6 +2937,13 @@ impl ChatSession {
     /// past never inherits the future's grants — the next Ask
     /// prompts again); edited *files* stay edited. Unknown names
     /// refuse with the state untouched.
+    ///
+    /// Restore is transactional from the caller's perspective: the
+    /// pre-restore segment bytes are retained until the replacement
+    /// loop opens. If replacement or reopen fails, those bytes are
+    /// restored and the original loop is reopened before returning.
+    /// The temporary park loop is never left attached to the live
+    /// session on an error path.
     fn cmd_restore(&mut self, arg: Option<&str>) {
         let Some(name) = arg else {
             self.cmd_checkpoint(None);
@@ -2947,15 +2954,20 @@ impl ChatSession {
             return;
         };
         let snapshot = snapshot.files.clone();
+        let original = match snapshot_segments(&self.root) {
+            Ok(files) => files,
+            Err(reason) => {
+                self.view.show_error(&reason);
+                return;
+            }
+        };
         let rule = self.agent_loop.approval_rule(SHELL_TOOL);
-        if let Err(reason) = restore_segments(&self.root, &snapshot) {
-            self.view.show_error(&reason);
-            return;
-        }
+
         // The session lock refuses same-process double-opens by
-        // design, so the old loop must drop before the new one
-        // opens: park a throwaway loop on a temp dir (releasing the
-        // real lock), reopen for real, then let the throwaway drop.
+        // design, so the old loop must drop before the replacement
+        // can open. Keep the old loop in a local until the park
+        // loop is ready; after the swap it is the only thing that
+        // can be restored if the replacement cannot be constructed.
         let park_seq = RESTORE_PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let park_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2980,30 +2992,32 @@ impl ChatSession {
             self.destructive_ask,
             None,
         );
-        let mut parked = match parked {
+        let parked = match parked {
             Ok(parked) => parked,
             Err(reason) => {
+                let _ = std::fs::remove_dir_all(&park);
                 self.view
                     .show_error(&format!("restore parked nothing: {reason}"));
                 return;
             }
         };
-        std::mem::swap(&mut self.agent_loop, &mut parked);
-        // The old loop held the real lock: it must die before the
-        // real reopen (the park loop now owns the session field,
-        // holding only the temp lock).
-        drop(parked);
+        let old_loop = std::mem::replace(&mut self.agent_loop, parked);
+        drop(old_loop);
+
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
-        match Self::open_loop_settled(
-            &self.root,
-            &queue,
-            &self.calls,
-            &self.shell_limits,
-            &self.shell_output,
-            &self.sandbox,
-            self.destructive_ask,
-            Some(&self.project_dir),
-        ) {
+        let restore_result = restore_segments(&self.root, &snapshot).and_then(|()| {
+            Self::open_loop_settled(
+                &self.root,
+                &queue,
+                &self.calls,
+                &self.shell_limits,
+                &self.shell_output,
+                &self.sandbox,
+                self.destructive_ask,
+                Some(&self.project_dir),
+            )
+        });
+        match restore_result {
             Ok(loop_) => {
                 self.agent_loop = loop_;
                 self.queue = queue;
@@ -3012,8 +3026,41 @@ impl ChatSession {
                 self.apply_policy_rule(rule);
             }
             Err(reason) => {
-                self.view
-                    .show_error(&format!("restore reopened nothing: {reason}"));
+                // The replacement may have failed after partially
+                // changing files. Restore the exact pre-operation
+                // bytes and reopen the original journal before
+                // reporting the failed restore.
+                let rollback = restore_segments(&self.root, &original);
+                let rollback_queue: Rc<RefCell<VecDeque<ProviderEvent>>> =
+                    Rc::new(RefCell::new(VecDeque::new()));
+                let reopened = rollback.and_then(|()| {
+                    Self::open_loop_settled(
+                        &self.root,
+                        &rollback_queue,
+                        &self.calls,
+                        &self.shell_limits,
+                        &self.shell_output,
+                        &self.sandbox,
+                        self.destructive_ask,
+                        Some(&self.project_dir),
+                    )
+                });
+                match reopened {
+                    Ok(loop_) => {
+                        self.agent_loop = loop_;
+                        self.queue = rollback_queue;
+                        self.apply_policy_rule(rule);
+                        self.view.show_error(&format!(
+                            "restore failed; original session reopened: {reason}"
+                        ));
+                    }
+                    Err(rollback_reason) => {
+                        self.view.show_error(&format!(
+                            "restore failed ({reason}); original session could not be reopened: {rollback_reason}"
+                        ));
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&park);
                 return;
             }
         }

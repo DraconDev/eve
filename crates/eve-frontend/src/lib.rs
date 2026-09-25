@@ -170,6 +170,11 @@ pub struct FrontendEvent {
     pub payload: Vec<u8>,
 }
 
+fn recovery_notice_visible(after: Option<Sequence>, notice: &RecoveredTail) -> bool {
+    let after_n = after.map(|sequence| sequence.get()).unwrap_or(0);
+    after_n < notice.last_complete.map_or(1, |sequence| sequence.get())
+}
+
 fn project(event: &EventEnvelope) -> FrontendEvent {
     let kind = match event.kind {
         EventKind::Message => "message",
@@ -323,6 +328,9 @@ impl Session {
                     }
                 }
                 ReplayItem::RecoveredTail(tail) => {
+                    if !recovery_notice_visible(after, &tail) {
+                        return true;
+                    }
                     recovery_notices.push(tail);
                     if !truncated && events.len() < MAX_REPLAY_EVENTS {
                         events.push(FrontendEvent {
