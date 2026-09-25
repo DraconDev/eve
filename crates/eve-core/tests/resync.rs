@@ -13,7 +13,7 @@ use eve_core::spine::{Spine, SpineLimits, Subscriber, SubscriberLimits};
 use eve_core::writer::WriteMode;
 use eve_core::{
     decode_envelope, BranchId, CallId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
-    SessionId,
+    SessionId, SpineEvent,
 };
 use std::collections::BTreeMap;
 
@@ -305,6 +305,32 @@ fn lagging_reducer_matches_uninterrupted_consumer() {
     full_sequence(&lagging.applied, 30);
     assert_eq!(lagging.calls, steady.calls);
     assert_eq!(lagging_cursor.consumed(), fx.journal.high_water());
+}
+
+#[test]
+fn lagged_batch_does_not_consume_post_gap_events() {
+    let cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let mut cursor = cursor;
+    let first = decode_envelope(&message(1)).unwrap();
+    let second = decode_envelope(&message(2)).unwrap();
+    let report = cursor
+        .join_live(
+            &mut reducer,
+            &[
+                SpineEvent::Event(first),
+                SpineEvent::Lagged {
+                    dropped: 1,
+                    first_dropped: 2,
+                    last_dropped: 2,
+                },
+                SpineEvent::Event(second),
+            ],
+        )
+        .unwrap();
+    assert_eq!(report.applied, 1);
+    assert_eq!(cursor.consumed().map(|sequence| sequence.get()), Some(1));
+    assert_eq!(reducer.applied, vec![1]);
 }
 
 #[test]

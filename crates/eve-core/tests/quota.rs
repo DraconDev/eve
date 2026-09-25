@@ -258,6 +258,23 @@ fn growth_across_block_boundary_never_exceeds_budget() {
 }
 
 #[test]
+fn session_state_scratch_is_counted_as_temp_not_foreign() {
+    let dir = root("state-scratch");
+    let set_dir = dir.join("set.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let scratch = dir.join(".session.cache.tmp.123.0");
+    std::fs::write(&scratch, vec![7; 32]).unwrap();
+    let ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        &dir,
+    )
+    .expect("state scratch is recoverable");
+    assert_eq!(ledger.usage().temp, accounted_len(32));
+}
+
+#[test]
 fn foreign_file_refuses_open() {
     let dir = root("foreign");
     let set_dir = dir.join("set.segments");

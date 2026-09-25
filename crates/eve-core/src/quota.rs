@@ -57,6 +57,20 @@ impl CategoryUsage {
     }
 }
 
+fn is_session_state_scratch(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(".session.cache.tmp.") else {
+        return false;
+    };
+    let mut parts = suffix.split('.');
+    let pid = parts.next().unwrap_or_default();
+    let sequence = parts.next().unwrap_or_default();
+    parts.next().is_none()
+        && !pid.is_empty()
+        && !sequence.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn classify(name: &str) -> Result<fn(&mut CategoryUsage, u64), WriterError> {
     if name.starts_with("seg-") && name.ends_with(".evej") {
         Ok(|usage: &mut CategoryUsage, cost| {
@@ -74,7 +88,7 @@ fn classify(name: &str) -> Result<fn(&mut CategoryUsage, u64), WriterError> {
         Ok(|usage: &mut CategoryUsage, cost| {
             usage.snapshots = usage.snapshots.saturating_add(cost);
         })
-    } else if name.ends_with(".tmp") {
+    } else if name.ends_with(".tmp") || is_session_state_scratch(name) {
         Ok(|usage: &mut CategoryUsage, cost| {
             usage.temp = usage.temp.saturating_add(cost);
         })

@@ -139,7 +139,11 @@ impl ResyncCursor {
                     if event.session != self.session {
                         return Err(ResyncError::ForeignSession);
                     }
-                    if self.consumed.is_none_or(|at| event.sequence > at) {
+                    if report.gap {
+                        // Events after a gap marker are not safe to apply:
+                        // the missing range must be replayed first.
+                        report.duplicates += 1;
+                    } else if self.consumed.is_none_or(|at| event.sequence > at) {
                         reducer.reduce(event);
                         self.consumed = Some(event.sequence);
                         report.applied += 1;
