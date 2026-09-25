@@ -52,7 +52,7 @@
 - [ ] FIX: MEDIUM: transcript windowing still materializes every row of an unbounded individual line (crates/eve-tui/src/chat.rs:1166-1203,1371-1431)
 - [x] FIX: HIGH: a crash-left session-state scratch filename is rejected as foreign by quota scanning and blocks later session opens (crates/eve-core/src/session_state.rs:299-330,crates/eve-core/src/quota.rs:60-89) — fixed in d78f354
 - [x] FIX: HIGH: resync advances its consumed cursor across an unresolved live gap, making dropped durable records unrecoverable (crates/eve-core/src/resync.rs:125-158) — fixed in d78f354
-- [ ] FIX: HIGH: relaxed segment high-water reports flushed-only records as durable (crates/eve-core/src/segments.rs:364-450,981-1030)
+- [x] FIX: HIGH: relaxed segment high-water reports flushed-only records as durable (crates/eve-core/src/segments.rs:364-450,981-1030) — fixed in f9acec6
 - [ ] FIX: MEDIUM: snapshot quota settlement double-charges replacements and subtracts costs for failed supersedes (crates/eve-core/src/snapshots.rs:263-343,crates/eve-core/src/quota.rs:190-205)
 - [ ] FIX: MEDIUM: AgentLoop discards recovery notices returned while repairing a torn segment (crates/eve-loop/src/lib.rs:383-420)
 - [ ] FIX: HIGH: the plugin-loadout plan claims project trust covers repo-local skills, templates, and plugins before that gate ships (docs/design/plugin-loadout-v0.md:24-29,101-108,docs/roadmap.md:147-151)
