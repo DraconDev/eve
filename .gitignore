@@ -145,7 +145,10 @@ web/games/wip/football-forever/docs/audit/
 # Order matters: git only re-includes a file whose parent directories are
 # themselves un-ignored, so `!dist/` has to come first.
 !dist/
+# Generated site output must stay untracked, or the sync daemon's
+# auto-stage-untracked step commits it alongside the tracked scripts.
 dist/site/
+dist/site/**
 dist/loadout/*/
 
 # Cargo build output at any depth, except the vendored source directory.
