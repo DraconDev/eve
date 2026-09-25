@@ -19,6 +19,7 @@ eve-install = { path = "../eve-install" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-tui = { path = "../eve-tui" }
 eve-frontend = { path = "../eve-frontend" }
+eve-web = { path = "../eve-web" }
 eve-loop = { path = "../eve-loop" }
 eve-skills = { path = "../eve-skills" }
 eve-supervise = { path = "../eve-supervise" }

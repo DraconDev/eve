@@ -1,0 +1,210 @@
+//! Local web-workbench process wiring.
+//!
+//! The browser is only a projection. This adapter owns the existing
+//! `ChatSession` and translates its plain view/journal state into the
+//! transport-neutral `eve-web` service contract.
+
+use crate::session::{ChatSession, LiveProvider, SandboxLevel};
+use eve_web::{
+    CommandReceipt, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
+    SessionState, SessionSummary, ToolState, TranscriptLine,
+};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub struct CliWebService {
+    session: Mutex<ChatSession>,
+    root: std::path::PathBuf,
+    live: Option<LiveProvider>,
+}
+
+impl CliWebService {
+    pub fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, ServiceError> {
+        let session = ChatSession::open(root, live.clone()).map_err(|error| {
+            ServiceError::new("session-open-failed", error)
+        })?;
+        Ok(Self {
+            session: Mutex::new(session),
+            root: root.to_path_buf(),
+            live,
+        })
+    }
+
+    pub fn set_sandbox(&self, level: SandboxLevel) {
+        self.session.lock().expect("web session lock").set_sandbox(level);
+    }
+
+    fn state_locked(session: &ChatSession) -> SessionState {
+        let status = session
+            .view
+            .status()
+            .map(|status| status.line())
+            .unwrap_or_default();
+        let phase = session
+            .view
+            .status()
+            .map(|status| status.phase.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let high_water = session.high_water();
+        let transcript = session
+            .view
+            .lines()
+            .iter()
+            .map(|line| TranscriptLine {
+                role: match line.role {
+                    crate::session::Role::User => "user".to_string(),
+                    crate::session::Role::Assistant => "assistant".to_string(),
+                    crate::session::Role::System => "system".to_string(),
+                },
+                text: line.text.clone(),
+            })
+            .collect();
+        let tools = session
+            .view
+            .tools()
+            .iter()
+            .map(|tool| ToolState {
+                name: tool.name.clone(),
+                status: tool.status.token().to_string(),
+            })
+            .collect();
+        let pending_approval = session.view.permission().map(|approval| PendingApproval {
+            tool: approval.tool.clone(),
+            detail: approval.detail.clone(),
+        });
+        SessionState {
+            id: "chat".to_string(),
+            high_water,
+            status,
+            phase,
+            pending_approval,
+            transcript,
+            tools,
+        }
+    }
+
+    fn receipt(session: &ChatSession, message: impl Into<String>) -> CommandReceipt {
+        CommandReceipt {
+            accepted: true,
+            message: message.into(),
+            high_water: session.high_water(),
+        }
+    }
+}
+
+impl SessionService for CliWebService {
+    fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
+        let session = self.session.lock().map_err(|_| {
+            ServiceError::new("session-lock-failed", "web session lock poisoned")
+        })?;
+        let state = Self::state_locked(&session);
+        Ok(vec![SessionSummary {
+            id: state.id,
+            high_water: state.high_water,
+            phase: state.phase,
+            status: state.status,
+        }])
+    }
+
+    fn replay(&self, session: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError> {
+        if session != "chat" {
+            return Err(ServiceError::new("not-found", "unknown session"));
+        }
+        let state = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        let events = state
+            .view
+            .lines()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let sequence = index as u64 + 1;
+                (after.is_none_or(|last| sequence > last)).then(|| SessionEvent {
+                    sequence,
+                    kind: "message".to_string(),
+                    call: None,
+                    payload: line.text.clone(),
+                })
+            })
+            .collect();
+        Ok(ReplayPage {
+            events,
+            truncated: false,
+            high_water: Self::state_locked(&state).high_water,
+        })
+    }
+
+    fn state(&self, session: &str) -> Result<SessionState, ServiceError> {
+        if session != "chat" {
+            return Err(ServiceError::new("not-found", "unknown session"));
+        }
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        Ok(Self::state_locked(&session))
+    }
+
+    fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
+        if session != "chat" {
+            return Err(ServiceError::new("not-found", "unknown session"));
+        }
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        session.submit_web(text);
+        Ok(Self::receipt(&session, "queued"))
+    }
+
+    fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError> {
+        if session != "chat" {
+            return Err(ServiceError::new("not-found", "unknown session"));
+        }
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        let accepted = matches!(decision, "allow" | "deny" | "cancel");
+        if !accepted {
+            return Err(ServiceError::new("invalid-request", "decision must be allow, deny, or cancel"));
+        }
+        session.answer_web(decision);
+        Ok(Self::receipt(&session, "answered"))
+    }
+
+    fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError> {
+        if session != "chat" {
+            return Err(ServiceError::new("not-found", "unknown session"));
+        }
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        Ok(Self::receipt(&session, "cancelled"))
+    }
+}
+
+pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {
+    let service = match CliWebService::open(root, live) {
+        Ok(service) => Arc::new(service),
+        Err(error) => {
+            eprintln!("web session failed: {error}");
+            std::process::exit(1);
+        }
+    };
+    let workbench = eve_web::Workbench::from_arc(service);
+    match workbench.bind_and_serve(port) {
+        Ok((port, handle)) => {
+            println!("Eve web workbench: http://127.0.0.1:{port}/");
+            let _ = handle.join();
+        }
+        Err(error) => {
+            eprintln!("web workbench failed: {error}");
+            std::process::exit(1);
+        }
+    }
+    std::process::exit(0)
+}

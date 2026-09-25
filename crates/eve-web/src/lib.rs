@@ -1,0 +1,632 @@
+//! Local web-workbench transport for Eve.
+//!
+//! This crate is deliberately transport-only: it serves a small,
+//! localhost-only HTTP/1.1 projection over a caller-owned session
+//! service. It does not own the AgentLoop, journal, provider, tools,
+//! or approval policy. The CLI daemon supplies the service and keeps
+//! the existing durable runtime as the single source of truth.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+
+pub const FRONTEND_NAME: &str = "eve-web";
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_HEADERS: usize = 32;
+const LOOPBACK: &str = "127.0.0.1";
+
+/// A host-owned session service consumed by the web transport.
+///
+/// Methods are synchronous so the first web slice can sit in front of
+/// the existing `AgentLoop` without introducing a second runtime. A
+/// later daemon may serialize calls onto its session worker.
+pub trait SessionService: Send + Sync {
+    fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError>;
+    fn replay(&self, session: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError>;
+    fn state(&self, session: &str) -> Result<SessionState, ServiceError>;
+    fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError>;
+    fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError>;
+    fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ServiceError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub high_water: Option<u64>,
+    pub phase: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayPage {
+    pub events: Vec<SessionEvent>,
+    pub truncated: bool,
+    pub high_water: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEvent {
+    pub sequence: u64,
+    pub kind: String,
+    pub call: Option<String>,
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionState {
+    pub id: String,
+    pub high_water: Option<u64>,
+    pub status: String,
+    pub phase: String,
+    pub pending_approval: Option<PendingApproval>,
+    pub transcript: Vec<TranscriptLine>,
+    pub tools: Vec<ToolState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptLine {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolState {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub tool: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandReceipt {
+    pub accepted: bool,
+    pub message: String,
+    pub high_water: Option<u64>,
+}
+
+/// A localhost HTTP server. Binding is restricted to the IPv4 loopback
+/// address; callers cannot accidentally expose the workbench on LAN.
+pub struct Workbench<S: SessionService> {
+    service: Arc<S>,
+}
+
+impl<S: SessionService> Workbench<S> {
+    pub fn new(service: S) -> Self {
+        Self {
+            service: Arc::new(service),
+        }
+    }
+
+    pub fn from_arc(service: Arc<S>) -> Self {
+        Self { service }
+    }
+
+    /// Bind and serve until the process is stopped. The listener is
+    /// created before the loop so callers receive the actual port.
+    pub fn bind_and_serve(self, port: u16) -> io::Result<(u16, std::thread::JoinHandle<()>)> {
+        let listener = TcpListener::bind((LOOPBACK, port))?;
+        let local = listener.local_addr()?.port();
+        let handle = std::thread::spawn(move || self.serve(listener));
+        Ok((local, handle))
+    }
+
+    fn serve(self, listener: TcpListener) {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let service = Arc::clone(&self.service);
+            std::thread::spawn(move || {
+                let _ = handle_connection(stream, service.as_ref());
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Request {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+impl Response {
+    fn json(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body,
+        }
+    }
+
+    fn text(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: body.into(),
+        }
+    }
+}
+
+fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> io::Result<()> {
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            write_response(&mut stream, &Response::text(400, error))?;
+            return Ok(());
+        }
+    };
+    let response = route(&request, service);
+    write_response(&mut stream, &response)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
+    let mut request_line = String::new();
+    reader
+        .read_line(&mut request_line)
+        .map_err(|error| error.to_string())?;
+    if request_line.is_empty() || request_line.len() > MAX_REQUEST_BYTES {
+        return Err("request line missing or too large".to_string());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("missing method")?.to_ascii_uppercase();
+    let path = parts.next().ok_or("missing path")?.to_string();
+    if parts.next().is_some() {
+        return Err("malformed request line".to_string());
+    }
+    let mut headers = BTreeMap::new();
+    for _ in 0..MAX_HEADERS {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if line.len() > 8192 {
+            return Err("header too large".to_string());
+        }
+        let (name, value) = line.split_once(':').ok_or("malformed header")?;
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+    }
+    let length = headers
+        .get("content-length")
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|_| "invalid content-length")?
+        .unwrap_or(0);
+    if length > MAX_REQUEST_BYTES {
+        return Err("request body too large".to_string());
+    }
+    let mut body = vec![0_u8; length];
+    reader
+        .read_exact(&mut body)
+        .map_err(|error| error.to_string())?;
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body: String::from_utf8(body).map_err(|_| "body is not UTF-8")?,
+    })
+}
+
+fn route<S: SessionService>(request: &Request, service: &S) -> Response {
+    let (path, query) = request
+        .path
+        .split_once('?')
+        .unwrap_or((request.path.as_str(), ""));
+    let response = match (request.method.as_str(), path) {
+        ("GET", "/") => Response::text(200, INDEX_HTML),
+        ("GET", "/api/v1/health") => Response::json(200, "{\"ok\":true}\n".to_string()),
+        ("GET", "/api/v1/sessions") => match service.list_sessions() {
+            Ok(sessions) => Response::json(200, json_sessions(&sessions)),
+            Err(error) => error_response(error),
+        },
+        ("GET", "/api/v1/session") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.state(session) {
+                Ok(state) => Response::json(200, json_state(&state)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", "/api/v1/events") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            let after = query_value(query, "after").and_then(|value| value.parse().ok());
+            match service.replay(session, after) {
+                Ok(page) => Response::json(200, json_replay(&page)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("POST", "/api/v1/prompt") => submit_request(request, service, false),
+        ("POST", "/api/v1/approval") => submit_request(request, service, true),
+        ("POST", "/api/v1/cancel") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.cancel(session) {
+                Ok(receipt) => Response::json(202, json_receipt(&receipt)),
+                Err(error) => error_response(error),
+            }
+        }
+        _ => Response::json(404, "{\"error\":\"not found\"}\n".to_string()),
+    };
+    response
+}
+
+fn submit_request<S: SessionService>(request: &Request, service: &S, approval: bool) -> Response {
+    let Some(session) = form_value(&request.body, "session") else {
+        return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+    };
+    let result = if approval {
+        let Some(decision) = form_value(&request.body, "decision") else {
+            return Response::json(400, "{\"error\":\"missing decision\"}\n".to_string());
+        };
+        service.answer(session, &decision)
+    } else {
+        let Some(text) = form_value(&request.body, "text") else {
+            return Response::json(400, "{\"error\":\"missing text\"}\n".to_string());
+        };
+        service.submit(session, &text)
+    };
+    match result {
+        Ok(receipt) => Response::json(202, json_receipt(&receipt)),
+        Err(error) => error_response(error),
+    }
+}
+
+fn query_value(query: &str, key: &str) -> Option<&str> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
+}
+
+fn form_value(body: &str, key: &str) -> Option<String> {
+    body.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'+' {
+            out.push(b' ');
+            index += 1;
+        } else if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn error_response(error: ServiceError) -> Response {
+    let status = match error.code {
+        "not-found" => 404,
+        "invalid-request" => 400,
+        "conflict" => 409,
+        _ => 500,
+    };
+    Response::json(
+        status,
+        format!(
+            "{{\"error\":\"{}\",\"message\":\"{}\"}}\n",
+            json_escape(error.code),
+            json_escape(&error.message)
+        ),
+    )
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
+    let reason = match response.status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Internal Server Error",
+    };
+    write!(stream, "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}", response.status, response.content_type, response.body.as_bytes().len(), response.body)
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if character.is_control() => {
+                out.push_str(&format!("\\u{:04x}", character as u32))
+            }
+            character => out.push(character),
+        }
+    }
+    out
+}
+
+fn json_sessions(sessions: &[SessionSummary]) -> String {
+    let rows = sessions
+        .iter()
+        .map(|session| {
+            format!(
+                "{{\"id\":\"{}\",\"high_water\":{},\"phase\":\"{}\",\"status\":\"{}\"}}",
+                json_escape(&session.id),
+                json_option(session.high_water),
+                json_escape(&session.phase),
+                json_escape(&session.status)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"sessions\":[{rows}]}}\n")
+}
+
+fn json_replay(page: &ReplayPage) -> String {
+    let rows = page
+        .events
+        .iter()
+        .map(|event| {
+            format!(
+                "{{\"sequence\":{},\"kind\":\"{}\",\"call\":{},\"payload\":\"{}\"}}",
+                event.sequence,
+                json_escape(&event.kind),
+                event
+                    .call
+                    .as_deref()
+                    .map(|call| format!("\"{}\"", json_escape(call)))
+                    .unwrap_or_else(|| "null".to_string()),
+                json_escape(&event.payload)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"events\":[{rows}],\"truncated\":{},\"high_water\":{}}}\n",
+        page.truncated,
+        json_option(page.high_water)
+    )
+}
+
+fn json_state(state: &SessionState) -> String {
+    let lines = state
+        .transcript
+        .iter()
+        .map(|line| {
+            format!(
+                "{{\"role\":\"{}\",\"text\":\"{}\"}}",
+                json_escape(&line.role),
+                json_escape(&line.text)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let tools = state
+        .tools
+        .iter()
+        .map(|tool| {
+            format!(
+                "{{\"name\":\"{}\",\"status\":\"{}\"}}",
+                json_escape(&tool.name),
+                json_escape(&tool.status)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let approval = state
+        .pending_approval
+        .as_ref()
+        .map(|approval| {
+            format!(
+                "{{\"tool\":\"{}\",\"detail\":\"{}\"}}",
+                json_escape(&approval.tool),
+                json_escape(&approval.detail)
+            )
+        })
+        .unwrap_or_else(|| "null".to_string());
+    format!("{{\"id\":\"{}\",\"high_water\":{},\"status\":\"{}\",\"phase\":\"{}\",\"pending_approval\":{},\"transcript\":[{}],\"tools\":[{}]}}\n", json_escape(&state.id), json_option(state.high_water), json_escape(&state.status), json_escape(&state.phase), approval, lines, tools)
+}
+
+fn json_receipt(receipt: &CommandReceipt) -> String {
+    format!(
+        "{{\"accepted\":{},\"message\":\"{}\",\"high_water\":{}}}\n",
+        receipt.accepted,
+        json_escape(&receipt.message),
+        json_option(receipt.high_water)
+    )
+}
+
+fn json_option(value: Option<u64>) -> String {
+    value
+        .map(|number| number.to_string())
+        .unwrap_or_else(|| "null".to_string())
+}
+
+const INDEX_HTML: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<title>Eve Workbench</title>
+<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}</style>
+<h1>Eve Workbench</h1>
+<p>Local session projection. The daemon owns execution; this page only renders state.</p>
+<label>Session <input id="session" value="chat"></label>
+<button onclick="loadState()">Refresh</button>
+<button onclick="cancel()">Cancel</button>
+<pre id="state">loading…</pre>
+<form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
+<pre id="events"></pre>
+<script>
+async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
+async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); document.getElementById('state').textContent=r.body; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
+async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; await req('/api/v1/prompt',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)}); document.getElementById('prompt').value=''; loadState();}
+async function cancel(){const s=document.getElementById('session').value; await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); loadState();}
+loadState();
+</script>
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Fake {
+        submitted: Mutex<Vec<(String, String)>>,
+    }
+
+    impl SessionService for Fake {
+        fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
+            Ok(vec![SessionSummary {
+                id: "chat".into(),
+                high_water: Some(2),
+                phase: "ready".into(),
+                status: "idle".into(),
+            }])
+        }
+        fn replay(&self, _: &str, _: Option<u64>) -> Result<ReplayPage, ServiceError> {
+            Ok(ReplayPage {
+                events: vec![],
+                truncated: false,
+                high_water: Some(2),
+            })
+        }
+        fn state(&self, session: &str) -> Result<SessionState, ServiceError> {
+            Ok(SessionState {
+                id: session.into(),
+                high_water: Some(2),
+                status: "idle".into(),
+                phase: "ready".into(),
+                pending_approval: None,
+                transcript: vec![],
+                tools: vec![],
+            })
+        }
+        fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
+            self.submitted
+                .lock()
+                .expect("lock")
+                .push((session.into(), text.into()));
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "queued".into(),
+                high_water: Some(2),
+            })
+        }
+        fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "answered".into(),
+                high_water: Some(2),
+            })
+        }
+        fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "cancelled".into(),
+                high_water: Some(2),
+            })
+        }
+    }
+
+    #[test]
+    fn query_and_form_values_are_bounded_and_decoded() {
+        assert_eq!(query_value("session=chat&after=3", "session"), Some("chat"));
+        assert_eq!(
+            form_value("text=hello+world%21", "text").as_deref(),
+            Some("hello world!")
+        );
+        assert_eq!(form_value("text=%ZZ", "text").as_deref(), Some("%ZZ"));
+    }
+
+    #[test]
+    fn health_and_state_routes_are_json() {
+        let fake = Fake::default();
+        let request = Request {
+            method: "GET".into(),
+            path: "/api/v1/health".into(),
+            headers: BTreeMap::new(),
+            body: String::new(),
+        };
+        let response = route(&request, &fake);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("\"ok\":true"));
+        let request = Request {
+            method: "GET".into(),
+            path: "/api/v1/session?session=chat".into(),
+            headers: BTreeMap::new(),
+            body: String::new(),
+        };
+        assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
+    }
+
+    #[test]
+    fn prompt_reaches_service_and_receipt_is_accepted() {
+        let fake = Fake::default();
+        let request = Request {
+            method: "POST".into(),
+            path: "/api/v1/prompt".into(),
+            headers: BTreeMap::new(),
+            body: "session=chat&text=inspect".into(),
+        };
+        let response = route(&request, &fake);
+        assert_eq!(response.status, 202);
+        assert_eq!(
+            fake.submitted.lock().expect("lock").as_slice(),
+            &[("chat".into(), "inspect".into())]
+        );
+    }
+}
