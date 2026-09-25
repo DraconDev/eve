@@ -259,29 +259,32 @@ impl SnapshotStore {
         }
         let bytes = encode_file(state, session, branch, &payload);
         let file_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        ledger.reserve(accounted_len(file_len))?;
+        let new_cost = accounted_len(file_len);
+        let old_costs = self.snapshot_costs();
+        ledger.reserve(new_cost)?;
         let tmp = self.tmp_path(state.covered.get());
         let publish = self.publish_reserved(&tmp, &bytes, state.covered.get());
         match publish {
             Ok(()) => {
-                // The new file is already durable. Account for the
-                // exact old snapshot cost before superseding it; the
-                // reservation conversion itself is infallible.
-                let replaced_snapshot_cost = self
-                    .snapshot_files()
-                    .filter(|path| path != &self.snap_path(state.covered.get()))
-                    .filter_map(|path| fs::metadata(path).ok())
-                    .map(|meta| accounted_len(meta.len()))
-                    .sum::<u64>();
-                self.supersede(state.covered.get());
-                ledger.settle_publication(accounted_len(file_len), replaced_snapshot_cost);
+                // The destination may itself have existed: rename replaces
+                // that old inode, so its old cost must be returned to the
+                // ledger. Other snapshots are charged back only when their
+                // unlink actually succeeds; a failed supersede remains on
+                // disk and therefore remains charged.
+                let destination = self.snap_path(state.covered.get());
+                let replaced_destination_cost = old_costs.get(&destination).copied().unwrap_or(0);
+                let removed_other_cost = self.supersede(state.covered.get());
+                ledger.settle_publication(
+                    new_cost,
+                    replaced_destination_cost.saturating_add(removed_other_cost),
+                );
                 Ok(PublishOutcome::Published {
                     covered: state.covered,
                 })
             }
             Err(error) => {
                 let _ = fs::remove_file(&tmp);
-                ledger.release(accounted_len(file_len));
+                ledger.release(new_cost);
                 Err(error)
             }
         }
@@ -331,15 +334,26 @@ impl SnapshotStore {
             })
     }
 
-    /// Deletes superseded `.snap` files, keeping only `covered`. Crash
-    /// orphans (a stale `.tmp`, two `.snap` files) stay charged until the
-    /// next successful publication runs this pass.
-    fn supersede(&self, covered: u64) {
+    fn snapshot_costs(&self) -> std::collections::BTreeMap<PathBuf, u64> {
+        self.snapshot_files()
+            .filter_map(|path| {
+                fs::metadata(&path)
+                    .ok()
+                    .map(|metadata| (path, accounted_len(metadata.len())))
+            })
+            .collect()
+    }
+
+    /// Deletes superseded `.snap` files and returns the exact accounted
+    /// cost removed from disk. Failed unlinks are deliberately not returned:
+    /// their bytes remain present and must remain charged.
+    fn supersede(&self, covered: u64) -> u64 {
         let keep = self.snap_path(covered);
+        let mut removed = 0_u64;
         let entries = fs::read_dir(&self.dir);
         let entries = match entries {
             Ok(entries) => entries,
-            Err(_) => return,
+            Err(_) => return 0,
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -349,9 +363,14 @@ impl SnapshotStore {
             let name = entry.file_name();
             let name = name.to_str().unwrap_or("");
             if name.starts_with("snap-") && name.ends_with(".snap") {
-                let _ = fs::remove_file(&path);
+                if let Ok(metadata) = fs::metadata(&path) {
+                    if fs::remove_file(&path).is_ok() {
+                        removed = removed.saturating_add(accounted_len(metadata.len()));
+                    }
+                }
             }
         }
+        removed
     }
 
     /// Loads the latest snapshot, validating cap, magic, format, reducer,
