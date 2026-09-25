@@ -143,4 +143,8 @@ web/games/wip/football-forever/docs/audit/
 !rust-toolchain.toml
 !rustfmt.toml
 !state/events/*.jsonl
+# Large files (auto-added by dracon-sync)
+build/
+dist/
+gen/
 # --- END DRACON MANAGED BLOCK ---
