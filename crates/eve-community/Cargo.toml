@@ -10,5 +10,9 @@ eve-core = { path = "../eve-core" }
 eve-provider = { path = "../eve-provider" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 
+[dev-dependencies]
+eve-cli = { path = "../eve-cli" }
+eve-install = { path = "../eve-install" }
+
 [lints]
 workspace = true

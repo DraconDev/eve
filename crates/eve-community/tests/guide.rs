@@ -6,7 +6,9 @@
 
 use std::path::PathBuf;
 
+use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_community::validate_catalog;
+use eve_install::{BUILD_TIMEOUT, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_PATH_BYTES};
 use eve_plugin_api::{
     encode_frame, Frame, FrameKind, HostHandshake, Payload, RpcError, MAX_CALL_OUTPUT_BYTES,
     MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -117,6 +119,15 @@ fn guide_states_exact_limits_and_codes() {
             "| -32002 | `call_output_limit` | Success bytes exceeded {output_limit}; never truncated, child reaped. |"
         ),
         format!("Protocol string: `\"{PROTOCOL_VERSION}\"`"),
+        format!(
+            "Build timeout: {} seconds",
+            BUILD_TIMEOUT.as_secs()
+        ),
+        format!(
+            "Limits: single file {} MiB, at most {MAX_FILES} files, manifest {} KiB,\n  path {MAX_PATH_BYTES} bytes.",
+            MAX_FILE_BYTES / (1024 * 1024),
+            MAX_MANIFEST_BYTES / 1024
+        ),
         "Build scripts run **only** after explicit `approve_build(name)`".to_string(),
         "changed after approval voids it (`BuildDenied`, re-approval needed).".to_string(),
     ];
@@ -138,6 +149,15 @@ fn guide_states_exact_limits_and_codes() {
     assert!(
         text.contains("Remote git installation is disabled"),
         "guide states remote installation is disabled"
+    );
+    let registry = CommandRegistry::builtins().expect("command registry builds");
+    let plugin_usage = registry
+        .spec(CommandId::Plugin)
+        .expect("plugin command exists")
+        .usage;
+    assert!(
+        text.contains(plugin_usage),
+        "guide documents the production plugin usage: {plugin_usage}"
     );
 }
 

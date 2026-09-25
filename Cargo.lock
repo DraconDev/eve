@@ -417,7 +417,9 @@ version = "0.1.0"
 name = "eve-community"
 version = "0.1.0"
 dependencies = [
+ "eve-cli",
  "eve-core",
+ "eve-install",
  "eve-plugin-api",
  "eve-provider",
 ]
