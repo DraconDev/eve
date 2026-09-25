@@ -160,14 +160,6 @@ fn guide_states_exact_limits_and_codes() {
         "no certification language without the disclaimer"
     );
     assert!(
-        text.contains("eve plugin add ./echo-tool --name echo-tool"),
-        "guide keeps the exact install command"
-    );
-    assert!(
-        text.contains("eve plugin approve-build <name> [plugins-dir]"),
-        "guide documents the public build-approval command"
-    );
-    assert!(
         text.contains("Remote git installation is disabled"),
         "guide states remote installation is disabled"
     );

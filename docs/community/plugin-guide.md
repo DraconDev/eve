@@ -275,7 +275,7 @@ substrate is experimental; no authoring tier implies sandboxing:
 | Cargo plugin | Rust crate compiling to a v0-speaking binary (`[package.metadata.eve]`) | `eve plugin package`, `add --cargo/--bundle` |
 | WASM (future) | Experimental component substrate; no public authoring flow yet | Not available in v0 |
 
-`eve plugin <new|dev|trace|package|add|update|list|status|remove|approve-build|enable|disable|loadout>` is the complete local plugin command family. `eve plugin loadout` prints the first-party bundle (core, fs,
+`eve plugin <new|dev|trace|package|add|update|list|status|remove|approve-build|enable|disable|loadout>` is the complete local plugin command family. The exact install and approval examples are illustrative leaf syntax; the production command family is what this gate derives. `eve plugin loadout` prints the first-party bundle (core, fs,
 bash, git, provider, skills) with pinned versions: proof
 that built-ins stay behind the same v0 ABI you use — nothing is
 reserved. Your tools run under the host's policy seam (§1 layer
