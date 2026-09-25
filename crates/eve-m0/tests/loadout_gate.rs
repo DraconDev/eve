@@ -86,7 +86,7 @@ fn member_str<'a>(item: &'a JVal, member: &str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("loadout member {member} names string field `{key}`"))
 }
 
-/// The bundle definition resolves: seven pinned members, every pin
+/// The bundle definition resolves: six pinned members, every pin
 /// tracking the workspace release line, subprocess members naming
 /// their binary plus the ABI surface the gate checks below.
 #[test]
