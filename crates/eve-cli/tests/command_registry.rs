@@ -1,6 +1,8 @@
 //! Public command-registry contract tests.
 
-use eve_cli::command_registry::{CommandCategory, CommandId, CommandRegistry, InvocationSource};
+use eve_cli::command_registry::{
+    CommandCategory, CommandError, CommandId, CommandRegistry, InvocationSource,
+};
 
 #[test]
 fn registry_covers_declared_taxonomy_and_compatibility_names() {
@@ -65,6 +67,10 @@ fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
     );
     assert_eq!(
         registry.resolve_id("chat", InvocationSource::Session),
-        Ok(CommandId::Chat)
+        Err(CommandError::Unavailable {
+            id: CommandId::Chat,
+            source: InvocationSource::Session,
+            guidance: "run it as an eve subcommand",
+        })
     );
 }
