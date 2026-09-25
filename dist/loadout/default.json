@@ -1,0 +1,51 @@
+{
+  "bundle": "default",
+  "abi": "v0",
+  "members": [
+    {
+      "name": "core",
+      "crate": "eve-core",
+      "version": "0.1.0",
+      "kind": "library"
+    },
+    {
+      "name": "fs",
+      "crate": "eve-fs",
+      "binary": "eve-fs",
+      "version": "0.1.0",
+      "kind": "subprocess",
+      "args": ["<root>"],
+      "methods": ["fs/read", "fs/list", "fs/write", "fs/edit"]
+    },
+    {
+      "name": "bash",
+      "crate": "eve-bash",
+      "binary": "eve-bash",
+      "version": "0.1.0",
+      "kind": "subprocess",
+      "args": [],
+      "methods": ["bash/run"]
+    },
+    {
+      "name": "git",
+      "crate": "eve-git",
+      "binary": "eve-git",
+      "version": "0.1.0",
+      "kind": "subprocess",
+      "args": ["<git-binary>"],
+      "methods": ["git/status", "git/diff", "git/log"]
+    },
+    {
+      "name": "provider",
+      "crate": "eve-provider",
+      "version": "0.1.0",
+      "kind": "library"
+    },
+    {
+      "name": "skills",
+      "crate": "eve-skills",
+      "version": "0.1.0",
+      "kind": "library"
+    }
+  ]
+}
