@@ -35,8 +35,8 @@
 - [x] FIX: P1: the default 120-second per-gate deadline is below the bounded full-workspace suite's observed runtime under load, so verify.sh can fail with status=124 while tests are still progressing (scripts/verify.sh:5,docs/development.md:39) — fixed in c43519b
 - [ ] FIX: HIGH: restore can leave the live session attached to its temporary park loop when reopening the restored journal fails (crates/eve-cli/src/session.rs:832-870,2952-3030)
 - [x] FIX: HIGH: unknown durable approval state maps to allow instead of failing closed (crates/eve-cli/src/session.rs:1488-1500) — fixed in 6c20b1f
-- [ ] FIX: HIGH: local plugin checksum verification is separated from activation, allowing a verified entrypoint to be replaced before spawn (crates/eve-install/src/lib.rs:894-990,crates/eve-cli/src/loadout.rs:568-750)
-- [ ] FIX: HIGH: parent-directory symlinks can escape the installed plugin root during runtime file verification (crates/eve-install/src/lib.rs:819-855,946-989)
+- [x] FIX: HIGH: local plugin checksum verification is separated from activation, allowing a verified entrypoint to be replaced before spawn (crates/eve-install/src/lib.rs:894-990,crates/eve-cli/src/loadout.rs:568-750) — fixed in feff6c8
+- [x] FIX: HIGH: parent-directory symlinks can escape the installed plugin root during runtime file verification (crates/eve-install/src/lib.rs:819-855,946-989) — fixed in feff6c8
 - [ ] FIX: MEDIUM: package target triples are interpolated into output paths without component validation (crates/eve-cli/src/plugin.rs:535-593)
 - [ ] FIX: MEDIUM: the CLI and installer expose remote git installation despite the offline no-network distribution contract (crates/eve-cli/src/main.rs:24-31,crates/eve-install/src/lib.rs:1107-1190,docs/design/plugin-install-v0.md:1-80)
 - [ ] FIX: LOW: generated command help omits implemented plugin package, update, and remove actions (crates/eve-cli/src/command_registry.rs:569-580,crates/eve-cli/src/main.rs:24-41)
