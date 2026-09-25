@@ -34,9 +34,15 @@ is excluded, so a negation under a bare `dist/` is inert. The rules at the end
 of `.gitignore` deliberately re-state the correct patterns *after* the
 `dracon-sync` managed block, because gitignore is last-match-wins.
 
-**The host `dracon-sync` daemon has twice committed a "cleanup" that deleted
-these files from the index** while leaving the worktree intact, which makes
-local builds pass and a clean checkout fail. After any bulk commit, verify:
+**The host `dracon-sync` daemon strips TRACKED files under the directory names
+in its global `exclude_dir_names` list** (`target`, `dist`, `build`, `gen`,
+…). It has done so four times here, always leaving the worktree intact, so
+local builds stay green while a clean checkout cannot compile. The durable fix
+is the tracked per-repository override at `.dracon/dracon-sync.toml`, which
+narrows `exclude_dir_names` for this repo. `dracon-sync pause` does **not**
+hold (the freeze marker is transient), and adding the repo to the global
+`exclude_repos` does not either (that list only affects discovery, not the
+strip step). After any bulk commit, or if these files look untracked, verify:
 
 ```sh
 git status --porcelain=v2                 # expect empty
@@ -44,8 +50,8 @@ git ls-files --error-unmatch dist/loadout/default.json vendor/cc/src/target/llvm
 git worktree add /tmp/cc HEAD && (cd /tmp/cc && cargo check -p eve-cli --offline)
 ```
 
-If the daemon is running, pause it with `dracon-sync pause` and keep
-`.pi-glla/.pause-auto-commit` in place while working here.
+If a strip event is reported (`🧹 removed N tracked excluded dir(s)`), restore
+with `git add -f dist/ vendor/**` and re-commit.
 
 
 ## Rules that bite

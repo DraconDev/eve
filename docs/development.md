@@ -40,6 +40,16 @@ All Cargo invocations have a 600-second default deadline plus 5-second
 forced-kill grace. The workspace suite includes process, MCP, and soak
 integration tests and can legitimately run for several minutes under
 shared-host load; focused runs may override the deadline.
+
+The 600-second default assumes a **warm target directory**. A cold
+`cargo test --workspace` in a fresh checkout first compiles the test profile
+for heavy dependencies (wasmtime, aws-lc-sys, aws-lc-rs), which can exceed the
+deadline on its own and exit 124 with no test failure — observed on 2026-09-25
+in a clean worktree, where the same gate passed once the target was warm. Warm
+the target first (`cargo test --workspace --no-run --offline`, or run the
+`check` gate before `test`), or raise the deadline within its documented cap.
+A 124 from the `test` gate on a fresh clone is a cold-compile timeout, not a
+test result: re-run before investigating.
 `EVE_GATE_TIMEOUT_SECONDS=1..600` overrides the per-gate deadline, never
 disables it; adjust the outer deadline accordingly. GNU timeout terminates
 the ordinary process
