@@ -51,16 +51,6 @@ booking.json
 calendar.json
 chat_history.json
 decision_ledger.json
-# Build outputs are ignored, but `dist/loadout` is a tracked build INPUT:
-# eve-cli embeds default.json via include_str! and the M0 loadout gate reads
-# both files. The exclusion must be `dist/*`, not `dist/` — git cannot
-# re-include a file whose parent directory is itself excluded, so a bare
-# `dist/` plus negations silently leaves these untracked and a clean checkout
-# cannot compile.
-dist/*
-!dist/loadout/
-!dist/loadout/default.json
-!dist/loadout/README.md
 events.jsonl
 executive_state.json
 fleet.db
@@ -148,3 +138,24 @@ build/
 dist/
 gen/
 # --- END DRACON MANAGED BLOCK ---
+
+# --- corrections that MUST win over the managed block above ---
+# Gitignore is last-match-wins, and the managed block re-adds bare `build/`,
+# `dist/`, `gen/`, and `target/` patterns that also match vendored crate
+# sources and tracked build inputs. Re-state the correct rules last.
+#
+# `dist/loadout` is a build INPUT: eve-cli embeds default.json via include_str!
+# and the M0 loadout gate reads both files, so a clean checkout cannot compile
+# without it. Exclude `dist/*` rather than `dist/`, because git cannot
+# re-include a file whose parent directory is itself excluded.
+# dist/ holds release scripts and the loadout manifest, all of which are
+# build INPUTS that must be tracked. Only generated output is ignored.
+# Order matters: git only re-includes a file whose parent directories are
+# themselves un-ignored, so `!dist/` has to come first.
+!dist/
+dist/site/
+dist/loadout/*/
+
+# Cargo build output at any depth, except the vendored source directory.
+target/
+!vendor/cc/src/target/
