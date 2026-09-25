@@ -14,6 +14,7 @@ use std::sync::Mutex;
 
 pub struct CliWebService {
     session: Mutex<ChatSession>,
+    root: std::path::PathBuf,
 }
 
 impl CliWebService {
@@ -22,6 +23,7 @@ impl CliWebService {
             .map_err(|error| ServiceError::new("session-open-failed", error))?;
         Ok(Self {
             session: Mutex::new(session),
+            root: root.to_path_buf(),
         })
     }
 
@@ -106,25 +108,37 @@ impl SessionService for CliWebService {
             .session
             .lock()
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        let events = state
-            .view
-            .lines()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                let sequence = index as u64 + 1;
-                (after.is_none_or(|last| sequence > last)).then(|| SessionEvent {
-                    sequence,
-                    kind: "message".to_string(),
-                    call: None,
-                    payload: line.text.clone(),
-                })
+        let (reader, _) = eve_frontend::Session::handshake(
+            &self.root.join("segments"),
+            eve_core::SessionId::new("chat")
+                .map_err(|error| ServiceError::new("invalid-request", error.to_string()))?,
+            &eve_frontend::FrontendHello {
+                name: "eve-web".to_string(),
+                kind: eve_frontend::FrontendKind::Rpc,
+                contract_version: eve_frontend::CONTRACT_VERSION,
+                want: vec![eve_frontend::Capability::History],
+            },
+        )
+        .map_err(|error| ServiceError::new("history-unavailable", error.to_string()))?;
+        let page = reader
+            .replay(after.map(|sequence| {
+                eve_core::Sequence::new(sequence).expect("web sequence is bounded")
+            }))
+            .map_err(|error| ServiceError::new("history-unavailable", error.to_string()))?;
+        let events = page
+            .events
+            .into_iter()
+            .map(|event| SessionEvent {
+                sequence: event.sequence,
+                kind: event.kind.to_string(),
+                call: event.call,
+                payload: String::from_utf8_lossy(&event.payload).into_owned(),
             })
             .collect();
         Ok(ReplayPage {
             events,
-            truncated: false,
-            high_water: Self::state_locked(&state).high_water,
+            truncated: page.truncated,
+            high_water: state.high_water(),
         })
     }
 
