@@ -38,9 +38,6 @@ __pycache__/
 .DS_Store
 .direnv/
 .dracon/*
-# Per-repo sync policy override must be tracked; the daemon reads it from the
-# worktree and it is the durable fix for the dist/ and vendor/ strip loop.
-!.dracon/dracon-sync.toml
 .git/
 .venv/
 /build/
