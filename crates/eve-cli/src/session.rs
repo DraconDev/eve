@@ -1492,9 +1492,9 @@ impl ChatSession {
             "allow" => PolicyRule::Allow,
             other => {
                 self.view.push_system(&format!(
-                    "stored approval rule {other:?} unknown; using allow"
+                    "stored approval rule {other:?} unknown; using deny"
                 ));
-                PolicyRule::Allow
+                PolicyRule::Deny
             }
         };
         self.apply_policy_rule(rule);
