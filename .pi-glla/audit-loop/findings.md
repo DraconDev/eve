@@ -38,8 +38,8 @@
 - [x] FIX: HIGH: local plugin checksum verification is separated from activation, allowing a verified entrypoint to be replaced before spawn (crates/eve-install/src/lib.rs:894-990,crates/eve-cli/src/loadout.rs:568-750) — fixed in feff6c8
 - [x] FIX: HIGH: parent-directory symlinks can escape the installed plugin root during runtime file verification (crates/eve-install/src/lib.rs:819-855,946-989) — fixed in feff6c8
 - [ ] FIX: MEDIUM: package target triples are interpolated into output paths without component validation (crates/eve-cli/src/plugin.rs:535-593)
-- [ ] FIX: MEDIUM: the CLI and installer expose remote git installation despite the offline no-network distribution contract (crates/eve-cli/src/main.rs:24-31,crates/eve-install/src/lib.rs:1107-1190,docs/design/plugin-install-v0.md:1-80)
-- [ ] FIX: LOW: generated command help omits implemented plugin package, update, and remove actions (crates/eve-cli/src/command_registry.rs:569-580,crates/eve-cli/src/main.rs:24-41)
+- [x] FIX: MEDIUM: the CLI and installer expose remote git installation despite the offline no-network distribution contract (crates/eve-cli/src/main.rs:24-31,crates/eve-install/src/lib.rs:1107-1190,docs/design/plugin-install-v0.md:1-80) — fixed in e9a761e
+- [x] FIX: LOW: generated command help omits implemented plugin package, update, and remove actions (crates/eve-cli/src/command_registry.rs:569-580,crates/eve-cli/src/main.rs:24-41) — fixed in e9a761e
 - [ ] FIX: HIGH: terminal setup and later process-exit paths can strand raw or alternate-screen state because teardown is not guaranteed (crates/eve-tui/src/term.rs:30-72,crates/eve-cli/src/main.rs:1708-1796)
 - [ ] FIX: HIGH: untrusted model, plugin, and custom-event bytes reach terminal rendering without control-character sanitization (crates/eve-tui/src/chat.rs:151-169,1063-1147)
 - [x] FIX: MEDIUM: synchronous provider streaming monopolizes the only terminal event reader, delaying cancellation and input (crates/eve-cli/src/main.rs:1774-1796,crates/eve-cli/src/session.rs:1976-2018) — fixed in 1cc7ba7
@@ -59,6 +59,6 @@
 - [ ] FIX: HIGH: the roadmap makes an unqualified sandboxing claim that contradicts the shipped ambient-authority boundary (docs/roadmap.md:50-58,30-34,169-172)
 - [ ] FIX: MEDIUM: the public plugin guide presents the future WASM authoring tier as currently available (docs/community/plugin-guide.md:258-268,docs/roadmap.md:144-146)
 - [ ] FIX: HIGH: the community guide gate does not derive most quoted limits, codes, and commands from production contracts (docs/community/plugin-guide.md:3-6,crates/eve-community/tests/guide.rs:36-123)
-- [ ] FIX: MEDIUM: documented build approval has no public CLI action (docs/community/plugin-guide.md:105-114,crates/eve-cli/src/main.rs:28-40,crates/eve-install/src/lib.rs:2022-2023)
+- [x] FIX: MEDIUM: documented build approval has no public CLI action (docs/community/plugin-guide.md:105-114,crates/eve-cli/src/main.rs:28-40,crates/eve-install/src/lib.rs:2022-2023) — fixed in e9a761e
 - [ ] FIX: MEDIUM: the mandatory production unwrap policy is not enabled by the standard workspace clippy gate (Cargo.toml:46-48,tests/fixtures/quality/clippy.rs:1-3,scripts/test-gates.sh:33-39)
 - [x] DECIDED: retire the TUI as a supported surface; make CLI plus a local web workbench primary, with a headless daemon/event-log seam and DeepSeek Harness as conceptual reference (2026-09-25)
