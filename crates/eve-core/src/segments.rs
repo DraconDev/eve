@@ -68,6 +68,29 @@ fn segment_path(dir: &Path, index: u32) -> PathBuf {
     dir.join(format!("seg-{index:06}.evej"))
 }
 
+/// Creates a segment file exclusively and runs `init` against it. If
+/// `init` fails, the orphan file is removed so a retry starts clean
+/// instead of tripping "already exists". Safe: `create_new` plus the
+/// session lock mean the file is ours alone. A removal failure keeps
+/// the original error rather than masking it.
+fn create_segment_guarded<T>(
+    path: &Path,
+    init: impl FnOnce(File) -> Result<T, WriterError>,
+) -> Result<T, WriterError> {
+    let storage = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    match init(storage) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let _ = fs::remove_file(path);
+            Err(error)
+        }
+    }
+}
+
 /// Parses dense segment file numbers; anything else (lock/sidecar files,
 /// stray entries) is not a segment.
 fn parse_segment_index(name: &str) -> Option<u32> {
@@ -497,19 +520,17 @@ impl SegmentSet {
                 "orphan recovery evidence with no journal",
             )));
         }
-        let storage = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let active = SessionWriter::create_continuing(
-            storage,
-            self.session.clone(),
-            self.mode,
-            self.written_high,
-        )?;
-        crate::lock::sync_parent(&path)?;
-        let bytes = fs::metadata(&path)?.len();
+        let (active, bytes) = create_segment_guarded(&path, |storage| {
+            let active = SessionWriter::create_continuing(
+                storage,
+                self.session.clone(),
+                self.mode,
+                self.written_high,
+            )?;
+            crate::lock::sync_parent(&path)?;
+            let bytes = fs::metadata(&path)?.len();
+            Ok((active, bytes))
+        })?;
         self.summaries.push(SegmentSummary {
             index: next,
             base_sequence: None,
@@ -1205,14 +1226,12 @@ impl LockedSegmentWriter {
                 "orphan recovery evidence with no journal",
             )));
         }
-        let storage = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&first)?;
-        let active = SessionWriter::create(storage, session.clone(), mode)?;
-        crate::lock::sync_parent(&first)?;
-        let bytes = fs::metadata(&first)?.len();
+        let (active, bytes) = create_segment_guarded(&first, |storage| {
+            let active = SessionWriter::create(storage, session.clone(), mode)?;
+            crate::lock::sync_parent(&first)?;
+            let bytes = fs::metadata(&first)?.len();
+            Ok((active, bytes))
+        })?;
         Ok((active, bytes))
     }
 
@@ -1437,5 +1456,41 @@ impl LockedSegmentWriter {
 
     pub fn resolve_unknown(&mut self, id: &CallId) -> Result<(), WriterError> {
         self.set.resolve_unknown(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "eve-segments-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("test root");
+        root
+    }
+
+    /// A failed segment init leaves no orphan: the path is removed
+    /// so a retry starts clean instead of tripping "already exists".
+    #[test]
+    fn failed_segment_init_leaves_no_orphan() {
+        let root = temp_root("orphan");
+        let path = segment_path(&root, 7);
+        let result: Result<(), WriterError> = create_segment_guarded(&path, |_storage| {
+            Err(WriterError::Journal(JournalError::Corrupt("injected")))
+        });
+        assert!(result.is_err(), "the injected failure surfaces");
+        assert!(!path.exists(), "orphan removed so retry starts clean");
+        let retry: Result<u32, WriterError> = create_segment_guarded(&path, |_storage| Ok(41));
+        assert_eq!(retry.expect("retry succeeds"), 41);
+        assert!(path.exists(), "retry creates the file");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
