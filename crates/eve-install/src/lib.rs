@@ -715,9 +715,12 @@ fn parse_triple(version: &str) -> Option<[u64; 3]> {
 /// any `target/` dir (stale build outputs never enter staging).
 fn copy_dir(source: &Path, dest: &Path) -> Result<(), std::io::Error> {
     fs::create_dir_all(dest)?;
-    let mut entries: Vec<_> = fs::read_dir(source)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+    // Surface readdir errors: silently dropping unreadable entries
+    // would install a partial tree without telling anyone.
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(source)? {
+        entries.push(entry?.path());
+    }
     entries.sort();
     for path in entries {
         let file_name = path.file_name().expect("dir entry has a name");
