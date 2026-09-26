@@ -817,8 +817,10 @@ impl SegmentSet {
     /// remainder (reservations evaporated with the crash), and a durable
     /// `Unknown` terminal is re-emitted through the normal quota-checked
     /// append path — in deterministic id order, stopping at the first
-    /// refusal (an exhausted budget keeps the rest in-memory only). A
-    /// reopen that finds intent plus terminal (settled, failed, or a
+    /// refusal (an exhausted budget keeps the rest in-memory only). I/O,
+    /// corruption, and lock failures are real journal faults and fail
+    /// the open loudly instead of claiming a reconciled set. A reopen
+    /// that finds intent plus terminal (settled, failed, or a
     /// previously re-emitted unknown) emits nothing.
     fn reconcile_unknown_on_open(&mut self) -> Result<(), WriterError> {
         use std::collections::{BTreeMap, BTreeSet};
@@ -860,8 +862,10 @@ impl SegmentSet {
                 CallOutcome::Unknown,
                 b"recovered without terminal outcome",
             )?;
-            if self.append(&raw).is_err() {
-                break;
+            match self.append(&raw) {
+                Ok(_) => {}
+                Err(WriterError::QuotaExceeded { .. }) => break,
+                Err(error) => return Err(error),
             }
         }
         Ok(())

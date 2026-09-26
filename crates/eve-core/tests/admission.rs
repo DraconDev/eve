@@ -669,3 +669,72 @@ fn unknown_discriminants(writer: &mut LockedSegmentWriter) -> Vec<u8> {
         .unwrap();
     out
 }
+
+fn seed_orphan(set_dir: &std::path::Path) {
+    let mut writer = open(set_dir, 1 << 20, 64);
+    let token = writer
+        .admit_call(
+            call("orphan"),
+            branch(),
+            200,
+            AdmissionConfig {
+                max_output_bytes: 8,
+            },
+        )
+        .unwrap();
+    writer
+        .dispatch_intent(
+            &token,
+            &envelope(1, EventKind::CallAdmitted, Some(call("orphan")), vec![0; 8]),
+        )
+        .unwrap();
+}
+
+/// Open-time reconciliation fails the open loudly on journal
+/// faults: only quota refusal stops re-emission quietly. Here a
+/// corrupt recovery sidecar breaks the rollover the re-emit needs.
+#[test]
+fn reconcile_journal_fault_fails_the_open_loudly() {
+    let dir = root("reconcile-loud");
+    let set_dir = dir.join("set.segments");
+    seed_orphan(&set_dir);
+    std::fs::write(set_dir.join("seg-000002.evej.recovery"), vec![9; 65537]).unwrap();
+    let error = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        eve_core::writer::WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 64,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .expect_err("journal fault fails the open");
+    assert!(
+        format!("{error:?}").contains("recovery evidence"),
+        "unexpected error: {error:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exhausted budget still stops re-emission quietly: the open
+/// succeeds and the orphans stay in-memory only.
+#[test]
+fn reconcile_quota_refusal_stays_quiet_and_in_memory() {
+    let dir = root("reconcile-quiet");
+    let set_dir = dir.join("set.segments");
+    seed_orphan(&set_dir);
+    let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        eve_core::writer::WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 64,
+        },
+        QuotaConfig { budget_bytes: 0 },
+    )
+    .expect("quota refusal keeps the open quiet");
+    assert_eq!(writer.unknown_calls(), vec![call("orphan")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
