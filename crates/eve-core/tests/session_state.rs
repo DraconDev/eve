@@ -175,3 +175,19 @@ fn load_corrupt_file_errors_so_callers_fall_back() {
     assert!(load(&root).is_err(), "corrupt file must error");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Only a post-rename directory-sync failure leaves the new state
+/// live: every other save failure means "not saved". Callers use
+/// this to avoid reporting — or retrying — a false failure.
+#[test]
+fn state_is_live_marks_only_the_post_rename_failure() {
+    assert!(SessionStateError::DirSyncUnconfirmed("boom".to_string()).state_is_live());
+    assert!(!SessionStateError::TooLarge.state_is_live());
+    assert!(!SessionStateError::Corrupt("boom").state_is_live());
+    assert!(!SessionStateError::UnsupportedVersion(9).state_is_live());
+    assert!(!SessionStateError::Io("boom".to_string()).state_is_live());
+    assert_eq!(
+        SessionStateError::DirSyncUnconfirmed("boom".to_string()).to_string(),
+        "session state replaced but directory sync failed: boom"
+    );
+}

@@ -1542,9 +1542,19 @@ impl ChatSession {
     /// says so in one line — resume then degrades to defaults.
     fn persist_ui_state(&mut self) {
         if let Err(error) = eve_core::session_state::save(&self.root, &self.ui_state()) {
-            self.view.push_system(&format!(
-                "session state not saved ({error}); resume will use defaults"
-            ));
+            self.view.push_system(&Self::state_save_notice(&error));
+        }
+    }
+
+    /// Notice line for a state-save failure. A post-rename directory
+    /// sync failure leaves the new state live, so it reports saved —
+    /// never "not saved", which would invite a retry against a false
+    /// failure and misstate what resume will read.
+    fn state_save_notice(error: &eve_core::session_state::SessionStateError) -> String {
+        if error.state_is_live() {
+            format!("session state saved but directory sync failed ({error}); resume uses the saved state")
+        } else {
+            format!("session state not saved ({error}); resume will use defaults")
         }
     }
 
@@ -3995,6 +4005,29 @@ mod tests {
                 .unwrap_or(0)
                 .wrapping_add(std::process::id() as u64)
         })
+    }
+
+    /// A post-rename directory-sync failure reports saved, never
+    /// "not saved": the replacement is live and resume reads it.
+    #[test]
+    fn save_notice_distinguishes_live_state() {
+        use eve_core::session_state::SessionStateError;
+        let live = ChatSession::state_save_notice(&SessionStateError::DirSyncUnconfirmed(
+            "boom".to_string(),
+        ));
+        assert!(
+            live.contains("resume uses the saved state"),
+            "live state reports saved: {live:?}"
+        );
+        assert!(
+            !live.contains("not saved"),
+            "live state never claims failure: {live:?}"
+        );
+        let dead = ChatSession::state_save_notice(&SessionStateError::Io("boom".to_string()));
+        assert!(
+            dead.contains("resume will use defaults"),
+            "true failure keeps the old notice: {dead:?}"
+        );
     }
 
     fn key(code: char) -> InputKey {

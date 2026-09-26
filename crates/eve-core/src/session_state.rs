@@ -56,13 +56,29 @@ pub struct SessionState {
 }
 
 /// Decode/save failure. Callers treat every variant as "use defaults
-/// plus a notice" — UI state never blocks session open.
+/// plus a notice" — UI state never blocks session open — except
+/// [`SessionStateError::DirSyncUnconfirmed`], which means the new
+/// state file is already live (see [`SessionStateError::state_is_live`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionStateError {
     TooLarge,
     Corrupt(&'static str),
     UnsupportedVersion(u32),
     Io(String),
+    /// The rename replaced the state file but the parent-directory
+    /// sync that makes the rename crash-durable failed: the new
+    /// state is live, only its durability is unconfirmed. Callers
+    /// must not report or retry this as "not saved".
+    DirSyncUnconfirmed(String),
+}
+
+impl SessionStateError {
+    /// Whether the state file holds the new content despite the
+    /// error: only a post-rename directory-sync failure leaves the
+    /// replacement live.
+    pub fn state_is_live(&self) -> bool {
+        matches!(self, Self::DirSyncUnconfirmed(_))
+    }
 }
 
 impl std::fmt::Display for SessionStateError {
@@ -74,6 +90,10 @@ impl std::fmt::Display for SessionStateError {
                 write!(f, "session state version {version} unsupported")
             }
             Self::Io(detail) => write!(f, "session state I/O failed: {detail}"),
+            Self::DirSyncUnconfirmed(detail) => write!(
+                f,
+                "session state replaced but directory sync failed: {detail}"
+            ),
         }
     }
 }
@@ -295,7 +315,10 @@ fn state_path(root: &Path) -> std::path::PathBuf {
 /// Atomically saves the state under the session root: exclusive
 /// scratch write, read-back, file sync, rename, and parent-directory
 /// sync. A killed save leaves only a uniquely named scratch file,
-/// never a torn state file or a redirectable fixed pathname.
+/// never a torn state file or a redirectable fixed pathname. If the
+/// parent-directory sync fails after the rename replaced the file,
+/// the error is [`SessionStateError::DirSyncUnconfirmed`] — the new
+/// state is live — never a plain I/O failure.
 pub fn save(root: &Path, state: &SessionState) -> Result<(), SessionStateError> {
     let bytes = encode(state)?;
     let path = state_path(root);
@@ -325,7 +348,7 @@ pub fn save(root: &Path, state: &SessionState) -> Result<(), SessionStateError> 
             fs::rename(&tmp, &path).map_err(|error| SessionStateError::Io(error.to_string()))?;
             File::open(&parent)
                 .and_then(|dir| dir.sync_all())
-                .map_err(|error| SessionStateError::Io(error.to_string()))
+                .map_err(|error| SessionStateError::DirSyncUnconfirmed(error.to_string()))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
