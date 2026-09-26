@@ -550,3 +550,50 @@ fn foreign_session_aborts_the_cycle() {
     );
     assert!(reducer.applied.is_empty());
 }
+
+fn envelope(seq: u64) -> EventEnvelope {
+    EventEnvelope {
+        session: session(),
+        branch: branch(),
+        sequence: Sequence::new(seq).unwrap(),
+        parent: None,
+        kind: EventKind::Message,
+        call: None,
+        plugin: None,
+        schema: SchemaVersion::V0,
+        payload: vec![],
+    }
+}
+
+/// A replayed gap aborts the cycle instead of skipping the missing
+/// range: the prefix stays applied, the cursor holds at the hole,
+/// and a complete replay converges with every sequence exactly once.
+#[test]
+fn gapped_replay_aborts_and_complete_replay_converges() {
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let gapped = vec![
+        envelope(1),
+        envelope(2),
+        envelope(3),
+        envelope(6),
+        envelope(7),
+    ];
+    let error = cursor
+        .catch_up(&mut reducer, gapped, None)
+        .expect_err("gap aborts the cycle");
+    assert_eq!(
+        error,
+        ResyncError::Gap {
+            consumed: Sequence::new(3).ok(),
+            found: Sequence::new(6).unwrap(),
+        }
+    );
+    assert_eq!(cursor.consumed().map(|s| s.get()), Some(3));
+    assert_eq!(reducer.applied, vec![1, 2, 3]);
+    let whole: Vec<EventEnvelope> = (1..=7).map(envelope).collect();
+    let applied = cursor.catch_up(&mut reducer, whole, None).unwrap();
+    assert_eq!(applied, 4);
+    assert_eq!(cursor.consumed().map(|s| s.get()), Some(7));
+    assert_eq!(reducer.applied, vec![1, 2, 3, 4, 5, 6, 7]);
+}

@@ -31,11 +31,22 @@ pub trait ResyncReducer {
 pub enum ResyncError {
     /// A replayed or live event belongs to another session.
     ForeignSession,
+    /// A replayed sequence jumps ahead of the resume point: the
+    /// missing range was never reduced and must be replayed, not
+    /// jumped over. Carries the resume point and the first sequence
+    /// past the missing range.
+    Gap {
+        consumed: Option<Sequence>,
+        found: Sequence,
+    },
 }
 
 impl core::fmt::Display for ResyncError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("resync event belongs to another session")
+        match self {
+            Self::ForeignSession => f.write_str("resync event belongs to another session"),
+            Self::Gap { .. } => f.write_str("resync gap in replayed history"),
+        }
     }
 }
 impl std::error::Error for ResyncError {}
@@ -93,8 +104,12 @@ impl ResyncCursor {
     /// Folds replayed records through the captured durable high-water:
     /// every record above the resume point and at or below `durable_high`
     /// reaches the reducer exactly once and advances the point. A
-    /// foreign-session frame aborts the cycle (never skipped). Returns the
-    /// number of applied records.
+    /// foreign-session frame aborts the cycle (never skipped), and a
+    /// sequence that jumps ahead of the resume point aborts with
+    /// [`ResyncError::Gap`] instead of permanently skipping the
+    /// missing range: records applied before the gap stay applied,
+    /// and the owner replays the hole. Returns the number of applied
+    /// records.
     pub fn catch_up<R: ResyncReducer>(
         &mut self,
         reducer: &mut R,
@@ -109,12 +124,28 @@ impl ResyncCursor {
             let above = self.consumed.is_none_or(|at| event.sequence > at);
             let within = durable_high.is_none_or(|high| event.sequence <= high);
             if above && within {
+                if !self.contiguous_with(event.sequence) {
+                    return Err(ResyncError::Gap {
+                        consumed: self.consumed,
+                        found: event.sequence,
+                    });
+                }
                 reducer.reduce(&event);
                 self.consumed = Some(event.sequence);
                 applied += 1;
             }
         }
         Ok(applied)
+    }
+
+    /// Whether `found` is exactly the next sequence after the resume
+    /// point: the first sequence on a fresh cursor, otherwise the
+    /// successor of `consumed`.
+    fn contiguous_with(&self, found: Sequence) -> bool {
+        match self.consumed {
+            None => found == Sequence::FIRST,
+            Some(at) => at.next().is_ok_and(|expected| expected == found),
+        }
     }
 
     /// Folds one drained live batch: events strictly above the resume

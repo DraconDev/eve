@@ -378,10 +378,17 @@ impl Session {
         })
         .map_err(map_storage)?;
         let high = replayed.last().map(|e| e.sequence);
-        let applied = self
-            .cursor
-            .catch_up(reducer, replayed, high)
-            .map_err(|_| HostError::HistoryCorrupt("foreign session in history"))?;
+        let applied =
+            self.cursor
+                .catch_up(reducer, replayed, high)
+                .map_err(|error| match error {
+                    eve_core::resync::ResyncError::ForeignSession => {
+                        HostError::HistoryCorrupt("foreign session in history")
+                    }
+                    eve_core::resync::ResyncError::Gap { .. } => {
+                        HostError::HistoryCorrupt("gap in replayed history")
+                    }
+                })?;
         let recovery_notices = notices
             .into_iter()
             .filter(|notice| !self.seen_recovery.iter().any(|seen| seen == notice))
