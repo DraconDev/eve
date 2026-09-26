@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 pub mod view;
 
@@ -16,6 +17,11 @@ pub const FRONTEND_NAME: &str = "eve-web";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 32;
 const LOOPBACK: &str = "127.0.0.1";
+/// Per-connection read/write deadline. The server is
+/// single-threaded, so without this one stalled client blocks
+/// every later request. Loopback requests arrive in milliseconds;
+/// anything slower is a wedged or hostile peer.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 
 /// A host-owned session service consumed by the web transport.
 ///
@@ -186,6 +192,8 @@ impl Response {
 }
 
 fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> io::Result<()> {
+    stream.set_read_timeout(Some(REQUEST_DEADLINE))?;
+    stream.set_write_timeout(Some(REQUEST_DEADLINE))?;
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
@@ -696,6 +704,45 @@ mod tests {
                 "rejected with 400: {raw:?} -> {response:?}"
             );
         }
+    }
+
+    /// One stalled connection must not wedge the single-threaded
+    /// server: the incomplete request hits the read deadline, the
+    /// server answers and closes, and the next request is served.
+    #[test]
+    fn stalled_connection_hits_the_deadline() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let port = serve_fake();
+        let mut stalled =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("stall connects");
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("timeout sets");
+        stalled
+            .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\n")
+            .expect("partial headers write");
+        let start = Instant::now();
+        let mut out = String::new();
+        stalled
+            .read_to_string(&mut out)
+            .expect("server closes the stall");
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "deadline fired instead of hanging"
+        );
+        assert!(
+            out.starts_with("HTTP/1.1 400 "),
+            "stalled read fails closed: {out:?}"
+        );
+        let next = round_trip(
+            port,
+            "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            next.starts_with("HTTP/1.1 200 OK\r\n"),
+            "later requests are served: {next:?}"
+        );
     }
 
     #[test]
