@@ -1369,7 +1369,8 @@ impl Installer {
         let tarball_str = tarball.to_string_lossy();
         let listing = self.run_tar(name, tar_binary, &["-tzf", &tarball_str])?;
         let listing = String::from_utf8_lossy(&listing);
-        for line in listing.lines() {
+        let names: Vec<&str> = listing.lines().collect();
+        for line in &names {
             let trimmed = line.trim_end_matches('/');
             let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
             if stripped.is_empty() || stripped == "." {
@@ -1379,6 +1380,31 @@ impl Installer {
                 return Err(InstallError::Archive {
                     name: name.to_string(),
                     reason: format!("tarball entry escapes: {line:?}"),
+                });
+            }
+        }
+        // Then gate entry types: symlink and hardlink members would
+        // land in scratch (and directory symlinks would redirect the
+        // later manifest-driven walk outside it), so only regular
+        // files and directories are admitted. The verbose mode flag
+        // is the first byte of each line on every GNU tar and in
+        // every locale; both listings enumerate in archive order, so
+        // names pair by index for the error below.
+        let verbose = self.run_tar(name, tar_binary, &["-tzvf", &tarball_str])?;
+        let verbose = String::from_utf8_lossy(&verbose);
+        let flags: Vec<&str> = verbose.lines().collect();
+        if flags.len() != names.len() {
+            return Err(InstallError::Archive {
+                name: name.to_string(),
+                reason: "tarball listing is inconsistent".to_string(),
+            });
+        }
+        for (index, flag) in flags.iter().enumerate() {
+            if !matches!(flag.as_bytes().first(), Some(b'-') | Some(b'd')) {
+                let entry = names.get(index).unwrap_or(flag);
+                return Err(InstallError::Archive {
+                    name: name.to_string(),
+                    reason: format!("tarball entry is not a file or directory: {entry:?}"),
                 });
             }
         }

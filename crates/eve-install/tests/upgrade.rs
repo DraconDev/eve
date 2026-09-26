@@ -202,6 +202,43 @@ fn prebuilt_install_and_entry_runs() {
     assert_eq!(out, "prebuilt-ok");
 }
 
+/// Link entries never reach extraction: a symlink member (or a
+/// directory symlink the manifest walk could traverse) is rejected
+/// at listing time, before anything lands in scratch.
+#[test]
+#[cfg(unix)]
+fn prebuilt_rejects_link_entries_before_extraction() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("prebuilt-links");
+    let plugins = root.join("plugins");
+    let src = make_source(
+        &root,
+        "pre-links-v1",
+        "pre",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho prebuilt-ok\n")],
+        None,
+        None,
+    );
+    std::os::unix::fs::symlink("/etc/hostname", src.join("evil-link")).unwrap();
+    std::os::unix::fs::symlink("/tmp", src.join("evil-dir")).unwrap();
+    let ball = make_tarball(&root, "pre-links-1.0.0", &src);
+    let sha = tarball_sha(&ball);
+    let mut installer = open(&plugins);
+    let error = installer
+        .install_prebuilt("pre", &ball, &sha, &find_binary("tar"), &opts(false))
+        .expect_err("link entries rejected");
+    let InstallError::Archive { reason, .. } = error else {
+        panic!("link entries must fail as Archive");
+    };
+    assert!(
+        reason.contains("not a file or directory"),
+        "unexpected reason: {reason:?}"
+    );
+    drop(installer);
+    open(&plugins);
+}
+
 #[test]
 fn checksum_mismatch_preserves_previous() {
     let _serial = SERIAL.lock().unwrap();
