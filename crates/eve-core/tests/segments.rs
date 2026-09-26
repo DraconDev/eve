@@ -401,3 +401,54 @@ fn sessions_in_dir_skips_corrupt_headers() {
     assert!(sessions.is_empty(), "garbage is never a session");
     assert_eq!(skipped, 1);
 }
+
+/// A settle failure after a durable append reports Err but leaves
+/// truthful cursors: the frame stays committed and a retry of the
+/// same sequence is refused instead of duplicated.
+#[test]
+#[cfg(unix)]
+fn settle_failure_keeps_cursors_truthful_and_refuses_retry() {
+    use eve_core::writer::WriterError;
+
+    let root = dir("settle-cursor");
+    let set_dir = root.join("set.segments");
+    let roomy = SegmentConfig {
+        max_segment_bytes: 1 << 20,
+    };
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, roomy)
+            .unwrap();
+    writer.append(&raw(1)).unwrap();
+    // A symlink under the quota root makes the settle rescan fail
+    // deterministically after the frame is already durable.
+    std::os::unix::fs::symlink(root.join("set.segments"), root.join("foreign")).unwrap();
+    let error = writer.append(&raw(2)).expect_err("settle must fail");
+    assert!(
+        format!("{error:?}").contains("foreign file"),
+        "unexpected error: {error:?}"
+    );
+    let mut seqs = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                seqs.push(record.event().sequence.get());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(seqs, vec![1, 2], "the committed frame stays visible");
+    let head = writer.summaries().last().expect("head summary");
+    assert_eq!(head.count, 2, "the summary counts the committed frame");
+    let retry = writer.append(&raw(2)).expect_err("duplicate refused");
+    assert!(
+        matches!(retry, WriterError::Journal(JournalError::SequenceOrder)),
+        "retry fails closed, not duplicated: {retry:?}"
+    );
+    // With the fault gone the writer must advance: stale cursors
+    // would demand seq 2 again and wedge the session.
+    std::fs::remove_file(root.join("foreign")).unwrap();
+    writer
+        .append(&raw(3))
+        .expect("writer advances after settle failure");
+    let _ = std::fs::remove_dir_all(&root);
+}

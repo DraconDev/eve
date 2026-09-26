@@ -452,10 +452,10 @@ impl SegmentSet {
                 return Err(error);
             }
         };
-        if let Err(error) = self.ledger.settle(reservation) {
-            self.ledger.release(reservation);
-            return Err(error);
-        }
+        // The frame is durable now: advance the in-memory cursors
+        // before settling accounting, so a settle failure reports
+        // Err against truthful sequencing instead of leaving stale
+        // cursors that would admit a duplicate retry.
         self.written_high = Some(event.sequence);
         match &ack {
             Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
@@ -470,6 +470,10 @@ impl SegmentSet {
         head.count += 1;
         if head.base_sequence.is_none() {
             head.base_sequence = Some(event.sequence);
+        }
+        if let Err(error) = self.ledger.settle(reservation) {
+            self.ledger.release(reservation);
+            return Err(error);
         }
         Ok(ack)
     }
