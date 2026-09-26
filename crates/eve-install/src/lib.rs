@@ -721,7 +721,17 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<(), std::io::Error> {
     entries.sort();
     for path in entries {
         let file_name = path.file_name().expect("dir entry has a name");
-        if path.is_dir() {
+        // Never follow symlinks: a linked dir would recurse outside
+        // the project and a linked file would copy outside bytes in.
+        // symlink_metadata (not is_dir) sees the link itself.
+        let file_type = fs::symlink_metadata(&path)?.file_type();
+        if file_type.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing to copy symlink {}",
+                path.display()
+            )));
+        }
+        if file_type.is_dir() {
             if file_name == "target" {
                 continue;
             }
@@ -2248,5 +2258,42 @@ mod tests {
     fn manifest_rejects() {
         let bad = parse_manifest("p", b"{}");
         assert!(matches!(bad, Err(InstallError::Manifest { .. })));
+    }
+
+    /// The source copy never follows symlinks: a linked dir would
+    /// recurse outside the project and a linked file would copy
+    /// outside bytes in. Both fail the copy instead.
+    #[test]
+    #[cfg(unix)]
+    fn copy_dir_refuses_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "eve-install-copydir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let src = root.join("src");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("sneaky-file")).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("sneaky-dir")).unwrap();
+        let error = copy_dir(&src, &root.join("dest")).expect_err("symlinks refused");
+        assert!(
+            error.to_string().contains("refusing to copy symlink"),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            !root.join("dest/sneaky-file").exists()
+                && !root.join("dest/sneaky-dir").exists()
+                && !root.join("dest/secret.txt").exists(),
+            "nothing outside the project is copied"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
