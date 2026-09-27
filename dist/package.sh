@@ -30,10 +30,14 @@ BIN="$ROOT/target/$BINDIR/eve"
 [[ -x "$BIN" ]] || { echo "package.sh: no eve binary at target/$BINDIR" >&2; exit 1; }
 
 echo "package.sh: building eve-plugin-wasm (for the guest component)"
-# Provenance: drop this package's prior build outputs first, then
-# require exactly one guest artifact. A stale or ambiguous match
-# fails closed instead of shipping the first sorted path.
-cargo clean --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
+# Provenance: drop this package's prior build-script outputs first
+# (fingerprints plus stale artifacts, forcing a fresh rebuild),
+# then require exactly one guest artifact. A stale or ambiguous
+# match fails closed instead of shipping the first sorted path.
+# Surgical `rm` on the build dirs only: `cargo clean -p` would
+# also delete this package's already-built test binaries, which
+# breaks `cargo test --workspace` when packaging runs mid-suite.
+rm -rf -- "$ROOT/target/$BINDIR/build"/eve-plugin-wasm-*
 cargo build --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
 WASM_LIST="$(find "$ROOT/target/$BINDIR/build" -name eve-guest-fixture.wasm | LC_ALL=C sort)"
 WASM_COUNT="$(printf '%s\n' "$WASM_LIST" | grep -c .)"

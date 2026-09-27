@@ -96,12 +96,12 @@ fn stale_wasm_artifact_fails_closed() {
     let _guard = lock_dist();
     let root = repo_root();
     // Provenance: an ambiguous guest artifact must never ship
-    // silently. The double-dash plant is not a name `cargo
-    // clean -p` recognizes, so it survives the clean rebuild:
-    // first-sorted selection ships something unproven (red)
-    // while the uniqueness check refuses (green). Cleanup runs
-    // before asserting so a red run cannot poison later runs.
-    let stale_dir = root.join("target/debug/build/eve-plugin-wasm--staleprobe/out");
+    // silently. The plant sits outside the package's own build
+    // dirs, so it survives the pre-build sweep: first-sorted
+    // selection ships something unproven (red) while the
+    // uniqueness check refuses (green). Cleanup runs before
+    // asserting so a red run cannot poison later runs.
+    let stale_dir = root.join("target/debug/build/zz-staleprobe/out");
     std::fs::create_dir_all(&stale_dir).expect("plant stale dir");
     std::fs::write(
         stale_dir.join("eve-guest-fixture.wasm"),
