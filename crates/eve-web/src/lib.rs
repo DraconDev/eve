@@ -98,9 +98,21 @@ pub struct SessionState {
     pub status: String,
     pub phase: String,
     pub pending_approval: Option<PendingApproval>,
+    /// The tail of the view's lines, at most [`MAX_TRANSCRIPT_LINES`]
+    /// entries. The full history is not lost: `/api/v1/replay` serves it
+    /// from the journal, which is the durable record.
     pub transcript: Vec<TranscriptLine>,
+    /// True when `transcript` is a window and older lines exist.
+    pub transcript_truncated: bool,
     pub tools: Vec<ToolState>,
 }
+
+/// Transcript lines served per poll. The view appends every streamed
+/// token forever, so cloning and re-serializing all of it on each poll
+/// made a long session's page — and the daemon's work per request — grow
+/// without bound. The window is the tail; `/api/v1/replay` remains the
+/// complete, journal-backed history.
+pub const MAX_TRANSCRIPT_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptLine {
@@ -651,7 +663,7 @@ fn json_state(state: &SessionState) -> String {
             )
         })
         .unwrap_or_else(|| "null".to_string());
-    format!("{{\"id\":\"{}\",\"high_water\":{},\"status\":\"{}\",\"phase\":\"{}\",\"pending_approval\":{},\"transcript\":[{}],\"tools\":[{}]}}\n", json_escape(&state.id), json_option(state.high_water), json_escape(&state.status), json_escape(&state.phase), approval, lines, tools)
+    format!("{{\"id\":\"{}\",\"high_water\":{},\"status\":\"{}\",\"phase\":\"{}\",\"pending_approval\":{},\"transcript\":[{}],\"transcript_truncated\":{},\"tools\":[{}]}}\n", json_escape(&state.id), json_option(state.high_water), json_escape(&state.status), json_escape(&state.phase), approval, lines, state.transcript_truncated, tools)
 }
 
 fn json_receipt(receipt: &CommandReceipt) -> String {
@@ -797,6 +809,7 @@ mod tests {
                 phase: "ready".into(),
                 pending_approval: None,
                 transcript: vec![],
+                transcript_truncated: false,
                 tools: vec![],
             })
         }

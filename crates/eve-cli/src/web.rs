@@ -47,6 +47,24 @@ impl CliWebService {
             })?;
             saw_any = true;
             let path = entry.path();
+            // `is_dir`/`exists` follow links, so a symlinked child would be
+            // discovered as a servable session: every read route would read
+            // outside the chosen root and `POST /api/v1/prompt` would append
+            // turns to a journal elsewhere on disk. A link to a sibling
+            // session directory also opens a second owner of one journal.
+            // The rest of the tree refuses linked inputs (eve-install's
+            // `copy_dir`, eve-fs' openat2 root scoping); discovery does too.
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_symlink() => {
+                    eprintln!("web: skipping symlinked session dir {}", path.display());
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("web: skipping unreadable session entry: {error}");
+                    continue;
+                }
+            }
             if !path.is_dir() || !path.join("segments").exists() {
                 continue;
             }
@@ -58,8 +76,19 @@ impl CliWebService {
                 eprintln!("web: skipping invalid session id {id:?}");
                 continue;
             }
-            let session = ChatSession::open(&path, live.clone())
-                .map_err(|error| ServiceError::new("session-open-failed", error))?;
+            // A child that cannot be opened — a corrupt or foreign journal, a
+            // kernel lock a concurrent `eve exec` still holds — is skipped
+            // with a notice, exactly like an invalid id. Only an empty
+            // servable set is fatal, so one bad directory cannot take down
+            // the sessions that opened fine (and the design doc already
+            // states this policy for a bad child).
+            let session = match ChatSession::open(&path, live.clone()) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!("web: skipping session {id:?}: {error}");
+                    continue;
+                }
+            };
             sessions.insert(id.to_string(), Mutex::new(session));
         }
         if sessions.is_empty() {
@@ -98,20 +127,13 @@ impl CliWebService {
     }
 
     fn state_locked(id: &str, session: &ChatSession) -> SessionState {
-        let status = session
-            .view
-            .status()
-            .map(|status| status.line())
-            .unwrap_or_default();
-        let phase = session
-            .view
-            .status()
-            .map(|status| status.phase.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let high_water = session.high_water();
-        let transcript = session
-            .view
-            .lines()
+        let lines = session.view.lines();
+        // The view grows forever (every streamed token appends), so each
+        // poll used to clone and re-serialize the whole thing. Serve the
+        // documented tail window and say so; the journal-backed replay
+        // route still carries the complete history.
+        let start = lines.len().saturating_sub(eve_web::MAX_TRANSCRIPT_LINES);
+        let transcript = lines[start..]
             .iter()
             .map(|line| TranscriptLine {
                 role: match line.role {
@@ -122,6 +144,7 @@ impl CliWebService {
                 text: line.text.clone(),
             })
             .collect();
+        let transcript_truncated = start > 0;
         let tools = session
             .view
             .tools()
@@ -137,12 +160,41 @@ impl CliWebService {
         });
         SessionState {
             id: id.to_string(),
-            high_water,
-            status,
-            phase,
+            high_water: session.high_water(),
+            status: session
+                .view
+                .status()
+                .map(|status| status.line())
+                .unwrap_or_default(),
+            phase: session
+                .view
+                .status()
+                .map(|status| status.phase.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
             pending_approval,
             transcript,
+            transcript_truncated,
             tools,
+        }
+    }
+
+    /// The four fields the session list needs, without building the
+    /// transcript and tool projections: the list route used to clone every
+    /// line of every session on every poll to read an id and a status.
+    fn summary_locked(id: &str, session: &ChatSession) -> SessionSummary {
+        SessionSummary {
+            id: id.to_string(),
+            high_water: session.high_water(),
+            phase: session
+                .view
+                .status()
+                .map(|status| status.phase.clone())
+                .unwrap_or_else(|| "unknown".to_string()),
+            status: session
+                .view
+                .status()
+                .map(|status| status.line())
+                .unwrap_or_default(),
         }
     }
 
@@ -162,13 +214,8 @@ impl SessionService for CliWebService {
             let session = slot.lock().map_err(|_| {
                 ServiceError::new("session-lock-failed", "web session lock poisoned")
             })?;
-            let state = Self::state_locked(id, &session);
-            out.push(SessionSummary {
-                id: state.id,
-                high_water: state.high_water,
-                phase: state.phase,
-                status: state.status,
-            });
+            let summary = Self::summary_locked(id, &session);
+            out.push(summary);
         }
         Ok(out)
     }
@@ -343,6 +390,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("web test root");
         path
+    }
+
+    #[test]
+    fn discovery_skips_a_child_whose_journal_is_locked_elsewhere() {
+        // One child that cannot be opened used to abort the whole workbench
+        // at bind, taking down the sessions that opened fine — while the
+        // same pass already skipped an invalid id with a stderr notice. The
+        // realistic trigger is a concurrent `eve exec` holding that
+        // session's kernel lock.
+        let sessions_root = root();
+        let service = CliWebService::open(&sessions_root, None).expect("web service opens");
+        service
+            .submit("chat", "first")
+            .expect("a line lands in the root journal");
+        drop(service);
+
+        // A second, well-formed session whose kernel lock this process holds.
+        let busy = sessions_root.join("busy");
+        std::fs::create_dir_all(busy.join("segments")).expect("busy segments");
+        {
+            let other = CliWebService::open(&busy, None).expect("busy session opens");
+            other.submit("chat", "a line").expect("busy writes");
+        }
+        let lock_path = eve_core::writer::LockedSessionWriter::lock_path(&busy.join("segments"));
+        let held = eve_core::lock::SessionLock::acquire(lock_path).expect("this process holds it");
+
+        let reopened =
+            CliWebService::open(&sessions_root, None).expect("the workbench still opens");
+        let ids: Vec<String> = reopened
+            .list_sessions()
+            .expect("lists")
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["chat".to_string()],
+            "the locked child is skipped, the healthy one is served: {ids:?}"
+        );
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_refuses_a_symlinked_child_rather_than_serving_it() {
+        // `is_dir`/`exists` follow links, so a symlinked child used to look
+        // like a servable session: every read route would read outside the
+        // chosen root and a prompt would append turns to a journal elsewhere.
+        // The quota walk under a multi-root sessions directory refuses a
+        // symlink outright, so this root fails loudly instead — which is the
+        // property that matters: the linked journal is never served.
+        let sessions_root = root();
+        let outside = root().join("outside");
+        std::fs::create_dir_all(outside.join("segments")).expect("outside segments");
+        {
+            let other = CliWebService::open(&outside, None).expect("outside session opens");
+            other
+                .submit("chat", "a line outside the root")
+                .expect("outside writes");
+        }
+        std::os::unix::fs::symlink(&outside, sessions_root.join("linked"))
+            .expect("symlink into the sessions root");
+        match CliWebService::open(&sessions_root, None) {
+            Ok(service) => {
+                let ids: Vec<String> = service
+                    .list_sessions()
+                    .expect("lists")
+                    .into_iter()
+                    .map(|summary| summary.id)
+                    .collect();
+                assert!(
+                    !ids.iter().any(|id| id == "linked"),
+                    "a symlinked child is never served: {ids:?}"
+                );
+            }
+            Err(error) => assert!(
+                error.message.contains("foreign file")
+                    || error.message.contains("corrupt")
+                    || error.message.contains("no sessions under"),
+                "the refusal is explicit: {error:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn the_session_route_serves_a_bounded_transcript_window() {
+        // The view keeps every streamed token, and each poll used to clone
+        // and re-serialize all of it, so a long session's page and the
+        // daemon's per-request work grew without bound.
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        {
+            let mut session = service
+                .sessions
+                .get("chat")
+                .expect("root session")
+                .lock()
+                .expect("locks");
+            for index in 0..(eve_web::MAX_TRANSCRIPT_LINES + 25) {
+                session.view.push_system(&format!("line {index}"));
+            }
+        }
+        let state = <CliWebService as eve_web::SessionService>::state(&service, "chat")
+            .expect("state serves");
+        assert_eq!(
+            state.transcript.len(),
+            eve_web::MAX_TRANSCRIPT_LINES,
+            "the route serves a bounded window"
+        );
+        assert!(
+            state.transcript_truncated,
+            "a windowed transcript says so instead of pretending to be whole"
+        );
+        assert_eq!(
+            state.transcript.last().map(|line| line.text.as_str()),
+            Some(format!("line {}", eve_web::MAX_TRANSCRIPT_LINES + 24).as_str()),
+            "the window is the tail, so the newest line is present"
+        );
+        // The session list reads four fields, not the whole projection.
+        let listed = service.list_sessions().expect("lists");
+        assert_eq!(listed.len(), 1, "one session listed");
     }
 
     #[test]
