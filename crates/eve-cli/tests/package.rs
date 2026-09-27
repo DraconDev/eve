@@ -8,6 +8,16 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
+
+// Both tests drive `dist/package.sh` against the shared
+// `target/` tree, so they serialize here; the lock is
+// poison-tolerant so one failure still reports once.
+static DIST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_dist() -> std::sync::MutexGuard<'static, ()> {
+    DIST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn repo_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -29,6 +39,7 @@ fn run(script: &str, arg: &str) {
 
 #[test]
 fn packaged_artifacts_smoke() {
+    let _guard = lock_dist();
     let out = std::env::temp_dir().join(format!(
         "eve-dist-test-{}-{}",
         std::process::id(),
@@ -78,4 +89,43 @@ fn packaged_artifacts_smoke() {
     );
 
     std::fs::remove_dir_all(&out).ok();
+}
+
+#[test]
+fn stale_wasm_artifact_fails_closed() {
+    let _guard = lock_dist();
+    let root = repo_root();
+    // Provenance: an ambiguous guest artifact must never ship
+    // silently. The double-dash plant is not a name `cargo
+    // clean -p` recognizes, so it survives the clean rebuild:
+    // first-sorted selection ships something unproven (red)
+    // while the uniqueness check refuses (green). Cleanup runs
+    // before asserting so a red run cannot poison later runs.
+    let stale_dir = root.join("target/debug/build/eve-plugin-wasm--staleprobe/out");
+    std::fs::create_dir_all(&stale_dir).expect("plant stale dir");
+    std::fs::write(
+        stale_dir.join("eve-guest-fixture.wasm"),
+        b"stale-fixture-not-a-component",
+    )
+    .expect("plant stale wasm");
+    let out = std::env::temp_dir().join(format!(
+        "eve-dist-stale-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&out).expect("temp out dir");
+    let status = Command::new(root.join("dist/package.sh"))
+        .arg(out.to_str().expect("utf8 temp dir"))
+        .current_dir(&root)
+        .status()
+        .expect("run package.sh");
+    std::fs::remove_dir_all(stale_dir.parent().expect("plant parent")).ok();
+    std::fs::remove_dir_all(&out).ok();
+    assert!(
+        !status.success(),
+        "packaging with an ambiguous guest artifact must fail, exited {status}"
+    );
 }

@@ -30,9 +30,15 @@ BIN="$ROOT/target/$BINDIR/eve"
 [[ -x "$BIN" ]] || { echo "package.sh: no eve binary at target/$BINDIR" >&2; exit 1; }
 
 echo "package.sh: building eve-plugin-wasm (for the guest component)"
+# Provenance: drop this package's prior build outputs first, then
+# require exactly one guest artifact. A stale or ambiguous match
+# fails closed instead of shipping the first sorted path.
+cargo clean --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
 cargo build --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
-WASM="$(find "$ROOT/target/$BINDIR/build" -name eve-guest-fixture.wasm | LC_ALL=C sort | head -1)"
-[[ -n "${WASM:-}" ]] || { echo "package.sh: eve-guest-fixture.wasm not found" >&2; exit 1; }
+WASM_LIST="$(find "$ROOT/target/$BINDIR/build" -name eve-guest-fixture.wasm | LC_ALL=C sort)"
+WASM_COUNT="$(printf '%s\n' "$WASM_LIST" | grep -c .)"
+[[ "$WASM_COUNT" -eq 1 ]] || { echo "package.sh: expected exactly one current eve-guest-fixture.wasm, found $WASM_COUNT" >&2; exit 1; }
+WASM="$WASM_LIST"
 
 "$ROOT/dist/notices.sh" "$OUT/THIRD-PARTY-NOTICES"
 
