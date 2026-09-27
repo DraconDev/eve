@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1587,7 +1588,23 @@ fn read_capped(path: &Path, limit: usize) -> Result<Vec<u8>, SkillError> {
             limit,
         });
     }
-    fs::read(path).map_err(|error| io_error(path, error))
+    // The size check above is advisory: the file can grow (or
+    // be a stat-size-0 pseudo-file with content) before the
+    // read. The take(limit + 1) below is the real bound —
+    // allocation never exceeds it, and a limit+1-th byte fails
+    // the read as TooLarge.
+    let file = fs::File::open(path).map_err(|error| io_error(path, error))?;
+    let mut capped = Vec::new();
+    file.take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut capped)
+        .map_err(|error| io_error(path, error))?;
+    if capped.len() > limit {
+        return Err(SkillError::TooLarge {
+            path: path.to_path_buf(),
+            limit,
+        });
+    }
+    Ok(capped)
 }
 
 fn relative_is_normal(path: &Path) -> bool {
@@ -1628,6 +1645,36 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn read_capped_honors_exact_boundaries() {
+        let root = temp("capped-boundary");
+        let path = root.join("skill.md");
+        fs::write(&path, vec![b'x'; 64]).unwrap();
+        assert_eq!(read_capped(&path, 64).unwrap().len(), 64);
+        fs::write(&path, vec![b'x'; 65]).unwrap();
+        assert!(matches!(
+            read_capped(&path, 64),
+            Err(SkillError::TooLarge { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_capped_bounds_files_whose_stat_size_lies() {
+        // `/proc` entries report stat size 0 while carrying
+        // content, so the pre-read size check cannot see them:
+        // only a bounded take() enforces the cap however the
+        // file grows between stat and read.
+        let maps = Path::new("/proc/self/maps");
+        let content = fs::read(maps).expect("/proc/self/maps is readable on Linux");
+        assert!(content.len() > 64, "maps carries content past stat size 0");
+        let err = read_capped(maps, 64).expect_err("zero-sized file past the cap is refused");
+        assert!(
+            matches!(err, SkillError::TooLarge { limit: 64, .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
