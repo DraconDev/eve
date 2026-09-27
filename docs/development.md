@@ -29,8 +29,11 @@ The WASM guest fixture is workspace-excluded with its own lockfile at
 re-vendor commands do not cover it.
 
 ```sh
-timeout --kill-after=5s 660s bash scripts/verify.sh
-timeout --kill-after=5s 660s bash scripts/test-gates.sh
+# The outer bound must exceed the sum of the per-gate budgets: `verify.sh`
+# runs five gates at 600s each, so a bound below 3000s kills a run that is
+# still progressing and then reports it as a failure.
+timeout --kill-after=5s 3300s bash scripts/verify.sh
+timeout --kill-after=5s 3600s bash scripts/test-gates.sh
 ```
 
 Use `gtimeout` for the outer command on macOS. Scripts resolve their own workspace
@@ -77,8 +80,10 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   `tests/fixtures/quality/clippy-build.rs` is the same proof for
   build scripts.
 - MSRV floor is 1.95 (`rust-version.workspace`), checked by the
-  `verify.sh` msrv gate on the pinned toolchain: no post-1.95 language
-  or library features, no new dependencies without vendoring.
+  `verify.sh` msrv gate on that MSRV toolchain — `cargo +1.95`, not the
+  1.97.1 pin, so the floor is enforced independently of the pin: no
+  post-1.95 language or library features, no new dependencies without
+  vendoring.
 
 ## Fixture conventions
 

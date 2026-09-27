@@ -13,6 +13,15 @@ if [[ $conf != /* ]]; then
     echo "pass the ABSOLUTE path to the eve-conformance binary" >&2
     exit 2
 fi
+# The default is the in-repo layout (templates/<starter>/../../target); a
+# starter copied anywhere else resolves to a path that does not exist, and
+# the old failure was a bare "No such file or directory" from the runner
+# with no hint about the argument. Refuse with the usage line instead.
+if [[ ! -x $conf ]]; then
+    echo "eve-conformance not found or not executable at $conf" >&2
+    echo "usage: ./test.sh [ABSOLUTE_PATH_TO_eve-conformance]" >&2
+    exit 2
+fi
 node_bin=$(command -v node)
 case $node_bin in
     /*) ;;

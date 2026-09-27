@@ -45,7 +45,13 @@ magic="$(head -c 8 "$work/wasm-tmp/eve-guest-fixture.wasm" | od -An -tx1 | tr -d
 echo "smoke.sh: component preamble ok"
 
 echo "smoke.sh: notices coverage"
-vendored="$(ls -d "$ROOT"/vendor/*/ | wc -l)"
+# `ls` on a missing or empty vendor/ yields zero directories and the
+# pipeline status is `wc`'s, so the comparison below became trivially true:
+# the third-party notices check passed while proving nothing. The vendored
+# tree is a tracked build input (AGENTS.md), so its absence is a failure.
+[[ -d "$ROOT/vendor" ]] || { echo "smoke.sh: vendor/ is missing; notices coverage cannot be proven" >&2; exit 1; }
+vendored="$(ls -d "$ROOT"/vendor/*/ 2>/dev/null | wc -l)"
+[[ "$vendored" -gt 0 ]] || { echo "smoke.sh: vendor/ holds no crate directories" >&2; exit 1; }
 covered="$(grep -c -E '^[a-z0-9_-]+ +[0-9]' "$work/THIRD-PARTY-NOTICES" || true)"
 [[ "$covered" -ge "$vendored" ]] || {
   echo "smoke.sh: notices cover $covered crates, vendor has $vendored" >&2

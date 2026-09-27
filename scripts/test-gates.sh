@@ -16,7 +16,10 @@ printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
 (cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
 # A clean fixture must pass first, so missing tools cannot masquerade as success.
 # Unset the override so this also pins the documented default deadline.
-env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 660s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
+# The clean run is a full five-gate pass, so its bound must exceed the sum
+# of the per-gate budgets (5 x 600s) for the same reason the outer bound in
+# docs/development.md and CI does.
+env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 3300s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
 grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
     cat "$work/clean.log"
     echo 'clean fixture did not use the 600-second default test deadline' >&2

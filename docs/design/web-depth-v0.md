@@ -16,7 +16,11 @@ existing session seams.
   needs its own threat design. Deferred with rationale, not
   forgotten.
 - Real-time push: polling stays the update model; the journal
-  and watermarks stay authoritative.
+  and watermarks stay authoritative. "Streaming" in this feature's
+  name is the provider turn streaming tokens into the view between
+  polls: every HTTP response is one complete `Content-Length` body
+  with `Connection: close`. There is no SSE, no chunked framing, and
+  no attach endpoint, so there is no framing surface to audit here.
 - Hot session add/remove: the served set is fixed at bind;
   restart rescans. No in-flight root juggling.
 - Auth/multi-user: loopback-only, single operator, unchanged.
@@ -118,8 +122,10 @@ shared `ServiceError` mapping, exactly like the existing routes.
   commands absent.
 - Usage accumulation: two billed turns sum prompt/completion/
   attempts; unpriced model yields null cost, not zero.
-- Transport: new routes escape JSON, cap bodies, and bind
-  loopback-only (same harness as the existing routes).
+- Transport: new routes escape JSON, and the request reader is
+  bounded and fail-closed — an oversized request line, a header block
+  past the cap, a repeated header, and a non-numeric cursor are all
+  refused (socket-level, same harness as the other routes).
 - Index page fetches the session list (string-contains the new
   fetch paths).
 

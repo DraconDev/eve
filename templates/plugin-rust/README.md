@@ -57,8 +57,9 @@ Expected: `9 passed, 0 failed`.
 ## Test script
 
 `test.sh` runs the same suite end to end. It takes the runner binary
-as `$1` (default: `../../target/debug/eve-conformance` relative to a
-checkout next to the Eve repo, else pass the absolute path):
+as `$1` (default: `../../target/debug/eve-conformance` relative to this
+starter's own directory, so it resolves inside an Eve checkout; copied
+elsewhere, pass the absolute path):
 
 ```sh
 ./test.sh /abs/path/to/eve-conformance
