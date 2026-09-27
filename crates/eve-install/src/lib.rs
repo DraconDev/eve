@@ -6,7 +6,7 @@
 //! Build scripts run only after explicit operator approval; nothing
 //! else in a plugin tree ever executes.
 
-use eve_bash::{run_command, CancelState};
+use eve_bash::{run_command_reporting, CancelState};
 use eve_core::ids::PluginId;
 use eve_core::lock::{LockError, SessionLock};
 use eve_plugin_api::approval::ToolDescriptor;
@@ -1996,7 +1996,11 @@ impl Installer {
             return Ok(Vec::new());
         }
         let cancel = CancelState::new();
-        let output = run_command(
+        // A saturated run is killed at the output cap, not completed: the
+        // bytes are a prefix and a marker. Recording approval for it would
+        // let `enable` pass on a plugin whose build never produced a
+        // binary, so the report (not just the bytes) is what approval reads.
+        let report = run_command_reporting(
             &build.script,
             BUILD_TIMEOUT,
             Some(&self.dir.join(name)),
@@ -2006,6 +2010,17 @@ impl Installer {
             name: name.to_string(),
             head: head_line(&format!("{e:?}")),
         })?;
+        if report.saturated {
+            return Err(InstallError::BuildFailed {
+                name: name.to_string(),
+                head: format!(
+                    "build output passed the {} byte cap, so the build was killed \
+                     before it finished; quiet the script or raise the cap",
+                    eve_bash::MAX_OUTPUT_BYTES
+                ),
+            });
+        }
+        let output = report.output;
         // Record approval + ran atomically so reopen agrees.
         let mut updated = manifest.clone();
         if let Some(spec) = updated.build.as_mut() {

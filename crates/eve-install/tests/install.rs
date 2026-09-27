@@ -557,6 +557,50 @@ fn idempotent_remove_disables_first() {
 }
 
 #[test]
+fn a_noisy_build_never_becomes_approved() {
+    // The shell plugin's documented settle is: hitting the output cap kills
+    // the command's process group and the call still succeeds with a
+    // truncated body. That is right for a chatty command and wrong for
+    // approval, so `approve_build` reads the report: a script killed at the
+    // cap never ran to completion, so it must not be recorded approved+ran
+    // and `enable` must stay refused.
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("noisy-approval");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    let source = make_source(
+        &root,
+        "noisy",
+        "0.1.0",
+        &[("bin/tool", "tool\n")],
+        Some("head -c 200000 /dev/zero; touch build.marker"),
+    );
+    installer
+        .install_local("noisy", &source, &opts(false))
+        .unwrap();
+
+    let err = installer.approve_build("noisy").unwrap_err();
+    assert!(
+        matches!(err, InstallError::BuildFailed { ref name, .. } if name == "noisy"),
+        "a cap-killed build fails: {err:?}"
+    );
+    // Still pending, so enable stays refused even though the script ran.
+    assert!(
+        installer.status("noisy").unwrap().build_pending,
+        "a killed build records no approval"
+    );
+    assert!(matches!(
+        installer.enable("noisy").unwrap_err(),
+        InstallError::BuildPending { .. }
+    ));
+    let raw = std::fs::read_to_string(plugins.join("noisy/eve-plugin.json")).unwrap();
+    assert!(
+        !raw.contains("\"approved\":true"),
+        "manifest must not record approval: {raw}"
+    );
+}
+
+#[test]
 fn build_script_needs_explicit_approval() {
     let _serial = SERIAL.lock().unwrap();
     let root = workspace("approval");

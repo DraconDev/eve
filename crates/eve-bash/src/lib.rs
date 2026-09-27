@@ -425,6 +425,26 @@ fn pump(mut pipe: impl Read + Send + 'static, shared: Arc<Mutex<Shared>>, pid: u
     }
 }
 
+/// One command's outcome, including whether the output cap killed it.
+///
+/// The plugin wire contract deliberately reports a saturated call as a
+/// success with a truncated body plus a marker
+/// (`docs/design/shell-plugin-v0.md`), because the group kill is the
+/// documented settle. That is the right call for a chatty command, and the
+/// wrong one for a host that must know a command ran to completion:
+/// `eve-install` recorded `approved`+`ran` for a plugin build that was
+/// SIGKILLed at the cap, so `enable` unblocked a plugin with no binary.
+/// Hosts in that position ask for the report instead of the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandReport {
+    /// Capped stdout (with merged stderr) plus the truncation marker when
+    /// `saturated` is set.
+    pub output: Vec<u8>,
+    /// The command's process group was killed at `MAX_OUTPUT_BYTES`, so it
+    /// did not run to completion. The bytes are evidence, not a result.
+    pub saturated: bool,
+}
+
 /// Runs one validated `bash/run` call to completion, timeout,
 /// saturation, or supervisor cancel. Cancel wins ties: once the
 /// flag trips, the result is cancelled whatever else finished.
@@ -435,6 +455,17 @@ pub fn run_command(
     workdir: Option<&Path>,
     cancel: &CancelState,
 ) -> Result<Vec<u8>, RpcError> {
+    run_command_reporting(command, timeout, workdir, cancel).map(|report| report.output)
+}
+
+/// `run_command` that also reports whether saturation killed the command.
+/// Same spawn, deadline, cancel, and settle rules.
+pub fn run_command_reporting(
+    command: &str,
+    timeout: Duration,
+    workdir: Option<&Path>,
+    cancel: &CancelState,
+) -> Result<CommandReport, RpcError> {
     let mut cmd = std::process::Command::new(SHELL);
     cmd.arg("-c")
         .arg(command)
@@ -487,10 +518,16 @@ pub fn run_command(
                     format!("\n[eve-bash: output truncated at {MAX_OUTPUT_BYTES} bytes]\n")
                         .as_bytes(),
                 );
-                return Ok(capped);
+                return Ok(CommandReport {
+                    output: capped,
+                    saturated: true,
+                });
             }
             if status.success() {
-                return Ok(guard.out.clone());
+                return Ok(CommandReport {
+                    output: guard.out.clone(),
+                    saturated: false,
+                });
             }
             let code = status.code().unwrap_or(-1);
             Err(err(
@@ -527,7 +564,10 @@ pub fn run_command(
                     format!("\n[eve-bash: output truncated at {MAX_OUTPUT_BYTES} bytes]\n")
                         .as_bytes(),
                 );
-                return Ok(capped);
+                return Ok(CommandReport {
+                    output: capped,
+                    saturated: true,
+                });
             }
             Err(err(-32021, "timeout: process group killed"))
         }

@@ -108,6 +108,11 @@ fn timeout_kills_and_plugin_survives() {
 fn saturation_caps_output_with_marker() {
     let mut supervised = spawn();
     let start = Instant::now();
+    // The documented settle: past the cap the process group is killed and the
+    // call still succeeds with the capped prefix plus the marker
+    // (docs/design/shell-plugin-v0.md). `run_command_reporting` is where a
+    // host learns that this command did not run to completion — see
+    // `saturation_is_reported_so_hosts_can_refuse_a_killed_build`.
     let out = call(
         &mut supervised,
         r#"{"command": "yes", "timeout_ms": 15000}"#,
@@ -129,6 +134,44 @@ fn saturation_caps_output_with_marker() {
     );
     let marker = format!("\n[eve-bash: output truncated at {MAX_OUTPUT_BYTES} bytes]\n");
     assert!(out.ends_with(marker.as_bytes()), "marker terminates output");
+}
+
+#[test]
+fn saturation_is_reported_so_hosts_can_refuse_a_killed_build() {
+    // The wire contract reports a saturated call as success, so a host that
+    // must know a command ran to completion needs the report. This is what
+    // stops `eve-install::approve_build` from recording approved+ran for a
+    // build the cap killed at 48 KiB: before the report existed, the
+    // installer saw only `Ok` and enabled a plugin with no binary.
+    let cancel = eve_bash::CancelState::new();
+    let flood = eve_bash::run_command_reporting("yes", Duration::from_secs(15), None, &cancel)
+        .expect("a flood settles, it does not hang");
+    assert!(
+        flood.saturated,
+        "the flood is reported as saturation-killed"
+    );
+    assert!(
+        flood.output.len() > MAX_OUTPUT_BYTES,
+        "the capped prefix plus marker is returned as evidence: {}",
+        flood.output.len()
+    );
+    let marker = format!("\n[eve-bash: output truncated at {MAX_OUTPUT_BYTES} bytes]\n");
+    assert!(
+        flood.output.ends_with(marker.as_bytes()),
+        "marker terminates the evidence"
+    );
+    let quiet =
+        eve_bash::run_command_reporting("echo quiet", Duration::from_secs(15), None, &cancel)
+            .expect("a quiet command runs");
+    assert!(
+        !quiet.saturated,
+        "a bounded command is not saturation-killed"
+    );
+    assert_eq!(quiet.output, b"quiet\n");
+    // `run_command` keeps the documented byte-only contract.
+    let plain = eve_bash::run_command("echo quiet", Duration::from_secs(15), None, &cancel)
+        .expect("run_command still returns bytes");
+    assert_eq!(plain, b"quiet\n");
 }
 
 #[cfg(unix)]
