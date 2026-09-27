@@ -1353,6 +1353,22 @@ impl ChatSession {
     pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), String> {
         let mut draw = |_: &ChatView| {};
         self.view.clear_banner();
+        // The keyboard path routes every key to a pending approval until it
+        // settles (`handle_input`). The web surface had no such routing, so a
+        // prompt POSTed while a model plan awaited approval started a second
+        // line: `seed_followup` never re-seeds, the new line's plans joined
+        // the *paused* `pending_model_calls`, and the answers pushed their
+        // tool results into the old chain's history with no assistant
+        // `tool_calls` turn announcing those ids — a wire shape the provider
+        // rejects. A `!command` in the same window also replaced the live
+        // `pending_tool`, dropping the plan with nothing journaled. Refuse
+        // instead, and name the route that does settle it.
+        if self.pending_tool.is_some() {
+            let reason =
+                "an approval is pending; answer it before submitting another line".to_string();
+            self.view.show_error(&reason);
+            return Err(reason);
+        }
         if text.starts_with('/') {
             self.run_slash(text);
         } else {
@@ -2869,6 +2885,16 @@ impl ChatSession {
                 .iter()
                 .any(|tool| tool == name);
         if needs_prompt {
+            // Never replace a live prompt: the queued plan behind it would
+            // be dropped with nothing journaled, and the caller that queued
+            // it would believe the call is still awaiting an answer.
+            if let Some(pending) = &self.pending_tool {
+                self.view.show_error(&format!(
+                    "{} is already awaiting approval; answer it before another call",
+                    pending.name
+                ));
+                return;
+            }
             self.pending_tool = Some(PendingTool {
                 name: name.to_string(),
                 args,
@@ -5091,6 +5117,63 @@ mod tests {
         type_line(&mut reopened, "/restore durable");
         let restored = snapshot_segments(&dir).expect("restore reads");
         assert_eq!(restored, frozen, "reopened restore is byte-identical");
+    }
+
+    #[test]
+    fn web_submit_refuses_while_an_approval_is_pending() {
+        // The web surface has no key routing, so nothing stopped a second
+        // prompt from arriving while a call awaited approval. That started a
+        // second line whose tool results were pushed into the paused chain's
+        // history with no assistant `tool_calls` turn announcing their ids,
+        // and a second destructive call replaced the live prompt, dropping
+        // the queued plan with nothing journaled.
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.submit_web("/policy ask")
+            .expect("ask-first policy applies");
+        let target = dir.join("notes.txt");
+        std::fs::write(&target, "before\n").expect("fixture file");
+
+        chat.submit_web(&format!("/edit {} :: before :: after", target.display()))
+            .ok();
+        assert!(
+            chat.view.permission().is_some(),
+            "the first call is waiting for an approval"
+        );
+
+        // A second prompt, a second destructive call, and a slash command
+        // are all refused while the modal owns the input.
+        let error = chat
+            .submit_web("a second line while a call awaits approval")
+            .expect_err("a second line is refused, not admitted");
+        assert!(
+            error.contains("approval is pending"),
+            "the reason names the blocker: {error}"
+        );
+        let error = chat
+            .submit_web(&format!("/edit {} :: before :: later", target.display()))
+            .expect_err("a second destructive call is refused");
+        assert!(
+            error.contains("approval is pending"),
+            "the reason names the blocker: {error}"
+        );
+        chat.submit_web("/checkpoint sneaky")
+            .expect_err("slashes are gated too");
+        assert_eq!(
+            chat.view.permission().map(|shown| shown.tool.clone()),
+            Some("tool/edit".to_string()),
+            "the original prompt is still the live one"
+        );
+        // Answering still works, and the gate leaves the session usable.
+        chat.answer_web("allow");
+        assert!(
+            chat.view.permission().is_none(),
+            "the answer settled the call"
+        );
+        chat.submit_web("/policy allow")
+            .expect("the next submit is admitted");
+        chat.submit_web("/checkpoint after")
+            .expect("a plain line submits again");
     }
 
     #[test]
