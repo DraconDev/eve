@@ -276,13 +276,30 @@ fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> i
     write_response(&mut stream, &response)
 }
 
+/// Reads one CRLF- (or LF-) terminated line, refusing as soon as the
+/// cap is passed. `BufRead::read_line` grows the `String` until it
+/// finds a newline or EOF, so a cap checked afterwards only rejects
+/// memory the peer already made this process allocate; `read_until`
+/// into a `Vec` plus an explicit bound refuses the same peer without
+/// growing with it.
+fn read_capped_line(reader: &mut impl BufRead, cap: usize, label: &str) -> Result<String, String> {
+    let mut raw: Vec<u8> = Vec::new();
+    let read = reader
+        .read_until(b'\n', &mut raw)
+        .map_err(|error| error.to_string())?;
+    if read == 0 {
+        return Ok(String::new());
+    }
+    if raw.len() > cap {
+        return Err(format!("{label} too large"));
+    }
+    String::from_utf8(raw).map_err(|_| format!("{label} is not valid UTF-8"))
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|error| error.to_string())?;
-    if request_line.is_empty() || request_line.len() > MAX_REQUEST_BYTES {
+    let request_line = read_capped_line(&mut reader, MAX_REQUEST_BYTES, "request line")?;
+    if request_line.is_empty() {
         return Err("request line missing or too large".to_string());
     }
     let mut parts = request_line.split_whitespace();
@@ -296,19 +313,32 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
         return Err("unsupported HTTP version".to_string());
     }
     let mut headers = BTreeMap::new();
+    let mut terminated = false;
     for _ in 0..MAX_HEADERS {
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
+        let line = read_capped_line(&mut reader, 8192, "header too large")?;
         if line == "\r\n" || line == "\n" {
+            terminated = true;
             break;
         }
-        if line.len() > 8192 {
-            return Err("header too large".to_string());
+        if line.is_empty() {
+            return Err("truncated header block".to_string());
         }
         let (name, value) = line.split_once(':').ok_or("malformed header")?;
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        // A repeated singleton silently taking the last value is the
+        // ambiguity the provider header parser refuses outright, so this
+        // parser refuses it too rather than guess which length to trust.
+        let name = name.trim().to_ascii_lowercase();
+        if headers
+            .insert(name.clone(), value.trim().to_string())
+            .is_some()
+        {
+            return Err(format!("duplicate header {name}"));
+        }
+    }
+    // Running out of header slots without seeing the blank line means the
+    // remaining header bytes would be read as the request body.
+    if !terminated {
+        return Err("too many headers".to_string());
     }
     let length = headers
         .get("content-length")
@@ -355,7 +385,23 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
             let Some(session) = query_value(query, "session") else {
                 return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
             };
-            let after = query_value(query, "after").and_then(|value| value.parse().ok());
+            let after = match query_value(query, "after") {
+                None => None,
+                // A cursor is a sequence number. A client typo used to be
+                // laundered into a full replay from the beginning, which
+                // both hid the mistake and returned a page the client did
+                // not ask for; refuse it here, where the contract says a
+                // bad cursor is a 400.
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(value) => Some(value),
+                    Err(_) => {
+                        return Response::json(
+                            400,
+                            "{\"error\":\"invalid after cursor\"}\n".to_string(),
+                        )
+                    }
+                },
+            };
             match service.replay(&session, after) {
                 Ok(page) => Response::json(200, json_replay(&page)),
                 Err(error) => error_response(error),
@@ -1038,6 +1084,73 @@ mod tests {
         assert!(
             next.starts_with("HTTP/1.1 200 OK\r\n"),
             "later requests are served: {next:?}"
+        );
+    }
+
+    /// The parser's caps must bound the read, not the reply to it: a peer
+    /// that never terminates a line used to make `read_line` grow the
+    /// `String` until the deadline, with the 64 KiB/8 KiB caps only
+    /// rejecting what was already allocated. A header block that never
+    /// terminates, a repeated `Content-Length`, and a non-numeric cursor
+    /// must all fail closed instead of being absorbed.
+    #[test]
+    fn request_shapes_fail_closed_instead_of_being_absorbed() {
+        let port = serve_fake();
+        // An unterminated request line: refused, and the process does not
+        // grow with the peer's output.
+        let overflow = "GET /api/v1/health HTTP/1.1 ".to_string() + &"a".repeat(200_000);
+        let unterminated = round_trip(port, &format!("{overflow}\r\n\r\n"));
+        assert!(
+            unterminated.starts_with("HTTP/1.1 400 "),
+            "an oversized request line is refused: {unterminated:?}"
+        );
+        // More headers than the cap, with no blank line to end the block.
+        let mut many = String::from("GET /api/v1/health HTTP/1.1\r\n");
+        for index in 0..(MAX_HEADERS + 4) {
+            many.push_str(&format!("X-Filler-{index}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        let response = round_trip(port, &many);
+        assert!(
+            response.starts_with("HTTP/1.1 400 "),
+            "a header block past the cap is refused, not read as body: {response:?}"
+        );
+        // A repeated Content-Length is ambiguous: refuse rather than take
+        // the last one, matching the provider header parser.
+        let response = round_trip(
+            port,
+            "POST /api/v1/prompt HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400 "),
+            "a duplicate content-length is refused: {response:?}"
+        );
+        // A repeated ordinary header is refused for the same reason.
+        let response = round_trip(
+            port,
+            "GET /api/v1/health HTTP/1.1\r\nHost: x\r\nHost: y\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400 "),
+            "a duplicate header is refused: {response:?}"
+        );
+        // A malformed cursor is a 400, not a full replay from the start.
+        let response = round_trip(
+            port,
+            "GET /api/v1/events?session=chat&after=abc HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 400 "),
+            "a non-numeric cursor is refused: {response:?}"
+        );
+        // A well-formed cursor still serves.
+        let ok = round_trip(
+            port,
+            "GET /api/v1/events?session=chat&after=0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            ok.starts_with("HTTP/1.1 200 OK\r\n"),
+            "a numeric cursor still serves: {ok:?}"
         );
     }
 
