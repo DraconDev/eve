@@ -8,6 +8,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/scripts" "$work/src"
 cp "$root/scripts/verify.sh" "$work/scripts/"
+cp "$root/scripts/clippy-build-scripts.sh" "$work/scripts/"
+cp "$root/scripts/clippy-deny-warnings.sh" "$work/scripts/"
 cp "$root/rust-toolchain.toml" "$work/"
 printf '[package]\nname="eve-gate-fixture"\nversion="0.0.0"\nedition="2021"\nrust-version="1.95"\n' > "$work/Cargo.toml"
 printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
@@ -39,6 +41,14 @@ for gate in fmt check clippy test; do
         test) expect_failure test 101 EVE_EXPECTED_TEST_FAILURE ;;
     esac
 done
+# The build-script lint trips on the fixture package's own
+# build.rs while the library stays clean, proving the custom-build
+# target is covered. The failure flows through the same
+# cargo/clippy pipeline as the lib case, so the marker matches.
+printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
+cp "$root/tests/fixtures/quality/clippy-build.rs" "$work/build.rs"
+expect_failure clippy 101 clippy::unwrap_used
+rm "$work/build.rs"
 cp "$root/tests/fixtures/quality/timeout.rs" "$work/src/lib.rs"
 # Precompile so the short deadline measures the parked test, not compilation.
 (cd "$work" && "$timer" --kill-after=5s 120s cargo test --no-run --locked --offline)
@@ -50,4 +60,4 @@ if grep -q 'GATE clippy\|GATE test\|GATE msrv' "$work/result.log"; then
     echo 'FAIL: all did not stop at the first failing gate' >&2
     exit 1
 fi
-echo 'PASS: 7 negative cases; temporary fixture removed on exit'
+echo 'PASS: 8 negative cases; temporary fixture removed on exit'
