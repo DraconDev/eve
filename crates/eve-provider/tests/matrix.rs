@@ -92,10 +92,14 @@ fn request() -> ChatRequest {
             ChatMessage {
                 role: ChatRole::System,
                 content: "be brief".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::User,
                 content: "hi".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -405,6 +409,8 @@ fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
         messages: vec![eve_provider::ChatMessage {
             role: ChatRole::User,
             content: "hi".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
         }],
         tools: vec![ToolDef {
             name: "t".to_string(),
@@ -514,4 +520,175 @@ fn serve_tls(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
         }
     });
     (format!("https://127.0.0.1:{port}"), rx)
+}
+
+/// Follow-up history renders byte-for-byte: the assistant turn
+/// echoes its wire `tool_calls`, then one tool message per
+/// result carries the correlation id. This is the R1 contract
+/// the mock-turn tests assert against live request bodies.
+#[test]
+fn openai_followup_history_renders_byte_for_byte() {
+    use eve_provider::WireToolCall;
+    let request = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "run pwd".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "on it".to_string(),
+                tool_call_id: None,
+                tool_calls: vec![WireToolCall {
+                    id: "call_1".to_string(),
+                    name: "tool/shell".to_string(),
+                    arguments: "{\"command\":\"pwd\"}".to_string(),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "/home/u".to_string(),
+                tool_call_id: Some("call_1".to_string()),
+                tool_calls: Vec::new(),
+            },
+        ],
+        tools: Vec::new(),
+    };
+    let body = shape_for_provider("openai")
+        .chat_body("m", &request)
+        .expect("follow-up history renders");
+    assert_eq!(
+        body,
+        "{\"model\":\"m\",\"stream\":true,\
+         \"stream_options\":{\"include_usage\":true},\"messages\":[\
+         {\"role\":\"user\",\"content\":\"run pwd\"},\
+         {\"role\":\"assistant\",\"content\":\"on it\",\
+         \"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\
+         \"function\":{\"name\":\"tool/shell\",\
+         \"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\"}}]},\
+         {\"role\":\"tool\",\"content\":\"/home/u\",\"tool_call_id\":\"call_1\"}\
+         ],\"tools\":[]}",
+        "got {body}"
+    );
+}
+
+/// Misplaced tool history is a caller bug: loud at render time,
+/// never silently dropped or sent to the wrong field.
+#[test]
+fn openai_misplaced_tool_history_errors_loudly() {
+    use eve_provider::WireToolCall;
+    let call = || WireToolCall {
+        id: "call_1".to_string(),
+        name: "tool/shell".to_string(),
+        arguments: "{}".to_string(),
+    };
+    let shape = shape_for_provider("openai");
+    // Tool message without correlation.
+    let missing_id = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::Tool,
+            content: "x".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }],
+        tools: Vec::new(),
+    };
+    assert!(shape.chat_body("m", &missing_id).is_err());
+    // Correlation on a user message.
+    let stray_id = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::User,
+            content: "x".to_string(),
+            tool_call_id: Some("call_1".to_string()),
+            tool_calls: Vec::new(),
+        }],
+        tools: Vec::new(),
+    };
+    assert!(shape.chat_body("m", &stray_id).is_err());
+    // Echoed calls on a tool message.
+    let stray_calls = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![ChatMessage {
+            role: ChatRole::Tool,
+            content: "x".to_string(),
+            tool_call_id: Some("call_1".to_string()),
+            tool_calls: vec![call()],
+        }],
+        tools: Vec::new(),
+    };
+    assert!(shape.chat_body("m", &stray_calls).is_err());
+    // Empty id, control byte in name, over-long arguments.
+    for bad in [
+        WireToolCall {
+            id: String::new(),
+            ..call()
+        },
+        WireToolCall {
+            name: "bad\nname".to_string(),
+            ..call()
+        },
+        WireToolCall {
+            arguments: "x".repeat(64 * 1024 + 1),
+            ..call()
+        },
+    ] {
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![bad],
+            }],
+            tools: Vec::new(),
+        };
+        assert!(shape.chat_body("m", &request).is_err());
+    }
+}
+
+/// Follow-up history to Anthropic/Gemini fails before any byte
+/// is sent — never a silent text downgrade that would drop
+/// tool results the model must observe.
+#[test]
+fn non_openai_shapes_reject_tool_history_loudly() {
+    use eve_provider::WireToolCall;
+    let history = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![WireToolCall {
+                    id: "call_1".to_string(),
+                    name: "t".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "ok".to_string(),
+                tool_call_id: Some("call_1".to_string()),
+                tool_calls: Vec::new(),
+            },
+        ],
+        tools: Vec::new(),
+    };
+    for provider in ["anthropic", "gemini"] {
+        let error = shape_for_provider(provider)
+            .chat_body("m", &history)
+            .expect_err("tool history rejected");
+        assert!(matches!(error, ProviderError::Protocol(_)), "got {error:?}");
+    }
 }

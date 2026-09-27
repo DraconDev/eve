@@ -86,10 +86,14 @@ fn request() -> ChatRequest {
             ChatMessage {
                 role: ChatRole::System,
                 content: "be brief".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
             ChatMessage {
                 role: ChatRole::User,
                 content: "hi".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
             },
         ],
         tools: Vec::new(),

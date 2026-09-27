@@ -782,6 +782,73 @@ struct PendingTool {
     model_origin: bool,
 }
 
+/// Cap on one follow-up result's output head (8 KiB). Over-cap
+/// output truncates with a marker, never drops silently, so the
+/// model observes the verdict it caused plus the head.
+pub(crate) const MAX_TOOL_RESULT_BYTES: usize = 8 << 10;
+/// Follow-up rounds per submitted line (round 0 is the initial
+/// turn). A chain that still emits tool calls past this bound
+/// ends with a visible error and journaled partial history.
+pub(crate) const MAX_FOLLOWUP_ROUNDS: u32 = 8;
+
+/// One settled model plan observed back to the provider.
+/// Captured at dispatch time from the existing verdict
+/// (`calls`) plus the bounded output already held for display
+/// (`shell_output`); refusals and denials yield `success: false`
+/// with the reason as output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolResult {
+    pub call_id: String,
+    pub name: String,
+    pub success: bool,
+    pub output: String,
+}
+
+/// Truncates one result output to [`MAX_TOOL_RESULT_BYTES`] on a
+/// char boundary, marking the cut. Under-cap output passes
+/// through byte-identical.
+pub(crate) fn cap_result_output(output: &str) -> String {
+    if output.len() <= MAX_TOOL_RESULT_BYTES {
+        return output.to_string();
+    }
+    let mut end = MAX_TOOL_RESULT_BYTES;
+    while end > 0 && !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[truncated: output exceeded {MAX_TOOL_RESULT_BYTES} bytes]",
+        &output[..end]
+    )
+}
+
+/// In-flight follow-up chain for one submitted line (R1): the
+/// assembled conversation plus accumulated billing. `None` when
+/// no chain runs — a fresh line, an ended chain, or a chain a
+/// cancellation cut short. A pending approval pauses the chain
+/// in place; the answer resumes or ends it.
+pub(crate) struct FollowupChain {
+    /// Follow-up rounds streamed so far (round 0 is submit's).
+    rounds: u32,
+    /// Assembled conversation: the user context, then per round
+    /// the assistant turn plus one tool message per settled plan.
+    history: Vec<eve_provider::ChatMessage>,
+    /// Billing counters summed across all rounds so far.
+    usage: eve_provider::Usage,
+    /// Attempts summed across all rounds so far.
+    attempts: u32,
+    /// Wall time summed across all rounds so far, in ms.
+    elapsed_ms: u64,
+    /// Provider name behind the overlay lookup (one line never
+    /// switches providers).
+    provider: String,
+    /// Model id as sent (one line never switches models).
+    model: String,
+    /// Accumulated cost in micro-USD (`None` when unpriced).
+    cost_usd_micro: Option<u64>,
+    /// Pricing table version behind `cost_usd_micro`.
+    pricing_version: u32,
+}
+
 /// One named journal snapshot: every segment file's bytes, sorted
 /// by file name. In-memory (v0 sessions are small; nothing foreign
 /// touches the session root, which the writer guards). Restoring
@@ -1145,6 +1212,10 @@ pub(crate) struct ChatSession {
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
+    /// In-flight follow-up chain for the current submitted line
+    /// (`None` when no chain runs). A pending approval pauses the
+    /// chain in place; the answer resumes or ends it.
+    followup: Option<FollowupChain>,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -1262,6 +1333,7 @@ impl ChatSession {
             commands,
             loadout_status,
             tool_defs,
+            followup: None,
             #[cfg(test)]
             restore_open_failures: 0,
         };
@@ -2028,7 +2100,7 @@ impl ChatSession {
             if key == InputKey::ControlC {
                 return true;
             }
-            self.answer_pending(key);
+            self.answer_pending(key, draw);
             draw(&self.view);
             return false;
         }
@@ -2161,27 +2233,11 @@ impl ChatSession {
                     },
                 ) {
                     Ok(outcome) => {
-                        // Registry pricing shadows the static table:
-                        // an exact-id overlay row prices the turn
-                        // (journaled as the overlay version, with
-                        // source and fetch time in the overlay
-                        // file); otherwise the static table applies,
-                        // and unknown models stay unpriced.
-                        let overlay = read_pricing_overlay(&provider.name);
-                        let (cost_usd_micro, pricing_version) = match eve_provider::overlay_price(
-                            &provider.model,
-                            &outcome.usage,
-                            &overlay,
-                        ) {
-                            Some(micro) => (Some(micro), eve_provider::PRICING_OVERLAY_VERSION),
-                            None => (
-                                eve_provider::cost_estimate_usd_micro(
-                                    &provider.model,
-                                    &outcome.usage,
-                                ),
-                                eve_provider::PRICING_VERSION,
-                            ),
-                        };
+                        // Registry pricing shadows the static table
+                        // (see `round_cost_micro`); unknown models
+                        // stay unpriced.
+                        let (cost_usd_micro, pricing_version) =
+                            round_cost_micro(&provider.name, &provider.model, &outcome.usage);
                         let billed = CallUsage {
                             model: provider.model.clone(),
                             prompt_tokens: outcome.usage.prompt_tokens,
@@ -2226,10 +2282,23 @@ impl ChatSession {
         } else {
             tool_calls
         };
+        // A live turn that yielded plans starts the follow-up
+        // chain; its usage journals once at chain end
+        // (accumulated), so lines without plans keep today's
+        // immediate shape.
+        let mut chain_started = false;
+        if live_selected && !tool_calls.is_empty() {
+            let provider_name = self.live.as_ref().map(|live| live.name.clone());
+            if let (Some(name), Some(record)) = (provider_name, billed.as_ref()) {
+                chain_started = self.seed_followup(&name, &context, &reply, &tool_calls, record);
+            }
+        }
         // One journaled turn per submitted line.
         let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
         if let Some(record) = billed {
-            queued.push(ProviderEvent::Usage(record));
+            if !chain_started {
+                queued.push(ProviderEvent::Usage(record));
+            }
         }
         queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
         self.queue.borrow_mut().extend(queued);
@@ -2287,6 +2356,14 @@ impl ChatSession {
                 self.update_status("journal", "committed");
             }
         }
+        if !turn_committed && chain_started {
+            // The response text never committed, so its plans
+            // never dispatch: end the chain rather than queuing
+            // follow-ups for unsettled plans.
+            self.end_chain();
+        } else {
+            self.maybe_follow_up(draw);
+        }
         self.persist_ui_state();
     }
 
@@ -2308,10 +2385,17 @@ impl ChatSession {
             // A sandbox refusal is deliberately fail-before-billing:
             // no approval record or tool-call frame is journaled. It is
             // still visible in the transient tool strip and banner so
-            // a model-authored refusal is not mistaken for success.
+            // a model-authored refusal is not mistaken for success —
+            // and the chain observes it as a failed result.
             self.view.set_tool(&plan.name, ToolStatus::Failed);
             self.update_status("tool", "refused");
             self.view.show_error(&reason);
+            self.push_tool_result(ToolResult {
+                call_id: plan.id.clone(),
+                name: plan.name.clone(),
+                success: false,
+                output: cap_result_output(&reason),
+            });
             self.process_next_model_call();
             return false;
         }
@@ -2344,14 +2428,17 @@ impl ChatSession {
             return false;
         }
         self.update_status("tool", plan.name.as_str());
-        if self.dispatch_tool_with_id(&plan.id, &plan.name, &plan.args) {
+        if self.dispatch_model_plan(&plan.id, &plan.name, &plan.args) {
             self.process_next_model_call()
         } else {
             // A failed journal/admission turn invalidates the whole
             // un-dispatched suffix. Keep no latent plan that a later
-            // keystroke could accidentally execute.
+            // keystroke could accidentally execute, and end the
+            // chain: the failed plan never settles, so no follow-up
+            // may queue for it.
             self.pending_model_calls.clear();
             self.update_status("tool", "failed");
+            self.end_chain();
             false
         }
     }
@@ -2524,7 +2611,7 @@ impl ChatSession {
     /// one refusal and dispatches so the denial records, `Esc`
     /// backs out with nothing journaled. Any other key is swallowed
     /// — the modal owns the keyboard until it settles.
-    fn answer_pending(&mut self, key: InputKey) {
+    fn answer_pending(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) {
         match key {
             InputKey::Char('y') => {
                 if let Some(pending) = self.pending_tool.take() {
@@ -2532,7 +2619,11 @@ impl ChatSession {
                     self.agent_loop
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
                     let committed = if let Some(id) = pending.id.as_deref() {
-                        self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                        if pending.model_origin {
+                            self.dispatch_model_plan(id, &pending.name, &pending.args)
+                        } else {
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                        }
                     } else {
                         self.dispatch_tool(&pending.name, &pending.args);
                         true
@@ -2545,6 +2636,7 @@ impl ChatSession {
                         } else {
                             self.pending_model_calls.clear();
                             self.update_status("tool", "failed");
+                            self.end_chain();
                         }
                     }
                 }
@@ -2556,7 +2648,11 @@ impl ChatSession {
                         answer: Some(false),
                     }));
                     let committed = if let Some(id) = pending.id.as_deref() {
-                        self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                        if pending.model_origin {
+                            self.dispatch_model_plan(id, &pending.name, &pending.args)
+                        } else {
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                        }
                     } else {
                         self.dispatch_tool(&pending.name, &pending.args);
                         true
@@ -2569,6 +2665,7 @@ impl ChatSession {
                         } else {
                             self.pending_model_calls.clear();
                             self.update_status("tool", "failed");
+                            self.end_chain();
                         }
                     }
                 }
@@ -2582,12 +2679,22 @@ impl ChatSession {
                 self.view.clear_permission();
                 self.view
                     .push_system("call cancelled: nothing ran, nothing journaled");
-                if was_model && self.process_next_model_call() {
-                    self.update_status("journal", "committed");
+                if was_model {
+                    // A cancelled plan never settles, so the chain
+                    // ends with no follow-up — while the remaining
+                    // queue still drains as before.
+                    self.end_chain();
+                    if self.process_next_model_call() {
+                        self.update_status("journal", "committed");
+                    }
                 }
             }
             _ => {}
         }
+        // A settled model queue resumes its chain here: approvals
+        // pause follow-ups, and the answer that drains the queue
+        // queues the next round. No-op without a settled chain.
+        self.maybe_follow_up(draw);
         // A `y` answer banks a session grant: persist it now, while
         // `n`/Esc persist idempotently.
         self.persist_ui_state();
@@ -2700,6 +2807,316 @@ impl ChatSession {
                 self.view
                     .show_error("tool dispatched with no approval record");
                 false
+            }
+        }
+    }
+
+    /// Seeds the follow-up chain after submit's initial turn
+    /// yielded tool plans: the user context plus the assistant
+    /// turn (text plus the wire calls it made) become the history
+    /// prefix, and round-0 billing starts the accumulation. Usage
+    /// journaling defers to chain end so one submitted line bills
+    /// exactly once. A nested submit during a paused chain never
+    /// re-seeds (its plans join the queue; history stays whole).
+    /// Reports whether the chain seeded: a nested submit during
+    /// a paused chain never re-seeds, so its usage journals
+    /// immediately instead of joining another line's record.
+    fn seed_followup(
+        &mut self,
+        provider: &str,
+        context: &str,
+        text: &str,
+        plans: &[super::turn::ToolCallPlan],
+        billed: &CallUsage,
+    ) -> bool {
+        if self.followup.is_some() {
+            return false;
+        }
+        let calls = plans
+            .iter()
+            .map(|plan| eve_provider::WireToolCall {
+                id: plan.id.clone(),
+                name: plan.name.clone(),
+                arguments: String::from_utf8_lossy(&plan.args).into_owned(),
+            })
+            .collect();
+        self.followup = Some(FollowupChain {
+            rounds: 0,
+            history: vec![
+                eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::User,
+                    content: context.to_string(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                },
+                eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::Assistant,
+                    content: text.to_string(),
+                    tool_call_id: None,
+                    tool_calls: calls,
+                },
+            ],
+            usage: eve_provider::Usage {
+                prompt_tokens: billed.prompt_tokens,
+                completion_tokens: billed.completion_tokens,
+                total_tokens: billed.total_tokens,
+            },
+            attempts: billed.attempts,
+            elapsed_ms: billed.latency_ms,
+            provider: provider.to_string(),
+            model: billed.model.clone(),
+            cost_usd_micro: billed.cost_usd_micro,
+            pricing_version: billed.pricing_version,
+        });
+        true
+    }
+
+    /// Appends one settled result as a tool message. No-op without
+    /// a chain, so host-originated dispatches and chains a
+    /// cancellation cut short never record.
+    fn push_tool_result(&mut self, result: ToolResult) {
+        let Some(chain) = self.followup.as_mut() else {
+            return;
+        };
+        chain.history.push(eve_provider::ChatMessage {
+            role: eve_provider::ChatRole::Tool,
+            content: result.output,
+            tool_call_id: Some(result.call_id),
+            tool_calls: Vec::new(),
+        });
+    }
+
+    /// Dispatches one model plan and captures exactly one result
+    /// when a chain runs: the executor verdict (`calls`) plus the
+    /// bounded display output (`shell_output`). Grants with output
+    /// succeed; executor refusals and denials fail with the same
+    /// user-visible reason. Reports whether the turn committed —
+    /// a failed commit leaves the plan unsettled, so the caller
+    /// ends the chain instead of queuing a follow-up.
+    fn dispatch_model_plan(&mut self, id: &str, name: &str, args: &[u8]) -> bool {
+        let calls_start = self.calls.borrow().len();
+        let approvals_start = self.agent_loop.approval_log().len();
+        if !self.dispatch_tool_with_id(id, name, args) {
+            return false;
+        }
+        let verdict = self.calls.borrow().get(calls_start).cloned();
+        let output = self.shell_output.borrow().clone();
+        let record = self.agent_loop.approval_log().get(approvals_start).cloned();
+        let (success, text) = match (verdict, record) {
+            (Some((seen, true)), _) if seen == name && !output.is_empty() => {
+                (true, String::from_utf8_lossy(&output).into_owned())
+            }
+            (_, Some(record)) if !record.decision.is_grant() => (
+                false,
+                format!("denied {name} ({:?}): {}", record.decision, record.detail),
+            ),
+            _ => (
+                false,
+                format!("{name} failed: executor refused (cause in the journaled settle frame)"),
+            ),
+        };
+        self.push_tool_result(ToolResult {
+            call_id: id.to_string(),
+            name: name.to_string(),
+            success,
+            output: cap_result_output(&text),
+        });
+        true
+    }
+
+    /// Ends the follow-up chain, journaling the accumulated usage
+    /// as the line's one billing record. A failed usage turn stays
+    /// visibly failed; the chain clears either way so no later
+    /// keystroke can resume it.
+    fn end_chain(&mut self) {
+        let Some(chain) = self.followup.take() else {
+            return;
+        };
+        let billed = CallUsage {
+            model: chain.model,
+            prompt_tokens: chain.usage.prompt_tokens,
+            completion_tokens: chain.usage.completion_tokens,
+            total_tokens: chain.usage.total_tokens,
+            cost_usd_micro: chain.cost_usd_micro,
+            latency_ms: chain.elapsed_ms,
+            attempts: chain.attempts,
+            pricing_version: chain.pricing_version,
+        };
+        self.queue.borrow_mut().extend(
+            [ProviderEvent::Usage(billed), ProviderEvent::TurnEnd]
+                .into_iter()
+                .chain([ProviderEvent::RunEnd]),
+        );
+        match self.agent_loop.run(now_ms()) {
+            Ok(report) if report.outcome == Some(RunOutcome::Completed) => {}
+            Ok(report) => {
+                self.queue.borrow_mut().clear();
+                self.view.show_error(&format!(
+                    "usage turn did not complete: {:?}; line billed in view only",
+                    report.outcome
+                ));
+            }
+            Err(error) => {
+                self.queue.borrow_mut().clear();
+                self.view.show_error(&format!("usage turn failed: {error}"));
+            }
+        }
+    }
+
+    /// Runs due follow-up rounds. The chain advances only when
+    /// every plan settled (empty queue, no pending approval); a
+    /// pending approval pauses the chain until answered. Each
+    /// round journals its text turn through the loop before new
+    /// plans dispatch, and usage accumulates into the one record
+    /// [`Self::end_chain`] journals. A round that emits no tool
+    /// calls ends the chain; a chain still emitting past
+    /// [`MAX_FOLLOWUP_ROUNDS`] ends with a visible error.
+    fn maybe_follow_up(&mut self, draw: &mut dyn FnMut(&ChatView)) {
+        loop {
+            let Some(chain) = self.followup.as_ref() else {
+                return;
+            };
+            if !self.pending_model_calls.is_empty() || self.pending_tool.is_some() {
+                return;
+            }
+            if chain.rounds >= MAX_FOLLOWUP_ROUNDS {
+                self.view.show_error(&format!(
+                    "follow-up bound reached ({MAX_FOLLOWUP_ROUNDS} rounds); partial history journaled"
+                ));
+                self.end_chain();
+                return;
+            }
+            let history = chain.history.clone();
+            let model = chain.model.clone();
+            if self.live.is_none() {
+                self.view
+                    .show_error("follow-up ended: provider detached mid-chain");
+                self.end_chain();
+                return;
+            }
+            self.update_status("provider", "streaming");
+            self.view.begin_assistant();
+            let live = self.live.as_ref().expect("provider checked");
+            let outcome = super::turn::stream_turn_with_history(
+                &live.adapter,
+                &live.model,
+                history,
+                super::turn::context_budget(&live.model),
+                &self.tool_defs,
+                &mut |event| match event {
+                    super::turn::TurnEvent::Fragment(fragment) => {
+                        self.view.append_chunk(fragment);
+                        draw(&self.view);
+                    }
+                    super::turn::TurnEvent::Retry => {
+                        self.view.restart_assistant();
+                        draw(&self.view);
+                    }
+                },
+            );
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.view
+                        .show_error(&format!("provider turn failed: {error}"));
+                    self.update_status("provider", "failed");
+                    self.end_chain();
+                    return;
+                }
+            };
+            self.update_status("provider", "received");
+            // Accumulate before journaling: a failed text turn
+            // still consumed its attempts, and the usage record
+            // must bill them.
+            {
+                let chain = self.followup.as_mut().expect("chain checked");
+                chain.rounds += 1;
+                chain.usage.prompt_tokens = chain
+                    .usage
+                    .prompt_tokens
+                    .saturating_add(outcome.usage.prompt_tokens);
+                chain.usage.completion_tokens = chain
+                    .usage
+                    .completion_tokens
+                    .saturating_add(outcome.usage.completion_tokens);
+                chain.usage.total_tokens = chain
+                    .usage
+                    .total_tokens
+                    .saturating_add(outcome.usage.total_tokens);
+                chain.attempts = chain.attempts.saturating_add(outcome.attempts);
+                chain.elapsed_ms = chain.elapsed_ms.saturating_add(outcome.elapsed_ms);
+                let (round_cost, _) = round_cost_micro(&chain.provider, &model, &outcome.usage);
+                chain.cost_usd_micro = match (chain.cost_usd_micro, round_cost) {
+                    (Some(total), Some(round)) => Some(total.saturating_add(round)),
+                    _ => None,
+                };
+            }
+            self.queue.borrow_mut().extend(
+                [ProviderEvent::TextChunk(outcome.text.as_bytes().to_vec())]
+                    .into_iter()
+                    .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
+            );
+            match self.agent_loop.run(now_ms()) {
+                Ok(report) if report.outcome == Some(RunOutcome::Completed) => {}
+                Ok(report) => {
+                    self.queue.borrow_mut().clear();
+                    self.view.show_error(&format!(
+                        "follow-up turn did not complete: {:?}; tool plans were not executed",
+                        report.outcome
+                    ));
+                    self.update_status("journal", "failed");
+                    self.end_chain();
+                    return;
+                }
+                Err(error) => {
+                    self.queue.borrow_mut().clear();
+                    self.view
+                        .show_error(&format!("follow-up turn failed: {error}"));
+                    self.update_status("journal", "failed");
+                    self.end_chain();
+                    return;
+                }
+            }
+            self.update_status("journal", "committed");
+            match self.register_model_call_ids(&outcome.tool_calls) {
+                Ok(()) => {}
+                Err(error) => {
+                    for plan in &outcome.tool_calls {
+                        self.view.set_tool(&plan.name, ToolStatus::Failed);
+                    }
+                    self.view.show_error(&error);
+                    self.end_chain();
+                    return;
+                }
+            }
+            // The assistant turn joins history before its plans
+            // dispatch, so every result captured below lands after
+            // the calls it answers.
+            {
+                let chain = self.followup.as_mut().expect("chain checked");
+                let calls = outcome
+                    .tool_calls
+                    .iter()
+                    .map(|plan| eve_provider::WireToolCall {
+                        id: plan.id.clone(),
+                        name: plan.name.clone(),
+                        arguments: String::from_utf8_lossy(&plan.args).into_owned(),
+                    })
+                    .collect();
+                chain.history.push(eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::Assistant,
+                    content: outcome.text.clone(),
+                    tool_call_id: None,
+                    tool_calls: calls,
+                });
+            }
+            if outcome.tool_calls.is_empty() {
+                self.end_chain();
+                return;
+            }
+            self.pending_model_calls.extend(outcome.tool_calls);
+            if self.process_next_model_call() {
+                self.update_status("journal", "committed");
             }
         }
     }
@@ -3569,6 +3986,25 @@ pub(crate) fn pricing_path(provider: &str) -> std::path::PathBuf {
 pub(crate) fn read_pricing_overlay(provider: &str) -> eve_provider::PricingOverlay {
     let bytes = std::fs::read(pricing_path(provider)).unwrap_or_default();
     eve_provider::parse_overlay(&bytes)
+}
+
+/// Prices one round's usage: registry overlay first, static table
+/// second, unpriced when the model matches neither. Submit and
+/// every follow-up round share this seam so the line's one
+/// billing record accumulates comparably.
+fn round_cost_micro(
+    provider: &str,
+    model: &str,
+    usage: &eve_provider::Usage,
+) -> (Option<u64>, u32) {
+    let overlay = read_pricing_overlay(provider);
+    match eve_provider::overlay_price(model, usage, &overlay) {
+        Some(micro) => (Some(micro), eve_provider::PRICING_OVERLAY_VERSION),
+        None => (
+            eve_provider::cost_estimate_usd_micro(model, usage),
+            eve_provider::PRICING_VERSION,
+        ),
+    }
 }
 
 /// Catalog freshness record: when a registry fetch last wrote
@@ -5848,7 +6284,8 @@ mod tests {
             session.view.permission().expect("model edit asks").tool,
             EDIT_TOOL
         );
-        session.answer_pending(special(InputKey::Char('y')));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Char('y')), &mut noop);
         assert_eq!(
             session
                 .view
@@ -5857,7 +6294,8 @@ mod tests {
                 .tool,
             EDIT_TOOL
         );
-        session.answer_pending(special(InputKey::Char('y')));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Char('y')), &mut noop);
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
@@ -5941,7 +6379,8 @@ mod tests {
         session.process_next_model_call();
         let prompt = session.view.permission().expect("model Ask prompts");
         assert_eq!(prompt.tool, SHELL_TOOL);
-        session.answer_pending(special(InputKey::Char('y')));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Char('y')), &mut noop);
         assert!(session.view.permission().is_none());
         assert!(session
             .view
@@ -5972,7 +6411,8 @@ mod tests {
             });
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
-        session.answer_pending(special(InputKey::Char('n')));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Char('n')), &mut noop);
         assert!(session.view.permission().is_none());
         assert!(!session
             .view
@@ -6004,12 +6444,14 @@ mod tests {
         }
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
-        session.answer_pending(special(InputKey::Esc));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Esc), &mut noop);
         assert!(
             session.view.permission().is_some(),
             "the next Ask is still pending"
         );
-        session.answer_pending(special(InputKey::Char('y')));
+        let mut noop = |_: &ChatView| {};
+        session.answer_pending(special(InputKey::Char('y')), &mut noop);
         assert!(session.view.permission().is_none());
         let text: Vec<&str> = session
             .view
@@ -6604,5 +7046,468 @@ mod tests {
             systems.iter().any(|line| line.contains("nothing to undo")),
             "{systems:?}"
         );
+    }
+
+    /// Serves scripted SSE turns (one body per connection, in
+    /// order), recording each request body. Mirrors
+    /// `capture_server` with per-turn responses for follow-up
+    /// chains.
+    fn script_server(
+        turns: Vec<String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&bodies);
+        let handle = std::thread::spawn(move || {
+            for turn in turns {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("headers")
+                    + 4;
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .expect("content length");
+                while raw.len() < head_end + content_len {
+                    let count = stream.read(&mut buf).expect("reads body");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                seen.lock().expect("records").push(
+                    String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned(),
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{turn}",
+                    turn.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        (base_url, bodies, handle)
+    }
+
+    fn sse_json(payload: &str) -> String {
+        format!("data: {payload}\n\n")
+    }
+
+    /// One text fragment plus a `stop` finish, then `[DONE]`.
+    fn sse_text_turn(text: &str) -> String {
+        let mut out = sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
+            eve_provider::esc(text)
+        ));
+        out.push_str(&sse_json(
+            "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
+        ));
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    /// Optional text plus one complete tool call, then a
+    /// `tool_calls` finish and `[DONE]`.
+    fn sse_tool_turn(text: &str, id: &str, name: &str, args: &str) -> String {
+        let mut out = String::new();
+        if !text.is_empty() {
+            out.push_str(&sse_json(&format!(
+                "{{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
+                eve_provider::esc(text)
+            )));
+        }
+        out.push_str(&sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":{},\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}",
+            eve_provider::esc(id),
+            eve_provider::esc(name),
+            eve_provider::esc(args)
+        )));
+        out.push_str(&sse_json(
+            "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        ));
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    /// Pins the project dir to an empty scratch so context is
+    /// exactly the typed line (no ambient docs leak in).
+    fn bare_project(session: &mut ChatSession) -> PathBuf {
+        let project = scratch();
+        session.project_dir = project.clone();
+        session.refresh_project_docs();
+        project
+    }
+
+    /// Counts journaled usage records (one `"kind":"usage"`
+    /// frame per encoded `CallUsage`; payloads are base64, so the
+    /// kind tag is the countable marker).
+    fn journaled_usage_count(dir: &std::path::Path) -> usize {
+        let mut count = 0;
+        let segments = dir.join("segments");
+        let entries = std::fs::read_dir(&segments).expect("segments listed");
+        for entry in entries {
+            let entry = entry.expect("entry reads");
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("evej") {
+                continue;
+            }
+            let bytes = std::fs::read(entry.path()).expect("segment reads");
+            let text = String::from_utf8_lossy(&bytes);
+            count += text.matches("\"kind\":\"usage\"").count();
+        }
+        count
+    }
+
+    fn assistant_lines(session: &ChatSession) -> Vec<&str> {
+        session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect()
+    }
+
+    /// Scripted two-turn chain: turn 1 streams text plus one tool
+    /// call, the harness executes it, and turn 2 receives the
+    /// history and answers text. The follow-up body is asserted
+    /// byte-for-byte: assistant `tool_calls` echo plus the result
+    /// `tool_call_id` match, with the catalog tools suffix
+    /// identical to the initial call.
+    #[test]
+    fn followup_two_turn_chain_sends_history_byte_for_byte() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("on it", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_text_turn("done: hi"),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.destructive_ask = false;
+        session.apply_policy_rule(PolicyRule::Allow);
+        type_line(&mut session, "run it");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "initial plus one follow-up: {bodies:?}");
+        assert!(
+            bodies[0].contains("\"model\":\"m1\""),
+            "initial call names the model: {}",
+            bodies[0]
+        );
+        let user0 = "{\"role\":\"user\",\"content\":\"run it\"}";
+        assert!(
+            bodies[0].contains(user0),
+            "initial call carries the context: {}",
+            bodies[0]
+        );
+        let head = bodies[0]
+            .split_once("\"messages\":[")
+            .expect("messages head")
+            .0;
+        let tail = bodies[0].split_once("],\"tools\":").expect("tools tail").1;
+        let expected = format!(
+            "{head}\"messages\":[{user0},\
+             {{\"role\":\"assistant\",\"content\":\"on it\",\
+             \"tool_calls\":[{{\"id\":\"call_1\",\"type\":\"function\",\
+             \"function\":{{\"name\":\"tool/shell\",\
+             \"arguments\":\"{{\\\"command\\\":\\\"printf hi\\\"}}\"}}}}]}},\
+             {{\"role\":\"tool\",\"content\":\"$ printf hi\\nhi[exit 0]\",\"tool_call_id\":\"call_1\"}}],\
+             \"tools\":{tail}"
+        );
+        assert_eq!(bodies[1], expected, "follow-up history is byte-exact");
+        assert!(
+            session.followup.is_none(),
+            "a text-only round ends the chain"
+        );
+        assert!(
+            assistant_lines(&session)
+                .iter()
+                .any(|line| line.contains("done: hi")),
+            "round-2 text paints: {:?}",
+            assistant_lines(&session)
+        );
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "one submitted line bills exactly once"
+        );
+    }
+
+    /// A denied plan surfaces `success: false` with the reason:
+    /// the follow-up carries the denial text, and the ask that
+    /// paused the chain resumes it on answer.
+    #[test]
+    fn followup_denial_surfaces_reason_and_resumes_on_answer() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_text_turn("understood"),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut session, "run it");
+        assert!(
+            session.view.permission().is_some(),
+            "shell asks under the Ask default"
+        );
+        assert!(
+            session.followup.is_some(),
+            "the chain pauses on the pending approval"
+        );
+        let mut noop = |_: &ChatView| {};
+        session.handle_key(key('n'), &mut noop);
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "the answer resumes the chain");
+        assert!(
+            bodies[1].contains("denied tool/shell"),
+            "denial reason reaches the model: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("\"tool_call_id\":\"call_1\""),
+            "denial correlates to its call: {}",
+            bodies[1]
+        );
+        assert!(session.followup.is_none(), "chain ends after text");
+    }
+
+    /// A sandbox refusal settles the plan without prompting and
+    /// the model observes the reason as a failed result.
+    #[test]
+    fn followup_refusal_surfaces_reason_without_prompting() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_text_turn("noted"),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.destructive_ask = false;
+        session.apply_policy_rule(PolicyRule::Allow);
+        session.sandbox.borrow_mut().level = SandboxLevel::ReadOnly;
+        type_line(&mut session, "run it");
+        server.join().expect("server drains");
+        assert!(session.view.permission().is_none(), "refusals never prompt");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "refusal still queues a follow-up");
+        assert!(
+            bodies[1].contains("sandbox read-only: shell escapes disabled"),
+            "refusal reason reaches the model: {}",
+            bodies[1]
+        );
+    }
+
+    /// `Esc` cancels the plan unsettled: the chain ends with no
+    /// follow-up, and the line still bills its initial round.
+    #[test]
+    fn followup_escape_ends_chain_without_followup() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![sse_tool_turn(
+            "",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+        )]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut session, "run it");
+        assert!(session.view.permission().is_some(), "shell asks");
+        let mut noop = |_: &ChatView| {};
+        session.handle_key(special(InputKey::Esc), &mut noop);
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(
+            bodies.len(),
+            1,
+            "a cancelled plan queues no follow-up: {bodies:?}"
+        );
+        assert!(session.followup.is_none(), "cancel ends the chain");
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "the initial round still bills once"
+        );
+    }
+
+    /// A mock that always emits tool calls stops after
+    /// `MAX_FOLLOWUP_ROUNDS` with a visible error; the partial
+    /// history (every round's text) stays journaled.
+    #[test]
+    fn followup_round_bound_ends_chain_loudly() {
+        let dir = scratch();
+        let mut turns = Vec::new();
+        for round in 0..=MAX_FOLLOWUP_ROUNDS {
+            turns.push(sse_tool_turn(
+                &format!("working {round}"),
+                &format!("call_{round}"),
+                SHELL_TOOL,
+                "{\"command\":\"printf x\"}",
+            ));
+        }
+        let (base_url, bodies, server) = script_server(turns);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.destructive_ask = false;
+        live.apply_policy_rule(PolicyRule::Allow);
+        type_line(&mut live, "go");
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(
+            bodies.len() as u32,
+            MAX_FOLLOWUP_ROUNDS + 1,
+            "round 0 plus exactly {MAX_FOLLOWUP_ROUNDS} follow-ups"
+        );
+        assert!(
+            banner_text(&live).contains("follow-up bound reached (8 rounds)"),
+            "bound is visible: {:?}",
+            live.view.banner()
+        );
+        assert!(live.followup.is_none(), "bound ends the chain");
+        let shown = assistant_lines(&live);
+        for round in 0..=MAX_FOLLOWUP_ROUNDS {
+            assert!(
+                shown
+                    .iter()
+                    .any(|line| line.contains(&format!("working {round}"))),
+                "round {round} text painted: {shown:?}"
+            );
+        }
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "the bound line still bills exactly once"
+        );
+        // Partial history survives the process: reopen and every
+        // round's text replays.
+        drop(live);
+        let reopened = session(&dir, None);
+        let replayed = assistant_lines(&reopened);
+        for round in 0..=MAX_FOLLOWUP_ROUNDS {
+            assert!(
+                replayed
+                    .iter()
+                    .any(|line| line.contains(&format!("working {round}"))),
+                "round {round} text replays: {replayed:?}"
+            );
+        }
+    }
+
+    /// History past the context budget ends the chain before any
+    /// socket opens: the second request never happens.
+    #[test]
+    fn followup_history_over_budget_ends_chain_before_socket() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![sse_tool_turn(
+            "ok",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf '%3000s' x\"}",
+        )]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut session);
+        session.destructive_ask = false;
+        session.apply_policy_rule(PolicyRule::Allow);
+        // 260_000 streams (under the 256 KiB standard budget) but
+        // the ~3 KiB result pushes the follow-up history over it.
+        let big = "a".repeat(260_000);
+        type_line(&mut session, &big);
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(
+            bodies.len(),
+            1,
+            "the over-budget round sends nothing: {bodies:?}"
+        );
+        assert!(
+            banner_text(&session).contains("exceeds context budget"),
+            "budget breach is visible: {:?}",
+            session.view.banner()
+        );
+        assert!(session.followup.is_none(), "breach ends the chain");
+    }
+
+    /// A crashed-then-reopened chain replays without duplicating
+    /// tool results: the output paints once, and `/resume` keeps
+    /// it at one.
+    #[test]
+    fn followup_chain_replays_without_duplicating_results() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("on it", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_text_turn("done"),
+        ]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.destructive_ask = false;
+        live.apply_policy_rule(PolicyRule::Allow);
+        type_line(&mut live, "run it");
+        server.join().expect("server drains");
+        assert_eq!(bodies.lock().expect("reads").len(), 2);
+        drop(live);
+        let mut reopened = session(&dir, None);
+        let count = assistant_lines(&reopened)
+            .iter()
+            .filter(|line| line.contains("hi"))
+            .count();
+        assert_eq!(count, 1, "tool output replays exactly once");
+        type_line(&mut reopened, "/resume");
+        let count = assistant_lines(&reopened)
+            .iter()
+            .filter(|line| line.contains("hi"))
+            .count();
+        assert_eq!(count, 1, "/resume keeps it at one");
+    }
+
+    /// Result capping: under-cap output passes through
+    /// byte-identical, over-cap truncates on a char boundary with
+    /// a marker (never a silent drop).
+    #[test]
+    fn cap_result_output_truncates_with_marker() {
+        assert_eq!(cap_result_output("hi"), "hi");
+        let exact = "a".repeat(MAX_TOOL_RESULT_BYTES);
+        assert_eq!(cap_result_output(&exact), exact);
+        let over = "a".repeat(MAX_TOOL_RESULT_BYTES + 1);
+        let capped = cap_result_output(&over);
+        assert!(
+            capped.starts_with(&exact),
+            "head kept byte-identical: {}",
+            capped.len()
+        );
+        assert!(
+            capped.contains("[truncated: output exceeded 8192 bytes]"),
+            "cut is marked: {capped:?}"
+        );
+        let mut wide = "a".repeat(MAX_TOOL_RESULT_BYTES - 1);
+        wide.push('é');
+        wide.push('é');
+        let capped = cap_result_output(&wide);
+        assert!(
+            capped.starts_with(&"a".repeat(MAX_TOOL_RESULT_BYTES - 1)),
+            "multibyte cut stays on a boundary"
+        );
+        assert!(capped.contains("[truncated:"), "marked: {capped:?}");
     }
 }

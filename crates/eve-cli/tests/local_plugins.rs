@@ -220,7 +220,12 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
         br#"{"ids":["mock-model"],"fetched_at":1,"source":"loopback"}"#,
     )
     .unwrap();
-    let (base_url, requests, server) = start_provider(vec![tool_response("fixture/echo")]);
+    // R1 follow-ups run on exec: the settled local call queues
+    // one follow-up round before the turn ends.
+    let (base_url, requests, server) = start_provider(vec![
+        tool_response("fixture/echo"),
+        text_response("local follow-up done"),
+    ]);
     let called = run_eve(
         &project,
         &home,
@@ -605,6 +610,13 @@ fn read_http_request(mut stream: &TcpStream) -> std::io::Result<String> {
         request.extend_from_slice(&buffer[..count]);
     }
     Ok(String::from_utf8_lossy(&request[header_end..header_end + content_length]).into_owned())
+}
+
+fn text_response(text: &str) -> String {
+    let content = json_string(text);
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{content}}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+    )
 }
 
 fn tool_response(method: &str) -> String {

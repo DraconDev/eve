@@ -232,9 +232,74 @@ pub fn stream_turn_with_tools(
         messages: vec![ChatMessage {
             role: ChatRole::User,
             content: user_text.to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
         }],
         tools: tools.to_vec(),
     };
+    run_turn(adapter, &request, on_event)
+}
+
+/// Wire bytes the budget counts for one follow-up history:
+/// every text, correlation id, echoed call id, name, and
+/// argument string. The rendered JSON envelope adds only fixed
+/// framing, so this count refuses over-budget chains before
+/// any socket opens.
+pub fn history_bytes(messages: &[ChatMessage]) -> usize {
+    messages.iter().fold(0usize, |total, message| {
+        let calls = message.tool_calls.iter().fold(0usize, |sum, call| {
+            sum.saturating_add(call.id.len())
+                .saturating_add(call.name.len())
+                .saturating_add(call.arguments.len())
+        });
+        total
+            .saturating_add(message.content.len())
+            .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+            .saturating_add(calls)
+    })
+}
+
+/// Streams one follow-up round over an explicit history (round
+/// 1+ of a submitted line). The whole assembled history counts
+/// against the per-model budget, and a round that exceeds it
+/// ends the chain loudly before any socket opens.
+pub fn stream_turn_with_history(
+    adapter: &OpenAiAdapter,
+    model: &str,
+    messages: Vec<ChatMessage>,
+    max_context_bytes: usize,
+    tools: &[ToolDef],
+    on_event: &mut dyn FnMut(TurnEvent<'_>),
+) -> Result<TurnOutcome, ProviderError> {
+    let bytes = history_bytes(&messages);
+    if bytes > max_context_bytes {
+        return Err(ProviderError::Protocol(format!(
+            "follow-up history {bytes} bytes exceeds context budget {max_context_bytes}"
+        )));
+    }
+    if messages.is_empty() {
+        return Err(ProviderError::Protocol(
+            "follow-up history must hold at least the user turn".to_string(),
+        ));
+    }
+    let request = ChatRequest {
+        model: model.to_string(),
+        messages,
+        tools: tools.to_vec(),
+    };
+    run_turn(adapter, &request, on_event)
+}
+
+/// Shared attempt loop: streams one request, assembles complete
+/// tool plans, and retries transport-level failures with
+/// bounded backoff. First-attempt text and assembly state are
+/// recreated per attempt, so a failed attempt can never leak a
+/// partial call into execution.
+fn run_turn(
+    adapter: &OpenAiAdapter,
+    request: &ChatRequest,
+    on_event: &mut dyn FnMut(TurnEvent<'_>),
+) -> Result<TurnOutcome, ProviderError> {
     let started = std::time::Instant::now();
     let mut attempt: u32 = 0;
     let mut usage = eve_provider::Usage::default();
@@ -244,7 +309,7 @@ pub fn stream_turn_with_tools(
         let mut chunks = 0;
         let mut partial_calls: BTreeMap<u32, PartialToolCall> = BTreeMap::new();
         let mut assembly_error = None;
-        let result = adapter.stream(&request, &CancelFlag::new(), &mut |chunk| match chunk {
+        let result = adapter.stream(request, &CancelFlag::new(), &mut |chunk| match chunk {
             Chunk::Text(fragment) => {
                 text.push_str(&fragment);
                 chunks += 1;

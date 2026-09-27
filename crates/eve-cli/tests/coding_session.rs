@@ -50,8 +50,13 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
 
     let edit_path = project.join("note.txt");
     let edit_path_json = json_string(&edit_path.to_string_lossy());
+    // R1 follow-ups run on the exec path too: the first turn's
+    // three settled plans queue one follow-up round, so the
+    // server scripts the plan, the follow-up answer, then the
+    // resumed turn's answer.
     let (base_url, requests_rx, server_thread) = start_fixture_server(vec![
         tool_plan_response(&edit_path_json),
+        text_response("verified after follow-up"),
         text_response("resumed"),
     ]);
 
@@ -128,7 +133,11 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
     );
 
     let requests: Vec<String> = requests_rx.try_iter().collect();
-    assert_eq!(requests.len(), 2, "one request per exec turn");
+    assert_eq!(
+        requests.len(),
+        3,
+        "first exec sends initial plus one follow-up, resume sends one"
+    );
     assert!(
         requests[0].contains("fs/read"),
         "request tools: {}",
@@ -150,9 +159,19 @@ fn coding_loadout_drives_edit_verification_replay_and_resume() {
         requests[0]
     );
     assert!(
-        requests[1].contains("fs/edit"),
-        "resumed request tools: {}",
+        requests[1].contains("\"role\":\"tool\""),
+        "follow-up carries tool results: {}",
         requests[1]
+    );
+    assert!(
+        requests[1].contains("call-edit-1") && requests[1].contains("call-verify-1"),
+        "follow-up correlates every settled plan: {}",
+        requests[1]
+    );
+    assert!(
+        requests[2].contains("fs/edit"),
+        "resumed request tools: {}",
+        requests[2]
     );
 
     let journal = String::from_utf8_lossy(

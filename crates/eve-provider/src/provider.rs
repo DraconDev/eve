@@ -41,6 +41,26 @@ impl ChatRole {
     }
 }
 
+/// Render-time bound for echoed tool-call ids and names
+/// (follow-up history re-validates what assembly admitted).
+pub const MAX_WIRE_TOOL_ID_BYTES: usize = 128;
+/// Render-time bound for echoed tool-call names.
+pub const MAX_WIRE_TOOL_NAME_BYTES: usize = 128;
+/// Render-time bound for echoed tool-call arguments.
+pub const MAX_WIRE_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+
+/// One provider-issued tool call echoed back in follow-up
+/// history (assistant `tool_calls` array).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireToolCall {
+    /// Provider-issued call id, preserved verbatim.
+    pub id: String,
+    /// Function name the provider called.
+    pub name: String,
+    /// Raw `arguments` JSON the provider sent.
+    pub arguments: String,
+}
+
 /// One message in a chat request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -48,6 +68,10 @@ pub struct ChatMessage {
     pub role: ChatRole,
     /// UTF-8 text content.
     pub content: String,
+    /// Tool-result correlation: set on `Tool` role only.
+    pub tool_call_id: Option<String>,
+    /// Assistant-originated calls echoed in follow-up history.
+    pub tool_calls: Vec<WireToolCall>,
 }
 
 /// A callable tool advertised to the provider. `parameters_json` is

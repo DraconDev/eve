@@ -40,6 +40,8 @@ fn one_live_openai_compatible_request() {
         messages: vec![eve_provider::ChatMessage {
             role: eve_provider::ChatRole::User,
             content: "Reply with exactly: eve-live-smoke".to_string(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
         }],
         tools: Vec::new(),
     };

@@ -16,7 +16,10 @@
 //! a loud `Protocol` error, never a silent drop.
 
 use crate::json::{self, JVal};
-use crate::provider::{CancelFlag, ChatRequest, Chunk, FinishReason, ProviderError, Usage};
+use crate::provider::{
+    CancelFlag, ChatRequest, ChatRole, Chunk, FinishReason, ProviderError, Usage, WireToolCall,
+    MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES, MAX_WIRE_TOOL_NAME_BYTES,
+};
 
 /// Default cap for Anthropic turns: the Messages API requires an
 /// explicit `max_tokens`, so v0 sends this documented constant.
@@ -141,6 +144,7 @@ impl ApiShape {
                         "anthropic tool_use is out of scope in v0".to_string(),
                     ));
                 }
+                reject_tool_history(request, "anthropic")?;
                 let mut system = String::new();
                 let mut messages = String::from("[");
                 let mut first = true;
@@ -196,6 +200,7 @@ impl ApiShape {
                         "gemini function calling is out of scope in v0".to_string(),
                     ));
                 }
+                reject_tool_history(request, "gemini")?;
                 let mut system = String::new();
                 let mut contents = String::from("[");
                 let mut first = true;
@@ -486,6 +491,56 @@ impl ApiShape {
     }
 }
 
+/// Rejects tool history on shapes that never see it: a
+/// follow-up carrying tool messages, correlation ids, or echoed
+/// calls to Anthropic/Gemini fails loudly, never as a silent text
+/// downgrade (which would drop results the model must observe).
+fn reject_tool_history(request: &ChatRequest, shape: &str) -> Result<(), ProviderError> {
+    for message in &request.messages {
+        if message.role == ChatRole::Tool
+            || message.tool_call_id.is_some()
+            || !message.tool_calls.is_empty()
+        {
+            return Err(ProviderError::Protocol(format!(
+                "{shape} tool history is out of scope in v0"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Re-validates one echoed id at render time: non-empty,
+/// bounded, no control bytes.
+fn check_wire_id(id: &str) -> Result<(), ProviderError> {
+    if id.is_empty() || id.len() > MAX_WIRE_TOOL_ID_BYTES || id.chars().any(|c| c.is_control()) {
+        return Err(ProviderError::Protocol(
+            "openai tool history carries an invalid call id".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Re-validates one echoed call at render time. Ids and names
+/// are non-empty, bounded, control-free; arguments stay bounded
+/// (they render as an escaped string, never verbatim JSON).
+fn check_wire_call(call: &WireToolCall) -> Result<(), ProviderError> {
+    check_wire_id(&call.id)?;
+    if call.name.is_empty()
+        || call.name.len() > MAX_WIRE_TOOL_NAME_BYTES
+        || call.name.chars().any(|c| c.is_control())
+    {
+        return Err(ProviderError::Protocol(
+            "openai tool history carries an invalid call name".to_string(),
+        ));
+    }
+    if call.arguments.len() > MAX_WIRE_TOOL_ARGUMENT_BYTES {
+        return Err(ProviderError::Protocol(
+            "openai tool history carries over-long call arguments".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the OpenAI `chat/completions` body. `stream: true` and
 /// `stream_options.include_usage` are always on; caller-supplied
 /// tool schemas are validated as JSON before embedding.
@@ -497,10 +552,66 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
         if i > 0 {
             out.push(',');
         }
+        // Follow-up history is placement-strict: correlation ids
+        // ride tool messages only, echoed calls ride assistant
+        // messages only. Anything else is a caller bug, loud
+        // before any byte is sent.
+        match message.role {
+            ChatRole::Tool => {
+                let Some(call_id) = message.tool_call_id.as_deref() else {
+                    return Err(ProviderError::Protocol(
+                        "openai tool message lacks tool_call_id".to_string(),
+                    ));
+                };
+                check_wire_id(call_id)?;
+                if !message.tool_calls.is_empty() {
+                    return Err(ProviderError::Protocol(
+                        "openai tool message must not carry tool_calls".to_string(),
+                    ));
+                }
+            }
+            ChatRole::Assistant => {
+                if message.tool_call_id.is_some() {
+                    return Err(ProviderError::Protocol(
+                        "openai assistant message must not carry tool_call_id".to_string(),
+                    ));
+                }
+                for call in &message.tool_calls {
+                    check_wire_call(call)?;
+                }
+            }
+            ChatRole::System | ChatRole::User => {
+                if message.tool_call_id.is_some() || !message.tool_calls.is_empty() {
+                    return Err(ProviderError::Protocol(
+                        "openai system/user message must not carry tool history".to_string(),
+                    ));
+                }
+            }
+        }
         out.push_str("{\"role\":");
         out.push_str(&json::esc(message.role.as_str()));
         out.push_str(",\"content\":");
         out.push_str(&json::esc(&message.content));
+        if let Some(call_id) = message.tool_call_id.as_deref() {
+            out.push_str(",\"tool_call_id\":");
+            out.push_str(&json::esc(call_id));
+        }
+        if !message.tool_calls.is_empty() {
+            out.push_str(",\"tool_calls\":[");
+            for (j, call) in message.tool_calls.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"id\":");
+                out.push_str(&json::esc(&call.id));
+                out.push_str(",\"type\":\"function\",\"function\":{\"name\":");
+                out.push_str(&json::esc(&call.name));
+                out.push_str(",\"arguments\":");
+                out.push_str(&json::esc(&call.arguments));
+                out.push_str("}}");
+            }
+            out.push(']');
+        }
         out.push('}');
     }
     out.push_str("],\"tools\":[");

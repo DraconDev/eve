@@ -1,0 +1,98 @@
+# Model follow-up turns v0 (R1)
+
+## Goal
+
+Close the loop the current slice leaves open: after approved tool
+plans execute, return structured results to the provider and resume
+the same durable loop. No ABI v0 change: this is a conversation
+driver over the existing adapter, journal, and approval seams.
+
+## Non-goals
+
+- Anthropic/Gemini tool calling stays out of scope in v0. Both
+  shapes already reject advertised tools loudly
+  (`shapes.rs:chat_body`); a follow-up carrying tool history to
+  either shape fails the same loud way, never a silent text
+  downgrade.
+- No autonomous multi-step agents: follow-ups run to a bound and
+  stop; orchestration (subagents, background tasks) is R3.
+
+## Contract
+
+1. **Trigger.** A live turn whose assembled tool plans all reach a
+   terminal verdict (executed, refused, denied, or failed) queues
+   one follow-up round. A turn with no tool calls, or with plans
+   still awaiting approval, queues none.
+2. **Result record.** Each settled plan yields exactly one
+   `ToolResult { call_id, name, success, output }`, captured at
+   dispatch time from the existing verdict (`calls`) plus the
+   bounded output already held for display (`shell_output`).
+   Output is capped at `MAX_TOOL_RESULT_BYTES` (8 KiB); over-cap
+   output is truncated with a marker, never dropped silently.
+   Refusals and denials yield `success: false` with the reason as
+   output, so the model observes the verdict it caused.
+3. **History assembly.** The follow-up request is the prior
+   conversation plus, in order: the assistant turn (text plus the
+   wire tool calls it made), then one tool message per result.
+   `ChatMessage` gains `tool_call_id: Option<String>` for tool
+   role and `tool_calls: Vec<WireToolCall>` for assistant role;
+   the OpenAI renderer emits `tool_call_id` and the assistant
+   `tool_calls` array. Anthropic/Gemini renderers ignore the new
+   fields (they never see tool history — see non-goals).
+4. **Bounds.** `MAX_FOLLOWUP_ROUNDS = 8` per submitted line; the
+   per-model context budget (`turn::context_budget`) applies to
+   the whole assembled history each round, and a round that
+   exceeds it ends the chain with a visible error. Attempts and
+   usage accumulate across rounds into one journaled `CallUsage`.
+5. **Durability.** Every round journals its own turn
+   (TextChunk/ToolCall/Usage/TurnEnd) through the existing loop
+   path before the next round starts; a crash between rounds
+   resumes from journaled history, never from in-memory state.
+   Retries within a round reuse the existing `TurnEvent::Retry`
+   repaint contract.
+6. **Approvals.** Follow-up rounds never bypass approval: plans
+   assembled by round N+1 queue behind the same Ask seam, and a
+   pending approval pauses the chain until answered.
+
+## Wire shapes (OpenAI)
+
+Assistant turn with calls (as sent):
+
+```json
+{"role":"assistant","content":"<text>",
+ "tool_calls":[{"id":"<call_id>","type":"function",
+  "function":{"name":"<name>","arguments":"<args>"}}]}
+```
+
+Result turn per settled plan:
+
+```json
+{"role":"tool","tool_call_id":"<call_id>",
+ "content":"<output head>"}
+```
+
+`call_id` is the provider-issued wire id preserved from assembly
+through dispatch; names and ids are re-validated at render time
+(non-empty, bounded, no control bytes).
+
+## Tests (mock-first, no live models)
+
+- Scripted two-turn mock: turn 1 streams text + one tool call;
+  the harness executes a canned tool; turn 2 receives history
+  and answers text. Asserts the request bodies byte-for-byte
+  (assistant `tool_calls` echo, result `tool_call_id` match).
+- Refusal/denial results surface `success: false` with the reason.
+- Round bound: a mock that always emits tool calls stops after
+  `MAX_FOLLOWUP_ROUNDS` with a visible error and journaled
+  partial history.
+- Budget: history exceeding `context_budget` ends the chain loudly.
+- Shape guard: follow-up history to Anthropic/Gemini shapes errors
+  before any byte is sent.
+- Journal replay: a crashed-then-resumed chain replays without
+  duplicating tool results.
+
+## Rollout
+
+1. `ChatMessage`/`ChatRole` extensions + OpenAI renderer (eve-provider).
+2. Result capture at dispatch + follow-up driver in `submit` (eve-cli).
+3. Mock-turn tests + replay test; `verify.sh` + `test-gates.sh` green.
