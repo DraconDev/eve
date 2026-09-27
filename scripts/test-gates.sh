@@ -60,4 +60,26 @@ if grep -q 'GATE clippy\|GATE test\|GATE msrv' "$work/result.log"; then
     echo 'FAIL: all did not stop at the first failing gate' >&2
     exit 1
 fi
-echo 'PASS: 8 negative cases; temporary fixture removed on exit'
+# The ledger attribution gate must fail closed on the two ways it used to
+# print PASS while verifying nothing: a ledger whose entries no longer match
+# the pattern, and a citation whose only path is a root-level file. The second
+# probe cites `.gitignore` against a commit that never touched it; before the
+# fix the separator-only filter dropped that path, the file set came out empty,
+# and the entry passed.
+ledger_expect_failure() {
+    local fixture=$1 marker=$2 status=0
+    "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
+        "$fixture" > "$work/ledger.log" 2>&1 || status=$?
+    if [[ $status != 1 ]] || ! grep -Fq "$marker" "$work/ledger.log"; then
+        cat "$work/ledger.log"
+        echo "Unexpected ledger gate result: got $status expected 1 ($marker)" >&2
+        exit 1
+    fi
+    echo "PASS negative ledger gate: status=$status marker=$marker"
+}
+printf '# findings\n\nno entries here\n' > "$work/empty-ledger.md"
+ledger_expect_failure "$work/empty-ledger.md" "no '- [x] FIX:' entry matched"
+printf -- '- [x] FIX: MEDIUM: root dotfile probe (.gitignore:52) — fixed in a8681d7f\n' \
+    > "$work/dotfile-ledger.md"
+ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit: .gitignore'
+echo 'PASS: 10 negative cases; temporary fixture removed on exit'

@@ -13,8 +13,15 @@
 # evidence, a pre-existing API, or standing proof) are accepted: the line then
 # states which file the fix landed in and which file is only context.
 #
+# The gate fails closed in three more cases, because each one used to print
+# PASS while verifying nothing: a ledger whose entries no longer match the
+# pattern (zero entries checked), a base ledger that cannot be read (the
+# append-only preservation check never ran), and a citation whose only paths
+# are root-level files, which the old separator-only filter dropped from the
+# file set entirely.
+#
 # Usage: bash scripts/check-ledger-attribution.sh [ledger-path]
-# Exit:  0 all FIX entries attributed; 1 at least one entry is unverified.
+# Exit:  0 all FIX entries attributed; 1 at least one check did not hold.
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,6 +34,7 @@ if [ ! -f "$ledger" ]; then
 fi
 
 python3 - "$ledger" <<'PY'
+import os
 import re
 import subprocess
 import sys
@@ -37,9 +45,26 @@ ledger_lines = open(ledger).read().splitlines()
 pat = re.compile(r"^- \[x\] FIX: (.*?)\(([^)]*)\) — (.*)$")
 context_markers = ("fix site", "standing proof", "unchanged")
 
+
+# A citation names a real repository file when it carries a separator, is a
+# manifest, or is a root-level name this checkout actually has (`.gitignore`,
+# `.gitattributes`, extensionless build inputs). Requiring a separator or a
+# `.toml` suffix emptied the file set for every root-level citation, so those
+# entries reached `missing` as the empty set and passed while checking
+# nothing. The same predicate filters each commit's file list, so a commit
+# that touched a root file still counts as having touched it.
+def is_cited_path(part: str) -> bool:
+    if not part or any(char.isspace() for char in part):
+        return False
+    if "/" in part or part.endswith(".toml"):
+        return True
+    return os.path.exists(part)
+
+
 checked = decided = unchecked = 0
 unverified: list[str] = []
 context_only: list[str] = []
+failures: list[str] = []
 
 for lineno, line in enumerate(ledger_lines, 1):
     if line.startswith("- [ ]"):
@@ -55,7 +80,7 @@ for lineno, line in enumerate(ledger_lines, 1):
     files = set()
     for part in refs.split(","):
         path = part.strip().rsplit(":", 1)[0]  # drop the line range
-        if "/" in path or path.endswith(".toml"):
+        if is_cited_path(path):
             files.add(path)
     commits = re.findall(r"\b([0-9a-f]{7,8})\b", disposition)
 
@@ -78,9 +103,7 @@ for lineno, line in enumerate(ledger_lines, 1):
             capture_output=True,
             text=True,
         ).stdout.split()
-        touched |= {
-            p for p in names if "/" in p or p.endswith(".toml")
-        }
+        touched |= {p for p in names if is_cited_path(p)}
 
     missing = files - touched
     if not missing:
@@ -102,6 +125,12 @@ for lineno, line in enumerate(ledger_lines, 1):
 print(f"FIX entries checked: {checked}")
 print(f"DECIDED entries: {decided}")
 print(f"unchecked entries: {unchecked}")
+
+if checked == 0:
+    failures.append(
+        "no '- [x] FIX:' entry matched the attribution pattern, so this "
+        "gate verified nothing (a reworded ledger must not read as a pass)"
+    )
 
 # Preservation check: every original entry must still be present by identity
 # (severity/class/description + cited files), even when its checkbox or
@@ -127,8 +156,13 @@ def identity(line: str) -> str:
 base = subprocess.run(
     ["git", "show", f"{BASE}:{ledger}"], capture_output=True, text=True
 )
-if base.returncode != 0:
-    print(f"note: base ledger {BASE} unavailable; skipping preservation check")
+preservation_ran = base.returncode == 0
+if not preservation_ran:
+    print(f"SKIPPED: base ledger {BASE} unreadable; no PASS is claimed")
+    failures.append(
+        f"base ledger {BASE} is unreadable, so the append-only preservation "
+        "check did not run"
+    )
 else:
     present = {identity(x) for x in ledger_lines if x.startswith("- [")}
     original = [x for x in base.stdout.splitlines() if x.startswith("- [")]
@@ -150,7 +184,7 @@ else:
         print(f"REMOVED ORIGINAL ENTRIES: {len(lost)}")
         for row in lost:
             print(f"  {row[:120]}")
-        sys.exit(1)
+        failures.append(f"{len(lost)} original ledger entr(ies) were removed")
 
 if context_only:
     print(f"entries citing unchanged annotated context: {len(context_only)}")
@@ -160,7 +194,17 @@ if unverified:
     print(f"UNVERIFIED FIX entries: {len(unverified)}")
     for row in unverified:
         print(f"  {row}")
+    failures.append(f"{len(unverified)} FIX entr(ies) cite no commit that changed a cited file")
+
+# One verdict for every check: a run that skipped the preservation check and
+# still had an unverified entry must report both, not exit on the first.
+if failures:
+    print("FAIL: ledger attribution gate did not hold:")
+    for row in failures:
+        print(f"  {row}")
     sys.exit(1)
 print("PASS: every checked FIX entry cites a commit that changed a cited file")
-print("PASS: no original ledger entry was removed")
+if preservation_ran:
+    print("PASS: no original ledger entry was removed")
+print(f"PASS: {checked} FIX entries verified, {decided} DECIDED, {unchecked} unchecked")
 PY
