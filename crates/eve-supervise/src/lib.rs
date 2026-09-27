@@ -399,9 +399,6 @@ impl RunningChild {
             .unwrap_or_default()
     }
 
-    /// Collects the exit status where death is already evidenced (EOF
-    /// or EPIPE on its pipes). A blocking reap: prompt, because the
-    /// pipes are already closed. The kill fallback covers the
     /// Kills the child's whole process group, then reaps it.
     ///
     /// Every other subprocess boundary in the tree puts the child in its
@@ -425,6 +422,9 @@ impl RunningChild {
         child.wait().ok().and_then(|status| status.code())
     }
 
+    /// Collects the exit status where death is already evidenced (EOF
+    /// or EPIPE on its pipes). A blocking reap: prompt, because the
+    /// pipes are already closed. The kill fallback covers the
     /// dying-but-not-zombie window (fds close before the zombie
     /// transition) and hostile live children that closed their pipes;
     /// `None` then honestly means signaled or never ran.
