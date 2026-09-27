@@ -25,6 +25,8 @@ grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
     echo 'clean fixture did not use the 600-second default test deadline' >&2
     exit 1
 }
+# Counts every negative case so the summary line below is derived, not typed.
+negatives=0
 expect_failure() {
     local gate=$1 expected=$2 marker=$3 status=0
     "$timer" --kill-after=5s 130s bash "$work/scripts/verify.sh" "$gate" > "$work/result.log" 2>&1 || status=$?
@@ -33,6 +35,7 @@ expect_failure() {
         echo "Unexpected $gate result: got $status expected $expected ($marker)" >&2
         exit 1
     fi
+    negatives=$((negatives + 1))
     echo "PASS negative $gate: status=$status marker=$marker"
 }
 for gate in fmt check clippy test; do
@@ -78,6 +81,7 @@ ledger_expect_failure() {
         echo "Unexpected ledger gate result: got $status expected 1 ($marker)" >&2
         exit 1
     fi
+    negatives=$((negatives + 1))
     echo "PASS negative ledger gate: status=$status marker=$marker"
 }
 printf '# findings\n\nno entries here\n' > "$work/empty-ledger.md"
@@ -126,5 +130,7 @@ if [[ $status != 1 ]] || ! grep -Fq 'not above its 3300s of step bounds' "$work/
     echo "Unexpected deadline result: got $status expected 1" >&2
     exit 1
 fi
+negatives=$((negatives + 1))
 echo 'PASS negative deadline gate: a 20-minute job over a 3300s step is refused'
-echo 'PASS: 12 negative cases; temporary fixture removed on exit'
+# Derived from the counter, so it cannot drift from the cases actually run.
+echo "PASS: $negatives negative cases; temporary fixture removed on exit"
