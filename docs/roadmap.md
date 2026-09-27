@@ -146,8 +146,11 @@ public ABI, safety is YOLO with the shell gate + project trust, and the
 core is hardened (workspace lints, O_EXCL placement, bounded reads,
 0600-atomic secret stores, 1.95 MSRV). Left for owners:
 
-- **EVE-81: Eve license.** Required before any upstream borrowing
-  beyond ideas — and before any distribution beyond local builds.
+- **EVE-81: Eve license (done).** The tracked `LICENSE` is
+  AGPL-3.0; the workspace manifest declares `AGPL-3.0-only`, every
+  member crate inherits it, and `license_gate` refuses any crate
+  without (or contradicting) the declaration. Four stale
+  MIT/Apache scaffold lines were unified to the workspace license.
 - **EVE-82: WASM authoring tier.** SDK-shaped guest authoring over
   the proven v0 semantics (fuel/memory/allowlist caps exist in
   `eve-plugin-wasm`; the minutes-to-working story does not). This is
