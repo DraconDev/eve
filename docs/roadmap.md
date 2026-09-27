@@ -127,7 +127,9 @@ closing the chat gap.
   catalog sharing between operators (still no central registry).
 - Headless fleet mode: many sessions, one observer.
 - Evals: recorded-fixture regression per provider/model so a
-  model swap can't silently regress behavior.
+  model swap can't silently regress behavior (EVE-70 loop replay
+  plus the R4 committed `*.eval` corpus, corpus gate, and
+  `eve eval run` operator surface).
 
 ## Phase 5 — Beta exit (EVE-77–EVE-80)
 

@@ -397,6 +397,7 @@ dependencies = [
  "eve-config",
  "eve-conformance",
  "eve-core",
+ "eve-eval",
  "eve-frontend",
  "eve-fs",
  "eve-git",

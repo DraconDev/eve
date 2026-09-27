@@ -44,6 +44,7 @@ fn usage() -> ! {
     eprintln!("       eve run --headless <session-root> [session-id]");
     eprintln!("       eve list <session-segments-dir>");
     eprintln!("       eve resume --headless <session-root> <session-id>");
+    eprintln!("       eve eval run <fixtures-dir>");
     eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!("With no subcommand, eve starts the local web workbench.");
     eprintln!("`eve chat` is retired; it prints that notice and exits 2.");
@@ -221,6 +222,13 @@ fn main() {
                 usage();
             };
             run_headless(Path::new(&dir), Some(&session), true);
+        }
+        CommandId::Eval => {
+            let (verb, dir, extra) = (args.next(), args.next(), args.next());
+            let (Some("run"), Some(dir), None) = (verb.as_deref(), dir, extra) else {
+                usage();
+            };
+            run_eval(Path::new(&dir));
         }
         CommandId::Model
         | CommandId::Docs
@@ -1502,6 +1510,73 @@ fn list(dir: &Path) {
 
 /// `HeadlessRunner` the contract tests drive, printing one line per
 /// durable fact plus the high-water mark. Read-only; takes no lock.
+/// `eve eval run <fixtures-dir>`: replays every `*.eval` image in
+/// sorted order through a real loop and reports per-fixture
+/// verdicts. Any mismatch, harness failure, unloadable image, or
+/// empty directory exits 1 — an eval that cannot run is a failed
+/// eval, never a skipped one.
+fn run_eval(dir: &Path) {
+    let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|error| {
+            eprintln!("eval fixtures unreadable: {error}");
+            std::process::exit(1);
+        })
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "eval"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        eprintln!("eval found no fixtures in {}", dir.display());
+        std::process::exit(1);
+    }
+    let mut fixtures = Vec::with_capacity(paths.len());
+    for path in &paths {
+        fixtures.push(eve_eval::Fixture::load(path).unwrap_or_else(|error| {
+            eprintln!("eval fixture {} unreadable: {error:?}", path.display());
+            std::process::exit(1);
+        }));
+    }
+    let scratch = std::env::temp_dir().join(format!(
+        "eve-eval-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|nanos| nanos.as_nanos())
+            .unwrap_or(0)
+    ));
+    let report = eve_eval::run_suite(&scratch, &fixtures).unwrap_or_else(|error| {
+        eprintln!("eval suite failed: {error:?}");
+        std::process::exit(1);
+    });
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut failed = 0;
+    for (name, verdict) in &report.results {
+        match verdict {
+            eve_eval::EvalVerdict::Match => println!("MATCH {name}"),
+            eve_eval::EvalVerdict::Mismatch {
+                at,
+                expected,
+                observed,
+            } => {
+                failed += 1;
+                println!("MISMATCH {name} at={at} expected={expected} observed={observed}");
+            }
+            eve_eval::EvalVerdict::Harness(reason) => {
+                failed += 1;
+                println!("HARNESS {name}: {reason}");
+            }
+        }
+    }
+    println!(
+        "eval: {} passed, {failed} failed ({} fixtures)",
+        report.results.len() - failed,
+        report.results.len()
+    );
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn replay(dir: &Path, session: &str) {
     let session_id = eve_core::SessionId::new(session).unwrap_or_else(|_| {
         eprintln!("invalid session id {session:?}");

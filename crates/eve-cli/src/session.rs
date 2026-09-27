@@ -3378,6 +3378,7 @@ impl ChatSession {
             | CommandId::Replay
             | CommandId::Run
             | CommandId::List
+            | CommandId::Eval
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");

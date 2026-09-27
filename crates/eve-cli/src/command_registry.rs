@@ -95,6 +95,7 @@ pub enum CommandId {
     Tools,
     Status,
     Goal,
+    Eval,
 }
 
 impl CommandId {
@@ -130,6 +131,7 @@ impl CommandId {
             Self::Tools => "tools",
             Self::Status => "status",
             Self::Goal => "goal",
+            Self::Eval => "eval",
         }
     }
 }
@@ -745,6 +747,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "track the session-owned goal",
             "/goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]",
         ),
+        spec(
+            CommandId::Eval,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "replay recorded eval fixtures",
+            "eve eval run <fixtures-dir>",
+        ),
     ]
 }
 
@@ -799,6 +809,7 @@ fn spec(
             CommandTrust::Builtin,
             false,
         ),
+        CommandId::Eval => ("run <fixtures-dir>", CommandTrust::Builtin, false),
     };
     CommandSpec {
         id,
