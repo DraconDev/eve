@@ -18,13 +18,15 @@ pointer disabled (`mv .cargo/config.toml aside`, mutate, `cargo fetch`,
 `cargo vendor`, prune prebuilt `lib/*.a|*.lib` from Windows-only crates with
 matching `.cargo-checksum.json` file-entry removal, restore config); never
 commit a `Cargo.lock` that the vendored tree cannot satisfy.
-MSRV-pinned transitive crates (ratatui closure): `instability =0.3.1`
-(pre-darling-0.24) and `unicode-segmentation =1.12.0` (pre-1.85 rust-version);
-re-apply via `cargo update -p <crate> --precise <ver>` after any blanket
-`cargo update`, then re-vendor. `eve-install` pulls `sha2 =0.10.9`
+After any blanket `cargo update`, re-apply the pinned versions below
+via `cargo update -p <crate> --precise <ver>`, then re-vendor.
+`eve-install` pulls `sha2 =0.10.9`
 (+ `block-buffer`, `crypto-common`, `digest`, `generic-array`,
 `typenum`, `version_check`; `cfg-if`/`cpufeatures` already vendored)
 for manifest SHA-256 checksums; MSRV-clean per the msrv gate.
+The WASM guest fixture is workspace-excluded with its own lockfile at
+`crates/eve-wasm-guest-fixture/Cargo.lock`; root `cargo update` and
+re-vendor commands do not cover it.
 
 ```sh
 timeout --kill-after=5s 660s bash scripts/verify.sh
