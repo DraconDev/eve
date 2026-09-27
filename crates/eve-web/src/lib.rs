@@ -1002,17 +1002,39 @@ mod tests {
     }
 
     fn round_trip(port: u16, raw: &str) -> String {
-        use std::io::{Read, Write};
+        round_trip_allowing_reset(port, raw)
+            .expect("the server answered before closing the connection")
+    }
+
+    /// Like [`round_trip`], but tolerates the connection reset a client gets
+    /// when the server refuses mid-request. Once the request line is capped,
+    /// a peer still streaming a huge line has its write refused rather than
+    /// being drained: that reset *is* the refusal, so this reports `None`
+    /// instead of panicking on the client's side of the close.
+    fn round_trip_allowing_reset(port: u16, raw: &str) -> Option<String> {
+        use std::io::{ErrorKind, Read, Write};
         use std::time::Duration;
         let mut stream =
             std::net::TcpStream::connect(("127.0.0.1", port)).expect("workbench accepts");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout sets");
-        stream.write_all(raw.as_bytes()).expect("request writes");
+        if let Err(error) = stream.write_all(raw.as_bytes()) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ),
+                "only a refused connection is tolerated, got {error}"
+            );
+            return None;
+        }
         let mut out = String::new();
-        stream.read_to_string(&mut out).expect("response reads");
-        out
+        match stream.read_to_string(&mut out) {
+            Ok(_) => Some(out),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => None,
+            Err(error) => panic!("response reads: {error}"),
+        }
     }
 
     /// A real browser request line (`GET / HTTP/1.1`) must serve the
@@ -1106,10 +1128,12 @@ mod tests {
         );
     }
 
-    /// The parser's caps must bound the read, not the reply to it: a peer
-    /// that never terminates a line used to make `read_line` grow the
-    /// `String` until the deadline, with the 64 KiB/8 KiB caps only
-    /// rejecting what was already allocated. A header block that never
+    /// The parser fails closed on the shapes it used to absorb: a request
+    /// line past the cap, a header block with no blank line before the
+    /// header count runs out, a repeated header (including a repeated
+    /// Content-Length), and a non-numeric cursor. The allocation bound those
+    /// caps now provide is measured separately in
+    /// `an_unterminated_line_never_grows_past_the_cap`. A header block that never
     /// terminates, a repeated `Content-Length`, and a non-numeric cursor
     /// must all fail closed instead of being absorbed.
     /// A reader that hands out `total` bytes of `b'a'` with no newline and
@@ -1195,14 +1219,20 @@ mod tests {
     #[test]
     fn request_shapes_fail_closed_instead_of_being_absorbed() {
         let port = serve_fake();
-        // An unterminated request line: refused, and the process does not
-        // grow with the peer's output.
+        // A request line far past the cap. The server stops reading at the
+        // cap, so either it answers 400 (when the whole request was already
+        // buffered) or the client's own write is refused; both are the
+        // refusal, and neither may wedge the single-threaded server — the
+        // next request is served either way. The allocation bound is
+        // measured in `an_unterminated_line_never_grows_past_the_cap`.
         let overflow = "GET /api/v1/health HTTP/1.1 ".to_string() + &"a".repeat(200_000);
-        let unterminated = round_trip(port, &format!("{overflow}\r\n\r\n"));
-        assert!(
-            unterminated.starts_with("HTTP/1.1 400 "),
-            "an oversized request line is refused: {unterminated:?}"
-        );
+        let oversized = round_trip_allowing_reset(port, &format!("{overflow}\r\n\r\n"));
+        if let Some(answer) = oversized {
+            assert!(
+                answer.starts_with("HTTP/1.1 400 "),
+                "an oversized request line is refused: {answer:?}"
+            );
+        }
         // More headers than the cap, with no blank line to end the block.
         let mut many = String::from("GET /api/v1/health HTTP/1.1\r\n");
         for index in 0..(MAX_HEADERS + 4) {
