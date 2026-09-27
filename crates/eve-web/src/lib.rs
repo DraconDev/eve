@@ -1128,14 +1128,6 @@ mod tests {
         );
     }
 
-    /// The parser fails closed on the shapes it used to absorb: a request
-    /// line past the cap, a header block with no blank line before the
-    /// header count runs out, a repeated header (including a repeated
-    /// Content-Length), and a non-numeric cursor. The allocation bound those
-    /// caps now provide is measured separately in
-    /// `an_unterminated_line_never_grows_past_the_cap`. A header block that never
-    /// terminates, a repeated `Content-Length`, and a non-numeric cursor
-    /// must all fail closed instead of being absorbed.
     /// A reader that hands out `total` bytes of `b'a'` with no newline and
     /// counts what it produced, so a test can measure how much of a
     /// never-terminating line this process was actually made to buffer.
@@ -1216,6 +1208,13 @@ mod tests {
         );
     }
 
+    /// The parser fails closed on the shapes it used to absorb: a request
+    /// line past the cap, a header block with no blank line before the
+    /// header count runs out, a repeated header (including a repeated
+    /// `Content-Length`), and a non-numeric cursor. Each is refused with 400
+    /// or a closed connection rather than absorbed. The allocation bound
+    /// those caps provide is measured separately in
+    /// `an_unterminated_line_never_grows_past_the_cap`.
     #[test]
     fn request_shapes_fail_closed_instead_of_being_absorbed() {
         let port = serve_fake();
