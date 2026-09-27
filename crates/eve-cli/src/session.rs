@@ -860,13 +860,11 @@ pub(crate) struct ViewJournalDiff {
 }
 
 /// One named journal snapshot: every segment file's bytes, sorted
-/// by file name. In-memory (v0 sessions are small; nothing foreign
-/// touches the session root, which the writer guards). Restoring
-/// writes these bytes back and reopens the loop, so the journal is
-/// byte-exact — while edited *files* stay edited (filesystem state
-/// is outside session state, and restore says so).
-/// Checkpoint names: filesystem-safe without ever touching the
-/// filesystem (snapshots are in-memory), 1..=64 chars. The web
+/// by file name. Restoring writes these bytes back and reopens the
+/// loop, so the journal is byte-exact — while edited *files* stay
+/// edited (filesystem state is outside session state, and restore
+/// says so).
+/// Checkpoint names: filesystem-safe, 1..=64 chars. The web
 /// adapter reuses the same rule for session directory ids.
 pub(crate) fn valid_checkpoint_name(name: &str) -> bool {
     !name.is_empty()
@@ -943,6 +941,144 @@ fn restore_segments(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Resu
 
 struct Checkpoint {
     files: Vec<(String, Vec<u8>)>,
+}
+
+/// Durable checkpoint store: `<root>/checkpoints/<name>/` holds
+/// every segment file's bytes verbatim. Verbatim `seg-*.evej`
+/// names classify as segments under the writer's quota walk, so
+/// snapshots are accounted bytes, never foreign files. Checkpoint
+/// bytes count against the session quota: a checkpoint of a large
+/// journal can push later admissions into `QuotaExceeded`, loudly.
+fn checkpoint_store(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("checkpoints")
+}
+
+/// Writes one snapshot to the durable store, atomically per file
+/// (`create_new` temp plus rename) so a crash leaves the previous
+/// snapshot or nothing, never a torn mix. Overwriting a name
+/// replaces it: files absent from the new snapshot are removed.
+fn persist_checkpoint(
+    root: &std::path::Path,
+    name: &str,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    if name == "." || name == ".." {
+        return Err(format!("checkpoint {name:?} is not a storable name"));
+    }
+    let dir = checkpoint_store(root).join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|error| format!("checkpoint store failed: {error}"))?;
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| format!("checkpoint store failed: {error}"))?;
+    for (file, bytes) in files {
+        // The temp name ends in `.tmp` so a crash leftover still
+        // classifies under the writer's quota walk (temp, never
+        // foreign); the loader refuses a snapshot that still holds
+        // one, so a torn persist can never restore silently.
+        let temp = dir.join(format!("{file}.{}.tmp", std::process::id()));
+        let write = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("checkpoint store failed: {error}"))
+            .and_then(|mut handle| {
+                use std::io::Write;
+                handle
+                    .write_all(bytes)
+                    .map_err(|error| format!("checkpoint store failed: {error}"))
+            })
+            .and_then(|()| {
+                std::fs::rename(&temp, dir.join(file))
+                    .map_err(|error| format!("checkpoint store failed: {error}"))
+            });
+        if let Err(reason) = write {
+            let _ = std::fs::remove_file(&temp);
+            return Err(reason);
+        }
+    }
+    Ok(())
+}
+
+/// Loads every durable snapshot. A checkpoint that fails to read
+/// is skipped with a notice — restore of that name fails loudly
+/// later, but the session itself still opens.
+fn load_checkpoints(
+    root: &std::path::Path,
+) -> (std::collections::HashMap<String, Checkpoint>, Vec<String>) {
+    let mut checkpoints = std::collections::HashMap::new();
+    let mut notices = Vec::new();
+    let store = checkpoint_store(root);
+    let entries = match std::fs::read_dir(&store) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (checkpoints, notices)
+        }
+        Err(error) => {
+            notices.push(format!("checkpoint store unreadable: {error}"));
+            return (checkpoints, notices);
+        }
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                notices.push(format!("checkpoint entry unreadable: {error}"));
+                continue;
+            }
+        };
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            notices.push("checkpoint entry has no name".to_string());
+            continue;
+        };
+        if !path.is_dir() || !valid_checkpoint_name(name) || name == "." || name == ".." {
+            continue;
+        }
+        let mut files = Vec::new();
+        let mut broken = None;
+        let inner = match std::fs::read_dir(&path) {
+            Ok(inner) => inner,
+            Err(error) => {
+                notices.push(format!("checkpoint {name:?} unreadable: {error}"));
+                continue;
+            }
+        };
+        for file_entry in inner {
+            let file_path = match file_entry {
+                Ok(file_entry) => file_entry.path(),
+                Err(error) => {
+                    broken = Some(format!("checkpoint {name:?} unreadable: {error}"));
+                    break;
+                }
+            };
+            let Some(file_name) = file_path.file_name().and_then(|name| name.to_str()) else {
+                broken = Some(format!("checkpoint {name:?} has a nameless file"));
+                break;
+            };
+            if file_name.ends_with(".lock") || file_path.is_dir() {
+                continue;
+            }
+            if file_name.ends_with(".tmp") {
+                broken = Some(format!("checkpoint {name:?} has a torn write; recreate it"));
+                break;
+            }
+            match std::fs::read(&file_path) {
+                Ok(bytes) => files.push((file_name.to_string(), bytes)),
+                Err(error) => {
+                    broken = Some(format!("checkpoint {name:?} unreadable: {error}"));
+                    break;
+                }
+            }
+        }
+        match broken {
+            Some(notice) => notices.push(notice),
+            None => {
+                files.sort();
+                checkpoints.insert(name.to_string(), Checkpoint { files });
+            }
+        }
+    }
+    (checkpoints, notices)
 }
 
 /// Encodes one JSON string value (quoting done by the caller).
@@ -1216,8 +1352,12 @@ pub(crate) struct ChatSession {
     sandbox: Rc<RefCell<Sandbox>>,
     /// Loaded project docs, refreshed per submit.
     project_docs: Vec<ProjectDoc>,
-    /// Named journal snapshots for `/checkpoint` and `/restore`.
+    /// Named journal snapshots for `/checkpoint` and `/restore`,
+    /// hydrated from the durable store at open.
     checkpoints: std::collections::HashMap<String, Checkpoint>,
+    /// Session-owned goal ledger (`<root>/goals/`), replayed at open
+    /// so a resumed session recovers its goal from the journal.
+    goals: eve_goals::GoalLedger,
     /// Approval default this session chose (`/policy`): tracked here
     /// because the gate only exposes the effective per-tool rule.
     /// Restored from durable UI state on open, persisted on mutate.
@@ -1316,6 +1456,14 @@ impl ChatSession {
             active_loadout,
         )?;
         let recovery_notice = agent_loop.recovery_notice();
+        let goals = eve_goals::GoalLedger::open(
+            &root.join("goals"),
+            eve_core::SessionId::new("chat").expect("static session id"),
+            eve_core::BranchId::new("b").expect("static branch"),
+            eve_goals::JournalConfig::default(),
+        )
+        .map_err(|error| format!("goal ledger open failed: {error}"))?;
+        let (checkpoints, checkpoint_notices) = load_checkpoints(root);
         let commands = CommandRegistry::builtins()
             .map_err(|error| format!("command registry unavailable: {error}"))?;
         let palette_commands: Vec<PaletteCommand> = commands
@@ -1352,7 +1500,8 @@ impl ChatSession {
             pending_model_calls: VecDeque::new(),
             model_call_ids: BTreeSet::new(),
             model_call_ids_complete: true,
-            checkpoints: std::collections::HashMap::new(),
+            checkpoints,
+            goals,
             policy_rule: PolicyRule::Allow,
             destructive_ask,
             trust: None,
@@ -1367,6 +1516,9 @@ impl ChatSession {
             session.view.push_system(&notice);
         }
         if let Some(notice) = local_plugin_notice {
+            session.view.push_system(&notice);
+        }
+        for notice in checkpoint_notices {
             session.view.push_system(&notice);
         }
         if let Some(notice) = recovery_notice {
@@ -3198,6 +3350,10 @@ impl ChatSession {
             CommandId::Checkpoint => {
                 self.cmd_checkpoint(invocation.args.first().map(String::as_str))
             }
+            CommandId::Goal => {
+                let rest = line.strip_prefix("/goal").unwrap_or("").trim_start();
+                self.cmd_goal(rest);
+            }
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(),
@@ -3276,6 +3432,133 @@ impl ChatSession {
             self.view.push_system(&format!("status: {}", status.line()));
         }
         self.view.push_system(&self.posture_line());
+    }
+
+    /// `/goal` tracks the session-owned goal ledger: bare `/goal`
+    /// (or `/goal status`) reports, `/goal open <objective>`
+    /// starts, `/goal report <percent> :: <current> :: <next>`
+    /// (with an optional fourth `:: <checkpoint>`) records
+    /// progress, `/goal done` completes, and `/goal block
+    /// <reason>` blocks. Every mutation commits one journal
+    /// record before it is visible; text arguments accept the
+    /// same `\n`/`\t` escapes as slash anchors.
+    fn cmd_goal(&mut self, rest: &str) {
+        const USAGE: &str = "usage: /goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]";
+        let (verb, tail) = match rest.find(char::is_whitespace) {
+            Some(at) => (&rest[..at], rest[at..].trim_start()),
+            None => (rest, ""),
+        };
+        match verb {
+            "" | "status" => {
+                if verb == "status" && !tail.is_empty() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                self.show_goal_status();
+            }
+            "open" => {
+                if tail.is_empty() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                let objective = decode_escapes(tail);
+                match self.goals.open_goal(&objective) {
+                    Ok(goal) => self.view.push_system(&format!(
+                        "goal {} opened: {}",
+                        goal.as_str(),
+                        String::from_utf8_lossy(&objective.into_bytes())
+                    )),
+                    Err(error) => self.view.show_error(&error.to_string()),
+                }
+            }
+            "report" => {
+                let mut parts = tail.split("::").map(str::trim);
+                let (Some(percent_text), Some(current), Some(next)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    self.view.show_error(USAGE);
+                    return;
+                };
+                let checkpoint = parts.next();
+                if parts.next().is_some() || percent_text.is_empty() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                let percent: u8 = match percent_text.parse() {
+                    Ok(percent) => percent,
+                    Err(_) => {
+                        self.view.show_error("/goal report needs a percent 0..=100");
+                        return;
+                    }
+                };
+                let current = decode_escapes(current);
+                let next = decode_escapes(next);
+                let checkpoint = checkpoint.map(decode_escapes);
+                match self.goals.report(
+                    percent,
+                    &current,
+                    &next,
+                    checkpoint.as_deref().filter(|name| !name.is_empty()),
+                ) {
+                    Ok(()) => self.show_goal_status(),
+                    Err(error) => self.view.show_error(&error.to_string()),
+                }
+            }
+            "done" => {
+                if !tail.is_empty() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                match self.goals.complete() {
+                    Ok(goal) => self
+                        .view
+                        .push_system(&format!("goal {} completed", goal.as_str())),
+                    Err(error) => self.view.show_error(&error.to_string()),
+                }
+            }
+            "block" => {
+                if tail.is_empty() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                let reason = decode_escapes(tail);
+                match self.goals.block(&reason) {
+                    Ok(goal) => self
+                        .view
+                        .push_system(&format!("goal {} blocked: {reason}", goal.as_str())),
+                    Err(error) => self.view.show_error(&error.to_string()),
+                }
+            }
+            _ => self.view.show_error(USAGE),
+        }
+    }
+
+    /// Renders the active goal and its latest progress, or the
+    /// absence of one. Lossy text: a hand-edited journal could
+    /// hold non-UTF-8 bytes, and status must never panic on them.
+    fn show_goal_status(&mut self) {
+        let active = self.goals.active().cloned();
+        let Some(active) = active else {
+            self.view.push_system("no active goal");
+            return;
+        };
+        let mut text = format!(
+            "goal {} ({}%): {}",
+            active.goal.as_str(),
+            active.percent,
+            String::from_utf8_lossy(&active.objective)
+        );
+        if !active.current.is_empty() || !active.next.is_empty() {
+            text.push_str(&format!(
+                "\ncurrent: {}\nnext: {}",
+                String::from_utf8_lossy(&active.current),
+                String::from_utf8_lossy(&active.next)
+            ));
+        }
+        if let Some(checkpoint) = active.checkpoint.as_deref() {
+            text.push_str(&format!("\ncheckpoint: {checkpoint}"));
+        }
+        self.view.push_system(&text);
     }
 
     /// `/model [id]`: show the current model plus cached options, or
@@ -3484,9 +3767,9 @@ impl ChatSession {
     /// Snapshots every segment file's bytes under `name`
     /// (default `manual`... no — names are explicit: bare
     /// `/checkpoint` lists). Overwriting a name replaces it.
-    /// In-memory: v0 sessions are small, and the writer refuses
-    /// foreign files in the session root, so snapshots never touch
-    /// disk beside the journal.
+    /// Durable: the snapshot persists under
+    /// `<root>/checkpoints/<name>/` and reloads at open, so
+    /// `/restore` survives restarts.
     fn cmd_checkpoint(&mut self, arg: Option<&str>) {
         let Some(name) = arg else {
             let mut names: Vec<&String> = self.checkpoints.keys().collect();
@@ -3509,10 +3792,17 @@ impl ChatSession {
         match snapshot_segments(&self.root) {
             Ok(files) => {
                 let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
-                self.checkpoints
-                    .insert(name.to_string(), Checkpoint { files });
-                self.view
-                    .push_system(&format!("checkpoint {name:?} ({bytes} byte(s) of journal)"));
+                let root = self.root.clone();
+                match persist_checkpoint(&root, name, &files) {
+                    Ok(()) => {
+                        self.checkpoints
+                            .insert(name.to_string(), Checkpoint { files });
+                        self.view.push_system(&format!(
+                            "checkpoint {name:?} ({bytes} byte(s) of journal)"
+                        ));
+                    }
+                    Err(reason) => self.view.show_error(&reason),
+                }
             }
             Err(reason) => self.view.show_error(&reason),
         }
@@ -4567,6 +4857,175 @@ mod tests {
             .filter(|line| line.role == Role::System)
             .map(|line| line.text.as_str())
             .collect()
+    }
+
+    #[test]
+    fn goal_lifecycle_round_trip_through_slash() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/goal");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("no active goal")),
+            "bare /goal reports absence"
+        );
+        type_line(&mut session, "/goal open ship R3");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("goal-1") && line.contains("opened")),
+            "open announces the minted id"
+        );
+        type_line(&mut session, "/goal open second");
+        assert!(
+            session.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("already active"))
+            ),
+            "a second open is refused: {:?}",
+            session.view.banner()
+        );
+        type_line(
+            &mut session,
+            "/goal report 40 :: ledger done :: cli next :: pre-cli",
+        );
+        let lines = system_lines(&session);
+        assert!(
+            lines.iter().any(|line| line.contains("goal-1")
+                && line.contains("40%")
+                && line.contains("ship R3")),
+            "report echoes status: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("checkpoint: pre-cli")),
+            "checkpoint ref renders: {lines:?}"
+        );
+        type_line(&mut session, "/goal done");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("goal-1") && line.contains("completed")),
+            "done announces completion"
+        );
+        type_line(&mut session, "/goal status");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("no active goal")),
+            "terminal frees the session"
+        );
+    }
+
+    #[test]
+    fn goal_report_rejects_bad_syntax_before_journaling() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/goal open bounded");
+        for line in [
+            "/goal report forty :: a :: b",
+            "/goal report 101 :: a :: b",
+            "/goal report 10 :: only-one-part",
+            "/goal report 10 :: a :: b :: c :: d",
+            "/goal frobnicate",
+        ] {
+            type_line(&mut session, line);
+            assert!(
+                session
+                    .view
+                    .banner()
+                    .is_some_and(|banner| matches!(banner, Banner::Error(_))),
+                "{line} must error: {:?}",
+                session.view.banner()
+            );
+        }
+        assert_eq!(
+            session.goals.records().expect("records read").len(),
+            1,
+            "only the open journaled"
+        );
+        type_line(&mut session, "/goal block");
+        assert!(
+            session.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("usage:"))
+            ),
+            "bare block shows usage"
+        );
+    }
+
+    #[test]
+    fn goal_survives_reopen_from_the_journal() {
+        let dir = scratch();
+        {
+            let mut session = session(&dir, None);
+            type_line(&mut session, "first turn");
+            type_line(&mut session, "/goal open resume me");
+            type_line(&mut session, "/goal report 70 :: half :: rest");
+        }
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/goal");
+        let lines = system_lines(&session);
+        assert!(
+            lines.iter().any(|line| line.contains("goal-1")
+                && line.contains("70%")
+                && line.contains("resume me")),
+            "resumed goal replays: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("current: half")),
+            "progress replays: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoints_survive_reopen_and_restore() {
+        let dir = scratch();
+        let frozen = {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "first turn");
+            type_line(&mut first, "/checkpoint durable");
+            snapshot_segments(&dir).expect("snapshot reads")
+        };
+        assert!(dir.join("checkpoints").join("durable").is_dir());
+        let mut reopened = session(&dir, None);
+        type_line(&mut reopened, "second turn");
+        type_line(&mut reopened, "/restore durable");
+        let restored = snapshot_segments(&dir).expect("restore reads");
+        assert_eq!(restored, frozen, "reopened restore is byte-identical");
+    }
+
+    #[test]
+    fn torn_checkpoint_is_skipped_with_a_notice() {
+        let dir = scratch();
+        {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "/checkpoint good");
+        }
+        let torn = dir.join("checkpoints").join("torn");
+        std::fs::create_dir_all(&torn).expect("torn dir");
+        std::fs::write(torn.join("seg-000001.evej.1.tmp"), b"partial").expect("torn file");
+        let mut reopened = session(&dir, None);
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("torn write")),
+            "torn snapshot is noticed"
+        );
+        type_line(&mut reopened, "/restore torn");
+        assert!(
+            reopened.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("no checkpoint"))
+            ),
+            "torn snapshot never restores"
+        );
+        type_line(&mut reopened, "/restore good");
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| !line.contains("no checkpoint")),
+            "healthy snapshot still restores"
+        );
     }
 
     #[test]

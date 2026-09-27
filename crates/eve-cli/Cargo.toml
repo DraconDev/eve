@@ -24,6 +24,7 @@ eve-supervise = { path = "../eve-supervise" }
 eve-fs = { path = "../eve-fs" }
 eve-bash = { path = "../eve-bash" }
 eve-git = { path = "../eve-git" }
+eve-goals = { path = "../eve-goals" }
 
 [lints]
 workspace = true

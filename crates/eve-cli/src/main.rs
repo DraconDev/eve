@@ -234,7 +234,8 @@ fn main() {
         | CommandId::Undo
         | CommandId::Loadout
         | CommandId::Tools
-        | CommandId::Status => {
+        | CommandId::Status
+        | CommandId::Goal => {
             eprintln!(
                 "{}",
                 CommandError::Unavailable {

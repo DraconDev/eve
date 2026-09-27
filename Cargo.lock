@@ -400,6 +400,7 @@ dependencies = [
  "eve-frontend",
  "eve-fs",
  "eve-git",
+ "eve-goals",
  "eve-install",
  "eve-loop",
  "eve-plugin-api",
@@ -500,6 +501,14 @@ dependencies = [
  "eve-core",
  "eve-plugin-api",
  "eve-supervise",
+]
+
+[[package]]
+name = "eve-goals"
+version = "0.1.0"
+dependencies = [
+ "eve-core",
+ "eve-plugin-api",
 ]
 
 [[package]]

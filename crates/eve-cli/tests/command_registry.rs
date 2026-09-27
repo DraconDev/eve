@@ -56,7 +56,7 @@ fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
         .expect_err("typo is unknown");
     assert_eq!(
         unknown.to_string(),
-        "unknown session command \"modle\" (did you mean model, models, tools)"
+        "unknown session command \"modle\" (did you mean model, models, goal)"
     );
     let unavailable = registry
         .resolve_argv(&["policy".into()])

@@ -1,0 +1,932 @@
+//! Session-owned goal ledger (R3).
+//!
+//! A session opens a [`GoalLedger`] rooted at `<session-root>/goals/`.
+//! Opening, reporting, completing, or blocking a goal commits one typed
+//! lifecycle record before returning, so a crash can never make a reported
+//! goal appear durable prematurely. Reopening replays the journal: the
+//! active goal (if any) and its latest progress are reconstructed exactly.
+//! The ledger is an orchestration contract, not a scheduler: it makes no
+//! wall-clock or deadline claim.
+//!
+//! Semantics are normative in `docs/design/goal-ledger-v0.md`.
+
+use eve_core::quota::QuotaConfig;
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::writer::{WriteMode, WriterError};
+use eve_core::{
+    encode_envelope, BranchId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence,
+    SessionId,
+};
+use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Custom-envelope schema for all durable goal facts.
+pub const GOAL_SCHEMA: &str = "eve/goal-ledger-v0";
+/// Provenance stamped on goal envelopes.
+pub const PLUGIN_ID: &str = "eve-goals";
+/// Host-visible methods represented by this orchestration capability.
+pub const METHODS: [&str; 4] = ["goal/open", "goal/report", "goal/complete", "goal/block"];
+/// Prefix minted on every ledger-generated goal identity.
+pub const GOAL_ID_PREFIX: &str = "goal-";
+/// Maximum shaped suffix bytes after the `goal-` prefix.
+pub const MAX_GOAL_ID_SUFFIX_BYTES: usize = 64;
+/// Maximum objective bytes accepted by one goal.
+pub const MAX_OBJECTIVE_BYTES: usize = 4096;
+/// Maximum `current`/`next` progress bytes accepted by one report.
+pub const MAX_PROGRESS_BYTES: usize = 1024;
+/// Maximum block-reason bytes accepted by one goal.
+pub const MAX_REASON_BYTES: usize = 512;
+/// Maximum encoded goal record.
+pub const MAX_RECORD_BYTES: usize = 16 * 1024;
+
+/// Default segment/quota settings for a goal journal. Hosts may provide a
+/// stricter quota when the session has a finite storage budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalConfig {
+    /// Maximum bytes in one journal segment.
+    pub max_segment_bytes: u64,
+    /// All-files quota for the journal root.
+    pub quota_bytes: u64,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            max_segment_bytes: 1 << 20,
+            quota_bytes: u64::MAX,
+        }
+    }
+}
+
+impl JournalConfig {
+    fn segment(self) -> SegmentConfig {
+        SegmentConfig {
+            max_segment_bytes: self.max_segment_bytes,
+        }
+    }
+
+    fn quota(self) -> QuotaConfig {
+        QuotaConfig {
+            budget_bytes: self.quota_bytes,
+        }
+    }
+}
+
+/// A ledger-minted, never-reused goal identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GoalId(String);
+
+impl GoalId {
+    /// Validates a goal identity. Ledgers normally mint ids, but this
+    /// constructor keeps replayed values easy to test without exposing the
+    /// internal counter.
+    pub fn new(raw: impl Into<String>) -> Result<Self, GoalError> {
+        let raw = raw.into();
+        let Some(suffix) = raw.strip_prefix(GOAL_ID_PREFIX) else {
+            return Err(GoalError::Invalid("goal id needs the goal- prefix"));
+        };
+        if suffix.is_empty() || suffix.len() > MAX_GOAL_ID_SUFFIX_BYTES {
+            return Err(GoalError::Invalid("goal id suffix out of bounds"));
+        }
+        if !suffix.bytes().all(is_name_byte) {
+            return Err(GoalError::Invalid("goal id suffix has a bad char"));
+        }
+        Ok(Self(raw))
+    }
+
+    /// Stable display form.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for GoalId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Filesystem-safe name bytes shared by goal suffixes and checkpoint
+/// references: `[A-Za-z0-9._-]`, matching the `/checkpoint` rule.
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+}
+
+/// Validates an advisory checkpoint reference. The ledger checks shape
+/// only; checkpoint truth lives with the checkpoint store.
+pub fn valid_checkpoint_ref(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_GOAL_ID_SUFFIX_BYTES && name.bytes().all(is_name_byte)
+}
+
+/// One durable goal lifecycle fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalRecord {
+    Opened {
+        goal: GoalId,
+        objective: Vec<u8>,
+    },
+    Progress {
+        goal: GoalId,
+        percent: u8,
+        current: Vec<u8>,
+        next: Vec<u8>,
+        checkpoint: Option<String>,
+    },
+    Completed {
+        goal: GoalId,
+    },
+    Blocked {
+        goal: GoalId,
+        reason: String,
+    },
+}
+
+/// Reconstructed state of the ledger's active goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalState {
+    /// Active goal identity.
+    pub goal: GoalId,
+    /// Objective bytes committed at open.
+    pub objective: Vec<u8>,
+    /// Latest reported percent.
+    pub percent: u8,
+    /// Latest reported current work.
+    pub current: Vec<u8>,
+    /// Latest reported next work.
+    pub next: Vec<u8>,
+    /// Latest reported checkpoint reference, if any.
+    pub checkpoint: Option<String>,
+}
+
+/// Session-owned goal ledger. One active goal at a time; every state
+/// change commits exactly one record before it is visible.
+#[derive(Debug)]
+pub struct GoalLedger {
+    writer: LockedSegmentWriter,
+    session: SessionId,
+    branch: BranchId,
+    parent: Option<Sequence>,
+    minted: u64,
+    active: Option<GoalState>,
+}
+
+impl GoalLedger {
+    /// Opens or recovers a ledger, replaying any existing records so a
+    /// resumed session recovers its goal state from the journal.
+    pub fn open(
+        dir: &Path,
+        session: SessionId,
+        branch: BranchId,
+        config: JournalConfig,
+    ) -> Result<Self, GoalError> {
+        let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            dir,
+            session.clone(),
+            WriteMode::Strict,
+            config.segment(),
+            config.quota(),
+        )
+        .map_err(GoalError::Journal)?;
+        let parent = writer.high_water();
+        let mut ledger = Self {
+            writer,
+            session,
+            branch,
+            parent,
+            minted: 0,
+            active: None,
+        };
+        let records = ledger.replay()?;
+        ledger.apply(records)?;
+        Ok(ledger)
+    }
+
+    /// Session identity owned by this ledger.
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    /// Currently active goal, if any.
+    pub fn active(&self) -> Option<&GoalState> {
+        self.active.as_ref()
+    }
+
+    /// Replays all recognized goal records in durable order.
+    pub fn records(&mut self) -> Result<Vec<GoalRecord>, GoalError> {
+        self.replay()
+    }
+
+    /// Opens a goal. Fails without journaling when a goal is active or
+    /// the objective is out of bounds.
+    pub fn open_goal(&mut self, objective: &str) -> Result<GoalId, GoalError> {
+        if self.active.is_some() {
+            return Err(GoalError::GoalActive);
+        }
+        if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
+            return Err(GoalError::Invalid("objective out of bounds"));
+        }
+        self.minted += 1;
+        let goal = GoalId::new(format!("{GOAL_ID_PREFIX}{}", self.minted))
+            .map_err(|_| GoalError::Invalid("minted goal id invalid"))?;
+        let record = GoalRecord::Opened {
+            goal: goal.clone(),
+            objective: objective.as_bytes().to_vec(),
+        };
+        self.append(&record)?;
+        self.active = Some(GoalState {
+            goal: goal.clone(),
+            objective: objective.as_bytes().to_vec(),
+            percent: 0,
+            current: Vec::new(),
+            next: Vec::new(),
+            checkpoint: None,
+        });
+        Ok(goal)
+    }
+
+    /// Reports progress on the active goal. Fails without journaling
+    /// when no goal is active or any field is out of bounds.
+    pub fn report(
+        &mut self,
+        percent: u8,
+        current: &str,
+        next: &str,
+        checkpoint: Option<&str>,
+    ) -> Result<(), GoalError> {
+        let active = self.active.as_ref().ok_or(GoalError::NoActiveGoal)?;
+        if percent > 100 {
+            return Err(GoalError::Invalid("percent out of bounds"));
+        }
+        if current.len() > MAX_PROGRESS_BYTES || next.len() > MAX_PROGRESS_BYTES {
+            return Err(GoalError::Invalid("progress field out of bounds"));
+        }
+        if let Some(name) = checkpoint {
+            if !valid_checkpoint_ref(name) {
+                return Err(GoalError::Invalid("checkpoint ref has a bad shape"));
+            }
+        }
+        let record = GoalRecord::Progress {
+            goal: active.goal.clone(),
+            percent,
+            current: current.as_bytes().to_vec(),
+            next: next.as_bytes().to_vec(),
+            checkpoint: checkpoint.map(str::to_string),
+        };
+        self.append(&record)?;
+        if let Some(active) = self.active.as_mut() {
+            active.percent = percent;
+            active.current = current.as_bytes().to_vec();
+            active.next = next.as_bytes().to_vec();
+            active.checkpoint = checkpoint.map(str::to_string);
+        }
+        Ok(())
+    }
+
+    /// Completes the active goal. The terminal record is final.
+    pub fn complete(&mut self) -> Result<GoalId, GoalError> {
+        let goal = self
+            .active
+            .as_ref()
+            .ok_or(GoalError::NoActiveGoal)?
+            .goal
+            .clone();
+        self.append(&GoalRecord::Completed { goal: goal.clone() })?;
+        self.active = None;
+        Ok(goal)
+    }
+
+    /// Blocks the active goal with a reason. The terminal record is final.
+    pub fn block(&mut self, reason: &str) -> Result<GoalId, GoalError> {
+        if reason.is_empty() || reason.len() > MAX_REASON_BYTES {
+            return Err(GoalError::Invalid("block reason out of bounds"));
+        }
+        let goal = self
+            .active
+            .as_ref()
+            .ok_or(GoalError::NoActiveGoal)?
+            .goal
+            .clone();
+        let record = GoalRecord::Blocked {
+            goal: goal.clone(),
+            reason: reason.to_string(),
+        };
+        self.append(&record)?;
+        self.active = None;
+        Ok(goal)
+    }
+
+    fn close_terminal(&mut self, goal: &GoalId) -> Result<(), GoalError> {
+        let Some(active) = self.active.as_ref() else {
+            return Err(GoalError::Corrupt("terminal without an active goal"));
+        };
+        if active.goal != *goal {
+            return Err(GoalError::Corrupt("terminal names the wrong goal"));
+        }
+        self.active = None;
+        Ok(())
+    }
+
+    /// Appends and commits one typed goal lifecycle fact.
+    fn append(&mut self, record: &GoalRecord) -> Result<Sequence, GoalError> {
+        let payload = encode_record(record)?;
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(GoalError::Invalid("goal record exceeds cap"));
+        }
+        let sequence = match self.parent {
+            Some(parent) => parent
+                .next()
+                .map_err(|_| GoalError::Invalid("journal sequence exhausted"))?,
+            None => Sequence::FIRST,
+        };
+        let mut tagged = GOAL_SCHEMA.as_bytes().to_vec();
+        tagged.push(b'\n');
+        tagged.extend_from_slice(&payload);
+        let event = EventEnvelope {
+            session: self.session.clone(),
+            branch: self.branch.clone(),
+            sequence,
+            parent: self.parent,
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(PluginId::new(PLUGIN_ID).expect("static plugin id")),
+            schema: SchemaVersion::V0,
+            payload: tagged,
+        };
+        self.writer
+            .append(encode_envelope(&event).as_bytes())
+            .map_err(GoalError::Journal)?;
+        self.writer.commit().map_err(GoalError::Journal)?;
+        self.parent = Some(sequence);
+        Ok(sequence)
+    }
+
+    fn replay(&mut self) -> Result<Vec<GoalRecord>, GoalError> {
+        let mut records = Vec::new();
+        let mut malformed = None;
+        self.writer
+            .replay(|item| {
+                if let eve_core::journal::ReplayItem::Record(record) = item {
+                    let event = record.event();
+                    if event.kind == EventKind::Custom
+                        && event
+                            .plugin
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == PLUGIN_ID)
+                    {
+                        let Some(body) = event.payload.strip_prefix(GOAL_SCHEMA.as_bytes()) else {
+                            malformed = Some(GoalError::Corrupt("unknown goal schema"));
+                            return false;
+                        };
+                        let Some(body) = body.strip_prefix(b"\n") else {
+                            malformed = Some(GoalError::Corrupt("missing goal body"));
+                            return false;
+                        };
+                        match decode_record(body) {
+                            Some(record) => records.push(record),
+                            None => {
+                                malformed = Some(GoalError::Corrupt("invalid goal body"));
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .map_err(GoalError::Journal)?;
+        malformed.map_or(Ok(records), Err)
+    }
+
+    /// Rebuilds ledger state from replayed records. Out-of-order
+    /// lifecycle facts (progress for an unknown goal, a second open
+    /// while active) fail loudly: the journal is the truth, and a
+    /// truth that contradicts the contract is corruption, not history.
+    fn apply(&mut self, records: Vec<GoalRecord>) -> Result<(), GoalError> {
+        for record in records {
+            match record {
+                GoalRecord::Opened { goal, objective } => {
+                    if self.active.is_some() {
+                        return Err(GoalError::Corrupt("opened while a goal is active"));
+                    }
+                    if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
+                        return Err(GoalError::Corrupt("objective out of bounds"));
+                    }
+                    self.minted += 1;
+                    self.active = Some(GoalState {
+                        goal,
+                        objective,
+                        percent: 0,
+                        current: Vec::new(),
+                        next: Vec::new(),
+                        checkpoint: None,
+                    });
+                }
+                GoalRecord::Progress {
+                    goal,
+                    percent,
+                    current,
+                    next,
+                    checkpoint,
+                } => {
+                    let Some(active) = self.active.as_mut() else {
+                        return Err(GoalError::Corrupt("progress without an active goal"));
+                    };
+                    if active.goal != goal {
+                        return Err(GoalError::Corrupt("progress names the wrong goal"));
+                    }
+                    if percent > 100
+                        || current.len() > MAX_PROGRESS_BYTES
+                        || next.len() > MAX_PROGRESS_BYTES
+                    {
+                        return Err(GoalError::Corrupt("progress field out of bounds"));
+                    }
+                    if let Some(name) = checkpoint.as_deref() {
+                        if !valid_checkpoint_ref(name) {
+                            return Err(GoalError::Corrupt("checkpoint ref has a bad shape"));
+                        }
+                    }
+                    active.percent = percent;
+                    active.current = current;
+                    active.next = next;
+                    active.checkpoint = checkpoint;
+                }
+                GoalRecord::Completed { goal } => {
+                    self.close_terminal(&goal)?;
+                }
+                GoalRecord::Blocked { goal, reason } => {
+                    if reason.is_empty() || reason.len() > MAX_REASON_BYTES {
+                        return Err(GoalError::Corrupt("block reason out of bounds"));
+                    }
+                    self.close_terminal(&goal)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Typed goal-ledger failure. Malformed lifecycle facts fail replay
+/// rather than being silently skipped.
+#[derive(Debug)]
+pub enum GoalError {
+    /// Invalid request or configuration.
+    Invalid(&'static str),
+    /// A report or terminal arrived with no goal active.
+    NoActiveGoal,
+    /// An open arrived while a goal was active.
+    GoalActive,
+    /// The durable journal refused an append/open/replay.
+    Journal(WriterError),
+    /// A recognized goal envelope was malformed or out of order.
+    Corrupt(&'static str),
+}
+
+impl core::fmt::Display for GoalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Invalid(message) => write!(f, "invalid goal: {message}"),
+            Self::NoActiveGoal => write!(f, "no active goal"),
+            Self::GoalActive => write!(f, "a goal is already active"),
+            Self::Journal(error) => write!(f, "goal journal: {error}"),
+            Self::Corrupt(message) => write!(f, "corrupt goal record: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for GoalError {}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let high = (pair[0] as char).to_digit(16)? as u8;
+        let low = (pair[1] as char).to_digit(16)? as u8;
+        out.push((high << 4) | low);
+    }
+    Some(out)
+}
+
+fn fields(record: &GoalRecord) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    match record {
+        GoalRecord::Opened { goal, objective } => {
+            out.push(("kind", "opened".to_string()));
+            out.push(("goal", hex(goal.as_str().as_bytes())));
+            out.push(("objective", hex(objective)));
+        }
+        GoalRecord::Progress {
+            goal,
+            percent,
+            current,
+            next,
+            checkpoint,
+        } => {
+            out.push(("kind", "progress".to_string()));
+            out.push(("goal", hex(goal.as_str().as_bytes())));
+            out.push(("percent", percent.to_string()));
+            out.push(("current", hex(current)));
+            out.push(("next", hex(next)));
+            if let Some(name) = checkpoint {
+                out.push(("checkpoint", hex(name.as_bytes())));
+            }
+        }
+        GoalRecord::Completed { goal } => {
+            out.push(("kind", "completed".to_string()));
+            out.push(("goal", hex(goal.as_str().as_bytes())));
+        }
+        GoalRecord::Blocked { goal, reason } => {
+            out.push(("kind", "blocked".to_string()));
+            out.push(("goal", hex(goal.as_str().as_bytes())));
+            out.push(("reason", hex(reason.as_bytes())));
+        }
+    }
+    out
+}
+
+fn encode_record(record: &GoalRecord) -> Result<Vec<u8>, GoalError> {
+    let mut text = String::from("v=1");
+    for (key, value) in fields(record) {
+        text.push(' ');
+        text.push_str(key);
+        text.push('=');
+        text.push_str(&value);
+    }
+    let bytes = text.into_bytes();
+    if bytes.len() > MAX_RECORD_BYTES {
+        Err(GoalError::Invalid("goal record exceeds cap"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn parse_map(body: &[u8]) -> Option<BTreeMap<&str, &str>> {
+    let text = core::str::from_utf8(body).ok()?;
+    let mut map = BTreeMap::new();
+    for field in text.split_whitespace() {
+        let (key, value) = field.split_once('=')?;
+        if map.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    Some(map)
+}
+
+fn goal_id(map: &BTreeMap<&str, &str>, key: &str) -> Option<GoalId> {
+    GoalId::new(String::from_utf8(unhex(map.get(key).copied()?)?).ok()?).ok()
+}
+
+fn bytes(map: &BTreeMap<&str, &str>, key: &str) -> Option<Vec<u8>> {
+    unhex(map.get(key).copied()?)
+}
+
+fn number<T: core::str::FromStr>(map: &BTreeMap<&str, &str>, key: &str) -> Option<T> {
+    map.get(key)?.parse().ok()
+}
+
+fn decode_record(body: &[u8]) -> Option<GoalRecord> {
+    let map = parse_map(body)?;
+    if map.get("v")? != &"1" {
+        return None;
+    }
+    match *map.get("kind")? {
+        "opened" => Some(GoalRecord::Opened {
+            goal: goal_id(&map, "goal")?,
+            objective: bytes(&map, "objective")?,
+        }),
+        "progress" => Some(GoalRecord::Progress {
+            goal: goal_id(&map, "goal")?,
+            percent: number(&map, "percent")?,
+            current: bytes(&map, "current")?,
+            next: bytes(&map, "next")?,
+            checkpoint: match map.get("checkpoint") {
+                None => None,
+                Some(raw) => Some(String::from_utf8(unhex(raw)?).ok()?),
+            },
+        }),
+        "completed" => Some(GoalRecord::Completed {
+            goal: goal_id(&map, "goal")?,
+        }),
+        "blocked" => Some(GoalRecord::Blocked {
+            goal: goal_id(&map, "goal")?,
+            reason: String::from_utf8(bytes(&map, "reason")?).ok()?,
+        }),
+        _ => None,
+    }
+}
+
+/// Registry metadata used by hosts that expose goals as a plugin
+/// capability. Execution remains session-owned because the ledger
+/// must be opened by the owning session.
+pub fn manifest() -> PluginManifest {
+    PluginManifest {
+        id: PluginId::new(PLUGIN_ID).expect("static plugin id"),
+        contributions: METHODS
+            .iter()
+            .map(|name| Contribution {
+                kind: ContributionKind::Tool,
+                name: name.to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// Approval descriptors for the four session-owned goal operations.
+pub fn descriptors() -> Vec<ToolDescriptor> {
+    fn field(name: &str, kind: ParamKind) -> ParamField {
+        ParamField {
+            name: name.to_string(),
+            kind,
+        }
+    }
+    vec![
+        ToolDescriptor {
+            name: METHODS[0].to_string(),
+            description: "open a session-owned goal".to_string(),
+            params: ParamSchema {
+                required: vec![field("objective", ParamKind::String)],
+                optional: Vec::new(),
+            },
+        },
+        ToolDescriptor {
+            name: METHODS[1].to_string(),
+            description: "report progress on the active goal".to_string(),
+            params: ParamSchema {
+                required: vec![
+                    field("percent", ParamKind::Integer),
+                    field("current", ParamKind::String),
+                    field("next", ParamKind::String),
+                ],
+                optional: vec![field("checkpoint", ParamKind::String)],
+            },
+        },
+        ToolDescriptor {
+            name: METHODS[2].to_string(),
+            description: "complete the active goal".to_string(),
+            params: ParamSchema {
+                required: Vec::new(),
+                optional: Vec::new(),
+            },
+        },
+        ToolDescriptor {
+            name: METHODS[3].to_string(),
+            description: "block the active goal with a reason".to_string(),
+            params: ParamSchema {
+                required: vec![field("reason", ParamKind::String)],
+                optional: Vec::new(),
+            },
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+
+    fn temp(name: &str) -> PathBuf {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("eve-goals-{name}-{id}"));
+        fs::remove_dir_all(&path).ok();
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn ledger(root: &Path) -> GoalLedger {
+        GoalLedger::open(
+            &root.join("goals"),
+            SessionId::new("session-1").unwrap(),
+            BranchId::new("main").unwrap(),
+            JournalConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn open_report_complete_round_trip() {
+        let dir = temp("round-trip");
+        let mut goals = ledger(&dir);
+        let goal = goals.open_goal("ship R3").unwrap();
+        assert_eq!(goal.as_str(), "goal-1");
+        goals
+            .report(40, "ledger done", "cli next", Some("pre-cli"))
+            .unwrap();
+        let active = goals.active().unwrap();
+        assert_eq!(active.percent, 40);
+        assert_eq!(active.current, b"ledger done");
+        assert_eq!(active.next, b"cli next");
+        assert_eq!(active.checkpoint.as_deref(), Some("pre-cli"));
+        let done = goals.complete().unwrap();
+        assert_eq!(done, goal);
+        assert!(goals.active().is_none());
+        let records = goals.records().unwrap();
+        assert_eq!(records.len(), 3);
+    }
+
+    #[test]
+    fn second_open_while_active_journals_nothing() {
+        let dir = temp("second-open");
+        let mut goals = ledger(&dir);
+        goals.open_goal("first").unwrap();
+        let error = goals.open_goal("second").unwrap_err();
+        assert!(matches!(error, GoalError::GoalActive));
+        assert_eq!(goals.records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn report_and_terminal_without_active_goal_fail() {
+        let dir = temp("no-active");
+        let mut goals = ledger(&dir);
+        assert!(matches!(
+            goals.report(10, "a", "b", None).unwrap_err(),
+            GoalError::NoActiveGoal
+        ));
+        assert!(matches!(
+            goals.complete().unwrap_err(),
+            GoalError::NoActiveGoal
+        ));
+        assert!(matches!(
+            goals.block("stuck").unwrap_err(),
+            GoalError::NoActiveGoal
+        ));
+        assert!(goals.records().unwrap().is_empty());
+    }
+
+    #[test]
+    fn terminal_is_final_and_frees_the_session() {
+        let dir = temp("terminal");
+        let mut goals = ledger(&dir);
+        goals.open_goal("first").unwrap();
+        goals.block("needs input").unwrap();
+        assert!(goals.active().is_none());
+        assert!(matches!(
+            goals.report(10, "a", "b", None).unwrap_err(),
+            GoalError::NoActiveGoal
+        ));
+        let second = goals.open_goal("second").unwrap();
+        assert_eq!(second.as_str(), "goal-2");
+    }
+
+    #[test]
+    fn bounds_are_refused_before_journaling() {
+        let dir = temp("bounds");
+        let mut goals = ledger(&dir);
+        assert!(goals.open_goal("").is_err());
+        assert!(goals
+            .open_goal(&"o".repeat(MAX_OBJECTIVE_BYTES + 1))
+            .is_err());
+        assert!(goals.records().unwrap().is_empty());
+        goals.open_goal("bounded").unwrap();
+        assert!(goals.report(101, "a", "b", None).is_err());
+        assert!(goals
+            .report(10, &"c".repeat(MAX_PROGRESS_BYTES + 1), "b", None)
+            .is_err());
+        assert!(goals
+            .report(10, "a", &"n".repeat(MAX_PROGRESS_BYTES + 1), None)
+            .is_err());
+        assert!(goals.report(10, "a", "b", Some("bad name")).is_err());
+        assert!(goals.block("").is_err());
+        assert!(goals.block(&"r".repeat(MAX_REASON_BYTES + 1)).is_err());
+        assert_eq!(goals.records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reopen_recovers_active_goal_and_minted_counter() {
+        let dir = temp("reopen");
+        {
+            let mut goals = ledger(&dir);
+            goals.open_goal("resume me").unwrap();
+            goals.report(70, "half", "rest", None).unwrap();
+            goals.complete().unwrap();
+            goals.open_goal("second wind").unwrap();
+            goals.report(5, "starting", "more", None).unwrap();
+        }
+        let mut goals = ledger(&dir);
+        let active = goals.active().unwrap();
+        assert_eq!(active.goal.as_str(), "goal-2");
+        assert_eq!(active.objective, b"second wind");
+        assert_eq!(active.percent, 5);
+        let third = goals.complete().unwrap();
+        assert_eq!(third.as_str(), "goal-2");
+        let reopened = goals.open_goal("third").unwrap();
+        assert_eq!(reopened.as_str(), "goal-3");
+    }
+
+    #[test]
+    fn corrupt_body_fails_replay() {
+        let dir = temp("corrupt");
+        {
+            let mut goals = ledger(&dir);
+            goals.open_goal("doomed").unwrap();
+        }
+        let goals_dir = dir.join("goals");
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            &goals_dir,
+            SessionId::new("session-1").unwrap(),
+            WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let parent = writer.high_water();
+        let sequence = parent.unwrap().next().unwrap();
+        let mut payload = GOAL_SCHEMA.as_bytes().to_vec();
+        payload.extend_from_slice(b"\nv=1 kind=bogus");
+        let event = EventEnvelope {
+            session: SessionId::new("session-1").unwrap(),
+            branch: BranchId::new("main").unwrap(),
+            sequence,
+            parent,
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(PluginId::new(PLUGIN_ID).unwrap()),
+            schema: SchemaVersion::V0,
+            payload,
+        };
+        writer.append(encode_envelope(&event).as_bytes()).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        let error = GoalLedger::open(
+            &dir.join("goals"),
+            SessionId::new("session-1").unwrap(),
+            BranchId::new("main").unwrap(),
+            JournalConfig::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, GoalError::Corrupt(_)));
+    }
+
+    #[test]
+    fn foreign_plugin_records_are_ignored() {
+        let dir = temp("foreign");
+        {
+            let mut goals = ledger(&dir);
+            goals.open_goal("mine").unwrap();
+        }
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            &dir.join("goals"),
+            SessionId::new("session-1").unwrap(),
+            WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let parent = writer.high_water();
+        let sequence = parent.unwrap().next().unwrap();
+        let event = EventEnvelope {
+            session: SessionId::new("session-1").unwrap(),
+            branch: BranchId::new("main").unwrap(),
+            sequence,
+            parent,
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(PluginId::new("eve-elsewhere").unwrap()),
+            schema: SchemaVersion::V0,
+            payload: b"eve/elsewhere-v0\nv=1 kind=opened".to_vec(),
+        };
+        writer.append(encode_envelope(&event).as_bytes()).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        let mut goals = ledger(&dir);
+        assert_eq!(goals.records().unwrap().len(), 1);
+        assert_eq!(goals.active().unwrap().goal.as_str(), "goal-1");
+    }
+
+    #[test]
+    fn manifest_and_descriptors_cover_all_methods() {
+        let manifest = manifest();
+        assert_eq!(manifest.id.as_str(), PLUGIN_ID);
+        assert_eq!(manifest.contributions.len(), METHODS.len());
+        let descriptors = descriptors();
+        let names: Vec<&str> = descriptors
+            .iter()
+            .map(|descriptor| descriptor.name.as_str())
+            .collect();
+        assert_eq!(names, METHODS);
+    }
+}

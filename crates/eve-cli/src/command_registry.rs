@@ -94,6 +94,7 @@ pub enum CommandId {
     Loadout,
     Tools,
     Status,
+    Goal,
 }
 
 impl CommandId {
@@ -128,6 +129,7 @@ impl CommandId {
             Self::Loadout => "loadout",
             Self::Tools => "tools",
             Self::Status => "status",
+            Self::Goal => "goal",
         }
     }
 }
@@ -735,6 +737,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "show session status",
             "/status",
         ),
+        spec(
+            CommandId::Goal,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "track the session-owned goal",
+            "/goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]",
+        ),
     ]
 }
 
@@ -784,6 +794,11 @@ fn spec(
         CommandId::Undo => ("", CommandTrust::Builtin, true),
         CommandId::Loadout => ("[default|coding]", CommandTrust::Builtin, false),
         CommandId::Tools | CommandId::Status => ("", CommandTrust::Builtin, false),
+        CommandId::Goal => (
+            "[open|report|done|block|status]",
+            CommandTrust::Builtin,
+            false,
+        ),
     };
     CommandSpec {
         id,

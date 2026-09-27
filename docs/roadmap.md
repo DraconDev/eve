@@ -114,9 +114,12 @@ closing the chat gap.
   session-owned background task manager (see
   `docs/design/hooks-tasks-v0.md`); MCP client remains next (the
   `fixture-mcp` bones exist).
-- Session persistence + resume across restarts, goal ledger
-  import (what Pi's GLLA does for long runs — Eve's journal is the
-  natural substrate).
+- Session persistence + resume across restarts (EVE-67 transcript
+  rebuild on reopen), session-owned goal ledger with journal import
+  (R3 in `eve-goals`: open/report/complete/block over
+  `eve/goal-ledger-v0`, `/goal` in the CLI — what Pi's GLLA does for
+  long runs, on the journal substrate), and durable named checkpoints
+  (`<root>/checkpoints/`, so `/restore` survives restarts).
 
 ## Phase 4 — Ecosystem (EVE-71–EVE-76)
 
