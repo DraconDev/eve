@@ -42,6 +42,35 @@ existing session seams.
    commands onto each behind its own lock. Sessions never share
    journal state; a poisoned lock reports `session-lock-failed`
    for that session only.
+2a. **Busy is an answer, not a wait.** A submit holds its
+   session's lock for the whole turn, so every route that needs
+   that session used to block for the turn's length — and on the
+   single transport thread that took the workbench with it, so a
+   cancel or a poll could not even be accepted. Read routes
+   (`/api/v1/sessions`, `/api/v1/session`, `/api/v1/events`,
+   `/api/v1/diff`, `/api/v1/checkpoints`, `/api/v1/commands`,
+   `/api/v1/usage`) and `/api/v1/cancel` take the lock with
+   `try_lock` and answer `503 {"error":"session-busy",...}` when
+   another owner is running the session. 503 rather than 409: the
+   same request succeeds once the turn settles, so it is a
+   transient server condition, not a conflicting request. The
+   session list answers busy as a whole rather than reporting a
+   session whose phase it could not read, and an unknown session
+   is still `not-found` — busy never swallows a client mistake.
+   The transport stays single-threaded: this changes what a route
+   answers, not how many run. A busy answer is reachable only when
+   something in this process already owns the session, which the
+   serial transport prevents between its own requests; it is the
+   policy for the concurrent transport and the in-process callers,
+   pinned by test rather than left to chance.
+2b. **Writes still queue.** `/api/v1/prompt` and
+   `/api/v1/approval` keep the blocking lock: they *are* the turn,
+   so a prompt behind a running turn is the documented behaviour
+   (one turn at a time) and refusing it as busy would discard the
+   operator's input. Cancel is the one write on the fast path,
+   because blocking would only ever wait for the turn it was
+   meant to stop; a busy answer says honestly that nothing was
+   cancelled.
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:
@@ -68,6 +97,10 @@ existing session seams.
    cancel keep their routes and receipts byte-for-byte.
    Checkpoint create/restore already work by submitting slash
    lines through `/api/v1/prompt`; no new write routes in v0.
+   The one change is which answer a busy session gets, per 2a:
+   cancel can now answer `session-busy` instead of its receipt,
+   and the page reports that in words rather than printing the
+   error body where the transcript belongs.
 5. **Index page.** The served page stays a tiny debug
    projection: it populates the session field from
    `/api/v1/sessions` and links the four new views as plain
@@ -105,6 +138,10 @@ Unknown session on any route: `404
 {"error":"not-found","message":"unknown session"}` through the
 shared `ServiceError` mapping, exactly like the existing routes.
 
+A route that needs a session another owner is running: `503
+Service Unavailable {"error":"session-busy","message":"session
+chat is running a turn"}`.
+
 ## Tests (no browser, no network beyond loopback)
 
 - Sessions-dir discovery: mixed children (two valid sessions,
@@ -128,6 +165,16 @@ shared `ServiceError` mapping, exactly like the existing routes.
   refused (socket-level, same harness as the other routes).
 - Index page fetches the session list (string-contains the new
   fetch paths).
+- Busy policy: while a turn owns a session, every read route and
+  cancel answer `session-busy` inside a budget instead of
+  waiting, the same routes serve again once the turn ends, an
+  unknown session is still `not-found`, and the wire carries
+  `503 Service Unavailable` with its own reason phrase (adapter
+  test plus a socket-level test over a busy service). The write
+  half is stated in contract 2b rather than timed in a test: a
+  blocking acquire cannot be observed in-process, because
+  `ChatSession` is not `Send`, so no test thread can hold the
+  session it waits on.
 
 ## Rollout
 

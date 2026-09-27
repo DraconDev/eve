@@ -126,6 +126,40 @@ impl CliWebService {
             .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))
     }
 
+    /// The read and cancel fast path: never wait behind a turn.
+    ///
+    /// A submit runs its whole turn while holding this session's lock, so
+    /// every route that needs the same session used to block for the length
+    /// of that turn and, on the single transport thread, take the whole
+    /// workbench with it. `try_lock` turns that wait into a named answer:
+    /// `session-busy` maps to 503, so the client is told to retry instead
+    /// of hanging on a response the daemon is in no hurry to produce.
+    ///
+    /// Unknown sessions still answer `not-found` (the busy case is only
+    /// about a known session another owner is running), and a poisoned lock
+    /// is still `session-lock-failed`, because a retry can never fix that
+    /// one.
+    fn try_lock(
+        &self,
+        session: &str,
+    ) -> Result<std::sync::MutexGuard<'_, ChatSession>, ServiceError> {
+        let slot = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| ServiceError::new("not-found", "unknown session"))?;
+        match slot.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::WouldBlock) => Err(ServiceError::new(
+                "session-busy",
+                format!("session {session} is running a turn"),
+            )),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(ServiceError::new(
+                "session-lock-failed",
+                "web session lock poisoned",
+            )),
+        }
+    }
+
     fn state_locked(id: &str, session: &ChatSession) -> SessionState {
         let lines = session.view.lines();
         // The view grows forever (every streamed token appends), so each
@@ -208,12 +242,14 @@ impl CliWebService {
 }
 
 impl SessionService for CliWebService {
+    /// The list is a projection of every session, and a session's phase can
+    /// only be read while owning it, so one busy session answers the whole
+    /// list `session-busy` rather than reporting a session with a phase it
+    /// could not read (or hiding it). The page retries.
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
         let mut out = Vec::with_capacity(self.sessions.len());
-        for (id, slot) in &self.sessions {
-            let session = slot.lock().map_err(|_| {
-                ServiceError::new("session-lock-failed", "web session lock poisoned")
-            })?;
+        for id in self.sessions.keys() {
+            let session = self.try_lock(id)?;
             let summary = Self::summary_locked(id, &session);
             out.push(summary);
         }
@@ -221,7 +257,11 @@ impl SessionService for CliWebService {
     }
 
     fn replay(&self, session_id: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError> {
-        let state = self.lock(session_id)?;
+        // The live root is a session fact (restore recovery can move it), so
+        // this route needs the session even though the events it replays
+        // come from the journal. A turn in flight therefore answers busy
+        // rather than replaying a page against a root that may be moving.
+        let state = self.try_lock(session_id)?;
         let (reader, _) = eve_frontend::Session::handshake(
             &state.root().join("segments"),
             eve_core::SessionId::new("chat")
@@ -267,10 +307,15 @@ impl SessionService for CliWebService {
     }
 
     fn state(&self, session: &str) -> Result<SessionState, ServiceError> {
-        let locked = self.lock(session)?;
+        let locked = self.try_lock(session)?;
         Ok(Self::state_locked(session, &locked))
     }
 
+    /// Writes keep the blocking lock: a prompt and an approval answer are
+    /// the turn itself, so queueing behind the running turn is the contract
+    /// (the page shows one turn at a time), and dropping them as "busy"
+    /// would throw away the operator's input instead of delaying it. Only
+    /// the routes that merely observe a session answer busy.
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
         let mut locked = self.lock(session)?;
         locked
@@ -279,6 +324,9 @@ impl SessionService for CliWebService {
         Ok(Self::receipt(&locked, "queued"))
     }
 
+    /// An approval answer queues like a prompt: a turn that is waiting on
+    /// the operator has already released the lock, so the blocking acquire
+    /// is the same deliberate policy as [`Self::submit`].
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError> {
         let mut locked = self.lock(session)?;
         let accepted = matches!(decision, "allow" | "deny" | "cancel");
@@ -292,14 +340,19 @@ impl SessionService for CliWebService {
         Ok(Self::receipt(&locked, "answered"))
     }
 
+    /// Cancel answers busy rather than waiting, and the answer is honest
+    /// about what it means: a cancel that lost the lock race did not cancel
+    /// anything, and the page says so. Blocking here would buy nothing
+    /// anyway — the turn it waits for is the turn it would have cancelled,
+    /// and by the time the lock frees there is no round left to stop.
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError> {
-        let mut locked = self.lock(session)?;
+        let mut locked = self.try_lock(session)?;
         locked.agent_loop_cancel();
         Ok(Self::receipt(&locked, "cancelled"))
     }
 
     fn diff(&self, session: &str) -> Result<DiffReport, ServiceError> {
-        let locked = self.lock(session)?;
+        let locked = self.try_lock(session)?;
         let report = locked
             .diff_report()
             .map_err(|detail| ServiceError::new("history-unavailable", detail))?;
@@ -327,14 +380,14 @@ impl SessionService for CliWebService {
     }
 
     fn checkpoints(&self, session: &str) -> Result<CheckpointList, ServiceError> {
-        let locked = self.lock(session)?;
+        let locked = self.try_lock(session)?;
         Ok(CheckpointList {
             checkpoints: locked.checkpoint_names(),
         })
     }
 
     fn commands(&self, session: &str) -> Result<CommandList, ServiceError> {
-        let locked = self.lock(session)?;
+        let locked = self.try_lock(session)?;
         Ok(CommandList {
             commands: locked
                 .session_command_specs()
@@ -353,7 +406,7 @@ impl SessionService for CliWebService {
     }
 
     fn usage(&self, session: &str) -> Result<UsageSummary, ServiceError> {
-        let locked = self.lock(session)?;
+        let locked = self.try_lock(session)?;
         let ledger = summarize_usage(locked.root())
             .map_err(|detail| ServiceError::new("history-unavailable", detail))?;
         Ok(UsageSummary {
@@ -587,6 +640,82 @@ mod tests {
         assert!(
             page.events.is_empty(),
             "replaying from the terminal sequence yields nothing"
+        );
+    }
+
+    /// One read route against a session a turn owns: it must answer
+    /// `session-busy` now, not whenever the turn happens to end.
+    fn probe_busy<T>(label: &str, result: Result<T, ServiceError>) {
+        let started = std::time::Instant::now();
+        match result {
+            Ok(_) => panic!("{label} served a session a turn owns"),
+            Err(error) => {
+                assert_eq!(error.code, "session-busy", "{label}: {error:?}");
+                assert!(
+                    error.message.contains("running a turn"),
+                    "{label}: {error:?}"
+                );
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(1),
+                    "{label} waited for the turn instead of answering busy"
+                );
+            }
+        }
+    }
+
+    /// A submit owns its session's lock for the whole turn, so every read
+    /// route and cancel used to block for the length of that turn — and on
+    /// the single transport thread that took the whole workbench with it.
+    /// They answer `session-busy` (503 on the wire) instead, and they answer
+    /// it now: each call runs while this thread holds the session lock and is
+    /// timed, so a route that went back to a blocking acquire cannot pass.
+    /// (A regression would block here rather than fail; the test gate's own
+    /// deadline is what turns that into a red gate, and `try_lock` is the
+    /// only thing standing between the two.)
+    #[test]
+    fn read_and_cancel_routes_answer_busy_instead_of_waiting() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("web service opens");
+        let turn = service
+            .sessions
+            .get("chat")
+            .expect("root session")
+            .lock()
+            .expect("a running turn owns the session");
+
+        probe_busy("sessions", service.list_sessions());
+        probe_busy("state", service.state("chat"));
+        probe_busy("events", service.replay("chat", None));
+        probe_busy("diff", service.diff("chat"));
+        probe_busy("checkpoints", service.checkpoints("chat"));
+        probe_busy("commands", service.commands("chat"));
+        probe_busy("usage", service.usage("chat"));
+        probe_busy("cancel", service.cancel("chat"));
+
+        // An unknown session is still `not-found` on the same fast path:
+        // busy must not swallow a client mistake.
+        assert_eq!(
+            service
+                .state("nope")
+                .expect_err("unknown session errors")
+                .code,
+            "not-found"
+        );
+
+        // The turn ends, and the very same routes serve again.
+        drop(turn);
+        assert!(
+            service.state("chat").is_ok(),
+            "a settled session serves the read routes again"
+        );
+        assert!(
+            service.cancel("chat").is_ok(),
+            "a settled session answers cancel: {:?}",
+            service.cancel("chat").err()
+        );
+        assert!(
+            service.list_sessions().is_ok(),
+            "a settled session list serves again"
         );
     }
 

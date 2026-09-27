@@ -543,6 +543,12 @@ fn error_response(error: ServiceError) -> Response {
         "not-found" => 404,
         "invalid-request" => 400,
         "conflict" => 409,
+        // A route that needs a session another owner is already running
+        // is a transient server condition, not a conflicting request: the
+        // same request succeeds once the turn settles, and 409 would invite
+        // the client to treat it as permanent. 503 with a named code keeps
+        // "busy" answerable rather than turning it into a wait.
+        "session-busy" => 503,
         // A failed prompt submit reaches here after the session
         // attempted it (journal, provider, or turn failure), so it
         // is a server-side failure, not a malformed request. Finer
@@ -560,15 +566,25 @@ fn error_response(error: ServiceError) -> Response {
     )
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
-    let reason = match response.status {
+/// Reason phrase for a status line. A 503 that announced
+/// "Internal Server Error" would tell the operator the workbench is
+/// broken when it is answering "busy", so every status the routes
+/// emit is named here.
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
-    };
+    }
+}
+
+fn write_response(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
+    let reason = reason_phrase(response.status);
     write!(stream, "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}", response.status, response.content_type, response.body.len(), response.body)
 }
 
@@ -772,11 +788,13 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <pre id="events"></pre>
 <script>
 async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
-async function loadSessions(){const r=await req('/api/v1/sessions'); try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
-async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); document.getElementById('state').textContent=r.body; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
-async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); document.getElementById('events').textContent=r.body;}
-async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; await req('/api/v1/prompt',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)}); document.getElementById('prompt').value=''; loadState();}
-async function cancel(){const s=document.getElementById('session').value; await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); loadState();}
+function isBusy(r){ return r.status===503 && r.body.indexOf('"error":"session-busy"')>=0; }
+function show(el, r){ const out=document.getElementById(el); out.textContent = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; }
+async function loadSessions(){const r=await req('/api/v1/sessions'); if(isBusy(r)) return; try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
+async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); show('state', r); if(isBusy(r)) return; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
+async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); show('events', r);}
+async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; const r=await req('/api/v1/prompt',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)}); if(isBusy(r)){show('state', r); return;} document.getElementById('prompt').value=''; loadState();}
+async function cancel(){const s=document.getElementById('session').value; const r=await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); if(isBusy(r)){show('state', r); return;} loadState();}
 loadSessions().then(loadState);
 </script>
 "#;
@@ -970,6 +988,93 @@ mod tests {
                 "page links {view}"
             );
         }
+    }
+
+    /// A busy session reaches the page as a 503 with a named code, and
+    /// the page reports that in words instead of printing the error body
+    /// where the transcript belongs. A client that dumped
+    /// `{"error":"session-busy",...}` into the state pane would look like
+    /// a corrupt session rather than a turn that is still running.
+    #[test]
+    fn a_busy_route_answers_503_and_the_page_reports_it() {
+        let response = error_response(ServiceError::new(
+            "session-busy",
+            "session chat is running a turn",
+        ));
+        assert_eq!(response.status, 503, "busy is retryable, not a conflict");
+        assert!(
+            response.body.contains("\"error\":\"session-busy\""),
+            "the code is on the wire: {}",
+            response.body
+        );
+        assert_eq!(
+            reason_phrase(503),
+            "Service Unavailable",
+            "a 503 must not announce itself as a server fault"
+        );
+        assert!(
+            INDEX_HTML.contains("\"error\":\"session-busy\""),
+            "the page recognises the busy code"
+        );
+        assert!(
+            INDEX_HTML.contains("session busy"),
+            "the page says busy in words instead of printing the error"
+        );
+    }
+
+    /// A service that answers busy is served as a real 503 over the
+    /// socket, reason phrase included, so a client can tell "busy" from
+    /// "the daemon is broken".
+    #[test]
+    fn a_busy_service_answers_503_over_the_socket() {
+        struct Busy;
+        impl SessionService for Busy {
+            fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn replay(&self, _: &str, _: Option<u64>) -> Result<ReplayPage, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn state(&self, _: &str) -> Result<SessionState, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn submit(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn checkpoints(&self, _: &str) -> Result<CheckpointList, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+            fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
+                Err(ServiceError::new("session-busy", "a turn owns it"))
+            }
+        }
+        let workbench = Workbench::new(Busy);
+        let (port, listener) = workbench.bind(0).expect("loopback binds");
+        std::thread::spawn(move || workbench.serve(listener));
+        let raw = round_trip(
+            port,
+            "GET /api/v1/session?session=chat HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(
+            raw.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "busy names itself in the status line: {raw:?}"
+        );
+        assert!(
+            raw.contains("\"error\":\"session-busy\""),
+            "the body carries the code: {raw:?}"
+        );
     }
 
     /// Every `?session=` route needs its session: a missing
