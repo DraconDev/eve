@@ -3112,13 +3112,12 @@ impl ChatSession {
     /// Seeds the follow-up chain after submit's initial turn
     /// yielded tool plans: the user context plus the assistant
     /// turn (text plus the wire calls it made) become the history
-    /// prefix, and round-0 billing starts the accumulation. Usage
-    /// journaling defers to chain end so one submitted line bills
-    /// exactly once. A nested submit during a paused chain never
-    /// re-seeds (its plans join the queue; history stays whole).
-    /// Reports whether the chain seeded: a nested submit during
-    /// a paused chain never re-seeds, so its usage journals
-    /// immediately instead of joining another line's record.
+    /// prefix. Billing is not the chain's job — round 0 already
+    /// journaled its own `CallUsage` with its own text, and every
+    /// follow-up round does the same, so a line's usage is the sum
+    /// of its rounds. A nested submit during a paused chain never
+    /// re-seeds (its plans join the queue; history stays whole) and
+    /// bills as its own turn. Reports whether the chain seeded.
     fn seed_followup(
         &mut self,
         provider: &str,
@@ -3243,11 +3242,12 @@ impl ChatSession {
     /// Runs due follow-up rounds. The chain advances only when
     /// every plan settled (empty queue, no pending approval); a
     /// pending approval pauses the chain until answered. Each
-    /// round journals its text turn through the loop before new
-    /// plans dispatch, and usage accumulates into the one record
-    /// [`Self::end_chain`] journals. A round that emits no tool
+    /// round journals its own text turn and its own usage through
+    /// the loop before new plans dispatch, so an interrupted chain
+    /// keeps the tokens it already spent. A round that emits no tool
     /// calls ends the chain; a chain still emitting past
     /// [`MAX_FOLLOWUP_ROUNDS`] ends with a visible error.
+    /// [`Self::end_chain`] only drops the chain now — it bills nothing.
     fn maybe_follow_up(&mut self, draw: &mut dyn FnMut(&ChatView)) {
         loop {
             let Some(chain) = self.followup.as_ref() else {
