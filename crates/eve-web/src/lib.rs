@@ -288,15 +288,21 @@ fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> i
     write_response(&mut stream, &response)
 }
 
-/// Reads one CRLF- (or LF-) terminated line, refusing as soon as the
-/// cap is passed. `BufRead::read_line` grows the `String` until it
-/// finds a newline or EOF, so a cap checked afterwards only rejects
-/// memory the peer already made this process allocate; `read_until`
-/// into a `Vec` plus an explicit bound refuses the same peer without
-/// growing with it.
+/// Reads one CRLF- (or LF-) terminated line, never buffering more than
+/// `cap + 1` bytes.
+///
+/// Both obvious shapes are post-hoc: `BufRead::read_line` grows a `String`
+/// to the newline or EOF, and `read_until` into a `Vec` does the same, so
+/// checking `len() > cap` afterwards only rejects memory the peer already
+/// made this process allocate. The bound has to live in the reader, so the
+/// line is read through `Read::take(cap + 1)`: the `Take` adapter stops
+/// handing out bytes at the limit, `read_until` returns at that point even
+/// though the stream has more, and the length check then fails on a buffer
+/// that never grew past the cap. Nothing after the refused line is read, and
+/// the caller answers 400 and closes, so the unread remainder never matters.
 fn read_capped_line(reader: &mut impl BufRead, cap: usize, label: &str) -> Result<String, String> {
     let mut raw: Vec<u8> = Vec::new();
-    let read = reader
+    let read = Read::take(reader, cap as u64 + 1)
         .read_until(b'\n', &mut raw)
         .map_err(|error| error.to_string())?;
     if read == 0 {
@@ -1106,6 +1112,86 @@ mod tests {
     /// rejecting what was already allocated. A header block that never
     /// terminates, a repeated `Content-Length`, and a non-numeric cursor
     /// must all fail closed instead of being absorbed.
+    /// A reader that hands out `total` bytes of `b'a'` with no newline and
+    /// counts what it produced, so a test can measure how much of a
+    /// never-terminating line this process was actually made to buffer.
+    struct Unterminated {
+        left: usize,
+        served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::io::Read for Unterminated {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Ok(0);
+            }
+            let count = buf.len().min(self.left);
+            for slot in buf.iter_mut().take(count) {
+                *slot = b'a';
+            }
+            self.left -= count;
+            self.served
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+            Ok(count)
+        }
+    }
+
+    /// Reads a never-terminated line of `total` bytes through
+    /// `read_capped_line` and reports how many bytes the source produced.
+    fn probe_unterminated(total: usize, cap: usize) -> (usize, Result<String, String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let served = Arc::new(AtomicUsize::new(0));
+        let mut source = Unterminated {
+            left: total,
+            served: Arc::clone(&served),
+        };
+        let mut reader = std::io::BufReader::new(&mut source as &mut dyn std::io::Read);
+        let result = read_capped_line(&mut reader, cap, "request line");
+        (served.load(Ordering::SeqCst), result)
+    }
+
+    /// The cap must bound the read, not the reply to it. Both `read_line`
+    /// and a bare `read_until` grow to the newline or EOF first, so this
+    /// test measures the property the finding was about: how much of a
+    /// never-terminating line this process is made to buffer must not
+    /// depend on how long that line is. A peer sending 1 MiB and a peer
+    /// sending 16 MiB must cost the same, and both must stay within the cap
+    /// plus the reader's own refill buffer.
+    #[test]
+    fn an_unterminated_line_never_grows_past_the_cap() {
+        let refill = 8 * 1024; // BufReader's default capacity
+        let (small, result) = probe_unterminated(1024 * 1024, MAX_REQUEST_BYTES);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("too large")),
+            "an unterminated line is refused: {result:?}"
+        );
+        let (large, _) = probe_unterminated(16 * 1024 * 1024, MAX_REQUEST_BYTES);
+        assert_eq!(
+            small, large,
+            "a 16x longer line must not cost 16x the buffering"
+        );
+        assert!(
+            small <= MAX_REQUEST_BYTES + 1 + refill,
+            "bounded by the cap plus one refill, got {small}"
+        );
+
+        // The same bound holds for a header line, whose cap is smaller.
+        let (served, result) = probe_unterminated(1024 * 1024, 8192);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("too large")),
+            "an unterminated header is refused: {result:?}"
+        );
+        assert!(
+            served <= 8192 + 1 + refill,
+            "the header cap bounds the header read too, got {served}"
+        );
+    }
+
     #[test]
     fn request_shapes_fail_closed_instead_of_being_absorbed() {
         let port = serve_fake();
