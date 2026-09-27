@@ -1521,7 +1521,17 @@ fn run_eval(dir: &Path) {
             eprintln!("eval fixtures unreadable: {error}");
             std::process::exit(1);
         })
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .map(|entry| {
+            // An entry that cannot be read is a corpus the gate did not
+            // run, not a fixture that does not exist: dropping it silently
+            // printed a smaller fixture count and exited 0. The crate-level
+            // corpus test fails closed on the same read.
+            entry.unwrap_or_else(|error| {
+                eprintln!("eval corpus entry unreadable: {error}");
+                std::process::exit(1);
+            })
+        })
+        .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "eval"))
         .collect();
     paths.sort();

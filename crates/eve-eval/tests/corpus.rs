@@ -46,13 +46,62 @@ fn committed_corpus_replays_green() {
     for path in &paths {
         fixtures.push(Fixture::load(path).expect("corpus fixture parses"));
     }
-    // Non-vacuous: the corpus pins admission, denial, and multi-call order.
+    // Non-vacuous, per category rather than in aggregate: an admit count is
+    // a floor over the whole corpus, so deleting the only denial fixture
+    // left the gate green while it stopped pinning the gate-denial path
+    // (that fixture contributes zero admits, because denials journal
+    // nothing and are pinned by `Counts.denied` alone).
     let admits: usize = fixtures
         .iter()
         .flat_map(|fixture| fixture.expect.iter())
         .filter(|event| matches!(event, eve_eval::ExpectEvent::Admit(_)))
         .count();
     assert!(admits >= 4, "corpus must pin admissions, got {admits}");
+    let denials: usize = fixtures
+        .iter()
+        .flat_map(|fixture| fixture.expect.iter())
+        .filter(
+            |event| matches!(event, eve_eval::ExpectEvent::Counts { denied, .. } if *denied > 0),
+        )
+        .count();
+    assert!(
+        denials >= 1,
+        "the corpus must pin a gate denial, got {denials}"
+    );
+    let multi_call = fixtures.iter().any(|fixture| {
+        fixture
+            .expect
+            .iter()
+            .filter(|event| matches!(event, eve_eval::ExpectEvent::Admit(_)))
+            .count()
+            >= 2
+    });
+    assert!(multi_call, "the corpus must pin a multi-call turn");
+    // The exact corpus is a fixture set, not a growing pile: a name that
+    // is not committed cannot be replayed by anyone else.
+    assert_eq!(
+        paths.len(),
+        4,
+        "the committed corpus is exactly four fixtures: {paths:?}"
+    );
+    for path in &paths {
+        let name = path
+            .file_name()
+            .expect("fixture name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            std::process::Command::new("git")
+                .args(["ls-files", "--error-unmatch"])
+                .arg(path)
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false),
+            true,
+            "{name} must be tracked by git"
+        );
+    }
     let report = run_suite(&scratch("corpus"), &fixtures).expect("suite runs");
     assert_eq!(report.results.len(), fixtures.len());
     for (name, verdict) in &report.results {

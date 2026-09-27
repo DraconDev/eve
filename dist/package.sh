@@ -40,7 +40,11 @@ echo "package.sh: building eve-plugin-wasm (for the guest component)"
 rm -rf -- "$ROOT/target/$BINDIR/build"/eve-plugin-wasm-*
 cargo build --locked --offline -p eve-plugin-wasm ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
 WASM_LIST="$(find "$ROOT/target/$BINDIR/build" -name eve-guest-fixture.wasm | LC_ALL=C sort)"
-WASM_COUNT="$(printf '%s\n' "$WASM_LIST" | grep -c .)"
+# `grep -c` exits 1 when it counts nothing, which under `set -e` would kill
+# the script on the assignment before the diagnostic below could run: a
+# missing guest artifact was indistinguishable from the intended ambiguity
+# refusal. The `|| true` keeps the count; the equality check below refuses.
+WASM_COUNT="$(printf '%s\n' "$WASM_LIST" | grep -c . || true)"
 [[ "$WASM_COUNT" -eq 1 ]] || { echo "package.sh: expected exactly one current eve-guest-fixture.wasm, found $WASM_COUNT" >&2; exit 1; }
 WASM="$WASM_LIST"
 

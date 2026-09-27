@@ -5,6 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
+/// The `[package] license` value of one manifest.
+fn package_value(manifest: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).expect("member manifest readable");
+    section_value(&text, "[package]", key)
+}
+
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -34,9 +40,51 @@ fn section_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
-fn package_value(manifest: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(manifest).expect("member manifest readable");
-    section_value(&text, "[package]", key)
+/// A path list from the `[workspace]` table (`members` or `exclude`),
+/// read from the root manifest. The gate used to walk `crates/*` off the
+/// filesystem, so a crate added anywhere else — a new `members` path, a
+/// nested workspace — was never license-checked while the gate still
+/// reported coverage.
+fn workspace_paths(text: &str, key: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut collecting = false;
+    let mut pending = String::new();
+    let flush = |pending: &str, paths: &mut Vec<String>| {
+        let body = pending.split_once('[').map(|(_, rest)| rest).unwrap_or("");
+        let body = body.split(']').next().unwrap_or("");
+        for entry in body.split(',') {
+            let entry = entry.trim().trim_matches('"');
+            if !entry.is_empty() {
+                paths.push(entry.to_string());
+            }
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if collecting {
+            pending.push_str(line);
+            if line.contains(']') {
+                flush(&pending, &mut paths);
+                collecting = false;
+                pending.clear();
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            // A new table or key ends the list being collected.
+            continue;
+        }
+        if line.starts_with(key) {
+            pending.clear();
+            pending.push_str(line);
+            if line.contains(']') {
+                flush(&pending, &mut paths);
+            } else {
+                collecting = true;
+            }
+        }
+    }
+    paths
 }
 
 #[test]
@@ -54,17 +102,24 @@ fn every_crate_declares_the_workspace_license() {
         license, "\"AGPL-3.0-only\"",
         "workspace license is AGPL-3.0-only"
     );
+    // Members and excluded nested workspaces are both in this repository
+    // and both ship; coverage is the union, cross-checked against disk.
+    let mut declared: Vec<String> = workspace_paths(&root_manifest, "members");
+    declared.extend(workspace_paths(&root_manifest, "exclude"));
+    declared.sort();
+    declared.dedup();
     let mut checked = 0;
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(root.join("crates"))
-        .expect("crates dir readable")
-        .map(|entry| entry.expect("crate entry").path())
+    let mut entries: Vec<PathBuf> = declared
+        .iter()
+        .map(|member| root.join(member).join("Cargo.toml"))
         .collect();
     entries.sort();
-    for dir in entries {
-        let manifest = dir.join("Cargo.toml");
-        if !manifest.is_file() {
-            continue;
-        }
+    for manifest in entries {
+        assert!(
+            manifest.is_file(),
+            "workspace member {} has no manifest",
+            manifest.display()
+        );
         let text = std::fs::read_to_string(&manifest).expect("member manifest readable");
         if text.lines().any(|line| line.trim() == "[workspace]") {
             // Nested workspaces (wasm guest fixture) declare their own
@@ -88,8 +143,52 @@ fn every_crate_declares_the_workspace_license() {
         );
         checked += 1;
     }
+    // Coverage must be cross-checked, or deriving it from the manifest
+    // would be vacuous: a crate directory that was never declared would
+    // simply be invisible to the gate.
+    let mut on_disk: Vec<String> = std::fs::read_dir(root.join("crates"))
+        .expect("crates dir readable")
+        .map(|entry| entry.expect("crate entry").path())
+        .filter(|path| path.join("Cargo.toml").is_file())
+        .map(|path| {
+            path.file_name()
+                .map(|name| format!("crates/{}", name.to_string_lossy()))
+                .expect("crate dir name")
+        })
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        declared, on_disk,
+        "every crate on disk is declared in the manifest and every declared path is a crate on disk"
+    );
+    assert_eq!(
+        checked,
+        declared.len(),
+        "the gate must check every declared member, saw {checked} of {}",
+        declared.len()
+    );
+}
+
+/// The LICENSE file is the license of record, so its identity is part
+/// of the contract, not just its existence: the gate used to assert
+/// only that the file was there, so replacing 662 lines of AGPLv3 with
+/// any other license kept it green.
+#[test]
+fn the_license_file_is_the_gnu_agpl_v3_text() {
+    let root = workspace_root();
+    let text = std::fs::read_to_string(root.join("LICENSE")).expect("LICENSE readable");
+    let head: String = text.lines().take(6).collect::<Vec<_>>().join("\n");
     assert!(
-        checked >= 30,
-        "gate must cover the workspace, saw {checked}"
+        head.contains("GNU AFFERO GENERAL PUBLIC LICENSE"),
+        "LICENSE names the Affero GPL: {head}"
+    );
+    assert!(
+        head.contains("Version 3"),
+        "LICENSE names version 3: {head}"
+    );
+    assert!(
+        text.lines().count() > 100,
+        "LICENSE carries the full text, not a stub: {} lines",
+        text.lines().count()
     );
 }
