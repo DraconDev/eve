@@ -832,21 +832,11 @@ pub(crate) struct FollowupChain {
     /// Assembled conversation: the user context, then per round
     /// the assistant turn plus one tool message per settled plan.
     history: Vec<eve_provider::ChatMessage>,
-    /// Billing counters summed across all rounds so far.
-    usage: eve_provider::Usage,
-    /// Attempts summed across all rounds so far.
-    attempts: u32,
-    /// Wall time summed across all rounds so far, in ms.
-    elapsed_ms: u64,
     /// Provider name behind the overlay lookup (one line never
     /// switches providers).
     provider: String,
     /// Model id as sent (one line never switches models).
     model: String,
-    /// Accumulated cost in micro-USD (`None` when unpriced).
-    cost_usd_micro: Option<u64>,
-    /// Pricing table version behind `cost_usd_micro`.
-    pricing_version: u32,
 }
 
 /// View-vs-journal divergence over assistant text, in order, as
@@ -2573,23 +2563,21 @@ impl ChatSession {
         } else {
             tool_calls
         };
-        // A live turn that yielded plans starts the follow-up
-        // chain; its usage journals once at chain end
-        // (accumulated), so lines without plans keep today's
-        // immediate shape.
+        // A live turn that yielded plans starts the follow-up chain.
+        // Usage is never deferred to the end of that chain: round 0 bills
+        // with its own text turn, exactly like a line that yielded no
+        // plans, so a crash between rounds cannot lose the tokens spent.
         let mut chain_started = false;
         if live_selected && !tool_calls.is_empty() {
-            let provider_name = self.live.as_ref().map(|live| live.name.clone());
-            if let (Some(name), Some(record)) = (provider_name, billed.as_ref()) {
-                chain_started = self.seed_followup(&name, &context, &reply, &tool_calls, record);
+            if let Some(provider) = self.live.as_ref() {
+                let (name, model) = (provider.name.clone(), provider.model.clone());
+                chain_started = self.seed_followup(&name, &context, &reply, &tool_calls, &model);
             }
         }
         // One journaled turn per submitted line.
         let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
         if let Some(record) = billed {
-            if !chain_started {
-                queued.push(ProviderEvent::Usage(record));
-            }
+            queued.push(ProviderEvent::Usage(record));
         }
         queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
         self.queue.borrow_mut().extend(queued);
@@ -3128,7 +3116,7 @@ impl ChatSession {
         context: &str,
         text: &str,
         plans: &[super::turn::ToolCallPlan],
-        billed: &CallUsage,
+        model: &str,
     ) -> bool {
         if self.followup.is_some() {
             return false;
@@ -3157,17 +3145,8 @@ impl ChatSession {
                     tool_calls: calls,
                 },
             ],
-            usage: eve_provider::Usage {
-                prompt_tokens: billed.prompt_tokens,
-                completion_tokens: billed.completion_tokens,
-                total_tokens: billed.total_tokens,
-            },
-            attempts: billed.attempts,
-            elapsed_ms: billed.latency_ms,
             provider: provider.to_string(),
-            model: billed.model.clone(),
-            cost_usd_micro: billed.cost_usd_micro,
-            pricing_version: billed.pricing_version,
+            model: model.to_string(),
         });
         true
     }
@@ -3225,43 +3204,13 @@ impl ChatSession {
         true
     }
 
-    /// Ends the follow-up chain, journaling the accumulated usage
-    /// as the line's one billing record. A failed usage turn stays
-    /// visibly failed; the chain clears either way so no later
-    /// keystroke can resume it.
+    /// Ends the follow-up chain. Billing is no longer deferred to
+    /// this point: every round journals its own `CallUsage` in the
+    /// same loop run as its text, so a crash, a `/cancel`, or a
+    /// `/restore` between rounds keeps the tokens already spent. All
+    /// that is left is to drop the chain so no later input resumes it.
     fn end_chain(&mut self) {
-        let Some(chain) = self.followup.take() else {
-            return;
-        };
-        let billed = CallUsage {
-            model: chain.model,
-            prompt_tokens: chain.usage.prompt_tokens,
-            completion_tokens: chain.usage.completion_tokens,
-            total_tokens: chain.usage.total_tokens,
-            cost_usd_micro: chain.cost_usd_micro,
-            latency_ms: chain.elapsed_ms,
-            attempts: chain.attempts,
-            pricing_version: chain.pricing_version,
-        };
-        self.queue.borrow_mut().extend(
-            [ProviderEvent::Usage(billed), ProviderEvent::TurnEnd]
-                .into_iter()
-                .chain([ProviderEvent::RunEnd]),
-        );
-        match self.agent_loop.run(now_ms()) {
-            Ok(report) if report.outcome == Some(RunOutcome::Completed) => {}
-            Ok(report) => {
-                self.queue.borrow_mut().clear();
-                self.view.show_error(&format!(
-                    "usage turn did not complete: {:?}; line billed in view only",
-                    report.outcome
-                ));
-            }
-            Err(error) => {
-                self.queue.borrow_mut().clear();
-                self.view.show_error(&format!("usage turn failed: {error}"));
-            }
-        }
+        self.followup = None;
     }
 
     /// Runs due follow-up rounds. The chain advances only when
@@ -3280,15 +3229,19 @@ impl ChatSession {
             if !self.pending_model_calls.is_empty() || self.pending_tool.is_some() {
                 return;
             }
-            if chain.rounds >= MAX_FOLLOWUP_ROUNDS {
+            // Take what the round needs, then release the borrow: the bound
+            // and detach paths end the chain, which needs the field itself.
+            let rounds = chain.rounds;
+            let history = chain.history.clone();
+            let model = chain.model.clone();
+            let provider = chain.provider.clone();
+            if rounds >= MAX_FOLLOWUP_ROUNDS {
                 self.view.show_error(&format!(
                     "follow-up bound reached ({MAX_FOLLOWUP_ROUNDS} rounds); partial history journaled"
                 ));
                 self.end_chain();
                 return;
             }
-            let history = chain.history.clone();
-            let model = chain.model.clone();
             if self.live.is_none() {
                 self.view
                     .show_error("follow-up ended: provider detached mid-chain");
@@ -3326,35 +3279,29 @@ impl ChatSession {
                 }
             };
             self.update_status("provider", "received");
-            // Accumulate before journaling: a failed text turn
-            // still consumed its attempts, and the usage record
-            // must bill them.
-            {
-                let chain = self.followup.as_mut().expect("chain checked");
+            // Count the round before its usage: the bound is checked at the
+            // top of the next iteration, and this round's tokens are billed
+            // whatever happens next.
+            if let Some(chain) = self.followup.as_mut() {
                 chain.rounds += 1;
-                chain.usage.prompt_tokens = chain
-                    .usage
-                    .prompt_tokens
-                    .saturating_add(outcome.usage.prompt_tokens);
-                chain.usage.completion_tokens = chain
-                    .usage
-                    .completion_tokens
-                    .saturating_add(outcome.usage.completion_tokens);
-                chain.usage.total_tokens = chain
-                    .usage
-                    .total_tokens
-                    .saturating_add(outcome.usage.total_tokens);
-                chain.attempts = chain.attempts.saturating_add(outcome.attempts);
-                chain.elapsed_ms = chain.elapsed_ms.saturating_add(outcome.elapsed_ms);
-                let (round_cost, _) = round_cost_micro(&chain.provider, &model, &outcome.usage);
-                chain.cost_usd_micro = match (chain.cost_usd_micro, round_cost) {
-                    (Some(total), Some(round)) => Some(total.saturating_add(round)),
-                    _ => None,
-                };
             }
+            // Journal this round's own usage with its text, then the text
+            // turn, so the tokens are durable before any plan dispatches.
+            let (round_cost, pricing_version) = round_cost_micro(&provider, &model, &outcome.usage);
+            let round_usage = CallUsage {
+                model: model.clone(),
+                prompt_tokens: outcome.usage.prompt_tokens,
+                completion_tokens: outcome.usage.completion_tokens,
+                total_tokens: outcome.usage.total_tokens,
+                cost_usd_micro: round_cost,
+                latency_ms: outcome.elapsed_ms,
+                attempts: outcome.attempts,
+                pricing_version,
+            };
             self.queue.borrow_mut().extend(
                 [ProviderEvent::TextChunk(outcome.text.as_bytes().to_vec())]
                     .into_iter()
+                    .chain([ProviderEvent::Usage(round_usage)])
                     .chain([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]),
             );
             match self.agent_loop.run(now_ms()) {
@@ -4085,6 +4032,16 @@ impl ChatSession {
         self.pending_tool = None;
         self.view.clear_permission();
         self.shell_output.borrow_mut().clear();
+        // The restore rewound the journal the chain was built on, so the
+        // chain and every un-dispatched plan describe a conversation that no
+        // longer exists. Drop both: leaving them queued made the next
+        // dispatch execute a pre-restore plan against the restored journal and
+        // push its result into a chain whose history is gone, while
+        // `maybe_follow_up` stayed parked behind the stale queue forever.
+        // Each round already journaled its own usage, so nothing unbilled is
+        // discarded here.
+        self.pending_model_calls.clear();
+        self.end_chain();
         self.cmd_resume();
         let bytes: usize = snapshot.iter().map(|(_, bytes)| bytes.len()).sum();
         self.view.push_system(&format!(
@@ -4124,6 +4081,12 @@ impl ChatSession {
     /// so a resumed view converges with what the journal proves.
     fn cmd_resume(&mut self) {
         self.view.clear_transcript();
+        // A replay rebuilds the view from the journal, so any in-memory chain
+        // assembled against the old view is stale: drop it and its queue
+        // rather than let a follow-up round answer a conversation the replay
+        // no longer shows.
+        self.pending_model_calls.clear();
+        self.end_chain();
         let root = self.root.clone();
         match rebuild_view_from_journal(&mut self.view, &root) {
             Ok(stats) => {
@@ -7907,6 +7870,37 @@ mod tests {
         out
     }
 
+    /// One turn: text, a usage frame, then a complete tool call, so a
+    /// test can bill tokens on a round that does not finish the line.
+    fn sse_tool_turn_with_usage(
+        text: &str,
+        id: &str,
+        name: &str,
+        args: &str,
+        prompt: u64,
+        completion: u64,
+    ) -> String {
+        let mut out = sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}",
+            eve_provider::esc(text)
+        ));
+        out.push_str(&sse_json(&format!(
+            "{{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{}}}}}",
+            prompt + completion
+        )));
+        out.push_str(&sse_json(&format!(
+            "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":{},\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}",
+            eve_provider::esc(id),
+            eve_provider::esc(name),
+            eve_provider::esc(args)
+        )));
+        out.push_str(&sse_json(
+            "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        ));
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
     /// Pins the project dir to an empty scratch so context is
     /// exactly the typed line (no ambient docs leak in).
     fn bare_project(session: &mut ChatSession) -> PathBuf {
@@ -8005,8 +7999,8 @@ mod tests {
         );
         assert_eq!(
             journaled_usage_count(&dir),
-            1,
-            "one submitted line bills exactly once"
+            2,
+            "one usage record per round (the line and its follow-up)"
         );
     }
 
@@ -8154,8 +8148,8 @@ mod tests {
         }
         assert_eq!(
             journaled_usage_count(&dir),
-            1,
-            "the bound line still bills exactly once"
+            MAX_FOLLOWUP_ROUNDS as usize + 1,
+            "one usage record per round, including the line's own"
         );
         // Partial history survives the process: reopen and every
         // round's text replays.
@@ -8236,6 +8230,53 @@ mod tests {
             .filter(|line| line.contains("hi"))
             .count();
         assert_eq!(count, 1, "/resume keeps it at one");
+    }
+
+    #[test]
+    fn an_interrupted_line_keeps_the_usage_it_already_spent() {
+        // Round 0 answers with a tool call, so the line opens a follow-up
+        // chain, and the plan needs approval — the window the old code used
+        // to hold round 0's usage in memory. A cancel, a crash, or a restore
+        // in this window ended the line with nothing journaled, so the tokens
+        // were simply gone. Billing is now per round: the record is durable
+        // before the plan ever waits for an answer.
+        let dir = scratch();
+        let (base_url, _bodies, server) = script_server(vec![sse_tool_turn_with_usage(
+            "on it",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+            11,
+            7,
+        )]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        // Ask-first policy: the plan parks on an approval prompt.
+        live.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut live, "run it");
+        server.join().expect("server drains");
+        assert!(
+            live.view.permission().is_some(),
+            "the plan is waiting for its answer"
+        );
+        assert!(live.followup.is_some(), "the line opened a follow-up chain");
+
+        // The tokens are already on disk while the chain is still open.
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(billed.turns, 1, "round 0 billed its own usage");
+        assert_eq!(billed.prompt, 11, "prompt tokens are durable");
+        assert_eq!(billed.completion, 7, "completion tokens are durable");
+        assert_eq!(billed.total, 18, "the round's total is durable");
+
+        // Cancel the line, then reopen: the journal still carries the spend,
+        // and nothing double-bills it later.
+        live.agent_loop_cancel();
+        drop(live);
+        let reopened = session(&dir, None);
+        let after = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(after.turns, 1, "an interrupted line is billed exactly once");
+        assert_eq!(after.total, 18, "the spend survives the interrupt");
+        drop(reopened);
     }
 
     /// Result capping: under-cap output passes through

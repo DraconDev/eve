@@ -7,8 +7,8 @@ are labeled estimates, never quotes.
 ## Record
 
 `EventKind::Usage` frames carry [`CallUsage`][cu] JSON, one object
-per line: schema `v`, model id, prompt/completion/total tokens,
-`cost_usd_micro` (number or null), turn wall `latency_ms`
+per billed provider turn: schema `v`, model id, prompt/completion/total
+tokens, `cost_usd_micro` (number or null), turn wall `latency_ms`
 (including retry backoff), `attempts`, and the pricing table
 version behind the estimate. The loop journals the frame inside
 the turn's commit, so a crash before commit loses at most the
@@ -21,7 +21,10 @@ in-flight turn — usage is never journaled without its text.
 `stream_turn` sums `Chunk::Usage` across all attempts (failed
 attempts still consumed tokens: they bill too) and times the whole
 turn. The active frontend driver pushes one `ProviderEvent::Usage` per
-submitted line between the text chunk and `TurnEnd`; the echo
+provider turn, between that turn's text chunk and its `TurnEnd`: the
+submitted line's own turn, plus one for every follow-up round its tool
+plans cause (see `model-followup-v0.md`, which bills per round so an
+interrupted chain keeps what it spent). The echo
 fallback pushes none (no provider call, nothing to bill), and a
 failed turn journals nothing (no facts to record). The parser
 refuses version drift, truncation, and overflowing counters —

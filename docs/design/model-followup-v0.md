@@ -42,14 +42,20 @@ driver over the existing adapter, journal, and approval seams.
 4. **Bounds.** `MAX_FOLLOWUP_ROUNDS = 8` per submitted line; the
    per-model context budget (`turn::context_budget`) applies to
    the whole assembled history each round, and a round that
-   exceeds it ends the chain with a visible error. Attempts and
-   usage accumulate across rounds into one journaled `CallUsage`.
-5. **Durability.** Every round journals its own turn
-   (TextChunk/ToolCall/Usage/TurnEnd) through the existing loop
-   path before the next round starts; a crash between rounds
-   resumes from journaled history, never from in-memory state.
-   Retries within a round reuse the existing `TurnEvent::Retry`
-   repaint contract.
+   exceeds it ends the chain with a visible error. Every round —
+   round 0 (the submitted line) and each follow-up — journals its
+   own `CallUsage` in the same loop run as its text, so a line's
+   tokens and cost are the sum of its rounds' records and are never
+   held back until the chain ends.
+5. **Durability, and what a chain is not.** The assembled chain
+   (tool-call correlation ids and the per-round assistant turns) is
+   in memory: it is not journaled and not rebuilt on open, so a
+   crash, `/cancel`, or `/restore` between rounds ends the line
+   rather than resuming it. What is durable is billing: every round
+   already committed its text turn and its `CallUsage` before the
+   next round started, so an interrupted line keeps the tokens it
+   spent and never bills them twice. Retries within a round reuse
+   the existing `TurnEvent::Retry` repaint contract.
 6. **Approvals.** Follow-up rounds never bypass approval: plans
    assembled by round N+1 queue behind the same Ask seam, and a
    pending approval pauses the chain until answered.
@@ -88,8 +94,8 @@ through dispatch; names and ids are re-validated at render time
 - Budget: history exceeding `context_budget` ends the chain loudly.
 - Shape guard: follow-up history to Anthropic/Gemini shapes errors
   before any byte is sent.
-- Journal replay: a crashed-then-resumed chain replays without
-  duplicating tool results.
+- Journal replay: a crashed-then-reopened line replays without
+  duplicating tool results or losing the usage it journaled.
 
 ## Rollout
 
