@@ -57,6 +57,21 @@ fn parse_target(base_url: &str, server: &str) -> Result<Target, McpError> {
             "http {server}: base URL must name a host"
         )));
     }
+    // Both halves land verbatim in the request head (`POST
+    // {path} ...` and `host: {host}:{port}`), so whitespace
+    // and control bytes are refused here — the same bar the
+    // provider URL parser holds. The port is `u16`-typed on
+    // output and cannot carry injection bytes.
+    if host.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(McpError::Transport(format!(
+            "http {server}: host holds whitespace/control bytes"
+        )));
+    }
+    if path.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(McpError::Transport(format!(
+            "http {server}: path holds whitespace/control bytes"
+        )));
+    }
     Ok(Target {
         host: host.to_string(),
         port,
@@ -466,5 +481,19 @@ mod tests {
         let target = parse_target("http://127.0.0.1:8080/mcp", "s").unwrap();
         assert_eq!(target.port, 8080);
         assert_eq!(target.path, "/mcp");
+    }
+
+    #[test]
+    fn target_refuses_whitespace_and_control_bytes() {
+        // A CRLF in the configured path would inject request
+        // lines into every POST and notification.
+        assert!(parse_target("http://127.0.0.1:8080/a b", "s").is_err());
+        assert!(parse_target("http://127.0.0.1:8080/a\r\nInjected: yes", "s").is_err());
+        assert!(parse_target("http://127.0.0.1:8080/\u{7f}", "s").is_err());
+        // The host lands in the `host:` line too, so it gets
+        // the same bar. The port is `u16`-typed on output and
+        // cannot carry injection bytes.
+        assert!(parse_target("http://ho st:8080/mcp", "s").is_err());
+        assert!(parse_target("http://127.0.0.1:8080/mcp", "s").is_ok());
     }
 }
