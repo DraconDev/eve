@@ -85,4 +85,46 @@ ledger_expect_failure "$work/empty-ledger.md" "no '- [x] FIX:' entry matched"
 printf -- '- [x] FIX: MEDIUM: root dotfile probe (.gitignore:52) — fixed in a8681d7f\n' \
     > "$work/dotfile-ledger.md"
 ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit: .gitignore'
-echo 'PASS: 10 negative cases; temporary fixture removed on exit'
+# A CI job's `timeout-minutes` is a hard kill that applies whatever the
+# steps' own `timeout` values say, so a per-step bound raised above the sum of
+# the per-gate budgets does nothing while the job bound stays smaller. The
+# real workflow must satisfy the invariant, and a fixture that violates it must
+# fail -- otherwise "the outer deadline covers five gates" is a claim no gate
+# can check.
+deadline_check() {
+    python3 - "$1" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1]).read()
+failed = 0
+for m in re.finditer(r'^  (\w+):\n(.*?)(?=^  \w+:|\Z)', text, re.S | re.M):
+    job, body = m.group(1), m.group(2)
+    bound = re.search(r'timeout-minutes:\s*(\d+)', body)
+    steps = [int(x) for x in re.findall(r'timeout --kill-after=\d+s (\d+)s', body)]
+    if not steps or not bound:
+        continue
+    budget, total = int(bound.group(1)) * 60, sum(steps)
+    if budget <= total:
+        print(f"  job {job}: timeout-minutes={bound.group(1)} is {budget}s, "
+              f"not above its {total}s of step bounds", file=sys.stderr)
+        failed += 1
+sys.exit(1 if failed else 0)
+PYEOF
+}
+status=0
+deadline_check "$root/.github/workflows/quality.yml" || status=$?
+if [[ $status != 0 ]]; then
+    echo 'FAIL: a CI job bound does not exceed the sum of its step bounds' >&2
+    exit 1
+fi
+echo 'PASS: CI job bounds exceed their step-bound sums'
+printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: timeout --kill-after=5s 3300s bash scripts/verify.sh\n' \
+    > "$work/too-small-job.yml"
+status=0
+deadline_check "$work/too-small-job.yml" 2> "$work/deadline.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq 'not above its 3300s of step bounds' "$work/deadline.log"; then
+    cat "$work/deadline.log"
+    echo "Unexpected deadline result: got $status expected 1" >&2
+    exit 1
+fi
+echo 'PASS negative deadline gate: a 20-minute job over a 3300s step is refused'
+echo 'PASS: 12 negative cases; temporary fixture removed on exit'
