@@ -36,7 +36,7 @@ gate() {
         fmt) run fmt cargo fmt --check ;;
         check) run check cargo check --workspace --locked --offline ;;
         # `--examples` matters: the deny-warnings bar must cover every shipped
-            # target, and R4 put the eval corpus recorder there.
+        # target, and R4 put the eval corpus recorder there.
         clippy) run clippy cargo clippy --workspace --lib --bins --examples --locked --offline -- -D warnings && run clippy-build-scripts bash scripts/clippy-build-scripts.sh ;;
         test) run test cargo test --workspace --locked --offline ;;
         msrv) msrv_toolchain="$(sed -n 's/^rust-version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -1)"; run msrv cargo +"$msrv_toolchain" check --workspace --locked --offline ;;
