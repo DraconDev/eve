@@ -91,20 +91,41 @@ printf -- '- [x] FIX: MEDIUM: root dotfile probe (.gitignore:52) — fixed in a8
 ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit: .gitignore'
 # A CI job's `timeout-minutes` is a hard kill that applies whatever the
 # steps' own `timeout` values say, so a per-step bound raised above the sum of
-# the per-gate budgets does nothing while the job bound stays smaller. The
-# real workflow must satisfy the invariant, and a fixture that violates it must
-# fail -- otherwise "the outer deadline covers five gates" is a claim no gate
-# can check.
+# the per-gate budgets does nothing while the job bound stays smaller. Every
+# job must therefore declare its bound, and must either declare step bounds or
+# carry a written exemption -- a job that quietly dropped its step bounds used
+# to skip this check entirely, which is the one case where the invariant stops
+# being checked at all. The real workflow must satisfy the invariant, and a
+# fixture that violates each clause must fail -- otherwise "the outer deadline
+# covers five gates" is a claim no gate can check.
+EXEMPTION='deadline-check: no-step-bounds'
 deadline_check() {
-    python3 - "$1" <<'PYEOF'
+    python3 - "$EXEMPTION" "$1" <<'PYEOF'
 import re, sys
-text = open(sys.argv[1]).read()
+marker, text = sys.argv[1], open(sys.argv[2]).read()
 failed = 0
-for m in re.finditer(r'^  (\w+):\n(.*?)(?=^  \w+:|\Z)', text, re.S | re.M):
+# Only the top-level `jobs:` block holds jobs; everything above it (name, `on`,
+# permissions) is a trigger or setting and carries no bounds of its own.
+block = re.search(r'^jobs:\n(.*)\Z', text, re.S | re.M)
+if not block:
+    print('no top-level jobs: block, so no job is bounded at all', file=sys.stderr)
+    sys.exit(1)
+for m in re.finditer(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', block.group(1), re.S | re.M):
     job, body = m.group(1), m.group(2)
     bound = re.search(r'timeout-minutes:\s*(\d+)', body)
     steps = [int(x) for x in re.findall(r'timeout --kill-after=\d+s (\d+)s', body)]
-    if not steps or not bound:
+    if not bound:
+        print(f"  job {job}: declares no timeout-minutes, so nothing bounds it",
+              file=sys.stderr)
+        failed += 1
+        continue
+    if not steps:
+        exempt = [ln for ln in body.splitlines() if marker in ln]
+        reason = exempt[0].split(marker, 1)[1].strip(' \t-') if len(exempt) == 1 else ''
+        if not reason:
+            print(f"  job {job}: declares no step bounds and no '{marker} <reason>' "
+                  f"exemption, so its job bound is unchecked", file=sys.stderr)
+            failed += 1
         continue
     budget, total = int(bound.group(1)) * 60, sum(steps)
     if budget <= total:
@@ -132,5 +153,29 @@ if [[ $status != 1 ]] || ! grep -Fq 'not above its 3300s of step bounds' "$work/
 fi
 negatives=$((negatives + 1))
 echo 'PASS negative deadline gate: a 20-minute job over a 3300s step is refused'
+# The other half of the invariant: a job that declares a bound but no step
+# bounds is only allowed to skip the sum check by saying so in writing.
+printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: echo hi\n' \
+    > "$work/unbounded-steps.yml"
+status=0
+deadline_check "$work/unbounded-steps.yml" 2> "$work/deadline.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq "declares no step bounds and no '$EXEMPTION" "$work/deadline.log"; then
+    cat "$work/deadline.log"
+    echo "Unexpected deadline result: got $status expected 1" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo "PASS negative deadline gate: a job with no step bounds and no exemption is refused"
+printf 'jobs:\n  probe:\n    steps:\n      - run: timeout --kill-after=5s 30s echo hi\n' \
+    > "$work/unbounded-job.yml"
+status=0
+deadline_check "$work/unbounded-job.yml" 2> "$work/deadline.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq 'declares no timeout-minutes' "$work/deadline.log"; then
+    cat "$work/deadline.log"
+    echo "Unexpected deadline result: got $status expected 1" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo "PASS negative deadline gate: a job with no timeout-minutes is refused"
 # Derived from the counter, so it cannot drift from the cases actually run.
 echo "PASS: $negatives negative cases; temporary fixture removed on exit"
