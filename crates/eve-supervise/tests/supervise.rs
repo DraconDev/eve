@@ -302,3 +302,63 @@ fn oversize_reply_kills_without_truncation() {
     assert!(!supervised.is_running(&pid("p-big")));
     supervised.shutdown_all();
 }
+
+/// A supervised plugin's descendants must die with it. This crate did not
+/// put the child in its own process group, so `shutdown_all` (and a call
+/// timeout, and `Drop`) killed only the direct child: anything the plugin
+/// forked kept running with the user's uid, environment, and file
+/// descriptors, while the architecture doc claimed descendant-aware kill.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_the_plugins_whole_process_group() {
+    let bin = fixture();
+    let record = std::env::temp_dir().join(format!(
+        "eve-supervise-fork-{}-{}.pid",
+        std::process::id(),
+        "group"
+    ));
+    let _ = std::fs::remove_file(&record);
+    let mut supervised = supervisor();
+    supervised
+        .spawn(
+            pid("p-fork"),
+            &bin,
+            &args1("fork-park", &record.to_string_lossy()),
+        )
+        .unwrap();
+    let grandchild = std::fs::read_to_string(&record)
+        .expect("the fixture recorded its grandchild pid")
+        .trim()
+        .to_string();
+    assert!(!grandchild.is_empty(), "a grandchild pid was recorded");
+    assert!(
+        alive(&grandchild),
+        "the grandchild runs while the plugin does"
+    );
+
+    supervised.shutdown_all();
+
+    // Bounded reap watch: `yield_now`, never a sleep. A zombie or an absent
+    // /proc entry both prove the group kill landed.
+    let start = std::time::Instant::now();
+    while alive(&grandchild) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the grandchild died with the plugin's process group"
+        );
+        std::thread::yield_now();
+    }
+    let _ = std::fs::remove_file(&record);
+}
+
+/// A pid that is gone (or a zombie awaiting init) counts as cleaned.
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => false,
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|tail| tail.trim_start().starts_with('Z')),
+    }
+}

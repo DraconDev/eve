@@ -16,6 +16,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+
+#[cfg(unix)]
+use rustix::process::{kill_process_group, Pid, Signal};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -397,6 +402,29 @@ impl RunningChild {
     /// Collects the exit status where death is already evidenced (EOF
     /// or EPIPE on its pipes). A blocking reap: prompt, because the
     /// pipes are already closed. The kill fallback covers the
+    /// Kills the child's whole process group, then reaps it.
+    ///
+    /// Every other subprocess boundary in the tree puts the child in its
+    /// own group and kills the group (eve-bash, eve-mcp, eve-skills); this
+    /// crate did not, so a plugin that forked kept running with the user's
+    /// uid, environment, and file descriptors after a call timeout, a
+    /// shutdown, or a `Drop` — while `docs/design/eve-architecture.md`
+    /// claimed "supervised process groups with descendant-aware kill". The
+    /// group is only signalled while the child is still running, so a
+    /// reaped pid can never have its group id recycled into someone else's
+    /// process.
+    fn kill_and_reap_locked(child: &mut Child) -> Option<i32> {
+        #[cfg(unix)]
+        if child.try_wait().ok().flatten().is_none() {
+            let pid = child.id();
+            if let Some(pid) = Pid::from_raw(pid as i32) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+        let _ = child.kill();
+        child.wait().ok().and_then(|status| status.code())
+    }
+
     /// dying-but-not-zombie window (fds close before the zombie
     /// transition) and hostile live children that closed their pipes;
     /// `None` then honestly means signaled or never ran.
@@ -409,8 +437,7 @@ impl RunningChild {
             Some(code) => code,
             None => {
                 let mut child = lock(proc_);
-                let _ = child.kill();
-                child.wait().ok().and_then(|s| s.code())
+                Self::kill_and_reap_locked(&mut child)
             }
         }
     }
@@ -419,8 +446,7 @@ impl RunningChild {
     /// kill decision, so the wait returns promptly.
     fn kill_and_reap(proc_: &Arc<Mutex<Child>>) -> Option<i32> {
         let mut child = lock(proc_);
-        let _ = child.kill();
-        child.wait().ok().and_then(|s| s.code())
+        Self::kill_and_reap_locked(&mut child)
     }
 }
 
@@ -842,11 +868,19 @@ fn start_child(
     args: &[String],
     stderr_cap: usize,
 ) -> Result<RunningChild, SuperviseError> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        // Own process group: the kill paths signal the group, so anything
+        // the plugin forks dies with it.
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| SuperviseError::SpawnFailed {
             plugin: plugin.clone(),
@@ -862,8 +896,7 @@ fn start_child(
             .name(format!("eve-pump-{plugin}"))
             .spawn(move || pump_stdout(stdout, frames_tx))
             .map_err(|error| {
-                let _ = child.kill();
-                let _ = child.wait();
+                RunningChild::kill_and_reap_locked(&mut child);
                 SuperviseError::SpawnFailed {
                     plugin: plugin.clone(),
                     program: program.display().to_string(),
@@ -886,8 +919,7 @@ fn start_child(
             .name(format!("eve-drain-{plugin}"))
             .spawn(move || drain_stderr(stderr, tail_clone, stderr_cap))
             .map_err(|error| {
-                let _ = child.kill();
-                let _ = child.wait();
+                RunningChild::kill_and_reap_locked(&mut child);
                 SuperviseError::SpawnFailed {
                     plugin: plugin.clone(),
                     program: program.display().to_string(),

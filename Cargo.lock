@@ -502,6 +502,7 @@ dependencies = [
  "eve-core",
  "eve-plugin-api",
  "eve-supervise",
+ "rustix",
 ]
 
 [[package]]
@@ -669,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "eve-core",
  "eve-plugin-api",
+ "rustix",
 ]
 
 [[package]]

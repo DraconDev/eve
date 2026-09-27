@@ -16,3 +16,6 @@ version = "0.1.0"
 [dependencies.eve-plugin-api]
 path = "../eve-plugin-api"
 version = "0.1.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }

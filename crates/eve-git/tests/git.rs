@@ -405,3 +405,51 @@ fn shared_conformance_suite() {
         .run(&target);
     assert_eq!(report.failed(), 0, "{}", report.render(&target));
 }
+
+/// A configured helper can hold the pipes open after the direct child
+/// dies, and that must not defeat the call deadline. `git status` runs
+/// `core.fsmonitor`, so a monitor that outlives the kill keeps both pumps
+/// blocked: the old path's unbounded `recv` and joins turned a 1s deadline
+/// into an indefinite hang. The call must come back at its own deadline.
+#[cfg(unix)]
+#[test]
+fn a_configured_helper_cannot_defeat_the_call_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let git = git_binary();
+    let root = workspace("fsmonitor");
+    let repo = root.join("repo");
+    let init = std::process::Command::new(&git)
+        .args(["init", "-q", repo.to_str().expect("path")])
+        .status()
+        .expect("git init runs");
+    assert!(init.success(), "repo initialized");
+
+    // A monitor that outlives the direct child and holds the pipes.
+    let monitor = root.join("fsmonitor.sh");
+    std::fs::write(&monitor, "#!/bin/sh\nsleep 120\n").expect("monitor written");
+    std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755))
+        .expect("monitor is executable");
+    let config_path = repo.join(".git/config");
+    let existing = std::fs::read_to_string(&config_path).expect("config readable");
+    std::fs::write(
+        &config_path,
+        format!("{existing}\n[core]\n\tfsmonitor = {}\n", monitor.display()),
+    )
+    .expect("fsmonitor configured");
+
+    let mut supervised = spawn(&git);
+    let params = format!(
+        "{{\"repo\":\"{}\",\"timeout_ms\":1000}}",
+        repo.to_str().expect("path")
+    );
+    let start = std::time::Instant::now();
+    let code = call(&mut supervised, "git/status", &params)
+        .expect_err("status times out on the sleeping monitor");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "the call returned at its own deadline, took {elapsed:?}"
+    );
+    assert_eq!(code, -32021, "the deadline is the reported cause");
+}

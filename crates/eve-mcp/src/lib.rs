@@ -38,6 +38,13 @@ pub const MAX_ERROR_HEAD_CHARS: usize = 1024;
 /// Cap on server notifications counted per operation; past it
 /// further notices are counted only, never queued.
 pub const MAX_NOTICES_PER_OP: usize = 1024;
+/// Frames buffered between calls. The reader thread is the only producer
+/// and the host drains the queue inside a call, so an unbounded channel
+/// let a server that outran the host grow host memory without limit — the
+/// same uncapped event queue the architecture doc rejects elsewhere. With a
+/// bound, a chatty server blocks on its own full stdout pipe instead, and a
+/// host that is not calling sees a counter rather than a leak.
+pub const MAX_PENDING_FRAMES: usize = 1024;
 
 /// MCP adapter failure. Every variant names the transport, the
 /// operation, and the decisive fact (deadline, status, versions,

@@ -83,6 +83,29 @@ fn main() {
         }
         // Never answer the handshake: the deadline must fire.
         "hang-handshake" => std::thread::park(),
+        // Fork a long-lived grandchild, record its pid at $2, complete the
+        // handshake, then park. The supervisor's kill must take the whole
+        // process group: a plugin that forks used to leave a descendant
+        // running with the user's uid, env, and fds after a timeout, a
+        // shutdown, or a Drop.
+        "fork-park" => {
+            let record = std::env::args().nth(2).expect("fork-park takes a pid file");
+            let child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 120")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("fork-park spawns");
+            std::fs::write(&record, child.id().to_string()).expect("fork-park records pid");
+            // The grandchild is the fixture's own child: hand it to init
+            // rather than reaping it, so the test observes the supervisor's
+            // group kill, not a wait() inside the fixture.
+            std::mem::forget(child);
+            let _protocol = serve_handshake(&mut input, &mut out);
+            std::thread::park();
+        }
         // Complete the handshake, then never answer a call.
         "hang-call" => {
             let _protocol = serve_handshake(&mut input, &mut out);

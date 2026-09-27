@@ -16,3 +16,6 @@ eve-plugin-api = { path = "../eve-plugin-api" }
 [dev-dependencies]
 eve-supervise = { path = "../eve-supervise" }
 eve-conformance = { path = "../eve-conformance" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }

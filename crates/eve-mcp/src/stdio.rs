@@ -4,7 +4,8 @@
 //! `-32601`) so provider/loop authority is never reachable.
 
 use super::{
-    head_line, refuse_line, McpError, MAX_MCP_LINE_BYTES, MAX_NOTICES_PER_OP, MAX_STDERR_TAIL_BYTES,
+    head_line, refuse_line, McpError, MAX_MCP_LINE_BYTES, MAX_NOTICES_PER_OP, MAX_PENDING_FRAMES,
+    MAX_STDERR_TAIL_BYTES,
 };
 use eve_provider::{esc, parse_json, JVal};
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -12,7 +13,7 @@ use std::io::{BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,7 +84,7 @@ impl StdioConn {
         let stderr = child.stderr.take().ok_or_else(|| {
             McpError::Transport(format!("stdio {server}: child has no stderr pipe"))
         })?;
-        let (sender, incoming) = mpsc::channel();
+        let (sender, incoming) = mpsc::sync_channel(MAX_PENDING_FRAMES);
         std::thread::spawn(move || read_loop(stdout, sender));
         let stderr_tail: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let tail = Arc::clone(&stderr_tail);
@@ -313,7 +314,7 @@ fn kill_group(_pid: u32) {}
 /// Reader thread: byte-bounded lines (byte-at-a-time so a
 /// newline-less flood cannot grow the buffer past the cap),
 /// classified into responses, server requests, and notices.
-fn read_loop(stdout: impl Read + Send + 'static, sender: Sender<Incoming>) {
+fn read_loop(stdout: impl Read + Send + 'static, sender: SyncSender<Incoming>) {
     let mut reader = BufReader::new(stdout);
     let mut line: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];

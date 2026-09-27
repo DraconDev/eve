@@ -7,8 +7,12 @@
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
 use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
 use eve_plugin_api::RpcError;
+#[cfg(unix)]
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::collections::BTreeMap;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -305,12 +309,20 @@ fn cap_output(mut out: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Runs one git verb with lock-free/pager-free/prompt-free flags,
-/// a bounded output take, and a caller deadline. Read-only verbs
-/// spawn no descendants, so a direct child kill (no process group)
-/// plus a bounded reap is the whole cleanup story.
+/// Runs one git verb with lock-free/pager-free/prompt-free flags, a
+/// bounded output take, and a caller deadline.
+///
+/// `git` is not a leaf process: it runs configured helpers (`core.fsmonitor`
+/// for status, `diff.external` and textconv for diff) that inherit these
+/// pipes. The child therefore leads its own process group and the timeout
+/// path signals the group, without taking the `Child` lock — the waiter
+/// thread holds that lock across `wait()`, so a lock-based kill could not
+/// run until the child exited, which is exactly what the deadline waits
+/// for. The status wait and the pumps are then bounded rather than joined,
+/// so no surviving helper can hold the call open.
 fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, RpcError> {
-    let mut child = std::process::Command::new(git)
+    let mut command = std::process::Command::new(git);
+    command
         .arg("--no-pager")
         .args(args)
         .current_dir(repo)
@@ -318,9 +330,11 @@ fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .spawn()
-        .map_err(io)?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command.spawn().map_err(io)?;
+    let pid = child.id();
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let child = Arc::new(Mutex::new(child));
@@ -386,12 +400,22 @@ fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<
         }
         Ok(Err(error)) => Err(io(error)),
         Err(_) => {
+            // Lock-free group kill: the waiter thread holds the `Child`
+            // lock across `wait()`, so a lock-based kill would only run
+            // once the child exited — after the deadline it is there to
+            // enforce.
+            #[cfg(unix)]
+            if let Some(pid) = Pid::from_raw(pid as i32) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
             let _ = child.lock().expect("kill lock").kill();
-            // Kill is prompt for these verbs (no descendants, no
-            // ignore path), so this recv is bounded by process death.
-            let _ = status_rx.recv();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
+            // Bound the status wait, and detach the pumps instead of
+            // joining them: a helper that outlived the group kill can still
+            // hold these pipes open, and each pump reads a bounded number
+            // of bytes and exits when its pipe closes.
+            let _ = status_rx.recv_timeout(timeout.max(Duration::from_secs(5)));
+            drop(out_handle);
+            drop(err_handle);
             Err(err(-32021, "timeout: git child killed"))
         }
     }
