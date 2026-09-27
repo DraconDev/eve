@@ -849,6 +849,16 @@ pub(crate) struct FollowupChain {
     pricing_version: u32,
 }
 
+/// View-vs-journal divergence over assistant text, in order, as
+/// data (see [`ChatSession::diff_report`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ViewJournalDiff {
+    /// Shown assistant lines, oldest first.
+    pub shown: Vec<String>,
+    /// Journaled message turns, oldest first.
+    pub journaled: Vec<String>,
+}
+
 /// One named journal snapshot: every segment file's bytes, sorted
 /// by file name. In-memory (v0 sessions are small; nothing foreign
 /// touches the session root, which the writer guards). Restoring
@@ -856,8 +866,9 @@ pub(crate) struct FollowupChain {
 /// byte-exact — while edited *files* stay edited (filesystem state
 /// is outside session state, and restore says so).
 /// Checkpoint names: filesystem-safe without ever touching the
-/// filesystem (snapshots are in-memory), 1..=64 chars.
-fn valid_checkpoint_name(name: &str) -> bool {
+/// filesystem (snapshots are in-memory), 1..=64 chars. The web
+/// adapter reuses the same rule for session directory ids.
+pub(crate) fn valid_checkpoint_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -1082,6 +1093,21 @@ impl ChatSession {
 
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
+    }
+
+    /// Named journal snapshots, sorted ascending (names only —
+    /// the web checkpoints route never ships snapshot bytes).
+    pub(crate) fn checkpoint_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.checkpoints.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Session-visible command catalog, canonically ordered
+    /// (same specs `/help` and the palette render; argv-only
+    /// commands absent).
+    pub(crate) fn session_command_specs(&self) -> Vec<&eve_cli::command_registry::CommandSpec> {
+        self.commands.session_specs()
     }
 
     /// Web prompt submission with a truthful outcome. Failures
@@ -3713,28 +3739,23 @@ impl ChatSession {
         }
     }
 
-    /// `/diff`: view-vs-journal divergence over assistant text, in
-    /// order. Converged after `/resume`; divergent after `/undo`
-    /// (which drops view lines the journal keeps) or a crash that
-    /// painted lines never committed.
-    fn cmd_diff(&mut self) {
+    /// View-vs-journal divergence over assistant text, in order,
+    /// as data: every shown assistant line plus every journaled
+    /// message turn. The web `/diff` route projects this; the CLI
+    /// renders it below. A replay failure errors instead of
+    /// guessing — divergence over an unreadable journal would lie.
+    pub(crate) fn diff_report(&self) -> Result<ViewJournalDiff, String> {
         let mut journaled: Vec<String> = Vec::new();
         let session = eve_core::SessionId::new("chat").expect("static session id");
-        if let Err(error) =
-            eve_core::segments::replay_session_dir(&self.root.join("segments"), &session, |item| {
-                if let eve_core::journal::ReplayItem::Record(record) = item {
-                    if record.event().kind == eve_core::EventKind::Message {
-                        journaled
-                            .push(String::from_utf8_lossy(&record.event().payload).into_owned());
-                    }
+        eve_core::segments::replay_session_dir(&self.root.join("segments"), &session, |item| {
+            if let eve_core::journal::ReplayItem::Record(record) = item {
+                if record.event().kind == eve_core::EventKind::Message {
+                    journaled.push(String::from_utf8_lossy(&record.event().payload).into_owned());
                 }
-                true
-            })
-        {
-            self.view
-                .show_error(&format!("diff replay failed: {error}"));
-            return;
-        }
+            }
+            true
+        })
+        .map_err(|error| format!("diff replay failed: {error}"))?;
         let shown: Vec<String> = self
             .view
             .lines()
@@ -3742,6 +3763,23 @@ impl ChatSession {
             .filter(|line| line.role == Role::Assistant)
             .map(|line| line.text.clone())
             .collect();
+        Ok(ViewJournalDiff { shown, journaled })
+    }
+
+    /// `/diff`: view-vs-journal divergence over assistant text, in
+    /// order. Converged after `/resume`; divergent after `/undo`
+    /// (which drops view lines the journal keeps) or a crash that
+    /// painted lines never committed.
+    fn cmd_diff(&mut self) {
+        let report = match self.diff_report() {
+            Ok(report) => report,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        let shown = report.shown;
+        let journaled = report.journaled;
         self.view.push_system(&format!(
             "view: {} assistant line(s), journal: {} turn(s)",
             shown.len(),

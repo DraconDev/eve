@@ -2332,24 +2332,45 @@ fn write_model_cache(provider: &str, ids: &[String]) {
     });
 }
 
-/// `eve usage [session-root]`: aggregates the EVE-55 ledger.
-/// Replays the `chat` session read-only (no lock, no writes) and
-/// sums every journaled [`eve_loop::CallUsage`] record: billed
-/// turns, tokens, estimated micro-USD, and latency, plus a
-/// per-model breakdown. Corrupt usage lines are skipped and
-/// counted, never fatal — the summary must survive one bad frame.
-fn run_usage(root: &Path) {
+/// Accumulated usage ledger for one session root, as data.
+/// Shared by `eve usage` and the web `/api/v1/usage` route so
+/// both report the same sums.
+pub(crate) struct UsageLedger {
+    pub turns: u64,
+    pub prompt: u64,
+    pub completion: u64,
+    pub total: u64,
+    pub cost_micro: u64,
+    pub priced_turns: u64,
+    pub unpriced: u64,
+    pub latency_ms: u64,
+    pub attempts: u64,
+    pub pricing_version: u32,
+    pub skipped: u64,
+    pub by_model: std::collections::BTreeMap<String, (u64, u64)>,
+}
+
+/// Sums every journaled [`eve_loop::CallUsage`] record for the
+/// `chat` session, read-only (no lock, no writes). Corrupt usage
+/// lines are skipped and counted, never fatal — the summary must
+/// survive one bad frame. An unreadable journal errors instead
+/// of reporting zeros-as-success.
+pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
     let session = eve_core::SessionId::new("chat").expect("static session id");
-    let mut turns: u64 = 0;
-    let mut prompt: u64 = 0;
-    let mut completion: u64 = 0;
-    let mut total: u64 = 0;
-    let mut cost_micro: u64 = 0;
-    let mut unpriced: u64 = 0;
-    let mut latency_ms: u64 = 0;
-    let mut skipped: u64 = 0;
-    let mut by_model: std::collections::BTreeMap<String, (u64, u64)> =
-        std::collections::BTreeMap::new();
+    let mut ledger = UsageLedger {
+        turns: 0,
+        prompt: 0,
+        completion: 0,
+        total: 0,
+        cost_micro: 0,
+        priced_turns: 0,
+        unpriced: 0,
+        latency_ms: 0,
+        attempts: 0,
+        pricing_version: 0,
+        skipped: 0,
+        by_model: std::collections::BTreeMap::new(),
+    };
     eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
         let eve_core::journal::ReplayItem::Record(record) = item else {
             return true;
@@ -2360,41 +2381,55 @@ fn run_usage(root: &Path) {
         let payload = String::from_utf8_lossy(record.event().payload.as_slice());
         match eve_loop::CallUsage::parse(&payload) {
             Some(billed) => {
-                turns += 1;
-                prompt = prompt.saturating_add(billed.prompt_tokens);
-                completion = completion.saturating_add(billed.completion_tokens);
-                total = total.saturating_add(billed.total_tokens);
-                latency_ms = latency_ms.saturating_add(billed.latency_ms);
+                ledger.turns += 1;
+                ledger.prompt = ledger.prompt.saturating_add(billed.prompt_tokens);
+                ledger.completion = ledger.completion.saturating_add(billed.completion_tokens);
+                ledger.total = ledger.total.saturating_add(billed.total_tokens);
+                ledger.latency_ms = ledger.latency_ms.saturating_add(billed.latency_ms);
+                ledger.attempts = ledger.attempts.saturating_add(u64::from(billed.attempts));
+                ledger.pricing_version = ledger.pricing_version.max(billed.pricing_version);
                 match billed.cost_usd_micro {
-                    Some(micro) => cost_micro = cost_micro.saturating_add(micro),
-                    None => unpriced += 1,
+                    Some(micro) => {
+                        ledger.cost_micro = ledger.cost_micro.saturating_add(micro);
+                        ledger.priced_turns += 1;
+                    }
+                    None => ledger.unpriced += 1,
                 }
-                let entry = by_model.entry(billed.model).or_insert((0, 0));
+                let entry = ledger.by_model.entry(billed.model).or_insert((0, 0));
                 entry.0 += 1;
                 entry.1 = entry.1.saturating_add(billed.total_tokens);
             }
-            None => skipped += 1,
+            None => ledger.skipped += 1,
         }
         true
     })
-    .unwrap_or_else(|error| {
-        eprintln!("usage replay failed: {error}");
+    .map_err(|error| format!("usage replay failed: {error}"))?;
+    Ok(ledger)
+}
+
+/// `eve usage [session-root]`: aggregates the EVE-55 ledger.
+fn run_usage(root: &Path) {
+    let ledger = summarize_usage(root).unwrap_or_else(|error| {
+        eprintln!("{error}");
         std::process::exit(1);
     });
-    println!("billed turns: {turns}");
-    println!("prompt tokens: {prompt}");
-    println!("completion tokens: {completion}");
-    println!("total tokens: {total}");
-    println!("estimated cost: ${:.6}", cost_micro as f64 / 1_000_000.0);
-    if unpriced > 0 {
-        println!("unpriced turns (no estimate row): {unpriced}");
+    println!("billed turns: {}", ledger.turns);
+    println!("prompt tokens: {}", ledger.prompt);
+    println!("completion tokens: {}", ledger.completion);
+    println!("total tokens: {}", ledger.total);
+    println!(
+        "estimated cost: ${:.6}",
+        ledger.cost_micro as f64 / 1_000_000.0
+    );
+    if ledger.unpriced > 0 {
+        println!("unpriced turns (no estimate row): {}", ledger.unpriced);
     }
-    println!("provider latency ms: {latency_ms}");
-    for (model, (model_turns, model_tokens)) in &by_model {
+    println!("provider latency ms: {}", ledger.latency_ms);
+    for (model, (model_turns, model_tokens)) in &ledger.by_model {
         println!("model {model}: {model_turns} turn(s), {model_tokens} token(s)");
     }
-    if skipped > 0 {
-        println!("skipped corrupt usage records: {skipped}");
+    if ledger.skipped > 0 {
+        println!("skipped corrupt usage records: {}", ledger.skipped);
     }
 }
 

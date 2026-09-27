@@ -35,6 +35,14 @@ pub trait SessionService {
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError>;
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError>;
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError>;
+    /// View-vs-journal divergence over assistant text, in order.
+    fn diff(&self, session: &str) -> Result<DiffReport, ServiceError>;
+    /// Named journal snapshots (names only, no bytes).
+    fn checkpoints(&self, session: &str) -> Result<CheckpointList, ServiceError>;
+    /// Session-visible command catalog (palette metadata).
+    fn commands(&self, session: &str) -> Result<CommandList, ServiceError>;
+    /// Accumulated billed usage summed from journaled records.
+    fn usage(&self, session: &str) -> Result<UsageSummary, ServiceError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +125,69 @@ pub struct CommandReceipt {
     pub accepted: bool,
     pub message: String,
     pub high_water: Option<u64>,
+}
+
+/// View-vs-journal divergence over assistant text, in order.
+/// `divergent` carries at most the first two divergent pairs,
+/// matching the CLI `/diff` report cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffReport {
+    pub view_lines: u64,
+    pub journal_turns: u64,
+    pub divergent: Vec<DivergentPair>,
+}
+
+/// One divergent assistant position: what the view shows versus
+/// what the journal proves (empty when that side has no line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergentPair {
+    pub index: u64,
+    pub view: String,
+    pub journal: String,
+}
+
+/// Named journal snapshots, sorted ascending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointList {
+    pub checkpoints: Vec<String>,
+}
+
+/// Session-visible command catalog: the same metadata `/help`
+/// and the palette render, as data. Argv-only commands absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandList {
+    pub commands: Vec<CommandEntry>,
+}
+
+/// One catalog row: canonical name plus discoverability
+/// metadata. Markers never replace the approval policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry {
+    pub name: String,
+    pub argument_hint: String,
+    pub summary: String,
+    pub category: String,
+    pub surface: String,
+    pub trust: String,
+    pub destructive: bool,
+}
+
+/// Accumulated billed usage summed from journaled records.
+/// `cost_usd_micro` sums priced rows only; it is null when no
+/// priced row exists, and `unpriced_turns` counts the rest so a
+/// partial cost is never mistaken for a whole one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub turns: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd_micro: Option<u64>,
+    pub unpriced_turns: u64,
+    pub attempts: u64,
+    pub latency_ms: u64,
+    pub pricing_version: u32,
+    pub skipped: u64,
 }
 
 /// A localhost HTTP server. Binding is restricted to the IPv4 loopback
@@ -287,6 +358,42 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
             let after = query_value(query, "after").and_then(|value| value.parse().ok());
             match service.replay(&session, after) {
                 Ok(page) => Response::json(200, json_replay(&page)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", "/api/v1/diff") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.diff(&session) {
+                Ok(report) => Response::json(200, json_diff(&report)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", "/api/v1/checkpoints") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.checkpoints(&session) {
+                Ok(list) => Response::json(200, json_checkpoints(&list)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", "/api/v1/commands") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.commands(&session) {
+                Ok(list) => Response::json(200, json_commands(&list)),
+                Err(error) => error_response(error),
+            }
+        }
+        ("GET", "/api/v1/usage") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.usage(&session) {
+                Ok(summary) => Response::json(200, json_usage(&summary)),
                 Err(error) => error_response(error),
             }
         }
@@ -516,6 +623,73 @@ fn json_option(value: Option<u64>) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
+fn json_diff(report: &DiffReport) -> String {
+    let rows = report
+        .divergent
+        .iter()
+        .map(|pair| {
+            format!(
+                "{{\"index\":{},\"view\":\"{}\",\"journal\":\"{}\"}}",
+                pair.index,
+                json_escape(&pair.view),
+                json_escape(&pair.journal)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"view_lines\":{},\"journal_turns\":{},\"divergent\":[{rows}]}}\n",
+        report.view_lines, report.journal_turns
+    )
+}
+
+fn json_checkpoints(list: &CheckpointList) -> String {
+    let rows = list
+        .checkpoints
+        .iter()
+        .map(|name| format!("\"{}\"", json_escape(name)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"checkpoints\":[{rows}]}}\n")
+}
+
+fn json_commands(list: &CommandList) -> String {
+    let rows = list
+        .commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"name\":\"{}\",\"argument_hint\":\"{}\",\"summary\":\"{}\",\"category\":\"{}\",\"surface\":\"{}\",\"trust\":\"{}\",\"destructive\":{}}}",
+                json_escape(&command.name),
+                json_escape(&command.argument_hint),
+                json_escape(&command.summary),
+                json_escape(&command.category),
+                json_escape(&command.surface),
+                json_escape(&command.trust),
+                command.destructive
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"commands\":[{rows}]}}\n")
+}
+
+fn json_usage(summary: &UsageSummary) -> String {
+    format!(
+        "{{\"turns\":{},\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"cost_usd_micro\":{},\"unpriced_turns\":{},\"attempts\":{},\"latency_ms\":{},\"pricing_version\":{},\"skipped\":{}}}\n",
+        summary.turns,
+        summary.prompt_tokens,
+        summary.completion_tokens,
+        summary.total_tokens,
+        json_option(summary.cost_usd_micro),
+        summary.unpriced_turns,
+        summary.attempts,
+        summary.latency_ms,
+        summary.pricing_version,
+        summary.skipped
+    )
+}
+
 const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Eve Workbench</title>
@@ -525,15 +699,21 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <label>Session <input id="session" value="chat"></label>
 <button onclick="loadState()">Refresh</button>
 <button onclick="cancel()">Cancel</button>
+<button onclick="showView('diff')">Diff</button>
+<button onclick="showView('checkpoints')">Checkpoints</button>
+<button onclick="showView('commands')">Commands</button>
+<button onclick="showView('usage')">Usage</button>
 <pre id="state">loading…</pre>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <pre id="events"></pre>
 <script>
 async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
+async function loadSessions(){const r=await req('/api/v1/sessions'); try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
 async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); document.getElementById('state').textContent=r.body; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
+async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); document.getElementById('events').textContent=r.body;}
 async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; await req('/api/v1/prompt',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)}); document.getElementById('prompt').value=''; loadState();}
 async function cancel(){const s=document.getElementById('session').value; await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); loadState();}
-loadState();
+loadSessions().then(loadState);
 </script>
 "#;
 
@@ -599,6 +779,49 @@ mod tests {
                 high_water: Some(2),
             })
         }
+        fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
+            Ok(DiffReport {
+                view_lines: 3,
+                journal_turns: 2,
+                divergent: vec![DivergentPair {
+                    index: 2,
+                    view: "new \"text\"".into(),
+                    journal: String::new(),
+                }],
+            })
+        }
+        fn checkpoints(&self, _: &str) -> Result<CheckpointList, ServiceError> {
+            Ok(CheckpointList {
+                checkpoints: vec!["safe".into()],
+            })
+        }
+        fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
+            Ok(CommandList {
+                commands: vec![CommandEntry {
+                    name: "diff".into(),
+                    argument_hint: String::new(),
+                    summary: "show drift".into(),
+                    category: "navigation".into(),
+                    surface: "session".into(),
+                    trust: "builtin".into(),
+                    destructive: false,
+                }],
+            })
+        }
+        fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
+            Ok(UsageSummary {
+                turns: 2,
+                prompt_tokens: 11,
+                completion_tokens: 7,
+                total_tokens: 18,
+                cost_usd_micro: None,
+                unpriced_turns: 2,
+                attempts: 2,
+                latency_ms: 40,
+                pricing_version: 1,
+                skipped: 0,
+            })
+        }
     }
 
     #[test]
@@ -631,6 +854,79 @@ mod tests {
             body: String::new(),
         };
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
+    }
+
+    /// The four read views render byte-exact JSON: divergent text
+    /// escapes quotes, and an all-unpriced ledger yields null
+    /// cost rather than a zero that would read as free.
+    #[test]
+    fn read_view_routes_render_byte_exact_json() {
+        let fake = Fake::default();
+        for (path, expected) in [
+            (
+                "/api/v1/diff?session=chat",
+                "{\"view_lines\":3,\"journal_turns\":2,\"divergent\":[{\"index\":2,\"view\":\"new \\\"text\\\"\",\"journal\":\"\"}]}\n",
+            ),
+            (
+                "/api/v1/checkpoints?session=chat",
+                "{\"checkpoints\":[\"safe\"]}\n",
+            ),
+            (
+                "/api/v1/commands?session=chat",
+                "{\"commands\":[{\"name\":\"diff\",\"argument_hint\":\"\",\"summary\":\"show drift\",\"category\":\"navigation\",\"surface\":\"session\",\"trust\":\"builtin\",\"destructive\":false}]}\n",
+            ),
+            (
+                "/api/v1/usage?session=chat",
+                "{\"turns\":2,\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18,\"cost_usd_micro\":null,\"unpriced_turns\":2,\"attempts\":2,\"latency_ms\":40,\"pricing_version\":1,\"skipped\":0}\n",
+            ),
+        ] {
+            let request = Request {
+                method: "GET".into(),
+                path: path.into(),
+                body: String::new(),
+            };
+            let response = route(&request, &fake);
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(response.body, expected, "{path}");
+        }
+    }
+
+    /// The served page discovers sessions instead of assuming
+    /// `chat`, and links the four read views.
+    #[test]
+    fn workbench_page_discovers_sessions_and_views() {
+        assert!(
+            INDEX_HTML.contains("/api/v1/sessions"),
+            "page fetches the session list"
+        );
+        for view in ["diff", "checkpoints", "commands", "usage"] {
+            assert!(
+                INDEX_HTML.contains(&format!("showView('{view}')")),
+                "page links {view}"
+            );
+        }
+    }
+
+    /// Every `?session=` route needs its session: a missing
+    /// parameter is an explicit 400, never a default session.
+    #[test]
+    fn read_view_routes_reject_a_missing_session() {
+        let fake = Fake::default();
+        for path in [
+            "/api/v1/diff",
+            "/api/v1/checkpoints",
+            "/api/v1/commands",
+            "/api/v1/usage",
+        ] {
+            let request = Request {
+                method: "GET".into(),
+                path: path.into(),
+                body: String::new(),
+            };
+            let response = route(&request, &fake);
+            assert_eq!(response.status, 400, "{path}");
+            assert!(response.body.contains("missing session"), "{path}");
+        }
     }
 
     fn serve_fake() -> u16 {

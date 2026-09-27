@@ -4,28 +4,100 @@
 //! `ChatSession` and translates its plain view/journal state into the
 //! transport-neutral `eve-web` service contract.
 
-use crate::session::{ChatSession, LiveProvider};
+use crate::session::{valid_checkpoint_name, ChatSession, LiveProvider};
+use crate::summarize_usage;
 use eve_web::{
-    view::Role, CommandReceipt, PendingApproval, ReplayPage, ServiceError, SessionEvent,
-    SessionService, SessionState, SessionSummary, ToolState, TranscriptLine,
+    view::Role, CheckpointList, CommandEntry, CommandList, CommandReceipt, DiffReport,
+    DivergentPair, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
+    SessionState, SessionSummary, ToolState, TranscriptLine, UsageSummary,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
 pub struct CliWebService {
-    session: Mutex<ChatSession>,
+    sessions: BTreeMap<String, Mutex<ChatSession>>,
 }
 
 impl CliWebService {
+    /// Opens one session per root: `<root>/segments` means the
+    /// historical single session (`chat`); otherwise `<root>` is
+    /// a sessions directory and each immediate child holding
+    /// `segments/` becomes one session named for the child.
+    /// Invalid ids are skipped with a notice, never guessed. A
+    /// missing, unreadable, or empty root still opens the single
+    /// `chat` session (fresh workbench roots must work); only a
+    /// non-empty directory with no servable session fails loudly.
     pub fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, ServiceError> {
-        let session = ChatSession::open(root, live.clone())
-            .map_err(|error| ServiceError::new("session-open-failed", error))?;
-        Ok(Self {
-            session: Mutex::new(session),
-        })
+        if root.join("segments").exists() {
+            return Self::open_single("chat", root, live);
+        }
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(_) => return Self::open_single("chat", root, live),
+        };
+        let mut sessions = BTreeMap::new();
+        let mut saw_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                ServiceError::new(
+                    "session-open-failed",
+                    format!("sessions directory unreadable: {error}"),
+                )
+            })?;
+            saw_any = true;
+            let path = entry.path();
+            if !path.is_dir() || !path.join("segments").exists() {
+                continue;
+            }
+            let Some(id) = path.file_name().and_then(|name| name.to_str()) else {
+                eprintln!("web: skipping non-UTF8 session dir {}", path.display());
+                continue;
+            };
+            if !valid_checkpoint_name(id) {
+                eprintln!("web: skipping invalid session id {id:?}");
+                continue;
+            }
+            let session = ChatSession::open(&path, live.clone())
+                .map_err(|error| ServiceError::new("session-open-failed", error))?;
+            sessions.insert(id.to_string(), Mutex::new(session));
+        }
+        if sessions.is_empty() {
+            if !saw_any {
+                return Self::open_single("chat", root, live);
+            }
+            return Err(ServiceError::new(
+                "session-open-failed",
+                format!("no sessions under {}", root.display()),
+            ));
+        }
+        Ok(Self { sessions })
     }
 
-    fn state_locked(session: &ChatSession) -> SessionState {
+    /// Opens the historical single session under `id` (fresh
+    /// roots create their journal on first use, as before).
+    fn open_single(
+        id: &str,
+        root: &Path,
+        live: Option<LiveProvider>,
+    ) -> Result<Self, ServiceError> {
+        let session = ChatSession::open(root, live.clone())
+            .map_err(|error| ServiceError::new("session-open-failed", error))?;
+        let mut sessions = BTreeMap::new();
+        sessions.insert(id.to_string(), Mutex::new(session));
+        Ok(Self { sessions })
+    }
+
+    fn lock(&self, session: &str) -> Result<std::sync::MutexGuard<'_, ChatSession>, ServiceError> {
+        let slot = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| ServiceError::new("not-found", "unknown session"))?;
+        slot.lock()
+            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))
+    }
+
+    fn state_locked(id: &str, session: &ChatSession) -> SessionState {
         let status = session
             .view
             .status()
@@ -64,7 +136,7 @@ impl CliWebService {
             detail: approval.detail.clone(),
         });
         SessionState {
-            id: "chat".to_string(),
+            id: id.to_string(),
             high_water,
             status,
             phase,
@@ -85,27 +157,24 @@ impl CliWebService {
 
 impl SessionService for CliWebService {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        let state = Self::state_locked(&session);
-        Ok(vec![SessionSummary {
-            id: state.id,
-            high_water: state.high_water,
-            phase: state.phase,
-            status: state.status,
-        }])
+        let mut out = Vec::with_capacity(self.sessions.len());
+        for (id, slot) in &self.sessions {
+            let session = slot.lock().map_err(|_| {
+                ServiceError::new("session-lock-failed", "web session lock poisoned")
+            })?;
+            let state = Self::state_locked(id, &session);
+            out.push(SessionSummary {
+                id: state.id,
+                high_water: state.high_water,
+                phase: state.phase,
+                status: state.status,
+            });
+        }
+        Ok(out)
     }
 
     fn replay(&self, session_id: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError> {
-        if session_id != "chat" {
-            return Err(ServiceError::new("not-found", "unknown session"));
-        }
-        let state = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        let state = self.lock(session_id)?;
         let (reader, _) = eve_frontend::Session::handshake(
             &state.root().join("segments"),
             eve_core::SessionId::new("chat")
@@ -151,38 +220,20 @@ impl SessionService for CliWebService {
     }
 
     fn state(&self, session: &str) -> Result<SessionState, ServiceError> {
-        if session != "chat" {
-            return Err(ServiceError::new("not-found", "unknown session"));
-        }
-        let session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        Ok(Self::state_locked(&session))
+        let locked = self.lock(session)?;
+        Ok(Self::state_locked(session, &locked))
     }
 
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
-        if session != "chat" {
-            return Err(ServiceError::new("not-found", "unknown session"));
-        }
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        session
+        let mut locked = self.lock(session)?;
+        locked
             .submit_web(text)
             .map_err(|detail| ServiceError::new("submit-failed", detail))?;
-        Ok(Self::receipt(&session, "queued"))
+        Ok(Self::receipt(&locked, "queued"))
     }
 
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError> {
-        if session != "chat" {
-            return Err(ServiceError::new("not-found", "unknown session"));
-        }
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
+        let mut locked = self.lock(session)?;
         let accepted = matches!(decision, "allow" | "deny" | "cancel");
         if !accepted {
             return Err(ServiceError::new(
@@ -190,20 +241,90 @@ impl SessionService for CliWebService {
                 "decision must be allow, deny, or cancel",
             ));
         }
-        session.answer_web(decision);
-        Ok(Self::receipt(&session, "answered"))
+        locked.answer_web(decision);
+        Ok(Self::receipt(&locked, "answered"))
     }
 
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError> {
-        if session != "chat" {
-            return Err(ServiceError::new("not-found", "unknown session"));
+        let mut locked = self.lock(session)?;
+        locked.agent_loop_cancel();
+        Ok(Self::receipt(&locked, "cancelled"))
+    }
+
+    fn diff(&self, session: &str) -> Result<DiffReport, ServiceError> {
+        let locked = self.lock(session)?;
+        let report = locked
+            .diff_report()
+            .map_err(|detail| ServiceError::new("history-unavailable", detail))?;
+        let mut divergent = Vec::new();
+        let overhang = report.shown.len().max(report.journaled.len());
+        for index in 0..overhang {
+            if divergent.len() >= 2 {
+                break;
+            }
+            let view = report.shown.get(index);
+            let journal = report.journaled.get(index);
+            if view != journal {
+                divergent.push(DivergentPair {
+                    index: index as u64,
+                    view: view.cloned().unwrap_or_default(),
+                    journal: journal.cloned().unwrap_or_default(),
+                });
+            }
         }
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| ServiceError::new("session-lock-failed", "web session lock poisoned"))?;
-        session.agent_loop_cancel();
-        Ok(Self::receipt(&session, "cancelled"))
+        Ok(DiffReport {
+            view_lines: report.shown.len() as u64,
+            journal_turns: report.journaled.len() as u64,
+            divergent,
+        })
+    }
+
+    fn checkpoints(&self, session: &str) -> Result<CheckpointList, ServiceError> {
+        let locked = self.lock(session)?;
+        Ok(CheckpointList {
+            checkpoints: locked.checkpoint_names(),
+        })
+    }
+
+    fn commands(&self, session: &str) -> Result<CommandList, ServiceError> {
+        let locked = self.lock(session)?;
+        Ok(CommandList {
+            commands: locked
+                .session_command_specs()
+                .iter()
+                .map(|spec| CommandEntry {
+                    name: spec.canonical.to_string(),
+                    argument_hint: spec.argument_hint.to_string(),
+                    summary: spec.summary.to_string(),
+                    category: spec.category.as_str().to_string(),
+                    surface: spec.surface.as_str().to_string(),
+                    trust: spec.trust.as_str().to_string(),
+                    destructive: spec.destructive,
+                })
+                .collect(),
+        })
+    }
+
+    fn usage(&self, session: &str) -> Result<UsageSummary, ServiceError> {
+        let locked = self.lock(session)?;
+        let ledger = summarize_usage(locked.root())
+            .map_err(|detail| ServiceError::new("history-unavailable", detail))?;
+        Ok(UsageSummary {
+            turns: ledger.turns,
+            prompt_tokens: ledger.prompt,
+            completion_tokens: ledger.completion,
+            total_tokens: ledger.total,
+            cost_usd_micro: if ledger.priced_turns > 0 {
+                Some(ledger.cost_micro)
+            } else {
+                None
+            },
+            unpriced_turns: ledger.unpriced,
+            attempts: ledger.attempts,
+            latency_ms: ledger.latency_ms,
+            pricing_version: ledger.pricing_version,
+            skipped: ledger.skipped,
+        })
     }
 }
 
@@ -229,7 +350,7 @@ mod tests {
         let root = root();
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
-            let mut session = service.session.lock().expect("session lock");
+            let mut session = service.lock("chat").expect("session lock");
             session
                 .submit_web("before restore")
                 .expect("submit succeeds");
@@ -264,7 +385,7 @@ mod tests {
         let root = root();
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
-            let mut session = service.session.lock().expect("session lock");
+            let mut session = service.lock("chat").expect("session lock");
             session
                 .submit_web("first durable fact")
                 .expect("submit succeeds");
@@ -287,7 +408,7 @@ mod tests {
         let root = root();
         let service = CliWebService::open(&root, None).expect("web service opens");
         {
-            let mut session = service.session.lock().expect("session lock");
+            let mut session = service.lock("chat").expect("session lock");
             session
                 .submit_web("a durable fact")
                 .expect("submit succeeds");
@@ -317,6 +438,288 @@ mod tests {
             .submit("chat", "a good prompt")
             .expect("the next submit succeeds");
         assert!(receipt.accepted);
+    }
+
+    /// Seeds one echo session root with a submitted line so the
+    /// directory holds a real journal before the service opens it.
+    fn seed_session(root: &Path) {
+        std::fs::create_dir_all(root).expect("seed dir");
+        let mut session = ChatSession::open(root, None).expect("session opens");
+        session.submit_web("seed").expect("seed submits");
+    }
+
+    /// Sessions-directory discovery: two valid sessions serve by
+    /// child name, a bare dir and an invalid id are skipped, and
+    /// turns on one session never leak into the other.
+    #[test]
+    fn sessions_directory_discovers_valid_ids_only() {
+        let parent = root();
+        seed_session(&parent.join("alpha"));
+        seed_session(&parent.join("beta"));
+        std::fs::create_dir_all(parent.join("bare")).expect("bare dir");
+        std::fs::create_dir_all(parent.join("bad id!").join("segments"))
+            .expect("invalid id with segments");
+        let service = CliWebService::open(&parent, None).expect("service opens");
+        let sessions = service.list_sessions().expect("list serves");
+        let ids: Vec<&str> = sessions.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"], "only valid ids serve");
+        service
+            .submit("alpha", "alpha fact")
+            .expect("alpha submits");
+        let alpha = service.state("alpha").expect("alpha state");
+        assert!(
+            alpha
+                .transcript
+                .iter()
+                .any(|line| line.text.contains("alpha fact")),
+            "alpha holds its turn"
+        );
+        let beta = service.state("beta").expect("beta state");
+        assert!(
+            beta.transcript
+                .iter()
+                .all(|line| !line.text.contains("alpha fact")),
+            "beta never sees alpha's turn"
+        );
+        assert_eq!(alpha.id, "alpha");
+        assert_eq!(beta.id, "beta");
+    }
+
+    /// Single-root mode keeps the historical `chat` id, and an
+    /// empty sessions directory fails loudly instead of serving
+    /// nothing.
+    #[test]
+    fn single_root_keeps_chat_and_empty_dir_fails() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        let sessions = service.list_sessions().expect("list serves");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "chat");
+        let parent = root();
+        std::fs::create_dir_all(parent.join("bare")).expect("bare dir");
+        let error = match CliWebService::open(&parent, None) {
+            Ok(_) => panic!("empty set fails"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "session-open-failed");
+    }
+
+    /// Unknown sessions error on every route — including the four
+    /// new read views — without touching any journal.
+    #[test]
+    fn unknown_session_errors_on_every_view() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        assert_eq!(service.state("nope").expect_err("state").code, "not-found");
+        assert_eq!(
+            service.replay("nope", None).expect_err("replay").code,
+            "not-found"
+        );
+        assert_eq!(
+            service.submit("nope", "hi").expect_err("submit").code,
+            "not-found"
+        );
+        assert_eq!(
+            service.answer("nope", "allow").expect_err("answer").code,
+            "not-found"
+        );
+        assert_eq!(
+            service.cancel("nope").expect_err("cancel").code,
+            "not-found"
+        );
+        assert_eq!(service.diff("nope").expect_err("diff").code, "not-found");
+        assert_eq!(
+            service.checkpoints("nope").expect_err("checkpoints").code,
+            "not-found"
+        );
+        assert_eq!(
+            service.commands("nope").expect_err("commands").code,
+            "not-found"
+        );
+        assert_eq!(service.usage("nope").expect_err("usage").code, "not-found");
+    }
+
+    /// Diff parity: a converged session reports no divergence;
+    /// after `/undo` the route names the dropped pair exactly
+    /// where the CLI `/diff` would.
+    #[test]
+    fn diff_reports_convergence_and_undo_divergence() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        service.submit("chat", "hi").expect("submit succeeds");
+        let report = service.diff("chat").expect("diff serves");
+        assert_eq!(report.view_lines, 1);
+        assert_eq!(report.journal_turns, 1);
+        assert!(report.divergent.is_empty(), "converged: {report:?}");
+        service.submit("chat", "/undo").expect("undo succeeds");
+        let report = service.diff("chat").expect("diff serves");
+        assert_eq!(report.view_lines, 0);
+        assert_eq!(report.journal_turns, 1);
+        assert_eq!(report.divergent.len(), 1);
+        assert_eq!(report.divergent[0].index, 0);
+        assert!(report.divergent[0].view.is_empty());
+        assert!(
+            report.divergent[0].journal.contains("echo: hi"),
+            "journal side keeps the dropped line: {:?}",
+            report.divergent[0]
+        );
+    }
+
+    /// Checkpoints round-trip: `/checkpoint` through prompt
+    /// submit, then the route lists the name (never bytes).
+    #[test]
+    fn checkpoints_list_names_after_slash_create() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        service.submit("chat", "first").expect("submit succeeds");
+        let empty = service.checkpoints("chat").expect("checkpoints serve");
+        assert!(empty.checkpoints.is_empty());
+        service
+            .submit("chat", "/checkpoint safe")
+            .expect("checkpoint succeeds");
+        service
+            .submit("chat", "/checkpoint earlier")
+            .expect("checkpoint succeeds");
+        let list = service.checkpoints("chat").expect("checkpoints serve");
+        assert_eq!(
+            list.checkpoints,
+            vec!["earlier".to_string(), "safe".to_string()]
+        );
+    }
+
+    /// Commands parity: the route carries the registry's
+    /// session-visible specs — names, hints, and markers — while
+    /// argv-only commands stay absent.
+    #[test]
+    fn commands_match_session_specs_without_argv_only() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        let list = service.commands("chat").expect("commands serve");
+        assert!(!list.commands.is_empty());
+        let names: Vec<&str> = list
+            .commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect();
+        assert!(names.contains(&"diff"), "session commands listed");
+        assert!(names.contains(&"help"), "help listed");
+        assert!(
+            !names.contains(&"plugin"),
+            "argv-only plugin management stays out: {names:?}"
+        );
+        assert!(
+            !names.contains(&"login"),
+            "argv-only login stays out: {names:?}"
+        );
+        let diff = list
+            .commands
+            .iter()
+            .find(|command| command.name == "diff")
+            .expect("diff row");
+        assert_eq!(diff.category, "navigation");
+        assert_eq!(diff.surface, "session");
+        assert_eq!(diff.trust, "builtin");
+        assert!(!diff.destructive);
+        let policy = list
+            .commands
+            .iter()
+            .find(|command| command.name == "policy")
+            .expect("policy row");
+        assert_eq!(policy.argument_hint, "[allow|ask|deny]");
+        assert_eq!(policy.trust, "approval");
+        assert!(policy.destructive);
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "canonically ordered");
+    }
+
+    /// Serves scripted text turns with usage, one per connection.
+    fn serve_usage_turns(turns: Vec<(String, u64, u64)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for (text, prompt, completion) in turns {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{}}}}}\n\n\
+                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: [DONE]\n\n",
+                    prompt + completion
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        base
+    }
+
+    fn live_on(model: &str, base_url: &str) -> LiveProvider {
+        LiveProvider {
+            name: "mock".to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                base_url, "k", model,
+            ))
+            .expect("mock config"),
+        }
+    }
+
+    /// Usage accumulation: two billed turns sum tokens, attempts,
+    /// and cost through the shared `eve usage` reader; an
+    /// unpriced model yields null cost with the turns counted,
+    /// never a zero that would read as free.
+    #[test]
+    fn usage_sums_billed_turns_and_marks_unpriced() {
+        let base = serve_usage_turns(vec![("one".to_string(), 11, 7), ("two".to_string(), 5, 3)]);
+        let dir = root();
+        let service =
+            CliWebService::open(&dir, Some(live_on("gpt-4o-mini", &base))).expect("opens");
+        service.submit("chat", "first").expect("first submits");
+        service.submit("chat", "second").expect("second submits");
+        let summary = service.usage("chat").expect("usage serves");
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.prompt_tokens, 16);
+        assert_eq!(summary.completion_tokens, 10);
+        assert_eq!(summary.total_tokens, 26);
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.unpriced_turns, 0);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.pricing_version, eve_provider::PRICING_VERSION);
+        let priced = |prompt: u64, completion: u64| {
+            eve_provider::cost_estimate_usd_micro(
+                "gpt-4o-mini",
+                &eve_provider::Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: prompt + completion,
+                },
+            )
+            .expect("static row prices the fixture model")
+        };
+        assert_eq!(summary.cost_usd_micro, Some(priced(11, 7) + priced(5, 3)));
+
+        let base = serve_usage_turns(vec![("one".to_string(), 11, 7)]);
+        let dir = root();
+        let service = CliWebService::open(&dir, Some(live_on("m1", &base))).expect("opens");
+        service.submit("chat", "first").expect("first submits");
+        let summary = service.usage("chat").expect("usage serves");
+        assert_eq!(summary.turns, 1);
+        assert_eq!(summary.cost_usd_micro, None);
+        assert_eq!(summary.unpriced_turns, 1);
     }
 }
 
