@@ -953,10 +953,23 @@ fn checkpoint_store(root: &std::path::Path) -> std::path::PathBuf {
     root.join("checkpoints")
 }
 
-/// Writes one snapshot to the durable store, atomically per file
-/// (`create_new` temp plus rename) so a crash leaves the previous
-/// snapshot or nothing, never a torn mix. Overwriting a name
-/// replaces it: files absent from the new snapshot are removed.
+/// Writes one snapshot to the durable store by building it in a
+/// staging directory and then swapping the name with single renames, so
+/// a crash leaves the previous snapshot or nothing — never a torn mix of
+/// the two. The old implementation removed the old snapshot first and
+/// renamed files into the live directory one at a time, so a crash
+/// between two renames left a *prefix* of the new snapshot with no
+/// `.tmp` marker; the loader accepted it as complete and
+/// `restore_segments` then deleted every segment the prefix did not
+/// name, wiping turn history.
+///
+/// Durability order per file: `create_new` temp, write, `fsync`, rename.
+/// Then the staging directory is synced, the previous snapshot is parked
+/// under a trash name, the new one is renamed into place, the parent is
+/// synced, and the trash is removed. Staging and trash names carry `~`,
+/// which `valid_checkpoint_name` refuses, so a leftover from a crash is
+/// skipped by the loader instead of reading as a checkpoint, and the next
+/// write cleans it.
 fn persist_checkpoint(
     root: &std::path::Path,
     name: &str,
@@ -965,39 +978,122 @@ fn persist_checkpoint(
     if name == "." || name == ".." {
         return Err(format!("checkpoint {name:?} is not a storable name"));
     }
-    let dir = checkpoint_store(root).join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|error| format!("checkpoint store failed: {error}"))?;
+    let store = checkpoint_store(root);
+    std::fs::create_dir_all(&store).map_err(|error| format!("checkpoint store failed: {error}"))?;
+    let suffix = format!("~{name}~{}", std::process::id());
+    let staging = store.join(format!("staging{suffix}"));
+    let trash = store.join(format!("trash{suffix}"));
+    // A crash can leave either behind; both are invisible to the loader and
+    // are safe to drop because the live snapshot never depends on them.
+    for leftover in [&staging, &trash] {
+        let _ = std::fs::remove_dir_all(leftover);
     }
-    std::fs::create_dir_all(&dir).map_err(|error| format!("checkpoint store failed: {error}"))?;
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| format!("checkpoint store failed: {error}"))?;
     for (file, bytes) in files {
         // The temp name ends in `.tmp` so a crash leftover still
-        // classifies under the writer's quota walk (temp, never
-        // foreign); the loader refuses a snapshot that still holds
-        // one, so a torn persist can never restore silently.
-        let temp = dir.join(format!("{file}.{}.tmp", std::process::id()));
-        let write = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .map_err(|error| format!("checkpoint store failed: {error}"))
-            .and_then(|mut handle| {
-                use std::io::Write;
-                handle
-                    .write_all(bytes)
-                    .map_err(|error| format!("checkpoint store failed: {error}"))
-            })
-            .and_then(|()| {
-                std::fs::rename(&temp, dir.join(file))
-                    .map_err(|error| format!("checkpoint store failed: {error}"))
-            });
+        // classifies as temp under the writer's quota walk.
+        let temp = staging.join(format!("{file}.{}.tmp", std::process::id()));
+        let write = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut handle = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|error| format!("checkpoint store failed: {error}"))?;
+            handle
+                .write_all(bytes)
+                .map_err(|error| format!("checkpoint store failed: {error}"))?;
+            // fsync before the rename: the rename is what makes the file
+            // visible under its final name, so the bytes must be durable
+            // first or a crash can expose a named-but-empty segment.
+            handle
+                .sync_all()
+                .map_err(|error| format!("checkpoint store failed: {error}"))?;
+            drop(handle);
+            std::fs::rename(&temp, staging.join(file))
+                .map_err(|error| format!("checkpoint store failed: {error}"))
+        })();
         if let Err(reason) = write {
             let _ = std::fs::remove_file(&temp);
+            let _ = std::fs::remove_dir_all(&staging);
             return Err(reason);
         }
     }
+    sync_dir(&staging).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&staging);
+        format!("checkpoint store failed: {error}")
+    })?;
+    let dir = store.join(name);
+    if dir.exists() {
+        std::fs::rename(&dir, &trash).map_err(|error| {
+            let _ = std::fs::remove_dir_all(&staging);
+            format!("checkpoint store failed: {error}")
+        })?;
+    }
+    if let Err(error) = std::fs::rename(&staging, &dir) {
+        // Put the previous snapshot back rather than losing it to a failed
+        // swap; a crash here leaves the name absent, never torn.
+        let _ = std::fs::rename(&trash, &dir);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("checkpoint store failed: {error}"));
+    }
+    sync_dir(&store).map_err(|error| format!("checkpoint store failed: {error}"))?;
+    let _ = std::fs::remove_dir_all(&trash);
     Ok(())
+}
+
+/// `fsync`s a directory so a rename into or out of it is durable.
+fn sync_dir(path: &std::path::Path) -> Result<(), String> {
+    std::fs::File::open(path)
+        .and_then(|handle| handle.sync_all())
+        .map_err(|error| format!("checkpoint store failed: {error}"))
+}
+
+/// Heals an interrupted name swap. `persist_checkpoint` parks the previous
+/// snapshot as `trash~<name>~<pid>` and renames the new one into place; a
+/// crash between those two renames leaves the name absent and the previous
+/// snapshot parked. Restoring it here means an interrupted overwrite loses
+/// the new snapshot only, never the old one. A trash entry whose name is
+/// present means the swap finished and the trash is pure garbage.
+fn recover_checkpoint_swaps(store: &std::path::Path) -> Vec<String> {
+    let mut notices = Vec::new();
+    let entries = match std::fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(_) => return notices,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(rest) = file_name.strip_prefix("trash~") else {
+            continue;
+        };
+        let Some((name, _pid)) = rest.rsplit_once('~') else {
+            continue;
+        };
+        if !valid_checkpoint_name(name) || !path.is_dir() {
+            continue;
+        }
+        let target = store.join(name);
+        if target.exists() {
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        }
+        match std::fs::rename(&path, &target) {
+            Ok(()) => {
+                let _ = sync_dir(store);
+                notices.push(format!(
+                    "checkpoint {name:?} recovered from an interrupted save"
+                ));
+            }
+            Err(error) => notices.push(format!(
+                "checkpoint {name:?} swap leftover unreadable: {error}"
+            )),
+        }
+    }
+    notices
 }
 
 /// Loads every durable snapshot. A checkpoint that fails to read
@@ -1009,6 +1105,7 @@ fn load_checkpoints(
     let mut checkpoints = std::collections::HashMap::new();
     let mut notices = Vec::new();
     let store = checkpoint_store(root);
+    notices.extend(recover_checkpoint_swaps(&store));
     let entries = match std::fs::read_dir(&store) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -4994,6 +5091,85 @@ mod tests {
         type_line(&mut reopened, "/restore durable");
         let restored = snapshot_segments(&dir).expect("restore reads");
         assert_eq!(restored, frozen, "reopened restore is byte-identical");
+    }
+
+    #[test]
+    fn checkpoint_overwrite_keeps_the_previous_snapshot_until_the_swap() {
+        // The old publisher removed the live snapshot first and renamed
+        // files in one at a time, so a crash between renames left a *prefix*
+        // of the new snapshot with no `.tmp` marker. The loader accepted it
+        // as complete and `restore_segments` then deleted every segment the
+        // prefix did not name. Two properties pin the swap instead:
+        // publishing is atomic at the snapshot level, and an interrupted
+        // swap hands the previous snapshot back.
+        let dir = scratch();
+        let frozen = {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "first turn");
+            type_line(&mut first, "/checkpoint durable");
+            snapshot_segments(&dir).expect("snapshot reads")
+        };
+        let store = dir.join("checkpoints");
+        let live = store.join("durable");
+        let overwritten = {
+            let mut second = session(&dir, None);
+            type_line(&mut second, "second turn");
+            type_line(&mut second, "third turn");
+            type_line(&mut second, "/checkpoint durable");
+            snapshot_segments(&dir).expect("snapshot reads")
+        };
+        assert_ne!(
+            overwritten, frozen,
+            "the overwrite really captured a later journal"
+        );
+        let published: Vec<String> = std::fs::read_dir(&live)
+            .expect("snapshot dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            published.iter().all(|name| !name.contains(".tmp")),
+            "a published snapshot holds no scratch file: {published:?}"
+        );
+        assert!(
+            published
+                .iter()
+                .all(|name| name.starts_with("seg-") && name.ends_with(".evej")),
+            "a published snapshot holds only whole segment files: {published:?}"
+        );
+        // No staging or trash residue survives a completed publish.
+        let residue: Vec<String> = std::fs::read_dir(&store)
+            .expect("store")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("staging~") || name.starts_with("trash~"))
+            .collect();
+        assert!(residue.is_empty(), "no swap residue: {residue:?}");
+
+        // An interrupted swap: the live snapshot is parked under its trash
+        // name and the name is absent, exactly as a crash between the two
+        // renames leaves it. Reopening must recover it, not lose it.
+        let parked = store.join(format!("trash~durable~{}", std::process::id()));
+        std::fs::rename(&live, &parked).expect("park the previous snapshot");
+        assert!(!live.exists(), "the interrupted swap left the name absent");
+        let mut reopened = session(&dir, None);
+        let lines = system_lines(&reopened);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("recovered from an interrupted save")),
+            "the interrupted overwrite is recovered, not dropped: {lines:?}"
+        );
+        assert!(
+            live.is_dir(),
+            "the previous snapshot is back under its name"
+        );
+        type_line(&mut reopened, "/restore durable");
+        assert_eq!(
+            snapshot_segments(&dir).expect("restore reads"),
+            overwritten,
+            "the recovered snapshot restores byte-identically"
+        );
     }
 
     #[test]
