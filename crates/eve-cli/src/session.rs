@@ -857,11 +857,9 @@ pub(crate) struct ViewJournalDiff {
 /// Checkpoint names: filesystem-safe, 1..=64 chars. The web
 /// adapter reuses the same rule for session directory ids.
 pub(crate) fn valid_checkpoint_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|char| char.is_ascii_alphanumeric() || matches!(char, '.' | '_' | '-' | '+'))
+    // One rule, owned by `eve-goals`: a name the store accepts must be a
+    // name a goal citation can carry, and vice versa.
+    eve_goals::valid_storable_name(name)
 }
 
 /// Reads every segment file's bytes, sorted by file name. Mirrors

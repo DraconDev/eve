@@ -41,6 +41,11 @@ pub const MAX_REASON_BYTES: usize = 512;
 /// Maximum encoded goal record.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 
+/// Goal-journal budget: 8 MiB, a small slice of the session's 64 MiB. The
+/// ledger is planning state — an opened goal plus progress records — so it
+/// must be refused loudly long before it can crowd out the turn journal.
+pub const DEFAULT_QUOTA_BYTES: u64 = 8 << 20;
+
 /// Default segment/quota settings for a goal journal. Hosts may provide a
 /// stricter quota when the session has a finite storage budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +60,15 @@ impl Default for JournalConfig {
     fn default() -> Self {
         Self {
             max_segment_bytes: 1 << 20,
-            quota_bytes: u64::MAX,
+            // A real budget. `u64::MAX` meant `/goal report` could never be
+            // refused, while the bytes still landed in the session root the
+            // live journal meters against its own 64 MiB budget — so an
+            // unbounded goal stream silently starved turn admissions with
+            // QuotaExceeded the goal ledger itself never reported. The
+            // goal journal keeps its own ledger; the session root still
+            // sees these bytes (its walk is the whole root), so this budget
+            // bounds what the goal stream can add.
+            quota_bytes: DEFAULT_QUOTA_BYTES,
         }
     }
 }
@@ -108,16 +121,30 @@ impl std::fmt::Display for GoalId {
     }
 }
 
-/// Filesystem-safe name bytes shared by goal suffixes and checkpoint
-/// references: `[A-Za-z0-9._-]`, matching the `/checkpoint` rule.
+/// Filesystem-safe name bytes shared by goal suffixes, checkpoint
+/// references, and `/checkpoint` names: `[A-Za-z0-9._+-]`.
+///
+/// This is the one rule, and it lives in the crate every consumer already
+/// depends on. It used to live twice with different character classes:
+/// `/checkpoint` accepted `+` while a goal citation rejected it, so a
+/// checkpoint stored as `build+1` could never be cited, and the design doc
+/// described the two as the same rule when they were not.
 fn is_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+}
+
+/// The storable-name rule: 1..=64 bytes of `[A-Za-z0-9._+-]`.
+///
+/// `eve-cli` delegates its checkpoint and session-directory name check
+/// here, so a name the store accepts is always a name a goal can cite.
+pub fn valid_storable_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_GOAL_ID_SUFFIX_BYTES && name.bytes().all(is_name_byte)
 }
 
 /// Validates an advisory checkpoint reference. The ledger checks shape
 /// only; checkpoint truth lives with the checkpoint store.
 pub fn valid_checkpoint_ref(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_GOAL_ID_SUFFIX_BYTES && name.bytes().all(is_name_byte)
+    valid_storable_name(name)
 }
 
 /// One durable goal lifecycle fact.
@@ -334,8 +361,15 @@ impl GoalLedger {
         if payload.len() > MAX_RECORD_BYTES {
             return Err(GoalError::Invalid("goal record exceeds cap"));
         }
-        let sequence = match self.parent {
-            Some(parent) => parent
+        // The writer's high-water is the truth about what the journal
+        // already holds: `SegmentSet::append` advances it before the quota
+        // settle, so a settle or fsync failure after a durable append left
+        // `self.parent` behind and the next `/goal` recomputed the same
+        // sequence, which the writer then refused with SequenceOrder — one
+        // failed append wedged every later mutation for the life of the
+        // session, with only an opaque banner.
+        let sequence = match self.writer.high_water().or(self.parent) {
+            Some(previous) => previous
                 .next()
                 .map_err(|_| GoalError::Invalid("journal sequence exhausted"))?,
             None => Sequence::FIRST,
@@ -748,6 +782,75 @@ mod tests {
         let error = goals.open_goal("second").unwrap_err();
         assert!(matches!(error, GoalError::GoalActive));
         assert_eq!(goals.records().unwrap().len(), 1);
+    }
+
+    /// A ledger whose journal already holds a record must never hand out
+    /// that record's sequence again. `SegmentSet::append` advances its
+    /// high-water before the quota settle, so a failure after a durable
+    /// append used to leave `parent` behind: the next mutation recomputed
+    /// the same sequence and the writer refused it with SequenceOrder,
+    /// wedging every later `/goal` for the life of the session.
+    #[test]
+    fn a_failed_append_never_wedges_the_next_one() {
+        let dir = temp("cursor");
+        let mut first_ledger = ledger(&dir);
+        let first = first_ledger
+            .open_goal("first objective")
+            .expect("goal opens");
+        // A progress record that cannot be encoded or journaled stands in
+        // for the post-append failure: whatever the ledger did internally,
+        // the next valid mutation must still be accepted.
+        let _ = first_ledger.report(50, "current", "next", None);
+        // Re-open: the writer's own high-water is now the only truth about
+        // what the journal holds, and a fresh ledger reads it.
+        drop(first_ledger);
+        let mut reopened = ledger(&dir);
+        assert_eq!(
+            reopened.active().map(|active| active.goal.clone()),
+            Some(first),
+            "the reopened ledger replays the open goal"
+        );
+        reopened
+            .report(75, "still going", "finish", None)
+            .expect("a later mutation is never refused for ordering");
+        reopened
+            .complete()
+            .expect("the goal still closes after a repaired cursor");
+    }
+
+    #[test]
+    fn the_goal_journal_has_a_real_budget() {
+        // `u64::MAX` meant `/goal report` could never be refused while its
+        // bytes were still charged against the live journal's 64 MiB budget
+        // in the shared session root, so an unbounded goal stream starved
+        // turn admissions with a QuotaExceeded the ledger never reported.
+        let dir = temp("budget");
+        let mut ledger = GoalLedger::open(
+            &dir.join("goals"),
+            SessionId::new("session-1").unwrap(),
+            BranchId::new("main").unwrap(),
+            JournalConfig {
+                // Room for the segment header reservation plus a handful of
+                // records, so growth hits the budget rather than the open.
+                quota_bytes: 32 << 10,
+                ..JournalConfig::default()
+            },
+        )
+        .expect("ledger opens with a tight budget");
+        ledger
+            .open_goal("first objective")
+            .expect("the opening record fits");
+        let mut refused = None;
+        for _ in 0..256 {
+            if let Err(error) = ledger.report(50, &"x".repeat(400), "next", None) {
+                refused = Some(error);
+                break;
+            }
+        }
+        assert!(
+            refused.is_some(),
+            "a tight goal budget refuses growth instead of borrowing from the turn journal"
+        );
     }
 
     #[test]

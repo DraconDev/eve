@@ -30,9 +30,13 @@ active. Terminal records are final: reporting against a terminal
 goal fails without journaling.
 
 Progress records may name a checkpoint. The name is advisory: the
-ledger checks only the name shape (the same 1..=64
-`[A-Za-z0-9._-]` rule as `/checkpoint`), never the snapshot's
-existence. Checkpoint truth lives with the checkpoint store.
+ledger checks only the name shape, never the snapshot's existence.
+Checkpoint truth lives with the checkpoint store. There is one rule
+for both sides — `eve_goals::valid_storable_name`, 1..=64 bytes of
+`[A-Za-z0-9._+-]` — and `eve-cli`'s `/checkpoint` delegates to it, so
+every name the store accepts is a name a goal can cite. (The two used
+to disagree on `+`, and a checkpoint stored as `build+1` could not be
+cited.)
 
 ## Bounds
 
@@ -79,6 +83,13 @@ The crate exposes registry metadata for host approval catalogs:
 `goal/open`, `goal/report`, `goal/complete`, `goal/block`. These
 descriptors do not create a runner; execution remains
 session-owned and therefore testable with a fresh ledger.
+
+**No host registers them in v0.** The `/goal` command is the only
+caller: `GoalLedger` is opened by the owning session and every
+mutation goes through it, so the four `goal/*` names are an unused
+public API, not a capability a model can call. Wiring them would mean
+adding model-callable execution routing and a new approval surface —
+a feature, deliberately out of scope here rather than a fix.
 
 ## Non-goals for v0
 
