@@ -1314,6 +1314,10 @@ impl ChatSession {
 
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
+        // The provider round in flight is cancelled by the same action: the
+        // loop flag settles the journal, this one closes the socket, because
+        // a round used to build a flag nothing could set.
+        self.turn_cancel.cancel();
     }
 
     /// Named journal snapshots, sorted ascending (names only —
@@ -1483,6 +1487,11 @@ pub(crate) struct ChatSession {
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
     followup: Option<FollowupChain>,
+    /// Session-owned provider cancel, set by `/cancel` (the web route and
+    /// Ctrl-C both land there). A turn used to build its own flag, so a
+    /// cancel could not reach an in-flight stream: one submitted line could
+    /// hold the single-threaded workbench for the whole chain.
+    turn_cancel: eve_provider::CancelFlag,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -1610,6 +1619,7 @@ impl ChatSession {
             loadout_status,
             tool_defs,
             followup: None,
+            turn_cancel: eve_provider::CancelFlag::new(),
             #[cfg(test)]
             restore_open_failures: 0,
         };
@@ -2497,6 +2507,7 @@ impl ChatSession {
                     &context,
                     super::turn::context_budget(&provider.model),
                     &self.tool_defs,
+                    &self.turn_cancel,
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
@@ -3164,6 +3175,36 @@ impl ChatSession {
         });
     }
 
+    /// The verdict one settled plan reports to the model.
+    ///
+    /// The executor's grant decides success; its output is the body. A grant
+    /// with empty output is a success with an empty body — the guard that
+    /// required non-empty output fell through to the refusal arm, so a
+    /// side-effecting call that legitimately produced nothing (a write, a
+    /// command that printed nothing) was reported to the model as failed and it
+    /// would retry the action. A denial names itself, and anything else is an
+    /// executor refusal whose cause lives in the journaled settle frame.
+    fn plan_result(
+        name: &str,
+        output: &[u8],
+        verdict: Option<(String, bool)>,
+        record: Option<eve_plugin_api::approval::ApprovalRecord>,
+    ) -> (bool, String) {
+        match (verdict, record) {
+            (Some((seen, true)), _) if seen == name => {
+                (true, String::from_utf8_lossy(output).into_owned())
+            }
+            (_, Some(record)) if !record.decision.is_grant() => (
+                false,
+                format!("denied {name} ({:?}): {}", record.decision, record.detail),
+            ),
+            _ => (
+                false,
+                format!("{name} failed: executor refused (cause in the journaled settle frame)"),
+            ),
+        }
+    }
+
     /// Dispatches one model plan and captures exactly one result
     /// when a chain runs: the executor verdict (`calls`) plus the
     /// bounded display output (`shell_output`). Grants with output
@@ -3180,19 +3221,7 @@ impl ChatSession {
         let verdict = self.calls.borrow().get(calls_start).cloned();
         let output = self.shell_output.borrow().clone();
         let record = self.agent_loop.approval_log().get(approvals_start).cloned();
-        let (success, text) = match (verdict, record) {
-            (Some((seen, true)), _) if seen == name && !output.is_empty() => {
-                (true, String::from_utf8_lossy(&output).into_owned())
-            }
-            (_, Some(record)) if !record.decision.is_grant() => (
-                false,
-                format!("denied {name} ({:?}): {}", record.decision, record.detail),
-            ),
-            _ => (
-                false,
-                format!("{name} failed: executor refused (cause in the journaled settle frame)"),
-            ),
-        };
+        let (success, text) = Self::plan_result(name, &output, verdict, record);
         self.push_tool_result(ToolResult {
             call_id: id.to_string(),
             name: name.to_string(),
@@ -3249,12 +3278,26 @@ impl ChatSession {
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
             let live = self.live.as_ref().expect("provider checked");
+            // The chain is priced and journaled under the model it seeded
+            // with, so it must also be *streamed* by that model: a `/model`
+            // that lands while the chain is paused (reachable through the
+            // web surface) used to send the next round to the new model and
+            // bill the line at the old one's rate.
+            if live.model != model {
+                self.view.show_error(&format!(
+                    "follow-up ended: model changed from {model} to {} mid-chain",
+                    live.model
+                ));
+                self.end_chain();
+                return;
+            }
             let outcome = super::turn::stream_turn_with_history(
                 &live.adapter,
                 &live.model,
                 history,
                 super::turn::context_budget(&live.model),
                 &self.tool_defs,
+                &self.turn_cancel,
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
@@ -8040,6 +8083,60 @@ mod tests {
             bodies[1]
         );
         assert!(session.followup.is_none(), "chain ends after text");
+    }
+
+    /// A granted call that produces no output is a success, not an
+    /// "executor refused". The old guard required non-empty output and
+    /// fell through to the refusal arm, so any granted non-shell call —
+    /// whose executor output is empty — was reported to the model as failed
+    /// and it would retry the side effect.
+    #[test]
+    fn a_granted_call_with_no_output_reports_success() {
+        use eve_plugin_api::approval::{ApprovalDecision, ApprovalRecord};
+        let grant = ApprovalRecord {
+            seq: 1,
+            tool: "tool/edit".to_string(),
+            plugin: None,
+            decision: ApprovalDecision::AllowedByAsk,
+            detail: "granted".to_string(),
+        };
+        let (success, text) = ChatSession::plan_result(
+            "tool/edit",
+            b"",
+            Some(("tool/edit".to_string(), true)),
+            Some(grant),
+        );
+        assert!(success, "an empty result is not a refusal: {text:?}");
+        assert_eq!(text, "", "a grant with no output has an empty body");
+        // Output still comes through when there is some.
+        let (success, text) = ChatSession::plan_result(
+            "tool/shell",
+            b"hi\n",
+            Some(("tool/shell".to_string(), true)),
+            None,
+        );
+        assert!(success && text == "hi\n", "output is the body");
+        // A denial still names itself.
+        let deny = ApprovalRecord {
+            seq: 2,
+            tool: "tool/edit".to_string(),
+            plugin: None,
+            decision: ApprovalDecision::DeniedByAsk,
+            detail: "user said no".to_string(),
+        };
+        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, Some(deny));
+        assert!(!success, "a denial is a failure: {text:?}");
+        assert!(
+            text.contains("denied tool/edit"),
+            "names the call: {text:?}"
+        );
+        // And an executor that never ran still reports a refusal.
+        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, None);
+        assert!(!success, "no verdict is a refusal: {text:?}");
+        assert!(
+            text.contains("executor refused"),
+            "with the journaled cause: {text:?}"
+        );
     }
 
     /// A sandbox refusal settles the plan without prompting and

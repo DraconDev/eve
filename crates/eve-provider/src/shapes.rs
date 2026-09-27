@@ -548,6 +548,14 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
     let mut out = String::from("{\"model\":");
     out.push_str(&json::esc(model));
     out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
+    // Per-message placement checks cannot see a tool result whose id no
+    // assistant turn announced, so the exact corruption that a second line
+    // spliced into a paused chain produced (a `tool` message for a call the
+    // model never saw) rendered successfully and was only rejected by the
+    // remote provider. Correlation is checked here, before any byte is sent:
+    // a tool message must answer a call in the assistant turn immediately
+    // before it.
+    let mut announced: Vec<&str> = Vec::new();
     for (i, message) in request.messages.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -569,6 +577,11 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
                         "openai tool message must not carry tool_calls".to_string(),
                     ));
                 }
+                if !announced.contains(&call_id) {
+                    return Err(ProviderError::Protocol(format!(
+                        "openai tool message answers call {call_id:?}, which no assistant turn announced"
+                    )));
+                }
             }
             ChatRole::Assistant => {
                 if message.tool_call_id.is_some() {
@@ -576,8 +589,10 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
                         "openai assistant message must not carry tool_call_id".to_string(),
                     ));
                 }
+                announced.clear();
                 for call in &message.tool_calls {
                     check_wire_call(call)?;
+                    announced.push(call.id.as_str());
                 }
             }
             ChatRole::System | ChatRole::User => {

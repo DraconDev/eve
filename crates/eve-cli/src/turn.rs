@@ -207,7 +207,15 @@ pub fn stream_turn(
     max_context_bytes: usize,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
-    stream_turn_with_tools(adapter, model, user_text, max_context_bytes, &[], on_event)
+    stream_turn_with_tools(
+        adapter,
+        model,
+        user_text,
+        max_context_bytes,
+        &[],
+        &CancelFlag::new(),
+        on_event,
+    )
 }
 
 /// Stream one turn and assemble only complete, successful tool plans.
@@ -219,6 +227,7 @@ pub fn stream_turn_with_tools(
     user_text: &str,
     max_context_bytes: usize,
     tools: &[ToolDef],
+    cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
     if user_text.len() > max_context_bytes {
@@ -237,26 +246,52 @@ pub fn stream_turn_with_tools(
         }],
         tools: tools.to_vec(),
     };
-    run_turn(adapter, &request, on_event)
+    run_turn(adapter, &request, cancel, on_event)
 }
 
-/// Wire bytes the budget counts for one follow-up history:
-/// every text, correlation id, echoed call id, name, and
-/// argument string. The rendered JSON envelope adds only fixed
-/// framing, so this count refuses over-budget chains before
-/// any socket opens.
+/// Wire bytes the budget counts for one follow-up history: the escaped
+/// length of every text, correlation id, echoed call id, name, and argument
+/// string, plus the tool schemas that ride along on every round.
+///
+/// Counting raw `String::len` undercounted the request: the renderer escapes
+/// `"` and `\` to two bytes and every other control byte to six, and the
+/// `tools` array — the whole loadout schema set — was re-sent on every round
+/// and counted nowhere. A history full of quoted shell output could pass the
+/// local guard and then be refused by the provider with a 400, which is the
+/// opposite of "refuses over-budget chains before any socket opens".
 pub fn history_bytes(messages: &[ChatMessage]) -> usize {
     messages.iter().fold(0usize, |total, message| {
         let calls = message.tool_calls.iter().fold(0usize, |sum, call| {
-            sum.saturating_add(call.id.len())
-                .saturating_add(call.name.len())
-                .saturating_add(call.arguments.len())
+            sum.saturating_add(escaped_len(&call.id))
+                .saturating_add(escaped_len(&call.name))
+                .saturating_add(escaped_len(&call.arguments))
         });
         total
-            .saturating_add(message.content.len())
-            .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+            .saturating_add(escaped_len(&message.content))
+            .saturating_add(message.tool_call_id.as_deref().map_or(0, escaped_len))
             .saturating_add(calls)
     })
+}
+
+/// Bytes the `tools` array adds to every round's request: the schemas are
+/// re-sent with each follow-up call, so a budget that ignored them
+/// undercounted the body by the whole loadout catalog.
+fn tools_bytes(tools: &[ToolDef]) -> usize {
+    tools.iter().fold(0usize, |total, tool| {
+        total
+            .saturating_add(eve_provider::esc(&tool.name).len())
+            .saturating_add(eve_provider::esc(&tool.description).len())
+            .saturating_add(eve_provider::esc(&tool.parameters_json).len())
+    })
+}
+
+/// Bytes one string occupies on the wire, including its JSON quotes.
+///
+/// This asks the renderer's own `esc` rather than restating its escape
+/// table: a second copy of those rules is exactly how a byte count drifts
+/// from what is actually sent.
+fn escaped_len(value: &str) -> usize {
+    eve_provider::esc(value).len()
 }
 
 /// Streams one follow-up round over an explicit history (round
@@ -269,9 +304,10 @@ pub fn stream_turn_with_history(
     messages: Vec<ChatMessage>,
     max_context_bytes: usize,
     tools: &[ToolDef],
+    cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
-    let bytes = history_bytes(&messages);
+    let bytes = history_bytes(&messages).saturating_add(tools_bytes(tools));
     if bytes > max_context_bytes {
         return Err(ProviderError::Protocol(format!(
             "follow-up history {bytes} bytes exceeds context budget {max_context_bytes}"
@@ -287,7 +323,7 @@ pub fn stream_turn_with_history(
         messages,
         tools: tools.to_vec(),
     };
-    run_turn(adapter, &request, on_event)
+    run_turn(adapter, &request, cancel, on_event)
 }
 
 /// Shared attempt loop: streams one request, assembles complete
@@ -298,6 +334,7 @@ pub fn stream_turn_with_history(
 fn run_turn(
     adapter: &OpenAiAdapter,
     request: &ChatRequest,
+    cancel: &CancelFlag,
     on_event: &mut dyn FnMut(TurnEvent<'_>),
 ) -> Result<TurnOutcome, ProviderError> {
     let started = std::time::Instant::now();
@@ -309,7 +346,13 @@ fn run_turn(
         let mut chunks = 0;
         let mut partial_calls: BTreeMap<u32, PartialToolCall> = BTreeMap::new();
         let mut assembly_error = None;
-        let result = adapter.stream(request, &CancelFlag::new(), &mut |chunk| match chunk {
+        // A fresh `CancelFlag::new()` per attempt meant nothing could ever
+        // set it: neither `/cancel` nor Ctrl-C could interrupt a turn. The
+        // caller owns the flag, so the session's cancel reaches the socket.
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        let result = adapter.stream(request, cancel, &mut |chunk| match chunk {
             Chunk::Text(fragment) => {
                 text.push_str(&fragment);
                 chunks += 1;
@@ -632,6 +675,7 @@ mod tests {
                 description: "read".to_string(),
                 parameters_json: "{}".to_string(),
             }],
+            &CancelFlag::new(),
             &mut |_| {},
         )
         .expect("assembles");
@@ -640,6 +684,31 @@ mod tests {
         assert_eq!(outcome.tool_calls[0].name, "fs/read");
         assert_eq!(outcome.tool_calls[0].args, br#"{"path":"x"}"#.to_vec());
         assert_eq!(outcome.tool_calls[1].name, "bash/run");
+    }
+
+    /// A set cancel flag must end the round. Each attempt used to build a
+    /// fresh `CancelFlag::new()`, so nothing could set it: neither `/cancel`
+    /// nor Ctrl-C interrupted an in-flight turn, and a submitted line could
+    /// hold the single-threaded workbench for the whole chain.
+    #[test]
+    fn a_set_cancel_flag_ends_the_turn_before_any_request() {
+        let adapter = adapter("http://127.0.0.1:1/v1");
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let error = stream_turn_with_tools(
+            &adapter,
+            "mock",
+            "hello",
+            1 << 20,
+            &[],
+            &cancel,
+            &mut |_| {},
+        )
+        .expect_err("a cancelled turn refuses");
+        assert!(
+            matches!(error, eve_provider::ProviderError::Cancelled),
+            "the cancel is the reported cause: {error:?}"
+        );
     }
 
     #[test]
@@ -705,6 +774,7 @@ mod tests {
             "inspect",
             1 << 20,
             &[],
+            &CancelFlag::new(),
             &mut |_| {},
         )
         .expect_err("oversized delta refuses the plan");
@@ -763,9 +833,16 @@ mod tests {
         let base = serve_multi(2, Arc::clone(&hits), move |n, stream| {
             reply(stream, if n == 1 { &first } else { &second })
         });
-        let outcome =
-            stream_turn_with_tools(&adapter(&base), "mock", "x", 1 << 20, &[], &mut |_| {})
-                .expect("second attempt succeeds");
+        let outcome = stream_turn_with_tools(
+            &adapter(&base),
+            "mock",
+            "x",
+            1 << 20,
+            &[],
+            &CancelFlag::new(),
+            &mut |_| {},
+        )
+        .expect("second attempt succeeds");
         assert_eq!(outcome.attempts, 2);
         assert_eq!(outcome.tool_calls[0].id, "good");
         assert_eq!(outcome.tool_calls[0].name, "b");

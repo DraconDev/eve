@@ -575,6 +575,85 @@ fn openai_followup_history_renders_byte_for_byte() {
     );
 }
 
+/// A tool result must answer a call an assistant turn announced. This is
+/// the exact corruption a second line spliced into a paused chain produced,
+/// and per-message placement checks cannot see it: the id is well-formed and
+/// the message sits in a legal position, so it rendered successfully and was
+/// only refused by the remote provider.
+#[test]
+fn openai_orphan_tool_result_is_refused_at_render_time() {
+    use eve_provider::WireToolCall;
+    let orphan = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "do two things".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "on it".to_string(),
+                tool_call_id: None,
+                tool_calls: vec![WireToolCall {
+                    id: "call_1".to_string(),
+                    name: "tool/shell".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            },
+            // A result for a call nobody announced.
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "done".to_string(),
+                tool_call_id: Some("call_2".to_string()),
+                tool_calls: Vec::new(),
+            },
+        ],
+        tools: Vec::new(),
+    };
+    let error = shape_for_provider("openai")
+        .chat_body("m", &orphan)
+        .expect_err("an orphan tool result never leaves the process");
+    assert!(
+        error.to_string().contains("no assistant turn announced"),
+        "the refusal names the cause: {error}"
+    );
+
+    // A result that does answer the announced call still renders.
+    let correlated = ChatRequest {
+        model: "m".to_string(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: "do one thing".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "on it".to_string(),
+                tool_call_id: None,
+                tool_calls: vec![WireToolCall {
+                    id: "call_1".to_string(),
+                    name: "tool/shell".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "done".to_string(),
+                tool_call_id: Some("call_1".to_string()),
+                tool_calls: Vec::new(),
+            },
+        ],
+        tools: Vec::new(),
+    };
+    shape_for_provider("openai")
+        .chat_body("m", &correlated)
+        .expect("a correlated result renders");
+}
+
 /// Misplaced tool history is a caller bug: loud at render time,
 /// never silently dropped or sent to the wrong field.
 #[test]
