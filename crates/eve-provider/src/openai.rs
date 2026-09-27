@@ -430,21 +430,47 @@ impl OpenAiAdapter {
         let mut lines = text.split("\r\n");
         let status = lines.next().unwrap_or("");
         let code = parse_status(status)?;
-        let mut chunked = false;
+        let mut transfer_coding: Option<bool> = None;
         let mut content_length = None;
         for line in lines {
             let lower = line.to_lowercase();
             if let Some(value) = lower.strip_prefix("transfer-encoding:") {
-                if value.contains("chunked") {
-                    chunked = true;
+                if transfer_coding.is_some() {
+                    return Err(transport("duplicate transfer-encoding"));
                 }
+                // Exact-token match only: `chunked` decodes,
+                // `identity` is a no-op, anything else (including
+                // multi-coding lists and superstrings like
+                // `xchunked`) is a framing this adapter cannot
+                // honor, so it fails closed.
+                let mut tokens = value.split(',').map(str::trim).filter(|t| !t.is_empty());
+                let (Some(first), None) = (tokens.next(), tokens.next()) else {
+                    return Err(transport("unsupported transfer-encoding"));
+                };
+                transfer_coding = Some(match first {
+                    "chunked" => true,
+                    "identity" => false,
+                    _ => return Err(transport("unsupported transfer-encoding")),
+                });
             } else if let Some(value) = lower.strip_prefix("content-length:") {
-                let n: usize = value
-                    .trim()
+                if content_length.is_some() {
+                    return Err(transport("duplicate content-length"));
+                }
+                // Plain digits only: `usize` parsing would also
+                // accept a leading `+`.
+                let digits = value.trim();
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(transport("bad content-length"));
+                }
+                let n: usize = digits
                     .parse()
                     .map_err(|_| transport("bad content-length"))?;
                 content_length = Some(n);
             }
+        }
+        let chunked = transfer_coding.unwrap_or(false);
+        if chunked && content_length.is_some() {
+            return Err(transport("transfer-encoding conflicts with content-length"));
         }
         Ok((code, chunked, content_length))
     }

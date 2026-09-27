@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use eve_provider::{http_get, http_post_form, MAX_HTTP_BODY_BYTES};
+use eve_provider::{http_get, http_post_form, HttpResponse, ProviderError, MAX_HTTP_BODY_BYTES};
 
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -141,4 +141,88 @@ fn crafted_urls_and_headers_are_refused_before_dial() {
     // Transport-owned headers are never caller-set.
     assert!(http_get("http://127.0.0.1:9/x", &["Host: evil"], 64, ct, it).is_err());
     assert!(http_get("http://127.0.0.1:9/x", &["Content-Length: 5"], 64, ct, it).is_err());
+}
+
+/// Fetches one canned response; framing verdicts surface here.
+fn fetch_once(response: String) -> Result<HttpResponse, ProviderError> {
+    let response: &'static str = Box::leak(response.into_boxed_str());
+    let (base, _rx) = serve_once(response);
+    let (ct, it) = timeouts();
+    http_get(&format!("{base}/x"), &[], MAX_HTTP_BODY_BYTES, ct, it)
+}
+
+/// The exchange must fail closed with a stable marker.
+fn refused_as(response: &str, marker: &str) {
+    let err = fetch_once(response.to_string()).expect_err("ambiguous framing is refused");
+    let text = err.to_string();
+    assert!(text.contains(marker), "want {marker:?} in {text:?}");
+}
+
+#[test]
+fn conflicting_content_lengths_are_refused() {
+    refused_as(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\nConnection: close\r\n\r\n01234",
+        "duplicate content-length",
+    );
+}
+
+#[test]
+fn repeated_content_length_is_refused() {
+    // Even agreement is ambiguous about which line a proxy
+    // honored, so any duplicate singleton fails closed.
+    refused_as(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0123",
+        "duplicate content-length",
+    );
+}
+
+#[test]
+fn content_length_must_be_plain_digits() {
+    // `usize` parsing accepts a leading `+`; framing does not.
+    refused_as(
+        "HTTP/1.1 200 OK\r\nContent-Length: +4\r\nConnection: close\r\n\r\n0123",
+        "bad content-length",
+    );
+}
+
+#[test]
+fn chunked_with_content_length_is_refused() {
+    refused_as(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        "transfer-encoding conflicts with content-length",
+    );
+}
+
+#[test]
+fn duplicate_transfer_encoding_is_refused() {
+    refused_as(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        "duplicate transfer-encoding",
+    );
+}
+
+#[test]
+fn transfer_coding_must_be_an_exact_token() {
+    // Substring matching would read framing here; exact-token
+    // matching refuses the unknown coding instead.
+    refused_as(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\nConnection: close\r\n\r\n",
+        "unsupported transfer-encoding",
+    );
+    refused_as(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        "unsupported transfer-encoding",
+    );
+}
+
+#[test]
+fn identity_transfer_coding_is_accepted() {
+    // `identity` means no transformation, so the length stands.
+    let got = fetch_once(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0123"
+            .to_string(),
+    )
+    .expect("identity framing works");
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"0123");
 }
