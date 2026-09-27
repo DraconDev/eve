@@ -138,10 +138,10 @@ PYEOF
 status=0
 deadline_check "$root/.github/workflows/quality.yml" || status=$?
 if [[ $status != 0 ]]; then
-    echo 'FAIL: a CI job bound does not exceed the sum of its step bounds' >&2
+    echo 'FAIL: a CI job is not provably bounded; see the reasons above' >&2
     exit 1
 fi
-echo 'PASS: CI job bounds exceed their step-bound sums'
+echo 'PASS: CI job bounds exceed their step-bound sums, or say why they cannot'
 printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: timeout --kill-after=5s 3300s bash scripts/verify.sh\n' \
     > "$work/too-small-job.yml"
 status=0
