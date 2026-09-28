@@ -1260,6 +1260,66 @@ mod tests {
         assert_eq!(after, "after\n", "the approved call ran");
     }
 
+    /// The answer's verdict is its own. An operator can submit a line
+    /// while an Ask is pending -- the page leaves its box enabled -- and
+    /// that refusal leaves a banner; answering afterwards runs the approved
+    /// call, so reporting the stale banner would tell the operator their
+    /// call failed while their edit sat applied on disk.
+    #[test]
+    fn an_answer_does_not_report_an_earlier_refusal() {
+        let dir = root();
+        let mut service = CliWebService::open(&dir, None).expect("opens");
+        let project = root();
+        let target = project.join("approved-after-refusal.txt");
+        std::fs::write(&target, "before\n").expect("fixture file");
+        service
+            .submit_stream("chat", "/policy ask", &mut |_| Ok(()))
+            .expect("the policy line is accepted");
+        let _ = service.submit_stream(
+            "chat",
+            &format!("/edit {} :: before :: after", target.display()),
+            &mut |_| Ok(()),
+        );
+        {
+            let session = service.lock("chat").expect("session lock");
+            assert!(session.view.permission().is_some(), "an Ask is pending");
+        }
+        // A second line while the Ask is pending is refused, and leaves a
+        // banner that is not this answer's.
+        let refused = service
+            .submit_stream("chat", "a line nobody may send yet", &mut |_| Ok(()))
+            .expect_err("a second line is refused while an approval is pending");
+        assert_eq!(refused.code, "submit-failed", "{refused:?}");
+
+        let mut events: Vec<eve_web::StreamEvent> = Vec::new();
+        let receipt = {
+            let mut sink = |event: eve_web::StreamEvent| {
+                events.push(event);
+                Ok(())
+            };
+            service.answer_stream("chat", "allow", &mut sink)
+        };
+        let receipt = receipt.expect("the answer succeeds");
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the approved file"),
+            "after\n",
+            "the approved call ran"
+        );
+        // No frame carries the earlier refusal as this answer's failure.
+        let failures: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                eve_web::StreamEvent::Failed { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "an earlier refusal is not this answer's failure: {failures:?}"
+        );
+    }
+
     /// A cancel must not poison the session whatever the next line is.
     /// The clears live where a turn begins, and a `/`-prefixed line never
     /// reaches `submit` -- so a slash line submitted right after a stop has

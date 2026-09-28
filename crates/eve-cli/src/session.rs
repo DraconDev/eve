@@ -1858,6 +1858,14 @@ impl ChatSession {
         emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
     ) -> Result<(), WebTurnError> {
         let key = Self::answer_key(decision);
+        // The banner is this answer's own verdict, so an earlier one is
+        // cleared first — exactly as `submit_web` does. Without this, a
+        // refused prompt submitted while the Ask was pending (the page
+        // leaves its box enabled) left "an approval is pending" on the
+        // banner, and the answer that then ran the approved call reported
+        // that stale refusal as its own failure: the operator was told the
+        // call had failed while their edit sat applied on disk.
+        self.view.clear_banner();
         // The chain this answer unblocks runs provider rounds, so it gets its
         // own cancel rather than inheriting a settled one.
         self.begin_turn();

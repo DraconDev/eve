@@ -1184,7 +1184,7 @@ fn json_usage(summary: &UsageSummary) -> String {
 const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Eve Workbench</title>
-<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}</style>
+<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}</style>
 <h1>Eve Workbench</h1>
 <p>Local session projection. The daemon owns execution; this page only renders state.</p>
 <label>Session <input id="session" value="chat"></label>
@@ -1227,7 +1227,7 @@ async function answer(decision){
   turnLines=[]; noteTurn(decision+'…');
   const r=await streamPost('/api/v1/approval?session='+encodeURIComponent(s), 'session='+encodeURIComponent(s)+'&decision='+encodeURIComponent(decision));
   if(isBusy(r)){show('state', r); return;}
-  if(!r.streamed && r.status>=400){noteTurn('answer refused: '+r.body); return;}
+  if(!r.streamed && r.status>=400){noteTurn('answer refused: '+r.body); loadState(); return;}
   document.getElementById('approval').hidden=true;
   loadState();
 }
@@ -2003,6 +2003,15 @@ mod tests {
         assert!(
             INDEX_HTML.contains("r.status!==200") && INDEX_HTML.contains("box.hidden=true"),
             "a busy session shows no approval, because it cannot have one"
+        );
+        assert!(
+            INDEX_HTML.contains("noteTurn('answer refused: '+r.body); loadState()"),
+            "a refused answer brings the card back instead of leaving the Ask \
+             invisible until a refresh"
+        );
+        assert!(
+            INDEX_HTML.contains("#approval-text{white-space:pre-wrap"),
+            "the Ask detail keeps its newlines, so a diff reads as a diff"
         );
     }
 

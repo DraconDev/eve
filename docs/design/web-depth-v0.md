@@ -191,7 +191,12 @@ existing session seams.
    The page renders the approval `/api/v1/session` already reports
    (`pending_approval`) as a card with Allow, Deny and Discard, and a
    busy session shows no card, because a turn that owns the session has
-   no approval to answer.
+   no approval to answer. One Allow is the existing
+   `session_approved` policy: it pins that tool for the rest of the
+   session, so a later call of the same tool does not ask again. A
+   refused answer brings the card back, and the banner a refusal leaves
+   is that refusal's — an answer reports only its own outcome, so a
+   prompt refused earlier cannot make a granted call look failed.
 
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
