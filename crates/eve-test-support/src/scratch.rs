@@ -197,19 +197,17 @@ pub fn sweep_dead_siblings(prefix: &str) -> usize {
 /// paying to walk the temp directory. Returns the number of directories
 /// removed (zero on every call after the first).
 pub fn sweep_dead_siblings_once(prefix: &str) -> usize {
-    let already = {
+    // `insert` reports true only the first time this prefix is seen, which
+    // is what makes the reclaim a once-per-run cost rather than per test.
+    let first_sighting = {
         let mut swept = SWEPT.lock().unwrap_or_else(|error| error.into_inner());
         let swept = swept.get_or_insert_with(Default::default);
-        if !swept.insert(prefix.to_string()) {
-            true
-        } else {
-            false
-        }
+        swept.insert(prefix.to_string())
     };
-    if already {
-        0
-    } else {
+    if first_sighting {
         sweep_dead_siblings(prefix)
+    } else {
+        0
     }
 }
 
