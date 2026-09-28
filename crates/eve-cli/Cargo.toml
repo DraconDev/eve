@@ -28,5 +28,8 @@ eve-git = { path = "../eve-git" }
 eve-goals = { path = "../eve-goals" }
 eve-eval = { path = "../eve-eval" }
 
+[dev-dependencies]
+eve-test-support = { path = "../eve-test-support" }
+
 [lints]
 workspace = true

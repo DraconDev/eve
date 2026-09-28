@@ -6,3 +6,4 @@ pub mod clock;
 pub mod model;
 pub mod persistence;
 pub mod process;
+pub mod scratch;

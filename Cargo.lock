@@ -408,6 +408,7 @@ dependencies = [
  "eve-provider",
  "eve-skills",
  "eve-supervise",
+ "eve-test-support",
  "eve-web",
 ]
 

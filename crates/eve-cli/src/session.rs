@@ -5525,21 +5525,6 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_SERIAL: Mutex<()> = Mutex::new(());
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Per-launch nonce: pids recycle and parallel test binaries
-    /// restart their SEQ at 0, so pid+seq alone can collide with a
-    /// previous launch's stale dirs. Nanos Since Epoch at first use
-    /// makes every launch's scratch space globally unique.
-    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    fn launch_nonce() -> u64 {
-        *NONCE.get_or_init(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0)
-                .wrapping_add(std::process::id() as u64)
-        })
-    }
 
     /// A post-rename directory-sync failure reports saved, never
     /// "not saved": the replacement is live and resume reads it.
@@ -5572,19 +5557,17 @@ mod tests {
         code
     }
 
-    fn scratch() -> PathBuf {
-        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "eve56-sess-{}-{}-{id}",
-            std::process::id(),
-            launch_nonce()
-        ));
-        // Nanos-nonce dirs are globally unique, so no live process
-        // shares them; the pre-clear only sweeps our own impossible
-        // leftover, never a sibling's live session.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dirs");
-        dir
+    /// Unique, self-cleaning scratch space for one test.
+    ///
+    /// The guard removes the directory when the binding goes out of scope,
+    /// so a finished test leaves nothing in `/tmp`; the once-per-process
+    /// sweep reclaims the residue of earlier runs that were killed before
+    /// their guards could run. Uniqueness (pid + nanoseconds + counter) is
+    /// what makes that sweep safe: it can only ever reclaim a directory
+    /// whose owning process is gone.
+    fn scratch() -> eve_test_support::scratch::Scratch {
+        eve_test_support::scratch::sweep_dead_siblings_once("eve56-sess-");
+        eve_test_support::scratch::scratch("eve56-sess")
     }
 
     fn session(dir: &Path, live: Option<LiveProvider>) -> ChatSession {
@@ -6093,13 +6076,15 @@ mod tests {
 
     #[test]
     fn headless_and_palette_help_share_typed_metadata() {
-        let headless = session(&scratch(), None)
+        let headless_dir = scratch();
+        let headless = session(&headless_dir, None)
             .exec_turn("/help")
             .expect("headless help returns the shared projection");
         assert!(headless.contains("/policy [allow|ask|deny]"));
         assert!(headless.contains("surface=session; trust=approval; destructive"));
 
-        let mut interactive = session(&scratch(), None);
+        let interactive_dir = scratch();
+        let mut interactive = session(&interactive_dir, None);
         let mut noop = |_: &ChatView| {};
         for character in "/policy".chars() {
             interactive.handle_key(key(character), &mut noop);
@@ -6305,7 +6290,7 @@ mod tests {
         std::fs::write(project.join("AGENTS.md"), "use tabs always").expect("agents writes");
         std::fs::write(project.join("EVE.md"), "be brief").expect("eve writes");
         let mut session = session(&dir, None);
-        session.project_dir = project;
+        session.project_dir = project.to_path_buf();
         session.refresh_project_docs();
         type_line(&mut session, "/docs");
         let systems = system_lines(&session);
@@ -6375,7 +6360,7 @@ mod tests {
         std::fs::write(project.join("AGENTS.md"), big).expect("big writes");
         std::fs::write(project.join("EVE.md"), b"he\0llo").expect("binary writes");
         let mut capped = session(&dir, None);
-        capped.project_dir = project;
+        capped.project_dir = project.to_path_buf();
         capped.refresh_project_docs();
         type_line(&mut capped, "/docs");
         let systems = system_lines(&capped);
@@ -6402,7 +6387,7 @@ mod tests {
         let empty = scratch();
         let bare_dir = scratch();
         let mut bare = session(&bare_dir, None);
-        bare.project_dir = empty;
+        bare.project_dir = empty.to_path_buf();
         bare.refresh_project_docs();
         type_line(&mut bare, "/docs");
         assert!(
@@ -6451,7 +6436,7 @@ mod tests {
     fn sandbox_read_only_refuses_tools() {
         let dir = scratch();
         let mut session = session(&dir, None);
-        session.project_dir = scratch();
+        session.project_dir = scratch().to_path_buf();
         session.set_sandbox(SandboxLevel::ReadOnly);
         type_line(&mut session, "!echo hi");
         assert!(
@@ -6479,7 +6464,7 @@ mod tests {
     fn read_only_refuses_mutating_loadout_tools_before_dispatch() {
         let sandbox = Sandbox {
             level: SandboxLevel::ReadOnly,
-            root: scratch(),
+            root: scratch().to_path_buf(),
         };
         assert!(sandbox.check_loadout_tool("bash/run").is_err());
         assert!(sandbox.check_loadout_tool("fs/edit").is_err());
@@ -6566,7 +6551,7 @@ mod tests {
         let hardlink_path = project.join("hard.txt");
         std::fs::hard_link(&outside_file, &hardlink_path).expect("hardlink creates");
         let mut session = session(&dir, None);
-        session.project_dir = project;
+        session.project_dir = project.to_path_buf();
         session.set_sandbox(SandboxLevel::Workspace);
         type_line(
             &mut session,
@@ -7672,7 +7657,7 @@ mod tests {
         std::fs::write(&first_file, "one").expect("first fixture");
         std::fs::write(&second_file, "two").expect("second fixture");
         let mut session = session(&dir, None);
-        session.project_dir = project;
+        session.project_dir = project.to_path_buf();
         // Even an explicit Allow policy must not turn a model-authored
         // host edit into a silent write; the model boundary forces
         // the first destructive call through the same Ask seam.
@@ -7951,7 +7936,7 @@ mod tests {
         let present = project.join("present.txt");
         std::fs::write(&present, "before").expect("fixture");
         let mut session = session(&dir, None);
-        session.project_dir = project;
+        session.project_dir = project.to_path_buf();
         session.agent_loop.set_approval_default(PolicyRule::Allow);
         session
             .agent_loop
@@ -8973,7 +8958,9 @@ mod tests {
         let project = scratch();
         session.project_dir = project.clone();
         session.refresh_project_docs();
-        project
+        // The caller keeps using this path, so release it from the guard
+        // instead of letting the guard delete it on return.
+        project.into_path()
     }
 
     /// Counts journaled usage records (one `"kind":"usage"`
