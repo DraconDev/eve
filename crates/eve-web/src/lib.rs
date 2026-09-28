@@ -1337,6 +1337,10 @@ function renderState(r){
   kids.push(lines);
   fill('state', kids);
 }
+// A size shown in a pane is a size in bytes, the unit the event feed's own
+// `bytes` field counts in. A JavaScript string length is UTF-16 units, so
+// quoting one as "bytes" understates every non-ASCII payload.
+function utf8Bytes(s){ return new TextEncoder().encode(s).length; }
 function renderEvents(r){
   if (r.busy){ fill('events', [note('session busy — a turn owns it; retry')]); return; }
   let d = null;
@@ -1346,10 +1350,12 @@ function renderEvents(r){
   const kids = [head('journal events: ' + rows.length)];
   if (d.truncated) kids.push(note('truncated: re-read with a later cursor for the rest'));
   // A payload is clipped for the pane, and says so: a silent cut reads as a
-  // short record rather than a long one.
+  // short record rather than a long one. The cut is at 200 characters; the
+  // size it reports is the whole payload in bytes.
+  const CLIP = 200;
   for (const e of rows){
     const payload = e.payload || '';
-    const shown = payload.length > 200 ? payload.slice(0, 200) + '… (clipped, ' + payload.length + ' bytes)' : payload;
+    const shown = payload.length > CLIP ? payload.slice(0, CLIP) + '… (clipped, ' + utf8Bytes(payload) + ' bytes)' : payload;
     kids.push(node('div', e.sequence + '  ' + e.kind + '  ' + shown, 'row'));
   }
   fill('events', kids);
@@ -2558,6 +2564,14 @@ rec(active).view = {name:'diff', status:500, body:'{"error":"submit-failed","mes
 render();
 OUT.push('viewError: ' + textOf(NODES.view).includes('submit-failed — boom'));
 OUT.push('viewErrorNoRawBody: ' + (textOf(NODES.view).indexOf('{"error"') < 0));
+// a clipped payload names the size it was cut to in bytes, the unit the feed
+// counts in: a UTF-8 payload is longer than its UTF-16 length, and quoting the
+// length there would understate every non-ASCII record
+rec(active).events = JSON.stringify({truncated:false, events:[{sequence:9, kind:'note', payload:'é'.repeat(250)}]});
+renderEvents(rec(active));
+const clipText = textOf(NODES.events);
+OUT.push('clipInBytes: ' + clipText.includes('(clipped, 500 bytes)'));
+OUT.push('clipNotChars: ' + !clipText.includes('(clipped, 250 bytes)'));
 "#,
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2612,6 +2626,14 @@ OUT.push('viewErrorNoRawBody: ' + (textOf(NODES.view).indexOf('{"error"') < 0));
             (
                 "viewErrorNoRawBody: true",
                 "a failed view shows no raw body",
+            ),
+            (
+                "clipInBytes: true",
+                "a clipped payload names its size in bytes",
+            ),
+            (
+                "clipNotChars: true",
+                "a clipped payload does not quote a character count as bytes",
             ),
         ] {
             assert!(stdout.contains(line), "{what} — {line}\n{stdout}");

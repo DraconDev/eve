@@ -427,7 +427,12 @@ chat is running a turn"}`.
   becomes an element, and a three-line assistant reply keeps its
   lines (`the_views_render_readable_panes`, run through the node
   harness, which also asserts no pane leads with `{` and that the
-  pane's text rows are pre-wrapped). The tab bar is built as nodes
+  pane's text rows are pre-wrapped). A long event payload is
+  clipped at 200 characters and marks its own cut as
+  `… (clipped, N bytes)`, with N the whole payload in UTF-8 bytes —
+  the unit the feed's own `bytes` field counts in, not a JavaScript
+  string length, which is UTF-16 and would halve the number for
+  non-ASCII. The tab bar is built as nodes
   with the click attached as a property, so the page contains no
   markup concatenation at all.
 - The busy mark is **observed** where it can be and **declared
