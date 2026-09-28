@@ -245,6 +245,18 @@ impl GoalLedger {
         self.replay()
     }
 
+    /// The journal cursor: the last sequence the ledger holds, or `None`
+    /// for one that holds nothing. A reader that resumes asks for what
+    /// came after this, exactly as the turn journal does.
+    ///
+    /// The writer's high-water is the truth about what the journal
+    /// already contains — it is what [`GoalLedger::append`] sequences the
+    /// next record from — so the cursor never understates what a replay
+    /// will see, even when a record this ledger did not write is present.
+    pub fn cursor(&self) -> Option<Sequence> {
+        self.writer.high_water().or(self.parent)
+    }
+
     /// Opens a goal. Fails without journaling when a goal is active or
     /// the objective is out of bounds.
     pub fn open_goal(&mut self, objective: &str) -> Result<GoalId, GoalError> {
@@ -772,6 +784,33 @@ mod tests {
         assert!(goals.active().is_none());
         let records = goals.records().unwrap();
         assert_eq!(records.len(), 3);
+    }
+
+    /// The cursor is where a reader resumes, and it survives a reopen: a
+    /// fresh reader must see the same last sequence the writer left, and
+    /// an empty ledger must hand out no cursor at all rather than a
+    /// sequence nothing holds.
+    #[test]
+    fn the_cursor_is_the_last_sequence_the_ledger_holds() {
+        let dir = temp("cursor");
+        let mut goals = ledger(&dir);
+        assert_eq!(goals.cursor(), None, "an empty ledger has no cursor");
+        goals.open_goal("ship R3").unwrap();
+        let after_open = goals.cursor().expect("the opened goal wrote a record");
+        assert!(after_open.get() > 0, "a durable sequence is never zero");
+        goals.report(40, "ledger done", "cli next", None).unwrap();
+        let after_report = goals.cursor().expect("the report wrote a record");
+        assert!(
+            after_report > after_open,
+            "each record advances the cursor: {after_open:?} then {after_report:?}"
+        );
+        drop(goals);
+        let reopened = ledger(&dir);
+        assert_eq!(
+            reopened.cursor(),
+            Some(after_report),
+            "a reader that reopens resumes after the same record"
+        );
     }
 
     #[test]

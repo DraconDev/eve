@@ -763,10 +763,11 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandCategory::Session,
             // Argv-only on purpose: a corrupt goal ledger is what makes the
             // session unopenable, so the repair cannot live inside the
-            // session it has to restore.
+            // session it has to restore — and neither can the reads, which
+            // an orchestrator needs most exactly when a session is stuck.
             CommandSurface::Argv,
-            "repair an unopenable goal ledger",
-            "eve goals quarantine [session-root]",
+            "read the goal ledger, or repair one that will not open",
+            "eve goals status|progress|cursor [session-root] [--json]; eve goals quarantine [session-root]",
         ),
     ]
 }
@@ -826,7 +827,11 @@ fn spec(
         // Builtin, and not destructive: the repair renames the ledger aside
         // and keeps every byte, so it destroys nothing and needs no approval
         // seam — the operator asked for it by name.
-        CommandId::Goals => ("quarantine [session-root]", CommandTrust::Builtin, false),
+        CommandId::Goals => (
+            "<status|progress|cursor|quarantine> [session-root] [--json]",
+            CommandTrust::Builtin,
+            false,
+        ),
     };
     CommandSpec {
         id,

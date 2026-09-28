@@ -1,5 +1,6 @@
 //! Eve CLI: binary wiring for the core, web workbench, and headless hosts.
 
+mod goals;
 mod loadout;
 mod oauth;
 mod plugin;
@@ -9,9 +10,6 @@ mod web;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
 use std::path::Path;
-
-/// Session root every argv command falls back to when none is named.
-const DEFAULT_SESSION_ROOT: &str = ".eve-chat";
 
 fn usage() -> ! {
     eprintln!("usage: eve [web [session-root] [--port <port>]]");
@@ -48,6 +46,9 @@ fn usage() -> ! {
     eprintln!("       eve list <session-segments-dir>");
     eprintln!("       eve resume --headless <session-root> <session-id>");
     eprintln!("       eve eval run <fixtures-dir>");
+    eprintln!("       eve goals status [session-root] [--json]");
+    eprintln!("       eve goals progress [session-root] [--json]");
+    eprintln!("       eve goals cursor [session-root] [--json]");
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!("With no subcommand, eve starts the local web workbench.");
@@ -234,30 +235,7 @@ fn main() {
             };
             run_eval(Path::new(&dir));
         }
-        CommandId::Goals => {
-            // `eve goals quarantine [session-root]`: the one supported
-            // repair for a goal ledger that no longer opens. The session
-            // itself stays fail-closed, so this runs before any open.
-            let rest: Vec<String> = args.collect();
-            let words: Vec<&str> = rest.iter().map(String::as_str).collect();
-            let root = match words.as_slice() {
-                ["quarantine"] => Path::new(DEFAULT_SESSION_ROOT),
-                ["quarantine", root] => Path::new(root),
-                _ => usage(),
-            };
-            match session::quarantine_goal_ledger(root) {
-                Ok(quarantined) => {
-                    println!(
-                        "goal ledger quarantined at {}; the next open starts with no active goal",
-                        quarantined.display()
-                    );
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::exit(1);
-                }
-            }
-        }
+        CommandId::Goals => goals::run(args.collect()),
         CommandId::Model
         | CommandId::Docs
         | CommandId::Policy

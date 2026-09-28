@@ -158,6 +158,54 @@ so no checkpoint captures it and no restore brings it back: the
 repair moved it out of the ledger's life, and only the operator's
 own rename can put it back.
 
+## Reading the ledger from a shell
+
+A session owns goal mutations. Everything *else* — an operator at a
+prompt, a script, or an orchestrator on the next step — needs the same
+facts read without a workbench, and needs them most exactly when a
+session will not open at all. So three read-only verbs sit beside the
+repair, on the same argv-only surface:
+
+```
+eve goals status   [session-root] [--json]   # the active goal: id, objective
+eve goals progress [session-root] [--json]   # its latest progress report
+eve goals cursor   [session-root] [--json]   # where the journal stands
+```
+
+All three go through `eve_goals::GoalLedger` — the same reader
+`ChatSession` uses, opened with the same session and branch identity —
+and none of them can journal: there is no verb here that opens,
+reports, completes or blocks a goal. The cursor is the ledger's
+`cursor()`, the writer's high-water, which is the sequence a reader
+resumes after; it survives a reopen, and an empty ledger reports no
+cursor rather than sequence 0.
+
+Two rules the reads are built around:
+
+- **A ledger that will not open is unreadable, not empty.** "no active
+  goal" from a journal that could not be replayed is exactly the
+  silence about an unprovable goal this contract refuses elsewhere. A
+  read that cannot replay exits **1**, says the ledger at
+  `<root>/goals` is unreadable, and names the repair; with `--json` the
+  same failure is `{"error":"goal-ledger-unreadable","message":…,"repair":"eve goals quarantine <session-root>"}`
+  on stderr, where `repair` is the command itself rather than a
+  sentence, so a script can print or run it. Usage errors exit 2.
+- **Reading a root with no ledger creates nothing.** A verb that stopped
+  only after the journal existed would materialise a ledger as a side
+  effect of looking at one, and the next read would look like there had
+  always been a goal there. The absence is reported as its own state
+  (`no goal ledger at <path>`, `"present":false`) rather than as an
+  empty ledger.
+
+`--json` prints one object per line on stdout, carrying the same facts
+as the text form: `status` reports `active` (or `null`),
+`progress` reports the last `Progress` record **in durable journal
+order** (not the in-memory projection) and `null` when the active goal
+has reported nothing yet, and `cursor` reports `cursor` plus `records`.
+Every answer also carries `present`, so a missing ledger is
+distinguishable from an empty one. Every value is escaped, so an
+objective full of quotes cannot forge a field.
+
 ## Approval surface
 
 The crate exposes registry metadata for host approval catalogs:

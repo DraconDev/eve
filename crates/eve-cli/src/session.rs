@@ -992,7 +992,11 @@ fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(
 /// Opens the goal ledger for `root`. One call site for a fresh open and
 /// for every reattach, so a reopened ledger is constructed the same way
 /// the first one was.
-fn open_goal_ledger(root: &Path) -> Result<eve_goals::GoalLedger, String> {
+/// Opens the goal ledger the session owns, with the identity the session
+/// writes it under. Shared with the argv reads in [`crate::goals`] so a
+/// reader and the session can never disagree about which ledger, or which
+/// session, they are talking about.
+pub(crate) fn open_goal_ledger(root: &Path) -> Result<eve_goals::GoalLedger, String> {
     eve_goals::GoalLedger::open(
         &root.join("goals"),
         eve_core::SessionId::new("chat").expect("static session id"),
@@ -1038,6 +1042,8 @@ fn quarantined_ledger_path(root: &Path) -> PathBuf {
 /// running session would leave its writer holding a path that no longer
 /// exists. The `<root>/goals.lock` sidecar stays where it is — a lock is
 /// live state, not journal state, and the next open re-locks it.
+/// The one supported repair for a goal ledger that no longer opens,
+/// exposed to the argv surface in [`crate::goals`].
 pub(crate) fn quarantine_goal_ledger(root: &Path) -> Result<PathBuf, String> {
     use eve_core::lock::{LockError, SessionLock};
     let goals = root.join("goals");
@@ -1419,7 +1425,7 @@ fn read_snapshot_file(
 }
 
 /// Encodes one JSON string value (quoting done by the caller).
-fn json_escape(text: &str) -> String {
+pub(crate) fn json_escape(text: &str) -> String {
     let mut out = String::new();
     append_json_string(&mut out, text);
     out
