@@ -1211,10 +1211,11 @@ let active = 'chat';
 let discovered = [];
 function rec(sid){
   if (!sessions[sid]) sessions[sid] = {state:'', turn:[], note:[], pending:'', events:'', busy:false, approval:null};
+  const r = sessions[sid];
   // A tab's lifecycle notes are a transcript, not a log: keep the last few
   // so a page left open all day cannot grow one without bound.
   if (r.note.length > 8) r.note = r.note.slice(r.note.length - 8);
-  return sessions[sid];
+  return r;
 }
 function render(){
   const r = rec(active);
@@ -2212,6 +2213,178 @@ mod tests {
         assert!(
             INDEX_HTML.contains("r.note.length > 8"),
             "a tab's lifecycle notes are capped, not accumulated forever"
+        );
+    }
+
+    /// The page script, as `node` sees it: a DOM and `fetch` stub, then
+    /// the served script verbatim, then the drives.
+    ///
+    /// This exists because string assertions cannot see a runtime error, and
+    /// one shipped that way (a note cap reading a `const` from the wrong
+    /// scope) left every page call throwing while the whole suite stayed
+    /// green. The script is executed or this test fails — including when
+    /// `node` is missing, because a check that quietly stops checking is
+    /// how that defect survived.
+    fn page_script_with_drives(drives: &str) -> String {
+        page_script(served_page_script(), drives)
+    }
+
+    /// The served page's script, verbatim.
+    fn served_page_script() -> &'static str {
+        INDEX_HTML
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(script, _)| script)
+            .expect("the served page carries one script block")
+    }
+
+    fn page_script(body: &str, drives: &str) -> String {
+        let session_list = r#"{"sessions":[{"id":"alpha","high_water":2,"phase":"ready","status":"idle"},{"id":"beta","high_water":null,"phase":"busy","status":"session busy"}]}"#;
+        format!(
+            r##"const OUT = [];
+function el(id){{ return {{id, textContent:'', innerHTML:'', hidden:false}}; }}
+const NODES = {{state: el('state'), events: el('events'), turn: el('turn'),
+  tabs: el('tabs'), approval: el('approval'), 'approval-text': el('approval-text'),
+  prompt: el('prompt')}};
+globalThis.document = {{getElementById: (id) => NODES[id] || el(id)}};
+const BODIES = {{
+  '/api/v1/sessions': {{status:200, body: '{session_list}'}},
+  '/api/v1/session?session=alpha': {{status:200, body: '{{"id":"alpha","pending_approval":null}}'}},
+  '/api/v1/session?session=beta': {{status:200, body: '{{"id":"beta","pending_approval":null}}'}},
+}};
+globalThis.fetch = async (url) => {{
+  const key = String(url).split('?')[0];
+  const body = BODIES[key] || {{status:404, body: '{{"error":"not-found"}}'}};
+  return {{status: body.status, async text(){{ return body.body; }},
+           headers: {{get: () => 'application/json'}}, body: null}};
+}};
+process.on('unhandledRejection', (error) => {{ OUT.push('THROWN: ' + error); }});
+{body}
+{drives}
+console.log(OUT.join('\n'));
+"##,
+            session_list = session_list,
+        )
+    }
+
+    /// A temp directory unique to one invocation: the page tests share a
+    /// process, and a shared directory removed by whichever finished first
+    /// made the *next* run fail for a reason that had nothing to do with the
+    /// page.
+    fn page_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("eve-web-page-{}-{tag}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// `node` from `PATH`. Required, not optional: a check that quietly
+    /// stops checking is how a page that threw on every call stayed green.
+    fn node_binary() -> std::ffi::OsString {
+        let probe = std::process::Command::new("node").arg("--version").output();
+        match probe {
+            Ok(out) if out.status.success() => "node".into(),
+            _ => panic!(
+                "node is required to execute the served page: the page's own \
+                 runtime errors are invisible to string assertions, and that is \
+                 how a ReferenceError shipped green"
+            ),
+        }
+    }
+
+    fn run_page_script(drives: &str) -> std::process::Output {
+        let node = node_binary();
+        let dir = page_temp_dir("run");
+        let script = dir.join("page.mjs");
+        std::fs::write(&script, page_script_with_drives(drives)).expect("write page");
+        let out = std::process::Command::new(node)
+            .arg(&script)
+            .output()
+            .expect("node runs the page");
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn page_output(drives: &str) -> String {
+        let out = run_page_script(drives);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The drives both page runs perform: discovery, a tab click, the note
+    /// cap. The broken-copy run uses the same drives, so the free
+    /// identifier it introduces is actually reached.
+    const PAGE_DRIVES: &str = r#"
+await loadSessions();
+OUT.push('tabs: ' + NODES.tabs.innerHTML);
+OUT.push('active: ' + active);
+OUT.push('busyMarked: ' + (NODES.tabs.innerHTML.includes('beta · busy')));
+select('beta');
+OUT.push('afterSelect: ' + active);
+const r = rec('alpha');
+for (let i = 0; i < 20; i++) r.note.push({role:'note', text:'n' + i});
+OUT.push('noteCap: ' + rec('alpha').note.length);
+"#;
+
+    /// The served script actually runs: discovery fills the tab bar, the
+    /// active tab is marked, a second session can be selected, and the note
+    /// cap keeps a tab's transcript bounded.
+    #[test]
+    fn the_served_page_script_runs() {
+        let out = run_page_script(PAGE_DRIVES);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "the served page script must evaluate clean:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("THROWN"),
+            "no call on the page may throw:\n{stdout}"
+        );
+        assert!(stdout.contains("tabs: <button class=\"on\""), "{stdout}");
+        assert!(stdout.contains("alpha</button> <button"), "{stdout}");
+        assert!(stdout.contains("busyMarked: true"), "{stdout}");
+        assert!(stdout.contains("afterSelect: beta"), "{stdout}");
+        assert!(stdout.contains("noteCap: 8"), "{stdout}");
+    }
+
+    /// The page harness itself has to bite. A copy of the served script
+    /// with one identifier broken the way the shipped one was must make the
+    /// same harness fail, or the check above proves nothing.
+    #[test]
+    fn the_page_harness_fails_on_a_broken_script() {
+        let broken = INDEX_HTML.replacen(
+            "function rec(sid){\n  if (!sessions[sid])",
+            "function rec(sid){\n  if (neverDeclared.x) console.log(neverDeclared.x);\n  if (!sessions[sid])",
+            1,
+        );
+        assert_ne!(broken, INDEX_HTML, "the fixture actually broke the script");
+        let body = broken
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(script, _)| script)
+            .expect("script block");
+        let dir = page_temp_dir("broken");
+        let script_path = dir.join("broken.mjs");
+        std::fs::write(&script_path, page_script(body, PAGE_DRIVES)).expect("write");
+        let node = node_binary();
+        let out = std::process::Command::new(node)
+            .arg(&script_path)
+            .output()
+            .expect("node runs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success() || combined.contains("THROWN"),
+            "a script with a free identifier must not pass as clean:\n{combined}"
         );
     }
 

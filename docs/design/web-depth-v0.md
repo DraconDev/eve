@@ -391,9 +391,30 @@ chat is running a turn"}`.
   screen and any that is busy; per-session state, turn, views and
   approvals are kept apart; a read or a stream that resolves after a
   switch is dropped, and a busy session does not remove the other tabs
-  (`a_busy_session_is_listed_as_busy_without_hiding_the_others` plus
-  the page assertions over the tab bar, the per-session record, the
-  two drop guards, and the absence of the old single session field).
+  (`a_busy_session_is_listed_as_busy_without_hiding_the_others`).
+- The page script **runs** in CI, not just in review. A string
+  assertion cannot see a `ReferenceError`, and one shipped that way: a
+  note cap read a `const` from the wrong scope, every page call threw,
+  and the whole suite stayed green. `the_served_page_script_runs`
+  executes the served script under `node` with a DOM and `fetch` stub,
+  drives discovery, a tab click and the note cap, and asserts the tab
+  bar, the active mark, the busy mark, the switch and the cap; the page
+  is dead on arrival if it throws. `the_page_harness_fails_on_a_broken_
+  script` runs the same harness over a copy with one free identifier and
+  requires it to be refused, so the check itself is proven to bite.
+  Both require `node` on `PATH` and fail without it — a check that
+  quietly stops checking is how that defect survived.
+- The busy mark is **observed** where it can be and **declared
+  unobservable** where it cannot. The page harness feeds the renderer
+  the exact row `json_sessions` emits for a busy session and asserts the
+  tab is marked `· busy`, and the service test proves the daemon emits
+  that row for a session a turn owns while the others keep being served.
+  What cannot be observed is the row *arriving over HTTP during a
+  turn*: the transport serves one connection at a time, so a list
+  request issued mid-turn waits for the turn to end (measured: 1.71 s,
+  returning the session already committed). That is a property of this
+  transport, not a gap in the page, and the contract does not claim
+  otherwise.
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an
