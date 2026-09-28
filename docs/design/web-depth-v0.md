@@ -162,6 +162,37 @@ existing session seams.
    failed before the first request and the loop reported
    `Cancelled` at its first checkpoint. A turn that is running
    reports a cancelled round; the turn after it runs normally.
+2e. **An Ask is answered in the browser, and the answer
+   streams.** `POST /api/v1/approval` with
+   `Accept: text/event-stream` answers the pending approval and then
+   reports whatever that answer unblocked, on the same terms as clause
+   2c: `text`/`line` frames as the call settles and the chain continues,
+   a terminal `done`, and a closed stream stopping the chain (2d).
+   Answering is a streamed write because it is a long one — the answer
+   settles the call and continues the follow-up chain it unblocked, so a
+   receipt alone would leave the page silent for the length of that
+   chain. Without the header the route still answers its `202` receipt.
+
+   The **lock policy**, decided here rather than assumed: an Ask is what
+   a turn *returns*, so while one is pending the session is idle and
+   unlocked — an approval is never waiting behind the call it is asking
+   about, and the answer's blocking acquire cannot wait. Answering then
+   owns the session for as long as the chain it unblocked runs: during
+   that window the read routes answer `session-busy` (2a) and a second
+   connection is not read (the transport is serial), which is why the
+   answer is the streamed write that 2d can stop. A second *prompt*
+   submitted while an approval is pending is refused by name
+   (`submit-failed`, "an approval is pending"), because a second line
+   would join a chain whose call history the journal has not settled.
+   An unknown session is `not-found`, a decision outside
+   allow/deny/cancel is `invalid-request`, and a missing `decision` is a
+   `400` before any frame is written.
+
+   The page renders the approval `/api/v1/session` already reports
+   (`pending_approval`) as a card with Allow, Deny and Discard, and a
+   busy session shows no card, because a turn that owns the session has
+   no approval to answer.
+
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:
@@ -323,6 +354,14 @@ chat is running a turn"}`.
   `/`-prefixed line after a stop is served and lands on disk, not
   refused by the latch the stop left set — a slash line never
   reaches `submit`, so it has to clear the cancels where it starts.
+- Approvals (contract 2e): an Ask is answered from the browser and the
+  settled call runs — the test writes a file, lets the page allow the
+  edit, and reads the file back, because an approval that reported
+  success without running anything is the failure this contract is
+  about. The answer settles inside a budget with no turn running (the
+  lock policy above), its frames carry what the settlement painted, and
+  the same POST without the stream header still gets its `202` receipt;
+  a missing decision is refused with a `400` before any frame.
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an

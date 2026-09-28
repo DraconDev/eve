@@ -358,6 +358,39 @@ impl SessionService for CliWebService {
         Ok(Self::receipt(&locked, "queued"))
     }
 
+    /// Answering an Ask, reported as it happens. The blocking lock is right
+    /// here, and it does not wait: an Ask is what a turn *returns*, so the
+    /// session is idle and unlocked while one is pending — the answer owns
+    /// the session for as long as the chain it unblocked runs, and during
+    /// that the read routes answer `session-busy` (clause 2a) while a client
+    /// that closes the answer stream stops the chain (clause 2d).
+    fn answer_stream(
+        &self,
+        session: &str,
+        decision: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<CommandReceipt, ServiceError> {
+        if !matches!(decision, "allow" | "deny" | "cancel") {
+            return Err(ServiceError::new(
+                "invalid-request",
+                "decision must be allow, deny, or cancel",
+            ));
+        }
+        let mut locked = self.lock(session)?;
+        let cancel = locked.turn_cancel_handle();
+        let mut guarded = |event: eve_web::StreamEvent| {
+            let result = emit(event);
+            if result.is_err() {
+                cancel.cancel();
+            }
+            result
+        };
+        locked
+            .answer_web_stream(decision, &mut guarded)
+            .map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
+        Ok(Self::receipt(&locked, "answered"))
+    }
+
     /// An approval answer queues like a prompt: a turn that is waiting on
     /// the operator has already released the lock, so the blocking acquire
     /// is the same deliberate policy as [`Self::submit`].
@@ -1155,6 +1188,76 @@ mod tests {
             Some(banner) if banner.starts_with("cancelled") => {}
             other => panic!("the round reads as cancelled, not a failure: {other:?}"),
         }
+    }
+
+    /// The lock policy, pinned: an Ask is what a turn *returns*, so the
+    /// session is idle and unlocked while one waits — which is why the
+    /// answer route can take the blocking lock without ever waiting for it.
+    /// Answering then owns the session for as long as the chain it unblocked
+    /// runs, reports that chain over the stream, and a closed stream stops
+    /// it. Both halves are here: the answer settles inside a budget with no
+    /// turn running, and the chain's text arrives as frames.
+    #[test]
+    fn a_pending_approval_is_answered_from_the_stream_and_settles_it() {
+        let dir = root();
+        let mut service = CliWebService::open(&dir, None).expect("opens");
+        // A destructive call under an ask-first policy parks an approval: the
+        // turn has returned, so the session is free. The edited file lives
+        // outside the session root, whose quota walk refuses foreign files.
+        let project = root();
+        let target = project.join("approved.txt");
+        std::fs::write(&target, "before\n").expect("fixture file");
+        service
+            .submit_stream("chat", "/policy ask", &mut |_| Ok(()))
+            .expect("the policy line is accepted");
+        let _ = service.submit_stream(
+            "chat",
+            &format!("/edit {} :: before :: after", target.display()),
+            &mut |_| Ok(()),
+        );
+        {
+            let session = service.lock("chat").expect("session lock");
+            assert!(
+                session.view.permission().is_some(),
+                "the call is waiting for an approval"
+            );
+        }
+        let started = std::time::Instant::now();
+        let mut events: Vec<eve_web::StreamEvent> = Vec::new();
+        let receipt = {
+            let mut sink = |event: eve_web::StreamEvent| {
+                events.push(event);
+                Ok(())
+            };
+            service.answer_stream("chat", "allow", &mut sink)
+        };
+        let receipt = receipt.expect("an answer settles");
+        assert!(receipt.accepted, "{receipt:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "answering a pending approval does not wait for a turn: {:?}",
+            started.elapsed()
+        );
+        let session = service.lock("chat").expect("session lock");
+        assert!(
+            session.view.permission().is_none(),
+            "the approval is gone once answered"
+        );
+        // The answer dispatched the call: the frames reported the lines the
+        // settlement painted, and the call itself ran.
+        let frames: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                eve_web::StreamEvent::Line { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !frames.is_empty(),
+            "the settled call is reported over the stream: {frames:?}"
+        );
+        let after = std::fs::read_to_string(&target).expect("the file the call edited");
+        assert_eq!(after, "after\n", "the approved call ran");
     }
 
     /// A cancel must not poison the session whatever the next line is.

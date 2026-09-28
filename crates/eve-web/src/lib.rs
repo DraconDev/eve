@@ -111,6 +111,22 @@ pub trait SessionService {
         emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
     ) -> Result<CommandReceipt, ServiceError>;
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError>;
+    /// Answers a pending approval and reports what follows it.
+    ///
+    /// Answering is a streamed write for the same reason submitting is: the
+    /// answer settles the call and may continue a whole follow-up chain, so
+    /// its receipt would arrive minutes after the operator pressed Allow with
+    /// nothing in between. A client that closes the stream cancels the chain
+    /// (clause 2d), and a service that refuses before emitting anything --
+    /// an unknown session, a busy one, or a decision that is not
+    /// allow/deny/cancel -- must return the error without emitting, so the
+    /// transport can still answer with a status code.
+    fn answer_stream(
+        &self,
+        session: &str,
+        decision: &str,
+        emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
+    ) -> Result<CommandReceipt, ServiceError>;
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError>;
     /// View-vs-journal divergence over assistant text, in order.
     fn diff(&self, session: &str) -> Result<DiffReport, ServiceError>;
@@ -387,17 +403,21 @@ fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> i
 /// and only a client that asks for a stream gets one.
 fn is_event_stream_prompt(request: &Request) -> bool {
     request.method == "POST"
-        && request.path.split('?').next() == Some("/api/v1/prompt")
+        && matches!(
+            request.path.split('?').next(),
+            Some("/api/v1/prompt") | Some("/api/v1/approval")
+        )
         && request
             .header("accept")
             .is_some_and(|accept| accept.contains("text/event-stream"))
 }
 
-/// Serves one turn as an event stream. The response header goes out with
-/// the first event, not before: a service that refuses before emitting
-/// anything (unknown session, busy session, a pending approval) still gets
-/// the ordinary status code and JSON error body, because no byte of the
-/// stream exists yet to contradict.
+/// Serves one streamed write — a prompt submit or an approval answer — as
+/// an event stream. The response header goes out with the first event, not
+/// before: a service that refuses before emitting anything (unknown
+/// session, busy session, a pending approval) still gets the ordinary
+/// status code and JSON error body, because no byte of the stream exists
+/// yet to contradict.
 fn stream_turn<S: SessionService>(
     stream: &mut TcpStream,
     request: &Request,
@@ -406,8 +426,16 @@ fn stream_turn<S: SessionService>(
     let Some(session) = form_value(&request.body, "session") else {
         return write_response(stream, &Response::json(400, missing_field("session")));
     };
-    let Some(text) = form_value(&request.body, "text") else {
-        return write_response(stream, &Response::json(400, missing_field("text")));
+    let approval = request.path.split('?').next() == Some("/api/v1/approval");
+    let Some(argument) = form_value(&request.body, if approval { "decision" } else { "text" })
+    else {
+        return write_response(
+            stream,
+            &Response::json(
+                400,
+                missing_field(if approval { "decision" } else { "text" }),
+            ),
+        );
     };
     let started = std::time::Instant::now();
     let mut writer = FrameWriter {
@@ -436,7 +464,8 @@ fn stream_turn<S: SessionService>(
         }
         Ok(())
     };
-    match service.submit_stream(&session, &text, &mut emit) {
+    let call = service_call(service, &session, &argument, approval, &mut emit);
+    match call {
         Ok(receipt) => {
             if !writer.failed {
                 let bytes = writer.written;
@@ -458,6 +487,24 @@ fn stream_turn<S: SessionService>(
         }
     }
     writer.finish()
+}
+
+/// Runs the streamed write the request asked for. An approval answer is a
+/// streamed write for the same reason a prompt is: answering can continue a
+/// whole follow-up chain, so a client that only got a receipt would stare at
+/// a silent page for the length of that chain.
+fn service_call<S: SessionService>(
+    service: &S,
+    session: &str,
+    argument: &str,
+    approval: bool,
+    emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
+) -> Result<CommandReceipt, ServiceError> {
+    if approval {
+        service.answer_stream(session, argument, emit)
+    } else {
+        service.submit_stream(session, argument, emit)
+    }
 }
 
 fn missing_field(field: &str) -> String {
@@ -1148,6 +1195,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <button onclick="showView('commands')">Commands</button>
 <button onclick="showView('usage')">Usage</button>
 <pre id="state">loading…</pre>
+<div id="approval" hidden><p id="approval-text"></p><button onclick="answer('allow')">Allow</button><button onclick="answer('deny')">Deny</button><button onclick="answer('cancel')">Discard</button></div>
 <pre id="turn">no turn yet</pre>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <pre id="events"></pre>
@@ -1156,7 +1204,33 @@ async function req(path, options={}) { const r=await fetch(path, options); retur
 function isBusy(r){ return r.status===503 && r.body.indexOf('"error":"session-busy"')>=0; }
 function show(el, r){ const out=document.getElementById(el); out.textContent = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; }
 async function loadSessions(){const r=await req('/api/v1/sessions'); if(isBusy(r)) return; try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
-async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); show('state', r); if(isBusy(r)) return; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
+async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); show('state', r); if(isBusy(r)) return; showApproval(r); const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
+// The Ask the session is waiting on, as a card. An approval is what a turn
+// *returns*, so the session is idle while one is pending and this route can
+// be read; a busy session has no approval to show.
+function showApproval(r){
+  const box=document.getElementById('approval');
+  if (r.status!==200){ box.hidden=true; return; }
+  let state=null;
+  try{ state=JSON.parse(r.body); }catch(e){ box.hidden=true; return; }
+  const pending=state.pending_approval;
+  if (!pending){ box.hidden=true; return; }
+  document.getElementById('approval-text').textContent = 'approve '+pending.tool+': '+(pending.detail||'');
+  box.hidden=false;
+}
+// Answering settles the call and continues whatever chain it unblocked, so
+// it streams like a submit: the tool result and the chain's text arrive as
+// they are produced, and closing the stream stops the chain.
+async function answer(decision){
+  const s=document.getElementById('session').value;
+  document.getElementById('approval').hidden=true;
+  turnLines=[]; noteTurn(decision+'…');
+  const r=await streamPost('/api/v1/approval?session='+encodeURIComponent(s), 'session='+encodeURIComponent(s)+'&decision='+encodeURIComponent(decision));
+  if(isBusy(r)){show('state', r); return;}
+  if(!r.streamed && r.status>=400){noteTurn('answer refused: '+r.body); return;}
+  document.getElementById('approval').hidden=true;
+  loadState();
+}
 async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); show('events', r);}
 // A streamed turn: lines the daemon has already written appear here as it
 // writes them, so the page needs no Refresh. The state pane is refreshed
@@ -1200,7 +1274,7 @@ async function streamPost(path, body){
   turnController = new AbortController();
   turnRunning = true;
   let res;
-  try { res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body, signal:turnController.signal}); }
+  try { res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body: body||'', signal:turnController.signal}); }
   catch(e){ turnRunning=false; return {status:0, body:'', aborted:true}; }
   const type = res.headers.get('content-type')||'';
   if (type.indexOf('text/event-stream')<0) return {status:res.status, body:await res.text()};
@@ -1306,6 +1380,22 @@ mod tests {
             })
         }
         fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "answered".into(),
+                high_water: Some(2),
+            })
+        }
+        fn answer_stream(
+            &self,
+            _: &str,
+            decision: &str,
+            emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
+        ) -> Result<CommandReceipt, ServiceError> {
+            let _ = emit(StreamEvent::Line {
+                role: "system",
+                text: format!("call {decision}"),
+            });
             Ok(CommandReceipt {
                 accepted: true,
                 message: "answered".into(),
@@ -1574,6 +1664,14 @@ mod tests {
         fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
             Err(ServiceError::new("session-busy", "a turn owns it"))
         }
+        fn answer_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
+        ) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
         fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
             Err(ServiceError::new("session-busy", "a turn owns it"))
         }
@@ -1683,6 +1781,23 @@ mod tests {
         }
         fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
             Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn answer_stream(
+            &self,
+            _: &str,
+            _: &str,
+            emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
+        ) -> Result<CommandReceipt, ServiceError> {
+            for event in &self.events {
+                if emit(event.clone()).is_err() {
+                    return Err(ServiceError::new("session-busy", "a turn owns it"));
+                }
+            }
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "answered".into(),
+                high_water: Some(7),
+            })
         }
         fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
             Err(ServiceError::new("not-found", "unknown session"))
@@ -1862,6 +1977,86 @@ mod tests {
             409
         );
         assert_eq!(reason_phrase(409), "Conflict");
+    }
+
+    /// The Ask a session is waiting on is a card, and answering it streams:
+    /// the answer settles the call and continues whatever chain it
+    /// unblocked, so a receipt alone would leave the page silent for the
+    /// length of that chain.
+    #[test]
+    fn the_page_renders_and_answers_a_pending_approval() {
+        assert!(
+            INDEX_HTML.contains("showApproval") && INDEX_HTML.contains("pending_approval"),
+            "the page reads the approval the state route already reports"
+        );
+        for decision in ["allow", "deny", "cancel"] {
+            assert!(
+                INDEX_HTML.contains(&format!("answer('{decision}')")),
+                "the page offers {decision}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("'/api/v1/approval?session='")
+                && INDEX_HTML.contains("streamPost("),
+            "the answer goes through the approval route as a stream"
+        );
+        assert!(
+            INDEX_HTML.contains("r.status!==200") && INDEX_HTML.contains("box.hidden=true"),
+            "a busy session shows no approval, because it cannot have one"
+        );
+    }
+
+    /// An approval answer asked for as a stream answers frames and ends
+    /// with its own terminal frame, and the same POST without the header
+    /// still gets the `202` receipt — the negotiation is unchanged by the
+    /// second streamed write.
+    #[test]
+    fn an_approval_answer_asked_for_as_a_stream_answers_frames() {
+        let port = serve_fake();
+        let body = "session=chat&decision=allow";
+        let raw = round_trip(
+            port,
+            &format!(
+                "POST /api/v1/approval?session=chat HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(
+            raw.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"),
+            "the answer streams like a submit: {raw:?}"
+        );
+        assert!(
+            raw.contains("event: line\ndata: {\"role\":\"system\",\"text\":\"call allow\"}"),
+            "the settled call is reported: {raw:?}"
+        );
+        assert!(raw.contains("event: done"), "{raw:?}");
+
+        let plain = round_trip(
+            port,
+            &format!(
+                "POST /api/v1/approval?session=chat HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(
+            plain.starts_with("HTTP/1.1 202 Accepted"),
+            "without the header it is still the receipt: {plain:?}"
+        );
+        assert!(plain.contains("\"message\":\"answered\""), "{plain:?}");
+    }
+
+    /// A missing decision is refused before any frame: the status code is
+    /// the client's answer, so a malformed answer must not open a stream.
+    #[test]
+    fn a_streamed_approval_without_a_decision_is_refused() {
+        let port = serve_fake();
+        let raw = round_trip(
+            port,
+            "POST /api/v1/approval?session=chat HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 12\r\n\r\nsession=chat",
+        );
+        assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw:?}");
+        assert!(raw.contains("missing decision"), "{raw:?}");
+        assert!(!raw.contains("text/event-stream"), "{raw:?}");
     }
 
     /// The bounds, proved red: a service that emits one enormous reply

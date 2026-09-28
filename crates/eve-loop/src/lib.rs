@@ -959,8 +959,16 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// the single source of truth, so internally-consumed sequences
     /// (core-built terminal frames) can never slip the loop's cursor.
     /// Nothing is consumed by peeking; a refused frame burns nothing.
+    /// The next sequence the journal will accept.
+    ///
+    /// Read the *written* high water, not the durable one: a call's intent
+    /// frame is appended and not yet synced when the output frame is built, so
+    /// the durable mark still pointed at the frame before it and the output
+    /// was handed a sequence the intent had already used. The writer refused
+    /// it as a non-dense sequence, and an approval the operator had just
+    /// granted died with `turn failed` instead of running the call.
     fn peek_sequence(&self) -> Result<Sequence, WriterError> {
-        match self.writer.high_water() {
+        match self.written_high_water() {
             None => Ok(Sequence::FIRST),
             Some(high) => high.next().map_err(|_| {
                 WriterError::Journal(eve_core::journal::JournalError::SequenceExhausted)
@@ -968,9 +976,15 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         }
     }
 
+    fn written_high_water(&self) -> Option<Sequence> {
+        self.writer
+            .written_high_water()
+            .or_else(|| self.writer.high_water())
+    }
+
     /// Re-chains ancestry after a successful journal mutation.
     fn sync_parent(&mut self) {
-        self.parent = self.writer.high_water();
+        self.parent = self.written_high_water();
     }
 
     /// Appends one envelope frame with dense loop-tracked sequencing.

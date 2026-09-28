@@ -1839,13 +1839,50 @@ impl ChatSession {
     }
 
     pub(crate) fn answer_web(&mut self, decision: &str) {
-        let key = match decision {
+        let key = Self::answer_key(decision);
+        let mut draw = |_: &ChatView| {};
+        self.handle_key(key, &mut draw);
+    }
+
+    /// The answer, reported as it happens.
+    ///
+    /// Answering an Ask settles the call and then continues whatever
+    /// follow-up chain that call unblocked, so a receipt would arrive
+    /// minutes after the operator pressed Allow with nothing in between. The
+    /// streamed surface reports the tool result and the chain's text as they
+    /// are produced, and a client that goes away stops the chain exactly as
+    /// it stops a turn.
+    pub(crate) fn answer_web_stream(
+        &mut self,
+        decision: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<(), WebTurnError> {
+        let key = Self::answer_key(decision);
+        // The chain this answer unblocks runs provider rounds, so it gets its
+        // own cancel rather than inheriting a settled one.
+        self.begin_turn();
+        let mut cursor = StreamCursor::at(self.view.lines().len());
+        // The Ask itself is settled by the answer, so the page has to see it
+        // go: the pending line is the first thing the stream reports.
+        cursor.flush(&self.view, emit);
+        let mut draw = |view: &ChatView| cursor.flush(view, emit);
+        self.handle_key(key, &mut draw);
+        cursor.flush(&self.view, emit);
+        if let Some(banner) = self.view.banner() {
+            return Err(match banner {
+                Banner::Error(text) => WebTurnError::Failed(text.clone()),
+                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
+            });
+        }
+        Ok(())
+    }
+
+    fn answer_key(decision: &str) -> InputKey {
+        match decision {
             "allow" => InputKey::Char('y'),
             "deny" => InputKey::Char('n'),
             _ => InputKey::Esc,
-        };
-        let mut draw = |_: &ChatView| {};
-        self.handle_key(key, &mut draw);
+        }
     }
 
     fn update_status(&mut self, phase: &str, status: &str) {
@@ -8556,6 +8593,40 @@ mod tests {
                 .any(|line| line.contains("opened")),
             "the ledger is attached to the live root: {:?}",
             system_lines(&session)
+        );
+    }
+
+    /// An approval the operator grants must run the call it approved.
+    /// This used to die with `turn failed: writer: non-dense journal
+    /// sequence`: the segment set kept its own copy of the written high
+    /// water, the owner's frames advanced only the journal's, and the call's
+    /// first frame was refused as non-dense. So the browser could show an
+    /// Ask, take the answer, and the approved call never happened.
+    #[test]
+    fn an_approved_call_runs_after_the_ask_is_answered() {
+        let dir = scratch();
+        let project = scratch();
+        let mut chat = session(&dir, None);
+        chat.project_dir = project.clone();
+        let file = project.join("approved.txt");
+        std::fs::write(&file, "before\n").expect("fixture");
+        chat.submit_web("/policy ask").expect("policy");
+        let submitted = chat.submit_web(&format!("/edit {} :: before :: after", file.display()));
+        assert!(
+            submitted.is_ok(),
+            "the edit asked for approval: {submitted:?}"
+        );
+        assert!(chat.view.permission().is_some(), "ask pending");
+        chat.answer_web("allow");
+        assert!(chat.view.permission().is_none(), "the Ask is settled");
+        match chat.view.banner() {
+            Some(banner) => panic!("the approved call failed: {banner:?}"),
+            None => {}
+        }
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the approved file"),
+            "after\n",
+            "the call the operator approved ran"
         );
     }
 

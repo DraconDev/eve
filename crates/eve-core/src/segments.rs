@@ -362,8 +362,14 @@ pub struct SegmentSet {
     /// become durable.
     high: Option<Sequence>,
     /// Highest physically written sequence, including relaxed frames
-    /// awaiting an explicit or threshold commit. Used for dense ordering
-    /// and parent links; never exposed as durable high-water.
+    /// awaiting an explicit or threshold commit. Used for parent links;
+    /// never exposed as durable high-water.
+    ///
+    /// Dense ordering does NOT read this copy: the owner writes its own
+    /// frames straight to the journal, which advances
+    /// `active.written_high_water()`, so this field only ever moves on the
+    /// call paths and lagged behind a committed turn. Ordering reads the
+    /// journal's mark (see `SegmentSet::expected_next`).
     written_high: Option<Sequence>,
     /// Session budget ledger: disk truth plus outstanding reservations.
     ledger: QuotaLedger,
@@ -379,8 +385,17 @@ impl SegmentSet {
         Ok(fs::metadata(segment_path(&self.dir, index))?.len())
     }
 
+    /// The sequence the journal will accept next.
+    ///
+    /// Read the *journal's* written mark, not the copy this set keeps. The
+    /// owner's own frames go straight to the journal, which is what advances
+    /// that mark, while this set's copy only moved on the call paths — so
+    /// the copy lagged behind a committed turn and every call frame after it
+    /// was refused as a non-dense sequence. An approval the operator had
+    /// just granted failed with `turn failed: writer: non-dense journal
+    /// sequence` and the approved call never ran.
     fn expected_next(&self) -> Result<Option<Sequence>, WriterError> {
-        match self.written_high {
+        match self.active.written_high_water() {
             None => Ok(Some(Sequence::FIRST)),
             Some(high) => Ok(Some(
                 high.next().map_err(|_| JournalError::SequenceExhausted)?,
@@ -391,6 +406,15 @@ impl SegmentSet {
     /// Highest durably acknowledged sequence across all segments.
     pub fn high_water(&self) -> Option<Sequence> {
         self.active.high_water()
+    }
+
+    /// Highest complete frame written, which can be ahead of
+    /// [`SegmentSet::high_water`] while frames are uncommitted. A caller
+    /// that allocates the next sequence must read this one: the durable mark
+    /// only advances on a sync, so a frame appended and not yet settled would
+    /// otherwise be handed the sequence the previous frame already used.
+    pub fn written_high_water(&self) -> Option<Sequence> {
+        self.active.written_high_water()
     }
 
     pub fn session(&self) -> &SessionId {
@@ -1358,6 +1382,12 @@ impl LockedSegmentWriter {
 
     pub fn high_water(&self) -> Option<Sequence> {
         self.set.high_water()
+    }
+
+    /// See [`SegmentSet::written_high_water`]: the written mark leads the
+    /// durable one between an append and its sync.
+    pub fn written_high_water(&self) -> Option<Sequence> {
+        self.set.written_high_water()
     }
 
     pub fn summaries(&self) -> &[SegmentSummary] {
