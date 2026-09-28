@@ -8645,9 +8645,30 @@ mod tests {
             error
         );
         drop(live);
+        // The session is gone, so the repair must work -- but the lock it
+        // probes can still be held for a moment by an inherited fd (a
+        // sibling test's pre-exec child), which is a lock timing fact and
+        // not the policy under test. Retry that, bounded, as the passing
+        // open helper does.
+        let start = std::time::Instant::now();
+        let repaired = loop {
+            match quarantine_goal_ledger(&dir) {
+                Ok(path) => break path,
+                Err(error)
+                    if error.contains("locked")
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => {
+                    panic!("the repair works once the session is gone: {error}");
+                }
+            }
+        };
         assert!(
-            quarantine_goal_ledger(&dir).is_ok(),
-            "the repair works once the session is gone"
+            repaired.join("seg-000001.evej").is_file(),
+            "and it moved the ledger aside: {}",
+            repaired.display()
         );
     }
 
