@@ -38,6 +38,14 @@ const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
 /// cannot hold a connection for as long as its provider takes.
 const STREAM_DEADLINE: Duration = Duration::from_secs(300);
 
+/// The client went away mid-stream. Returned by a stream's emitter so the
+/// service can stop the turn it is running: work nobody is watching must
+/// not hold the only session lock the daemon has. The transport cannot do
+/// this itself — it is inside the turn's own emit callback, and the session
+/// it would have to reach is the one already borrowed by that turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSinkClosed;
+
 /// What a turn reports while it runs. Transport-neutral: the HTTP layer
 /// owns the framing, the service owns the meaning.
 ///
@@ -81,11 +89,17 @@ pub trait SessionService {
     /// Runs one turn and reports it as it happens.
     ///
     /// The emitter is called with the view's changes while the turn runs and
-    /// with a terminal event when it settles. A service that refuses before
-    /// emitting anything (`not-found`, `session-busy`, a pending approval)
-    /// must return the error without emitting, so the transport can still
-    /// answer with an ordinary status code; a failure after the first event
-    /// is reported as [`StreamEvent::Failed`] instead.
+    /// with a terminal event when it settles. It returns [`StreamSinkClosed`]
+    /// once the client is gone, and a service that has a turn to stop should
+    /// stop it: that is the only cancel path that exists while the transport
+    /// serves one connection at a time, because a cancel request on a second
+    /// connection cannot even be read until this call returns.
+    ///
+    /// A service that refuses before emitting anything (`not-found`,
+    /// `session-busy`, a pending approval) must return the error without
+    /// emitting, so the transport can still answer with an ordinary status
+    /// code; a failure after the first event is reported as
+    /// [`StreamEvent::Failed`] instead.
     ///
     /// The streamed text is the view's own projection. The journal stays
     /// authoritative, and the terminal event carries the durable high-water
@@ -94,7 +108,7 @@ pub trait SessionService {
         &self,
         session: &str,
         text: &str,
-        emit: &mut dyn FnMut(StreamEvent),
+        emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
     ) -> Result<CommandReceipt, ServiceError>;
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError>;
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError>;
@@ -402,16 +416,25 @@ fn stream_turn<S: SessionService>(
         truncated: false,
         open: false,
         failed: false,
+        closed: false,
         started,
     };
     let mut emit = |event: StreamEvent| {
-        // A client that stopped reading loses frames, not the turn: the
-        // failure is remembered, the socket is left alone, and the session
-        // still commits. A stream cut without a terminal event is how the
-        // client learns it missed something.
-        if !writer.failed && writer.push(&event).is_err() {
-            writer.failed = true;
+        // A client that stopped reading is told so, and the service decides
+        // what that means: with one connection at a time, a closed stream is
+        // the only cancel that can reach a running turn, and work nobody is
+        // watching must not keep the only session lock busy. Until the
+        // service answers, writes are skipped rather than retried, so a dead
+        // peer costs one failed write.
+        if writer.failed {
+            return Err(StreamSinkClosed);
         }
+        if writer.push(&event).is_err() {
+            writer.failed = true;
+            writer.closed = true;
+            return Err(StreamSinkClosed);
+        }
+        Ok(())
     };
     match service.submit_stream(&session, &text, &mut emit) {
         Ok(receipt) => {
@@ -448,6 +471,9 @@ struct FrameWriter<'a> {
     truncated: bool,
     open: bool,
     failed: bool,
+    /// The peer went away mid-stream: reported to the service, which stops
+    /// the turn rather than running it for nobody.
+    closed: bool,
     started: std::time::Instant,
 }
 
@@ -883,6 +909,10 @@ fn error_response(error: ServiceError) -> Response {
         // the client to treat it as permanent. 503 with a named code keeps
         // "busy" answerable rather than turning it into a wait.
         "session-busy" => 503,
+        // A turn that was cancelled is the request conflicting with the
+        // session's state — the operator asked for it — and the code is what
+        // a client branches on, not the class of the failure.
+        "turn-cancelled" => 409,
         // A failed prompt submit reaches here after the session
         // attempted it (journal, provider, or turn failure), so it
         // is a server-side failure, not a malformed request. Finer
@@ -1154,32 +1184,74 @@ function handleFrame(frame){
   if (name==='line') pushTurn(payload.role, turnPending + (payload.text||''));
   else if (name==='text') appendTurn(payload.role, turnPending + (payload.text||''));
   else if (name==='reset') resetTurn();
+  else if (name==='failed' && payload.code==='turn-cancelled') noteTurn('turn cancelled'+(payload.message?': '+payload.message:''));
   else if (name==='failed') noteTurn('turn failed: '+turnPending+(payload.message||''));
   else if (name==='done') noteTurn('committed through journal sequence '+(payload.high_water===null||payload.high_water===undefined?'?':payload.high_water));
   turnPending='';
 }
+// The controller of the turn in flight. Cancel aborts it: the daemon serves
+// one connection at a time, so a cancel request on a second connection
+// cannot be read until the turn is over -- closing the stream is how a
+// running turn learns to stop, and the transport reports the closed sink to
+// it. `turnRunning` says which case this is.
+let turnController=null;
+let turnRunning=false;
 async function streamPost(path, body){
-  const res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body});
+  turnController = new AbortController();
+  turnRunning = true;
+  let res;
+  try { res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body, signal:turnController.signal}); }
+  catch(e){ turnRunning=false; return {status:0, body:'', aborted:true}; }
   const type = res.headers.get('content-type')||'';
   if (type.indexOf('text/event-stream')<0) return {status:res.status, body:await res.text()};
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer='';
-  for(;;){
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    buffer += decoder.decode(chunk.value, {stream:true});
-    let cut = buffer.indexOf('\n\n');
-    while (cut >= 0){
-      handleFrame(buffer.slice(0, cut));
-      buffer = buffer.slice(cut+2);
-      cut = buffer.indexOf('\n\n');
+  try {
+    for(;;){
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, {stream:true});
+      let cut = buffer.indexOf('\n\n');
+      while (cut >= 0){
+        handleFrame(buffer.slice(0, cut));
+        buffer = buffer.slice(cut+2);
+        cut = buffer.indexOf('\n\n');
+      }
     }
-  }
+  } catch(e){ turnRunning=false; return {status:0, body:'', aborted:true}; }
+  turnRunning=false;
   return {status:200, body:'', streamed:true};
 }
 async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; turnLines=[]; noteTurn('working…'); const r=await streamPost('/api/v1/prompt','session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)); if(isBusy(r)){show('state', r); return;} if(!r.streamed && r.status>=400){noteTurn('submit refused: '+r.body); return;} document.getElementById('prompt').value=''; loadState();}
-async function cancel(){const s=document.getElementById('session').value; const r=await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); if(isBusy(r)){show('state', r); return;} loadState();}
+// Cancel: a running turn is stopped by closing its stream, because the
+// daemon cannot be asked twice at once. An idle session has no stream to
+// close, so the route is the cancel there -- and it answers busy for a
+// session a turn owns, which is a true answer, not a failed cancel.
+async function cancel(){
+  const s=document.getElementById('session').value;
+  if (turnRunning && turnController){
+    noteTurn('cancelling…');
+    turnController.abort();
+    await settleAfterCancel();
+    return;
+  }
+  const r=await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'});
+  if(isBusy(r)){show('state', r); return;}
+  loadState();
+}
+// The daemon winds the turn down after the stream closes, so the state can
+// still be busy for a moment. Poll a bounded number of times, and say what
+// the session settled as rather than showing a busy notice.
+async function settleAfterCancel(){
+  for (let attempt=0; attempt<40; attempt++){
+    await new Promise(r=>setTimeout(r,250));
+    const s=document.getElementById('session').value;
+    const r=await req('/api/v1/session?session='+encodeURIComponent(s));
+    if (r.status===200){ document.getElementById('state').textContent=r.body; return; }
+  }
+  noteTurn('cancel requested; the session is still busy');
+}
 loadSessions().then(loadState);
 </script>
 "#;
@@ -1251,7 +1323,7 @@ mod tests {
             &self,
             _: &str,
             text: &str,
-            emit: &mut dyn FnMut(StreamEvent),
+            emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
         ) -> Result<CommandReceipt, ServiceError> {
             for piece in ["echo: ", text] {
                 emit(StreamEvent::Text {
@@ -1420,6 +1492,32 @@ mod tests {
             "the page joins a payload that arrived in pieces; a split frame it \
              dropped silently would leave the operator with nothing"
         );
+    }
+
+    /// Cancel closes the stream: the daemon serves one connection at a
+    /// time, so a cancel request on a second connection is not read until
+    /// the turn is over. The page therefore aborts the turn it is watching
+    /// and then polls the state — a bounded wait that shows how the session
+    /// settled instead of printing the busy answer it got on the way.
+    #[test]
+    fn the_page_cancels_by_closing_the_stream_it_is_watching() {
+        assert!(
+            INDEX_HTML.contains("new AbortController()")
+                && INDEX_HTML.contains("signal:turnController.signal"),
+            "the turn is fetched with a controller the page can abort"
+        );
+        assert!(
+            INDEX_HTML.contains("turnController.abort()"),
+            "cancel aborts the turn in flight"
+        );
+        assert!(
+            INDEX_HTML.contains("settleAfterCancel") && INDEX_HTML.contains("r.status===200"),
+            "cancel waits for the session to settle and shows its state"
+        );
+        assert!(
+            INDEX_HTML.contains("payload.code==='turn-cancelled'"),
+            "a cancelled turn reads as cancelled, not as a provider failure"
+        );
         assert!(
             INDEX_HTML.contains("id=\"turn\""),
             "the streamed turn has somewhere to render"
@@ -1483,7 +1581,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &mut dyn FnMut(StreamEvent),
+            _: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
         ) -> Result<CommandReceipt, ServiceError> {
             Err(ServiceError::new("session-busy", "a turn owns it"))
         }
@@ -1605,7 +1703,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            emit: &mut dyn FnMut(StreamEvent),
+            emit: &mut dyn FnMut(StreamEvent) -> Result<(), StreamSinkClosed>,
         ) -> Result<CommandReceipt, ServiceError> {
             for event in &self.events {
                 emit(event.clone());
@@ -1732,6 +1830,38 @@ mod tests {
             !raw.contains("event: done"),
             "a failed turn never claims to be done: {raw:?}"
         );
+    }
+
+    /// A turn the operator stopped is its own outcome on the wire: a
+    /// `failed` frame carrying `turn-cancelled`, and the same code mapped to
+    /// 409 when the outcome is known before a response is open. A client
+    /// branches on the code, so a stop must never arrive as a provider
+    /// failure.
+    #[test]
+    fn a_cancelled_turn_reports_its_own_code() {
+        let mut streamer = Streamer::from(vec![StreamEvent::Text {
+            role: "assistant",
+            delta: "half a th".to_string(),
+        }]);
+        streamer.fail_after = Some(ServiceError::new("turn-cancelled", "turn cancelled"));
+        let port = serve_streamer(streamer);
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw:?}");
+        assert!(
+            raw.contains("event: failed\ndata: {\"code\":\"turn-cancelled\""),
+            "the code the client branches on is on the wire: {raw:?}"
+        );
+        assert!(
+            !raw.contains("event: done"),
+            "a stopped turn is not done: {raw:?}"
+        );
+        // The same code before a response is open: a conflict with the
+        // session's state, not a server fault.
+        assert_eq!(
+            error_response(ServiceError::new("turn-cancelled", "x")).status,
+            409
+        );
+        assert_eq!(reason_phrase(409), "Conflict");
     }
 
     /// The bounds, proved red: a service that emits one enormous reply

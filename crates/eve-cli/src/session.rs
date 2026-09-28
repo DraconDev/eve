@@ -1575,7 +1575,11 @@ impl StreamCursor {
         }
     }
 
-    fn flush(&mut self, view: &ChatView, emit: &mut dyn FnMut(eve_web::StreamEvent)) {
+    fn flush(
+        &mut self,
+        view: &ChatView,
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) {
         let lines = view.lines();
         // The open line is complete as soon as a later line exists; the
         // client already holds its text, so nothing is emitted for it.
@@ -1588,11 +1592,16 @@ impl StreamCursor {
         }
         while self.closed + 1 < lines.len() {
             let line = &lines[self.closed];
-            emit(eve_web::StreamEvent::Line {
+            let sent = emit(eve_web::StreamEvent::Line {
                 role: stream_role(line.role),
                 text: line.text.clone(),
             });
             self.closed += 1;
+            // The client is gone; the caller is told so through the emitter
+            // and stops the turn. Nothing more is emitted either way.
+            if sent.is_err() {
+                return;
+            }
         }
         let Some(line) = lines.get(self.closed) else {
             return;
@@ -1600,25 +1609,33 @@ impl StreamCursor {
         if self.open != Some(self.closed) {
             // An empty line frame starts the line the deltas append to, so
             // one client rule covers every event.
-            emit(eve_web::StreamEvent::Line {
+            if emit(eve_web::StreamEvent::Line {
                 role: stream_role(line.role),
                 text: String::new(),
-            });
+            })
+            .is_err()
+            {
+                return;
+            }
             self.open = Some(self.closed);
             self.sent = 0;
         }
         if line.text.len() < self.sent {
             // A provider retry cleared the line and repaints it; the client
             // must drop what it buffered or both copies show.
-            emit(eve_web::StreamEvent::Reset {
+            if emit(eve_web::StreamEvent::Reset {
                 role: stream_role(line.role),
-            });
+            })
+            .is_err()
+            {
+                return;
+            }
             self.sent = 0;
         }
         if line.text.len() > self.sent {
             let delta = line.text[self.sent..].to_string();
             self.sent = line.text.len();
-            emit(eve_web::StreamEvent::Text {
+            let _ = emit(eve_web::StreamEvent::Text {
                 role: stream_role(line.role),
                 delta,
             });
@@ -1631,6 +1648,41 @@ fn stream_role(role: Role) -> &'static str {
         Role::User => "user",
         Role::Assistant => "assistant",
         Role::System => "system",
+    }
+}
+
+/// How a web turn ended.
+///
+/// A refusal (bad input, an approval already pending) and a failure are
+/// both errors, but a cancelled turn is neither: it is what the operator
+/// asked for. Reporting it as `submit-failed` told an operator who
+/// pressed stop that the provider had failed, so the kind travels with
+/// the detail instead of being flattened into one string.
+#[derive(Debug)]
+pub(crate) enum WebTurnError {
+    Refused(String),
+    Failed(String),
+    Cancelled(String),
+}
+
+impl std::fmt::Display for WebTurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+impl WebTurnError {
+    pub(crate) fn detail(&self) -> &str {
+        match self {
+            Self::Refused(detail) | Self::Failed(detail) | Self::Cancelled(detail) => detail,
+        }
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Refused(_) | Self::Failed(_) => "submit-failed",
+            Self::Cancelled(_) => "turn-cancelled",
+        }
     }
 }
 
@@ -1659,6 +1711,27 @@ impl ChatSession {
         self.turn_cancel.cancel();
     }
 
+    /// A handle to the running turn's provider cancel, for a holder that
+    /// cannot borrow the session: the web transport cancels from inside the
+    /// turn's own emit callback, and the flag is what that call sets.
+    pub(crate) fn turn_cancel_handle(&self) -> std::rc::Rc<eve_provider::CancelFlag> {
+        self.turn_cancel.clone()
+    }
+
+    /// Clears the cancels the previous turn already accounted for.
+    ///
+    /// Both flags are latches with no expiry, and a session that was
+    /// cancelled once used to refuse every later turn -- the provider read
+    /// failed before the first request, and the loop reported `Cancelled` at
+    /// its first checkpoint. A cancel belongs to the turn it stopped. The
+    /// flags are cleared in place rather than replaced, so a handle taken
+    /// before the turn started (the web transport's) is still the flag the
+    /// running round reads.
+    fn begin_turn(&mut self) {
+        self.turn_cancel.reset();
+        self.agent_loop.reset_cancel();
+    }
+
     /// Named journal snapshots, sorted ascending (names only —
     /// the web checkpoints route never ships snapshot bytes).
     pub(crate) fn checkpoint_names(&self) -> Vec<String> {
@@ -1681,7 +1754,7 @@ impl ChatSession {
     /// cleared first so a stale error from an earlier submit cannot
     /// fail this one; the web surface owns this session and never
     /// projects the banner elsewhere.
-    pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), String> {
+    pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), WebTurnError> {
         let mut draw = |_: &ChatView| {};
         self.view.clear_banner();
         // The keyboard path routes every key to a pending approval until it
@@ -1698,7 +1771,7 @@ impl ChatSession {
             let reason =
                 "an approval is pending; answer it before submitting another line".to_string();
             self.view.show_error(&reason);
-            return Err(reason);
+            return Err(WebTurnError::Refused(reason));
         }
         if text.starts_with('/') {
             self.run_slash(text);
@@ -1706,11 +1779,10 @@ impl ChatSession {
             self.submit(text, &mut draw);
         }
         if let Some(banner) = self.view.banner() {
-            let detail = match banner {
-                Banner::Error(text) => text.clone(),
-                Banner::Cancelled(text) => text.clone(),
-            };
-            return Err(detail);
+            return Err(match banner {
+                Banner::Error(text) => WebTurnError::Failed(text.clone()),
+                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
+            });
         }
         Ok(())
     }
@@ -1731,14 +1803,14 @@ impl ChatSession {
     pub(crate) fn submit_web_stream(
         &mut self,
         text: &str,
-        emit: &mut dyn FnMut(eve_web::StreamEvent),
-    ) -> Result<(), String> {
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<(), WebTurnError> {
         self.view.clear_banner();
         if self.pending_tool.is_some() {
             let reason =
                 "an approval is pending; answer it before submitting another line".to_string();
             self.view.show_error(&reason);
-            return Err(reason);
+            return Err(WebTurnError::Refused(reason));
         }
         let mut cursor = StreamCursor::at(self.view.lines().len());
         if text.starts_with('/') {
@@ -1749,11 +1821,10 @@ impl ChatSession {
         }
         cursor.flush(&self.view, emit);
         if let Some(banner) = self.view.banner() {
-            let detail = match banner {
-                Banner::Error(text) => text.clone(),
-                Banner::Cancelled(text) => text.clone(),
-            };
-            return Err(detail);
+            return Err(match banner {
+                Banner::Error(text) => WebTurnError::Failed(text.clone()),
+                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
+            });
         }
         Ok(())
     }
@@ -1873,11 +1944,18 @@ pub(crate) struct ChatSession {
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
     followup: Option<FollowupChain>,
-    /// Session-owned provider cancel, set by `/cancel` (the web route and
-    /// Ctrl-C both land there). A turn used to build its own flag, so a
-    /// cancel could not reach an in-flight stream: one submitted line could
-    /// hold the single-threaded workbench for the whole chain.
-    turn_cancel: eve_provider::CancelFlag,
+    /// Provider cancel for the turn in flight, set by a cancel (the web
+    /// route and Ctrl-C both land there). A turn used to build its own flag,
+    /// so a cancel could not reach an in-flight stream: one submitted line
+    /// could hold the single-threaded workbench for the whole chain.
+    ///
+    /// A handle rather than a value, because the web transport has to be
+    /// able to set it from inside the turn's own emit callback without
+    /// borrowing the session it is already mutably borrowed by. It is
+    /// replaced at the start of every turn: a flag that outlived its turn
+    /// made the *next* turn start cancelled, which is why cancelling from
+    /// the browser used to be unusable.
+    turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -2004,7 +2082,7 @@ impl ChatSession {
             loadout_status,
             tool_defs,
             followup: None,
-            turn_cancel: eve_provider::CancelFlag::new(),
+            turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -2919,6 +2997,7 @@ impl ChatSession {
     }
 
     pub(crate) fn submit(&mut self, text: &str, draw: &mut dyn FnMut(&ChatView)) {
+        self.begin_turn();
         if let Some(command) = text.strip_prefix('!') {
             if command.trim().is_empty() {
                 self.view
@@ -2968,7 +3047,7 @@ impl ChatSession {
                     &context,
                     super::turn::context_budget(&provider.model),
                     &self.tool_defs,
-                    &self.turn_cancel,
+                    self.turn_cancel.as_ref(),
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
@@ -3000,6 +3079,17 @@ impl ChatSession {
                             pricing_version,
                         };
                         (outcome.text, Some(billed), outcome.tool_calls)
+                    }
+                    Err(eve_provider::ProviderError::Cancelled) => {
+                        // A cancelled round is not a provider failure: the
+                        // operator asked for it, the partial text is not
+                        // journaled, and the page has to be able to say
+                        // "cancelled" rather than render it as an error.
+                        self.view
+                            .show_cancelled("turn cancelled: nothing was journaled");
+                        self.update_status("provider", "cancelled");
+                        self.persist_ui_state();
+                        return;
                     }
                     Err(error) => {
                         self.view
@@ -3758,7 +3848,7 @@ impl ChatSession {
                 history,
                 super::turn::context_budget(&live.model),
                 &self.tool_defs,
-                &self.turn_cancel,
+                self.turn_cancel.as_ref(),
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
@@ -5649,14 +5739,14 @@ mod tests {
             .submit_web("a second line while a call awaits approval")
             .expect_err("a second line is refused, not admitted");
         assert!(
-            error.contains("approval is pending"),
+            error.detail().contains("approval is pending"),
             "the reason names the blocker: {error}"
         );
         let error = chat
             .submit_web(&format!("/edit {} :: before :: later", target.display()))
             .expect_err("a second destructive call is refused");
         assert!(
-            error.contains("approval is pending"),
+            error.detail().contains("approval is pending"),
             "the reason names the blocker: {error}"
         );
         chat.submit_web("/checkpoint sneaky")

@@ -498,6 +498,17 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.cancel.store(true, Ordering::SeqCst);
     }
 
+    /// Clears a cancel that has already been accounted for.
+    ///
+    /// A cancel belongs to the turn it stopped, not to the session: the
+    /// flag is a latch with no expiry, so a session that was cancelled once
+    /// refused every later turn at the loop's first checkpoint. Only valid
+    /// between turns -- clearing it while a round is in flight would
+    /// resurrect a cancelled one.
+    pub fn reset_cancel(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
     }

@@ -165,6 +165,16 @@ impl CancelFlag {
         self.flag.store(true, Ordering::SeqCst);
     }
 
+    /// Clears a flag that has already been accounted for.
+    ///
+    /// A cancel belongs to the round it stopped, not to the session: the
+    /// flag is a latch, so a session cancelled once would fail every later
+    /// turn at its first read. Only valid between turns -- clearing it
+    /// while a round is in flight would resurrect a cancelled one.
+    pub fn reset(&self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+
     /// True once [`CancelFlag::cancel`] ran.
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::SeqCst)

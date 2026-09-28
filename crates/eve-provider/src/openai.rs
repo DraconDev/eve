@@ -228,6 +228,17 @@ pub struct OpenAiAdapter {
     idle_timeout: Duration,
 }
 
+/// A read failure under a set cancel flag is a cancel. Cancel wins all
+/// ties, so an operator who stopped a turn is never told the provider
+/// failed on the very read the stop was waiting for.
+fn cancel_wins(error: ProviderError, cancel: &CancelFlag) -> ProviderError {
+    if cancel.is_cancelled() {
+        ProviderError::Cancelled
+    } else {
+        error
+    }
+}
+
 impl OpenAiAdapter {
     /// Binds config to a target with the OpenAI-compatible shape.
     /// Refuses empty hosts and empty models loudly; clamps idle
@@ -559,6 +570,11 @@ impl OpenAiAdapter {
     /// completes. Cancel is checked after every delivery and every
     /// read; a set flag at `[DONE]` still reports `Cancelled`
     /// (cancel wins all ties).
+    ///
+    /// A read that *fails* while the flag is set is a cancel too. Without
+    /// that, a cancel against a provider that has gone quiet was reported as
+    /// the idle timeout it raced with, so the operator who pressed stop was
+    /// told the provider failed.
     fn read_sse(
         &self,
         conn: &mut Conn,
@@ -623,7 +639,10 @@ impl OpenAiAdapter {
                 }
                 let mut left = size;
                 while left > 0 {
-                    let piece = conn.take_exact(left.min(8192))?;
+                    let piece = match conn.take_exact(left.min(8192)) {
+                        Ok(piece) => piece,
+                        Err(error) => return Err(cancel_wins(error, cancel)),
+                    };
                     if feed(&piece, &mut parser, &mut state, &mut finish, &mut total)? {
                         return finish.ok_or_else(|| {
                             ProviderError::Protocol(
@@ -647,7 +666,10 @@ impl OpenAiAdapter {
                     Some(n) => n.min(8192),
                     None => 8192,
                 };
-                match conn.read_piece(max)? {
+                match conn
+                    .read_piece(max)
+                    .map_err(|error| cancel_wins(error, cancel))?
+                {
                     Some(piece) => {
                         if let Some(n_left) = left.as_mut() {
                             *n_left -= piece.len();

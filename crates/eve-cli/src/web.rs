@@ -320,7 +320,7 @@ impl SessionService for CliWebService {
         let mut locked = self.lock(session)?;
         locked
             .submit_web(text)
-            .map_err(|detail| ServiceError::new("submit-failed", detail))?;
+            .map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
         Ok(Self::receipt(&locked, "queued"))
     }
 
@@ -328,7 +328,7 @@ impl SessionService for CliWebService {
         &self,
         session: &str,
         text: &str,
-        emit: &mut dyn FnMut(eve_web::StreamEvent),
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
     ) -> Result<CommandReceipt, ServiceError> {
         // The streaming surface is the same write as `submit`, so it takes
         // the blocking lock: this call *is* the turn, and the transport
@@ -336,9 +336,25 @@ impl SessionService for CliWebService {
         // (unknown session, a poisoned lock) is returned without emitting,
         // so the transport can still answer with a status code.
         let mut locked = self.lock(session)?;
-        locked
-            .submit_web_stream(text, emit)
-            .map_err(|detail| ServiceError::new("submit-failed", detail))?;
+        // The cancel handle is taken before the turn and kept beside it, not
+        // inside the session: a closed stream is reported from the emit
+        // callback, which runs while the session is already mutably
+        // borrowed by this very call. The flag is shared, so setting it here
+        // reaches the same round the turn is reading from.
+        let cancel = locked.turn_cancel_handle();
+        let mut guarded = |event: eve_web::StreamEvent| {
+            let result = emit(event);
+            if result.is_err() {
+                // The client is gone: stop the round rather than finish work
+                // nobody is watching and hold the only session lock while
+                // doing it. The turn winds down on its own terms -- nothing
+                // is journaled, and the next turn starts with a fresh flag.
+                cancel.cancel();
+            }
+            result
+        };
+        let outcome = locked.submit_web_stream(text, &mut guarded);
+        outcome.map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
         Ok(Self::receipt(&locked, "queued"))
     }
 
@@ -358,15 +374,29 @@ impl SessionService for CliWebService {
         Ok(Self::receipt(&locked, "answered"))
     }
 
-    /// Cancel answers busy rather than waiting, and the answer is honest
-    /// about what it means: a cancel that lost the lock race did not cancel
-    /// anything, and the page says so. Blocking here would buy nothing
-    /// anyway — the turn it waits for is the turn it would have cancelled,
-    /// and by the time the lock frees there is no round left to stop.
+    /// Cancel a session that is not streaming, and answer busy for one that
+    /// is.
+    ///
+    /// The 2026-09-27 decision put cancel on the fast path with every other
+    /// read route, and that half stands: this route still answers
+    /// `session-busy` rather than waiting, because the transport serves one
+    /// connection at a time and a cancel arriving on a second connection
+    /// cannot be read while the turn holds the session. So this route
+    /// cancels an idle session — a pending approval, or the next round — and
+    /// the *streaming* turn is cancelled the only way that can reach it while
+    /// it runs: the client goes away, and the transport reports the closed
+    /// stream to the turn. The page's Cancel button does that; an API client
+    /// cancels an idle session here and is told honestly when the session is
+    /// busy rather than being left waiting.
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError> {
         let mut locked = self.try_lock(session)?;
         locked.agent_loop_cancel();
-        Ok(Self::receipt(&locked, "cancelled"))
+        // Holding the lock proves no turn is running: a turn owns this
+        // session for its whole duration. So the honest answer is that
+        // nothing was running to stop, not a receipt claiming a cancel that
+        // never touched a round. The flags are still set, because a dispatch
+        // already queued against this session stops with them.
+        Ok(Self::receipt(&locked, "no turn was running"))
     }
 
     fn diff(&self, session: &str) -> Result<DiffReport, ServiceError> {
@@ -601,7 +631,7 @@ mod tests {
                 .submit_web("/restore safe")
                 .expect_err("injected failure surfaces in the receipt");
             assert!(
-                error.contains("live session recovered"),
+                error.detail().contains("live session recovered"),
                 "the receipt narrates the fallback recovery: {error:?}"
             );
         }
@@ -726,10 +756,12 @@ mod tests {
             service.state("chat").is_ok(),
             "a settled session serves the read routes again"
         );
-        assert!(
-            service.cancel("chat").is_ok(),
-            "a settled session answers cancel: {:?}",
-            service.cancel("chat").err()
+        let idle = service
+            .cancel("chat")
+            .expect("a settled session answers cancel");
+        assert_eq!(
+            idle.message, "no turn was running",
+            "an idle cancel says what it did instead of claiming a stop"
         );
         assert!(
             service.list_sessions().is_ok(),
@@ -968,7 +1000,10 @@ mod tests {
             .len();
         let mut events: Vec<eve_web::StreamEvent> = Vec::new();
         let receipt = {
-            let mut sink = |event: eve_web::StreamEvent| events.push(event);
+            let mut sink = |event: eve_web::StreamEvent| {
+                events.push(event);
+                Ok(())
+            };
             service.submit_stream("chat", "a streamed line", &mut sink)
         };
         let receipt = receipt.expect("a settled turn returns its receipt");
@@ -1018,6 +1053,161 @@ mod tests {
         );
     }
 
+    /// A provider that never answers, so a turn stays in flight until it is
+    /// cancelled: the HTTP request is accepted and then the connection is
+    /// held open, which is what a real provider looks like between tokens.
+    fn serve_stalled_provider() -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                // Read the request, answer nothing, and hold the socket: the
+                // turn waits here until its cancel closes it.
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => head.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                let _ = stream.flush();
+                // Park until the client goes away.
+                let mut sink = [0u8; 64];
+                while let Ok(count) = stream.read(&mut sink) {
+                    if count == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+        base
+    }
+
+    /// A closed stream is the cancel. While a turn streams on its own
+    /// connection the daemon cannot be asked twice, so the client going away
+    /// is the only signal that can reach the round in flight — and the turn
+    /// must stop, journal nothing, and leave the session usable. This is the
+    /// policy the 2026-09-27 busy decision is re-opened into: reads and the
+    /// cancel route keep answering busy; a running turn is stopped by
+    /// closing its stream.
+    #[test]
+    fn a_closed_stream_cancels_the_turn_in_flight() {
+        let base = serve_stalled_provider();
+        let dir = root();
+        let service = CliWebService::open(
+            &dir,
+            Some(live_on_with_idle(
+                "gpt-4o-mini",
+                &base,
+                std::time::Duration::from_millis(300),
+            )),
+        )
+        .expect("opens");
+        let started = std::time::Instant::now();
+        let mut frames = 0_u32;
+        let receipt = {
+            // The client reads the first frame and then goes away, exactly
+            // as a browser whose Cancel button aborted the fetch.
+            let mut sink = |event: eve_web::StreamEvent| {
+                if let eve_web::StreamEvent::Text { .. } = event {
+                    frames += 1;
+                }
+                Err(eve_web::StreamSinkClosed)
+            };
+            service.submit_stream("chat", "a turn nobody watches", &mut sink)
+        };
+        // A cancelled round is its own outcome, not a `submit-failed`: the
+        // transport has to be able to say "cancelled" to the page, because
+        // the operator who pressed stop was not told the provider failed.
+        let failure = receipt.expect_err("a cancelled round reports the stop");
+        assert_eq!(failure.code, "turn-cancelled", "{failure:?}");
+        assert!(
+            failure.message.contains("cancelled"),
+            "the detail says so too: {failure:?}"
+        );
+        let session = service.lock("chat").expect("session lock");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the stalled round was cancelled rather than waited out: {:?}",
+            started.elapsed()
+        );
+        let lines: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("a turn nobody watches") && line.starts_with("you:")),
+            "a cancelled turn journaled no user line: {lines:?}"
+        );
+        let banner = session.view.banner().map(|banner| match banner {
+            eve_web::view::Banner::Cancelled(text) => format!("cancelled: {text}"),
+            eve_web::view::Banner::Error(text) => format!("error: {text}"),
+        });
+        match &banner {
+            Some(banner) if banner.starts_with("cancelled") => {}
+            other => panic!("the round reads as cancelled, not a failure: {other:?}"),
+        }
+    }
+
+    /// A cancel must not poison the session: the flag that ended one turn
+    /// used to stay set, so the next turn started cancelled and failed
+    /// before it made a request. Every turn now starts with a fresh one.
+    #[test]
+    fn a_cancelled_turn_leaves_the_next_one_able_to_run() {
+        let base = serve_stalled_provider();
+        let dir = root();
+        let service = CliWebService::open(
+            &dir,
+            Some(live_on_with_idle(
+                "gpt-4o-mini",
+                &base,
+                std::time::Duration::from_millis(300),
+            )),
+        )
+        .expect("opens");
+        {
+            let mut gone = |_event: eve_web::StreamEvent| Err(eve_web::StreamSinkClosed);
+            service.submit_stream("chat", "a turn to cancel", &mut gone);
+        }
+        // The first service still owns the session's kernel lock; the next
+        // one opens after it is gone, exactly as a restart would.
+        drop(service);
+        // A provider that answers immediately, so the second turn must reach
+        // the wire and come back with text.
+        let next = serve_usage_turns(vec![("the next turn".to_string(), 3, 5)]);
+        let service =
+            CliWebService::open(&dir, Some(live_on("gpt-4o-mini", &next))).expect("reopens");
+        let mut events: Vec<eve_web::StreamEvent> = Vec::new();
+        {
+            let mut sink = |event: eve_web::StreamEvent| {
+                events.push(event);
+                Ok(())
+            };
+            service
+                .submit_stream("chat", "the next line", &mut sink)
+                .expect("the next turn runs");
+        }
+        let streamed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                eve_web::StreamEvent::Text { delta, .. } => Some(delta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            streamed.contains("the next turn"),
+            "the next turn is not born cancelled: {streamed:?}"
+        );
+    }
+
     /// Serves scripted text turns with usage, one per connection. Each
     /// scripted reply arrives as one provider frame, so a turn produces one
     /// delta.
@@ -1052,6 +1242,18 @@ mod tests {
             }
         });
         base
+    }
+
+    /// A live provider with a chosen idle timeout, so a test can make a
+    /// stalled provider give up quickly instead of waiting the 30s default.
+    fn live_on_with_idle(model: &str, base_url: &str, idle: std::time::Duration) -> LiveProvider {
+        let mut config = eve_provider::ProviderConfig::new(base_url, "k", model);
+        config.idle_timeout = idle;
+        LiveProvider {
+            name: "mock".to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&config).expect("mock config"),
+        }
     }
 
     fn live_on(model: &str, base_url: &str) -> LiveProvider {

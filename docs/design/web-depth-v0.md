@@ -79,7 +79,8 @@ existing session seams.
    operator's input. Cancel is the one write on the fast path,
    because blocking would only ever wait for the turn it was
    meant to stop; a busy answer says honestly that nothing was
-   cancelled.
+   cancelled. Clause 2d re-opens what a *fast* cancel can actually
+   reach, now that a turn can stream.
 2c. **A turn may stream, on the connection that causes it.**
    `POST /api/v1/prompt` with `Accept: text/event-stream` answers
    `200 text/event-stream` and reports the turn as it happens;
@@ -116,17 +117,51 @@ existing session seams.
    above, never dropped; one response writes at most 2 MiB, past
    which the stream stops and the terminal frame says
    `"truncated":true`; each write carries the 5s connection deadline,
-   and the response itself is open for at most 300s. The stream is
-   best-effort: a client that stops reading loses frames, not the
-   turn — the turn still commits, and a stream that ends without its
-   terminal frame is how the client learns it missed something.
-   Nothing keeps the connection warm while a provider is silent; a
-   client that needs liveness polls `/api/v1/session`.
+   and the response itself is open for at most 300s. Nothing keeps
+   the connection warm while a provider is silent; a client that
+   needs liveness polls `/api/v1/session`.
 
-   While a turn streams on its connection, the serial transport
-   serves no other connection, so the page cannot answer an
-   approval or cancel until the turn ends. That is the next
-   contract change, not a property this one claims.
+   A client that goes away mid-stream is a **cancel**: the
+   transport reports the closed sink to the service, the service sets
+   the running round's cancel, and the turn winds down on its own
+   terms — the provider round ends, the journal keeps nothing from it,
+   and the terminal frame is `failed` with `"code":"turn-cancelled"`
+   (`409` when the same outcome is reported before a response is
+   open). The text the operator had already seen stays in the view,
+   because they did see it; the journal is the record of what
+   completed, so `/diff` is where that difference is visible. A
+   round that was cancelled is never reported as a provider failure,
+   even when the cancel arrived on the very read that then failed:
+   cancel wins all ties.
+
+2d. **Cancel, re-opened (2026-09-28).** The 2026-09-27 decision put
+   cancel on the fast path with every other read route, so
+   `POST /api/v1/cancel` answers `session-busy` while a turn owns
+   the session. That half stands and is now reachable: while a turn
+   streams, a cancel request on a second connection *can* be read,
+   and it answers busy rather than waiting. It is also, on its own,
+   useless for the case the operator cares about, because the
+   transport serves one connection at a time and the request cannot
+   reach the turn it was meant to stop. So a running turn is
+   cancelled on the path that never waits — the one it is on — by
+   the client closing it (clause 2c), and the route is the cancel
+   for an idle session. Two honest answers, not one hedge:
+   - a turn in flight: the client aborts its stream, the daemon
+     stops the round, and the page waits (bounded, 40 tries at
+     250ms) for the session to settle and then shows how it
+     settled — `status=cancelled`, not a busy notice;
+   - an idle session: the route sets the cancel flags and answers
+     `202 {"message":"no turn was running", …}`, because holding
+     the session lock proves no turn is running. A receipt claiming
+     a cancel that touched no round was the old behaviour.
+
+   A cancel belongs to the turn it stopped, not to the session: both
+   the provider flag and the loop's cancel latch are cleared at the
+   start of every turn. They used to be latches with no expiry, so a
+   session cancelled once refused every later turn — the provider read
+   failed before the first request and the loop reported
+   `Cancelled` at its first checkpoint. A turn that is running
+   reports a cancelled round; the turn after it runs normally.
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:
@@ -272,6 +307,16 @@ chat is running a turn"}`.
   the frames, so the frames are shown to carry the turn's own
   lines exactly once, and the page test pins the negotiation, the
   reader, the `cont` join, and every event name.
+- Cancel (contract 2d): a stream whose client disappears mid-turn
+  cancels that turn — the emitter is told the sink closed, the
+  adapter sets the running round's cancel, the round ends as
+  `turn-cancelled` rather than a provider failure, and the journal
+  keeps nothing from it; the very next turn runs normally (both
+  against a stalled provider, with the cancel proven to arrive
+  before the socket's own idle deadline). An idle session's cancel
+  answers `no turn was running`, and a session a turn owns still
+  answers `session-busy`. The page aborts its stream and polls for
+  the settled state (string-asserted with the rest of the page).
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an
