@@ -219,6 +219,38 @@ existing session seams.
    the whole journal, and a bounded event feed says to re-read with
    a later cursor. Nothing prints a raw JSON body into a pane.
 
+2g. **Assistant output is markdown, rendered by the page itself.**
+   A reply is parsed into the elements it wrote -- ATX headings
+   (mapped to `h3`..`h6`, because the page owns `h1`/`h2` and a reply
+   must not outrank the page around it), consecutive-item `ul`/`ol`
+   lists nested up to `MD.depth`, fenced code with its language as a
+   `lang-*` class, and inline `code` with `**strong**`/`*em*` inside a
+   paragraph. The renderer is a hand-rolled function in the served
+   page: **no CDN, no network, no vendored bundle** -- there is
+   nothing to keep in step with the page and nothing that can reach
+   off it, and the test refuses the page outright if a `<script
+   src>`, `<link>`, `@import`, `import(` or a URL appears in it. The
+   supported subset is exactly that list: links, tables, raw HTML and
+   a marker with no partner (`2 * 3`, `snake_case_name`) stay the
+   characters they were written as, and markup inside a code span or a
+   fence is never re-parsed.
+
+   Every number in `MD` bounds the **work** one message may cost, and
+   each bound degrades to text that says which bound it hit rather
+   than truncating silently or growing without limit: `message`
+   65536 UTF-8 bytes (not parsed at all), `line` 8192 bytes (that one
+   line shown as text, the rest of the reply still rendered),
+   `blocks` 500 (a stop marker), `inlines` 2000 (the characters it
+   stopped parsing stay characters), `depth` 4 list levels. A
+   degraded line is clipped to 2000 characters for layout and says how
+   much of it is not on screen. An unclosed fence runs to the end of
+   the message, which `message` has already bounded.
+   `assistant_markdown_renders_bounded_elements` drives the served
+   page under `node` and asserts the elements, their order, the
+   verbatim fence, each bound, the malformed cases and the no-CDN
+   rule; its cap assertions are red under a raised bound and its
+   element assertions are red with the renderer neutered.
+
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:

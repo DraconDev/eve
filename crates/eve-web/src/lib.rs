@@ -1191,7 +1191,24 @@ const INDEX_HTML: &str = r#"<!doctype html>
 .pane .note{color:#666;font-style:italic}
 .pane .error{color:#a00}
 .pane .lines{margin-top:.4rem}
-.pane pre{background:#f0f0f0;padding:.4rem;margin:.2rem 0;white-space:pre-wrap}</style>
+.pane pre{background:#f0f0f0;padding:.4rem;margin:.2rem 0;white-space:pre-wrap}
+.md{margin:.2rem 0}
+.md>:first-child{margin-top:0}
+.md>:last-child{margin-bottom:0}
+.md h3,.md h4,.md h5,.md h6{font-size:1rem;margin:.5rem 0 .1rem}
+.md ul,.md ol{margin:.2rem 0;padding-left:1.4rem}
+.md li{margin:.1rem 0}
+.md code{background:#e8ecf1;padding:0 .15rem;border-radius:.15rem;font-family:ui-monospace,monospace}
+.md pre code{background:none;padding:0;border-radius:0}
+.md-p{white-space:pre-wrap;overflow-wrap:anywhere}
+.md-role{font-weight:600}
+.md pre,.md-text{overflow-wrap:anywhere}
+.md-text{white-space:pre-wrap}
+#turn{background:#f4f4f4;padding:1rem;white-space:pre-wrap}
+#turn .line{padding:.15rem 0}
+#turn .line+.line{margin-top:.3rem}
+#turn pre{background:#f0f0f0;padding:.4rem;margin:.2rem 0;white-space:pre-wrap}
+.md-stop{color:#666;font-style:italic}</style>
 <h1>Eve Workbench</h1>
 <p>Local session projection. The daemon owns execution; this page only renders state.</p>
 <div id="tabs"></div>
@@ -1204,7 +1221,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <h2>Session</h2>
 <div id="state" class="pane">loading…</div>
 <div id="approval" hidden><p id="approval-text"></p><button onclick="answer('allow')">Allow</button><button onclick="answer('deny')">Deny</button><button onclick="answer('cancel')">Discard</button></div>
-<pre id="turn">no turn yet</pre>
+<div id="turn">no turn yet</div>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <h2>View</h2>
 <div id="view" class="pane">pick a view: diff, checkpoints, commands, usage</div>
@@ -1266,6 +1283,189 @@ function note(text){ return node('div', text, 'note'); }
 function errorLine(text){ return node('div', text, 'error'); }
 function head(text){ return node('div', text, 'head'); }
 function row(k, v){ return node('div', k + ': ' + v, 'row'); }
+// ---- Bounded markdown, rendered here, by hand --------------------------
+// Assistant output is markdown, and this page renders it itself: no CDN,
+// no network, no vendored bundle, so there is nothing to keep in step
+// with the page and nothing that can reach off it. Every number in MD
+// bounds the work one message may cost, so a hostile or merely enormous
+// reply degrades to text instead of becoming the thing that stops the
+// page. The supported subset is headings, consecutive-item lists (nested
+// up to `depth`), fenced code, and inline `code` with `**strong**` and
+// *em* inside a paragraph. Everything else -- links, tables, raw HTML, a
+// marker with no partner -- stays the characters it was written as.
+const MD = {message:65536, line:8192, blocks:500, inlines:2000, depth:4};
+// Shown, not parsed, with the bound it hit. A line too large to parse is
+// still readable: it is shown as text, clipped to a length the pane can
+// lay out, and the clip says how much is not on screen.
+function mdText(text, why){
+  const kept = text.length > 2000 ? text.slice(0, 2000) + '… (first 2000 of ' + utf8Bytes(text) + ' bytes)' : text;
+  return node('pre', kept + (why ? '\n\n(' + why + ')' : ''), 'md-text');
+}
+// One run of text: `code`, **strong**, *em*. A marker with no partner
+// later in the same run stays a character -- a reply that says "2 * 3"
+// does not lose half of itself -- and emphasis is only ever looked for
+// outside a code span, so markup inside one stays characters.
+function mdInline(text, budget){
+  const out = [];
+  let plain = '';
+  const flush = () => { if (plain){ out.push(node('span', plain)); plain = ''; } };
+  let i = 0;
+  while (i < text.length){
+    if (budget.inlines <= 0){ plain += text.slice(i); break; }
+    const c = text.charAt(i);
+    if (c === '`'){
+      const end = text.indexOf('`', i + 1);
+      if (end > i + 1){
+        flush();
+        out.push(node('code', text.slice(i + 1, end)));
+        budget.inlines--;
+        i = end + 1;
+        continue;
+      }
+    }
+    if (c === '*' || c === '_'){
+      const wide = text.charAt(i + 1) === c;
+      const mark = wide ? c + c : c;
+      const close = text.indexOf(mark, i + mark.length);
+      // `_` only closes a word that does not run on, so snake_case_names
+      // stay names rather than becoming emphasis around a fragment.
+      if (close > i + mark.length && (c !== '_' || !/[A-Za-z0-9]/.test(text.charAt(close + 1)))){
+        flush();
+        out.push(node(wide ? 'strong' : 'em', text.slice(i + mark.length, close)));
+        budget.inlines--;
+        i = close + mark.length;
+        continue;
+      }
+    }
+    plain += c;
+    i++;
+  }
+  flush();
+  return out;
+}
+function mdInto(tag, text, cls, budget){
+  const n = node(tag, null, cls);
+  for (const kid of mdInline(text, budget)) n.appendChild(kid);
+  return n;
+}
+function mdBlocks(src, budget){
+  const lines = src.split('\n');
+  const kids = [];
+  const lists = [];                  // {depth, list, item}, innermost last
+  let para = [];
+  const take = () => {
+    if (para.length){
+      kids.push(mdInto('div', para.join('\n'), 'md-p', budget));
+      para = [];
+      budget.blocks--;
+    }
+    lists.length = 0;
+  };
+  for (let i = 0; i < lines.length; i++){
+    const line = lines[i];
+    const size = utf8Bytes(line);
+    if (size > MD.line){
+      // One line past the line cap is not parsed at all: it is shown as
+      // text, names the bound, and the rest of the reply still renders.
+      take();
+      kids.push(mdText(line, 'this line is ' + size + ' bytes, over the ' + MD.line + '-byte line cap'));
+      continue;
+    }
+    if (budget.blocks <= 0){
+      take();
+      kids.push(node('div', '… (render stopped: over the ' + MD.blocks + '-block cap)', 'md-stop'));
+      break;
+    }
+    const fence = /^\s{0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+.-]*)[ \t]*$/.exec(line);
+    if (fence){
+      take();
+      const open = fence[1];
+      const body = [];
+      let closed = false;
+      for (let j = i + 1; j < lines.length; j++){
+        const closer = /^\s{0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[j]);
+        if (closer && closer[1].charAt(0) === open.charAt(0) && closer[1].length >= open.length){
+          closed = true;
+          i = j;
+          break;
+        }
+        body.push(lines[j]);
+      }
+      // An unclosed fence runs to the end of the message, which the
+      // message cap has already bounded.
+      if (!closed) i = lines.length;
+      const pre = node('pre');
+      pre.appendChild(node('code', body.join('\n'), fence[2] ? 'lang-' + fence[2] : null));
+      kids.push(pre);
+      budget.blocks--;
+      continue;
+    }
+    const heading = /^\s{0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/.exec(line);
+    if (heading){
+      take();
+      // The page owns h1 and h2, so a reply's own top heading is an h3
+      // here: a heading inside a reply cannot outrank the page around it.
+      kids.push(mdInto('h' + Math.min(6, heading[1].length + 2), heading[2], null, budget));
+      budget.blocks--;
+      continue;
+    }
+    const item = /^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/.exec(line);
+    if (item && item[3]){
+      if (para.length){ kids.push(mdInto('div', para.join('\n'), 'md-p', budget)); para = []; budget.blocks--; }
+      const depth = Math.min(MD.depth, Math.floor(item[1].replace(/\t/g, '  ').length / 2) + 1);
+      while (lists.length && lists[lists.length - 1].depth > depth) lists.pop();
+      let top = lists[lists.length - 1];
+      if (!top || top.depth < depth){
+        const list = node(/^\d/.test(item[2]) ? 'ol' : 'ul', null, 'md-list');
+        const parent = top ? top.item : null;
+        if (parent) parent.appendChild(list); else kids.push(list);
+        top = {depth, list, item: null};
+        lists.push(top);
+        budget.blocks--;
+      }
+      // One item per line. The li a nested list hangs from is the item
+      // above it, not the item after it.
+      top.item = node('li');
+      top.list.appendChild(top.item);
+      for (const kid of mdInline(item[3], budget)) top.item.appendChild(kid);
+      continue;
+    }
+    if (!line.trim()){ take(); continue; }
+    // A non-blank line that is not an item: indented, it continues the
+    // item above it; at the margin, it ends the list and opens a paragraph.
+    const last = lists.length ? lists[lists.length - 1] : null;
+    if (last && last.item && /^[ \t]+/.test(line)){
+      for (const kid of mdInline('\n' + line.trim(), budget)) last.item.appendChild(kid);
+      continue;
+    }
+    take();
+    para.push(line);
+  }
+  take();
+  return kids;
+}
+// One assistant message, as nodes. Over the message cap it is not parsed
+// at all, and neither is a line over the line cap: both degrade to text
+// that says which bound they hit, and the pane around them is untouched.
+function markdown(text){
+  const src = text === null || text === undefined ? '' : String(text);
+  const size = utf8Bytes(src);
+  if (size > MD.message){
+    return [mdText(src, 'this message is ' + size + ' bytes, over the ' + MD.message + '-byte render cap')];
+  }
+  const kids = mdBlocks(src, {blocks: MD.blocks, inlines: MD.inlines});
+  return kids.length ? kids : [node('div', '', 'md-p')];
+}
+// One transcript entry or one streamed turn: a prompt or a lifecycle note
+// is the characters it was written as, and an assistant reply is the
+// markdown it wrote.
+function mdLine(role, text){
+  if (role !== 'assistant') return node('div', role + ': ' + text, 'line');
+  const line = node('div', null, 'line md');
+  line.appendChild(node('span', 'assistant: ', 'md-role'));
+  for (const kid of markdown(text)) line.appendChild(kid);
+  return line;
+}
 // The error a route reported, or the status alone. The body is never shown
 // raw: a refusal is a sentence, not a JSON document.
 function errorText(status, body){
@@ -1333,7 +1533,7 @@ function renderState(r){
   if (s.tools && s.tools.length) kids.push(row('tools', s.tools.map((t) => t.name + ':' + t.status).join(', ')));
   if (s.transcript_truncated) kids.push(note('transcript truncated: showing the last window, /api/v1/events has the whole journal'));
   const lines = node('div', null, 'lines');
-  for (const l of (s.transcript || [])) lines.appendChild(node('div', l.role + ': ' + l.text, 'line'));
+  for (const l of (s.transcript || [])) lines.appendChild(mdLine(l.role, l.text));
   kids.push(lines);
   fill('state', kids);
 }
@@ -1438,7 +1638,8 @@ async function showView(view){
 let streamSession = 'chat';
 function renderTurn(r){
   const all = (r.note||[]).concat(r.turn||[]);
-  document.getElementById('turn').textContent = all.length ? all.map(l=>l.role+': '+l.text).join('\n') : 'no turn yet';
+  if (!all.length){ document.getElementById('turn').textContent = 'no turn yet'; return; }
+  fill('turn', all.map((l) => mdLine(l.role, l.text)));
 }
 function handleFrame(sid, frame){
   let name=null, data=null;
@@ -2383,9 +2584,18 @@ mod tests {
         let alpha_state = r#"{"id":"alpha","phase":"ready","status":"idle","high_water":2,"transcript_truncated":true,"tools":[{"name":"fs/read","status":"done"}],"transcript":[{"role":"user","text":"hi"},{"role":"assistant","text":"line one\\nline two\\nline three"}]}"#;
         format!(
             r##"const OUT = [];
-function el(id){{ return {{id, textContent:'', innerHTML:'', hidden:false, className:'', kids:[],
-  appendChild(k){{ this.kids.push(k); }}, text(){{ return this.textContent; }}}};
-  }}
+// The DOM stub models the one rule the page leans on: assigning
+// `textContent` drops the children. Without it every re-render piles onto
+// the last one, and an assertion finds the first thing the pane ever
+// showed instead of what it shows now.
+function el(id){{
+  const n = {{id, innerHTML:'', hidden:false, className:'', kids:[],
+    appendChild(k){{ this.kids.push(k); }},
+    set textContent(v){{ this._text = String(v); this.kids = []; }},
+    get textContent(){{ return this._text || ''; }},
+    text(){{ return this._text || ''; }}}};
+  return n;
+}}
 const NODES = {{state: el('state'), view: el('view'), events: el('events'), turn: el('turn'),
   tabs: el('tabs'), approval: el('approval'), 'approval-text': el('approval-text'),
   prompt: el('prompt')}};
@@ -2637,6 +2847,206 @@ OUT.push('clipNotChars: ' + !clipText.includes('(clipped, 250 bytes)'));
             ),
         ] {
             assert!(stdout.contains(line), "{what} — {line}\n{stdout}");
+        }
+    }
+
+    /// The markdown renderer, driven through the served page: an assistant
+    /// reply is parsed into the elements it wrote -- heading, paragraph with
+    /// inline code, unordered list with a nested list, ordered list, fenced
+    /// code kept verbatim -- in the order it wrote them, and every bound
+    /// degrades to text that says which bound it hit. Nothing here comes
+    /// from off the page: the renderer is the page.
+    #[test]
+    fn assistant_markdown_renders_bounded_elements() {
+        let out = run_page_script(
+            r#"
+function walk(n, out){
+  out = out || [];
+  if (!n) return out;
+  if (n.id) out.push(n);
+  for (const k of (n.kids || [])) walk(k, out);
+  return out;
+}
+function textOf(n){
+  if (n === undefined || n === null) return '';
+  let out = n.textContent || '';
+  for (const k of (n.kids || [])) out += ' ' + textOf(k);
+  return out;
+}
+function firstWith(root, tag, cls){
+  for (const n of walk(root)) if (n.id === tag && (!cls || (n.className || '').indexOf(cls) >= 0)) return n;
+  return null;
+}
+function say(text){ rec('alpha').raw = JSON.stringify({id:'alpha', phase:'ready', status:'idle', high_water:2,
+  transcript:[{role:'user', text:'hi'}, {role:'assistant', text:text}]}); renderState(rec('alpha')); }
+const md = ['# Findings', '', 'A line with `inline code` and **bold** text.', '', '- first item', '- second item', '  - nested item', '', '1. step one', '2. step two', '', '```rust', 'fn main() { let x = **1**; }', '```'].join('\n');
+say(md);
+const tags = walk(NODES.state).map((n) => n.id);
+const h3 = firstWith(NODES.state, 'h3');
+OUT.push('mdHeading: ' + (!!h3 && textOf(h3).trim() === 'Findings'));
+OUT.push('mdHeadingRank: ' + (tags.indexOf('h1') < 0 && tags.indexOf('h2') < 0 && tags.indexOf('h3') >= 0));
+const code = firstWith(NODES.state, 'code');
+OUT.push('mdInlineCode: ' + (!!code && textOf(code) === 'inline code'));
+const strong = firstWith(NODES.state, 'strong');
+OUT.push('mdStrong: ' + (!!strong && textOf(strong) === 'bold'));
+const ul = firstWith(NODES.state, 'ul');
+const items = (ul ? ul.kids : []).filter((n) => n.id === 'li');
+OUT.push('mdUlItems: ' + (items.length === 2 && textOf(items[0]).trim() === 'first item'));
+OUT.push('mdNested: ' + (items.length === 2 && items[1].kids.some((n) => n.id === 'ul'
+  && n.kids.length === 1 && textOf(n.kids[0]).trim() === 'nested item')));
+const ol = firstWith(NODES.state, 'ol');
+const steps = (ol ? ol.kids : []).filter((n) => n.id === 'li');
+OUT.push('mdOlItems: ' + (steps.length === 2 && textOf(steps[0]).trim() === 'step one'));
+const fence = firstWith(NODES.state, 'pre');
+OUT.push('mdFenceLang: ' + (!!fence && fence.kids.length === 1 && fence.kids[0].id === 'code'
+  && fence.kids[0].className === 'lang-rust'));
+OUT.push('mdFenceVerbatim: ' + (!!fence && textOf(fence).trim() === 'fn main() { let x = **1**; }'));
+OUT.push('mdBlockOrder: ' + (tags.indexOf('h3') < tags.indexOf('ul')
+  && tags.indexOf('ul') < tags.indexOf('ol') && tags.indexOf('ol') < tags.indexOf('pre')));
+OUT.push('mdUserPlain: ' + textOf(NODES.state).includes('user: hi'));
+// a line over the line cap is not parsed: it is shown as text, says the
+// bound, and the list around it still renders
+say('- one\n' + 'x'.repeat(9000) + '\n- two');
+const fallback = walk(NODES.state).filter((n) => (n.className || '') === 'md-text');
+OUT.push('oversizeLineText: ' + (fallback.length === 1));
+OUT.push('oversizeLineSaysBound: ' + (fallback.length === 1 && textOf(fallback[0]).includes('over the 8192-byte line cap')));
+OUT.push('oversizeLineClipped: ' + (fallback.length === 1 && textOf(fallback[0]).includes('first 2000 of 9000 bytes')));
+// A degraded line is still text in a pane, not a 2000-character run that
+// stretches the page: the stylesheet breaks it inside its own box.
+OUT.push('oversizeWraps: ' + (INDEX_HTML_STYLE.indexOf('overflow-wrap:anywhere') >= 0));
+const liCount = walk(NODES.state).filter((n) => n.id === 'li').length;
+OUT.push('oversizeLineKeepsList: ' + liCount);
+// a message over the message cap is not parsed at all
+say('y'.repeat(70000));
+const whole = firstWith(NODES.state, 'pre', 'md-text');
+OUT.push('oversizeMessageText: ' + !!whole);
+OUT.push('oversizeMessageSaysBound: ' + (!!whole && textOf(whole).includes('over the 65536-byte render cap')));
+OUT.push('oversizeMessageKeepsPage: ' + textOf(NODES.state).includes('session alpha'));
+// malformed input is text, not a broken pane
+say('unclosed:\n```js\nconst a = 1;');
+const stray = firstWith(NODES.state, 'pre');
+OUT.push('unclosedFenceIsCode: ' + (!!stray && textOf(stray).trim() === 'const a = 1;'));
+say('a ** b _ c ` d snake_case_name');
+OUT.push('strayMarkersStayText: ' + textOf(NODES.state).includes('a ** b _ c ` d snake_case_name'));
+// a streamed reply is markdown too, not a plain dump
+rec('alpha').turn = [{role:'assistant', text:'# Streamed\n\n- one'}];
+renderTurn(rec('alpha'));
+OUT.push('turnIsMarkdown: ' + (walk(NODES.turn).some((n) => n.id === 'h3')));
+// the other two bounds bind too: a message over the block cap stops and says
+// so, and the inline cap keeps the characters it stopped parsing
+say(Array.from({length: 600}, () => 'a paragraph line\n').join(''));
+const stop = firstWith(NODES.state, 'div', 'md-stop');
+OUT.push('blockCapStops: ' + (!!stop && textOf(stop).includes('over the 500-block cap')));
+say(Array.from({length: 21}, () => Array.from({length: 100}, () => '`c`').join(' ')).join('\n'));
+const codes = walk(NODES.state).filter((n) => n.id === 'code').length;
+OUT.push('inlineCapBinds: ' + codes);
+OUT.push('inlineCapKeepsText: ' + (textOf(NODES.state).indexOf('`c`') >= 0));
+"#,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !stdout.contains("THROWN"),
+            "the markdown drives must evaluate clean:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for (line, what) in [
+            ("mdHeading: true", "a `#` line becomes a heading"),
+            (
+                "mdHeadingRank: true",
+                "a reply's heading cannot outrank the page's own h1",
+            ),
+            ("mdInlineCode: true", "`code` becomes inline code"),
+            ("mdStrong: true", "`**strong**` becomes strong"),
+            ("mdUlItems: true", "a `-` list renders as a list of items"),
+            (
+                "mdNested: true",
+                "an indented item nests under the item above",
+            ),
+            ("mdOlItems: true", "a `1.` list renders as an ordered list"),
+            (
+                "mdFenceLang: true",
+                "a fenced block keeps its language as a class",
+            ),
+            (
+                "mdFenceVerbatim: true",
+                "a fenced block is not parsed as inline markup",
+            ),
+            (
+                "mdBlockOrder: true",
+                "the blocks appear in the order the reply wrote them",
+            ),
+            ("mdUserPlain: true", "a prompt is not markdown-rendered"),
+            (
+                "oversizeLineText: true",
+                "a line over the line cap degrades to text",
+            ),
+            (
+                "oversizeLineSaysBound: true",
+                "a degraded line names the bound it hit",
+            ),
+            (
+                "oversizeLineClipped: true",
+                "a degraded line says how much is not on screen",
+            ),
+            (
+                "oversizeWraps: true",
+                "a degraded line wraps inside the pane instead of stretching the page",
+            ),
+            (
+                "oversizeLineKeepsList: 2",
+                "one oversized line does not cost the reply around it",
+            ),
+            (
+                "oversizeMessageText: true",
+                "a message over the message cap degrades to text",
+            ),
+            (
+                "oversizeMessageSaysBound: true",
+                "a degraded message names the cap it hit",
+            ),
+            (
+                "oversizeMessageKeepsPage: true",
+                "a degraded message leaves the pane around it rendering",
+            ),
+            (
+                "unclosedFenceIsCode: true",
+                "an unclosed fence ends as code, not as a broken pane",
+            ),
+            (
+                "strayMarkersStayText: true",
+                "a marker with no partner stays a character",
+            ),
+            ("turnIsMarkdown: true", "a streamed reply is markdown too"),
+            (
+                "blockCapStops: true",
+                "a message over the block cap stops and names the cap",
+            ),
+            (
+                "inlineCapBinds: 2000",
+                "the inline cap bounds one message's inline elements",
+            ),
+            (
+                "inlineCapKeepsText: true",
+                "input the inline cap stopped parsing is still on screen",
+            ),
+        ] {
+            assert!(stdout.contains(line), "{what} — {line}\n{stdout}");
+        }
+        // No CDN, no network, no vendored bundle: the renderer is the page,
+        // so a page that works offline works, and a supply-chain question
+        // about assistant output has no third party in it.
+        for banned in [
+            "<script src",
+            "<link ",
+            "@import",
+            "import(",
+            "http://",
+            "https://",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(banned),
+                "the page must not reach off itself for its renderer: found {banned:?}"
+            );
         }
     }
 
