@@ -9,13 +9,15 @@
 # that never happened, so this gate fails closed.
 #
 # Entries may still excuse a cited file as context — unchanged surrounding
-# evidence, a pre-existing API, or standing proof — but the excuse is
-# per file: the disposition writes `<marker>: <path>` ("fix site: …",
-# "standing proof: …", "unchanged: …") for every file it does not claim.
-# The marker used to be one free-floating word, so a fix that landed in a
-# single cited file carried every other cited file with it and the gate
-# checked nothing about them. An annotation is itself checked: it may only
-# name a file this entry cites, and only a file no cited commit changed.
+# evidence, a pre-existing API, or proof that already stood — but the excuse
+# is per file: the disposition writes `<marker>: <path>` for every file it
+# does not claim, with "unchanged" or "standing proof" as the marker and
+# "fix site" naming where the fix landed. The marker used to be one
+# free-floating word, so a fix that landed in a single cited file carried
+# every other cited file with it and the gate checked nothing about them.
+# Each annotation is itself checked: an excuse may only name a file the
+# entry cites and no cited commit changed, a fix site must be a file a cited
+# commit did change, and an annotation that is neither is a failure.
 #
 # The gate fails closed in three more cases, because each one used to print
 # PASS while verifying nothing: a ledger whose entries no longer match the
@@ -49,12 +51,15 @@ ledger = sys.argv[1]
 ledger_lines = open(ledger).read().splitlines()
 # FIX lines: "- [x] FIX: <desc> (<files>) — <disposition>"
 pat = re.compile(r"^- \[x\] FIX: (.*?)\(([^)]*)\) — (.*)$")
-# A context annotation is `<marker>: <path>[, <path>]*` — "fix site",
-# "standing proof", or "unchanged" followed by the files it covers. The
-# marker alone excuses nothing: it used to be a single free-floating word
-# that carried every other cited file, so an entry whose fix landed in one
-# file waved the rest through unchecked.
-ANNOTATION_MARKER = re.compile(r"(?:fix site|standing proof|unchanged)\s*:", re.IGNORECASE)
+# A context annotation is `<marker>: <path>[, <path>]*`. "unchanged" and
+# "standing proof" excuse the file they name -- unchanged surrounding
+# evidence, a pre-existing API, or proof that already stood -- and
+# "fix site" claims the fix landed there. The marker alone does nothing: it
+# used to be a single free-floating word that carried every other cited
+# file, so an entry whose fix landed in one file waved the rest through
+# unchecked.
+EXCUSE_MARKER = re.compile(r"(?:standing proof|unchanged)\s*:", re.IGNORECASE)
+SITE_MARKER = re.compile(r"fix site\s*:", re.IGNORECASE)
 
 
 # A citation names a real repository file when it carries a separator, is a
@@ -81,28 +86,35 @@ def token_path(token: str) -> str:
     return head if is_cited_path(head) else token
 
 
-def annotated_context(disposition: str) -> set[str]:
-    """Cited paths the entry explicitly excuses, as written in the entry.
+def annotations(disposition: str, marker: re.Pattern[str]) -> set[str]:
+    """Cited paths one marker's annotations name, as written in the entry.
 
-    An annotation runs from its marker to the next marker, a semicolon, or
-    the end of a sentence, and every cited path inside it is excused. A
-    marker followed by no path excuses nothing -- that is the whole point:
-    the annotation has to name the file it is excusing, so excusing one
-    file is a visible act and not a side effect of a touched sibling.
+    An annotation runs from its marker to the next marker of either kind, a
+    semicolon, or the end of a sentence, and every cited path inside it
+    counts. A marker followed by no path names nothing -- that is the whole
+    point: excusing a file is a visible act, not a side effect of a touched
+    sibling.
     """
-    marks = list(ANNOTATION_MARKER.finditer(disposition))
-    declared: set[str] = set()
-    for index, mark in enumerate(marks):
-        end = marks[index + 1].start() if index + 1 < len(marks) else len(disposition)
-        span = disposition[mark.end():end]
+    marks = [
+        (m.start(), m.end(), m)
+        for m in list(EXCUSE_MARKER.finditer(disposition))
+        + list(SITE_MARKER.finditer(disposition))
+    ]
+    marks.sort()
+    named: set[str] = set()
+    for index, (start, end, match) in enumerate(marks):
+        if not marker.match(disposition[start:]):
+            continue
+        stop = marks[index + 1][0] if index + 1 < len(marks) else len(disposition)
+        span = disposition[end:stop]
         # An extension is followed by a letter, so a sentence-ending period
         # is the only `.` that ends the run.
         span = re.split(r";|—|\.(?:\s|$)", span, maxsplit=1)[0]
         for token in re.split(r"[,\s]+", span):
             path = token_path(token.strip("`'\"()[]"))
             if is_cited_path(path):
-                declared.add(path)
-    return declared
+                named.add(path)
+    return named
 
 
 checked = decided = unchecked = 0
@@ -150,17 +162,26 @@ for lineno, line in enumerate(ledger_lines, 1):
         touched |= {p for p in names if is_cited_path(p)}
 
     missing = files - touched
-    declared = annotated_context(disposition)
     # An annotation is a claim about this entry, so it is checked like one:
     # it may only cover a file the entry actually cites, and only a file the
     # cited commits did not change. A dangling or redundant annotation is
     # either a typo or an excuse for a file that needed none.
-    stray = declared - files
+    declared = annotations(disposition, EXCUSE_MARKER)
+    sites = annotations(disposition, SITE_MARKER)
+    stray = (declared | sites) - files
     if stray:
         unverified.append(
             f"L{lineno}: {desc[:80]}\n"
             f"      annotates file(s) the entry does not cite: "
             f"{', '.join(sorted(stray))}"
+        )
+        continue
+    unproven = sites - touched
+    if unproven:
+        unverified.append(
+            f"L{lineno}: {desc[:80]}\n"
+            f"      names a fix site no cited commit changed: "
+            f"{', '.join(sorted(unproven))}"
         )
         continue
     redundant = declared & touched
