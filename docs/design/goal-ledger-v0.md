@@ -236,29 +236,41 @@ fact about the goal the model is working on, and two of them
 (`goal/complete`, `goal/block`) are the model asserting a terminal
 verdict about its own objective. A ledger whose terminal record can be
 written by the thing under supervision stops being evidence of anything.
-The session's approval policy does not rescue this: it is one
-per-session switch, so under `--policy allow` — a supported
-configuration — a model would hold an unattended pen on the control
-plane, with no operator in the loop at all. The `/goal` command has the
-opposite property by construction: the operator types it, and the
-ledger commits the record before the command returns.
+
+The approval seam can gate this, but it does not by default, and the
+default is what ships. A session builds its policy with
+`PolicyRule::Allow` and installs per-tool `Ask` rules only for the
+destructive tools; an operator moves the default with
+`/policy allow|ask|deny`, which persists per session root. So a host
+that wired these four and added no rule of its own would hand a model
+an unattended pen on the control plane — the fresh-session case
+`safety-yolo-v0` already describes. A host that *did* add
+`goal/* → Ask` would be doing something defensible, and it would still
+be giving the control plane a second writer, one of them the thing
+under supervision. The `/goal` command has neither problem by
+construction: the operator types it, and the ledger commits the record
+before the command returns.
 
 **The cost of staying unwired**, stated plainly: the four names are
-inert metadata. A host that adopts `descriptors()` without staging the
-manifest and writing an executor gets a tool a model can request and
-that always fails; and a supervisor that wants goal facts inside a
-session has no in-turn surface for them, only the argv reads
-(`eve goals status|progress|cursor`) and `/goal status` in the session.
-Neither is a correctness problem, and the failure mode is loud rather
-than silent — which is what keeps this a decision rather than a defect.
+inert metadata, and a host that reaches for them gets a loud refusal
+rather than a broken tool. A host that adopts `descriptors()` without
+staging the manifest cannot build its catalog at all —
+`ToolCatalog::build` refuses an uncommitted tool by name — and a host
+that stages the manifest but never writes an executor arm gets a
+catalogued tool that fails at dispatch. Meanwhile a supervisor that
+wants goal facts inside a session has no in-turn surface for them,
+only the argv reads (`eve goals status|progress|cursor`) and
+`/goal status` in the session. Neither is a correctness problem, and
+both failure modes are loud rather than silent — which is what keeps
+this a decision rather than a defect.
 
 **What flips it.** A host that needs goal visibility from inside a turn
 should expose the *read* half first: a `goal/status` descriptor over
 `GoalLedger::active()`, `records()` and `cursor()`, which is what the
 argv reads already do and which asserts nothing on the model's behalf.
-Only a deliberate trust decision — operator review of every terminal
-record, which this session's single policy switch cannot express —
-should move the mutations.
+Moving the mutations needs a deliberate trust decision on its own terms:
+which lifecycle facts a model may write, and which per-tool `Ask` rules
+stand in front of them.
 
 **How the decision is kept true.** Three tests pin it, so it cannot rot
 silently and a future adopter has to come here first:
