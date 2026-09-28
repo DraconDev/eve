@@ -89,6 +89,41 @@ ledger_expect_failure "$work/empty-ledger.md" "no '- [x] FIX:' entry matched"
 printf -- '- [x] FIX: MEDIUM: root dotfile probe (.gitignore:52) — fixed in a8681d7f\n' \
     > "$work/dotfile-ledger.md"
 ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit: .gitignore'
+# A context annotation must name the file it excuses. The marker used to be
+# one free-floating word, so a fix that landed in one cited file carried every
+# other cited file with it; these three fixtures pin the per-file rule from
+# both sides -- a bare word is refused, an annotation for a file the commit
+# did change is refused, and a per-file annotation is accepted.
+printf -- '- [x] FIX: MEDIUM: bare marker probe (%s,%s) — fixed in 7e4f67ae (the web side is unchanged context)\n' \
+    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
+    > "$work/bare-marker-ledger.md"
+ledger_expect_failure "$work/bare-marker-ledger.md" \
+    'not changed by any cited commit and not annotated per file: crates/eve-web/src/lib.rs'
+printf -- '- [x] FIX: MEDIUM: redundant annotation probe (%s,%s) — fixed in 7e4f67ae (unchanged: %s)\n' \
+    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" "crates/eve-cli/src/main.rs" \
+    > "$work/redundant-annotation-ledger.md"
+ledger_expect_failure "$work/redundant-annotation-ledger.md" \
+    'annotates file(s) a cited commit changed: crates/eve-cli/src/main.rs'
+printf -- '- [x] FIX: MEDIUM: dangling annotation probe (%s) — fixed in 7e4f67ae (unchanged: %s)\n' \
+    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
+    > "$work/dangling-annotation-ledger.md"
+ledger_expect_failure "$work/dangling-annotation-ledger.md" \
+    'annotates file(s) the entry does not cite: crates/eve-web/src/lib.rs'
+ledger_expect_pass() {
+    local fixture=$1 label=$2 status=0
+    "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
+        "$fixture" > "$work/ledger.log" 2>&1 || status=$?
+    if [[ $status != 0 ]] || ! grep -Fq 'PASS: 1 FIX entries verified' "$work/ledger.log"; then
+        cat "$work/ledger.log"
+        echo "Unexpected ledger gate result: got $status expected 0 ($label)" >&2
+        exit 1
+    fi
+    echo "PASS ledger gate: $label"
+}
+printf -- '- [x] FIX: MEDIUM: per-file annotation probe (%s,%s) — fixed in 7e4f67ae (the argv wiring is the fix site; unchanged: %s)\n' \
+    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" "crates/eve-web/src/lib.rs" \
+    > "$work/annotated-ledger.md"
+ledger_expect_pass "$work/annotated-ledger.md" "a per-file annotation is accepted"
 # A CI job's `timeout-minutes` is a hard kill that applies whatever the
 # steps' own `timeout` values say, so a per-step bound raised above the sum of
 # the per-gate budgets does nothing while the job bound stays smaller. Every

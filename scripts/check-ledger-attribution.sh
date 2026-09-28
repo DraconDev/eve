@@ -8,17 +8,23 @@
 # ("record ...") or a documentation-only commit makes the ledger claim a fix
 # that never happened, so this gate fails closed.
 #
-# Entries whose remaining cited files are explicitly annotated on the same
-# line as "fix site", "standing proof", or "unchanged" (unchanged surrounding
-# evidence, a pre-existing API, or standing proof) are accepted: the line then
-# states which file the fix landed in and which file is only context.
+# Entries may still excuse a cited file as context — unchanged surrounding
+# evidence, a pre-existing API, or standing proof — but the excuse is
+# per file: the disposition writes `<marker>: <path>` ("fix site: …",
+# "standing proof: …", "unchanged: …") for every file it does not claim.
+# The marker used to be one free-floating word, so a fix that landed in a
+# single cited file carried every other cited file with it and the gate
+# checked nothing about them. An annotation is itself checked: it may only
+# name a file this entry cites, and only a file no cited commit changed.
 #
 # The gate fails closed in three more cases, because each one used to print
 # PASS while verifying nothing: a ledger whose entries no longer match the
 # pattern (zero entries checked), a base ledger that cannot be read (the
 # append-only preservation check never ran), and a citation whose only paths
 # are root-level files, which the old separator-only filter dropped from the
-# file set entirely.
+# file set entirely. A fixture ledger outside this checkout is exempt from
+# that base read only, so a temporary probe fails or passes for the reason it
+# was written to test.
 #
 # Usage: bash scripts/check-ledger-attribution.sh [ledger-path]
 # Exit:  0 all FIX entries attributed; 1 at least one check did not hold.
@@ -43,7 +49,12 @@ ledger = sys.argv[1]
 ledger_lines = open(ledger).read().splitlines()
 # FIX lines: "- [x] FIX: <desc> (<files>) — <disposition>"
 pat = re.compile(r"^- \[x\] FIX: (.*?)\(([^)]*)\) — (.*)$")
-context_markers = ("fix site", "standing proof", "unchanged")
+# A context annotation is `<marker>: <path>[, <path>]*` — "fix site",
+# "standing proof", or "unchanged" followed by the files it covers. The
+# marker alone excuses nothing: it used to be a single free-floating word
+# that carried every other cited file, so an entry whose fix landed in one
+# file waved the rest through unchecked.
+ANNOTATION_MARKER = re.compile(r"(?:fix site|standing proof|unchanged)\s*:", re.IGNORECASE)
 
 
 # A citation names a real repository file when it carries a separator, is a
@@ -59,6 +70,39 @@ def is_cited_path(part: str) -> bool:
     if "/" in part or part.endswith(".toml"):
         return True
     return os.path.exists(part)
+
+
+# The cited-path form of one token, dropping a `:line` or `:first-last`
+# suffix exactly the way the citation list does, so
+# `crates/eve-web/src/lib.rs:291` and `crates/eve-web/src/lib.rs` are the
+# same file.
+def token_path(token: str) -> str:
+    head = token.rsplit(":", 1)[0]
+    return head if is_cited_path(head) else token
+
+
+def annotated_context(disposition: str) -> set[str]:
+    """Cited paths the entry explicitly excuses, as written in the entry.
+
+    An annotation runs from its marker to the next marker, a semicolon, or
+    the end of a sentence, and every cited path inside it is excused. A
+    marker followed by no path excuses nothing -- that is the whole point:
+    the annotation has to name the file it is excusing, so excusing one
+    file is a visible act and not a side effect of a touched sibling.
+    """
+    marks = list(ANNOTATION_MARKER.finditer(disposition))
+    declared: set[str] = set()
+    for index, mark in enumerate(marks):
+        end = marks[index + 1].start() if index + 1 < len(marks) else len(disposition)
+        span = disposition[mark.end():end]
+        # An extension is followed by a letter, so a sentence-ending period
+        # is the only `.` that ends the run.
+        span = re.split(r";|—|\.(?:\s|$)", span, maxsplit=1)[0]
+        for token in re.split(r"[,\s]+", span):
+            path = token_path(token.strip("`'\"()[]"))
+            if is_cited_path(path):
+                declared.add(path)
+    return declared
 
 
 checked = decided = unchecked = 0
@@ -106,21 +150,49 @@ for lineno, line in enumerate(ledger_lines, 1):
         touched |= {p for p in names if is_cited_path(p)}
 
     missing = files - touched
+    declared = annotated_context(disposition)
+    # An annotation is a claim about this entry, so it is checked like one:
+    # it may only cover a file the entry actually cites, and only a file the
+    # cited commits did not change. A dangling or redundant annotation is
+    # either a typo or an excuse for a file that needed none.
+    stray = declared - files
+    if stray:
+        unverified.append(
+            f"L{lineno}: {desc[:80]}\n"
+            f"      annotates file(s) the entry does not cite: "
+            f"{', '.join(sorted(stray))}"
+        )
+        continue
+    redundant = declared & touched
+    if redundant:
+        unverified.append(
+            f"L{lineno}: {desc[:80]}\n"
+            f"      annotates file(s) a cited commit changed: "
+            f"{', '.join(sorted(redundant))}; drop those annotations"
+        )
+        continue
     if not missing:
         continue
-
-    if missing != files and any(
-        marker in disposition for marker in context_markers
-    ):
-        context_only.append(
-            f"L{lineno}: {desc[:80]} (context: {', '.join(sorted(missing))})"
-        )
-    else:
+    if missing == files:
         unverified.append(
             f"L{lineno}: {desc[:80]}\n"
             f"      cites {', '.join(commits)}; "
             f"not changed by any cited commit: {', '.join(sorted(missing))}"
         )
+        continue
+    unexcused = missing - declared
+    if unexcused:
+        unverified.append(
+            f"L{lineno}: {desc[:80]}\n"
+            f"      cites {', '.join(commits)}; not changed by any cited "
+            f"commit and not annotated per file: "
+            f"{', '.join(sorted(unexcused))}; name each one beside its marker "
+            f"('unchanged: <path>') or cite the commit that changed it"
+        )
+        continue
+    context_only.append(
+        f"L{lineno}: {desc[:80]} (annotated context: {', '.join(sorted(missing))})"
+    )
 
 print(f"FIX entries checked: {checked}")
 print(f"DECIDED entries: {decided}")
@@ -156,8 +228,21 @@ def identity(line: str) -> str:
 base = subprocess.run(
     ["git", "show", f"{BASE}:{ledger}"], capture_output=True, text=True
 )
+# The preservation check exists to keep the repository's own ledger
+# append-only. A fixture ledger outside this checkout never was in the base
+# commit, so comparing it there checks nothing and failing on the unreadable
+# base would make every fixture exit 1 for a reason that has nothing to do
+# with the entry under test. An in-repository ledger that cannot be read at
+# the base is a real loss of history and still fails.
+ledger_relative = os.path.relpath(os.path.abspath(ledger), os.getcwd())
+tracked = not os.path.isabs(ledger) and not ledger_relative.startswith("..")
 preservation_ran = base.returncode == 0
-if not preservation_ran:
+if not preservation_ran and not tracked:
+    print(
+        f"SKIPPED: fixture ledger {ledger} is outside the repository; the "
+        "append-only preservation check applies to the tracked ledger"
+    )
+elif not preservation_ran:
     print(f"SKIPPED: base ledger {BASE} unreadable; no PASS is claimed")
     failures.append(
         f"base ledger {BASE} is unreadable, so the append-only preservation "
@@ -187,7 +272,7 @@ else:
         failures.append(f"{len(lost)} original ledger entr(ies) were removed")
 
 if context_only:
-    print(f"entries citing unchanged annotated context: {len(context_only)}")
+    print(f"entries citing per-file annotated context: {len(context_only)}")
     for row in context_only:
         print(f"  {row}")
 if unverified:
