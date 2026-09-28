@@ -2431,6 +2431,14 @@ impl ChatSession {
         self.goals = None;
     }
 
+    /// The only way the live root changes. Everything derived from the
+    /// root follows it through here, so no caller can leave a ledger or a
+    /// checkpoint map pointing at the root the session just left.
+    fn move_root(&mut self, root: PathBuf) {
+        self.root = root;
+        self.reattach_root_state(true);
+    }
+
     /// Rebuilds everything the root owns apart from the turn loop: the goal
     /// ledger and the checkpoint store. The 2026-09-27 decision was that
     /// goals and checkpoints are session state, so they follow the live
@@ -4317,11 +4325,10 @@ impl ChatSession {
                         let recovery_root = self.open_restore_fallback(&original);
                         match recovery_root {
                             Ok((fallback_root, loop_, fallback_queue)) => {
-                                self.root = fallback_root;
                                 self.agent_loop = loop_;
                                 self.queue = fallback_queue;
                                 self.apply_policy_rule(rule);
-                                self.reattach_root_state(true);
+                                self.move_root(fallback_root);
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); live session recovered at {}",
                                     self.root.display()
@@ -4335,8 +4342,7 @@ impl ChatSession {
                                 // recovery into writes to a missing path. The
                                 // configured root must follow the loop so a
                                 // later restart targets the same journal.
-                                self.root = park.clone();
-                                self.reattach_root_state(true);
+                                self.move_root(park.clone());
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session remains at {}",
                                     self.root.display()
