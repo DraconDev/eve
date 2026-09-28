@@ -48,17 +48,20 @@ const STREAM_DEADLINE: Duration = Duration::from_secs(300);
 /// and the client must drop what it had buffered for that line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
-    /// New text for the line currently being written.
+    /// New text for the line currently being written. The field is `delta`
+    /// here and `"text"` on the wire, so a payload that needs splitting is
+    /// the same shape whether it fits or not.
     Text { role: &'static str, delta: String },
     /// The current line was cleared and is being repainted.
     Reset { role: &'static str },
     /// New line appended to the view (system output, tool status, a shell
     /// result) after the line in progress.
     Line { role: &'static str, text: String },
-    /// The turn settled: `high_water` is the journal's durable mark.
+    /// The turn settled: `high_water` is the journal's durable mark and
+    /// `bytes` is what this response wrote.
     Done {
         high_water: Option<u64>,
-        lines: usize,
+        bytes: usize,
         truncated: bool,
     },
     /// The turn failed after the response was already open.
@@ -413,10 +416,10 @@ fn stream_turn<S: SessionService>(
     match service.submit_stream(&session, &text, &mut emit) {
         Ok(receipt) => {
             if !writer.failed {
-                let lines = writer.written;
+                let bytes = writer.written;
                 writer.push(&StreamEvent::Done {
                     high_water: receipt.high_water,
-                    lines,
+                    bytes,
                     truncated: writer.truncated,
                 })?;
             }
@@ -459,15 +462,13 @@ impl FrameWriter<'_> {
             return Ok(());
         }
         self.open()?;
-        'frames: for (name, data) in frames_for(event) {
-            for piece in split_frames(name, &data) {
-                if !terminal && self.written + piece.len() > MAX_STREAM_BYTES {
-                    self.truncated = true;
-                    break 'frames;
-                }
-                self.written = self.written.saturating_add(piece.len());
-                write!(self.stream, "{piece}")?;
+        for frame in frames_for(event) {
+            if !terminal && self.written + frame.len() > MAX_STREAM_BYTES {
+                self.truncated = true;
+                break;
             }
+            self.written = self.written.saturating_add(frame.len());
+            write!(self.stream, "{frame}")?;
         }
         self.stream.flush()
     }
@@ -503,37 +504,43 @@ impl FrameWriter<'_> {
     }
 }
 
-/// The `(event, data)` pairs one [`StreamEvent`] writes. `Text` and
-/// `Line` are the same wire shape with different names, because a client
-/// appends a line's text or a whole line with the same operation.
-fn frames_for(event: &StreamEvent) -> Vec<(&'static str, String)> {
+/// The frames one [`StreamEvent`] writes. `Text` and `Line` are the same
+/// wire shape with different names, because a client appends a line's text
+/// or a whole line with the same operation.
+///
+/// A payload larger than the frame cap is delivered as consecutive frames
+/// of the *same* event whose `text` fields concatenate; every piece but the
+/// last carries `"cont":true`. The cut is always inside the text and always
+/// on a character boundary, so a JSON escape can never be divided, each
+/// frame is a complete JSON document, and a client needs one rule (join
+/// while `cont`) rather than a guess at whether two same-named frames are
+/// one payload or two. Splitting the *document* instead would make a
+/// continuation indistinguishable from a second line — the first version of
+/// this did exactly that, and the browser silently dropped every line over
+/// the cap.
+fn frames_for(event: &StreamEvent) -> Vec<String> {
     match event {
-        StreamEvent::Text { role, delta } => vec![("text", frame_json_role_text(role, delta))],
-        StreamEvent::Reset { role } => vec![("reset", frame_json_role_text(role, ""))],
-        StreamEvent::Line { role, text } => vec![("line", frame_json_role_text(role, text))],
+        StreamEvent::Text { role, delta } => split_frames("text", "role", role, "text", delta),
+        StreamEvent::Line { role, text } => split_frames("line", "role", role, "text", text),
+        StreamEvent::Reset { role } => vec![sse_frame("reset", &role_text_json(role, ""))],
         StreamEvent::Done {
             high_water,
-            lines,
+            bytes,
             truncated,
-        } => vec![(
+        } => vec![sse_frame(
             "done",
-            format!(
-                "{{\"high_water\":{},\"lines\":{lines},\"truncated\":{truncated}}}",
+            &format!(
+                "{{\"high_water\":{},\"bytes\":{bytes},\"truncated\":{truncated}}}",
                 json_option(*high_water)
             ),
         )],
-        StreamEvent::Failed { code, message } => vec![(
-            "failed",
-            format!(
-                "{{\"code\":\"{}\",\"message\":\"{}\"}}",
-                json_escape(code),
-                json_escape(message)
-            ),
-        )],
+        StreamEvent::Failed { code, message } => {
+            split_frames("failed", "code", code, "message", message)
+        }
     }
 }
 
-fn frame_json_role_text(role: &str, text: &str) -> String {
+fn role_text_json(role: &str, text: &str) -> String {
     format!(
         "{{\"role\":\"{}\",\"text\":\"{}\"}}",
         json_escape(role),
@@ -541,32 +548,73 @@ fn frame_json_role_text(role: &str, text: &str) -> String {
     )
 }
 
-/// Splits one JSON payload into complete SSE frames whose `data:` line is
-/// at most [`MAX_STREAM_FRAME_BYTES`], cutting between whole JSON escapes
-/// so neither side of the split is invalid JSON.
-fn split_frames(name: &str, data: &str) -> Vec<String> {
-    let mut frames = Vec::new();
-    let mut rest = data;
-    while rest.len() > MAX_STREAM_FRAME_BYTES {
-        let mut cut = MAX_STREAM_FRAME_BYTES;
-        while cut > 0 && !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        // A cut inside a `\uXXXX` or any other escape would split it, so
-        // back up to the last completed escape.
-        let prefix = &rest[..cut];
-        let safe = prefix.rfind('\\').map_or(cut, |index| {
-            if prefix.len() - index <= 6 {
-                index
-            } else {
-                cut
-            }
-        });
-        frames.push(sse_frame(name, &rest[..safe]));
-        rest = &rest[safe..];
+/// One event, as one or more complete SSE frames, each at most
+/// [`MAX_STREAM_FRAME_BYTES`].
+fn split_frames(name: &str, key: &str, fixed: &str, field: &str, text: &str) -> Vec<String> {
+    let head = format!("{{\"{key}\":\"{}\",\"{field}\":", json_escape(fixed));
+    // Everything in a frame that is not the text itself, measured rather
+    // than guessed: the event line, the `data:` prefix, the fixed field, the
+    // continuation marker, and the closing punctuation.
+    let overhead = head.len() + name.len() + "event: \ndata: \",\"cont\":true}\n\n".len();
+    if overhead >= MAX_STREAM_FRAME_BYTES {
+        // A fixed field longer than the whole frame cannot be segmented
+        // into anything legal; one piece is still better than a frame that
+        // breaks the client instead of the contract.
+        return vec![sse_frame(
+            name,
+            &format!("{head}\"{}\"}}", json_escape(text)),
+        )];
     }
-    frames.push(sse_frame(name, rest));
-    frames
+    let budget = MAX_STREAM_FRAME_BYTES - overhead;
+    let pieces = split_by_escaped_len(text, budget);
+    if pieces.len() == 1 {
+        return vec![sse_frame(
+            name,
+            &format!("{head}\"{}\"}}", json_escape(pieces[0])),
+        )];
+    }
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            let last = index + 1 == pieces.len();
+            let tail = if last { "\"}" } else { "\",\"cont\":true}" };
+            sse_frame(name, &format!("{head}\"{}{tail}", json_escape(piece)))
+        })
+        .collect()
+}
+
+/// Splits `text` so each piece's *escaped* form fits `budget` bytes. The
+/// escaped length is what the frame spends, so a piece of control
+/// characters is cut sooner than a piece of plain text — the cap holds for
+/// the worst case instead of the average one.
+fn split_by_escaped_len(text: &str, budget: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, character) in text.char_indices() {
+        let cost = escaped_len(character);
+        if used + cost > budget && index > start {
+            pieces.push(&text[start..index]);
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    pieces.push(&text[start..]);
+    pieces
+}
+
+/// Bytes one character costs once escaped, matching [`json_escape`].
+fn escaped_len(character: char) -> usize {
+    match character {
+        '"' | '\\' => 2,
+        character if character.is_control() => 6,
+        character => character.len_utf8(),
+    }
 }
 
 fn sse_frame(name: &str, data: &str) -> String {
@@ -1084,6 +1132,7 @@ async function showView(view){const s=document.getElementById('session').value; 
 // writes them, so the page needs no Refresh. The state pane is refreshed
 // once at the end and stays the journal-backed projection.
 let turnLines=[];
+let turnPending='';
 function renderTurn(){document.getElementById('turn').textContent = turnLines.length ? turnLines.map(l=>l.role+': '+l.text).join('\n') : 'no turn yet';}
 function pushTurn(role,text){ turnLines.push({role:role||'system', text:text||''}); renderTurn(); }
 function appendTurn(role,text){ if(!turnLines.length) return pushTurn(role,text); const last=turnLines[turnLines.length-1]; last.text += text||''; renderTurn(); }
@@ -1098,11 +1147,16 @@ function handleFrame(frame){
   if (!name) return;
   let payload={};
   try{ payload=JSON.parse(data||'{}'); }catch(e){ return; }
-  if (name==='line') pushTurn(payload.role, payload.text);
-  else if (name==='text') appendTurn(payload.role, payload.text);
+  // A payload too large for one frame arrives as consecutive frames of the
+  // same event whose text concatenates; every piece but the last says
+  // cont. Joining them is the whole reassembly rule.
+  if (payload.cont){ turnPending += payload.text||''; return; }
+  if (name==='line') pushTurn(payload.role, turnPending + (payload.text||''));
+  else if (name==='text') appendTurn(payload.role, turnPending + (payload.text||''));
   else if (name==='reset') resetTurn();
-  else if (name==='failed') noteTurn('turn failed: '+(payload.message||''));
+  else if (name==='failed') noteTurn('turn failed: '+turnPending+(payload.message||''));
   else if (name==='done') noteTurn('committed through journal sequence '+(payload.high_water===null||payload.high_water===undefined?'?':payload.high_water));
+  turnPending='';
 }
 async function streamPost(path, body){
   const res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body});
@@ -1362,6 +1416,11 @@ mod tests {
             );
         }
         assert!(
+            INDEX_HTML.contains("payload.cont") && INDEX_HTML.contains("turnPending"),
+            "the page joins a payload that arrived in pieces; a split frame it \
+             dropped silently would leave the operator with nothing"
+        );
+        assert!(
             INDEX_HTML.contains("id=\"turn\""),
             "the streamed turn has somewhere to render"
         );
@@ -1603,7 +1662,7 @@ mod tests {
             "{raw:?}"
         );
         assert!(
-            raw.contains("event: done\ndata: {\"high_water\":2,\"lines\":"),
+            raw.contains("event: done\ndata: {\"high_water\":2,\"bytes\":"),
             "the stream ends with what is durable: {raw:?}"
         );
     }
@@ -1680,6 +1739,113 @@ mod tests {
     /// service that never stops emitting is cut at the total cap with the
     /// terminal frame saying so. Without these the browser's parser is the
     /// only thing bounding a response.
+    /// A payload over the frame cap is delivered, not dropped: consecutive
+    /// frames of the same event whose `text` fields concatenate, every
+    /// piece but the last marked `"cont":true`. Each piece is a complete
+    /// JSON document, so a client parses every frame and joins on one
+    /// rule — and the pieces must reassemble to the exact original text,
+    /// including a backslash, a quote, a control character and a multi-byte
+    /// character sitting at a cut boundary.
+    #[test]
+    fn an_oversized_payload_is_delivered_in_reassemblable_pieces() {
+        // Build a payload whose 64 KiB boundary lands between the two
+        // backslashes of an escaped pair, then inside a quote, then inside a
+        // control character, then inside a multi-byte character.
+        let mut text = String::new();
+        for index in 0..(MAX_STREAM_FRAME_BYTES + 4096) {
+            match index % 4 {
+                0 => text.push('x'),
+                1 => text.push('\\'),
+                2 => text.push('"'),
+                _ => text.push('\u{1}'),
+            }
+        }
+        text.push_str("\"quoted\" and \u{1}\u{1} tail ✓");
+        let port = serve_streamer(Streamer::from(vec![StreamEvent::Line {
+            role: "assistant",
+            text: text.clone(),
+        }]));
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        let mut pieces: Vec<String> = Vec::new();
+        let mut continuations = 0;
+        for frame in raw.split("\n\n") {
+            let name = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("event: "))
+                .unwrap_or_default();
+            if name != "line" && name != "text" {
+                continue;
+            }
+            let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {
+                continue;
+            };
+            assert!(
+                data.len() <= MAX_STREAM_FRAME_BYTES,
+                "one data line is bounded: {} bytes",
+                data.len()
+            );
+            let value: serde_json_lite::Value =
+                serde_json_lite::parse(data).unwrap_or_else(|error| {
+                    panic!("every piece is one JSON document: {error} in {data:.120}")
+                });
+            if value.cont {
+                continuations += 1;
+            }
+            pieces.push(value.text);
+        }
+        assert!(continuations > 0, "a payload over the cap is in pieces");
+        assert_eq!(
+            pieces.concat(),
+            text,
+            "the pieces concatenate back to the exact payload"
+        );
+    }
+
+    /// A tiny stand-in for the two JSON facts the stream tests read: a
+    /// frame's `text` field and its `cont` marker. The crate parses nothing
+    /// else, so a dependency would buy nothing.
+    mod serde_json_lite {
+        pub struct Value {
+            pub text: String,
+            pub cont: bool,
+        }
+
+        pub fn parse(data: &str) -> Result<Value, String> {
+            let text = field(data, "text").ok_or("no text field")?;
+            // The continuation marker is a boolean, not a string field.
+            let cont = data.contains("\"cont\":true");
+            Ok(Value { text, cont })
+        }
+
+        /// Reads one string field's value, resolving the escapes
+        /// `json_escape` writes, so the comparison is against the original
+        /// text and not against its wire form.
+        fn field(data: &str, name: &str) -> Option<String> {
+            let key = format!("\"{name}\":\"");
+            let start = data.find(&key)? + key.len();
+            let mut out = String::new();
+            let mut chars = data[start..].chars();
+            while let Some(character) = chars.next() {
+                match character {
+                    '"' => return Some(out),
+                    '\\' => match chars.next()? {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hex: String = chars.by_ref().take(4).collect();
+                            let code = u32::from_str_radix(&hex, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                        }
+                        escaped => out.push(escaped),
+                    },
+                    character => out.push(character),
+                }
+            }
+            None
+        }
+    }
+
     #[test]
     fn a_stream_is_bounded_by_its_frame_and_total_caps() {
         let huge = "x".repeat(MAX_STREAM_FRAME_BYTES * 3);

@@ -8475,9 +8475,22 @@ mod tests {
         }
         let corrupt = dir.join("goals/seg-000009.evej");
         std::fs::write(&corrupt, b"not a journal frame").expect("corrupt goal fixture");
-        let refused = match ChatSession::open(&dir, None) {
-            Ok(_) => panic!("a corrupt goal ledger must fail the open"),
-            Err(error) => error,
+        // The refusal is what is under test, so the open retries the same
+        // bounded way the passing helper does: a sibling test's pre-exec
+        // child can still hold an inherited lock fd, and "lock held" is not
+        // a corrupt ledger.
+        let start = std::time::Instant::now();
+        let refused = loop {
+            match ChatSession::open(&dir, None) {
+                Ok(_) => panic!("a corrupt goal ledger must fail the open"),
+                Err(error)
+                    if error.contains("lock held")
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => break error,
+            }
         };
         assert!(
             refused.contains("goal ledger open failed"),

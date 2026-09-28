@@ -94,25 +94,34 @@ existing session seams.
 
    Framing is SSE on one connection: `event:` + `data:` per frame,
    blank line between frames, no `Content-Length` — the body ends
-   when the connection closes. Four event names and nothing else:
+   when the connection closes. Five event names and nothing else:
    `line` (a whole line, or empty to start the line the deltas
-   append to), `text` (the new text of the open line),
-   `reset` (a provider retry cleared the line and is repainting
-   it), `failed` (the turn failed after the response was open),
-   `done` (the turn settled: `high_water`, `lines`, `truncated`).
+   append to), `text` (the new text of the open line), `reset` (a
+   provider retry cleared the line and is repainting it), `failed`
+   (the turn failed after the response was open), `done` (the turn
+   settled: `high_water`, `bytes`, `truncated`).
+
+   A payload larger than the frame cap is delivered as consecutive
+   frames of the *same* event whose `text` fields concatenate, and
+   every piece but the last carries `"cont":true`. That is the whole
+   reassembly rule, and it matters: the cut is made inside the text
+   and never inside a JSON escape, so every piece is a complete JSON
+   document, and a client can tell a continuation from a second line.
+   Splitting the JSON document instead would make those two
+   indistinguishable — a version of this did exactly that, and a
+   browser silently dropped every line over the cap.
 
    Bounds, all enforced by the transport and not by the client:
-   one `data:` line is at most 64 KiB and a longer payload is
-   split across frames at a character boundary, never dropped; one
-   response writes at most 2 MiB, past which the stream stops and
-   the terminal frame says `"truncated":true`; each write carries
-   the 5s connection deadline, and the response itself is open for
-   at most 300s. The stream is best-effort: a client that stops
-   reading loses frames, not the turn — the turn still commits, and
-   a stream that ends without its terminal frame is how the client
-   learns it missed something. Nothing keeps the connection warm
-   while a provider is silent; a client that needs liveness polls
-   `/api/v1/session`.
+   one frame is at most 64 KiB and a larger payload is split as
+   above, never dropped; one response writes at most 2 MiB, past
+   which the stream stops and the terminal frame says
+   `"truncated":true`; each write carries the 5s connection deadline,
+   and the response itself is open for at most 300s. The stream is
+   best-effort: a client that stops reading loses frames, not the
+   turn — the turn still commits, and a stream that ends without its
+   terminal frame is how the client learns it missed something.
+   Nothing keeps the connection warm while a provider is silent; a
+   client that needs liveness polls `/api/v1/session`.
 
    While a turn streams on its connection, the serial transport
    serves no other connection, so the page cannot answer an
@@ -200,13 +209,24 @@ event: line
 data: {"role":"assistant","text":""}
 
 event: text
-data: {"role":"assistant","delta":"the outer deadline "}
+data: {"role":"assistant","text":"the outer deadline "}
 
 event: text
-data: {"role":"assistant","delta":"exceeds the step sum"}
+data: {"role":"assistant","text":"exceeds the step sum"}
 
 event: done
-data: {"high_water":42,"lines":18432,"truncated":false}
+data: {"high_water":42,"bytes":612,"truncated":false}
+```
+
+A payload over the 64 KiB frame cap, as the page receives it — the
+`text` pieces concatenate, and the last one carries no `cont`:
+
+```
+event: line
+data: {"role":"assistant","text":"<first 64 KiB>","cont":true}
+
+event: line
+data: {"role":"assistant","text":"<the rest>"}
 ```
 
 A route that needs a session another owner is running: `503
@@ -243,13 +263,15 @@ chat is running a turn"}`.
   event keeps its status code (a busy service answers `503`, never
   a stream); a failure after the stream opens is a `failed` frame
   and never a `done`; the bounds bite — an oversized payload is
-  split into bounded `data:` lines, and a turn that never ends is
+  delivered as bounded pieces that reassemble to the exact
+  original text (with a backslash, a quote, a control character and
+  a multi-byte character at the cut), and a turn that never ends is
   cut at the total cap with `"truncated":true` (socket-level,
   red-green on both bounds). The adapter test drives a real turn
   through a real provider and rebuilds the client's line list from
   the frames, so the frames are shown to carry the turn's own
   lines exactly once, and the page test pins the negotiation, the
-  reader, and every event name.
+  reader, the `cont` join, and every event name.
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an
