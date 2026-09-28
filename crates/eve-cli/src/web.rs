@@ -254,32 +254,30 @@ impl CliWebService {
 }
 
 impl SessionService for CliWebService {
-    /// The list is a projection of every session, and a session's phase can
-    /// only be read while owning it, so one busy session answers the whole
-    /// list `session-busy` rather than reporting a session with a phase it
-    /// could not read (or hiding it). The page retries.
+    /// The list is a projection of every session. A session's phase can
+    /// only be read while owning it, so a session a turn owns is reported as
+    /// `busy` rather than read or hidden: the tab bar needs every session,
+    /// and a guessed phase would be a phase nobody could prove. A poisoned
+    /// lock still fails the list -- that is a defect, not a busy session.
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
         let mut out = Vec::with_capacity(self.sessions.len());
-        for id in self.sessions.keys() {
+        for (id, slot) in &self.sessions {
             // A session a turn owns is reported *busy* rather than failing
             // the whole list: the tab bar needs every session, and one
             // running turn must not make the others disappear. Busy is all
             // that is known about a session nobody can read, so it says
             // exactly that instead of guessing a phase.
-            match self.sessions.get(id) {
-                Some(slot) => match slot.try_lock() {
-                    Ok(session) => out.push(Self::summary_locked(id, &session)),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        out.push(Self::busy_summary(id));
-                    }
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        return Err(ServiceError::new(
-                            "session-lock-failed",
-                            "web session lock poisoned",
-                        ))
-                    }
-                },
-                None => continue,
+            match slot.try_lock() {
+                Ok(session) => out.push(Self::summary_locked(id, &session)),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    out.push(Self::busy_summary(id));
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ServiceError::new(
+                        "session-lock-failed",
+                        "web session lock poisoned",
+                    ))
+                }
             }
         }
         Ok(out)

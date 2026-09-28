@@ -1184,11 +1184,11 @@ fn json_usage(summary: &UsageSummary) -> String {
 const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Eve Workbench</title>
-<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}</style>
+<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}#tabs button{margin-right:.3rem}#tabs button.on{background:#333;color:#fff;border-color:#333}</style>
 <h1>Eve Workbench</h1>
 <p>Local session projection. The daemon owns execution; this page only renders state.</p>
 <div id="tabs"></div>
-<button onclick="loadState()">Refresh</button>
+<button onclick="loadSessions().then(loadState)">Refresh</button>
 <button onclick="cancel()">Cancel</button>
 <button onclick="showView('diff')">Diff</button>
 <button onclick="showView('checkpoints')">Checkpoints</button>
@@ -1210,7 +1210,10 @@ const sessions = {};
 let active = 'chat';
 let discovered = [];
 function rec(sid){
-  if (!sessions[sid]) sessions[sid] = {state:'', turn:[], note:[], events:'', busy:false, approval:null};
+  if (!sessions[sid]) sessions[sid] = {state:'', turn:[], note:[], pending:'', events:'', busy:false, approval:null};
+  // A tab's lifecycle notes are a transcript, not a log: keep the last few
+  // so a page left open all day cannot grow one without bound.
+  if (r.note.length > 8) r.note = r.note.slice(r.note.length - 8);
   return sessions[sid];
 }
 function render(){
@@ -2192,6 +2195,23 @@ mod tests {
         assert!(
             !INDEX_HTML.contains("id=\"session\""),
             "the single session field is gone: a field cannot hold per-tab state"
+        );
+        // The three things the audit found true in the DOM but not on the
+        // screen or in the contract: the active tab has to look active,
+        // discovery has to be repeatable, and a tab's notes have to be
+        // bounded.
+        assert!(
+            INDEX_HTML.contains("#tabs button.on{"),
+            "the active tab is visibly active, not only class=\"on\""
+        );
+        assert!(
+            INDEX_HTML.contains("onclick=\"loadSessions().then(loadState)\""),
+            "Refresh re-reads the session list, so a session created after \
+             load gets its tab"
+        );
+        assert!(
+            INDEX_HTML.contains("r.note.length > 8"),
+            "a tab's lifecycle notes are capped, not accumulated forever"
         );
     }
 

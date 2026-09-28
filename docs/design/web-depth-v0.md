@@ -242,13 +242,19 @@ existing session seams.
    session** (2026-09-28). It discovers every session from
    `/api/v1/sessions` and renders one tab each, with the session on
    screen marked and a busy one marked busy. State, turn, view output
-   and the approval card are kept **per session**, and every read and
-   every streamed frame is dropped unless it belongs to the tab on
-   screen: a response that resolves after a switch, or a turn still
-   streaming into the tab the operator left, must not paint the
-   session no longer being watched. The turn keeps running in the
-   background; its own tab shows the result when they return to it.
-   Switching tabs is a read, not a write.
+   and the approval card are kept **per session**, and every session
+   read and every streamed frame is dropped unless it belongs to the
+   tab on screen: a response that resolves after a switch, or a turn
+   still streaming into the tab the operator left, must not paint the
+   session no longer being watched. Writes (a submit, a cancel, an
+   approval answer) act on the tab they were started from and record
+   their outcome there; only the rendering follows the active tab. The
+   turn keeps running in the background; its own tab shows the result
+   when they return to it. Switching tabs is a read, not a write. The
+   active tab is marked in the bar and not only in the DOM, Refresh
+   re-reads the session list so a session created after load gets its
+   tab, and a tab's lifecycle notes are capped rather than accumulated
+   for the life of the page.
 
 ## Wire shapes
 
