@@ -398,6 +398,7 @@ dependencies = [
  "eve-conformance",
  "eve-core",
  "eve-eval",
+ "eve-fanout",
  "eve-frontend",
  "eve-fs",
  "eve-git",
@@ -455,6 +456,16 @@ dependencies = [
  "eve-core",
  "eve-loop",
  "eve-plugin-api",
+]
+
+[[package]]
+name = "eve-fanout"
+version = "0.1.0"
+dependencies = [
+ "eve-core",
+ "eve-plugin-api",
+ "eve-subagents",
+ "eve-supervise",
 ]
 
 [[package]]

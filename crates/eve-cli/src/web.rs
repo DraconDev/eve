@@ -9,7 +9,7 @@ use crate::summarize_usage;
 use eve_web::{
     view::Role, CheckpointList, CommandEntry, CommandList, CommandReceipt, DiffReport,
     DivergentPair, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
-    SessionState, SessionSummary, ToolState, TranscriptLine, UsageSummary,
+    SessionState, SessionSummary, ToolState, TranscriptLine, UsageSummary, WorkerReport, WorkerRow,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +17,12 @@ use std::sync::Mutex;
 
 pub struct CliWebService {
     sessions: BTreeMap<String, Mutex<ChatSession>>,
+    /// Stop handle for the fan-out each session is currently running, if
+    /// any. A fan-out owns its session for its whole run, so `try_lock`
+    /// cannot reach it -- the same reason a running *turn* is cancelled by
+    /// closing its stream. This handle is what makes a fan-out the one
+    /// long operation a cancel request can still reach.
+    fanout_stop: Mutex<Option<eve_fanout::StopFlag>>,
 }
 
 impl CliWebService {
@@ -100,7 +106,10 @@ impl CliWebService {
                 format!("no sessions under {}", root.display()),
             ));
         }
-        Ok(Self { sessions })
+        Ok(Self {
+            sessions,
+            fanout_stop: Mutex::new(None),
+        })
     }
 
     /// Opens the historical single session under `id` (fresh
@@ -114,7 +123,37 @@ impl CliWebService {
             .map_err(|error| ServiceError::new("session-open-failed", error))?;
         let mut sessions = BTreeMap::new();
         sessions.insert(id.to_string(), Mutex::new(session));
-        Ok(Self { sessions })
+        Ok(Self {
+            sessions,
+            fanout_stop: Mutex::new(None),
+        })
+    }
+
+    /// Publishes the stop handle a fan-out run will honour, replacing any
+    /// handle from an earlier run. The handle is raised by the cancel route
+    /// and by nothing else; the session clears it when the run returns.
+    fn arm_fanout_stop(&self, stop: &eve_fanout::StopFlag) {
+        *self
+            .fanout_stop
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(stop.clone());
+    }
+
+    /// Hands the session a fresh fan-out stop handle and keeps a copy for
+    /// the cancel route, so a cancel that arrives during a fan-out can
+    /// reach a run that owns the session lock for its whole length.
+    fn arm(&self, session: &mut ChatSession) {
+        let stop = session.set_fanout_stop(eve_fanout::StopFlag::new());
+        self.arm_fanout_stop(&stop);
+    }
+
+    /// Forgets the stop handle of a run that has finished, so a later cancel
+    /// does not report a fan-out stop that can no longer happen.
+    fn disarm(&self) {
+        *self
+            .fanout_stop
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
 
     fn lock(&self, session: &str) -> Result<std::sync::MutexGuard<'_, ChatSession>, ServiceError> {
@@ -345,9 +384,12 @@ impl SessionService for CliWebService {
     /// the routes that merely observe a session answer busy.
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
         let mut locked = self.lock(session)?;
-        locked
+        self.arm(&mut locked);
+        let outcome = locked
             .submit_web(text)
-            .map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
+            .map_err(|failure| ServiceError::new(failure.code(), failure.detail()));
+        self.disarm();
+        outcome?;
         Ok(Self::receipt(&locked, "queued"))
     }
 
@@ -380,7 +422,9 @@ impl SessionService for CliWebService {
             }
             result
         };
+        self.arm(&mut locked);
         let outcome = locked.submit_web_stream(text, &mut guarded);
+        self.disarm();
         outcome.map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
         Ok(Self::receipt(&locked, "queued"))
     }
@@ -449,14 +493,55 @@ impl SessionService for CliWebService {
     /// cancels an idle session here and is told honestly when the session is
     /// busy rather than being left waiting.
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError> {
-        let mut locked = self.try_lock(session)?;
-        locked.agent_loop_cancel();
-        // Holding the lock proves no turn is running: a turn owns this
-        // session for its whole duration. So the honest answer is that
-        // nothing was running to stop, not a receipt claiming a cancel that
-        // never touched a round. The flags are still set, because a dispatch
-        // already queued against this session stops with them.
-        Ok(Self::receipt(&locked, "no turn was running"))
+        // Raise the fan-out stop first, before the lock. A fan-out holds the
+        // session for its whole run, so the `try_lock` below would answer
+        // `session-busy` and the operator would have no way to stop it;
+        // with the handle raised first, every worker is signalled, then
+        // killed after the grace, then journaled as settled.
+        let stop = self
+            .fanout_stop
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        // A published handle means a fan-out is running (or just finished);
+        // raising it is this cancel's whole job for that run.
+        let stopping = stop.is_some();
+        if let Some(stop) = &stop {
+            stop.raise();
+        }
+        match self.try_lock(session) {
+            Ok(mut locked) => {
+                locked.agent_loop_cancel();
+                // Holding the lock proves no turn is running: a turn owns
+                // this session for its whole duration. So the honest answer
+                // is that nothing was running to stop, not a receipt
+                // claiming a cancel that never touched a round. The flags
+                // are still set, because a dispatch already queued against
+                // this session stops with them.
+                Ok(Self::receipt(
+                    &locked,
+                    if stopping {
+                        "no turn was running; a fan-out stop was requested"
+                    } else {
+                        "no turn was running"
+                    },
+                ))
+            }
+            Err(busy) => {
+                if stopping {
+                    // The session is busy *and* a fan-out stop was just
+                    // requested: say that, because "busy" alone would read
+                    // as "your cancel did nothing".
+                    return Ok(CommandReceipt {
+                        accepted: true,
+                        message: "fan-out stopping: workers are signalled, then reaped and settled"
+                            .to_string(),
+                        high_water: None,
+                    });
+                }
+                Err(busy)
+            }
+        }
     }
 
     fn diff(&self, session: &str) -> Result<DiffReport, ServiceError> {
@@ -508,6 +593,33 @@ impl SessionService for CliWebService {
                     surface: spec.surface.as_str().to_string(),
                     trust: spec.trust.as_str().to_string(),
                     destructive: spec.destructive,
+                })
+                .collect(),
+        })
+    }
+
+    /// One row per worker of this session's fan-out, read back from the
+    /// session's own handoff journal.
+    ///
+    /// The read is a fast path like every other read route: a fan-out in
+    /// flight owns the session, so this answers `session-busy` rather than
+    /// blocking a turn the operator is waiting on. What a reader sees is
+    /// therefore a *settled* projection -- a worker whose spawn is
+    /// journaled with no terminal yet is reported as `running`, which is
+    /// the honest reading of a fan-out that died mid-run.
+    fn workers(&self, session: &str) -> Result<WorkerReport, ServiceError> {
+        let locked = self.try_lock(session)?;
+        let rows = crate::fanout::worker_rows(locked.root())
+            .map_err(|detail| ServiceError::new("history-unavailable", detail))?;
+        Ok(WorkerReport {
+            workers: rows
+                .into_iter()
+                .map(|row| WorkerRow {
+                    child_session: row.child_session,
+                    state: row.state.token().to_string(),
+                    summary: row.summary,
+                    reason: row.reason,
+                    output_bytes: row.output_bytes,
                 })
                 .collect(),
         })
@@ -633,6 +745,112 @@ mod tests {
                 "the refusal is explicit: {error:?}"
             ),
         }
+    }
+
+    /// The workers route is a projection of the session's own handoff
+    /// journal: a session that ran a fan-out shows one row per worker with
+    /// its settled state, and a session that ran none is empty without
+    /// creating a journal the reader only wanted to read.
+    #[test]
+    fn the_workers_route_projects_the_session_handoff_journal() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        let empty = service
+            .workers("chat")
+            .expect("an unknown fan-out is not an error");
+        assert!(
+            empty.workers.is_empty(),
+            "a session that never ran a fan-out has no workers: {empty:?}"
+        );
+
+        // A real fan-out, whose workers cannot start: every promised worker
+        // is journaled and every one of them is settled.
+        let launch = crate::fanout::WorkerLaunch {
+            program: root.join("no-such-worker-program"),
+            args: Vec::new(),
+        };
+        let stop = eve_fanout::StopFlag::new();
+        let report = crate::fanout::run(
+            &root,
+            &launch,
+            &crate::fanout::specs(2, "read the readme"),
+            &stop,
+        )
+        .expect("the fan-out itself runs");
+        assert_eq!(report.unsettled(), 2, "{report:?}");
+
+        let rows = service.workers("chat").expect("the route projects");
+        assert_eq!(rows.workers.len(), 2, "{rows:?}");
+        for row in &rows.workers {
+            assert_eq!(row.state, "failed", "{row:?}");
+            assert!(
+                !row.reason.is_empty(),
+                "a failure carries its reason: {row:?}"
+            );
+        }
+        assert!(
+            !service.workers("nope").is_ok(),
+            "an unknown session is still not-found"
+        );
+    }
+
+    /// While a fan-out holds the session, the read route answers busy
+    /// instead of blocking a turn the operator is waiting on.
+    #[test]
+    fn the_workers_route_answers_busy_for_a_session_a_fan_out_owns() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        let held = service
+            .sessions
+            .get("chat")
+            .expect("root session")
+            .lock()
+            .expect("locks");
+        let error = service.workers("chat").expect_err("a held session is busy");
+        assert_eq!(error.code, "session-busy", "{error}");
+        drop(held);
+    }
+
+    /// A fan-out owns the session lock for its whole run, so the cancel
+    /// route cannot reach it by locking. The stop handle the submit armed is
+    /// what makes Cancel work: the receipt says the fan-out is stopping
+    /// rather than answering busy and leaving the operator with no way to
+    /// stop the run they started.
+    #[test]
+    fn a_cancel_reaches_a_running_fan_out_through_its_stop_handle() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        // Arm the way a submit does, then hold the session the way a
+        // running fan-out does.
+        {
+            let mut session = service
+                .sessions
+                .get("chat")
+                .expect("root session")
+                .lock()
+                .expect("locks");
+            service.arm(&mut session);
+        }
+        let held = service
+            .sessions
+            .get("chat")
+            .expect("root session")
+            .lock()
+            .expect("locks");
+        let receipt = service
+            .cancel("chat")
+            .expect("a cancel reaches the fan-out");
+        assert!(
+            receipt.message.contains("fan-out stopping"),
+            "the receipt says the run is being stopped: {receipt:?}"
+        );
+        assert!(receipt.accepted, "the stop was accepted: {receipt:?}");
+        drop(held);
+
+        // The handle is consumed by that cancel: a later one is an ordinary
+        // idle-session cancel, not a second fan-out stop.
+        let idle = service.cancel("chat").expect("an idle session cancels");
+        assert_eq!(idle.message, "no turn was running", "{idle:?}");
     }
 
     #[test]

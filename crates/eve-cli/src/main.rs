@@ -1,5 +1,6 @@
 //! Eve CLI: binary wiring for the core, web workbench, and headless hosts.
 
+mod fanout;
 mod goals;
 mod loadout;
 mod oauth;
@@ -17,6 +18,8 @@ fn usage() -> ! {
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
     eprintln!("       eve usage [session-root]");
+    eprintln!("       eve fanout <session-root> <workers> <task words...>");
+    eprintln!("       eve worker --session-root <dir> --session <id>");
     eprintln!("       eve login <provider> [base-url] < key.txt");
     eprintln!("       eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]");
     eprintln!("       eve auth check [provider]");
@@ -236,6 +239,14 @@ fn main() {
             run_eval(Path::new(&dir));
         }
         CommandId::Goals => goals::run(args.collect()),
+        CommandId::Fanout => {
+            let rest: Vec<String> = args.collect();
+            run_fanout(&rest);
+        }
+        CommandId::Worker => {
+            let rest: Vec<String> = args.collect();
+            run_worker(&rest);
+        }
         CommandId::Model
         | CommandId::Docs
         | CommandId::Policy
@@ -261,6 +272,249 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Makes a message safe to put in a plugin frame. A frame's error message
+/// is a token, so a session banner containing a quote, a backslash, a
+/// control byte, or non-ASCII text would otherwise turn a worker's honest
+/// failure into the transport's generic `invalid_handler_output`.
+fn encodable(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != '"' && *c != '\\')
+        .take(1024)
+        .collect()
+}
+
+/// `eve fanout <session-root> <workers> <task words...>`: runs one bounded
+/// fan-out of supervised worker agents and prints one line per worker.
+///
+/// The fan-out writes the session's own handoff journal
+/// (`<root>/handoffs`), the same record `/fanout` and the workbench read.
+/// It deliberately does *not* open the session's turn loop: a fan-out is
+/// not a turn, and taking the session's kernel lock would make it refuse to
+/// run against a session an operator is already using.
+///
+/// Exit 0: every worker completed. Exit 1: a refusal, or at least one
+/// worker that did not complete.
+fn run_fanout(args: &[String]) {
+    if args.len() < 3 {
+        usage();
+    }
+    let root = Path::new(&args[0]);
+    let count: usize = match args[1].parse() {
+        Ok(count) if count >= 1 => count,
+        _ => usage(),
+    };
+    let task = args[2..].join(" ");
+    if task.trim().is_empty() {
+        usage();
+    }
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+    let launch = fanout::WorkerLaunch::default_launch().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let stop = eve_fanout::StopFlag::new();
+    let report =
+        fanout::run(root, &launch, &fanout::specs(count, &task), &stop).unwrap_or_else(|error| {
+            eprintln!("eve fanout: {error}");
+            std::process::exit(1);
+        });
+    for line in fanout::report_lines(&report) {
+        println!("{line}");
+    }
+    if report.unsettled() == 0 {
+        std::process::exit(0);
+    }
+    std::process::exit(1);
+}
+
+/// `eve worker --session-root <dir> --session <id>`: the worker half of a
+/// fan-out. A human never starts this; a parent does, through the
+/// supervision layer.
+///
+/// The worker speaks the plugin protocol on stdio and answers one
+/// `subagent/run` call by running one bounded turn in its *own* session
+/// root. It inherits this user's authority, environment, and working
+/// directory: it is a subprocess, not a sandbox (see
+/// `docs/design/orchestration-v0.md`).
+///
+/// A worker that cannot be told where it is refuses. The session root it
+/// is given must be named for the identity the parent assigned, because the
+/// parent's journaled promise and this process's own journal have to name
+/// the same worker.
+fn run_worker(args: &[String]) {
+    use eve_fanout::{Brief, ERR_BRIEF, ERR_OUTPUT_CAP, ERR_TASK_SHAPE, ERR_TURN, RUN_METHOD};
+    use eve_plugin_api::{decode_frame, encode_frame, Payload, PluginProtocol, RpcError};
+    use std::io::{BufRead, Write};
+
+    let mut session_root: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--session-root" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("eve worker: --session-root needs a directory");
+                    std::process::exit(2);
+                };
+                session_root = Some(value.clone());
+            }
+            "--session" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("eve worker: --session needs an identity");
+                    std::process::exit(2);
+                };
+                session = Some(value.clone());
+            }
+            other => {
+                eprintln!("eve worker: unknown argument {other:?}");
+                std::process::exit(2);
+            }
+        }
+        index += 1;
+    }
+    let (Some(session_root), Some(session)) = (session_root, session) else {
+        eprintln!("eve worker: --session-root <dir> --session <id> are both required");
+        std::process::exit(2);
+    };
+    if eve_core::SessionId::new(session.clone()).is_err() {
+        eprintln!("eve worker: {session:?} is not a valid session identity");
+        std::process::exit(2);
+    }
+    let root = Path::new(&session_root);
+    // The parent's durable worker identity is the name of the root it
+    // allocated. A mismatch means the parent and this process disagree about
+    // who this worker is, which is exactly what must never be papered over.
+    if root.file_name().and_then(|name| name.to_str()) != Some(session.as_str()) {
+        eprintln!(
+            "eve worker: session root {} is not named for worker {session}; refusing to journal under someone else's identity",
+            root.display()
+        );
+        std::process::exit(2);
+    }
+    let live = discover_live().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
+        eprintln!("eve worker: {error}");
+        std::process::exit(1);
+    });
+
+    let input = std::io::stdin();
+    let mut input = std::io::BufReader::new(input.lock());
+    let output = std::io::stdout();
+    let mut out = output.lock();
+    let mut protocol = PluginProtocol::default();
+    loop {
+        let mut line = Vec::new();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("eve worker: stdin read failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        if line.len() > eve_plugin_api::MAX_FRAME_BYTES as usize {
+            eprintln!("eve worker: oversized frame on stdin");
+            std::process::exit(1);
+        }
+        let frame = match decode_frame(&line) {
+            Ok(frame) => frame,
+            Err(error) => {
+                eprintln!("eve worker: unreadable frame: {error}");
+                std::process::exit(1);
+            }
+        };
+        // A cancel between calls stops the worker cooperatively. A call
+        // already running cannot be preempted: the parent's cancel ladder
+        // kills the process after its grace, and the parent journals that
+        // worker's effects as unknown.
+        if let Payload::Event { name, .. } = &frame.payload {
+            if name == "eve/cancel" {
+                break;
+            }
+        }
+        let reply = protocol.receive(&frame, &[RUN_METHOD], |_, params| {
+            let brief = Brief::decode(params).map_err(|error| RpcError {
+                code: ERR_BRIEF,
+                message: error.to_string(),
+            })?;
+            // A brief is a task, not a session line. `exec_turn` forks on a
+            // leading `/` or `!`, so a brief that started with one would
+            // run a *command* in this worker's session -- including
+            // `/fanout`, which would nest a fan-out inside a worker with no
+            // depth cap. A worker refuses those briefs instead.
+            let task = String::from_utf8_lossy(&brief.task);
+            if task.trim_start().starts_with('/') || task.trim_start().starts_with('!') {
+                // The message is a fixed shape, not the brief: an error
+                // message has to be an encodable token, and brief bytes are
+                // untrusted text that need not be one.
+                return Err(RpcError {
+                    code: ERR_TASK_SHAPE,
+                    message: "a worker brief must be a task, not a session command".to_string(),
+                });
+            }
+            // The fresh context is what a worker is allowed to see: the
+            // task plus the bounded facts the parent chose to hand over.
+            let prompt = if brief.context.is_empty() {
+                String::from_utf8_lossy(&brief.task).into_owned()
+            } else {
+                format!(
+                    "{}\n\n{}",
+                    String::from_utf8_lossy(&brief.context),
+                    String::from_utf8_lossy(&brief.task)
+                )
+            };
+            let reply = chat.exec_turn(&prompt).map_err(|reason| RpcError {
+                code: ERR_TURN,
+                message: encodable(&reason),
+            })?;
+            // One call, one bounded answer: a worker that would overflow
+            // the call cap says so instead of being truncated by the host.
+            if reply.len() > eve_plugin_api::MAX_FRAME_BYTES as usize {
+                return Err(RpcError {
+                    code: ERR_OUTPUT_CAP,
+                    message: encodable(&format!(
+                        "worker answer is {} bytes, over the call cap",
+                        reply.len()
+                    )),
+                });
+            }
+            Ok(reply.into_bytes())
+        });
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                eprintln!("eve worker: protocol error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(reply) = reply {
+            let encoded = match encode_frame(&reply) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    eprintln!("eve worker: cannot encode reply: {error}");
+                    std::process::exit(1);
+                }
+            };
+            if out.write_all(encoded.as_bytes()).is_err() || out.flush().is_err() {
+                // The parent is gone: a worker with nobody to answer stops.
+                std::process::exit(0);
+            }
+        }
+    }
+    // Reaching here is stdin EOF or a cancel: exit cleanly so the parent's
+    // shutdown is a graceful reap rather than a kill.
+    std::process::exit(0);
 }
 
 fn parse_web_port(args: &[String]) -> Result<u16, String> {

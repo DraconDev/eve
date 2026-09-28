@@ -38,11 +38,19 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
   stamped on the spawn record; a spawn request arriving at the cap is
   refused before any process exists, with the refusal journaled as
   the child's terminal (`refused-depth`, no session created).
+  **Held in the shipped fan-out by construction rather than by a cap:** a
+  worker is a headless `eve worker` process whose approval catalog is never
+  staged and which refuses a brief that is a session command, so it cannot
+  start a nested fan-out. The stamped `max_depth` is still future work.
 - Concurrency: at most `max_children` live children per parent
   (default 4). Beyond the cap the parent queues (bounded queue,
   default 16) or refuses — never silently drops, never unbounded
   growth. Queue overflow refuses loudly with the brief hash so the
   parent can retry deliberately.
+  **Shipped:** `eve-fanout` bounds how many workers one fan-out may
+  promise (`MAX_WORKERS`, 8) and how many calls may be in flight
+  (`FanoutConfig::concurrency`, default 4). It refuses rather than
+  queues, before any child exists.
 - Budget: each child receives a byte/turn quota carved from the
   parent's quota (EVE-12 admission + quota ledger), never additive:
   spawning must reserve the child's full budget up front, and a spawn
@@ -50,6 +58,11 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
   child's spend is reported on termination and reconciled to the
   parent ledger; a child that dies unreconciled is charged in full
   (fail-closed accounting — death never mints budget).
+  **Partly shipped:** each worker runs under a per-handoff
+  `HandoffBudget` (input, output, turns, tools, events) the coordinator
+  enforces, and a breach settles as `failed`. Carving that budget out of
+  a *parent* quota and reconciling the child's spend back to it is not
+  implemented.
 
 ## Follow-up supervision extension: cancellation
 
@@ -58,6 +71,14 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
   then the parent. A child cannot outlive its parent: orphaning is a
   contract violation, and the parent's cancellation path must reap
   before it reports cancelled.
+  **Shipped:** one workbench Cancel raises the fan-out's stop signal
+  (a fan-out owns its session lock, so the stop handle is raised before the
+  route tries that lock), which drives `eve_supervise`'s own cancel ladder
+  across every worker —
+  close admissions, settle unstarted, signal in flight, drain to the
+  grace, terminate the remainder — and every child is reaped before the
+  fan-out returns. A worker killed past the drain is journaled with
+  unknown effects, never a fabricated result.
 - Cancelling one child never touches siblings or the parent. The
   child's terminal is `cancelled` with the cancelling sequence
   referenced, journaled in the parent as usual.
@@ -78,6 +99,11 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
   whether this parent may spawn at all, with what depth, and which
   brief schemas. A child cannot grant itself spawn rights; the spawn
   tool is simply absent from every child's catalog.
+  **Shipped by absence:** the fan-out is not a model-callable tool.
+  `eve-subagents`' `subagent/spawn` and `subagent/review` descriptors
+  are refused by the approval catalog until a host stages that crate's
+  manifest, and no shipped host stages it; a fan-out is started by the
+  session command or by argv, not by a tool call.
 - Denials journal nothing in the child (EVE-18) and surface to the
   parent as a `denied` terminal with the gate's reason — provenance
   preserved, no silent stall.

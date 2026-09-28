@@ -95,6 +95,8 @@ pub enum CommandId {
     Tools,
     Status,
     Goal,
+    Fanout,
+    Worker,
     Eval,
     Goals,
 }
@@ -132,6 +134,8 @@ impl CommandId {
             Self::Tools => "tools",
             Self::Status => "status",
             Self::Goal => "goal",
+            Self::Fanout => "fanout",
+            Self::Worker => "worker",
             Self::Eval => "eval",
             Self::Goals => "goals",
         }
@@ -750,6 +754,25 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]",
         ),
         spec(
+            CommandId::Fanout,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Both,
+            "run a bounded fan-out of supervised worker agents",
+            "eve fanout <session-root> <workers> <task words...>; /fanout <workers> <task words...>",
+        ),
+        spec(
+            CommandId::Worker,
+            &[],
+            CommandCategory::Session,
+            // Argv-only: a worker is what a fan-out starts, never something
+            // a human starts. It speaks the plugin protocol on stdio and
+            // answers one `subagent/run` call in its own session.
+            CommandSurface::Argv,
+            "the worker half of a fan-out: one bounded turn in its own session",
+            "eve worker --session-root <dir> --session <id>",
+        ),
+        spec(
             CommandId::Eval,
             &[],
             CommandCategory::Session,
@@ -820,6 +843,12 @@ fn spec(
         CommandId::Tools | CommandId::Status => ("", CommandTrust::Builtin, false),
         CommandId::Goal => (
             "[open|report|done|block|status]",
+            CommandTrust::Builtin,
+            false,
+        ),
+        CommandId::Fanout => ("<workers> <task words...>", CommandTrust::Builtin, false),
+        CommandId::Worker => (
+            "--session-root <dir> --session <id>",
             CommandTrust::Builtin,
             false,
         ),

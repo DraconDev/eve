@@ -438,30 +438,15 @@ impl HandoffJournal {
     /// Replays all recognized handoff records in durable order.
     pub fn records(&mut self) -> Result<Vec<HandoffRecord>, HandoffError> {
         let mut records = Vec::new();
-        let mut malformed = None;
+        let mut malformed: Option<HandoffError> = None;
         self.writer
             .replay(|item| {
                 if let eve_core::journal::ReplayItem::Record(record) = item {
-                    let event = record.event();
-                    if event.kind == EventKind::Custom
-                        && event
-                            .plugin
-                            .as_ref()
-                            .is_some_and(|id| id.as_str() == PLUGIN_ID)
-                    {
-                        let Some(body) = event.payload.strip_prefix(HANDOFF_SCHEMA.as_bytes())
-                        else {
-                            malformed = Some(HandoffError::Corrupt("unknown handoff schema"));
-                            return false;
-                        };
-                        let Some(body) = body.strip_prefix(b"\n") else {
-                            malformed = Some(HandoffError::Corrupt("missing handoff body"));
-                            return false;
-                        };
-                        match decode_record(body) {
-                            Some(record) => records.push(record),
-                            None => {
-                                malformed = Some(HandoffError::Corrupt("invalid handoff body"));
+                    if is_handoff(record.event()) {
+                        match decode_envelope(record.event()) {
+                            Ok(decoded) => records.push(decoded),
+                            Err(error) => {
+                                malformed = Some(error);
                                 return false;
                             }
                         }
@@ -471,6 +456,97 @@ impl HandoffJournal {
             })
             .map_err(HandoffError::Journal)?;
         malformed.map_or(Ok(records), Err)
+    }
+}
+
+/// Whether a durable envelope is one of this plugin's handoff facts.
+fn is_handoff(event: &EventEnvelope) -> bool {
+    event.kind == EventKind::Custom
+        && event
+            .plugin
+            .as_ref()
+            .is_some_and(|id| id.as_str() == PLUGIN_ID)
+}
+
+/// Decodes one handoff envelope. A body this plugin stamped but cannot
+/// parse is corruption, never a silently skipped fact.
+fn decode_envelope(event: &EventEnvelope) -> Result<HandoffRecord, HandoffError> {
+    let Some(body) = event.payload.strip_prefix(HANDOFF_SCHEMA.as_bytes()) else {
+        return Err(HandoffError::Corrupt("unknown handoff schema"));
+    };
+    let Some(body) = body.strip_prefix(b"\n") else {
+        return Err(HandoffError::Corrupt("missing handoff body"));
+    };
+    decode_record(body).ok_or(HandoffError::Corrupt("invalid handoff body"))
+}
+
+/// The durable handoff facts of a journal directory, read **without** the
+/// writer's session lock.
+///
+/// A reader that had to take the writer's lock could not read a journal
+/// that was being written -- a workbench asking "how did the last fan-out
+/// end?" would be told the journal was busy, which is the one moment the
+/// answer matters most. This is the same lock-free replay the frontend
+/// reader uses: it observes terminals exactly as journaled, creates
+/// nothing, and reports a torn head as recovery pending rather than
+/// inventing one.
+pub fn read_records(dir: &Path, session: &SessionId) -> Result<Vec<HandoffRecord>, HandoffError> {
+    let mut records = Vec::new();
+    let mut malformed: Option<HandoffError> = None;
+    eve_core::segments::replay_session_dir(dir, session, |item| {
+        if let eve_core::journal::ReplayItem::Record(record) = item {
+            // Another plugin's custom fact in the same journal is not ours
+            // to read; a handoff envelope we cannot parse is corruption.
+            if is_handoff(record.event()) {
+                match decode_envelope(record.event()) {
+                    Ok(decoded) => records.push(decoded),
+                    Err(error) => {
+                        malformed = Some(error);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    })
+    .map_err(HandoffError::Journal)?;
+    malformed.map_or(Ok(records), Err)
+}
+
+/// One begun handoff: the `Spawned` fact is already durable in the parent
+/// journal, the child journal is open, and no runtime has run yet.
+///
+/// The ticket exists because a fan-out begins every handoff before it runs
+/// any of them: with one call, [`HandoffCoordinator::spawn`] could write the
+/// spawn fact and run the child in the same breath, but a parent that runs
+/// several children at once must be able to prove that *no* child ran before
+/// the whole batch was recorded. A ticket is the durable proof that a child
+/// was promised, and it can only be finished by [`HandoffCoordinator::settle`]
+/// (one terminal) or [`HandoffCoordinator::abandon`] (a failed terminal), so
+/// a begun handoff can never be left open.
+#[derive(Debug)]
+pub struct ChildTicket {
+    request: HandoffRequest,
+    child: HandoffJournal,
+}
+
+impl ChildTicket {
+    /// Child identity the parent promised to run.
+    pub fn child_session(&self) -> &SessionId {
+        &self.request.child_session
+    }
+
+    /// Bounds this handoff was begun under.
+    pub fn budget(&self) -> HandoffBudget {
+        self.request.budget
+    }
+
+    /// The only context a child may be handed.
+    pub fn fresh_context(&self) -> FreshContext {
+        FreshContext {
+            task: self.request.task.clone(),
+            context: self.request.context.clone(),
+        }
     }
 }
 
@@ -502,13 +578,14 @@ impl HandoffCoordinator {
         self.parent.records()
     }
 
-    /// Spawns one fresh child stream and returns its bounded result.
-    pub fn spawn<S: ChildSpawner>(
+    /// Records the spawn and opens the child journal without running
+    /// anything. The returned ticket is unfinished until it is settled or
+    /// abandoned.
+    pub fn begin(
         &mut self,
         child_dir: &Path,
         request: HandoffRequest,
-        spawner: &mut S,
-    ) -> Result<ChildResult, HandoffError> {
+    ) -> Result<ChildTicket, HandoffError> {
         request.validate(self.parent.session())?;
         self.parent.append(&HandoffRecord::Spawned {
             child_session: request.child_session.clone(),
@@ -536,25 +613,35 @@ impl HandoffCoordinator {
             self.record_parent_failure(&request.child_session, FailureStage::Spawn, &error)?;
             return Err(error);
         }
+        Ok(ChildTicket { request, child })
+    }
 
-        let context = FreshContext {
-            task: request.task.clone(),
-            context: request.context.clone(),
-        };
-        let mut runtime = match spawner.spawn(context, request.budget) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let error = HandoffError::Child(bounded_string(&error.reason, MAX_REASON_BYTES));
-                self.record_child_failure(
-                    &mut child,
-                    &request.child_session,
-                    FailureStage::Child,
-                    &error,
-                )?;
-                return Err(error);
-            }
-        };
+    /// Settles a begun handoff that never produced a runtime (a child whose
+    /// process could not start, a refusal before one existed). The failure
+    /// terminal lands in both journals: a promised child is always settled.
+    pub fn abandon(
+        &mut self,
+        mut ticket: ChildTicket,
+        error: &HandoffError,
+    ) -> Result<(), HandoffError> {
+        self.record_child_failure(
+            &mut ticket.child,
+            &ticket.request.child_session,
+            FailureStage::Child,
+            error,
+        )
+    }
 
+    /// Runs one begun handoff to its terminal and records it. The counters
+    /// and bounds are the coordinator's, exactly as in [`Self::spawn`]: a
+    /// runtime that crosses one is failed here, never accepted.
+    pub fn settle(
+        &mut self,
+        ticket: ChildTicket,
+        mut runtime: Box<dyn ChildRuntime>,
+    ) -> Result<ChildResult, HandoffError> {
+        let request = ticket.request;
+        let mut child = ticket.child;
         let mut output = Vec::new();
         let mut turns = 0u32;
         let mut tool_calls = 0u32;
@@ -698,6 +785,27 @@ impl HandoffCoordinator {
                 }
             }
         }
+    }
+
+    /// [`Self::spawn`]: begin, run one fresh child stream, settle. The
+    /// ticket split above is an extension seam, not a behavior change: a
+    /// single handoff is still exactly one spawn fact and one terminal.
+    pub fn spawn<S: ChildSpawner>(
+        &mut self,
+        child_dir: &Path,
+        request: HandoffRequest,
+        spawner: &mut S,
+    ) -> Result<ChildResult, HandoffError> {
+        let ticket = self.begin(child_dir, request)?;
+        let runtime = match spawner.spawn(ticket.fresh_context(), ticket.budget()) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let error = HandoffError::Child(bounded_string(&error.reason, MAX_REASON_BYTES));
+                self.abandon(ticket, &error)?;
+                return Err(error);
+            }
+        };
+        self.settle(ticket, runtime)
     }
 
     /// Reviews a completed result through a fresh-context reviewer and
@@ -1218,6 +1326,105 @@ mod tests {
     }
 
     #[test]
+    fn a_fan_out_begins_every_child_before_it_settles_any() {
+        // The property a parallel parent needs and `spawn` alone cannot
+        // give: both spawn facts are durable before the first child runs,
+        // and each ticket still ends with exactly one terminal. A parent
+        // that promised two children and then died must leave two open
+        // spawns a reader can see -- never one silent hole.
+        let root = temp("tickets");
+        let mut coordinator = coordinator(&root);
+        let first = coordinator
+            .begin(
+                &root.join("child-a"),
+                HandoffRequest {
+                    child_session: id("child-a"),
+                    ..request()
+                },
+            )
+            .unwrap();
+        let second = coordinator
+            .begin(
+                &root.join("child-b"),
+                HandoffRequest {
+                    child_session: id("child-b"),
+                    ..request()
+                },
+            )
+            .unwrap();
+        let before = coordinator.parent_records().unwrap();
+        assert_eq!(before.len(), 2, "both spawns are durable before any run");
+        assert!(matches!(before[0], HandoffRecord::Spawned { .. }));
+        assert!(matches!(before[1], HandoffRecord::Spawned { .. }));
+        // A begun ticket is only ever handed the bounded fresh context.
+        assert_eq!(first.fresh_context().task, b"inspect the patch");
+        assert_eq!(second.child_session().as_str(), "child-b");
+
+        let done = |summary: &'static [u8]| -> Box<dyn ChildRuntime> {
+            Box::new(Runtime {
+                events: VecDeque::from([Ok(ChildEvent::Complete {
+                    summary: summary.to_vec(),
+                })]),
+            })
+        };
+        coordinator.settle(first, done(b"first done")).unwrap();
+        coordinator.settle(second, done(b"second done")).unwrap();
+
+        let after = coordinator.parent_records().unwrap();
+        assert_eq!(after.len(), 4, "two spawns, two terminals, nothing else");
+        for record in &after[2..] {
+            match record {
+                HandoffRecord::ChildCompleted { child_session, .. } => {
+                    assert!(child_session.as_str().starts_with("child-"));
+                }
+                other => panic!("expected a completion terminal, got {other:?}"),
+            }
+        }
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn abandoning_a_begun_child_settles_it_failed_in_both_journals() {
+        // A worker whose runtime never started is still a worker the parent
+        // promised. The terminal lands in the parent *and* the child
+        // journal, so neither side can read the handoff as still open.
+        let root = temp("abandon");
+        let mut coordinator = coordinator(&root);
+        let ticket = coordinator
+            .begin(
+                &root.join("child-a"),
+                HandoffRequest {
+                    child_session: id("child-a"),
+                    ..request()
+                },
+            )
+            .unwrap();
+        let error = HandoffError::Child("worker process could not start".to_string());
+        coordinator.abandon(ticket, &error).unwrap();
+
+        let parent = coordinator.parent_records().unwrap();
+        assert_eq!(parent.len(), 2);
+        assert!(matches!(
+            parent[1],
+            HandoffRecord::Failed { stage, .. } if stage == FailureStage::Child
+        ));
+        let mut child = HandoffJournal::open(
+            &root.join("child-a"),
+            id("child-a"),
+            branch("main"),
+            JournalConfig::default(),
+        )
+        .unwrap();
+        let child_records = child.records().unwrap();
+        assert_eq!(child_records.len(), 2);
+        assert!(matches!(child_records[1], HandoffRecord::Failed { .. }));
+        drop(child);
+        drop(coordinator);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn review_is_fresh_and_journaled() {
         let root = temp("review");
         let mut coordinator = coordinator(&root);
@@ -1409,5 +1616,58 @@ mod tests {
         assert_eq!(manifest.id.as_str(), PLUGIN_ID);
         assert_eq!(manifest.contributions.len(), 2);
         assert_eq!(descriptors().len(), 2);
+    }
+
+    /// Advertised metadata is not a callable tool: each descriptor is
+    /// refused by name until a host stages this crate's manifest. The
+    /// shipped fan-out parent does not stage it, so neither `subagent/spawn`
+    /// nor `subagent/review` can reach a model in a session by accident.
+    #[test]
+    fn the_descriptors_are_refused_until_a_host_stages_the_manifest() {
+        use eve_plugin_api::approval::{CatalogError, ToolCatalog};
+        use eve_plugin_api::registry::{Activator, Disposable, Registry};
+
+        for descriptor in descriptors() {
+            let error = ToolCatalog::build(&Registry::new(), vec![descriptor.clone()])
+                .expect_err("nothing committed this tool");
+            assert!(
+                matches!(&error, CatalogError::UnknownTool { name } if *name == descriptor.name),
+                "{} must be refused as uncommitted: {error:?}",
+                descriptor.name
+            );
+        }
+
+        #[derive(Debug)]
+        struct Nothing;
+        impl Disposable for Nothing {
+            fn describe(&self) -> String {
+                "subagent metadata".to_string()
+            }
+            fn dispose(self: Box<Self>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let manifest = manifest();
+        let activators: Vec<Activator> = manifest
+            .contributions
+            .iter()
+            .map(|_| -> Activator { Box::new(|| Ok(Box::new(Nothing) as Box<dyn Disposable>)) })
+            .collect();
+        let mut registry = Registry::new();
+        let staged = registry
+            .stage(manifest.id.clone(), manifest.contributions.clone())
+            .expect("the manifest stages");
+        registry
+            .activate(staged, activators)
+            .expect("the manifest activates");
+        let catalog = ToolCatalog::build(&registry, descriptors())
+            .expect("a host that stages the manifest may advertise the tools");
+        for descriptor in descriptors() {
+            assert!(
+                catalog.get(&descriptor.name).is_some(),
+                "{} is callable once a host stages the manifest",
+                descriptor.name
+            );
+        }
     }
 }

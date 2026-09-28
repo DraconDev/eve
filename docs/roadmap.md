@@ -106,7 +106,15 @@ closing the chat gap.
 
 ## Phase 3 — Orchestration depth vs Pi (EVE-63–EVE-70)
 
-- Subagents with bounded handoffs and fresh-context review.
+- Subagents with bounded handoffs and fresh-context review, and the
+  session-driven fan-out on top of them (see
+  `docs/design/subagent-fanout-v0.md`): `eve-fanout` starts one
+  supervised worker process per brief through the existing supervision
+  layer, journals one spawn fact and exactly one terminal per worker in
+  the session's own handoff journal, and the workbench renders each
+  outcome over `GET /api/v1/workers`. A killed worker settles as
+  `failed`; it is never left open. Depth stamping, parent-ledger budget
+  carving, and per-worker brief templating remain open.
 - Skills system (EVE-64 implemented in `eve-skills`: directory-scoped
   capabilities, bounded frontmatter manifests, local atomic install,
   and approval-catalog projection).

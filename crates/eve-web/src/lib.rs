@@ -134,6 +134,13 @@ pub trait SessionService {
     fn checkpoints(&self, session: &str) -> Result<CheckpointList, ServiceError>;
     /// Session-visible command catalog (palette metadata).
     fn commands(&self, session: &str) -> Result<CommandList, ServiceError>;
+    /// One row per worker of this session's fan-out, newest outcome last.
+    ///
+    /// The rows are a projection of the session's own handoff journal, so
+    /// a reader sees a worker's state after the fact, not a live feed: a
+    /// fan-out in flight owns the session and this route answers
+    /// `session-busy` like every other read.
+    fn workers(&self, session: &str) -> Result<WorkerReport, ServiceError>;
     /// Accumulated billed usage summed from journaled records.
     fn usage(&self, session: &str) -> Result<UsageSummary, ServiceError>;
 }
@@ -266,6 +273,25 @@ pub struct CommandList {
 
 /// One catalog row: canonical name plus discoverability
 /// metadata. Markers never replace the approval policy.
+/// One fan-out worker's projected outcome, as the workbench renders it.
+/// `state` is `running` while a worker has a journaled spawn and no
+/// terminal yet -- which is what a fan-out that died mid-run leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRow {
+    pub child_session: String,
+    pub state: String,
+    pub summary: String,
+    pub reason: String,
+    pub output_bytes: u64,
+}
+
+/// Every worker of one session's fan-out, in the order the parent
+/// journaled them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerReport {
+    pub workers: Vec<WorkerRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandEntry {
     pub name: String,
@@ -859,6 +885,15 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
                 Err(error) => error_response(error),
             }
         }
+        ("GET", "/api/v1/workers") => {
+            let Some(session) = query_value(query, "session") else {
+                return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
+            };
+            match service.workers(&session) {
+                Ok(report) => Response::json(200, json_workers(&report)),
+                Err(error) => error_response(error),
+            }
+        }
         ("GET", "/api/v1/usage") => {
             let Some(session) = query_value(query, "session") else {
                 return Response::json(400, "{\"error\":\"missing session\"}\n".to_string());
@@ -1144,6 +1179,25 @@ fn json_checkpoints(list: &CheckpointList) -> String {
     format!("{{\"checkpoints\":[{rows}]}}\n")
 }
 
+fn json_workers(report: &WorkerReport) -> String {
+    let rows = report
+        .workers
+        .iter()
+        .map(|worker| {
+            format!(
+                "{{\"child_session\":\"{}\",\"state\":\"{}\",\"summary\":\"{}\",\"reason\":\"{}\",\"output_bytes\":{}}}",
+                json_escape(&worker.child_session),
+                json_escape(&worker.state),
+                json_escape(&worker.summary),
+                json_escape(&worker.reason),
+                worker.output_bytes
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"workers\":[{rows}]}}\n")
+}
+
 fn json_commands(list: &CommandList) -> String {
     let rows = list
         .commands
@@ -1217,6 +1271,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <button onclick="showView('diff')">Diff</button>
 <button onclick="showView('checkpoints')">Checkpoints</button>
 <button onclick="showView('commands')">Commands</button>
+<button onclick="showView('workers')">Workers</button>
 <button onclick="showView('usage')">Usage</button>
 <h2>Session</h2>
 <div id="state" class="pane">loading…</div>
@@ -1224,7 +1279,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <div id="turn">no turn yet</div>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <h2>View</h2>
-<div id="view" class="pane">pick a view: diff, checkpoints, commands, usage</div>
+<div id="view" class="pane">pick a view: diff, checkpoints, commands, workers, usage</div>
 <h2>Events</h2>
 <div id="events" class="pane">no events yet</div>
 <script>
@@ -1503,6 +1558,23 @@ const RENDER = {
     }
     return kids;
   },
+  // One row per worker of this session's fan-out. A worker with a
+  // journaled spawn and no terminal yet reads as running: that is exactly
+  // what a fan-out that died mid-run leaves behind, and the row says so
+  // rather than looking like a worker that is still working.
+  workers: (d) => {
+    const rows = d.workers || [];
+    if (!rows.length) return [head('workers'), note('this session has run no fan-out')];
+    const done = rows.filter((w) => w.state === 'completed').length;
+    const kids = [head('workers: ' + rows.length + ' (' + done + ' completed)')];
+    for (const w of rows){
+      kids.push(node('div', w.child_session + '  [' + w.state + ']', 'row'));
+      if (w.summary) kids.push(node('div', w.summary, 'note'));
+      if (w.reason) kids.push(node('div', w.reason, 'error'));
+      if (w.state === 'completed') kids.push(node('div', w.output_bytes + ' bytes admitted', 'note'));
+    }
+    return kids;
+  },
   usage: (d) => [head('usage: ' + d.turns + ' billed turn(s)'),
     row('prompt / completion / total', d.prompt_tokens + ' / ' + d.completion_tokens + ' / ' + d.total_tokens),
     row('cost', d.cost_usd_micro === null || d.cost_usd_micro === undefined
@@ -1514,7 +1586,7 @@ const RENDER = {
 };
 function renderView(r){
   const v = r.view;
-  if (!v) { fill('view', [note('pick a view: diff, checkpoints, commands, usage')]); return; }
+  if (!v) { fill('view', [note('pick a view: diff, checkpoints, commands, workers, usage')]); return; }
   if (v.busy) { fill('view', [note('session busy — a turn owns it; retry')]); return; }
   if (v.status !== 200) { fill('view', [head(v.name), errorLine('this view failed: ' + errorText(v.status, v.body))]); return; }
   let d = null;
@@ -1884,6 +1956,33 @@ mod tests {
                 }],
             })
         }
+        fn workers(&self, _: &str) -> Result<WorkerReport, ServiceError> {
+            Ok(WorkerReport {
+                workers: vec![
+                    WorkerRow {
+                        child_session: "worker-w1-1".into(),
+                        state: "completed".into(),
+                        summary: "read the readme".into(),
+                        reason: String::new(),
+                        output_bytes: 24,
+                    },
+                    WorkerRow {
+                        child_session: "worker-w2-2".into(),
+                        state: "failed".into(),
+                        summary: String::new(),
+                        reason: "lost its child".into(),
+                        output_bytes: 0,
+                    },
+                    WorkerRow {
+                        child_session: "worker-w3-3".into(),
+                        state: "running".into(),
+                        summary: String::new(),
+                        reason: String::new(),
+                        output_bytes: 0,
+                    },
+                ],
+            })
+        }
         fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
             Ok(UsageSummary {
                 turns: 2,
@@ -1934,6 +2033,49 @@ mod tests {
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
     }
 
+    /// The workers route serves the fan-out projection: one row per worker
+    /// with its state, its summary, its reason, and the bytes it admitted.
+    /// A worker with a spawn and no terminal reads as `running`, which is
+    /// what a fan-out that died mid-run leaves.
+    #[test]
+    fn the_workers_route_serves_one_row_per_worker() {
+        let fake = Fake::default();
+        let request = Request {
+            method: "GET".into(),
+            accept: None,
+            path: "/api/v1/workers?session=chat".into(),
+            body: String::new(),
+        };
+        let response = route(&request, &fake);
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            response.body,
+            "{\"workers\":[{\"child_session\":\"worker-w1-1\",\"state\":\"completed\",\"summary\":\"read the readme\",\"reason\":\"\",\"output_bytes\":24},{\"child_session\":\"worker-w2-2\",\"state\":\"failed\",\"summary\":\"\",\"reason\":\"lost its child\",\"output_bytes\":0},{\"child_session\":\"worker-w3-3\",\"state\":\"running\",\"summary\":\"\",\"reason\":\"\",\"output_bytes\":0}]}\n"
+        );
+    }
+
+    /// The route is a read route: it needs a session like every other one,
+    /// and a service that is busy or does not know the session says so
+    /// rather than inventing an empty fan-out.
+    #[test]
+    fn the_workers_route_refuses_what_it_cannot_answer() {
+        let request = Request {
+            method: "GET".into(),
+            accept: None,
+            path: "/api/v1/workers".into(),
+            body: String::new(),
+        };
+        assert_eq!(route(&request, &Fake::default()).status, 400);
+        let busy = Busy;
+        let request = Request {
+            method: "GET".into(),
+            accept: None,
+            path: "/api/v1/workers?session=chat".into(),
+            body: String::new(),
+        };
+        assert_eq!(route(&request, &busy).status, 503);
+    }
+
     /// The four read views render byte-exact JSON: divergent text
     /// escapes quotes, and an all-unpriced ledger yields null
     /// cost rather than a zero that would read as free.
@@ -1978,7 +2120,7 @@ mod tests {
             INDEX_HTML.contains("/api/v1/sessions"),
             "page fetches the session list"
         );
-        for view in ["diff", "checkpoints", "commands", "usage"] {
+        for view in ["diff", "checkpoints", "commands", "workers", "usage"] {
             assert!(
                 INDEX_HTML.contains(&format!("showView('{view}')")),
                 "page links {view}"
@@ -2120,6 +2262,9 @@ mod tests {
         fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
             Err(ServiceError::new("session-busy", "a turn owns it"))
         }
+        fn workers(&self, _: &str) -> Result<WorkerReport, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
         fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
             Err(ServiceError::new("session-busy", "a turn owns it"))
         }
@@ -2237,6 +2382,9 @@ mod tests {
             Err(ServiceError::new("not-found", "unknown session"))
         }
         fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn workers(&self, _: &str) -> Result<WorkerReport, ServiceError> {
             Err(ServiceError::new("not-found", "unknown session"))
         }
         fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
@@ -2611,6 +2759,7 @@ const BODIES = {{
   '/api/v1/diff': {{status:200, body: '{{"view_lines":1,"journal_turns":0,"divergent":[{{"index":0,"view":"<img src=x onerror=boom>","journal":""}}]}}'}},
   '/api/v1/checkpoints': {{status:200, body: '{{"checkpoints":[]}}'}},
   '/api/v1/commands': {{status:200, body: '{{"commands":[{{"name":"undo","argument_hint":"","summary":"remove the last exchange","category":"navigation","surface":"session","trust":"builtin","destructive":true}}]}}'}},
+  '/api/v1/workers': {{status:200, body: '{{"workers":[{{"child_session":"worker-w1-1","state":"completed","summary":"read the readme","reason":"","output_bytes":24}},{{"child_session":"worker-w2-2","state":"failed","summary":"","reason":"lost its child","output_bytes":0}}]}}'}},
   '/api/v1/usage': {{status:200, body: '{{"turns":2,"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"cost_usd_micro":null,"unpriced_turns":2,"attempts":2,"latency_ms":40,"pricing_version":1,"skipped":0}}'}},
   '/api/v1/broken': {{status:503, body: '{{"error":"session-busy","message":"a turn owns it"}}'}},
 }};
@@ -2764,6 +2913,14 @@ OUT.push('checkpointsEmpty: ' + textOf(NODES.view).includes('no checkpoints yet'
 await showView('commands');
 OUT.push('commandsRow: ' + textOf(NODES.view).includes('/undo'));
 OUT.push('commandsDestructive: ' + textOf(NODES.view).includes('destructive'));
+await showView('workers');
+OUT.push('workersRow: ' + textOf(NODES.view).includes('worker-w1-1  [completed]'));
+OUT.push('workersSummary: ' + textOf(NODES.view).includes('read the readme'));
+OUT.push('workersReason: ' + textOf(NODES.view).includes('lost its child'));
+OUT.push('workersTotals: ' + textOf(NODES.view).includes('workers: 2 (1 completed)'));
+rec(active).view = {name:'workers', status:200, body:'{"workers":[]}', busy:false};
+render();
+OUT.push('workersEmpty: ' + textOf(NODES.view).includes('this session has run no fan-out'));
 await showView('usage');
 OUT.push('usageUnpriced: ' + textOf(NODES.view).includes('unpriced'));
 OUT.push('usageTurns: ' + textOf(NODES.view).includes('2 billed turn(s)'));
@@ -2826,6 +2983,17 @@ OUT.push('clipNotChars: ' + !clipText.includes('(clipped, 250 bytes)'));
                 "commandsDestructive: true",
                 "a destructive command is marked",
             ),
+            (
+                "workersRow: true",
+                "a completed worker renders with its state",
+            ),
+            ("workersSummary: true", "a worker's own summary is shown"),
+            ("workersReason: true", "a failed worker shows why it failed"),
+            (
+                "workersTotals: true",
+                "the worker view counts what completed",
+            ),
+            ("workersEmpty: true", "a session with no fan-out says so"),
             (
                 "usageUnpriced: true",
                 "unpriced usage says so rather than $0",

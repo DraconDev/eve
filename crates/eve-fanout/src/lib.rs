@@ -1,0 +1,1253 @@
+//! Bounded subagent fan-out over supervised worker processes (v0).
+//!
+//! One [`Fanout`] owns a parent's fan-out: it journals one
+//! [`eve_subagents::HandoffRequest`] per worker *before* any worker runs,
+//! starts each worker as a supervised subprocess through
+//! [`eve_supervise::Supervisor`], runs the admitted calls on bounded
+//! threads, and settles exactly one terminal record per worker -- including
+//! a worker that died, was killed, or never started.
+//!
+//! What this crate is:
+//!
+//! * a *parent-side* contract. Workers inherit the host's user authority;
+//!   nothing here is a sandbox (see `docs/design/orchestration-v0.md` and
+//!   `docs/design/subprocess-supervision-v0.md`);
+//! * a *supervision* client. Every worker process is a child of
+//!   [`eve_supervise`], so bounded pipes, the handshake deadline, the call
+//!   deadline, the stderr tail, cooperative cancellation, and kill/reap are
+//!   the existing layer's, not a second process manager;
+//! * a *durable* record. Every worker's spawn fact and terminal are
+//!   [`eve_subagents::HandoffRecord`]s in the parent handoff journal, and
+//!   [`read_workers`] projects that journal for a reader (the workbench).
+//!
+//! What it is not: a worker runtime. A worker is any program that
+//! completes the [`eve_plugin_api`] handshake and answers one
+//! [`RUN_METHOD`] call with a bounded reply. The repository ships
+//! `eve worker` for that role; a test can ship its own.
+
+use eve_core::ids::PluginId;
+use eve_core::{BranchId, SessionId};
+use eve_plugin_api::MAX_FRAME_BYTES;
+use eve_subagents::{
+    ChildError, ChildEvent, ChildRuntime, ChildTicket, HandoffBudget, HandoffCoordinator,
+    HandoffError, HandoffJournal, HandoffRecord, HandoffRequest, JournalConfig,
+};
+use eve_supervise::cancel::{CancelSession, WorkId, WorkOutcome};
+use eve_supervise::{SuperviseConfig, Supervisor};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The call every worker answers. A worker that is not asked this question
+/// has nothing to do with a fan-out.
+pub const RUN_METHOD: &str = "subagent/run";
+/// Worker-reported code: the brief could not be read.
+pub const ERR_BRIEF: i32 = -32_010;
+/// Worker-reported code: the worker's own turn failed or was refused.
+pub const ERR_TURN: i32 = -32_011;
+/// Worker-reported code: the brief was a session command, not a task.
+pub const ERR_TASK_SHAPE: i32 = -32_012;
+/// Worker-reported code: the worker's answer does not fit one call.
+pub const ERR_OUTPUT_CAP: i32 = -32_013;
+/// Hard cap on one fan-out, independent of configuration. A parent that
+/// asks for more is refused whole: the cap is a property of the contract,
+/// not of the operator's config file.
+pub const MAX_WORKERS: usize = 8;
+/// Longest name a worker may carry, excluding the digits the fan-out
+/// appends to build its durable identity.
+pub const MAX_WORKER_NAME_LEN: usize = 32;
+/// Directory under the session root that holds the parent handoff journal.
+pub const HANDOFF_DIR: &str = "handoffs";
+/// Directory under the session root that holds each worker's own session
+/// root. A worker owns this; the handoff journal never writes into it.
+pub const WORKER_DIR: &str = "workers";
+/// Summary reported for a completed worker, in bytes. The reply may be far
+/// larger; the summary is the first line of it, bounded here.
+pub const MAX_SUMMARY_BYTES: usize = 512;
+/// Longest encoded-brief header accepted by a worker (`<context> <task>`).
+const MAX_BRIEF_HEADER_BYTES: usize = 64;
+
+/// A stop signal a parent can raise while a fan-out runs.
+///
+/// Raising it never orphans a worker: in-flight children get the
+/// cooperative cancel signal and then a bounded kill, and every promised
+/// worker still ends with exactly one terminal record.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    /// A new unset flag.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Raise the flag (idempotent).
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// True once raised.
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One bounded brief, as it crosses the call boundary.
+///
+/// The wire form is `context_len task_len\n<context><task>`: two decimal
+/// lengths and then exactly those bytes. A length prefix is what keeps a
+/// brief with spaces, newlines, or NULs in it from being re-parsed as a
+/// different brief by the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Brief {
+    /// Bounded facts the parent chose to hand over.
+    pub context: Vec<u8>,
+    /// The task, and the only instruction in the fresh context.
+    pub task: Vec<u8>,
+}
+
+impl Brief {
+    /// Encodes the brief for [`RUN_METHOD`] params.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = format!("{} {}\n", self.context.len(), self.task.len()).into_bytes();
+        out.reserve(self.context.len() + self.task.len());
+        out.extend_from_slice(&self.context);
+        out.extend_from_slice(&self.task);
+        out
+    }
+
+    /// Decodes a brief, refusing anything that is not exactly one header
+    /// plus the two byte runs it announces.
+    pub fn decode(bytes: &[u8]) -> Result<Brief, BriefError> {
+        if bytes.len() > MAX_FRAME_BYTES as usize {
+            return Err(BriefError::TooLarge { bytes: bytes.len() });
+        }
+        let split = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or(BriefError::Malformed)?;
+        if split > MAX_BRIEF_HEADER_BYTES {
+            return Err(BriefError::Malformed);
+        }
+        let header = std::str::from_utf8(&bytes[..split]).map_err(|_| BriefError::Malformed)?;
+        let (context, task) = header.split_once(' ').ok_or(BriefError::Malformed)?;
+        let context_len: usize = context.parse().map_err(|_| BriefError::Malformed)?;
+        let task_len: usize = task.parse().map_err(|_| BriefError::Malformed)?;
+        let body = &bytes[split + 1..];
+        if body.len() != context_len.saturating_add(task_len) {
+            return Err(BriefError::Malformed);
+        }
+        let (context, rest) = body.split_at(context_len);
+        Ok(Brief {
+            context: context.to_vec(),
+            task: rest.to_vec(),
+        })
+    }
+}
+
+/// Why a brief could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefError {
+    /// The header or the announced byte runs do not match the body.
+    Malformed,
+    /// The encoded brief is past the wire cap.
+    TooLarge { bytes: usize },
+}
+
+impl std::fmt::Display for BriefError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => write!(f, "brief header does not match its bytes"),
+            Self::TooLarge { bytes } => write!(f, "brief of {bytes} bytes exceeds the wire cap"),
+        }
+    }
+}
+
+impl std::error::Error for BriefError {}
+
+/// One worker's request: a name the parent chose and the bounded brief it
+/// will receive. The name is cosmetic; the durable identity the fan-out
+/// assigns (`worker-<name>-<n>`) is what the journal and the workbench
+/// show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSpec {
+    /// 1..=[`MAX_WORKER_NAME_LEN`] bytes of `[A-Za-z0-9._-]`.
+    pub name: String,
+    /// The task. Bounded with the context by the handoff budget.
+    pub task: Vec<u8>,
+    /// Optional bounded facts, handed to the worker explicitly.
+    pub context: Vec<u8>,
+}
+
+/// The program a fan-out starts, once per worker. The program must be an
+/// absolute path: the supervisor never searches `PATH`, and a fan-out
+/// resolves a program the same way it resolves a plugin binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerProgram {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+impl WorkerProgram {
+    /// A worker program with optional leading arguments. The fan-out
+    /// appends `--session-root <dir> --session <id>`; a program that does
+    /// not understand them must say so, not ignore them.
+    pub fn new(program: impl Into<PathBuf>, args: Vec<String>) -> Result<Self, FanoutError> {
+        let program = program.into();
+        if !program.is_absolute() {
+            return Err(FanoutError::Invalid(format!(
+                "worker program must be an absolute path: {}",
+                program.display()
+            )));
+        }
+        Ok(Self { program, args })
+    }
+
+    /// The absolute program path.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+}
+
+/// Fan-out bounds. Every one of them is checked before a child exists.
+#[derive(Debug, Clone)]
+pub struct FanoutConfig {
+    /// How many worker calls may be in flight at once. Always clamped to
+    /// the worker count and to [`MAX_WORKERS`].
+    pub concurrency: usize,
+    /// Deadline for one worker's call. Past it the supervisor kills and
+    /// reaps the child, and the worker settles failed.
+    pub call_deadline: Duration,
+    /// Per-worker handoff bounds (input, output, turns, tools, events).
+    pub budget: HandoffBudget,
+    /// Journal bounds for the handoff parent and child records.
+    pub journal: JournalConfig,
+    /// Supervision bounds for each worker process.
+    pub supervise: SuperviseConfig,
+    /// How long a cancelled child gets to exit before it is killed.
+    pub cancel_grace: Duration,
+}
+
+impl Default for FanoutConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 4,
+            // A worker is an agent, not a request: the default is minutes,
+            // and a host with a faster worker should lower it.
+            call_deadline: Duration::from_secs(300),
+            budget: HandoffBudget::default(),
+            journal: JournalConfig::default(),
+            supervise: SuperviseConfig::default(),
+            cancel_grace: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Why a fan-out could not start at all. A worker that fails is not an
+/// error here: it is a settled `failed` record.
+#[derive(Debug)]
+pub enum FanoutError {
+    /// The request or configuration is not runnable.
+    Invalid(String),
+    /// More workers than [`MAX_WORKERS`].
+    TooManyWorkers { asked: usize, limit: usize },
+    /// Two workers with the same name in one fan-out.
+    DuplicateName { name: String },
+    /// The durable handoff record could not be written or read.
+    Handoff(HandoffError),
+}
+
+impl std::fmt::Display for FanoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => write!(f, "invalid fan-out: {reason}"),
+            Self::TooManyWorkers { asked, limit } => {
+                write!(f, "fan-out of {asked} workers exceeds the cap of {limit}")
+            }
+            Self::DuplicateName { name } => write!(f, "duplicate worker name {name:?}"),
+            Self::Handoff(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for FanoutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Handoff(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<HandoffError> for FanoutError {
+    fn from(error: HandoffError) -> Self {
+        Self::Handoff(error)
+    }
+}
+
+/// How one worker ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerOutcome {
+    /// The worker answered within its bounds.
+    Completed {
+        /// First line of the reply, bounded by [`MAX_SUMMARY_BYTES`].
+        summary: String,
+        /// Reply bytes admitted under the output bound.
+        output_bytes: usize,
+    },
+    /// The worker failed, was killed, refused, or never started. It has a
+    /// terminal `Failed` record either way.
+    Failed {
+        /// Bounded reason, the same text the journal carries.
+        reason: String,
+    },
+    /// A cancel took the worker mid-call, so its effects are unobservable
+    /// by construction. The journaled terminal is a `Failed` whose reason
+    /// says so, because the record schema has no third terminal.
+    Unknown {
+        /// Bounded reason naming the unobservable state.
+        reason: String,
+    },
+    /// The terminal could not be written. The journal still shows this
+    /// worker as running, and the reason is why the write failed. A
+    /// report that claimed `failed` here would be claiming a durable fact
+    /// the disk refused to record.
+    Unsettled {
+        /// Bounded reason from the journal error.
+        reason: String,
+    },
+}
+
+impl WorkerOutcome {
+    /// Short label for a view line or a table cell.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Completed { .. } => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Unknown { .. } => "unknown",
+            Self::Unsettled { .. } => "unsettled",
+        }
+    }
+}
+
+/// One worker's result, in plan order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerResult {
+    /// Durable worker identity: `worker-<name>-<n>`.
+    pub child_session: String,
+    /// How it ended.
+    pub outcome: WorkerOutcome,
+}
+
+/// Everything one fan-out did. `results` is in request order and has one
+/// entry per worker: a fan-out never returns a partial report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanoutReport {
+    /// One result per worker, in request order.
+    pub results: Vec<WorkerResult>,
+}
+
+impl FanoutReport {
+    /// Workers that completed.
+    pub fn completed(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|result| matches!(result.outcome, WorkerOutcome::Completed { .. }))
+            .count()
+    }
+
+    /// Workers that did not complete, for any reason.
+    pub fn unsettled(&self) -> usize {
+        self.results.len() - self.completed()
+    }
+}
+
+/// One worker's state as read back from the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStatus {
+    /// Durable worker identity.
+    pub child_session: String,
+    /// `running` until a terminal record exists.
+    pub state: WorkerState,
+    /// Bounded summary of a completed worker.
+    pub summary: String,
+    /// Bounded reason for a failed or unknown worker.
+    pub reason: String,
+    /// Admitted output bytes of a completed worker.
+    pub output_bytes: u64,
+}
+
+/// Projected state of a journaled worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    /// Spawned, with no terminal record yet. A fan-out that died mid-run
+    /// leaves exactly these.
+    Running,
+    /// A completion terminal is durable.
+    Completed,
+    /// A failure terminal is durable.
+    Failed,
+}
+
+impl WorkerState {
+    /// The wire token for this state.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// A parent that can run a fan-out of supervised workers.
+#[derive(Debug)]
+pub struct Fanout {
+    root: PathBuf,
+    parent: SessionId,
+    branch: BranchId,
+    program: WorkerProgram,
+    config: FanoutConfig,
+}
+
+impl Fanout {
+    /// Binds a fan-out to a session root and the worker program it starts.
+    pub fn new(
+        root: &Path,
+        parent: SessionId,
+        program: WorkerProgram,
+        config: FanoutConfig,
+    ) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            parent,
+            branch: BranchId::new("b").expect("static branch id"),
+            program,
+            config,
+        }
+    }
+
+    /// The session root the handoff journal and worker roots live under.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The parent session identity every handoff is recorded under.
+    pub fn parent_session(&self) -> &SessionId {
+        &self.parent
+    }
+
+    /// Runs one fan-out.
+    ///
+    /// Order is the contract, and it is the same for every fan-out:
+    /// validate, journal every spawn, start every child, dispatch the
+    /// admitted calls on bounded threads, then settle exactly one terminal
+    /// per worker. A stop signal raised at any point stops *new* work; it
+    /// never leaves a promised worker without a terminal.
+    pub fn run(
+        &mut self,
+        workers: &[WorkerSpec],
+        stop: &StopFlag,
+    ) -> Result<FanoutReport, FanoutError> {
+        let mut coordinator = self.open_coordinator()?;
+        // Worker identity continues across runs in the same session root, so
+        // a second fan-out never overwrites the first run's projected row.
+        let plan = Plan::build(
+            workers,
+            self.config.concurrency,
+            promised_workers(&mut coordinator)?,
+        )?;
+
+        // 1. Every spawn is durable before any child exists. A parent that
+        //    dies here leaves N open spawns a reader can see, never a child
+        //    whose promise was never recorded. A refusal part way through
+        //    the batch settles the workers it did promise: an early return
+        //    must not leave a reader looking at a spawn forever.
+        let mut begun: Vec<Begun> = Vec::with_capacity(plan.entries.len());
+        for entry in &plan.entries {
+            let request = HandoffRequest {
+                child_session: entry.child.clone(),
+                child_branch: self.branch.clone(),
+                task: entry.spec.task.clone(),
+                context: entry.spec.context.clone(),
+                review_prompt: Vec::new(),
+                budget: self.config.budget,
+            };
+            let child_dir = self.child_journal_dir(&entry.child);
+            let started = ensure_dir(&child_dir)
+                .and_then(|()| ensure_dir(&self.worker_root(&entry.child)))
+                .and_then(|()| {
+                    coordinator
+                        .begin(&child_dir, request)
+                        .map_err(FanoutError::from)
+                });
+            let ticket = match started {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    let reason = HandoffError::Child(bounded(&error.to_string()));
+                    for mut open in begun {
+                        if let Some(ticket) = open.ticket.take() {
+                            let _ = coordinator.abandon(ticket, &reason);
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            begun.push(Begun {
+                entry: entry.clone(),
+                ticket: Some(ticket),
+                brief: Brief {
+                    context: entry.spec.context.clone(),
+                    task: entry.spec.task.clone(),
+                }
+                .encode(),
+            });
+        }
+
+        // 2. Start the children. A refusal here is settled as this
+        //    worker's failure, not the fan-out's: one broken program must
+        //    not take the other workers down, and must not leave a
+        //    promised worker without a terminal either.
+        let mut fleet = Fleet::default();
+        let mut never_started: Vec<(SessionId, String)> = Vec::new();
+        for item in begun.iter_mut() {
+            let plugin = item.entry.plugin();
+            let session = CancelSession::new(Supervisor::new(self.config.supervise.clone()));
+            let started = session
+                .supervisor()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .spawn(
+                    plugin.clone(),
+                    self.program.program(),
+                    &self.worker_args(&item.entry.child),
+                );
+            match started {
+                Ok(()) => match session.admit(plugin, RUN_METHOD.to_string(), item.brief.clone()) {
+                    Ok(work) => fleet.admit(Admitted {
+                        child: item.entry.child.clone(),
+                        session,
+                        work,
+                    }),
+                    Err(error) => {
+                        // Admissions are only refused after a cancel, which
+                        // this single-threaded parent has not issued; settle
+                        // the worker rather than dropping it.
+                        never_started.push((item.entry.child.clone(), error.to_string()));
+                    }
+                },
+                Err(error) => {
+                    never_started.push((item.entry.child.clone(), bounded(&error.to_string())));
+                }
+            }
+        }
+
+        // 3. Dispatch. The watcher is the only thing that reads `stop`
+        //    while calls are in flight; the workers themselves do not.
+        fleet.dispatch(
+            self.config.call_deadline,
+            stop,
+            self.config.cancel_grace,
+            plan.concurrency,
+        );
+
+        // 4. Settle. Every ticket is finished exactly once, whatever the
+        //    worker did -- that is the whole ledger contract. A ticket the
+        //    journal refuses to finish is reported as unsettled, never as
+        //    a terminal that does not exist.
+        let mut settled: Vec<WorkerResult> = Vec::with_capacity(plan.entries.len());
+        for item in begun.iter_mut() {
+            let Some(ticket) = item.ticket.take() else {
+                continue;
+            };
+            let child = item.entry.child.clone();
+            let runtime = SettledRuntime::new(fleet.outcome(&child));
+            // A worker killed past the cancel drain has unobservable
+            // effects. Its terminal is a `Failed` whose reason says so; the
+            // report says `unknown` because that is the truth about what the
+            // worker did, not about what the record is called.
+            let killed_unknown = matches!(
+                fleet.outcome(&child),
+                Outcome::Work(WorkOutcome::UnknownAfterCancel { .. })
+            );
+            let outcome = if let Some((_, reason)) =
+                never_started.iter().find(|(id, _)| id == &child)
+            {
+                // The child process never existed, so there is no stream to
+                // settle: the failure terminal is written directly, in both
+                // journals, by the same path a failed runtime takes.
+                let error = HandoffError::Child(reason.clone());
+                match coordinator.abandon(ticket, &error) {
+                    Ok(()) => WorkerOutcome::Failed {
+                        reason: reason.clone(),
+                    },
+                    Err(journal_error) => WorkerOutcome::Unsettled {
+                        reason: bounded(&journal_error.to_string()),
+                    },
+                }
+            } else {
+                match coordinator.settle(ticket, Box::new(runtime)) {
+                    Ok(child) => WorkerOutcome::Completed {
+                        summary: summary_of(&child.summary),
+                        output_bytes: child.output.len(),
+                    },
+                    Err(HandoffError::Child(reason)) if killed_unknown => WorkerOutcome::Unknown {
+                        reason: bounded(&reason),
+                    },
+                    Err(error) => WorkerOutcome::Failed {
+                        reason: bounded(&error.to_string()),
+                    },
+                }
+            };
+            settled.push(WorkerResult {
+                child_session: child.to_string(),
+                outcome,
+            });
+        }
+
+        // 5. Reap. A worker child is never left running behind a finished
+        //    fan-out, even on the error paths above.
+        drop(fleet);
+        settled.sort_by_key(|result| plan.position(&result.child_session));
+        Ok(FanoutReport { results: settled })
+    }
+
+    fn open_coordinator(&self) -> Result<HandoffCoordinator, FanoutError> {
+        let parent = HandoffJournal::open(
+            &self.root.join(HANDOFF_DIR),
+            self.parent.clone(),
+            self.branch.clone(),
+            self.config.journal,
+        )?;
+        Ok(HandoffCoordinator::new(parent, self.config.journal))
+    }
+
+    fn child_journal_dir(&self, child: &SessionId) -> PathBuf {
+        self.root
+            .join(HANDOFF_DIR)
+            .join("children")
+            .join(child.as_str())
+    }
+
+    /// A worker's own session root. It is created before the process starts
+    /// so a worker never has to guess where its journal goes.
+    fn worker_root(&self, child: &SessionId) -> PathBuf {
+        self.root.join(WORKER_DIR).join(child.as_str())
+    }
+
+    fn worker_args(&self, child: &SessionId) -> Vec<String> {
+        let mut args = self.program.args.clone();
+        args.push("--session-root".to_string());
+        args.push(self.worker_root(child).display().to_string());
+        args.push("--session".to_string());
+        args.push(child.as_str().to_string());
+        args
+    }
+}
+
+/// Projects the parent handoff journal of a session root into one row per
+/// worker, oldest first.
+///
+/// The read is lock-free: it observes what was journaled, takes no writer
+/// lock, and creates nothing. A root that never ran a fan-out has no
+/// `handoffs/` directory and projects as empty, and a fan-out that is still
+/// writing its terminals can be read while it runs.
+pub fn read_workers(root: &Path, parent: &SessionId) -> Result<Vec<WorkerStatus>, FanoutError> {
+    let dir = root.join(HANDOFF_DIR);
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let records = eve_subagents::read_records(&dir, parent)?;
+    let mut order: Vec<String> = Vec::new();
+    let mut rows: std::collections::BTreeMap<String, WorkerStatus> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        match record {
+            HandoffRecord::Spawned { child_session, .. } => {
+                let child = child_session.to_string();
+                if !rows.contains_key(&child) {
+                    order.push(child.clone());
+                    rows.insert(
+                        child.clone(),
+                        WorkerStatus {
+                            child_session: child,
+                            state: WorkerState::Running,
+                            summary: String::new(),
+                            reason: String::new(),
+                            output_bytes: 0,
+                        },
+                    );
+                }
+            }
+            HandoffRecord::ChildCompleted {
+                child_session,
+                summary,
+                output,
+                ..
+            } => {
+                if let Some(row) = rows.get_mut(child_session.as_str()) {
+                    row.state = WorkerState::Completed;
+                    row.summary = summary_of(&summary);
+                    row.output_bytes = output.len() as u64;
+                }
+            }
+            HandoffRecord::Failed {
+                child_session,
+                reason,
+                ..
+            } => {
+                if let Some(row) = rows.get_mut(child_session.as_str()) {
+                    row.state = WorkerState::Failed;
+                    row.reason = bounded(&reason);
+                }
+            }
+            // A child-journal fact and a review fact say nothing about the
+            // parent's worker row; they belong to another reader.
+            _ => {}
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|child| rows.remove(&child))
+        .collect())
+}
+
+fn summary_of(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let first = text.lines().next().unwrap_or_default();
+    bounded(first)
+}
+
+fn bounded(text: &str) -> String {
+    text.chars().take(MAX_SUMMARY_BYTES).collect()
+}
+
+/// Creates one journal/worker directory chain. The journal lock is a
+/// sibling file, so a parent that is two levels deep must exist before the
+/// child journal is opened -- and creating it here is what makes a
+/// worker's `--session-root` a real directory from the moment it starts.
+fn ensure_dir(dir: &Path) -> Result<(), FanoutError> {
+    std::fs::create_dir_all(dir).map_err(|error| {
+        FanoutError::Invalid(format!(
+            "cannot create fan-out directory {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
+/// One validated worker: its durable identity, its supervised plugin id,
+/// and where it sits in the request.
+#[derive(Debug, Clone)]
+struct PlanEntry {
+    position: usize,
+    /// Session-wide worker ordinal: 1 for the first worker ever promised
+    /// in this session root, counting up across fan-outs.
+    ordinal: usize,
+    name: String,
+    child: SessionId,
+    spec: WorkerSpec,
+}
+
+impl PlanEntry {
+    fn plugin(&self) -> PluginId {
+        PluginId::new(format!("eve-worker-{}-{}", self.name, self.ordinal))
+            .expect("worker plugin id is built from validated bytes")
+    }
+}
+
+/// A validated fan-out request.
+#[derive(Debug)]
+struct Plan {
+    entries: Vec<PlanEntry>,
+    /// How many worker calls may be in flight, after clamping: never more
+    /// than the workers asked for, never zero.
+    concurrency: usize,
+}
+
+impl Plan {
+    /// Validates the request and assigns each worker a durable identity.
+    ///
+    /// `promised` is how many workers this session's handoff journal has
+    /// already promised across earlier fan-outs, so identity ordinals
+    /// continue where the last run stopped instead of restarting at 1.
+    fn build(
+        workers: &[WorkerSpec],
+        concurrency: usize,
+        promised: usize,
+    ) -> Result<Plan, FanoutError> {
+        if workers.is_empty() {
+            return Err(FanoutError::Invalid(
+                "a fan-out needs at least one worker".to_string(),
+            ));
+        }
+        if workers.len() > MAX_WORKERS {
+            return Err(FanoutError::TooManyWorkers {
+                asked: workers.len(),
+                limit: MAX_WORKERS,
+            });
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(workers.len());
+        let mut entries = Vec::with_capacity(workers.len());
+        for (position, spec) in workers.iter().enumerate() {
+            validate_name(&spec.name)?;
+            if seen.contains(&spec.name.as_str()) {
+                return Err(FanoutError::DuplicateName {
+                    name: spec.name.clone(),
+                });
+            }
+            seen.push(&spec.name);
+            let child = SessionId::new(format!("worker-{}-{}", spec.name, promised + position + 1))
+                .map_err(|error| FanoutError::Invalid(error.to_string()))?;
+            entries.push(PlanEntry {
+                position,
+                ordinal: promised + position + 1,
+                name: spec.name.clone(),
+                child,
+                spec: spec.clone(),
+            });
+        }
+        let concurrency = concurrency.clamp(1, workers.len());
+        Ok(Plan {
+            entries,
+            concurrency,
+        })
+    }
+
+    fn position(&self, child: &str) -> usize {
+        self.entries
+            .iter()
+            .find(|entry| entry.child.as_str() == child)
+            .map_or(usize::MAX, |entry| entry.position)
+    }
+}
+
+/// How many workers this session has already promised across every
+/// fan-out. The identity of a worker is `worker-<name>-<ordinal>`, so a
+/// second fan-out in the same root never reuses the first run's identity
+/// and a reader cannot confuse the two runs' outcomes.
+fn promised_workers(coordinator: &mut HandoffCoordinator) -> Result<usize, FanoutError> {
+    Ok(coordinator
+        .parent_records()?
+        .iter()
+        .filter(|record| matches!(record, HandoffRecord::Spawned { .. }))
+        .count())
+}
+
+fn validate_name(name: &str) -> Result<(), FanoutError> {
+    if name.is_empty() || name.len() > MAX_WORKER_NAME_LEN {
+        return Err(FanoutError::Invalid(format!(
+            "worker name must be 1..={MAX_WORKER_NAME_LEN} bytes: {name:?}"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(FanoutError::Invalid(format!(
+            "worker name must be [A-Za-z0-9._-]: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// A begun handoff and the brief its child will be asked for.
+#[derive(Debug)]
+struct Begun {
+    entry: PlanEntry,
+    ticket: Option<ChildTicket>,
+    brief: Vec<u8>,
+}
+
+/// One worker that is running under supervision with its unit admitted.
+#[derive(Debug, Clone)]
+struct Admitted {
+    child: SessionId,
+    session: CancelSession,
+    work: WorkId,
+}
+
+/// Every worker child this fan-out started.
+///
+/// `Drop` is the last line of defence: whatever ended the fan-out early,
+/// every supervised child gets stdin closed, a bounded grace, a kill, and
+/// a reap. Nothing outlives the fan-out that started it.
+#[derive(Debug, Default)]
+struct Fleet {
+    admitted: Vec<Arc<Admitted>>,
+}
+
+impl Fleet {
+    fn admit(&mut self, worker: Admitted) {
+        self.admitted.push(Arc::new(worker));
+    }
+
+    /// Runs every admitted call on at most `concurrency` threads.
+    ///
+    /// The threads are plain threads over the existing supervision layer:
+    /// each claims its own unit, runs it under the call deadline, and the
+    /// layer records exactly one outcome per unit. The workers stay in the
+    /// fleet afterwards, so the settle pass can read their outcomes and
+    /// `Drop` can reap their children.
+    fn dispatch(
+        &mut self,
+        call_deadline: Duration,
+        stop: &StopFlag,
+        cancel_grace: Duration,
+        concurrency: usize,
+    ) {
+        let width = lanes(self.admitted.len(), concurrency);
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher_stop = stop_fanout_watch(stop, &self.admitted, cancel_grace, &done);
+        // Round-robin the workers over the threads: the first `width`
+        // workers are not the slowest ones, so a fan-out never serializes
+        // behind its own queue.
+        let mut lanes: Vec<Vec<Arc<Admitted>>> = (0..width).map(|_| Vec::new()).collect();
+        for (index, worker) in self.admitted.iter().enumerate() {
+            lanes[index % width].push(worker.clone());
+        }
+        let mut handles = Vec::with_capacity(width);
+        for lane in lanes {
+            handles.push(std::thread::spawn(move || {
+                for worker in lane {
+                    let Some(unit) = worker.session.claim() else {
+                        continue;
+                    };
+                    worker.session.run_claimed(unit, call_deadline);
+                }
+            }));
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                // A panicking worker thread still leaves its unit settled by
+                // the layer's own accounting, and the settle pass below
+                // refuses to leave a ticket open.
+                eprintln!("fanout: a worker thread panicked; its unit is settled as failed");
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        drop(watcher_stop);
+    }
+
+    /// The layer's recorded outcome for a worker, if it dispatched.
+    fn outcome(&self, child: &SessionId) -> Outcome {
+        let Some(worker) = self
+            .admitted
+            .iter()
+            .find(|worker| worker.child.as_str() == child.as_str())
+        else {
+            return Outcome::NeverDispatched;
+        };
+        match worker.session.outcome(worker.work) {
+            Some(outcome) => Outcome::Work(outcome),
+            // The layer promises one outcome per unit. If that promise is
+            // ever broken, the worker is settled failed rather than left
+            // open: a fan-out has no other way to finish a promise.
+            None => Outcome::Unrecorded,
+        }
+    }
+}
+
+impl Drop for Fleet {
+    fn drop(&mut self) {
+        for worker in &self.admitted {
+            worker
+                .session
+                .supervisor()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .shutdown_all();
+        }
+    }
+}
+
+/// Starts the watcher that turns a raised stop signal into the layer's
+/// own cancel ladder, and returns the handle that ends it.
+fn stop_fanout_watch(
+    stop: &StopFlag,
+    admitted: &[Arc<Admitted>],
+    grace: Duration,
+    done: &Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let sessions: Vec<CancelSession> = admitted
+        .iter()
+        .map(|worker| worker.session.clone())
+        .collect();
+    let stop = stop.clone();
+    let done = done.clone();
+    std::thread::spawn(move || {
+        let mut cancelled = false;
+        while !done.load(Ordering::SeqCst) {
+            if !cancelled && stop.stopped() {
+                cancelled = true;
+                for session in &sessions {
+                    session.cancel(grace);
+                }
+            }
+            // A coarse poll: the ladder itself is bounded, and this thread
+            // only exists while calls are in flight.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+}
+
+/// How many dispatch lanes a fan-out with `workers` workers and a
+/// configured `concurrency` uses. The cap is a real bound on live calls,
+/// not a hint: `min` of the two, and never zero lanes.
+fn lanes(workers: usize, concurrency: usize) -> usize {
+    workers.clamp(1, concurrency.max(1)).min(workers.max(1))
+}
+
+/// What the supervision layer recorded for a worker.
+enum Outcome {
+    /// Never dispatched (no child, or refused admission).
+    NeverDispatched,
+    /// Dispatched, but the layer recorded no outcome: settled failed.
+    Unrecorded,
+    /// The layer's own outcome.
+    Work(WorkOutcome),
+}
+
+/// A runtime that replays one settled worker's events into the handoff
+/// coordinator, which does the bounding and the journaling.
+#[derive(Debug)]
+struct SettledRuntime {
+    events: VecDeque<Result<ChildEvent, ChildError>>,
+}
+
+impl SettledRuntime {
+    fn new(outcome: Outcome) -> Self {
+        let events = match outcome {
+            Outcome::Work(WorkOutcome::Completed { output }) => {
+                // The summary is the reply's first line, bounded here: a
+                // worker can answer with pages, and a fan-out reports one
+                // line of it plus the size it admitted.
+                let summary = summary_of(&output).into_bytes();
+                vec![
+                    Ok(ChildEvent::Output(output)),
+                    Ok(ChildEvent::Complete { summary }),
+                ]
+            }
+            Outcome::Work(WorkOutcome::Failed(failure)) => {
+                vec![Err(ChildError::new(failure.message))]
+            }
+            Outcome::Work(WorkOutcome::SupervisionFailed(error)) => {
+                vec![Err(ChildError::new(error.to_string()))]
+            }
+            Outcome::Work(WorkOutcome::CancelledBeforeStart) => {
+                vec![Err(ChildError::new("cancelled before dispatch"))]
+            }
+            Outcome::Work(WorkOutcome::UnknownAfterCancel { status }) => {
+                vec![Err(ChildError::new(format!(
+                    "cancelled; effects unknown (reaped status {status:?})"
+                )))]
+            }
+            Outcome::NeverDispatched => vec![Err(ChildError::new(
+                "worker never dispatched: no supervised call was made",
+            ))],
+            Outcome::Unrecorded => vec![Err(ChildError::new(
+                "supervision recorded no outcome for this worker",
+            ))],
+        };
+        Self {
+            events: events.into(),
+        }
+    }
+}
+
+impl ChildRuntime for SettledRuntime {
+    fn next_event(&mut self) -> Result<ChildEvent, ChildError> {
+        self.events
+            .pop_front()
+            .unwrap_or_else(|| Err(ChildError::new("worker stream ended without completion")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_brief_round_trips_bytes_that_look_like_a_header() {
+        // The lengths are the framing: a task whose own text reads
+        // "3 4" must not re-parse as a different brief.
+        let brief = Brief {
+            context: b"5 7\next".to_vec(),
+            task: b"read the file\nthen stop".to_vec(),
+        };
+        let decoded = Brief::decode(&brief.encode()).expect("round trip");
+        assert_eq!(decoded, brief);
+    }
+
+    #[test]
+    fn a_brief_that_understates_its_bytes_is_refused() {
+        let mut bytes = b"16 4\nfour".to_vec();
+        bytes.truncate(10);
+        assert_eq!(Brief::decode(&bytes), Err(BriefError::Malformed));
+        assert_eq!(Brief::decode(b"no header"), Err(BriefError::Malformed));
+        assert_eq!(
+            Brief::decode(b"1 1\nabc"),
+            Err(BriefError::Malformed),
+            "the body must match the announced lengths exactly"
+        );
+        assert_eq!(
+            Brief::decode(b"1 1\nab")
+                .expect("an exact body decodes")
+                .task,
+            b"b"
+        );
+    }
+
+    #[test]
+    fn a_plan_refuses_before_any_child_exists() {
+        assert!(matches!(
+            Plan::build(&[], 4, 0),
+            Err(FanoutError::Invalid(_))
+        ));
+        let too_many: Vec<WorkerSpec> = (0..=MAX_WORKERS)
+            .map(|index| WorkerSpec {
+                name: format!("w{index}"),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            })
+            .collect();
+        assert!(matches!(
+            Plan::build(&too_many, 4, 0),
+            Err(FanoutError::TooManyWorkers { .. })
+        ));
+        let duplicate = vec![
+            WorkerSpec {
+                name: "alpha".to_string(),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            },
+            WorkerSpec {
+                name: "alpha".to_string(),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            },
+        ];
+        assert!(matches!(
+            Plan::build(&duplicate, 4, 0),
+            Err(FanoutError::DuplicateName { .. })
+        ));
+        assert!(Plan::build(
+            &[WorkerSpec {
+                name: "../escape".to_string(),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            }],
+            1,
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_worker_identity_is_stable_and_namespaced() {
+        let plan = Plan::build(
+            &[WorkerSpec {
+                name: "alpha".to_string(),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            }],
+            1,
+            0,
+        )
+        .expect("plan");
+        assert_eq!(plan.entries[0].child.as_str(), "worker-alpha-1");
+        assert_eq!(plan.entries[0].plugin().as_str(), "eve-worker-alpha-1");
+        // A second run in the same root continues the ordinal, so the first
+        // run's rows and terminals stay addressable.
+        let again = Plan::build(
+            &[WorkerSpec {
+                name: "alpha".to_string(),
+                task: b"t".to_vec(),
+                context: Vec::new(),
+            }],
+            1,
+            1,
+        )
+        .expect("second plan");
+        assert_eq!(again.entries[0].child.as_str(), "worker-alpha-2");
+        assert_eq!(again.entries[0].plugin().as_str(), "eve-worker-alpha-2");
+    }
+
+    #[test]
+    fn the_concurrency_cap_is_the_number_of_lanes_a_fan_out_opens() {
+        // The configured cap is a real bound: four workers under a cap of
+        // two run on two lanes, and a cap above the worker count never opens
+        // an empty lane.
+        assert_eq!(lanes(4, 2), 2);
+        assert_eq!(lanes(4, 8), 4);
+        assert_eq!(lanes(1, 8), 1);
+        assert_eq!(
+            lanes(0, 0),
+            1,
+            "a fan-out with nothing to run still opens one lane"
+        );
+        let plan = Plan::build(
+            &[
+                WorkerSpec {
+                    name: "a".to_string(),
+                    task: b"t".to_vec(),
+                    context: Vec::new(),
+                },
+                WorkerSpec {
+                    name: "b".to_string(),
+                    task: b"t".to_vec(),
+                    context: Vec::new(),
+                },
+                WorkerSpec {
+                    name: "c".to_string(),
+                    task: b"t".to_vec(),
+                    context: Vec::new(),
+                },
+            ],
+            2,
+            0,
+        )
+        .expect("plan");
+        assert_eq!(plan.concurrency, 2);
+    }
+
+    #[test]
+    fn a_killed_worker_is_a_failed_event_not_a_completion() {
+        let mut runtime = SettledRuntime::new(Outcome::Work(WorkOutcome::SupervisionFailed(
+            eve_supervise::SuperviseError::ExitedDuringCall {
+                plugin: PluginId::new("eve-worker-alpha-1").expect("id"),
+                id: "c-1".to_string(),
+                status: Some(9),
+                stderr: Vec::new(),
+            },
+        )));
+        let first = runtime.next_event().expect_err("a killed worker fails");
+        assert!(
+            first.reason.contains("lost its child"),
+            "the terminal reason names the supervision failure: {}",
+            first.reason
+        );
+    }
+
+    #[test]
+    fn a_completed_worker_emits_its_reply_then_completes() {
+        let mut runtime = SettledRuntime::new(Outcome::Work(WorkOutcome::Completed {
+            output: b"the answer\nsecond line".to_vec(),
+        }));
+        assert_eq!(
+            runtime.next_event().expect("output"),
+            ChildEvent::Output(b"the answer\nsecond line".to_vec())
+        );
+        assert_eq!(
+            runtime.next_event().expect("complete"),
+            ChildEvent::Complete {
+                summary: b"the answer".to_vec()
+            }
+        );
+        assert!(
+            runtime.next_event().is_err(),
+            "a stream that ends is not a success"
+        );
+    }
+}

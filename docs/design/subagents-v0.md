@@ -5,6 +5,24 @@ session-orchestration contract, not a process sandbox or a provider adapter.
 The host supplies the child runtime and reviewer; the coordinator supplies
 fresh context, bounds, and durable lifecycle records.
 
+## Begin, settle, abandon
+
+`spawn` is the single-child case and stays exactly that: one `Spawned`
+fact, one terminal. It is now written as two steps the host can also take
+separately, which is what a parent running several children at once needs:
+
+- `begin(child_dir, request)` validates the request, journals `Spawned`,
+  opens the child journal, and journals `ChildStarted`. It runs no child.
+  The returned `ChildTicket` can only be finished by `settle` (a terminal)
+  or `abandon` (a failure terminal), so a begun handoff is never left open.
+- `settle(ticket, runtime)` pulls the runtime's events, enforces every
+  bound, and journals the terminal in both journals.
+- `abandon(ticket, error)` writes the failure terminal for a child whose
+  runtime never started.
+
+The parent that fans children out records every spawn before it runs any
+of them; see [`subagent-fanout-v0.md`](subagent-fanout-v0.md).
+
 ## Contract
 
 A parent opens a `HandoffJournal` and wraps it in a
@@ -60,9 +78,15 @@ space-delimited field record; identifiers and byte fields are hex encoded so
 spaces, newlines, NUL bytes, and delimiter characters cannot alter parsing.
 Records are committed individually and replayed in sequence order. Unknown or
 malformed records from this plugin fail review rather than being silently
-skipped.
+skipped. `read_records(dir, session)` is the same decode over
+`eve_core::segments::replay_session_dir`: it is the lock-free read a host
+uses to project a journal (the workbench's worker view) without taking the
+writer's session lock, so a reader is never told "busy" by the one journal
+it exists to report on.
 
 The crate also exposes registry metadata for host approval catalogs:
 `subagent/spawn` and `subagent/review`. These descriptors do not create a
 runner; execution remains parent-owned and therefore testable with a fresh
-runtime/reviewer implementation.
+runtime/reviewer implementation. A shipped fan-out parent does not stage
+that manifest, so neither descriptor is model-callable in a session that
+has not staged it.

@@ -28,6 +28,7 @@ members = [
     "crates/eve-templates",
     "crates/eve-community",
     "crates/eve-subagents",
+    "crates/eve-fanout",
     "crates/eve-skills",
     "crates/eve-observe",
     "crates/eve-soak",

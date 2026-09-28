@@ -1715,6 +1715,10 @@ impl ChatSession {
         // loop flag settles the journal, this one closes the socket, because
         // a round used to build a flag nothing could set.
         self.turn_cancel.cancel();
+        // A fan-out in flight is work too: the supervised workers get the
+        // cancel signal, then the bounded kill, and each one still ends with
+        // a terminal record.
+        self.fanout_stop.raise();
     }
 
     /// A handle to the running turn's provider cancel, for a holder that
@@ -1722,6 +1726,15 @@ impl ChatSession {
     /// turn's own emit callback, and the flag is what that call sets.
     pub(crate) fn turn_cancel_handle(&self) -> std::rc::Rc<eve_provider::CancelFlag> {
         self.turn_cancel.clone()
+    }
+
+    /// Replaces the fan-out stop signal with a fresh one and hands back a
+    /// handle to it. A host that cannot borrow the session for the length
+    /// of a fan-out -- the workbench, whose transport answers one request
+    /// at a time -- keeps the handle and raises it from its cancel route.
+    pub(crate) fn set_fanout_stop(&mut self, stop: eve_fanout::StopFlag) -> eve_fanout::StopFlag {
+        self.fanout_stop = stop.clone();
+        stop
     }
 
     /// Clears the cancels the previous turn already accounted for.
@@ -2016,6 +2029,12 @@ pub(crate) struct ChatSession {
     /// made the *next* turn start cancelled, which is why cancelling from
     /// the browser used to be unusable.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
+    /// Stop signal for a fan-out in flight. A cancel reaches a supervised
+    /// worker through the supervision layer's own ladder, so it has to be
+    /// raisable from outside this session: the web route and Ctrl-C both
+    /// land in [`Self::agent_loop_cancel`], which raises it here. A fresh
+    /// flag per turn keeps the latch from cancelling the next fan-out.
+    fanout_stop: eve_fanout::StopFlag,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -2143,6 +2162,7 @@ impl ChatSession {
             tool_defs,
             followup: None,
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
+            fanout_stop: eve_fanout::StopFlag::new(),
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -4076,6 +4096,10 @@ impl ChatSession {
                 let rest = line.strip_prefix("/goal").unwrap_or("").trim_start();
                 self.cmd_goal(rest);
             }
+            CommandId::Fanout => {
+                let rest = line.strip_prefix("/fanout").unwrap_or("").trim_start();
+                self.cmd_fanout(rest);
+            }
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(),
@@ -4102,6 +4126,9 @@ impl ChatSession {
             | CommandId::List
             | CommandId::Eval
             | CommandId::Goals
+            // A worker is what a fan-out starts. A human typing `/worker`
+            // would start a supervised child nobody is holding a handle to.
+            | CommandId::Worker
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -4166,6 +4193,67 @@ impl ChatSession {
     /// <reason>` blocks. Every mutation commits one journal
     /// record before it is visible; text arguments accept the
     /// same `\n`/`\t` escapes as slash anchors.
+    /// `/fanout <workers> <task words...>`: run one bounded fan-out of
+    /// supervised worker agents from this session.
+    ///
+    /// The session owns the run: it holds the fan-out's stop signal, so a
+    /// cancel from the browser or the keyboard reaches the workers through
+    /// the supervision layer's cancel ladder, and the per-worker terminal
+    /// records land in the session's own handoff journal. Every worker runs
+    /// the same brief in v0 -- what each one gets is its own durable
+    /// identity, its own session root, and its own fresh context.
+    /// A fresh stop signal for the next fan-out. A cancel belongs to the
+    /// fan-out it stopped: a latched flag would cancel the next run before
+    /// it started.
+    fn cmd_fanout(&mut self, rest: &str) {
+        const USAGE: &str = "usage: /fanout <workers> <task words...>";
+        let (count, task) = match rest.find(char::is_whitespace) {
+            Some(at) => (&rest[..at], rest[at..].trim()),
+            None => (rest, ""),
+        };
+        if task.is_empty() {
+            self.view.show_error(USAGE);
+            return;
+        }
+        let count: usize = match count.parse() {
+            Ok(count) if count >= 1 => count,
+            _ => {
+                self.view.show_error(USAGE);
+                return;
+            }
+        };
+        if count > eve_fanout::MAX_WORKERS {
+            self.view.show_error(&format!(
+                "fan-out of {count} workers exceeds the cap of {}; run several fan-outs",
+                eve_fanout::MAX_WORKERS
+            ));
+            return;
+        }
+        let launch = match crate::fanout::WorkerLaunch::default_launch() {
+            Ok(launch) => launch,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
+        };
+        // The root is read, not cached: a restore can move it under this
+        // session, and a fan-out that journaled into a root the session no
+        // longer owns would be invisible to the session that ran it.
+        let root = self.root().to_path_buf();
+        let stop = self.set_fanout_stop(eve_fanout::StopFlag::new());
+        self.view.push_system(&format!(
+            "fan-out: starting {count} supervised worker(s) — every worker gets the same brief"
+        ));
+        match crate::fanout::run(&root, &launch, &crate::fanout::specs(count, task), &stop) {
+            Ok(report) => {
+                for line in crate::fanout::report_lines(&report) {
+                    self.view.push_system(&line);
+                }
+            }
+            Err(error) => self.view.show_error(&format!("fan-out refused: {error}")),
+        }
+    }
+
     fn cmd_goal(&mut self, rest: &str) {
         const USAGE: &str = "usage: /goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]";
         if self.goals.is_none() {
@@ -8865,6 +8953,98 @@ mod tests {
         assert!(
             error.contains("no goal ledger at"),
             "the refusal is plain: {error}"
+        );
+    }
+
+    /// The in-session fan-out: a session runs bounded worker agents, and
+    /// every worker it promised ends with a terminal record in the
+    /// session's own handoff journal -- even when the worker program cannot
+    /// start at all.
+    ///
+    /// The worker program is pointed at a path that does not exist, so the
+    /// case is the same on every machine: two spawns are journaled, two
+    /// failures are journaled, and the session says which worker failed and
+    /// why. (The real-worker path is covered end to end through the built
+    /// binary in `tests/fanout.rs`.)
+    #[test]
+    fn a_session_fan_out_journals_a_terminal_for_every_worker() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let missing = dir.join("no-such-worker-program");
+        std::env::set_var(crate::fanout::WORKER_PROGRAM_ENV, &missing);
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/fanout 2 summarize the readme");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("starting 2 supervised worker(s)")),
+            "the session says what it started: {systems:?}"
+        );
+        for worker in ["worker-w1-1", "worker-w2-2"] {
+            assert!(
+                systems
+                    .iter()
+                    .any(|line| line.contains(&format!("worker {worker} — failed:"))),
+                "each worker is named with its reason: {systems:?}"
+            );
+        }
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("fan-out: 0 completed, 2 unsettled of 2")),
+            "the total is honest: {systems:?}"
+        );
+
+        // Two spawns, two terminals: the promise is closed on both sides,
+        // read back through the same projection the workbench route uses.
+        let rows = crate::fanout::worker_rows(&dir).expect("the handoff journal projects");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for row in &rows {
+            assert_eq!(row.state, eve_fanout::WorkerState::Failed, "{row:?}");
+            assert!(
+                !row.reason.is_empty(),
+                "a failure carries its reason: {row:?}"
+            );
+        }
+    }
+
+    /// The command refuses nonsense before it starts a worker, and the cap
+    /// is stated rather than silently trimmed.
+    #[test]
+    fn a_session_fan_out_refuses_a_bad_request_before_any_worker() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for line in [
+            "/fanout",
+            "/fanout 2",
+            "/fanout 0 brief",
+            "/fanout many brief",
+        ] {
+            type_line(&mut session, line);
+            assert!(
+                session
+                    .view
+                    .banner()
+                    .is_some_and(|banner| matches!(banner, Banner::Error(text) if text.contains("usage: /fanout"))),
+                "{line} is refused with usage: {:?}",
+                session.view.banner()
+            );
+        }
+        type_line(
+            &mut session,
+            &format!("/fanout {} brief", eve_fanout::MAX_WORKERS + 1),
+        );
+        assert!(
+            session.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("exceeds the cap"))
+            ),
+            "an over-cap fan-out is refused by name: {:?}",
+            session.view.banner()
+        );
+        assert!(
+            !dir.join("handoffs").exists(),
+            "a refused fan-out writes no journal"
         );
     }
 

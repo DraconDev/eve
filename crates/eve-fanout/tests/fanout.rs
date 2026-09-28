@@ -1,0 +1,549 @@
+//! One session, a real fan-out, real worker processes.
+//!
+//! Every case here runs the shipped path: `eve_supervise` starts the
+//! fixture worker as a supervised child, the handoff journal records the
+//! spawn and the terminal, and the projection a reader (the workbench) uses
+//! is read back from that journal. No test sleeps for a child to misbehave:
+//! a parked worker is killed by a supervision deadline instead, and a
+//! finished fan-out is proved to have left no worker process behind
+//! (`/proc`, in `a_completed_fan_out_leaves_no_worker_process_behind`).
+use eve_core::{BranchId, SessionId};
+use eve_fanout::{
+    read_workers, Fanout, FanoutConfig, StopFlag, WorkerOutcome, WorkerProgram, WorkerSpec,
+    WorkerState,
+};
+use eve_supervise::SuperviseConfig;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn worker_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_fixture-worker"))
+}
+
+fn parent() -> SessionId {
+    SessionId::new("chat").expect("static id")
+}
+
+/// A session root, unique per test and per process. Handoff bytes land
+/// under it, so the quota walk and the lock paths are the real ones.
+fn root(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "eve-fanout-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("fan-out test root");
+    path
+}
+
+fn config(call_deadline: Duration) -> FanoutConfig {
+    FanoutConfig {
+        call_deadline,
+        // A test never waits for a child to misbehave: the deadlines are
+        // the supervision layer's, and the assertions are about what they
+        // settle, not about how long they took.
+        supervise: SuperviseConfig {
+            handshake_deadline: Duration::from_secs(10),
+            shutdown_grace: Duration::from_millis(200),
+            stderr_cap_bytes: 4096,
+            max_restarts: 0,
+            restart_base: Duration::ZERO,
+            restart_max: Duration::ZERO,
+        },
+        cancel_grace: Duration::from_millis(200),
+        ..FanoutConfig::default()
+    }
+}
+
+/// A fan-out over the fixture worker in `mode`.
+fn fanout(root: &Path, mode: &str, config: FanoutConfig) -> Fanout {
+    Fanout::new(
+        root,
+        parent(),
+        WorkerProgram::new(worker_bin(), vec![mode.to_string()]).expect("absolute worker program"),
+        config,
+    )
+}
+
+/// The projection a reader sees, which is the whole point of every case
+/// here: the fan-out report is what the parent was told, and this is what
+/// the journal can prove.
+fn rows(root: &Path) -> Vec<eve_fanout::WorkerStatus> {
+    read_workers(root, &parent()).expect("the handoff journal projects")
+}
+
+fn spec(name: &str, task: &str) -> WorkerSpec {
+    WorkerSpec {
+        name: name.to_string(),
+        task: task.as_bytes().to_vec(),
+        context: b"the only facts this worker gets".to_vec(),
+    }
+}
+
+/// Scratch space for a test's own artifacts (pid records, readiness
+/// markers). It is deliberately *outside* the session root: a session root
+/// holds journals only, and the quota walk refuses a foreign file there.
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "eve-fanout-scratch-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&path).expect("scratch dir");
+    path
+}
+
+/// Bounded readiness wait for a file the fixture writes after a call
+/// crosses the pipe. Only a bug can trip the bound.
+fn wait_for(path: &Path, what: &str) {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{what}: readiness file never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+fn cleaned(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|tail| tail.trim_start().starts_with('Z')),
+    }
+}
+
+#[test]
+fn one_session_runs_a_fan_out_and_journals_every_worker() {
+    let root = root("fanout");
+    let mut fan = fanout(&root, "ok", config(Duration::from_secs(30)));
+    let stop = StopFlag::new();
+    let report = fan
+        .run(
+            &[
+                spec("alpha", "read the readme"),
+                spec("beta", "read the changelog"),
+                spec("gamma", "read the licence"),
+            ],
+            &stop,
+        )
+        .expect("the fan-out runs");
+
+    assert_eq!(report.results.len(), 3, "one result per worker");
+    assert_eq!(report.completed(), 3, "every worker completed: {report:?}");
+    for result in &report.results {
+        let WorkerOutcome::Completed {
+            summary,
+            output_bytes,
+        } = &result.outcome
+        else {
+            panic!("expected a completed worker, got {result:?}");
+        };
+        assert!(
+            summary.starts_with("worker done: "),
+            "the worker's own words come back: {summary:?}"
+        );
+        assert!(*output_bytes > 0, "a completed worker reports its bytes");
+    }
+
+    // The journal is the contract, so read it rather than the report.
+    let rows = rows(&root);
+    assert_eq!(rows.len(), 3, "every worker is projected: {rows:?}");
+    for row in &rows {
+        assert_eq!(row.state, WorkerState::Completed, "{row:?}");
+        assert!(row.summary.starts_with("worker done: "), "{row:?}");
+        assert!(
+            row.reason.is_empty(),
+            "a completed worker has no failure text"
+        );
+    }
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.child_session.as_str())
+            .collect::<Vec<_>>(),
+        vec!["worker-alpha-1", "worker-beta-2", "worker-gamma-3"],
+        "worker identity is durable, ordered, and namespaced"
+    );
+
+    // The parent handoff journal carries one spawn and one terminal per
+    // worker, and nothing else.
+    let mut journal = eve_subagents::HandoffJournal::open(
+        &root.join("handoffs"),
+        parent(),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("the handoff journal reopens");
+    let records = journal.records().expect("records replay");
+    assert_eq!(records.len(), 6, "3 spawns + 3 terminals: {records:?}");
+    drop(journal);
+
+    // Each worker got its own session root: no shared journal, no shared
+    // writer between siblings.
+    for name in ["worker-alpha-1", "worker-beta-2", "worker-gamma-3"] {
+        assert!(
+            root.join("workers").join(name).is_dir(),
+            "worker {name} owns a session root"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_completed_fan_out_leaves_no_worker_process_behind() {
+    let root = root("reap");
+    let scratch = scratch("reap");
+    let pid_record = scratch.join("worker.pid");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(
+            worker_bin(),
+            vec![
+                "ok".to_string(),
+                "--pid".to_string(),
+                pid_record.display().to_string(),
+            ],
+        )
+        .expect("absolute worker program"),
+        config(Duration::from_secs(30)),
+    );
+    let report = fan
+        .run(&[spec("alpha", "one brief")], &StopFlag::new())
+        .expect("the fan-out runs");
+    assert_eq!(report.completed(), 1, "{report:?}");
+    let pid = std::fs::read_to_string(&pid_record).expect("the worker recorded its pid");
+    assert!(
+        cleaned(pid.trim()),
+        "a finished fan-out reaps its worker: pid {pid} is still running"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_second_fan_out_in_the_same_root_never_reuses_a_worker_identity() {
+    // Identity is session-scoped, not run-scoped: a second `/fanout` in the
+    // same session root must not overwrite the first run's journaled row.
+    // Before this held, the second run's terminal landed on the first run's
+    // worker and a reader saw one row where two runs had happened.
+    let root = root("twice");
+    let mut fan = fanout(&root, "ok", config(Duration::from_secs(30)));
+    let first = fan
+        .run(&[spec("w1", "first run")], &StopFlag::new())
+        .expect("first fan-out runs");
+    let second = fan
+        .run(&[spec("w1", "second run")], &StopFlag::new())
+        .expect("second fan-out runs");
+    assert_eq!(first.results[0].child_session, "worker-w1-1");
+    assert_eq!(second.results[0].child_session, "worker-w1-2");
+
+    let rows = rows(&root);
+    assert_eq!(rows.len(), 2, "both runs are projected: {rows:?}");
+    assert_eq!(rows[0].child_session, "worker-w1-1");
+    assert_eq!(rows[1].child_session, "worker-w1-2");
+    assert!(
+        rows[0].summary.contains("first run"),
+        "the first run's own summary survives: {rows:?}"
+    );
+    assert!(
+        rows[1].summary.contains("second run"),
+        "the second run's own summary is its own row: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_killed_worker_is_settled_failed_rather_than_left_open() {
+    // The worker dies on the call line: the parent cannot get a reply, and
+    // the promise it journaled before the child existed still has to end
+    // with exactly one terminal.
+    let root = root("killed");
+    let mut fan = fanout(&root, "sibling-dies", config(Duration::from_secs(30)));
+    let report = fan
+        .run(
+            &[
+                spec("doomed", "this worker will die"),
+                spec("healthy", "this worker will answer"),
+            ],
+            &StopFlag::new(),
+        )
+        .expect("the fan-out runs");
+
+    let doomed = report
+        .results
+        .iter()
+        .find(|result| result.child_session == "worker-doomed-1")
+        .expect("the doomed worker has a result");
+    let WorkerOutcome::Failed { reason } = &doomed.outcome else {
+        panic!("a dead worker settles failed, never completed: {doomed:?}");
+    };
+    assert!(
+        reason.contains("lost its child"),
+        "the terminal reason names the supervision failure: {reason}"
+    );
+    assert_eq!(report.completed(), 1, "the healthy sibling still ran");
+    assert_eq!(report.unsettled(), 1);
+
+    let rows = rows(&root);
+    let row = rows
+        .iter()
+        .find(|row| row.child_session == "worker-doomed-1")
+        .expect("the killed worker is projected");
+    assert_eq!(row.state, WorkerState::Failed, "{row:?}");
+    assert!(!row.reason.is_empty(), "a failure carries its reason");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_worker_that_never_answers_is_killed_at_the_deadline_and_settled() {
+    let root = root("deadline");
+    let mut fan = fanout(&root, "hang-call", config(Duration::from_millis(300)));
+    let report = fan
+        .run(&[spec("silent", "never answered")], &StopFlag::new())
+        .expect("the fan-out runs");
+    let WorkerOutcome::Failed { reason } = &report.results[0].outcome else {
+        panic!("a worker past the call deadline settles failed: {report:?}");
+    };
+    assert!(
+        reason.contains("timed out") || reason.contains("timeout"),
+        "the terminal reason names the deadline: {reason}"
+    );
+    let rows = rows(&root);
+    assert_eq!(rows[0].state, WorkerState::Failed, "{rows:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_worker_that_answers_too_much_is_killed_and_its_answer_is_not_truncated() {
+    let root = root("oversize");
+    let mut fan = fanout(&root, "oversize", config(Duration::from_secs(30)));
+    let report = fan
+        .run(&[spec("loud", "say too much")], &StopFlag::new())
+        .expect("the fan-out runs");
+    let WorkerOutcome::Failed { reason } = &report.results[0].outcome else {
+        panic!("an over-budget answer settles failed: {report:?}");
+    };
+    assert!(
+        reason.contains("output") || reason.contains("budget") || reason.contains("invalid"),
+        "the terminal reason names the bound that refused the answer: {reason}"
+    );
+    // "Not truncated" is the point: no completion record exists, so the
+    // worker's 70 KiB answer is nowhere in the journal as a result.
+    let rows = rows(&root);
+    assert_eq!(rows[0].state, WorkerState::Failed, "{rows:?}");
+    assert_eq!(
+        rows[0].output_bytes, 0,
+        "an answer over the call budget is not admitted in part: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_program_that_cannot_start_settles_every_worker_it_was_promised() {
+    // The fan-out promised three workers, so three spawn records and three
+    // failure terminals exist. A missing program must not silently shrink
+    // the report or leave an open promise behind.
+    let root = root("noprogram");
+    let missing = root.join("no-such-worker");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(missing, vec!["ok".to_string()]).expect("absolute worker program"),
+        config(Duration::from_secs(5)),
+    );
+    let report = fan
+        .run(
+            &[
+                spec("alpha", "one"),
+                spec("beta", "two"),
+                spec("gamma", "three"),
+            ],
+            &StopFlag::new(),
+        )
+        .expect("the fan-out itself runs");
+    assert_eq!(report.results.len(), 3, "{report:?}");
+    assert_eq!(report.completed(), 0);
+    for result in &report.results {
+        let WorkerOutcome::Failed { reason } = &result.outcome else {
+            panic!("a worker with no process settles failed: {result:?}");
+        };
+        assert!(
+            reason.contains("no-such-worker") || reason.contains("Spawn"),
+            "the terminal reason names the refusal: {reason}"
+        );
+    }
+    let rows = rows(&root);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.state == WorkerState::Failed));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_relative_worker_program_is_refused_before_any_child_exists() {
+    let root = root("relative");
+    assert!(
+        WorkerProgram::new("fixture-worker", vec![]).is_err(),
+        "the supervisor never searches PATH, so neither does a fan-out"
+    );
+    assert!(
+        !root.join("handoffs").exists(),
+        "a refused fan-out writes no journal: {}",
+        root.join("handoffs").display()
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_raised_stop_signal_settles_every_worker_it_started() {
+    // The cooperative path: every worker is parked, the parent raises the
+    // stop signal once the calls have provably landed, and the supervision
+    // layer's cancel ladder settles each of them. No worker is left open
+    // and none of them is reported as completed.
+    let root = root("stopped");
+    let marker = scratch("stopped").join("called");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(
+            worker_bin(),
+            vec![
+                "cancel-ack".to_string(),
+                "--marker".to_string(),
+                marker.display().to_string(),
+            ],
+        )
+        .expect("absolute worker program"),
+        config(Duration::from_secs(30)),
+    );
+    let stop = StopFlag::new();
+    let raised = stop.clone();
+    let marker_for_thread = marker.clone();
+    let signal = std::thread::spawn(move || {
+        wait_for(&marker_for_thread, "worker call");
+        raised.raise();
+    });
+    let report = fan
+        .run(&[spec("alpha", "wait"), spec("beta", "wait")], &stop)
+        .expect("the fan-out runs");
+    signal.join().expect("the stop thread finishes");
+
+    assert_eq!(report.completed(), 0, "a stopped fan-out completes nothing");
+    let rows = rows(&root);
+    assert_eq!(
+        rows.len(),
+        2,
+        "both promised workers are projected: {rows:?}"
+    );
+    for row in &rows {
+        assert_eq!(row.state, WorkerState::Failed, "{row:?}");
+        assert!(
+            row.reason.to_lowercase().contains("cancel"),
+            "the terminal reason says the worker was cancelled: {row:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_worker_spawned_without_a_terminal_reads_as_running() {
+    // What a fan-out that died mid-run leaves behind: a journaled spawn and
+    // no terminal. A reader must see that as an unfinished worker, not as a
+    // worker that is still working and not as a silent omission.
+    use eve_core::BranchId;
+    let root = root("midflight");
+    let dir = root.join("handoffs");
+    let mut journal = eve_subagents::HandoffJournal::open(
+        &dir,
+        SessionId::new("chat").expect("static id"),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("journal opens");
+    journal
+        .append(&eve_subagents::HandoffRecord::Spawned {
+            child_session: SessionId::new("worker-w1-1").expect("static id"),
+            task: b"a brief".to_vec(),
+            context: Vec::new(),
+            budget: Default::default(),
+        })
+        .expect("the spawn is journaled");
+    drop(journal);
+
+    let rows =
+        read_workers(&root, &SessionId::new("chat").expect("static id")).expect("projection reads");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, WorkerState::Running, "{rows:?}");
+    assert!(rows[0].summary.is_empty() && rows[0].reason.is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_reader_reads_a_journal_a_fan_out_is_still_writing() {
+    // The projection must not need the writer's session lock: a workbench
+    // asking "how is the fan-out going?" is answered while the run holds
+    // the journal open, and it creates nothing to do it.
+    let root = root("lockfree");
+    let dir = root.join("handoffs");
+    let mut journal = eve_subagents::HandoffJournal::open(
+        &dir,
+        SessionId::new("chat").expect("static id"),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("journal opens");
+    journal
+        .append(&eve_subagents::HandoffRecord::Spawned {
+            child_session: SessionId::new("worker-w1-1").expect("static id"),
+            task: b"a brief".to_vec(),
+            context: Vec::new(),
+            budget: Default::default(),
+        })
+        .expect("the spawn is journaled");
+
+    // The writer is still open: this is the state the route used to refuse
+    // with "session kernel lock held".
+    let rows = read_workers(&root, &SessionId::new("chat").expect("static id"))
+        .expect("a reader needs no writer lock");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].state, WorkerState::Running, "{rows:?}");
+
+    // And it reads the terminal written after it, still under the writer.
+    journal
+        .append(&eve_subagents::HandoffRecord::Failed {
+            child_session: SessionId::new("worker-w1-1").expect("static id"),
+            stage: eve_subagents::FailureStage::Child,
+            reason: "the worker was killed".to_string(),
+        })
+        .expect("the terminal is journaled");
+    let rows = read_workers(&root, &SessionId::new("chat").expect("static id"))
+        .expect("a reader still needs no writer lock");
+    assert_eq!(rows[0].state, WorkerState::Failed, "{rows:?}");
+    assert_eq!(rows[0].reason, "the worker was killed", "{rows:?}");
+    drop(journal);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_root_that_never_ran_a_fan_out_projects_as_empty_and_creates_nothing() {
+    let root = root("empty");
+    let rows = read_workers(&root, &parent()).expect("an unread root is not an error");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(
+        !root.join("handoffs").exists(),
+        "reading must not create a journal the session never wrote"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

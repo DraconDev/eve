@@ -26,6 +26,7 @@ eve-fs = { path = "../eve-fs" }
 eve-bash = { path = "../eve-bash" }
 eve-git = { path = "../eve-git" }
 eve-goals = { path = "../eve-goals" }
+eve-fanout = { path = "../eve-fanout" }
 eve-eval = { path = "../eve-eval" }
 
 [dev-dependencies]
