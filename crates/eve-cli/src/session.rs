@@ -1757,6 +1757,12 @@ impl ChatSession {
     pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), WebTurnError> {
         let mut draw = |_: &ChatView| {};
         self.view.clear_banner();
+        // A slash line never reaches `submit`, so it has to clear the
+        // cancels here too: a dispatch queued by a slash command right
+        // after a stop would otherwise be refused by the loop latch the
+        // stop left set. `submit` repeats this for a text line, which is
+        // harmless -- both happen before the round that could read them.
+        self.begin_turn();
         // The keyboard path routes every key to a pending approval until it
         // settles (`handle_input`). The web surface had no such routing, so a
         // prompt POSTed while a model plan awaited approval started a second
@@ -1806,6 +1812,9 @@ impl ChatSession {
         emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
     ) -> Result<(), WebTurnError> {
         self.view.clear_banner();
+        // As in `submit_web`: a slash line does not reach `submit`, so the
+        // turn's cancels are cleared here.
+        self.begin_turn();
         if self.pending_tool.is_some() {
             let reason =
                 "an approval is pending; answer it before submitting another line".to_string();

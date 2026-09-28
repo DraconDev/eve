@@ -1157,6 +1157,67 @@ mod tests {
         }
     }
 
+    /// A cancel must not poison the session whatever the next line is.
+    /// The clears live where a turn begins, and a `/`-prefixed line never
+    /// reaches `submit` -- so a slash line submitted right after a stop has
+    /// to clear the cancels too, or the loop latch the stop set refuses the
+    /// dispatch it queues. This pins that half: the slash line after a
+    /// cancelled turn is journaled and served, not refused.
+    #[test]
+    fn a_slash_line_after_a_cancelled_turn_is_not_refused_by_it() {
+        let base = serve_stalled_provider();
+        let dir = root();
+        let service = CliWebService::open(
+            &dir,
+            Some(live_on_with_idle(
+                "gpt-4o-mini",
+                &base,
+                std::time::Duration::from_millis(300),
+            )),
+        )
+        .expect("opens");
+        {
+            let mut gone = |_event: eve_web::StreamEvent| Err(eve_web::StreamSinkClosed);
+            service.submit_stream("chat", "a turn to cancel", &mut gone);
+        }
+        drop(service);
+        // A session whose provider is the echo one, so the slash line's own
+        // work is not waiting on a stalled provider.
+        let service = CliWebService::open(&dir, None).expect("reopens without a provider");
+        let mut events: Vec<eve_web::StreamEvent> = Vec::new();
+        {
+            let mut sink = |event: eve_web::StreamEvent| {
+                events.push(event);
+                Ok(())
+            };
+            service
+                .submit_stream("chat", "/checkpoint after-cancel", &mut sink)
+                .expect("a slash line after a cancel is served");
+        }
+        let session = service.lock("chat").expect("session lock");
+        assert!(
+            session
+                .checkpoint_names()
+                .contains(&"after-cancel".to_string()),
+            "the slash command did its work: {:?}",
+            session.checkpoint_names()
+        );
+        let banner = session.view.banner().map(|banner| format!("{banner:?}"));
+        match &banner {
+            Some(banner) if banner.contains("Cancelled") => {
+                panic!("the stale latch refused the slash line: {banner}")
+            }
+            _ => {}
+        }
+        drop(session);
+        // And the line is durable, not just served.
+        assert!(
+            dir.join("checkpoints/after-cancel").is_dir(),
+            "the checkpoint landed on disk"
+        );
+        let _ = events;
+    }
+
     /// A cancel must not poison the session: the flag that ended one turn
     /// used to stay set, so the next turn started cancelled and failed
     /// before it made a request. Every turn now starts with a fresh one.

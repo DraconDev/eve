@@ -184,14 +184,17 @@ existing session seams.
      frames (same reader as `eve usage`); an unreadable
      journal reports `history-unavailable`, never
      zeros-as-success.
-4. **Writes unchanged.** Prompt submit, approval answer, and
-   cancel keep their routes and receipts byte-for-byte.
+4. **Writes mostly unchanged, and every change named.** Prompt
+   submit and approval answer keep their routes and receipts
+   byte-for-byte; cancel does not, and the two differences are
+   both in clause 2a and 2d rather than implied: a busy session
+   answers cancel `session-busy` instead of its receipt (2a), and
+   an idle session's receipt says `no turn was running` instead of
+   `cancelled`, because holding the session lock proves no turn was
+   running (2d). A cancelled turn is reported with its own
+   `turn-cancelled` code rather than as a `submit-failed` (2d).
    Checkpoint create/restore already work by submitting slash
    lines through `/api/v1/prompt`; no new write routes in v0.
-   The one change is which answer a busy session gets, per 2a:
-   cancel can now answer `session-busy` instead of its receipt,
-   and the page reports that in words rather than printing the
-   error body where the transcript belongs.
 5. **Index page.** The served page stays a tiny debug
    projection: it populates the session field from
    `/api/v1/sessions` and links the four new views as plain
@@ -316,7 +319,10 @@ chat is running a turn"}`.
   before the socket's own idle deadline). An idle session's cancel
   answers `no turn was running`, and a session a turn owns still
   answers `session-busy`. The page aborts its stream and polls for
-  the settled state (string-asserted with the rest of the page).
+  the settled state (string-asserted with the rest of the page). A
+  `/`-prefixed line after a stop is served and lands on disk, not
+  refused by the latch the stop left set — a slash line never
+  reaches `submit`, so it has to clear the cancels where it starts.
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an
