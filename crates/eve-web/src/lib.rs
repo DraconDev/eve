@@ -1187,7 +1187,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}#tabs button{margin-right:.3rem}#tabs button.on{background:#333;color:#fff;border-color:#333}
 .pane{border:1px solid #ddd;padding:.6rem;margin:.5rem 0;background:#fafafa}
 .pane .head{font-weight:600;margin-bottom:.3rem}
-.pane .row,.pane .note,.pane .error,.pane .line{padding:.15rem 0}
+.pane .row,.pane .note,.pane .error,.pane .line{padding:.15rem 0;white-space:pre-wrap}
 .pane .note{color:#666;font-style:italic}
 .pane .error{color:#a00}
 .pane .lines{margin-top:.4rem}
@@ -1236,11 +1236,15 @@ function render(){
   renderTurn(r);
   renderApproval(r);
   const box = document.getElementById('tabs');
-  box.innerHTML = discovered.map(id => {
-    const mark = id===active ? ' class="on"' : '';
-    const busy = rec(id).busy ? ' · busy' : '';
-    return '<button'+mark+' onclick="select(\''+id+'\')">'+id+busy+'</button>';
-  }).join(' ');
+  box.textContent = '';
+  for (const id of discovered){
+    // Built as nodes with the click attached as a property: the page never
+    // builds markup by concatenation, so a session id cannot become an
+    // attribute, a handler, or an element.
+    const tab = node('button', id + (rec(id).busy ? ' · busy' : ''), id===active ? 'on' : null);
+    tab.onclick = () => select(id);
+    box.appendChild(tab);
+  }
 }
 function select(sid){ active = sid; render(); loadState(); }
 // Every value the daemon sends reaches the DOM as text: a model reply, a
@@ -1341,12 +1345,17 @@ function renderEvents(r){
   if (!rows.length) { fill('events', [note('no events yet')]); return; }
   const kids = [head('journal events: ' + rows.length)];
   if (d.truncated) kids.push(note('truncated: re-read with a later cursor for the rest'));
-  for (const e of rows) kids.push(node('div', e.sequence + '  ' + e.kind + '  ' + (e.payload || '').slice(0, 200), 'row'));
+  // A payload is clipped for the pane, and says so: a silent cut reads as a
+  // short record rather than a long one.
+  for (const e of rows){
+    const payload = e.payload || '';
+    const shown = payload.length > 200 ? payload.slice(0, 200) + '… (clipped, ' + payload.length + ' bytes)' : payload;
+    kids.push(node('div', e.sequence + '  ' + e.kind + '  ' + shown, 'row'));
+  }
   fill('events', kids);
 }
 async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
 function isBusy(r){ return r.status===503 && r.body.indexOf('"error":"session-busy"')>=0; }
-function show(el, r){ const out=document.getElementById(el); out.textContent = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; }
 // The tab bar: every session the root serves, and which one is on
 // screen. A session a turn owns is listed busy rather than dropped --
 // one running turn must not make the other tabs disappear.
@@ -1403,7 +1412,7 @@ async function answer(decision){
   render();
   const r=await streamPost('/api/v1/approval?session='+encodeURIComponent(s), 'session='+encodeURIComponent(s)+'&decision='+encodeURIComponent(decision), s);
   if(isBusy(r)){ rec(s).busy=true; render(); return; }
-  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'answer refused: '+r.body}); render(); loadState(); return; }
+  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'answer refused: ' + errorText(r.status, r.body)}); render(); loadState(); return; }
   loadState();
 }
 async function showView(view){
@@ -1497,7 +1506,7 @@ async function submitPrompt(e){
   render();
   const r=await streamPost('/api/v1/prompt','session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text), s);
   if(isBusy(r)){ rec(s).busy=true; render(); return; }
-  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'submit refused: '+r.body}); render(); return; }
+  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'submit refused: ' + errorText(r.status, r.body)}); render(); return; }
   document.getElementById('prompt').value='';
   loadState();
 }
@@ -2217,7 +2226,7 @@ mod tests {
             "a session with no pending approval shows no card"
         );
         assert!(
-            INDEX_HTML.contains("text:'answer refused: '+r.body"),
+            INDEX_HTML.contains("text:'answer refused: ' + errorText(r.status, r.body)"),
             "a refused answer is reported and the session is re-read, so the \
              card comes back instead of leaving the Ask invisible until a refresh"
         );
@@ -2358,8 +2367,14 @@ mod tests {
     }
 
     fn page_script(body: &str, drives: &str) -> String {
+        let style = INDEX_HTML
+            .split_once("<style>")
+            .and_then(|(_, rest)| rest.split_once("</style>"))
+            .map(|(css, _)| css)
+            .expect("the served page carries its stylesheet");
+        let style_json = json_escape(style);
         let session_list = r#"{"sessions":[{"id":"alpha","high_water":2,"phase":"ready","status":"idle"},{"id":"beta","high_water":null,"phase":"busy","status":"session busy"}]}"#;
-        let alpha_state = r#"{"id":"alpha","phase":"ready","status":"idle","high_water":2,"transcript_truncated":true,"tools":[{"name":"fs/read","status":"done"}],"transcript":[{"role":"user","text":"hi"},{"role":"assistant","text":"there"}]}"#;
+        let alpha_state = r#"{"id":"alpha","phase":"ready","status":"idle","high_water":2,"transcript_truncated":true,"tools":[{"name":"fs/read","status":"done"}],"transcript":[{"role":"user","text":"hi"},{"role":"assistant","text":"line one\\nline two\\nline three"}]}"#;
         format!(
             r##"const OUT = [];
 function el(id){{ return {{id, textContent:'', innerHTML:'', hidden:false, className:'', kids:[],
@@ -2390,12 +2405,15 @@ globalThis.fetch = async (url) => {{
            headers: {{get: () => 'application/json'}}, body: null}};
 }};
 process.on('unhandledRejection', (error) => {{ OUT.push('THROWN: ' + error); }});
+const INDEX_HTML_STYLE = "{style_json}";
+const preWrapRules = (INDEX_HTML_STYLE || '').match(/\.pane[^\n]*/g) || [];
 {body}
 {drives}
 console.log(OUT.join('\n'));
 "##,
             session_list = session_list,
             alpha_state = alpha_state,
+            style_json = style_json,
         )
     }
 
@@ -2451,9 +2469,11 @@ console.log(OUT.join('\n'));
     /// identifier it introduces is actually reached.
     const PAGE_DRIVES: &str = r#"
 await loadSessions();
-OUT.push('tabs: ' + NODES.tabs.innerHTML);
+const barText = () => NODES.tabs.kids.map((k) => k.textContent).join('|');
+OUT.push('tabs: ' + barText());
 OUT.push('active: ' + active);
-OUT.push('busyMarked: ' + (NODES.tabs.innerHTML.includes('beta · busy')));
+OUT.push('busyMarked: ' + barText().includes('beta · busy'));
+OUT.push('activeClassed: ' + (NODES.tabs.kids[0].className === 'on'));
 select('beta');
 OUT.push('afterSelect: ' + active);
 const r = rec('alpha');
@@ -2477,8 +2497,8 @@ OUT.push('noteCap: ' + rec('alpha').note.length);
             !stdout.contains("THROWN"),
             "no call on the page may throw:\n{stdout}"
         );
-        assert!(stdout.contains("tabs: <button class=\"on\""), "{stdout}");
-        assert!(stdout.contains("alpha</button> <button"), "{stdout}");
+        assert!(stdout.contains("tabs: alpha|beta · busy"), "{stdout}");
+        assert!(stdout.contains("activeClassed: true"), "{stdout}");
         assert!(stdout.contains("busyMarked: true"), "{stdout}");
         assert!(stdout.contains("afterSelect: beta"), "{stdout}");
         assert!(stdout.contains("noteCap: 8"), "{stdout}");
@@ -2503,7 +2523,13 @@ await loadSessions();
 await loadState();
 OUT.push('stateHasSession: ' + textOf(NODES.state).includes('session alpha'));
 OUT.push('stateTruncated: ' + textOf(NODES.state).includes('transcript truncated'));
-OUT.push('stateHasLine: ' + textOf(NODES.state).includes('assistant: there'));
+OUT.push('stateHasLine: ' + textOf(NODES.state).includes('line one'));
+const flat = textOf(NODES.state);
+OUT.push('multiLineKept: ' + (flat.indexOf('line one') < flat.indexOf('line two')
+  && flat.indexOf('line two') < flat.indexOf('line three')));
+// Every daemon text row is pre-wrapped, so a file's contents in a
+// transcript line read as lines rather than as one smear.
+OUT.push('linePreWrap: ' + preWrapRules.some((rule) => /\.line\b[^}]*white-space:\s*pre-wrap/.test(rule)));
 OUT.push('eventsTruncated: ' + textOf(NODES.events).includes('truncated: re-read'));
 OUT.push('eventsHasRow: ' + textOf(NODES.events).includes('chat-user-v0'));
 // a hostile value in a diff line is text, never an element
@@ -2547,6 +2573,14 @@ OUT.push('viewErrorNoRawBody: ' + (textOf(NODES.view).indexOf('{"error"') < 0));
             ),
             ("stateTruncated: true", "a truncated transcript says so"),
             ("stateHasLine: true", "the transcript renders its lines"),
+            (
+                "multiLineKept: true",
+                "a multi-line assistant reply keeps its lines",
+            ),
+            (
+                "linePreWrap: true",
+                "a daemon text row is pre-wrapped, so newlines read as lines",
+            ),
             ("eventsTruncated: true", "a truncated event feed says so"),
             ("eventsHasRow: true", "the event feed renders its rows"),
             ("diffSaysDiffers: true", "a divergent pair is named"),

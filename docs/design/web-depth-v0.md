@@ -424,8 +424,12 @@ chat is running a turn"}`.
   unpriced model says `unpriced`, and a truncated transcript or event
   feed says so. A hostile value — a diff line carrying
   `<img src=x onerror=…>` — is shown as those characters and never
-  becomes an element (`the_views_render_readable_panes`, run through
-  the node harness, which also asserts no pane leads with `{`).
+  becomes an element, and a three-line assistant reply keeps its
+  lines (`the_views_render_readable_panes`, run through the node
+  harness, which also asserts no pane leads with `{` and that the
+  pane's text rows are pre-wrapped). The tab bar is built as nodes
+  with the click attached as a property, so the page contains no
+  markup concatenation at all.
 - The busy mark is **observed** where it can be and **declared
   unobservable** where it cannot. The page harness feeds the renderer
   the exact row `json_sessions` emits for a busy session and asserts the
