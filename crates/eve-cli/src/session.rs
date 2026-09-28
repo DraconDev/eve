@@ -6487,6 +6487,90 @@ mod tests {
         );
     }
 
+    /// The four `goal/*` descriptors stay unwired, per
+    /// `docs/design/goal-ledger-v0.md`. This is the host half of that
+    /// decision: no catalog a session can offer a model carries a goal
+    /// name, so a turn cannot ask for one. Wiring a lifecycle fact the
+    /// model may assert about itself is a trust change, and it has to
+    /// arrive with a contract update rather than as a side effect.
+    #[test]
+    fn no_session_catalog_offers_a_goal_tool() {
+        for name in chat_catalog().names() {
+            assert!(
+                !name.starts_with("goal/"),
+                "the host catalog must not offer a goal tool: {name}"
+            );
+        }
+        // The coding loadout is a closed set of subprocess capabilities.
+        // If one of them ever starts carrying a `goal/*` descriptor, the
+        // same trust question arrives through a different door.
+        for member in [
+            eve_fs::descriptors(),
+            eve_bash::descriptors(),
+            eve_git::descriptors(),
+        ] {
+            for descriptor in member {
+                assert!(
+                    !descriptor.name.starts_with("goal/"),
+                    "the coding loadout must not offer a goal tool: {}",
+                    descriptor.name
+                );
+            }
+        }
+    }
+
+    /// The runtime half of the same decision: even a catalog that somehow
+    /// carried a goal name reaches an executor with no arm for it, so a
+    /// model cannot open, report, complete or block a goal from inside a
+    /// turn — and the refusal stages no output for the view to show.
+    #[test]
+    fn a_model_cannot_reach_a_goal_mutation_through_the_executor() {
+        let dir = scratch();
+        let calls: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut executor = ChatExecutor {
+            calls: Rc::clone(&calls),
+            limits: Rc::new(RefCell::new(ShellLimits {
+                timeout: std::time::Duration::from_secs(1),
+                cap: 64,
+            })),
+            last_output: Rc::clone(&output),
+            sandbox: Rc::new(RefCell::new(Sandbox {
+                level: SandboxLevel::Off,
+                root: dir.to_path_buf(),
+            })),
+            loadout_catalog: ToolCatalog::default(),
+            loadout: None,
+        };
+        let ctx = eve_loop::ExecutorCtx::for_tests();
+        for method in eve_goals::METHODS {
+            let error = eve_loop::ToolExecutor::execute(&mut executor, &ctx, method, b"{}")
+                .expect_err("a goal name has no executor arm");
+            let reason = match error {
+                eve_loop::ToolError::Unavailable(reason) => reason.to_string(),
+                other => panic!("{method} must be unavailable, not {other:?}"),
+            };
+            assert!(
+                reason.contains("active coding loadout tools"),
+                "{method} is refused for the catalog rule: {reason}"
+            );
+        }
+        assert!(
+            output.borrow().is_empty(),
+            "a refused goal call stages nothing for the view"
+        );
+        assert_eq!(
+            calls.borrow().len(),
+            eve_goals::METHODS.len(),
+            "each refusal is recorded as a failed call"
+        );
+        assert!(
+            calls.borrow().iter().all(|(_, ok)| !*ok),
+            "no goal call is ever recorded as executed: {:?}",
+            calls.borrow()
+        );
+    }
+
     #[test]
     fn read_only_refuses_mutating_loadout_tools_before_dispatch() {
         let sandbox = Sandbox {

@@ -1071,4 +1071,66 @@ mod tests {
             .collect();
         assert_eq!(names, METHODS);
     }
+
+    /// The four descriptors are advertised metadata, and the approval
+    /// catalog is what makes a tool callable — so they stay uncallable
+    /// until a host stages this crate's manifest. That is the mechanism
+    /// behind the decision in `docs/design/goal-ledger-v0.md`: the
+    /// descriptors cannot become model-callable by accident, only by an
+    /// explicit registry act that is visible in the host's own code.
+    #[test]
+    fn the_descriptors_are_refused_until_a_host_stages_the_manifest() {
+        use eve_plugin_api::approval::{CatalogError, ToolCatalog};
+        use eve_plugin_api::registry::{Activator, Registry};
+
+        // Each of the four is refused by name: a catalog that accepted
+        // even one of them would be a partially wired surface.
+        for descriptor in descriptors() {
+            let error = ToolCatalog::build(&Registry::new(), vec![descriptor.clone()])
+                .expect_err("nothing committed this tool");
+            assert!(
+                matches!(&error, CatalogError::UnknownTool { name } if *name == descriptor.name),
+                "{} must be refused as uncommitted: {error:?}",
+                descriptor.name
+            );
+        }
+
+        #[derive(Debug)]
+        struct Nothing;
+        impl eve_plugin_api::registry::Disposable for Nothing {
+            fn describe(&self) -> String {
+                "goal metadata".to_string()
+            }
+            fn dispose(self: Box<Self>) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let manifest = manifest();
+        let activators: Vec<Activator> = manifest
+            .contributions
+            .iter()
+            .map(|_| -> Activator {
+                Box::new(|| Ok(Box::new(Nothing) as Box<dyn eve_plugin_api::registry::Disposable>))
+            })
+            .collect();
+        let mut registry = Registry::new();
+        let staged = registry
+            .stage(
+                PluginId::new(PLUGIN_ID).expect("static plugin id"),
+                manifest.contributions,
+            )
+            .expect("the manifest stages");
+        registry
+            .activate(staged, activators)
+            .expect("the manifest activates");
+
+        let catalog = ToolCatalog::build(&registry, descriptors())
+            .expect("a host that staged the manifest gets all four");
+        // The catalog sorts by name; METHODS is lifecycle order. Both are
+        // the same four, and the set is what a caller may rely on.
+        let mut expected: Vec<String> = METHODS.iter().map(|name| (*name).to_string()).collect();
+        expected.sort();
+        assert_eq!(catalog.names(), expected);
+        assert_eq!(catalog.len(), METHODS.len());
+    }
 }

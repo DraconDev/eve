@@ -206,19 +206,75 @@ Every answer also carries `present`, so a missing ledger is
 distinguishable from an empty one. Every value is escaped, so an
 objective full of quotes cannot forge a field.
 
-## Approval surface
+## Approval surface: decided, unwired
 
 The crate exposes registry metadata for host approval catalogs:
-`goal/open`, `goal/report`, `goal/complete`, `goal/block`. These
-descriptors do not create a runner; execution remains
-session-owned and therefore testable with a fresh ledger.
+`goal/open`, `goal/report`, `goal/complete`, `goal/block`
+(`manifest()`, `descriptors()`). These descriptors do not create a
+runner; execution remains session-owned and therefore testable with a
+fresh ledger.
 
-**No host registers them in v0.** The `/goal` command is the only
-caller: `GoalLedger` is opened by the owning session and every
-mutation goes through it, so the four `goal/*` names are an unused
-public API, not a capability a model can call. Wiring them would mean
-adding model-callable execution routing and a new approval surface —
-a feature, deliberately out of scope here rather than a fix.
+**Decision (2026-09-28): they stay unwired, and no host in this
+repository registers them.** The cost of that choice is stated here
+rather than left as "out of scope", because the two branches cost
+different things and only one of them is a bug.
+
+Wiring them is *not* the large job an earlier draft of this record
+implied. The routing seam exists — a host stages tool contributions,
+builds a `ToolCatalog` from descriptors, and the loop dispatches a
+catalogued name to a `ToolExecutor` — and the approval surface exists
+too. A host that wants all four does three things: stage
+`eve_goals::manifest()` and activate it, extend its catalog with
+`eve_goals::descriptors()`, and add four executor arms that decode the
+args and call `open_goal`/`report`/`complete`/`block` on the session's
+own ledger. That is a bounded change of plumbing, not a redesign —
+which is precisely why it is a decision rather than an accident waiting
+to happen.
+
+What makes it a *decision* instead is trust. Every one of the four is a
+fact about the goal the model is working on, and two of them
+(`goal/complete`, `goal/block`) are the model asserting a terminal
+verdict about its own objective. A ledger whose terminal record can be
+written by the thing under supervision stops being evidence of anything.
+The session's approval policy does not rescue this: it is one
+per-session switch, so under `--policy allow` — a supported
+configuration — a model would hold an unattended pen on the control
+plane, with no operator in the loop at all. The `/goal` command has the
+opposite property by construction: the operator types it, and the
+ledger commits the record before the command returns.
+
+**The cost of staying unwired**, stated plainly: the four names are
+inert metadata. A host that adopts `descriptors()` without staging the
+manifest and writing an executor gets a tool a model can request and
+that always fails; and a supervisor that wants goal facts inside a
+session has no in-turn surface for them, only the argv reads
+(`eve goals status|progress|cursor`) and `/goal status` in the session.
+Neither is a correctness problem, and the failure mode is loud rather
+than silent — which is what keeps this a decision rather than a defect.
+
+**What flips it.** A host that needs goal visibility from inside a turn
+should expose the *read* half first: a `goal/status` descriptor over
+`GoalLedger::active()`, `records()` and `cursor()`, which is what the
+argv reads already do and which asserts nothing on the model's behalf.
+Only a deliberate trust decision — operator review of every terminal
+record, which this session's single policy switch cannot express —
+should move the mutations.
+
+**How the decision is kept true.** Three tests pin it, so it cannot rot
+silently and a future adopter has to come here first:
+
+- `the_descriptors_are_refused_until_a_host_stages_the_manifest`
+  (eve-goals): `ToolCatalog::build` refuses the four against a registry
+  that never staged them, and yields exactly the four once the manifest
+  is staged and activated. Advertised metadata cannot become a
+  model-callable tool by accident.
+- `no_session_catalog_offers_a_goal_tool` (eve-cli session): neither
+  the host catalog nor the three coding-loadout members carries a
+  `goal/*` name.
+- `a_model_cannot_reach_a_goal_mutation_through_the_executor`
+  (eve-cli session): all four names reach an executor with no arm for
+  them, are refused, and stage no output — so even a catalog mistake
+  cannot let a model open, complete or block a goal mid-turn.
 
 ## Non-goals for v0
 
