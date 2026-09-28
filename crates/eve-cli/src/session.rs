@@ -862,19 +862,59 @@ pub(crate) fn valid_checkpoint_name(name: &str) -> bool {
     eve_goals::valid_storable_name(name)
 }
 
-/// Reads every segment file's bytes, sorted by file name. Mirrors
-/// the writer's own file filter: `*.lock` sidecars and
-/// subdirectories are not journal state.
-fn snapshot_segments(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let dir = root.join("segments");
-    let mut entries = std::fs::read_dir(&dir)
-        .map_err(|error| format!("checkpoint read failed: {error}"))?
+/// The journals a checkpoint covers, in snapshot order: the turn
+/// journal, then the session's goal ledger. Both live under the root,
+/// so both belong to whichever root the session journals into — a
+/// snapshot of one of them would rewind the transcript while the goal
+/// kept claiming progress the transcript no longer holds.
+const JOURNAL_DIRS: [&str; 2] = ["segments", "goals"];
+
+/// Which journal a snapshot key names. Keys written before the goal
+/// journal joined the snapshot are bare file names; those are segment
+/// files, so a store written by an older build still restores.
+fn journal_of(key: &str) -> &str {
+    match key.split_once('/') {
+        Some((dir, _)) => dir,
+        None => JOURNAL_DIRS[0],
+    }
+}
+
+/// The file name inside its journal, for a namespaced or legacy key.
+fn file_of(key: &str) -> &str {
+    match key.rsplit_once('/') {
+        Some((_, file)) => file,
+        None => key,
+    }
+}
+
+/// Reads every segment file of every covered journal, keyed
+/// `<journal>/<file>`. Mirrors the writer's own file filter: `*.lock`
+/// sidecars and subdirectories are not journal state.
+fn snapshot_journals(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files = Vec::new();
+    for dir in JOURNAL_DIRS {
+        files.extend(snapshot_journal(root, dir)?);
+    }
+    Ok(files)
+}
+
+fn snapshot_journal(root: &std::path::Path, dir: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = match std::fs::read_dir(root.join(dir)) {
+        Ok(entries) => entries,
+        // The goal journal only exists once a goal has been opened, so an
+        // absent one is "nothing to rewind" rather than a failed snapshot.
+        Err(error) if dir != JOURNAL_DIRS[0] && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(format!("checkpoint read failed: {error}")),
+    };
+    let mut entries: Vec<PathBuf> = entries
         .map(|entry| {
             entry
                 .map_err(|error| format!("checkpoint read failed: {error}"))
                 .map(|entry| entry.path())
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<_, _>>()?;
     entries.sort();
     let mut files = Vec::new();
     for path in entries {
@@ -886,19 +926,41 @@ fn snapshot_segments(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, S
         }
         let bytes =
             std::fs::read(&path).map_err(|error| format!("checkpoint read failed: {error}"))?;
-        files.push((name.to_string(), bytes));
+        files.push((format!("{dir}/{name}"), bytes));
     }
     Ok(files)
 }
 
-/// Writes a snapshot back over the segments dir: files in the
+/// Writes a snapshot back over the journals it names: files in the
 /// snapshot are created or overwritten, files absent from it are
-/// removed (they postdate the checkpoint). `*.lock` sidecars are
-/// left alone — the session lock belongs to the live loop, not the
-/// journal.
-fn restore_segments(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let dir = root.join("segments");
-    let current: Vec<String> = std::fs::read_dir(&dir)
+/// removed (they postdate the checkpoint). `*.lock` sidecars are left
+/// alone — the session lock belongs to the live loop, and the goal
+/// ledger's own writer, not the journal.
+///
+/// A journal the snapshot never names is left untouched, so a
+/// checkpoint taken before the goal journal joined the snapshot
+/// rewinds the transcript and cannot wipe goal progress it never saw.
+/// An unknown journal name is refused rather than restored blind.
+fn restore_journals(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let mut grouped: BTreeMap<&str, Vec<(String, &[u8])>> = BTreeMap::new();
+    for (key, bytes) in files {
+        let dir = journal_of(key);
+        if !JOURNAL_DIRS.contains(&dir) {
+            return Err(format!("checkpoint names an unknown journal {dir:?}"));
+        }
+        grouped
+            .entry(dir)
+            .or_default()
+            .push((file_of(key).to_string(), bytes.as_slice()));
+    }
+    for (dir, entries) in grouped {
+        rewrite_journal(&root.join(dir), &entries)?;
+    }
+    Ok(())
+}
+
+fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(), String> {
+    let current: Vec<String> = std::fs::read_dir(dir)
         .map_err(|error| format!("restore read failed: {error}"))?
         .filter_map(|entry| {
             entry.ok().and_then(|entry| {
@@ -927,16 +989,34 @@ fn restore_segments(root: &std::path::Path, files: &[(String, Vec<u8>)]) -> Resu
     Ok(())
 }
 
+/// Opens the goal ledger for `root`. One call site for a fresh open and
+/// for every reattach, so a reopened ledger is constructed the same way
+/// the first one was.
+fn open_goal_ledger(root: &Path) -> Result<eve_goals::GoalLedger, String> {
+    eve_goals::GoalLedger::open(
+        &root.join("goals"),
+        eve_core::SessionId::new("chat").expect("static session id"),
+        eve_core::BranchId::new("b").expect("static branch"),
+        eve_goals::JournalConfig::default(),
+    )
+    .map_err(|error| format!("goal ledger open failed: {error}"))
+}
+
+/// Why `/goal` refuses while the ledger is detached from the live root.
+const GOALS_DETACHED: &str =
+    "goal ledger is not attached to the live session root; reopen the session to reattach it";
+
 struct Checkpoint {
     files: Vec<(String, Vec<u8>)>,
 }
 
 /// Durable checkpoint store: `<root>/checkpoints/<name>/` holds
-/// every segment file's bytes verbatim. Verbatim `seg-*.evej`
-/// names classify as segments under the writer's quota walk, so
-/// snapshots are accounted bytes, never foreign files. Checkpoint
-/// bytes count against the session quota: a checkpoint of a large
-/// journal can push later admissions into `QuotaExceeded`, loudly.
+/// every segment file of every covered journal, one subdirectory per
+/// journal. Verbatim `seg-*.evej` names classify as segments under the
+/// writer's quota walk, so snapshots are accounted bytes, never
+/// foreign files. Checkpoint bytes count against the session quota: a
+/// checkpoint of a large journal can push later admissions into
+/// `QuotaExceeded`, loudly.
 fn checkpoint_store(root: &std::path::Path) -> std::path::PathBuf {
     root.join("checkpoints")
 }
@@ -978,40 +1058,39 @@ fn persist_checkpoint(
     }
     std::fs::create_dir_all(&staging)
         .map_err(|error| format!("checkpoint store failed: {error}"))?;
-    for (file, bytes) in files {
-        // The temp name ends in `.tmp` so a crash leftover still
-        // classifies as temp under the writer's quota walk.
-        let temp = staging.join(format!("{file}.{}.tmp", std::process::id()));
-        let write = (|| -> Result<(), String> {
-            use std::io::Write;
-            let mut handle = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)
+    // One subdirectory per journal, created before any file so a
+    // journal's files are published under a name the loader expects.
+    let mut staged_dirs: Vec<&str> = Vec::new();
+    for (key, _) in files {
+        let dir = journal_of(key);
+        if !JOURNAL_DIRS.contains(&dir) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("checkpoint names an unknown journal {dir:?}"));
+        }
+        if !staged_dirs.contains(&dir) {
+            std::fs::create_dir_all(staging.join(dir))
                 .map_err(|error| format!("checkpoint store failed: {error}"))?;
-            handle
-                .write_all(bytes)
-                .map_err(|error| format!("checkpoint store failed: {error}"))?;
-            // fsync before the rename: the rename is what makes the file
-            // visible under its final name, so the bytes must be durable
-            // first or a crash can expose a named-but-empty segment.
-            handle
-                .sync_all()
-                .map_err(|error| format!("checkpoint store failed: {error}"))?;
-            drop(handle);
-            std::fs::rename(&temp, staging.join(file))
-                .map_err(|error| format!("checkpoint store failed: {error}"))
-        })();
-        if let Err(reason) = write {
-            let _ = std::fs::remove_file(&temp);
+            staged_dirs.push(dir);
+        }
+    }
+    for (key, bytes) in files {
+        if let Err(reason) =
+            write_snapshot_file(&staging.join(journal_of(key)), file_of(key), bytes)
+        {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(reason);
         }
     }
-    sync_dir(&staging).map_err(|error| {
+    for dir in &staged_dirs {
+        if let Err(reason) = sync_dir(&staging.join(dir)) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(reason);
+        }
+    }
+    if let Err(reason) = sync_dir(&staging) {
         let _ = std::fs::remove_dir_all(&staging);
-        format!("checkpoint store failed: {error}")
-    })?;
+        return Err(reason);
+    }
     let dir = store.join(name);
     if dir.exists() {
         std::fs::rename(&dir, &trash).map_err(|error| {
@@ -1029,6 +1108,36 @@ fn persist_checkpoint(
     sync_dir(&store).map_err(|error| format!("checkpoint store failed: {error}"))?;
     let _ = std::fs::remove_dir_all(&trash);
     Ok(())
+}
+
+/// One durable snapshot file: `create_new` temp, write, `fsync`, rename.
+/// The temp name ends in `.tmp` so a crash leftover still classifies as
+/// temp under the writer's quota walk. The bytes must be durable before
+/// the rename, because the rename is what makes the file visible under
+/// its final name.
+fn write_snapshot_file(dir: &Path, file: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let temp = dir.join(format!("{file}.{}.tmp", std::process::id()));
+    let write = (|| -> Result<(), String> {
+        let mut handle = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("checkpoint store failed: {error}"))?;
+        handle
+            .write_all(bytes)
+            .map_err(|error| format!("checkpoint store failed: {error}"))?;
+        handle
+            .sync_all()
+            .map_err(|error| format!("checkpoint store failed: {error}"))?;
+        drop(handle);
+        std::fs::rename(&temp, dir.join(file))
+            .map_err(|error| format!("checkpoint store failed: {error}"))
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write
 }
 
 /// `fsync`s a directory so a rename into or out of it is durable.
@@ -1087,6 +1196,12 @@ fn recover_checkpoint_swaps(store: &std::path::Path) -> Vec<String> {
 /// Loads every durable snapshot. A checkpoint that fails to read
 /// is skipped with a notice — restore of that name fails loudly
 /// later, but the session itself still opens.
+///
+/// A snapshot directory holds one subdirectory per journal. A bare
+/// file at its top level is a segment from a store written before the
+/// goal journal joined the snapshot, and is read as one. Any other
+/// subdirectory is refused with a notice: restoring bytes from a
+/// journal this build does not know is a guess, not a restore.
 fn load_checkpoints(
     root: &std::path::Path,
 ) -> (std::collections::HashMap<String, Checkpoint>, Vec<String>) {
@@ -1140,17 +1255,27 @@ fn load_checkpoints(
                 broken = Some(format!("checkpoint {name:?} has a nameless file"));
                 break;
             };
-            if file_name.ends_with(".lock") || file_path.is_dir() {
+            if file_name.ends_with(".lock") {
                 continue;
             }
-            if file_name.ends_with(".tmp") {
-                broken = Some(format!("checkpoint {name:?} has a torn write; recreate it"));
-                break;
+            if file_path.is_dir() {
+                if !JOURNAL_DIRS.contains(&file_name) {
+                    broken = Some(format!(
+                        "checkpoint {name:?} holds an unknown journal {file_name:?}; recreate it"
+                    ));
+                    break;
+                }
+                if let Some(reason) = read_snapshot_journal(&file_path, &mut files, name, file_name)
+                {
+                    broken = Some(reason);
+                    break;
+                }
+                continue;
             }
-            match std::fs::read(&file_path) {
-                Ok(bytes) => files.push((file_name.to_string(), bytes)),
-                Err(error) => {
-                    broken = Some(format!("checkpoint {name:?} unreadable: {error}"));
+            match read_snapshot_file(&file_path, JOURNAL_DIRS[0], name, &mut files) {
+                None => {}
+                Some(reason) => {
+                    broken = Some(reason);
                     break;
                 }
             }
@@ -1164,6 +1289,62 @@ fn load_checkpoints(
         }
     }
     (checkpoints, notices)
+}
+
+/// Reads one journal's files out of a snapshot subdirectory.
+fn read_snapshot_journal(
+    dir: &Path,
+    files: &mut Vec<(String, Vec<u8>)>,
+    name: &str,
+    journal: &str,
+) -> Option<String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return Some(format!(
+                "checkpoint {name:?} journal {journal:?} unreadable: {error}"
+            ))
+        }
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                return Some(format!(
+                    "checkpoint {name:?} journal {journal:?} unreadable: {error}"
+                ))
+            }
+        };
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Some(format!("checkpoint {name:?} has a nameless file"));
+        };
+        if file_name.ends_with(".lock") || path.is_dir() {
+            continue;
+        }
+        if let Some(reason) = read_snapshot_file(&path, journal, name, files) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn read_snapshot_file(
+    path: &Path,
+    journal: &str,
+    name: &str,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Option<String> {
+    let file_name = path.file_name().and_then(|name| name.to_str())?;
+    if file_name.ends_with(".tmp") {
+        return Some(format!("checkpoint {name:?} has a torn write; recreate it"));
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            files.push((format!("{journal}/{file_name}"), bytes));
+            None
+        }
+        Err(error) => Some(format!("checkpoint {name:?} unreadable: {error}")),
+    }
 }
 
 /// Encodes one JSON string value (quoting done by the caller).
@@ -1462,7 +1643,11 @@ pub(crate) struct ChatSession {
     checkpoints: std::collections::HashMap<String, Checkpoint>,
     /// Session-owned goal ledger (`<root>/goals/`), replayed at open
     /// so a resumed session recovers its goal from the journal.
-    goals: eve_goals::GoalLedger,
+    /// `None` when the ledger is not attached to a live root: a
+    /// reattach that cannot open the journal leaves it detached and
+    /// `/goal` refuses by name, rather than a ledger writing into a
+    /// directory the session no longer journals into.
+    goals: Option<eve_goals::GoalLedger>,
     /// Approval default this session chose (`/policy`): tracked here
     /// because the gate only exposes the effective per-tool rule.
     /// Restored from durable UI state on open, persisted on mutate.
@@ -1496,6 +1681,11 @@ pub(crate) struct ChatSession {
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
     restore_open_failures: usize,
+    #[cfg(test)]
+    /// Number of deliberate recovery-root materialization failures, so the
+    /// last-resort park path is reachable in a test. Production has no
+    /// fault-injection state.
+    restore_fallback_failures: usize,
 }
 
 impl ChatSession {
@@ -1566,13 +1756,7 @@ impl ChatSession {
             active_loadout,
         )?;
         let recovery_notice = agent_loop.recovery_notice();
-        let goals = eve_goals::GoalLedger::open(
-            &root.join("goals"),
-            eve_core::SessionId::new("chat").expect("static session id"),
-            eve_core::BranchId::new("b").expect("static branch"),
-            eve_goals::JournalConfig::default(),
-        )
-        .map_err(|error| format!("goal ledger open failed: {error}"))?;
+        let goals = Some(open_goal_ledger(root)?);
         let (checkpoints, checkpoint_notices) = load_checkpoints(root);
         let commands = CommandRegistry::builtins()
             .map_err(|error| format!("command registry unavailable: {error}"))?;
@@ -1622,6 +1806,8 @@ impl ChatSession {
             turn_cancel: eve_provider::CancelFlag::new(),
             #[cfg(test)]
             restore_open_failures: 0,
+            #[cfg(test)]
+            restore_fallback_failures: 0,
         };
         if let Some(notice) = flag_notice {
             session.view.push_system(&notice);
@@ -2230,6 +2416,57 @@ impl ChatSession {
         )
     }
 
+    /// The attached ledger. `/goal` refuses by name before asking, so the
+    /// invariant holds; this `expect` fires only if a new caller skips that
+    /// check.
+    fn goals_mut(&mut self) -> &mut eve_goals::GoalLedger {
+        self.goals
+            .as_mut()
+            .expect("the goal ledger is attached: /goal checks it first")
+    }
+
+    /// Drops the ledger, releasing the goal journal's kernel lock. Anything
+    /// that rewrites those bytes, or moves the root, detaches first.
+    fn detach_goals(&mut self) {
+        self.goals = None;
+    }
+
+    /// Rebuilds everything the root owns apart from the turn loop: the goal
+    /// ledger and the checkpoint store. The 2026-09-27 decision was that
+    /// goals and checkpoints are session state, so they follow the live
+    /// root instead of being pinned to the root the session opened with —
+    /// a ledger left open on a root the session no longer journals into
+    /// would write its records into a directory nothing reads, and a
+    /// checkpoint map left over from the old root would restore snapshots
+    /// into a journal they were never taken from.
+    ///
+    /// `announce` names the new root in the transcript, for the paths that
+    /// moved it. A ledger that cannot be opened leaves the session without
+    /// one and says so by name, rather than a ledger that lies about where
+    /// it writes.
+    fn reattach_root_state(&mut self, announce: bool) {
+        self.detach_goals();
+        match open_goal_ledger(&self.root) {
+            Ok(ledger) => self.goals = Some(ledger),
+            Err(reason) => self.view.show_error(&format!(
+                "goal ledger unavailable under {}: {reason}; {GOALS_DETACHED}",
+                self.root.display()
+            )),
+        }
+        let (checkpoints, notices) = load_checkpoints(&self.root);
+        self.checkpoints = checkpoints;
+        for notice in notices {
+            self.view.push_system(&notice);
+        }
+        if announce {
+            self.view.push_system(&format!(
+                "goals and checkpoints follow {} ({} checkpoint(s))",
+                self.root.display(),
+                self.checkpoints.len()
+            ));
+        }
+    }
+
     /// Last-resort restore path: materialize the exact pre-restore
     /// journal in a fresh sibling root and open a real loop there.
     /// This is used only when both the replacement and the real-root
@@ -2237,7 +2474,7 @@ impl ChatSession {
     /// leaving the live loop attached to a deleted parking directory.
     #[allow(clippy::type_complexity)]
     fn open_restore_fallback(
-        &self,
+        &mut self,
         original: &[(String, Vec<u8>)],
     ) -> Result<
         (
@@ -2262,34 +2499,49 @@ impl ChatSession {
             "{stem}.restore-recovery-{}-{nanos}-{seq}",
             std::process::id()
         ));
-        std::fs::create_dir(&root)
-            .map_err(|error| format!("cannot create recovery root {}: {error}", root.display()))?;
-        let segments = root.join("segments");
-        std::fs::create_dir(&segments).map_err(|error| {
-            let _ = std::fs::remove_dir_all(&root);
-            format!("cannot create recovery segments: {error}")
-        })?;
-        for (name, bytes) in original {
-            let path = segments.join(name);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|error| {
-                    let _ = std::fs::remove_dir_all(&root);
-                    format!(
-                        "cannot materialize recovery segment {}: {error}",
-                        path.display()
-                    )
+        #[cfg(test)]
+        if self.restore_fallback_failures > 0 {
+            self.restore_fallback_failures -= 1;
+            return Err("injected recovery materialization failure".to_string());
+        }
+        let materialize = || -> Result<(), String> {
+            std::fs::create_dir(&root).map_err(|error| {
+                format!("cannot create recovery root {}: {error}", root.display())
+            })?;
+            // Every journal the pre-restore state carried, not just the
+            // turn journal: a recovery root that kept the transcript but
+            // dropped the goal journal would claim a goal it never saw.
+            for dir in JOURNAL_DIRS {
+                if !original.iter().any(|(key, _)| journal_of(key) == dir) {
+                    continue;
+                }
+                std::fs::create_dir(root.join(dir))
+                    .map_err(|error| format!("cannot create recovery {dir}: {error}"))?;
+            }
+            for (key, bytes) in original {
+                let path = root.join(journal_of(key)).join(file_of(key));
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|error| {
+                        format!(
+                            "cannot materialize recovery segment {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                file.write_all(bytes).map_err(|error| {
+                    format!("cannot write recovery segment {}: {error}", path.display())
                 })?;
-            file.write_all(bytes).map_err(|error| {
-                let _ = std::fs::remove_dir_all(&root);
-                format!("cannot write recovery segment {}: {error}", path.display())
-            })?;
-            file.sync_all().map_err(|error| {
-                let _ = std::fs::remove_dir_all(&root);
-                format!("cannot sync recovery segment {}: {error}", path.display())
-            })?;
+                file.sync_all().map_err(|error| {
+                    format!("cannot sync recovery segment {}: {error}", path.display())
+                })?;
+            }
+            Ok(())
+        };
+        if let Err(reason) = materialize() {
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(reason);
         }
         let queue = Rc::new(RefCell::new(VecDeque::new()));
         match Self::open_loop_settled(
@@ -3556,6 +3808,10 @@ impl ChatSession {
     /// same `\n`/`\t` escapes as slash anchors.
     fn cmd_goal(&mut self, rest: &str) {
         const USAGE: &str = "usage: /goal [open <objective> | report <percent> :: <current> :: <next> [:: <checkpoint>] | done | block <reason>]";
+        if self.goals.is_none() {
+            self.view.show_error(GOALS_DETACHED);
+            return;
+        }
         let (verb, tail) = match rest.find(char::is_whitespace) {
             Some(at) => (&rest[..at], rest[at..].trim_start()),
             None => (rest, ""),
@@ -3574,7 +3830,7 @@ impl ChatSession {
                     return;
                 }
                 let objective = decode_escapes(tail);
-                match self.goals.open_goal(&objective) {
+                match self.goals_mut().open_goal(&objective) {
                     Ok(goal) => self.view.push_system(&format!(
                         "goal {} opened: {}",
                         goal.as_str(),
@@ -3606,7 +3862,7 @@ impl ChatSession {
                 let current = decode_escapes(current);
                 let next = decode_escapes(next);
                 let checkpoint = checkpoint.map(decode_escapes);
-                match self.goals.report(
+                match self.goals_mut().report(
                     percent,
                     &current,
                     &next,
@@ -3621,7 +3877,7 @@ impl ChatSession {
                     self.view.show_error(USAGE);
                     return;
                 }
-                match self.goals.complete() {
+                match self.goals_mut().complete() {
                     Ok(goal) => self
                         .view
                         .push_system(&format!("goal {} completed", goal.as_str())),
@@ -3634,7 +3890,7 @@ impl ChatSession {
                     return;
                 }
                 let reason = decode_escapes(tail);
-                match self.goals.block(&reason) {
+                match self.goals_mut().block(&reason) {
                     Ok(goal) => self
                         .view
                         .push_system(&format!("goal {} blocked: {reason}", goal.as_str())),
@@ -3649,7 +3905,11 @@ impl ChatSession {
     /// absence of one. Lossy text: a hand-edited journal could
     /// hold non-UTF-8 bytes, and status must never panic on them.
     fn show_goal_status(&mut self) {
-        let active = self.goals.active().cloned();
+        if self.goals.is_none() {
+            self.view.show_error(GOALS_DETACHED);
+            return;
+        }
+        let active = self.goals_mut().active().cloned();
         let Some(active) = active else {
             self.view.push_system("no active goal");
             return;
@@ -3876,12 +4136,15 @@ impl ChatSession {
         }
     }
 
-    /// Snapshots every segment file's bytes under `name`
-    /// (default `manual`... no — names are explicit: bare
-    /// `/checkpoint` lists). Overwriting a name replaces it.
+    /// Snapshots every segment file of every journal the root owns
+    /// under `name` (default `manual`... no — names are explicit:
+    /// bare `/checkpoint` lists). Overwriting a name replaces it.
     /// Durable: the snapshot persists under
     /// `<root>/checkpoints/<name>/` and reloads at open, so
-    /// `/restore` survives restarts.
+    /// `/restore` survives restarts. The goal journal is captured
+    /// with the turn journal, so a restore rewinds goal progress
+    /// recorded after the restored point instead of leaving a goal
+    /// claiming work the transcript no longer holds.
     fn cmd_checkpoint(&mut self, arg: Option<&str>) {
         let Some(name) = arg else {
             let mut names: Vec<&String> = self.checkpoints.keys().collect();
@@ -3901,7 +4164,7 @@ impl ChatSession {
                 .show_error("checkpoint names use [A-Za-z0-9._-], 1..=64 chars");
             return;
         }
-        match snapshot_segments(&self.root) {
+        match snapshot_journals(&self.root) {
             Ok(files) => {
                 let bytes: usize = files.iter().map(|(_, bytes)| bytes.len()).sum();
                 let root = self.root.clone();
@@ -3921,7 +4184,8 @@ impl ChatSession {
     }
 
     /// Restores the named snapshot byte-exact: drops the loop,
-    /// writes the snapshot files back over the segments dir
+    /// Restores the named snapshot byte-exact: drops the loop,
+    /// writes the snapshot files back over the journals it covers
     /// (removing anything newer), reopens the loop through the one
     /// construction path, and rebuilds the view from the journal.
     /// Turn numbering, compaction coverage, and balances recompute
@@ -3930,8 +4194,15 @@ impl ChatSession {
     /// prompts again); edited *files* stay edited. Unknown names
     /// refuse with the state untouched.
     ///
+    /// Goal progress recorded after the restored point is rewound
+    /// with the transcript: the snapshot carries the goal journal,
+    /// the ledger is detached before those bytes are written and
+    /// reopened from them afterwards. A snapshot taken before the
+    /// goal journal joined carries segments only, and rewinds the
+    /// journal it names alone.
+    ///
     /// Restore is transactional from the caller's perspective: the
-    /// pre-restore segment bytes are retained until the replacement
+    /// pre-restore journal bytes are retained until the replacement
     /// loop opens. If replacement or reopen fails, those bytes are
     /// restored and the original loop is reopened before returning.
     /// The temporary park loop is never left attached to the live
@@ -3946,7 +4217,7 @@ impl ChatSession {
             return;
         };
         let snapshot = snapshot.files.clone();
-        let original = match snapshot_segments(&self.root) {
+        let original = match snapshot_journals(&self.root) {
             Ok(files) => files,
             Err(reason) => {
                 self.view.show_error(&reason);
@@ -3998,8 +4269,13 @@ impl ChatSession {
 
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
         let root = self.root.clone();
+        // The ledger holds the goal journal's kernel lock, and the restore
+        // may rewrite those bytes underneath it. Detach first: a closed
+        // window is the only way the reopened ledger can be built from the
+        // restored bytes instead of disagreeing with them.
+        self.detach_goals();
         let restore_result =
-            restore_segments(&root, &snapshot).and_then(|()| self.open_restore_loop(&root, &queue));
+            restore_journals(&root, &snapshot).and_then(|()| self.open_restore_loop(&root, &queue));
         match restore_result {
             Ok(loop_) => {
                 self.agent_loop = loop_;
@@ -4013,7 +4289,7 @@ impl ChatSession {
                 // changing files. Restore the exact pre-operation
                 // bytes and reopen the original journal before
                 // reporting the failed restore.
-                let rollback = restore_segments(&root, &original);
+                let rollback = restore_journals(&root, &original);
                 let rollback_queue: Rc<RefCell<VecDeque<ProviderEvent>>> =
                     Rc::new(RefCell::new(VecDeque::new()));
                 let reopened = match rollback {
@@ -4025,6 +4301,7 @@ impl ChatSession {
                         self.agent_loop = loop_;
                         self.queue = rollback_queue;
                         self.apply_policy_rule(rule);
+                        self.reattach_root_state(false);
                         self.view.show_error(&format!(
                             "restore failed; original session reopened: {reason}"
                         ));
@@ -4044,6 +4321,7 @@ impl ChatSession {
                                 self.agent_loop = loop_;
                                 self.queue = fallback_queue;
                                 self.apply_policy_rule(rule);
+                                self.reattach_root_state(true);
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); live session recovered at {}",
                                     self.root.display()
@@ -4058,6 +4336,7 @@ impl ChatSession {
                                 // configured root must follow the loop so a
                                 // later restart targets the same journal.
                                 self.root = park.clone();
+                                self.reattach_root_state(true);
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session remains at {}",
                                     self.root.display()
@@ -4070,6 +4349,9 @@ impl ChatSession {
             }
         }
         let _ = std::fs::remove_dir_all(&park);
+        // A successful restore rewound the goal journal with the transcript,
+        // so the ledger is rebuilt from the restored bytes here.
+        self.reattach_root_state(false);
         self.pending_tool = None;
         self.view.clear_permission();
         self.shell_output.borrow_mut().clear();
@@ -4085,8 +4367,16 @@ impl ChatSession {
         self.end_chain();
         self.cmd_resume();
         let bytes: usize = snapshot.iter().map(|(_, bytes)| bytes.len()).sum();
+        // Say what the rewind did, when it did one: a snapshot that
+        // carried no goal journal left the goal alone, and claiming a
+        // rewind there would be a lie.
+        let rewound = if snapshot.iter().any(|(key, _)| journal_of(key) == "goals") {
+            ", goal progress rewound"
+        } else {
+            ", goal journal not in this snapshot"
+        };
         self.view.push_system(&format!(
-            "restored checkpoint {name:?} ({bytes} byte(s); approvals reset, files untouched)"
+            "restored checkpoint {name:?} ({bytes} byte(s); approvals reset, files untouched{rewound})"
         ));
         // The reopened loop holds no grants by construction; make
         // that reset durable, or the next open would resurrect the
@@ -5069,7 +5359,7 @@ mod tests {
             );
         }
         assert_eq!(
-            session.goals.records().expect("records read").len(),
+            session.goals_mut().records().expect("records read").len(),
             1,
             "only the open journaled"
         );
@@ -5113,13 +5403,13 @@ mod tests {
             let mut first = session(&dir, None);
             type_line(&mut first, "first turn");
             type_line(&mut first, "/checkpoint durable");
-            snapshot_segments(&dir).expect("snapshot reads")
+            snapshot_journals(&dir).expect("snapshot reads")
         };
         assert!(dir.join("checkpoints").join("durable").is_dir());
         let mut reopened = session(&dir, None);
         type_line(&mut reopened, "second turn");
         type_line(&mut reopened, "/restore durable");
-        let restored = snapshot_segments(&dir).expect("restore reads");
+        let restored = snapshot_journals(&dir).expect("restore reads");
         assert_eq!(restored, frozen, "reopened restore is byte-identical");
     }
 
@@ -5194,7 +5484,7 @@ mod tests {
             let mut first = session(&dir, None);
             type_line(&mut first, "first turn");
             type_line(&mut first, "/checkpoint durable");
-            snapshot_segments(&dir).expect("snapshot reads")
+            snapshot_journals(&dir).expect("snapshot reads")
         };
         let store = dir.join("checkpoints");
         let live = store.join("durable");
@@ -5203,27 +5493,42 @@ mod tests {
             type_line(&mut second, "second turn");
             type_line(&mut second, "third turn");
             type_line(&mut second, "/checkpoint durable");
-            snapshot_segments(&dir).expect("snapshot reads")
+            snapshot_journals(&dir).expect("snapshot reads")
         };
         assert_ne!(
             overwritten, frozen,
             "the overwrite really captured a later journal"
         );
-        let published: Vec<String> = std::fs::read_dir(&live)
+        // A published snapshot is one directory per covered journal, each
+        // holding only whole segment files: no scratch file, no temp.
+        let journals: Vec<String> = std::fs::read_dir(&live)
             .expect("snapshot dir")
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(
-            published.iter().all(|name| !name.contains(".tmp")),
-            "a published snapshot holds no scratch file: {published:?}"
-        );
-        assert!(
-            published
+            journals
                 .iter()
-                .all(|name| name.starts_with("seg-") && name.ends_with(".evej")),
-            "a published snapshot holds only whole segment files: {published:?}"
+                .all(|name| JOURNAL_DIRS.contains(&name.as_str())),
+            "a published snapshot holds one directory per journal: {journals:?}"
         );
+        for journal in &journals {
+            let published: Vec<String> = std::fs::read_dir(live.join(journal))
+                .expect("journal dir")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                published.iter().all(|name| !name.contains(".tmp")),
+                "a published snapshot holds no scratch file: {journal}: {published:?}"
+            );
+            assert!(
+                published
+                    .iter()
+                    .all(|name| name.starts_with("seg-") && name.ends_with(".evej")),
+                "a published snapshot holds only whole segment files: {journal}: {published:?}"
+            );
+        }
         // No staging or trash residue survives a completed publish.
         let residue: Vec<String> = std::fs::read_dir(&store)
             .expect("store")
@@ -5253,7 +5558,7 @@ mod tests {
         );
         type_line(&mut reopened, "/restore durable");
         assert_eq!(
-            snapshot_segments(&dir).expect("restore reads"),
+            snapshot_journals(&dir).expect("restore reads"),
             overwritten,
             "the recovered snapshot restores byte-identically"
         );
@@ -7711,7 +8016,7 @@ mod tests {
         // so the frozen read happens after it: the checkpoint
         // stores exactly these bytes.
         type_line(&mut session, "/checkpoint base");
-        let frozen = snapshot_segments(&dir).expect("snapshot reads");
+        let frozen = snapshot_journals(&dir).expect("snapshot reads");
         let frozen_bytes: usize = frozen.iter().map(|(_, bytes)| bytes.len()).sum();
         assert!(frozen_bytes > 0, "snapshot holds journal bytes");
         type_line(&mut session, "second turn");
@@ -7724,7 +8029,7 @@ mod tests {
             .filter(|line| line.role == Role::Assistant)
             .count();
         type_line(&mut session, "/restore base");
-        let restored = snapshot_segments(&dir).expect("restore reads");
+        let restored = snapshot_journals(&dir).expect("restore reads");
         assert_eq!(restored, frozen, "segments byte-identical to snapshot");
         let assistants_after = session
             .view
@@ -7744,6 +8049,206 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("view matches journal")),
             "post-restore turns converge"
+        );
+    }
+
+    /// A successful `/restore` rewinds goal progress recorded after the
+    /// restored point: the snapshot carries the goal journal, so the ledger
+    /// is rebuilt from the restored bytes instead of still claiming work the
+    /// transcript no longer holds.
+    #[test]
+    fn a_restored_checkpoint_rewinds_goal_progress_recorded_after_it() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/goal open keep the ledger honest");
+        type_line(
+            &mut session,
+            "/goal report 40 :: at the checkpoint :: nothing new",
+        );
+        type_line(&mut session, "/checkpoint safe");
+        type_line(
+            &mut session,
+            "/goal report 90 :: past the checkpoint :: later still :: safe",
+        );
+        type_line(&mut session, "/goal");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("90%")),
+            "the later progress is visible before the restore"
+        );
+        type_line(&mut session, "/restore safe");
+        type_line(&mut session, "/goal");
+        let lines = system_lines(&session);
+        assert!(
+            lines.iter().any(|line| line.contains("40%")),
+            "the goal is rewound to the restored point: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("90%")),
+            "post-checkpoint progress is gone: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("past the checkpoint")),
+            "post-checkpoint work text is gone: {lines:?}"
+        );
+    }
+
+    /// A goal opened after the restored point never existed as far as the
+    /// restored session is concerned, so the reopened ledger reports no
+    /// active goal instead of resurrecting it.
+    #[test]
+    fn a_goal_opened_after_the_checkpoint_is_gone_after_restoring_it() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before the checkpoint");
+        type_line(&mut session, "/checkpoint base");
+        type_line(&mut session, "/goal open started after the snapshot");
+        type_line(&mut session, "/restore base");
+        type_line(&mut session, "/goal");
+        let lines = system_lines(&session);
+        assert!(
+            lines.iter().any(|line| line.contains("no active goal")),
+            "a goal from the dropped future is not resurrected: {lines:?}"
+        );
+    }
+
+    /// A checkpoint written before the goal journal joined the snapshot
+    /// carries bare segment names. It rewinds the journal it names and
+    /// leaves the goal journal alone, rather than wiping progress it never
+    /// captured.
+    #[test]
+    fn a_legacy_segments_only_checkpoint_leaves_the_goal_journal_alone() {
+        let dir = scratch();
+        let mut first = session(&dir, None);
+        type_line(&mut first, "/goal open pre-existing goal");
+        type_line(&mut first, "/goal report 55 :: before :: next");
+        type_line(&mut first, "/checkpoint modern");
+        let live = dir.join("checkpoints").join("modern");
+        // Rewrite the published snapshot in the legacy flat shape: the
+        // segment files, no journal directories.
+        let legacy = dir.join("checkpoints").join("legacy");
+        std::fs::create_dir_all(&legacy).expect("legacy snapshot dir");
+        for entry in std::fs::read_dir(live.join("segments"))
+            .expect("segment files")
+            .flatten()
+        {
+            std::fs::copy(entry.path(), legacy.join(entry.file_name()))
+                .expect("legacy segment copy");
+        }
+        drop(first);
+        let mut reopened = session(&dir, None);
+        type_line(&mut reopened, "a turn after the snapshots");
+        type_line(&mut reopened, "/restore legacy");
+        type_line(&mut reopened, "/goal");
+        let lines = system_lines(&reopened);
+        assert!(
+            lines.iter().any(|line| line.contains("55%")),
+            "a legacy snapshot rewinds the transcript only: {lines:?}"
+        );
+        // The modern snapshot still carries the goal journal.
+        type_line(&mut reopened, "/checkpoint modern2");
+        type_line(&mut reopened, "/goal report 95 :: after :: restore");
+        type_line(&mut reopened, "/restore modern2");
+        type_line(&mut reopened, "/goal");
+        let lines = system_lines(&reopened);
+        assert!(
+            !lines.iter().any(|line| line.contains("95%")),
+            "a current snapshot rewinds the goal journal too: {lines:?}"
+        );
+    }
+
+    /// The recovery root is a different root, so goals and checkpoints must
+    /// be re-read from it: the goal journal the recovery root carries keeps
+    /// the goal, and the checkpoint store of a root that has none is empty
+    /// rather than the previous root's map left in memory.
+    #[test]
+    fn restore_recovery_reattaches_goals_and_checkpoints_to_the_new_root() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before the failing restore");
+        type_line(&mut session, "/goal open survives the recovery");
+        type_line(&mut session, "/goal report 60 :: kept :: next");
+        type_line(&mut session, "/checkpoint only-at-the-old-root");
+        session.restore_open_failures = 2;
+        let original_root = session.root.clone();
+        type_line(&mut session, "/restore only-at-the-old-root");
+        assert_ne!(session.root, original_root, "the recovery root took over");
+        let lines = system_lines(&session);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("goals and checkpoints follow")
+                    && line.contains(&session.root.display().to_string())),
+            "the move names the new root: {lines:?}"
+        );
+        type_line(&mut session, "/checkpoint");
+        let listed: Vec<&str> = system_lines(&session);
+        assert!(
+            listed.iter().any(|line| line.trim() == "checkpoints:"),
+            "the old root's snapshots are not claimed by the new root: {listed:?}"
+        );
+        type_line(&mut session, "/goal");
+        let lines = system_lines(&session);
+        assert!(
+            lines.iter().any(|line| line.contains("60%")),
+            "the goal journal the recovery root carries is the live one: {lines:?}"
+        );
+        // The goal journal really lives under the new root now.
+        assert!(
+            session.root.join("goals").is_dir(),
+            "the recovery root owns its goal journal"
+        );
+    }
+
+    /// The last-resort path keeps the parking directory as the live root.
+    /// That root has no checkpoint store and no goal journal of its own, so
+    /// both are re-read from it and `/goal` says so rather than writing into
+    /// the abandoned root.
+    #[test]
+    fn the_last_resort_park_root_reattaches_roots_state() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "before the parked recovery");
+        type_line(&mut session, "/goal open parked");
+        type_line(&mut session, "/checkpoint parked-snapshot");
+        session.restore_open_failures = 2;
+        session.restore_fallback_failures = 1;
+        let original_root = session.root.clone();
+        type_line(&mut session, "/restore parked-snapshot");
+        assert_ne!(session.root, original_root, "the park root took over");
+        assert!(
+            session
+                .root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("eve-restore-park-")),
+            "the live root is the parking directory: {}",
+            session.root.display()
+        );
+        let lines = system_lines(&session);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("goals and checkpoints follow")),
+            "the park root announces its own state: {lines:?}"
+        );
+        type_line(&mut session, "/checkpoint");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.trim() == "checkpoints:"),
+            "the park root claims no snapshot from the abandoned root"
+        );
+        type_line(&mut session, "/goal open after the park");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("opened")),
+            "the ledger is attached to the live root: {:?}",
+            system_lines(&session)
         );
     }
 

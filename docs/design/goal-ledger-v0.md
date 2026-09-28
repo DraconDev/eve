@@ -65,17 +65,55 @@ exactly. This is the Pi-GLLA-shaped import — a resumed session
 recovers its goal state from the journal, never from memory. A
 crash before a record commits leaves the earlier state intact.
 
+## Restore, recovery, and the live root
+
+Goals and checkpoints are session state, so they follow the **live
+root** — never the root a session happened to open with. Two
+consequences, both decided 2026-09-27:
+
+- **A successful `/restore` rewinds goal progress recorded after the
+  restored point.** A checkpoint captures the turn journal *and* the
+  goal journal, and a restore writes both back before the ledger is
+  reopened from the restored bytes. A goal that reported 90% after the
+  snapshot reports whatever it had reported at the snapshot; a goal
+  opened after the snapshot is not there at all. The restored
+  transcript and the goal can no longer disagree about what has
+  happened. A checkpoint written before the goal journal joined the
+  snapshot carries segment files only: it rewinds the journal it names
+  and leaves the goal journal untouched, and the restore line says
+  which happened.
+- **Restore recovery reattaches both.** When a failed restore moves
+  the live root (a fresh sibling recovery root, or the parking
+  directory kept as a last resort), the ledger is reopened at the new
+  root and the checkpoint store is re-read from it. The recovery root
+  carries the goal journal it was materialized from, so the active goal
+  survives the move; a root with no checkpoint store claims no
+  snapshots, because a snapshot from the old root describes a journal
+  it was not taken from. Nothing is migrated across roots: the
+  transaction names the new root and the checkpoint count that came
+  with it.
+
+A ledger that cannot be opened at the live root leaves the session
+without one: `/goal` refuses with a named reason rather than writing
+records into a directory nothing reads. Reopening the session
+reattaches it.
+
 ## Durable checkpoints
 
 Named checkpoints persist under `<session-root>/checkpoints/`,
 one directory per checkpoint name holding every segment file's
-bytes verbatim. Writes are atomic (temp file with `create_new`
-plus rename); restores keep the existing semantics (snapshot
-files written back, postdating segment files removed, `*.lock`
-sidecars untouched). Checkpoint directories load at session open
-so `/restore` survives restarts. A checkpoint directory that
-fails to read fails the restore loudly; the session itself still
-opens.
+bytes verbatim — one subdirectory per journal (`segments/`,
+`goals/`), so a restore rewinds the turn journal and the goal
+journal to the same point. Writes are atomic (staging directory
+with `create_new` temp files plus per-file `fsync`, subdirectory
+sync, and a single rename of the finished snapshot into place);
+restores keep the existing semantics (snapshot files written back,
+postdating segment files removed, `*.lock` sidecars untouched).
+Checkpoint directories load at session open so `/restore` survives
+restarts. A checkpoint directory that fails to read fails the
+restore loudly; the session itself still opens. A snapshot
+subdirectory this build does not recognize is refused with a notice
+rather than restored blind.
 
 ## Approval surface
 
