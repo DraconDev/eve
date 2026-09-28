@@ -1184,7 +1184,14 @@ fn json_usage(summary: &UsageSummary) -> String {
 const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Eve Workbench</title>
-<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}#tabs button{margin-right:.3rem}#tabs button.on{background:#333;color:#fff;border-color:#333}</style>
+<style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}#tabs button{margin-right:.3rem}#tabs button.on{background:#333;color:#fff;border-color:#333}
+.pane{border:1px solid #ddd;padding:.6rem;margin:.5rem 0;background:#fafafa}
+.pane .head{font-weight:600;margin-bottom:.3rem}
+.pane .row,.pane .note,.pane .error,.pane .line{padding:.15rem 0}
+.pane .note{color:#666;font-style:italic}
+.pane .error{color:#a00}
+.pane .lines{margin-top:.4rem}
+.pane pre{background:#f0f0f0;padding:.4rem;margin:.2rem 0;white-space:pre-wrap}</style>
 <h1>Eve Workbench</h1>
 <p>Local session projection. The daemon owns execution; this page only renders state.</p>
 <div id="tabs"></div>
@@ -1194,11 +1201,15 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <button onclick="showView('checkpoints')">Checkpoints</button>
 <button onclick="showView('commands')">Commands</button>
 <button onclick="showView('usage')">Usage</button>
-<pre id="state">loading…</pre>
+<h2>Session</h2>
+<div id="state" class="pane">loading…</div>
 <div id="approval" hidden><p id="approval-text"></p><button onclick="answer('allow')">Allow</button><button onclick="answer('deny')">Deny</button><button onclick="answer('cancel')">Discard</button></div>
 <pre id="turn">no turn yet</pre>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
-<pre id="events"></pre>
+<h2>View</h2>
+<div id="view" class="pane">pick a view: diff, checkpoints, commands, usage</div>
+<h2>Events</h2>
+<div id="events" class="pane">no events yet</div>
 <script>
 // One record per session, and every read or frame is dropped unless it
 // belongs to the tab on screen: without that, a response that arrives after
@@ -1210,7 +1221,7 @@ const sessions = {};
 let active = 'chat';
 let discovered = [];
 function rec(sid){
-  if (!sessions[sid]) sessions[sid] = {state:'', turn:[], note:[], pending:'', events:'', busy:false, approval:null};
+  if (!sessions[sid]) sessions[sid] = {raw:'', turn:[], note:[], pending:'', events:'{}', view:null, busy:false, approval:null};
   const r = sessions[sid];
   // A tab's lifecycle notes are a transcript, not a log: keep the last few
   // so a page left open all day cannot grow one without bound.
@@ -1219,8 +1230,9 @@ function rec(sid){
 }
 function render(){
   const r = rec(active);
-  document.getElementById('state').textContent = r.state || 'loading…';
-  document.getElementById('events').textContent = r.events;
+  renderState(r);
+  renderView(r);
+  renderEvents(r);
   renderTurn(r);
   renderApproval(r);
   const box = document.getElementById('tabs');
@@ -1231,6 +1243,107 @@ function render(){
   }).join(' ');
 }
 function select(sid){ active = sid; render(); loadState(); }
+// Every value the daemon sends reaches the DOM as text: a model reply, a
+// file's contents or a diff line can all carry markup, and a pane built by
+// concatenation is one paste away from running it. These two helpers are
+// the only way anything is written into a pane.
+function node(tag, text, cls){
+  const n = document.createElement(tag);
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+}
+function fill(id, kids){
+  const box = document.getElementById(id);
+  box.textContent = '';
+  for (const kid of kids) box.appendChild(kid);
+}
+function note(text){ return node('div', text, 'note'); }
+function errorLine(text){ return node('div', text, 'error'); }
+function head(text){ return node('div', text, 'head'); }
+function row(k, v){ return node('div', k + ': ' + v, 'row'); }
+// The error a route reported, or the status alone. The body is never shown
+// raw: a refusal is a sentence, not a JSON document.
+function errorText(status, body){
+  try{
+    const e = JSON.parse(body);
+    if (e && e.error) return e.error + (e.message ? ' — ' + e.message : '');
+  }catch(err){}
+  return 'HTTP ' + status;
+}
+const RENDER = {
+  diff: (d) => {
+    const kids = [head('view vs journal: ' + d.view_lines + ' view line(s), ' + d.journal_turns + ' journaled')];
+    const pairs = d.divergent || [];
+    if (!pairs.length) { kids.push(note('the view and the journal agree')); return kids; }
+    for (const pair of pairs){
+      kids.push(node('div', 'line ' + pair.index + ' differs', 'head'));
+      kids.push(node('pre', pair.view || '(nothing in the view)'));
+      kids.push(node('pre', pair.journal || '(nothing journaled)'));
+    }
+    return kids;
+  },
+  checkpoints: (d) => {
+    const names = d.checkpoints || [];
+    if (!names.length) return [head('checkpoints'), note('no checkpoints yet')];
+    return [head('checkpoints: ' + names.length)].concat(names.map((n) => node('div', n, 'row')));
+  },
+  commands: (d) => {
+    const rows = d.commands || [];
+    if (!rows.length) return [head('commands'), note('no session-visible commands')];
+    const kids = [head('session-visible commands: ' + rows.length)];
+    for (const c of rows){
+      const marks = [c.category, c.surface, 'trust=' + c.trust].concat(c.destructive ? ['destructive'] : []);
+      kids.push(node('div', '/' + c.name + ' ' + (c.argument_hint || '') + '  [' + marks.join(' ') + ']', 'row'));
+      if (c.summary) kids.push(node('div', c.summary, 'note'));
+    }
+    return kids;
+  },
+  usage: (d) => [head('usage: ' + d.turns + ' billed turn(s)'),
+    row('prompt / completion / total', d.prompt_tokens + ' / ' + d.completion_tokens + ' / ' + d.total_tokens),
+    row('cost', d.cost_usd_micro === null || d.cost_usd_micro === undefined
+      ? 'unpriced — no priced row for this model'
+      : '$' + (d.cost_usd_micro / 1000000).toFixed(6) + ' (' + d.unpriced_turns + ' unpriced)'),
+    row('attempts', d.attempts + ' (' + d.latency_ms + ' ms provider latency)'),
+    row('pricing version', d.pricing_version),
+    row('skipped records', d.skipped)],
+};
+function renderView(r){
+  const v = r.view;
+  if (!v) { fill('view', [note('pick a view: diff, checkpoints, commands, usage')]); return; }
+  if (v.busy) { fill('view', [note('session busy — a turn owns it; retry')]); return; }
+  if (v.status !== 200) { fill('view', [head(v.name), errorLine('this view failed: ' + errorText(v.status, v.body))]); return; }
+  let d = null;
+  try{ d = JSON.parse(v.body); }catch(err){ fill('view', [head(v.name), errorLine('this view returned a body this page cannot read')]); return; }
+  const render = RENDER[v.name];
+  if (!render) { fill('view', [head(v.name), errorLine('no renderer for this view')]); return; }
+  fill('view', render(d));
+}
+function renderState(r){
+  if (r.busy){ fill('state', [note('session busy — a turn owns it; retry')]); return; }
+  let s = null;
+  try{ s = JSON.parse(r.raw); }catch(err){ fill('state', [note('this session state could not be read')]); return; }
+  const kids = [head('session ' + s.id + ' — ' + s.phase)];
+  kids.push(row('status', s.status || '(none)'));
+  kids.push(row('journal high_water', s.high_water === null || s.high_water === undefined ? 'none' : s.high_water));
+  if (s.tools && s.tools.length) kids.push(row('tools', s.tools.map((t) => t.name + ':' + t.status).join(', ')));
+  if (s.transcript_truncated) kids.push(note('transcript truncated: showing the last window, /api/v1/events has the whole journal'));
+  const lines = node('div', null, 'lines');
+  for (const l of (s.transcript || [])) lines.appendChild(node('div', l.role + ': ' + l.text, 'line'));
+  kids.push(lines);
+  fill('state', kids);
+}
+function renderEvents(r){
+  if (r.busy){ fill('events', [note('session busy — a turn owns it; retry')]); return; }
+  let d = null;
+  try{ d = JSON.parse(r.events); }catch(err){ fill('events', [note('no events yet')]); return; }
+  const rows = d.events || [];
+  if (!rows.length) { fill('events', [note('no events yet')]); return; }
+  const kids = [head('journal events: ' + rows.length)];
+  if (d.truncated) kids.push(note('truncated: re-read with a later cursor for the rest'));
+  for (const e of rows) kids.push(node('div', e.sequence + '  ' + e.kind + '  ' + (e.payload || '').slice(0, 200), 'row'));
+  fill('events', kids);
+}
 async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
 function isBusy(r){ return r.status===503 && r.body.indexOf('"error":"session-busy"')>=0; }
 function show(el, r){ const out=document.getElementById(el); out.textContent = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; }
@@ -1256,7 +1369,7 @@ async function loadState(){
   if (sid!==active) return;
   const rec_ = rec(sid);
   rec_.busy = isBusy(r);
-  rec_.state = rec_.busy ? 'session busy — a turn owns it; retry' : r.body;
+  rec_.raw = r.body;
   let approval=null;
   if (r.status===200){
     try{ approval=JSON.parse(r.body).pending_approval; }catch(e){ approval=null; }
@@ -1293,7 +1406,13 @@ async function answer(decision){
   if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'answer refused: '+r.body}); render(); loadState(); return; }
   loadState();
 }
-async function showView(view){const sid=active; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(sid)); if(sid!==active) return; rec(sid).events = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; render();}
+async function showView(view){
+  const sid=active;
+  const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(sid));
+  if(sid!==active) return;
+  rec(sid).view = {name:view, status:r.status, body:r.body, busy:isBusy(r)};
+  render();
+}
 // A streamed turn: lines the daemon has already written appear here as it
 // writes them, so the page needs no Refresh. The state pane is refreshed
 // once at the end and stays the journal-backed projection.
@@ -1407,7 +1526,7 @@ async function settleAfterCancel(s){
     await new Promise(r=>setTimeout(r,250));
     const r=await req('/api/v1/session?session='+encodeURIComponent(s));
     if (r.status===200){
-      rec(s).busy=false; rec(s).state=r.body;
+      rec(s).busy=false; rec(s).raw=r.body;
       let approval=null;
       try{ approval=JSON.parse(r.body).pending_approval; }catch(e){ approval=null; }
       rec(s).approval = approval;
@@ -2240,21 +2359,33 @@ mod tests {
 
     fn page_script(body: &str, drives: &str) -> String {
         let session_list = r#"{"sessions":[{"id":"alpha","high_water":2,"phase":"ready","status":"idle"},{"id":"beta","high_water":null,"phase":"busy","status":"session busy"}]}"#;
+        let alpha_state = r#"{"id":"alpha","phase":"ready","status":"idle","high_water":2,"transcript_truncated":true,"tools":[{"name":"fs/read","status":"done"}],"transcript":[{"role":"user","text":"hi"},{"role":"assistant","text":"there"}]}"#;
         format!(
             r##"const OUT = [];
-function el(id){{ return {{id, textContent:'', innerHTML:'', hidden:false}}; }}
-const NODES = {{state: el('state'), events: el('events'), turn: el('turn'),
+function el(id){{ return {{id, textContent:'', innerHTML:'', hidden:false, className:'', kids:[],
+  appendChild(k){{ this.kids.push(k); }}, text(){{ return this.textContent; }}}};
+  }}
+const NODES = {{state: el('state'), view: el('view'), events: el('events'), turn: el('turn'),
   tabs: el('tabs'), approval: el('approval'), 'approval-text': el('approval-text'),
   prompt: el('prompt')}};
-globalThis.document = {{getElementById: (id) => NODES[id] || el(id)}};
+globalThis.document = {{
+  getElementById: (id) => NODES[id] || el(id),
+  createElement: (tag) => el(tag),
+}};
 const BODIES = {{
   '/api/v1/sessions': {{status:200, body: '{session_list}'}},
-  '/api/v1/session?session=alpha': {{status:200, body: '{{"id":"alpha","pending_approval":null}}'}},
+  '/api/v1/session?session=alpha': {{status:200, body: '{alpha_state}'}},
   '/api/v1/session?session=beta': {{status:200, body: '{{"id":"beta","pending_approval":null}}'}},
+  '/api/v1/events': {{status:200, body: '{{"events":[{{"sequence":1,"kind":"custom","payload":"eve/chat-user-v0"}}],"truncated":true,"high_water":2}}'}},
+  '/api/v1/diff': {{status:200, body: '{{"view_lines":1,"journal_turns":0,"divergent":[{{"index":0,"view":"<img src=x onerror=boom>","journal":""}}]}}'}},
+  '/api/v1/checkpoints': {{status:200, body: '{{"checkpoints":[]}}'}},
+  '/api/v1/commands': {{status:200, body: '{{"commands":[{{"name":"undo","argument_hint":"","summary":"remove the last exchange","category":"navigation","surface":"session","trust":"builtin","destructive":true}}]}}'}},
+  '/api/v1/usage': {{status:200, body: '{{"turns":2,"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"cost_usd_micro":null,"unpriced_turns":2,"attempts":2,"latency_ms":40,"pricing_version":1,"skipped":0}}'}},
+  '/api/v1/broken': {{status:503, body: '{{"error":"session-busy","message":"a turn owns it"}}'}},
 }};
 globalThis.fetch = async (url) => {{
   const key = String(url).split('?')[0];
-  const body = BODIES[key] || {{status:404, body: '{{"error":"not-found"}}'}};
+  const body = BODIES[String(url)] || BODIES[key] || {{status:404, body: '{{"error":"not-found"}}'}};
   return {{status: body.status, async text(){{ return body.body; }},
            headers: {{get: () => 'application/json'}}, body: null}};
 }};
@@ -2264,6 +2395,7 @@ process.on('unhandledRejection', (error) => {{ OUT.push('THROWN: ' + error); }})
 console.log(OUT.join('\n'));
 "##,
             session_list = session_list,
+            alpha_state = alpha_state,
         )
     }
 
@@ -2350,6 +2482,106 @@ OUT.push('noteCap: ' + rec('alpha').note.length);
         assert!(stdout.contains("busyMarked: true"), "{stdout}");
         assert!(stdout.contains("afterSelect: beta"), "{stdout}");
         assert!(stdout.contains("noteCap: 8"), "{stdout}");
+    }
+
+    /// The four views render: readable content, their own empty state, their
+    /// own error state, and a truncated note where the route has one. Every
+    /// daemon-supplied value goes in as text, so a diff line carrying markup
+    /// shows up as the characters it is instead of becoming an element, and
+    /// a refusal shows as its error and not as a raw JSON body.
+    #[test]
+    fn the_views_render_readable_panes() {
+        let out = run_page_script(
+            r#"
+function textOf(n){
+  if (n === undefined || n === null) return '';
+  let out = n.textContent || '';
+  for (const k of (n.kids || [])) out += ' ' + textOf(k);
+  return out;
+}
+await loadSessions();
+await loadState();
+OUT.push('stateHasSession: ' + textOf(NODES.state).includes('session alpha'));
+OUT.push('stateTruncated: ' + textOf(NODES.state).includes('transcript truncated'));
+OUT.push('stateHasLine: ' + textOf(NODES.state).includes('assistant: there'));
+OUT.push('eventsTruncated: ' + textOf(NODES.events).includes('truncated: re-read'));
+OUT.push('eventsHasRow: ' + textOf(NODES.events).includes('chat-user-v0'));
+// a hostile value in a diff line is text, never an element
+const imgs = [];
+const realCreate = document.createElement;
+document.createElement = (tag) => { const n = realCreate(tag); imgs.push(tag); return n; };
+await showView('diff');
+document.createElement = realCreate;
+OUT.push('diffSaysDiffers: ' + textOf(NODES.view).includes('line 0 differs'));
+OUT.push('diffHasHostileText: ' + textOf(NODES.view).includes('<img src=x onerror=boom>'));
+OUT.push('diffNoImgElement: ' + (imgs.indexOf('img') < 0));
+OUT.push('viewHasNoRawJson: ' + (textOf(NODES.view).trim().indexOf('{') !== 0));
+// empty, error, and the two list views
+await showView('checkpoints');
+OUT.push('checkpointsEmpty: ' + textOf(NODES.view).includes('no checkpoints yet'));
+await showView('commands');
+OUT.push('commandsRow: ' + textOf(NODES.view).includes('/undo'));
+OUT.push('commandsDestructive: ' + textOf(NODES.view).includes('destructive'));
+await showView('usage');
+OUT.push('usageUnpriced: ' + textOf(NODES.view).includes('unpriced'));
+OUT.push('usageTurns: ' + textOf(NODES.view).includes('2 billed turn(s)'));
+rec(active).view = {name:'broken', status:503, body:'{"error":"session-busy","message":"a turn owns it"}', busy:true};
+render();
+OUT.push('viewBusy: ' + textOf(NODES.view).includes('session busy'));
+rec(active).view = {name:'diff', status:500, body:'{"error":"submit-failed","message":"boom"}', busy:false};
+render();
+OUT.push('viewError: ' + textOf(NODES.view).includes('submit-failed — boom'));
+OUT.push('viewErrorNoRawBody: ' + (textOf(NODES.view).indexOf('{"error"') < 0));
+"#,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !stdout.contains("THROWN"),
+            "the view drives must evaluate clean:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for (line, what) in [
+            (
+                "stateHasSession: true",
+                "the session pane names its session",
+            ),
+            ("stateTruncated: true", "a truncated transcript says so"),
+            ("stateHasLine: true", "the transcript renders its lines"),
+            ("eventsTruncated: true", "a truncated event feed says so"),
+            ("eventsHasRow: true", "the event feed renders its rows"),
+            ("diffSaysDiffers: true", "a divergent pair is named"),
+            ("diffHasHostileText: true", "a hostile value shows as text"),
+            (
+                "diffNoImgElement: true",
+                "a hostile value never becomes an element",
+            ),
+            (
+                "viewHasNoRawJson: true",
+                "a view never leads with a raw body",
+            ),
+            (
+                "checkpointsEmpty: true",
+                "an empty view says why it is empty",
+            ),
+            ("commandsRow: true", "the command catalog renders its rows"),
+            (
+                "commandsDestructive: true",
+                "a destructive command is marked",
+            ),
+            (
+                "usageUnpriced: true",
+                "unpriced usage says so rather than $0",
+            ),
+            ("usageTurns: true", "usage renders its totals"),
+            ("viewBusy: true", "a busy view says the session is busy"),
+            ("viewError: true", "a failed view names the error"),
+            (
+                "viewErrorNoRawBody: true",
+                "a failed view shows no raw body",
+            ),
+        ] {
+            assert!(stdout.contains(line), "{what} — {line}\n{stdout}");
+        }
     }
 
     /// The page harness itself has to bite. A copy of the served script

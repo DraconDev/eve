@@ -204,6 +204,21 @@ existing session seams.
    is that refusal's — an answer reports only its own outcome, so a
    prompt refused earlier cannot make a granted call look failed.
 
+2f. **Views are rendered, not dumped.** Each of the four read
+   views renders as a structured pane with its own states, and the
+   session pane and the event feed render the same way. Every value
+   the daemon sends — a diff line, a file's contents, a command
+   summary — reaches the DOM as **text**: the panes are built with
+   `textContent` and never with markup, because a model reply is
+   exactly the kind of string a paste-into-`innerHTML` page would
+   execute. Each pane says why it is empty rather than showing `[]`,
+   names a refusal (`not-found — unknown session`) rather than
+   printing the error body, says `unpriced` rather than `$0.000000`
+   when a model has no priced row, and says **truncated** where the
+   route says it: a windowed transcript names `/api/v1/events` as
+   the whole journal, and a bounded event feed says to re-read with
+   a later cursor. Nothing prints a raw JSON body into a pane.
+
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:
@@ -404,6 +419,13 @@ chat is running a turn"}`.
   requires it to be refused, so the check itself is proven to bite.
   Both require `node` on `PATH` and fail without it — a check that
   quietly stops checking is how that defect survived.
+- Rendered views: each of the four views renders readable content
+  or its own empty state, a refusal is named rather than dumped, an
+  unpriced model says `unpriced`, and a truncated transcript or event
+  feed says so. A hostile value — a diff line carrying
+  `<img src=x onerror=…>` — is shown as those characters and never
+  becomes an element (`the_views_render_readable_panes`, run through
+  the node harness, which also asserts no pane leads with `{`).
 - The busy mark is **observed** where it can be and **declared
   unobservable** where it cannot. The page harness feeds the renderer
   the exact row `json_sessions` emits for a busy session and asserts the
