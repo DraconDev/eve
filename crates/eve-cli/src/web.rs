@@ -215,6 +215,18 @@ impl CliWebService {
     /// The four fields the session list needs, without building the
     /// transcript and tool projections: the list route used to clone every
     /// line of every session on every poll to read an id and a status.
+    /// A session a turn owns: its id, and that it is busy. No high-water
+    /// and no phase, because reading either would need the lock the turn
+    /// holds.
+    fn busy_summary(id: &str) -> SessionSummary {
+        SessionSummary {
+            id: id.to_string(),
+            high_water: None,
+            phase: "busy".to_string(),
+            status: "session busy".to_string(),
+        }
+    }
+
     fn summary_locked(id: &str, session: &ChatSession) -> SessionSummary {
         SessionSummary {
             id: id.to_string(),
@@ -249,9 +261,26 @@ impl SessionService for CliWebService {
     fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
         let mut out = Vec::with_capacity(self.sessions.len());
         for id in self.sessions.keys() {
-            let session = self.try_lock(id)?;
-            let summary = Self::summary_locked(id, &session);
-            out.push(summary);
+            // A session a turn owns is reported *busy* rather than failing
+            // the whole list: the tab bar needs every session, and one
+            // running turn must not make the others disappear. Busy is all
+            // that is known about a session nobody can read, so it says
+            // exactly that instead of guessing a phase.
+            match self.sessions.get(id) {
+                Some(slot) => match slot.try_lock() {
+                    Ok(session) => out.push(Self::summary_locked(id, &session)),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        out.push(Self::busy_summary(id));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(ServiceError::new(
+                            "session-lock-failed",
+                            "web session lock poisoned",
+                        ))
+                    }
+                },
+                None => continue,
+            }
         }
         Ok(out)
     }
@@ -764,7 +793,18 @@ mod tests {
             .lock()
             .expect("a running turn owns the session");
 
-        probe_busy("sessions", service.list_sessions());
+        // The list is the one read route that does NOT go busy: the tab
+        // bar needs every session, and one running turn must not make the
+        // others disappear. It reports the busy one as busy instead.
+        let listed = service
+            .list_sessions()
+            .expect("the list is served while a turn runs");
+        let busy_row = listed
+            .iter()
+            .find(|summary| summary.id == "chat")
+            .expect("the running session is listed");
+        assert_eq!(busy_row.phase, "busy", "{busy_row:?}");
+        assert_eq!(busy_row.status, "session busy", "{busy_row:?}");
         probe_busy("state", service.state("chat"));
         probe_busy("events", service.replay("chat", None));
         probe_busy("diff", service.diff("chat"));
@@ -1118,6 +1158,92 @@ mod tests {
             }
         });
         base
+    }
+
+    /// A session a turn owns is listed *busy* rather than failing the
+    /// whole list: the tab bar needs every session, and one running turn
+    /// must not make the other tabs disappear. The summary says only that
+    /// it is busy, because reading a phase would need the lock the turn
+    /// holds -- and the readable session is unaffected.
+    #[test]
+    fn a_busy_session_is_listed_as_busy_without_hiding_the_others() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("opens");
+        service
+            .submit("chat", "a line in the served session")
+            .expect("a turn runs");
+        // A second session under the same sessions root, so the list has
+        // something to keep serving.
+        let other = root();
+        {
+            let mut second = CliWebService::open(&other, None).expect("second session opens");
+            second
+                .submit("chat", "a line in the other session")
+                .expect("second turn runs");
+        }
+        drop(service);
+        let sessions_root = dir.parent().expect("a parent").join("sessions-root");
+        let busy_id = "alpha";
+        let free_id = "beta";
+        for (id, source) in [(busy_id, &dir), (free_id, &other)] {
+            let _ = std::fs::remove_dir_all(sessions_root.join(id));
+            std::fs::create_dir_all(sessions_root.join(id)).expect("child");
+            for entry in std::fs::read_dir(source).expect("source reads") {
+                let entry = entry.expect("entry");
+                let name = entry.file_name();
+                if name.to_string_lossy().ends_with(".lock") {
+                    continue;
+                }
+                copy_tree(&entry.path(), &sessions_root.join(id).join(name));
+            }
+        }
+        let service = CliWebService::open(&sessions_root, None).expect("sessions root opens");
+        // `alpha` is the one whose journal the loop will own while a turn
+        // runs; hold its session lock the way a streaming turn does.
+        let held = service
+            .sessions
+            .get(busy_id)
+            .expect("alpha")
+            .lock()
+            .expect("a turn owns alpha");
+        let listed = service.list_sessions().expect("the list is served");
+        let busy = listed
+            .iter()
+            .find(|summary| summary.id == busy_id)
+            .expect("alpha is listed");
+        assert_eq!(busy.phase, "busy", "the busy session says so: {busy:?}");
+        assert_eq!(busy.status, "session busy", "{busy:?}");
+        assert_eq!(
+            busy.high_water, None,
+            "a busy session's mark is unread: {busy:?}"
+        );
+        let free = listed
+            .iter()
+            .find(|summary| summary.id == free_id)
+            .expect("beta is still listed while alpha is busy");
+        assert_ne!(free.phase, "busy", "the idle session is served: {free:?}");
+        drop(held);
+        let listed = service.list_sessions().expect("the list is served");
+        let now_free = listed
+            .iter()
+            .find(|summary| summary.id == busy_id)
+            .expect("alpha is listed");
+        assert_ne!(
+            now_free.phase, "busy",
+            "and alpha reads normally once its turn ends: {now_free:?}"
+        );
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        if from.is_dir() {
+            std::fs::create_dir_all(to).expect("dir");
+            for entry in std::fs::read_dir(from).expect("reads") {
+                let entry = entry.expect("entry");
+                copy_tree(&entry.path(), &to.join(entry.file_name()));
+            }
+        } else {
+            std::fs::copy(from, to).expect("copy");
+        }
     }
 
     /// A closed stream is the cancel. While a turn streams on its own

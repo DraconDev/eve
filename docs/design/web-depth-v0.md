@@ -62,10 +62,16 @@ existing session seams.
    `try_lock` and answer `503 {"error":"session-busy",...}` when
    another owner is running the session. 503 rather than 409: the
    same request succeeds once the turn settles, so it is a
-   transient server condition, not a conflicting request. The
-   session list answers busy as a whole rather than reporting a
-   session whose phase it could not read, and an unknown session
-   is still `not-found` — busy never swallows a client mistake.
+   transient server condition, not a conflicting request. One
+   exception, re-decided 2026-09-28: `GET /api/v1/sessions` is **not**
+   a per-session route. It reports a session a turn owns as
+   `{"phase":"busy","status":"session busy","high_water":null}` and
+   keeps serving every other session, because the tab bar is the one
+   surface that must not lose sessions to a turn running in one of
+   them. It says only that the session is busy — reading a phase would
+   need the lock the turn holds. Every other read route, and the cancel
+   route, still answer `session-busy`; an unknown session is still
+   `not-found`, and busy never swallows a client mistake.
    The transport stays single-threaded: this changes what a route
    answers, not how many run. A busy answer is reachable only when
    something in this process already owns the session, which the
@@ -231,10 +237,18 @@ existing session seams.
    `turn-cancelled` code rather than as a `submit-failed` (2d).
    Checkpoint create/restore already work by submitting slash
    lines through `/api/v1/prompt`; no new write routes in v0.
-5. **Index page.** The served page stays a tiny debug
-   projection: it populates the session field from
-   `/api/v1/sessions` and links the four new views as plain
-   fetches. No framework, no new assets.
+5. **Index page, tabbed.** The served page stays a tiny debug
+   projection — no framework, no new assets — and is **tabbed per
+   session** (2026-09-28). It discovers every session from
+   `/api/v1/sessions` and renders one tab each, with the session on
+   screen marked and a busy one marked busy. State, turn, view output
+   and the approval card are kept **per session**, and every read and
+   every streamed frame is dropped unless it belongs to the tab on
+   screen: a response that resolves after a switch, or a turn still
+   streaming into the tab the operator left, must not paint the
+   session no longer being watched. The turn keeps running in the
+   background; its own tab shows the result when they return to it.
+   Switching tabs is a read, not a write.
 
 ## Wire shapes
 
@@ -367,6 +381,13 @@ chat is running a turn"}`.
   lock policy above), its frames carry what the settlement painted, and
   the same POST without the stream header still gets its `202` receipt;
   a missing decision is refused with a `400` before any frame.
+- Tabs: the bar lists every discovered session and marks the one on
+  screen and any that is busy; per-session state, turn, views and
+  approvals are kept apart; a read or a stream that resolves after a
+  switch is dropped, and a busy session does not remove the other tabs
+  (`a_busy_session_is_listed_as_busy_without_hiding_the_others` plus
+  the page assertions over the tab bar, the per-session record, the
+  two drop guards, and the absence of the old single session field).
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an

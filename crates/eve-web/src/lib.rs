@@ -1187,7 +1187,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <style>body{font:14px system-ui;margin:2rem;max-width:70rem}textarea{width:100%;height:8rem}pre{background:#f4f4f4;padding:1rem;white-space:pre-wrap}button{padding:.4rem .8rem}#approval-text{white-space:pre-wrap;font-family:ui-monospace,monospace}</style>
 <h1>Eve Workbench</h1>
 <p>Local session projection. The daemon owns execution; this page only renders state.</p>
-<label>Session <input id="session" value="chat"></label>
+<div id="tabs"></div>
 <button onclick="loadState()">Refresh</button>
 <button onclick="cancel()">Cancel</button>
 <button onclick="showView('diff')">Diff</button>
@@ -1200,20 +1200,77 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <pre id="events"></pre>
 <script>
+// One record per session, and every read or frame is dropped unless it
+// belongs to the tab on screen: without that, a response that arrives after
+// a switch paints the previous session's transcript, and a stream that
+// keeps arriving after a switch writes another session's turn into this
+// one. `busy` is what the page observed for that session, so a tab can say
+// so on its own.
+const sessions = {};
+let active = 'chat';
+let discovered = [];
+function rec(sid){
+  if (!sessions[sid]) sessions[sid] = {state:'', turn:[], note:[], events:'', busy:false, approval:null};
+  return sessions[sid];
+}
+function render(){
+  const r = rec(active);
+  document.getElementById('state').textContent = r.state || 'loading…';
+  document.getElementById('events').textContent = r.events;
+  renderTurn(r);
+  renderApproval(r);
+  const box = document.getElementById('tabs');
+  box.innerHTML = discovered.map(id => {
+    const mark = id===active ? ' class="on"' : '';
+    const busy = rec(id).busy ? ' · busy' : '';
+    return '<button'+mark+' onclick="select(\''+id+'\')">'+id+busy+'</button>';
+  }).join(' ');
+}
+function select(sid){ active = sid; render(); loadState(); }
 async function req(path, options={}) { const r=await fetch(path, options); return {status:r.status, body:await r.text()}; }
 function isBusy(r){ return r.status===503 && r.body.indexOf('"error":"session-busy"')>=0; }
 function show(el, r){ const out=document.getElementById(el); out.textContent = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; }
-async function loadSessions(){const r=await req('/api/v1/sessions'); if(isBusy(r)) return; try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
-async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); show('state', r); if(isBusy(r)) return; showApproval(r); const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
-// The Ask the session is waiting on, as a card. An approval is what a turn
+// The tab bar: every session the root serves, and which one is on
+// screen. A session a turn owns is listed busy rather than dropped --
+// one running turn must not make the other tabs disappear.
+async function loadSessions(){
+  const r=await req('/api/v1/sessions');
+  if (r.status!==200) return;
+  let list=[];
+  try{ list=JSON.parse(r.body).sessions||[]; }catch(e){ return; }
+  discovered = list.map(s=>s.id);
+  for (const s of list) rec(s.id).busy = (s.phase==='busy');
+  if (discovered.indexOf(active)<0 && discovered.length) active = discovered[0];
+  render();
+}
+// One session's state, events, and approval. Every response carries the
+// session it was asked about and is dropped when that is no longer the tab
+// on screen, so a slow read cannot paint another session's transcript.
+async function loadState(){
+  const sid = active;
+  const r=await req('/api/v1/session?session='+encodeURIComponent(sid));
+  if (sid!==active) return;
+  const rec_ = rec(sid);
+  rec_.busy = isBusy(r);
+  rec_.state = rec_.busy ? 'session busy — a turn owns it; retry' : r.body;
+  let approval=null;
+  if (r.status===200){
+    try{ approval=JSON.parse(r.body).pending_approval; }catch(e){ approval=null; }
+  }
+  rec_.approval = approval;
+  if (!rec_.busy){
+    const e=await req('/api/v1/events?session='+encodeURIComponent(sid)+'&after=0');
+    if (sid!==active) return;
+    rec_.events = e.body;
+  }
+  render();
+}
+// The Ask this session is waiting on, as a card. An approval is what a turn
 // *returns*, so the session is idle while one is pending and this route can
 // be read; a busy session has no approval to show.
-function showApproval(r){
+function renderApproval(r){
   const box=document.getElementById('approval');
-  if (r.status!==200){ box.hidden=true; return; }
-  let state=null;
-  try{ state=JSON.parse(r.body); }catch(e){ box.hidden=true; return; }
-  const pending=state.pending_approval;
+  const pending=r && r.approval;
   if (!pending){ box.hidden=true; return; }
   document.getElementById('approval-text').textContent = 'approve '+pending.tool+': '+(pending.detail||'');
   box.hidden=false;
@@ -1222,27 +1279,30 @@ function showApproval(r){
 // it streams like a submit: the tool result and the chain's text arrive as
 // they are produced, and closing the stream stops the chain.
 async function answer(decision){
-  const s=document.getElementById('session').value;
-  document.getElementById('approval').hidden=true;
-  turnLines=[]; noteTurn(decision+'…');
-  const r=await streamPost('/api/v1/approval?session='+encodeURIComponent(s), 'session='+encodeURIComponent(s)+'&decision='+encodeURIComponent(decision));
-  if(isBusy(r)){show('state', r); return;}
-  if(!r.streamed && r.status>=400){noteTurn('answer refused: '+r.body); loadState(); return;}
-  document.getElementById('approval').hidden=true;
+  const s = active;
+  rec(s).approval = null;
+  rec(s).turn = [];
+  rec(s).note.push({role:'note', text:decision+'…'});
+  render();
+  const r=await streamPost('/api/v1/approval?session='+encodeURIComponent(s), 'session='+encodeURIComponent(s)+'&decision='+encodeURIComponent(decision), s);
+  if(isBusy(r)){ rec(s).busy=true; render(); return; }
+  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'answer refused: '+r.body}); render(); loadState(); return; }
   loadState();
 }
-async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); show('events', r);}
+async function showView(view){const sid=active; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(sid)); if(sid!==active) return; rec(sid).events = isBusy(r) ? 'session busy — a turn owns it; retry' : r.body; render();}
 // A streamed turn: lines the daemon has already written appear here as it
 // writes them, so the page needs no Refresh. The state pane is refreshed
 // once at the end and stays the journal-backed projection.
-let turnLines=[];
-let turnPending='';
-function renderTurn(){document.getElementById('turn').textContent = turnLines.length ? turnLines.map(l=>l.role+': '+l.text).join('\n') : 'no turn yet';}
-function pushTurn(role,text){ turnLines.push({role:role||'system', text:text||''}); renderTurn(); }
-function appendTurn(role,text){ if(!turnLines.length) return pushTurn(role,text); const last=turnLines[turnLines.length-1]; last.text += text||''; renderTurn(); }
-function resetTurn(){ if(turnLines.length){ turnLines[turnLines.length-1].text=''; renderTurn(); } }
-function noteTurn(text){ turnLines.push({role:'note', text:text}); renderTurn(); }
-function handleFrame(frame){
+// The stream names its own session: frames that arrive after the operator
+// switched tabs are dropped, so a turn cannot write into the session now
+// on screen. The turn keeps running; its own tab shows the result when
+// they come back to it.
+let streamSession = 'chat';
+function renderTurn(r){
+  const all = (r.note||[]).concat(r.turn||[]);
+  document.getElementById('turn').textContent = all.length ? all.map(l=>l.role+': '+l.text).join('\n') : 'no turn yet';
+}
+function handleFrame(sid, frame){
   let name=null, data=null;
   for (const line of frame.split('\n')){
     if (line.startsWith('event: ')) name=line.slice(7).trim();
@@ -1251,17 +1311,23 @@ function handleFrame(frame){
   if (!name) return;
   let payload={};
   try{ payload=JSON.parse(data||'{}'); }catch(e){ return; }
+  if (sid !== streamSession) return;
+  const r = rec(sid);
   // A payload too large for one frame arrives as consecutive frames of the
   // same event whose text concatenates; every piece but the last says
   // cont. Joining them is the whole reassembly rule.
-  if (payload.cont){ turnPending += payload.text||''; return; }
-  if (name==='line') pushTurn(payload.role, turnPending + (payload.text||''));
-  else if (name==='text') appendTurn(payload.role, turnPending + (payload.text||''));
-  else if (name==='reset') resetTurn();
-  else if (name==='failed' && payload.code==='turn-cancelled') noteTurn('turn cancelled'+(payload.message?': '+payload.message:''));
-  else if (name==='failed') noteTurn('turn failed: '+turnPending+(payload.message||''));
-  else if (name==='done') noteTurn('committed through journal sequence '+(payload.high_water===null||payload.high_water===undefined?'?':payload.high_water));
-  turnPending='';
+  if (payload.cont){ r.pending = (r.pending||'') + (payload.text||''); return; }
+  const whole = (r.pending||'') + (payload.text||'');
+  r.pending = '';
+  const line = (role, text) => r.turn.push({role:role||'system', text:text||''});
+  const last = () => r.turn[r.turn.length-1];
+  if (name==='line') line(payload.role, whole);
+  else if (name==='text'){ if(last()) last().text += whole; else line(payload.role, whole); }
+  else if (name==='reset'){ if(last()) last().text = ''; }
+  else if (name==='failed' && payload.code==='turn-cancelled') r.note.push({role:'note', text:'turn cancelled'+(payload.message?': '+payload.message:'')});
+  else if (name==='failed') r.note.push({role:'note', text:'turn failed: '+whole+(payload.message||'')});
+  else if (name==='done') r.note.push({role:'note', text:'committed through journal sequence '+(payload.high_water===null||payload.high_water===undefined?'?':payload.high_water)});
+  render();
 }
 // The controller of the turn in flight. Cancel aborts it: the daemon serves
 // one connection at a time, so a cancel request on a second connection
@@ -1270,7 +1336,8 @@ function handleFrame(frame){
 // it. `turnRunning` says which case this is.
 let turnController=null;
 let turnRunning=false;
-async function streamPost(path, body){
+async function streamPost(path, body, sid){
+  streamSession = sid;
   turnController = new AbortController();
   turnRunning = true;
   let res;
@@ -1288,7 +1355,7 @@ async function streamPost(path, body){
       buffer += decoder.decode(chunk.value, {stream:true});
       let cut = buffer.indexOf('\n\n');
       while (cut >= 0){
-        handleFrame(buffer.slice(0, cut));
+        handleFrame(sid, buffer.slice(0, cut));
         buffer = buffer.slice(cut+2);
         cut = buffer.indexOf('\n\n');
       }
@@ -1297,34 +1364,56 @@ async function streamPost(path, body){
   turnRunning=false;
   return {status:200, body:'', streamed:true};
 }
-async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; turnLines=[]; noteTurn('working…'); const r=await streamPost('/api/v1/prompt','session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)); if(isBusy(r)){show('state', r); return;} if(!r.streamed && r.status>=400){noteTurn('submit refused: '+r.body); return;} document.getElementById('prompt').value=''; loadState();}
+async function submitPrompt(e){
+  e.preventDefault();
+  const s = active;
+  const text = document.getElementById('prompt').value;
+  const r0 = rec(s);
+  r0.turn = []; r0.pending='';
+  r0.note.push({role:'note', text:'working…'});
+  render();
+  const r=await streamPost('/api/v1/prompt','session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text), s);
+  if(isBusy(r)){ rec(s).busy=true; render(); return; }
+  if(!r.streamed && r.status>=400){ rec(s).note.push({role:'note', text:'submit refused: '+r.body}); render(); return; }
+  document.getElementById('prompt').value='';
+  loadState();
+}
 // Cancel: a running turn is stopped by closing its stream, because the
 // daemon cannot be asked twice at once. An idle session has no stream to
 // close, so the route is the cancel there -- and it answers busy for a
 // session a turn owns, which is a true answer, not a failed cancel.
 async function cancel(){
-  const s=document.getElementById('session').value;
-  if (turnRunning && turnController){
-    noteTurn('cancelling…');
+  const s = active;
+  if (turnRunning && turnController && streamSession===s){
+    rec(s).note.push({role:'note', text:'cancelling…'});
+    render();
     turnController.abort();
-    await settleAfterCancel();
+    await settleAfterCancel(s);
     return;
   }
   const r=await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'});
-  if(isBusy(r)){show('state', r); return;}
+  if(isBusy(r)){ rec(s).busy=true; render(); return; }
   loadState();
 }
 // The daemon winds the turn down after the stream closes, so the state can
 // still be busy for a moment. Poll a bounded number of times, and say what
 // the session settled as rather than showing a busy notice.
-async function settleAfterCancel(){
+async function settleAfterCancel(s){
   for (let attempt=0; attempt<40; attempt++){
     await new Promise(r=>setTimeout(r,250));
-    const s=document.getElementById('session').value;
     const r=await req('/api/v1/session?session='+encodeURIComponent(s));
-    if (r.status===200){ document.getElementById('state').textContent=r.body; return; }
+    if (r.status===200){
+      rec(s).busy=false; rec(s).state=r.body;
+      let approval=null;
+      try{ approval=JSON.parse(r.body).pending_approval; }catch(e){ approval=null; }
+      rec(s).approval = approval;
+      render();
+      return;
+    }
   }
-  noteTurn('cancel requested; the session is still busy');
+  rec(s).busy=true;
+  rec(s).note.push({role:'note', text:'cancel requested; the session is still busy'});
+  render();
 }
 loadSessions().then(loadState);
 </script>
@@ -1578,7 +1667,7 @@ mod tests {
             );
         }
         assert!(
-            INDEX_HTML.contains("payload.cont") && INDEX_HTML.contains("turnPending"),
+            INDEX_HTML.contains("payload.cont") && INDEX_HTML.contains("r.pending"),
             "the page joins a payload that arrived in pieces; a split frame it \
              dropped silently would leave the operator with nothing"
         );
@@ -1986,7 +2075,7 @@ mod tests {
     #[test]
     fn the_page_renders_and_answers_a_pending_approval() {
         assert!(
-            INDEX_HTML.contains("showApproval") && INDEX_HTML.contains("pending_approval"),
+            INDEX_HTML.contains("renderApproval") && INDEX_HTML.contains("pending_approval"),
             "the page reads the approval the state route already reports"
         );
         for decision in ["allow", "deny", "cancel"] {
@@ -2001,13 +2090,13 @@ mod tests {
             "the answer goes through the approval route as a stream"
         );
         assert!(
-            INDEX_HTML.contains("r.status!==200") && INDEX_HTML.contains("box.hidden=true"),
-            "a busy session shows no approval, because it cannot have one"
+            INDEX_HTML.contains("box.hidden=true"),
+            "a session with no pending approval shows no card"
         );
         assert!(
-            INDEX_HTML.contains("noteTurn('answer refused: '+r.body); loadState()"),
-            "a refused answer brings the card back instead of leaving the Ask \
-             invisible until a refresh"
+            INDEX_HTML.contains("text:'answer refused: '+r.body"),
+            "a refused answer is reported and the session is re-read, so the \
+             card comes back instead of leaving the Ask invisible until a refresh"
         );
         assert!(
             INDEX_HTML.contains("#approval-text{white-space:pre-wrap"),
@@ -2066,6 +2155,44 @@ mod tests {
         assert!(raw.starts_with("HTTP/1.1 400 Bad Request"), "{raw:?}");
         assert!(raw.contains("missing decision"), "{raw:?}");
         assert!(!raw.contains("text/event-stream"), "{raw:?}");
+    }
+
+    /// The workbench is tabbed: one bar of the sessions the root serves,
+    /// one record per session for its state, turn, views, and approval, and
+    /// a guard on every read and every frame so a response or a stream that
+    /// arrives after a switch cannot paint the session no longer on screen.
+    /// A busy session is marked on its own tab, because one running turn
+    /// must not make the other tabs disappear.
+    #[test]
+    fn the_page_is_tabbed_and_never_paints_another_session() {
+        assert!(
+            INDEX_HTML.contains("id=\"tabs\"") && INDEX_HTML.contains("function select(sid)"),
+            "every discovered session is a tab"
+        );
+        assert!(
+            INDEX_HTML.contains("const sessions = {}") && INDEX_HTML.contains("function rec(sid)"),
+            "one record per session, not one pane for all of them"
+        );
+        assert!(
+            INDEX_HTML.contains("if (sid!==active) return;"),
+            "a read that resolves after a switch is dropped"
+        );
+        assert!(
+            INDEX_HTML.contains("if (sid !== streamSession) return;"),
+            "a frame that arrives after a switch is dropped"
+        );
+        assert!(
+            INDEX_HTML.contains("renderApproval") && INDEX_HTML.contains("r.approval"),
+            "each session's approval card is its own"
+        );
+        assert!(
+            INDEX_HTML.contains("rec(id).busy") && INDEX_HTML.contains("\u{b7} busy"),
+            "a busy session is marked on its own tab"
+        );
+        assert!(
+            !INDEX_HTML.contains("id=\"session\""),
+            "the single session field is gone: a field cannot hold per-tab state"
+        );
     }
 
     /// The bounds, proved red: a service that emits one enormous reply
