@@ -164,6 +164,16 @@ request bodies, and returns explicit JSON errors. Browser state must
 converge after reload because the journal and session watermark remain
 authoritative.
 
+A turn may be delivered as it happens: `POST /api/v1/prompt` with
+`Accept: text/event-stream` answers the same write as an event
+stream, and every other client still gets the bounded JSON receipt.
+The stream carries the session view's projection — the journal is
+still the only authoritative record, and the stream's terminal frame
+names the durable mark — so this adds a delivery mode, not a second
+source of truth. Framing, bounds, and the refusals that keep their
+ordinary status codes are in `docs/design/web-depth-v0.md` (clause
+2c).
+
 The first web slice is intentionally small: a session list, live
 transcript projection, prompt submission, approval/cancel actions, and
 replay pagination. PTY/command attachment and multi-session mission

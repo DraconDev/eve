@@ -324,6 +324,24 @@ impl SessionService for CliWebService {
         Ok(Self::receipt(&locked, "queued"))
     }
 
+    fn submit_stream(
+        &self,
+        session: &str,
+        text: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent),
+    ) -> Result<CommandReceipt, ServiceError> {
+        // The streaming surface is the same write as `submit`, so it takes
+        // the blocking lock: this call *is* the turn, and the transport
+        // serves one connection at a time. A refusal before the first frame
+        // (unknown session, a poisoned lock) is returned without emitting,
+        // so the transport can still answer with a status code.
+        let mut locked = self.lock(session)?;
+        locked
+            .submit_web_stream(text, emit)
+            .map_err(|detail| ServiceError::new("submit-failed", detail))?;
+        Ok(Self::receipt(&locked, "queued"))
+    }
+
     /// An approval answer queues like a prompt: a turn that is waiting on
     /// the operator has already released the lock, so the blocking acquire
     /// is the same deliberate policy as [`Self::submit`].
@@ -930,7 +948,79 @@ mod tests {
         assert_eq!(names, sorted, "canonically ordered");
     }
 
-    /// Serves scripted text turns with usage, one per connection.
+    /// A streamed turn reports the view as the provider writes it, not
+    /// once at the end, and the frames rebuild the turn's own lines exactly
+    /// once — a provider retry clears the line instead of leaving two
+    /// copies of it on screen.
+    #[test]
+    fn a_streamed_turn_reports_deltas_before_it_settles() {
+        let base = serve_usage_turns(vec![("streamed reply".to_string(), 4, 6)]);
+        let dir = root();
+        let service =
+            CliWebService::open(&dir, Some(live_on("gpt-4o-mini", &base))).expect("opens");
+        // The view's tail before the turn: a turn streams the lines it
+        // produces, not the transcript already on screen.
+        let before = service
+            .lock("chat")
+            .expect("session lock")
+            .view
+            .lines()
+            .len();
+        let mut events: Vec<eve_web::StreamEvent> = Vec::new();
+        let receipt = {
+            let mut sink = |event: eve_web::StreamEvent| events.push(event);
+            service.submit_stream("chat", "a streamed line", &mut sink)
+        };
+        let receipt = receipt.expect("a settled turn returns its receipt");
+        assert!(receipt.accepted, "{receipt:?}");
+        assert!(
+            !events.is_empty(),
+            "a turn that produced output streamed it, not just the receipt"
+        );
+        let streamed: String = events
+            .iter()
+            .filter_map(|event| match event {
+                eve_web::StreamEvent::Text { delta, .. } => Some(delta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            streamed.contains("streamed"),
+            "the assistant text reached the client: {streamed:?}"
+        );
+        let session = service.lock("chat").expect("session lock");
+        let mut rebuilt: Vec<String> = Vec::new();
+        for event in &events {
+            match event {
+                eve_web::StreamEvent::Line { text, .. } => rebuilt.push(text.clone()),
+                eve_web::StreamEvent::Text { delta, .. } => match rebuilt.last_mut() {
+                    Some(last) => last.push_str(delta),
+                    None => rebuilt.push(delta.clone()),
+                },
+                eve_web::StreamEvent::Reset { .. } => {
+                    if let Some(last) = rebuilt.last_mut() {
+                        last.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let expected: Vec<String> = session
+            .view
+            .lines()
+            .iter()
+            .skip(before)
+            .map(|line| line.text.clone())
+            .collect();
+        assert_eq!(
+            rebuilt, expected,
+            "the frames rebuild the turn's own lines exactly once"
+        );
+    }
+
+    /// Serves scripted text turns with usage, one per connection. Each
+    /// scripted reply arrives as one provider frame, so a turn produces one
+    /// delta.
     fn serve_usage_turns(turns: Vec<(String, u64, u64)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");

@@ -22,6 +22,48 @@ const LOOPBACK: &str = "127.0.0.1";
 /// every later request. Loopback requests arrive in milliseconds;
 /// anything slower is a wedged or hostile peer.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+/// One `data:` line of a streamed turn. A provider fragment can be a
+/// whole model reply, so a frame is split at a character boundary rather
+/// than written as one unbounded line: framing is the part a peer
+/// controls, and an unbounded frame is a memory and parser hazard for
+/// whoever reads it.
+const MAX_STREAM_FRAME_BYTES: usize = 64 * 1024;
+/// Total bytes one streamed response may write. The turn loop already
+/// bounds a turn's own output, so this is the transport's independent
+/// bound: past it the stream stops and says `truncated`, rather than
+/// growing with whatever a session produces.
+const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
+/// How long one streamed response may stay open. A turn's work is bounded
+/// by the loop, not here; this bounds the *response*, so a wedged peer
+/// cannot hold a connection for as long as its provider takes.
+const STREAM_DEADLINE: Duration = Duration::from_secs(300);
+
+/// What a turn reports while it runs. Transport-neutral: the HTTP layer
+/// owns the framing, the service owns the meaning.
+///
+/// `Text` carries only the *new* text of the line being written, because
+/// the view mutates one assistant line in place as fragments arrive;
+/// re-sending the whole line per fragment would be quadratic in the turn's
+/// size. `Reset` is the retry case, where the line is cleared and repainted
+/// and the client must drop what it had buffered for that line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// New text for the line currently being written.
+    Text { role: &'static str, delta: String },
+    /// The current line was cleared and is being repainted.
+    Reset { role: &'static str },
+    /// New line appended to the view (system output, tool status, a shell
+    /// result) after the line in progress.
+    Line { role: &'static str, text: String },
+    /// The turn settled: `high_water` is the journal's durable mark.
+    Done {
+        high_water: Option<u64>,
+        lines: usize,
+        truncated: bool,
+    },
+    /// The turn failed after the response was already open.
+    Failed { code: &'static str, message: String },
+}
 
 /// A host-owned session service consumed by the web transport.
 ///
@@ -33,6 +75,24 @@ pub trait SessionService {
     fn replay(&self, session: &str, after: Option<u64>) -> Result<ReplayPage, ServiceError>;
     fn state(&self, session: &str) -> Result<SessionState, ServiceError>;
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError>;
+    /// Runs one turn and reports it as it happens.
+    ///
+    /// The emitter is called with the view's changes while the turn runs and
+    /// with a terminal event when it settles. A service that refuses before
+    /// emitting anything (`not-found`, `session-busy`, a pending approval)
+    /// must return the error without emitting, so the transport can still
+    /// answer with an ordinary status code; a failure after the first event
+    /// is reported as [`StreamEvent::Failed`] instead.
+    ///
+    /// The streamed text is the view's own projection. The journal stays
+    /// authoritative, and the terminal event carries the durable high-water
+    /// mark.
+    fn submit_stream(
+        &self,
+        session: &str,
+        text: &str,
+        emit: &mut dyn FnMut(StreamEvent),
+    ) -> Result<CommandReceipt, ServiceError>;
     fn answer(&self, session: &str, decision: &str) -> Result<CommandReceipt, ServiceError>;
     fn cancel(&self, session: &str) -> Result<CommandReceipt, ServiceError>;
     /// View-vs-journal divergence over assistant text, in order.
@@ -239,6 +299,17 @@ struct Request {
     method: String,
     path: String,
     body: String,
+    /// `Accept`, kept because one route changes its response shape by
+    /// content negotiation and nothing else needs the header block.
+    accept: Option<String>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        (name == "accept")
+            .then_some(self.accept.as_deref())
+            .flatten()
+    }
 }
 
 #[derive(Debug)]
@@ -284,8 +355,222 @@ fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> i
             return Ok(());
         }
     };
+    if is_event_stream_prompt(&request) {
+        return stream_turn(&mut stream, &request, service);
+    }
     let response = route(&request, service);
     write_response(&mut stream, &response)
+}
+
+/// Whether this request asked for a turn as a stream.
+///
+/// Content negotiation, not a second route: `POST /api/v1/prompt` keeps
+/// its `202 application/json` receipt for every client that does not name
+/// `text/event-stream`, so the existing contract is byte-for-byte intact
+/// and only a client that asks for a stream gets one.
+fn is_event_stream_prompt(request: &Request) -> bool {
+    request.method == "POST"
+        && request.path.split('?').next() == Some("/api/v1/prompt")
+        && request
+            .header("accept")
+            .is_some_and(|accept| accept.contains("text/event-stream"))
+}
+
+/// Serves one turn as an event stream. The response header goes out with
+/// the first event, not before: a service that refuses before emitting
+/// anything (unknown session, busy session, a pending approval) still gets
+/// the ordinary status code and JSON error body, because no byte of the
+/// stream exists yet to contradict.
+fn stream_turn<S: SessionService>(
+    stream: &mut TcpStream,
+    request: &Request,
+    service: &S,
+) -> io::Result<()> {
+    let Some(session) = form_value(&request.body, "session") else {
+        return write_response(stream, &Response::json(400, missing_field("session")));
+    };
+    let Some(text) = form_value(&request.body, "text") else {
+        return write_response(stream, &Response::json(400, missing_field("text")));
+    };
+    let started = std::time::Instant::now();
+    let mut writer = FrameWriter {
+        stream,
+        written: 0,
+        truncated: false,
+        open: false,
+        failed: false,
+        started,
+    };
+    let mut emit = |event: StreamEvent| {
+        // A client that stopped reading loses frames, not the turn: the
+        // failure is remembered, the socket is left alone, and the session
+        // still commits. A stream cut without a terminal event is how the
+        // client learns it missed something.
+        if !writer.failed && writer.push(&event).is_err() {
+            writer.failed = true;
+        }
+    };
+    match service.submit_stream(&session, &text, &mut emit) {
+        Ok(receipt) => {
+            if !writer.failed {
+                let lines = writer.written;
+                writer.push(&StreamEvent::Done {
+                    high_water: receipt.high_water,
+                    lines,
+                    truncated: writer.truncated,
+                })?;
+            }
+        }
+        Err(error) => {
+            if !writer.open {
+                return write_response(stream, &error_response(error));
+            }
+            writer.push(&StreamEvent::Failed {
+                code: error.code,
+                message: error.message,
+            })?;
+        }
+    }
+    writer.finish()
+}
+
+fn missing_field(field: &str) -> String {
+    format!("{{\"error\":\"missing {field}\"}}\n")
+}
+
+/// Writes event-stream frames under this response's own bounds.
+struct FrameWriter<'a> {
+    stream: &'a mut TcpStream,
+    written: usize,
+    truncated: bool,
+    open: bool,
+    failed: bool,
+    started: std::time::Instant,
+}
+
+impl FrameWriter<'_> {
+    fn push(&mut self, event: &StreamEvent) -> io::Result<()> {
+        // The terminal event is what tells the client the stream ended on
+        // purpose, so the budget never swallows it: a cut stream that says
+        // nothing is indistinguishable from one that finished.
+        let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Failed { .. });
+        if !terminal && self.out_of_budget() {
+            self.truncated = true;
+            return Ok(());
+        }
+        self.open()?;
+        'frames: for (name, data) in frames_for(event) {
+            for piece in split_frames(name, &data) {
+                if !terminal && self.written + piece.len() > MAX_STREAM_BYTES {
+                    self.truncated = true;
+                    break 'frames;
+                }
+                self.written = self.written.saturating_add(piece.len());
+                write!(self.stream, "{piece}")?;
+            }
+        }
+        self.stream.flush()
+    }
+
+    fn out_of_budget(&self) -> bool {
+        self.written >= MAX_STREAM_BYTES || self.started.elapsed() >= STREAM_DEADLINE
+    }
+
+    /// Writes the response header with the first event, not before: a
+    /// refusal that arrives while no byte has been written can still be
+    /// answered with an ordinary status code and body.
+    fn open(&mut self) -> io::Result<()> {
+        if self.open {
+            return Ok(());
+        }
+        // No Content-Length: the body ends when the connection closes,
+        // which is the only way a stream can say "more is coming".
+        write!(
+            self.stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+        )?;
+        self.stream.flush()?;
+        self.open = true;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if self.open {
+            self.stream.flush()?;
+        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        Ok(())
+    }
+}
+
+/// The `(event, data)` pairs one [`StreamEvent`] writes. `Text` and
+/// `Line` are the same wire shape with different names, because a client
+/// appends a line's text or a whole line with the same operation.
+fn frames_for(event: &StreamEvent) -> Vec<(&'static str, String)> {
+    match event {
+        StreamEvent::Text { role, delta } => vec![("text", frame_json_role_text(role, delta))],
+        StreamEvent::Reset { role } => vec![("reset", frame_json_role_text(role, ""))],
+        StreamEvent::Line { role, text } => vec![("line", frame_json_role_text(role, text))],
+        StreamEvent::Done {
+            high_water,
+            lines,
+            truncated,
+        } => vec![(
+            "done",
+            format!(
+                "{{\"high_water\":{},\"lines\":{lines},\"truncated\":{truncated}}}",
+                json_option(*high_water)
+            ),
+        )],
+        StreamEvent::Failed { code, message } => vec![(
+            "failed",
+            format!(
+                "{{\"code\":\"{}\",\"message\":\"{}\"}}",
+                json_escape(code),
+                json_escape(message)
+            ),
+        )],
+    }
+}
+
+fn frame_json_role_text(role: &str, text: &str) -> String {
+    format!(
+        "{{\"role\":\"{}\",\"text\":\"{}\"}}",
+        json_escape(role),
+        json_escape(text)
+    )
+}
+
+/// Splits one JSON payload into complete SSE frames whose `data:` line is
+/// at most [`MAX_STREAM_FRAME_BYTES`], cutting between whole JSON escapes
+/// so neither side of the split is invalid JSON.
+fn split_frames(name: &str, data: &str) -> Vec<String> {
+    let mut frames = Vec::new();
+    let mut rest = data;
+    while rest.len() > MAX_STREAM_FRAME_BYTES {
+        let mut cut = MAX_STREAM_FRAME_BYTES;
+        while cut > 0 && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        // A cut inside a `\uXXXX` or any other escape would split it, so
+        // back up to the last completed escape.
+        let prefix = &rest[..cut];
+        let safe = prefix.rfind('\\').map_or(cut, |index| {
+            if prefix.len() - index <= 6 {
+                index
+            } else {
+                cut
+            }
+        });
+        frames.push(sse_frame(name, &rest[..safe]));
+        rest = &rest[safe..];
+    }
+    frames.push(sse_frame(name, rest));
+    frames
+}
+
+fn sse_frame(name: &str, data: &str) -> String {
+    format!("event: {name}\ndata: {data}\n\n")
 }
 
 /// Reads one CRLF- (or LF-) terminated line, never buffering more than
@@ -374,6 +659,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     Ok(Request {
         method,
         path,
+        accept: headers.get("accept").cloned(),
         body: String::from_utf8(body).map_err(|_| "body is not UTF-8")?,
     })
 }
@@ -784,6 +1070,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <button onclick="showView('commands')">Commands</button>
 <button onclick="showView('usage')">Usage</button>
 <pre id="state">loading…</pre>
+<pre id="turn">no turn yet</pre>
 <form onsubmit="submitPrompt(event)"><textarea id="prompt" placeholder="Ask Eve to inspect or change code"></textarea><button>Send</button></form>
 <pre id="events"></pre>
 <script>
@@ -793,7 +1080,51 @@ function show(el, r){ const out=document.getElementById(el); out.textContent = i
 async function loadSessions(){const r=await req('/api/v1/sessions'); if(isBusy(r)) return; try{const ids=(JSON.parse(r.body).sessions||[]).map(s=>s.id); if(ids.length) document.getElementById('session').value=ids[0];}catch(e){}}
 async function loadState(){const s=document.getElementById('session').value; const r=await req('/api/v1/session?session='+encodeURIComponent(s)); show('state', r); if(isBusy(r)) return; const e=await req('/api/v1/events?session='+encodeURIComponent(s)+'&after=0'); document.getElementById('events').textContent=e.body;}
 async function showView(view){const s=document.getElementById('session').value; const r=await req('/api/v1/'+view+'?session='+encodeURIComponent(s)); show('events', r);}
-async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; const r=await req('/api/v1/prompt',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)}); if(isBusy(r)){show('state', r); return;} document.getElementById('prompt').value=''; loadState();}
+// A streamed turn: lines the daemon has already written appear here as it
+// writes them, so the page needs no Refresh. The state pane is refreshed
+// once at the end and stays the journal-backed projection.
+let turnLines=[];
+function renderTurn(){document.getElementById('turn').textContent = turnLines.length ? turnLines.map(l=>l.role+': '+l.text).join('\n') : 'no turn yet';}
+function pushTurn(role,text){ turnLines.push({role:role||'system', text:text||''}); renderTurn(); }
+function appendTurn(role,text){ if(!turnLines.length) return pushTurn(role,text); const last=turnLines[turnLines.length-1]; last.text += text||''; renderTurn(); }
+function resetTurn(){ if(turnLines.length){ turnLines[turnLines.length-1].text=''; renderTurn(); } }
+function noteTurn(text){ turnLines.push({role:'note', text:text}); renderTurn(); }
+function handleFrame(frame){
+  let name=null, data=null;
+  for (const line of frame.split('\n')){
+    if (line.startsWith('event: ')) name=line.slice(7).trim();
+    else if (line.startsWith('data: ')) data=line.slice(6);
+  }
+  if (!name) return;
+  let payload={};
+  try{ payload=JSON.parse(data||'{}'); }catch(e){ return; }
+  if (name==='line') pushTurn(payload.role, payload.text);
+  else if (name==='text') appendTurn(payload.role, payload.text);
+  else if (name==='reset') resetTurn();
+  else if (name==='failed') noteTurn('turn failed: '+(payload.message||''));
+  else if (name==='done') noteTurn('committed through journal sequence '+(payload.high_water===null||payload.high_water===undefined?'?':payload.high_water));
+}
+async function streamPost(path, body){
+  const res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body});
+  const type = res.headers.get('content-type')||'';
+  if (type.indexOf('text/event-stream')<0) return {status:res.status, body:await res.text()};
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer='';
+  for(;;){
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, {stream:true});
+    let cut = buffer.indexOf('\n\n');
+    while (cut >= 0){
+      handleFrame(buffer.slice(0, cut));
+      buffer = buffer.slice(cut+2);
+      cut = buffer.indexOf('\n\n');
+    }
+  }
+  return {status:200, body:'', streamed:true};
+}
+async function submitPrompt(e){e.preventDefault(); const s=document.getElementById('session').value; const text=document.getElementById('prompt').value; turnLines=[]; noteTurn('working…'); const r=await streamPost('/api/v1/prompt','session='+encodeURIComponent(s)+'&text='+encodeURIComponent(text)); if(isBusy(r)){show('state', r); return;} if(!r.streamed && r.status>=400){noteTurn('submit refused: '+r.body); return;} document.getElementById('prompt').value=''; loadState();}
 async function cancel(){const s=document.getElementById('session').value; const r=await req('/api/v1/cancel?session='+encodeURIComponent(s),{method:'POST'}); if(isBusy(r)){show('state', r); return;} loadState();}
 loadSessions().then(loadState);
 </script>
@@ -862,6 +1193,24 @@ mod tests {
                 high_water: Some(2),
             })
         }
+        fn submit_stream(
+            &self,
+            _: &str,
+            text: &str,
+            emit: &mut dyn FnMut(StreamEvent),
+        ) -> Result<CommandReceipt, ServiceError> {
+            for piece in ["echo: ", text] {
+                emit(StreamEvent::Text {
+                    role: "assistant",
+                    delta: piece.to_string(),
+                });
+            }
+            Ok(CommandReceipt {
+                accepted: true,
+                message: "queued".into(),
+                high_water: Some(2),
+            })
+        }
         fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
             Ok(DiffReport {
                 view_lines: 3,
@@ -927,6 +1276,7 @@ mod tests {
             method: "GET".into(),
             path: "/api/v1/health".into(),
             body: String::new(),
+            accept: None,
         };
         let response = route(&request, &fake);
         assert_eq!(response.status, 200);
@@ -935,6 +1285,7 @@ mod tests {
             method: "GET".into(),
             path: "/api/v1/session?session=chat".into(),
             body: String::new(),
+            accept: None,
         };
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
     }
@@ -965,6 +1316,7 @@ mod tests {
         ] {
             let request = Request {
                 method: "GET".into(),
+                accept: None,
                 path: path.into(),
                 body: String::new(),
             };
@@ -988,6 +1340,31 @@ mod tests {
                 "page links {view}"
             );
         }
+    }
+
+    /// The page streams a turn instead of asking for one and refreshing:
+    /// it negotiates the event stream, reads frames as they arrive, and
+    /// handles the retry reset, so a repainted line is not shown twice.
+    #[test]
+    fn the_page_streams_a_turn_without_a_manual_refresh() {
+        assert!(
+            INDEX_HTML.contains("'accept':'text/event-stream'"),
+            "the page asks for the stream by content negotiation"
+        );
+        assert!(
+            INDEX_HTML.contains("res.body.getReader()"),
+            "the page reads the response as it arrives"
+        );
+        for event in ["line", "text", "reset", "failed", "done"] {
+            assert!(
+                INDEX_HTML.contains(&format!("name==='{event}'")),
+                "the page handles the {event} frame"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("id=\"turn\""),
+            "the streamed turn has somewhere to render"
+        );
     }
 
     /// A busy session reaches the page as a 503 with a named code, and
@@ -1022,44 +1399,54 @@ mod tests {
         );
     }
 
+    /// A service that answers busy on every route.
+    struct Busy;
+    impl SessionService for Busy {
+        fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn replay(&self, _: &str, _: Option<u64>) -> Result<ReplayPage, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn state(&self, _: &str) -> Result<SessionState, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn submit(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn submit_stream(
+            &self,
+            _: &str,
+            _: &str,
+            _: &mut dyn FnMut(StreamEvent),
+        ) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn checkpoints(&self, _: &str) -> Result<CheckpointList, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+        fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
+            Err(ServiceError::new("session-busy", "a turn owns it"))
+        }
+    }
+
     /// A service that answers busy is served as a real 503 over the
     /// socket, reason phrase included, so a client can tell "busy" from
     /// "the daemon is broken".
     #[test]
     fn a_busy_service_answers_503_over_the_socket() {
-        struct Busy;
-        impl SessionService for Busy {
-            fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn replay(&self, _: &str, _: Option<u64>) -> Result<ReplayPage, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn state(&self, _: &str) -> Result<SessionState, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn submit(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn checkpoints(&self, _: &str) -> Result<CheckpointList, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-            fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
-                Err(ServiceError::new("session-busy", "a turn owns it"))
-            }
-        }
         let workbench = Workbench::new(Busy);
         let (port, listener) = workbench.bind(0).expect("loopback binds");
         std::thread::spawn(move || workbench.serve(listener));
@@ -1090,6 +1477,7 @@ mod tests {
         ] {
             let request = Request {
                 method: "GET".into(),
+                accept: None,
                 path: path.into(),
                 body: String::new(),
             };
@@ -1104,6 +1492,239 @@ mod tests {
         let (port, listener) = workbench.bind(0).expect("loopback binds");
         std::thread::spawn(move || workbench.serve(listener));
         port
+    }
+
+    /// A service that streams exactly the events it was built with, then
+    /// either settles or fails. Used to drive the transport's own bounds
+    /// without a provider in the picture.
+    struct Streamer {
+        events: Vec<StreamEvent>,
+        fail_after: Option<ServiceError>,
+    }
+
+    impl Streamer {
+        fn from(events: Vec<StreamEvent>) -> Self {
+            Self {
+                events,
+                fail_after: None,
+            }
+        }
+    }
+
+    impl SessionService for Streamer {
+        fn list_sessions(&self) -> Result<Vec<SessionSummary>, ServiceError> {
+            Ok(Vec::new())
+        }
+        fn replay(&self, _: &str, _: Option<u64>) -> Result<ReplayPage, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn state(&self, _: &str) -> Result<SessionState, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn submit(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn answer(&self, _: &str, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn cancel(&self, _: &str) -> Result<CommandReceipt, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn diff(&self, _: &str) -> Result<DiffReport, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn checkpoints(&self, _: &str) -> Result<CheckpointList, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn commands(&self, _: &str) -> Result<CommandList, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn usage(&self, _: &str) -> Result<UsageSummary, ServiceError> {
+            Err(ServiceError::new("not-found", "unknown session"))
+        }
+        fn submit_stream(
+            &self,
+            _: &str,
+            _: &str,
+            emit: &mut dyn FnMut(StreamEvent),
+        ) -> Result<CommandReceipt, ServiceError> {
+            for event in &self.events {
+                emit(event.clone());
+            }
+            match &self.fail_after {
+                Some(error) => Err(ServiceError::new(error.code, error.message.clone())),
+                None => Ok(CommandReceipt {
+                    accepted: true,
+                    message: "queued".into(),
+                    high_water: Some(7),
+                }),
+            }
+        }
+    }
+
+    fn serve_streamer(streamer: Streamer) -> u16 {
+        let workbench = Workbench::new(streamer);
+        let (port, listener) = workbench.bind(0).expect("loopback binds");
+        std::thread::spawn(move || workbench.serve(listener));
+        port
+    }
+
+    fn stream_request(accept: Option<&str>) -> String {
+        let accept = accept
+            .map(|value| format!("Accept: {value}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "POST /api/v1/prompt HTTP/1.1\r\nHost: localhost\r\n{accept}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 20\r\n\r\nsession=chat&text=go"
+        )
+    }
+
+    /// A turn asked for as a stream answers SSE frames: the header goes
+    /// out with the first event, carries no Content-Length (the body ends
+    /// when the connection closes), and terminates with the journal's
+    /// durable mark so the client knows what it can keep.
+    #[test]
+    fn a_prompt_asked_for_as_a_stream_answers_frames() {
+        let port = serve_fake();
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        assert!(
+            raw.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"),
+            "stream responses name their type: {raw:?}"
+        );
+        assert!(
+            !raw.contains("Content-Length"),
+            "a stream cannot promise a length it does not have yet: {raw:?}"
+        );
+        assert!(
+            raw.contains("event: text\ndata: {\"role\":\"assistant\",\"text\":\"echo: \"}"),
+            "{raw:?}"
+        );
+        assert!(
+            raw.contains("event: text\ndata: {\"role\":\"assistant\",\"text\":\"go\"}"),
+            "{raw:?}"
+        );
+        assert!(
+            raw.contains("event: done\ndata: {\"high_water\":2,\"lines\":"),
+            "the stream ends with what is durable: {raw:?}"
+        );
+    }
+
+    /// Content negotiation is fail-closed by default: the same POST
+    /// without `text/event-stream` still gets the byte-for-byte receipt, so
+    /// the existing client contract is untouched.
+    #[test]
+    fn a_prompt_without_the_stream_accept_still_gets_its_receipt() {
+        let port = serve_fake();
+        let raw = round_trip(port, &stream_request(None));
+        assert!(
+            raw.starts_with("HTTP/1.1 202 Accepted"),
+            "the default is still the receipt: {raw:?}"
+        );
+        assert!(!raw.contains("text/event-stream"), "{raw:?}");
+        let raw = round_trip(port, &stream_request(Some("application/json")));
+        assert!(raw.starts_with("HTTP/1.1 202 Accepted"), "{raw:?}");
+    }
+
+    /// A refusal that arrives before any frame keeps its status code: the
+    /// status line is written lazily with the first event, so a service
+    /// that never emitted anything (unknown session, busy session) is
+    /// still an ordinary JSON error the client can branch on.
+    #[test]
+    fn a_refusal_before_the_first_frame_keeps_its_status_code() {
+        let workbench = Workbench::new(Busy);
+        let (port, listener) = workbench.bind(0).expect("loopback binds");
+        std::thread::spawn(move || workbench.serve(listener));
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        assert!(
+            raw.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "busy keeps its status: {raw:?}"
+        );
+        assert!(
+            raw.contains("\"error\":\"session-busy\""),
+            "the body is the shared error shape: {raw:?}"
+        );
+        assert!(
+            !raw.contains("text/event-stream"),
+            "a refusal never opens a stream: {raw:?}"
+        );
+    }
+
+    /// A failure after the stream is open cannot revise the status line,
+    /// so it is a frame — and it is the last one, so a client reading
+    /// frames in order sees the turn end in failure rather than in
+    /// silence.
+    #[test]
+    fn a_failure_after_the_stream_opens_is_a_failed_frame() {
+        let mut streamer = Streamer::from(vec![StreamEvent::Text {
+            role: "assistant",
+            delta: "half a th".to_string(),
+        }]);
+        streamer.fail_after = Some(ServiceError::new("turn-failed", "provider gave up"));
+        let port = serve_streamer(streamer);
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "{raw:?}");
+        assert!(raw.contains("event: text"), "{raw:?}");
+        assert!(
+            raw.contains(
+                "event: failed\ndata: {\"code\":\"turn-failed\",\"message\":\"provider gave up\"}"
+            ),
+            "the failure names itself: {raw:?}"
+        );
+        assert!(
+            !raw.contains("event: done"),
+            "a failed turn never claims to be done: {raw:?}"
+        );
+    }
+
+    /// The bounds, proved red: a service that emits one enormous reply
+    /// gets its `data:` lines split instead of one unbounded line, and a
+    /// service that never stops emitting is cut at the total cap with the
+    /// terminal frame saying so. Without these the browser's parser is the
+    /// only thing bounding a response.
+    #[test]
+    fn a_stream_is_bounded_by_its_frame_and_total_caps() {
+        let huge = "x".repeat(MAX_STREAM_FRAME_BYTES * 3);
+        let port = serve_streamer(Streamer::from(vec![StreamEvent::Text {
+            role: "assistant",
+            delta: huge.clone(),
+        }]));
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        let mut lines = 0;
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                lines += 1;
+                assert!(
+                    data.len() <= MAX_STREAM_FRAME_BYTES,
+                    "one data line is bounded: {} bytes",
+                    data.len()
+                );
+            }
+        }
+        assert!(
+            lines >= 3,
+            "the oversized reply is split, not dropped: {lines}"
+        );
+
+        // A turn that never ends: the response stops at the cap and the
+        // terminal frame says the stream was cut.
+        let filler = "y".repeat(MAX_STREAM_FRAME_BYTES - 128);
+        let events: Vec<StreamEvent> = (0..64)
+            .map(|_| StreamEvent::Line {
+                role: "system",
+                text: filler.clone(),
+            })
+            .collect();
+        let port = serve_streamer(Streamer::from(events));
+        let raw = round_trip(port, &stream_request(Some("text/event-stream")));
+        assert!(
+            raw.len() <= MAX_STREAM_BYTES + MAX_STREAM_FRAME_BYTES,
+            "the response stops at the cap: {} bytes",
+            raw.len()
+        );
+        assert!(
+            raw.contains("\"truncated\":true"),
+            "a cut stream says so instead of ending quietly: {}",
+            &raw[raw.len().saturating_sub(200)..]
+        );
     }
 
     fn round_trip(port: u16, raw: &str) -> String {
@@ -1400,6 +2021,7 @@ mod tests {
         let request = Request {
             method: "POST".into(),
             path: "/api/v1/prompt".into(),
+            accept: None,
             body: "session=chat&text=inspect".into(),
         };
         let response = route(&request, &fake);

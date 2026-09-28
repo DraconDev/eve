@@ -1547,6 +1547,93 @@ fn model_call_detail(args: &[u8]) -> String {
     format!("{}…", utf8_prefix(&detail, PERMISSION_DETAIL_MAX))
 }
 
+/// How far a streamed turn has been delivered to the client.
+///
+/// The view mutates one assistant line in place as fragments arrive, so a
+/// line is delivered twice over: as deltas while it is being written, then
+/// whole once a later line exists. The client keeps the accumulated line and
+/// never re-reads it, so the cursor has to remember which line is open and
+/// how much of it has been sent.
+#[derive(Debug, Clone, Copy)]
+struct StreamCursor {
+    /// Lines the client holds whole.
+    closed: usize,
+    /// The line currently being accumulated by deltas, if any.
+    open: Option<usize>,
+    /// Bytes of the open line already sent.
+    sent: usize,
+}
+
+impl StreamCursor {
+    /// Starts at the view's current tail: a turn streams the lines it
+    /// produces, not the transcript that was already on screen.
+    fn at(closed: usize) -> Self {
+        Self {
+            closed,
+            open: None,
+            sent: 0,
+        }
+    }
+
+    fn flush(&mut self, view: &ChatView, emit: &mut dyn FnMut(eve_web::StreamEvent)) {
+        let lines = view.lines();
+        // The open line is complete as soon as a later line exists; the
+        // client already holds its text, so nothing is emitted for it.
+        if let Some(index) = self.open {
+            if index + 1 < lines.len() {
+                self.closed = index + 1;
+                self.open = None;
+                self.sent = 0;
+            }
+        }
+        while self.closed + 1 < lines.len() {
+            let line = &lines[self.closed];
+            emit(eve_web::StreamEvent::Line {
+                role: stream_role(line.role),
+                text: line.text.clone(),
+            });
+            self.closed += 1;
+        }
+        let Some(line) = lines.get(self.closed) else {
+            return;
+        };
+        if self.open != Some(self.closed) {
+            // An empty line frame starts the line the deltas append to, so
+            // one client rule covers every event.
+            emit(eve_web::StreamEvent::Line {
+                role: stream_role(line.role),
+                text: String::new(),
+            });
+            self.open = Some(self.closed);
+            self.sent = 0;
+        }
+        if line.text.len() < self.sent {
+            // A provider retry cleared the line and repaints it; the client
+            // must drop what it buffered or both copies show.
+            emit(eve_web::StreamEvent::Reset {
+                role: stream_role(line.role),
+            });
+            self.sent = 0;
+        }
+        if line.text.len() > self.sent {
+            let delta = line.text[self.sent..].to_string();
+            self.sent = line.text.len();
+            emit(eve_web::StreamEvent::Text {
+                role: stream_role(line.role),
+                delta,
+            });
+        }
+    }
+}
+
+fn stream_role(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::System => "system",
+    }
+}
+
 impl ChatSession {
     pub(crate) fn high_water(&self) -> Option<u64> {
         self.agent_loop.high_water().map(|sequence| sequence.get())
@@ -1618,6 +1705,49 @@ impl ChatSession {
         } else {
             self.submit(text, &mut draw);
         }
+        if let Some(banner) = self.view.banner() {
+            let detail = match banner {
+                Banner::Error(text) => text.clone(),
+                Banner::Cancelled(text) => text.clone(),
+            };
+            return Err(detail);
+        }
+        Ok(())
+    }
+
+    /// The web turn, reported as it happens.
+    ///
+    /// Same refusals and same routing as [`ChatSession::submit_web`] — the
+    /// streaming surface is the same write, watched. The draw callback the
+    /// turn already takes is the seam: it fires per provider fragment, so
+    /// the view's new text is available while the turn is still running, and
+    /// the final flush covers every path that mutates the view without
+    /// drawing (the echo provider, slash commands, the commit-time tool
+    /// strip).
+    ///
+    /// The stream carries the view's projection, not a second journal read:
+    /// the journal stays authoritative and the receipt's high-water mark is
+    /// what says what is durable.
+    pub(crate) fn submit_web_stream(
+        &mut self,
+        text: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent),
+    ) -> Result<(), String> {
+        self.view.clear_banner();
+        if self.pending_tool.is_some() {
+            let reason =
+                "an approval is pending; answer it before submitting another line".to_string();
+            self.view.show_error(&reason);
+            return Err(reason);
+        }
+        let mut cursor = StreamCursor::at(self.view.lines().len());
+        if text.starts_with('/') {
+            self.run_slash(text);
+        } else {
+            let mut draw = |view: &ChatView| cursor.flush(view, emit);
+            self.submit(text, &mut draw);
+        }
+        cursor.flush(&self.view, emit);
         if let Some(banner) = self.view.banner() {
             let detail = match banner {
                 Banner::Error(text) => text.clone(),

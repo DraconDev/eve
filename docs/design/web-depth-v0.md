@@ -15,12 +15,21 @@ existing session seams.
 - PTY/command attachment: a new ambient-authority surface that
   needs its own threat design. Deferred with rationale, not
   forgotten.
-- Real-time push: polling stays the update model; the journal
-  and watermarks stay authoritative. "Streaming" in this feature's
-  name is the provider turn streaming tokens into the view between
-  polls: every HTTP response is one complete `Content-Length` body
-  with `Connection: close`. There is no SSE, no chunked framing, and
-  no attach endpoint, so there is no framing surface to audit here.
+- Real-time push: **amended 2026-09-28.** A turn may now be
+  delivered as it happens, and nothing else changed. A client that
+  asks for `text/event-stream` on `POST /api/v1/prompt` gets the
+  turn streamed on that same connection; every other client — and
+  every other route — still gets one complete `Content-Length`
+  body with `Connection: close`, so polling stays the update model
+  everywhere else and the journal and watermarks stay
+  authoritative. What is *not* added: a separate event-stream
+  route, a GET channel, chunked framing, or a websocket. The
+  transport stays single-threaded and the workbench stays the only
+  owner of its journal, which is why the stream rides the write
+  that causes the turn instead of opening a second connection the
+  busy policy would refuse. `docs/design/web-depth-v0.md` was
+  drafted before any of this; the amendment is the contract, and
+  every clause below is asserted by a test.
 - Hot session add/remove: the served set is fixed at bind;
   restart rescans. No in-flight root juggling.
 - Auth/multi-user: loopback-only, single operator, unchanged.
@@ -71,6 +80,44 @@ existing session seams.
    because blocking would only ever wait for the turn it was
    meant to stop; a busy answer says honestly that nothing was
    cancelled.
+2c. **A turn may stream, on the connection that causes it.**
+   `POST /api/v1/prompt` with `Accept: text/event-stream` answers
+   `200 text/event-stream` and reports the turn as it happens;
+   without that header it answers today's `202 application/json`
+   receipt, byte for byte. The stream carries the session view's
+   own projection, not a second journal read: the journal stays
+   authoritative, and the terminal frame's `high_water` is what
+   says what is durable. The response header is written with the
+   *first* event, so a refusal that arrives before any event
+   (unknown session, busy session, a pending approval) still gets
+   its ordinary status code and JSON body.
+
+   Framing is SSE on one connection: `event:` + `data:` per frame,
+   blank line between frames, no `Content-Length` — the body ends
+   when the connection closes. Four event names and nothing else:
+   `line` (a whole line, or empty to start the line the deltas
+   append to), `text` (the new text of the open line),
+   `reset` (a provider retry cleared the line and is repainting
+   it), `failed` (the turn failed after the response was open),
+   `done` (the turn settled: `high_water`, `lines`, `truncated`).
+
+   Bounds, all enforced by the transport and not by the client:
+   one `data:` line is at most 64 KiB and a longer payload is
+   split across frames at a character boundary, never dropped; one
+   response writes at most 2 MiB, past which the stream stops and
+   the terminal frame says `"truncated":true`; each write carries
+   the 5s connection deadline, and the response itself is open for
+   at most 300s. The stream is best-effort: a client that stops
+   reading loses frames, not the turn — the turn still commits, and
+   a stream that ends without its terminal frame is how the client
+   learns it missed something. Nothing keeps the connection warm
+   while a provider is silent; a client that needs liveness polls
+   `/api/v1/session`.
+
+   While a turn streams on its connection, the serial transport
+   serves no other connection, so the page cannot answer an
+   approval or cancel until the turn ends. That is the next
+   contract change, not a property this one claims.
 3. **Read views.** Four new `SessionService` methods with one
    route each, all `GET`, all `?session=` addressed, all bounded
    JSON, all explicit errors on unknown sessions:
@@ -138,6 +185,30 @@ Unknown session on any route: `404
 {"error":"not-found","message":"unknown session"}` through the
 shared `ServiceError` mapping, exactly like the existing routes.
 
+A turn, streamed (`Accept: text/event-stream`):
+
+```
+HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Cache-Control: no-store
+Connection: close
+
+event: line
+data: {"role":"user","text":"inspect the gate"}
+
+event: line
+data: {"role":"assistant","text":""}
+
+event: text
+data: {"role":"assistant","delta":"the outer deadline "}
+
+event: text
+data: {"role":"assistant","delta":"exceeds the step sum"}
+
+event: done
+data: {"high_water":42,"lines":18432,"truncated":false}
+```
+
 A route that needs a session another owner is running: `503
 Service Unavailable {"error":"session-busy","message":"session
 chat is running a turn"}`.
@@ -165,6 +236,20 @@ chat is running a turn"}`.
   refused (socket-level, same harness as the other routes).
 - Index page fetches the session list (string-contains the new
   fetch paths).
+- Streamed turn (contract 2c): a prompt asked for as a stream
+  answers SSE frames with no `Content-Length` and a terminal
+  frame carrying the durable mark; the same prompt without the
+  header still gets the `202` receipt; a refusal before the first
+  event keeps its status code (a busy service answers `503`, never
+  a stream); a failure after the stream opens is a `failed` frame
+  and never a `done`; the bounds bite — an oversized payload is
+  split into bounded `data:` lines, and a turn that never ends is
+  cut at the total cap with `"truncated":true` (socket-level,
+  red-green on both bounds). The adapter test drives a real turn
+  through a real provider and rebuilds the client's line list from
+  the frames, so the frames are shown to carry the turn's own
+  lines exactly once, and the page test pins the negotiation, the
+  reader, and every event name.
 - Busy policy: while a turn owns a session, every read route and
   cancel answer `session-busy` inside a budget instead of
   waiting, the same routes serve again once the turn ends, an
