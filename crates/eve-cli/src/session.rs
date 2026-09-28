@@ -5557,6 +5557,27 @@ mod tests {
         code
     }
 
+    /// Every pid-bearing temp prefix this crate creates, in tests and in
+    /// the `eval`/restore production paths. A single sweep reclaims the
+    /// residue of all of them, because a dead creator identifies its own
+    /// leftovers no matter which path made them.
+    const SCRATCH_PREFIXES: &[&str] = &[
+        "eve56-sess-",
+        "eve53-journal-",
+        "eve53-truncate-",
+        "eve-eval-",
+        "eve-restore-park-",
+        "eve-sandbox-start-",
+        "eve-web-restore-",
+        "eve-plugin-test-",
+    ];
+
+    fn sweep_stale_scratch() {
+        for prefix in SCRATCH_PREFIXES {
+            eve_test_support::scratch::sweep_dead_siblings_once(prefix);
+        }
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,
@@ -5566,7 +5587,7 @@ mod tests {
     /// what makes that sweep safe: it can only ever reclaim a directory
     /// whose owning process is gone.
     fn scratch() -> eve_test_support::scratch::Scratch {
-        eve_test_support::scratch::sweep_dead_siblings_once("eve56-sess-");
+        sweep_stale_scratch();
         eve_test_support::scratch::scratch("eve56-sess")
     }
 
