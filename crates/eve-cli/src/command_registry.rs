@@ -96,6 +96,7 @@ pub enum CommandId {
     Status,
     Goal,
     Eval,
+    Goals,
 }
 
 impl CommandId {
@@ -132,6 +133,7 @@ impl CommandId {
             Self::Status => "status",
             Self::Goal => "goal",
             Self::Eval => "eval",
+            Self::Goals => "goals",
         }
     }
 }
@@ -755,6 +757,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "replay recorded eval fixtures",
             "eve eval run <fixtures-dir>",
         ),
+        spec(
+            CommandId::Goals,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a corrupt goal ledger is what makes the
+            // session unopenable, so the repair cannot live inside the
+            // session it has to restore.
+            CommandSurface::Argv,
+            "repair an unopenable goal ledger",
+            "eve goals quarantine [session-root]",
+        ),
     ]
 }
 
@@ -810,6 +823,10 @@ fn spec(
             false,
         ),
         CommandId::Eval => ("run <fixtures-dir>", CommandTrust::Builtin, false),
+        // Builtin, and not destructive: the repair renames the ledger aside
+        // and keeps every byte, so it destroys nothing and needs no approval
+        // seam — the operator asked for it by name.
+        CommandId::Goals => ("quarantine [session-root]", CommandTrust::Builtin, false),
     };
     CommandSpec {
         id,

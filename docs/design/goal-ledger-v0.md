@@ -115,6 +115,49 @@ restore loudly; the session itself still opens. A snapshot
 subdirectory this build does not recognize is refused with a notice
 rather than restored blind.
 
+## Repair: one command, fail-closed open
+
+A `goals/` journal that no longer opens is a **fail-closed**
+condition, not a degraded one. `ChatSession::open` refuses the whole
+session with `goal ledger open failed: …`: a ledger that opened
+without replaying its records would report no active goal and then
+journal every later `/goal` record as if nothing had come before,
+so a corrupt ledger would stop governing the goal *and* keep
+answering. Silence about an unprovable goal is the failure mode this
+contract refuses.
+
+The cure is one supported command, and it is deliberately not a
+session command — a session that cannot open is exactly the case
+that needs it:
+
+```
+eve goals quarantine [session-root]
+```
+
+It renames `<root>/goals` aside to
+`<root>/goals.quarantined-<nanos>-<pid>` and prints the new path.
+The next open succeeds with **no active goal**; the bytes stay in the
+session root (still quota-accounted, never deleted) so the operator
+can read them or rename the directory back once the journal is
+understood. Nothing is repaired automatically, no record is
+recovered, and the command never touches the turn journal: a corrupt
+*turn* journal has no such path and still refuses the open.
+
+The repair holds both the turn journal's and the goal journal's
+kernel locks across the rename and refuses while either is held —
+renaming under a live `eve` would leave its writer holding a path
+that no longer exists. It refuses a root with no ledger ("no goal
+ledger at …") and exits non-zero, so a script cannot read a no-op as
+a fix. Two repairs never collide: the name carries a nanosecond
+timestamp and the pid, and a name already taken gets a counter.
+
+Because the quarantined directory is ordinary session state for
+the quota walk, its bytes stay accounted against the session budget
+until the operator removes them. It is **not** part of any journal,
+so no checkpoint captures it and no restore brings it back: the
+repair moved it out of the ledger's life, and only the operator's
+own rename can put it back.
+
 ## Approval surface
 
 The crate exposes registry metadata for host approval catalogs:

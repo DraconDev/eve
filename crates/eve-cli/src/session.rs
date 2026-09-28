@@ -1002,6 +1002,77 @@ fn open_goal_ledger(root: &Path) -> Result<eve_goals::GoalLedger, String> {
     .map_err(|error| format!("goal ledger open failed: {error}"))
 }
 
+/// Where a quarantined ledger is moved to. Unique per call and per
+/// process, so a repair never overwrites an earlier one and an operator
+/// can keep both: the bytes stay inside the session root, where the
+/// quota walk still accounts them.
+fn quarantined_ledger_path(root: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let base = format!("goals.quarantined-{nanos}-{}", std::process::id());
+    let mut name = base.clone();
+    for attempt in 1.. {
+        if !root.join(&name).exists() {
+            return root.join(name);
+        }
+        name = format!("{base}-{attempt}");
+    }
+    root.join(name)
+}
+
+/// The one supported repair for a goal ledger that no longer opens,
+/// behind `eve goals quarantine`.
+///
+/// A corrupt `goals/` journal is fail-closed: [`ChatSession::open`]
+/// refuses the whole session rather than opening a ledger that silently
+/// dropped its records, because a goal the journal cannot prove is a
+/// goal nothing is governing. The cure is to move the directory aside —
+/// never to delete it, and never to make the open permissive — so the
+/// next open starts with no active goal and the operator keeps the bytes
+/// to inspect, or to rename back once the journal is understood.
+///
+/// Both journal locks are held for the rename and released with it, so a
+/// live `eve` cannot be holding either: renaming a directory under a
+/// running session would leave its writer holding a path that no longer
+/// exists. The `<root>/goals.lock` sidecar stays where it is — a lock is
+/// live state, not journal state, and the next open re-locks it.
+pub(crate) fn quarantine_goal_ledger(root: &Path) -> Result<PathBuf, String> {
+    use eve_core::lock::{LockError, SessionLock};
+    let goals = root.join("goals");
+    if !goals.is_dir() {
+        return Err(format!("no goal ledger at {}", goals.display()));
+    }
+    let mut held = Vec::new();
+    for journal in [root.join("segments"), goals.clone()] {
+        match SessionLock::acquire(eve_core::writer::LockedSessionWriter::lock_path(&journal)) {
+            Ok(lock) => held.push(lock),
+            Err(LockError::Held(owner)) => {
+                return Err(format!(
+                    "{} is locked{}; stop the session holding it before quarantining the ledger",
+                    journal.display(),
+                    owner
+                        .map(|owner| format!(" by pid {}", owner.pid))
+                        .unwrap_or_default()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot check the {} lock: {error}",
+                    journal.display()
+                ))
+            }
+        }
+    }
+    let target = quarantined_ledger_path(root);
+    let moved = std::fs::rename(&goals, &target);
+    drop(held);
+    moved
+        .map(|()| target)
+        .map_err(|error| format!("cannot quarantine {}: {error}", goals.display()))
+}
+
 /// Why `/goal` refuses while the ledger is detached from the live root.
 const GOALS_DETACHED: &str =
     "goal ledger is not attached to the live session root; reopen the session to reattach it";
@@ -3750,6 +3821,7 @@ impl ChatSession {
             | CommandId::Run
             | CommandId::List
             | CommandId::Eval
+            | CommandId::Goals
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -8255,6 +8327,106 @@ mod tests {
                 .any(|line| line.contains("opened")),
             "the ledger is attached to the live root: {:?}",
             system_lines(&session)
+        );
+    }
+
+    /// A corrupt goal ledger is fail-closed: the session refuses to open,
+    /// and the one supported cure is the argv repair that moves the
+    /// directory aside. The quarantined bytes are kept, the next open works,
+    /// and the goal is gone because the journal that held it is no longer
+    /// the session's.
+    #[test]
+    fn a_corrupt_goal_ledger_opens_after_its_supported_repair() {
+        let dir = scratch();
+        {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "/goal open corrupt me");
+            type_line(&mut first, "/goal report 40 :: half :: rest");
+        }
+        let corrupt = dir.join("goals/seg-000009.evej");
+        std::fs::write(&corrupt, b"not a journal frame").expect("corrupt goal fixture");
+        let refused = match ChatSession::open(&dir, None) {
+            Ok(_) => panic!("a corrupt goal ledger must fail the open"),
+            Err(error) => error,
+        };
+        assert!(
+            refused.contains("goal ledger open failed"),
+            "the refusal names the ledger: {refused}"
+        );
+
+        let quarantined = quarantine_goal_ledger(&dir).expect("the repair moves it aside");
+        assert_eq!(
+            quarantined.parent(),
+            Some(dir.as_path()),
+            "stays in the root"
+        );
+        assert!(
+            quarantined
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("goals.quarantined-")),
+            "the repair names its own directory: {}",
+            quarantined.display()
+        );
+        assert!(
+            !dir.join("goals").exists(),
+            "the corrupt journal left the root"
+        );
+        assert!(
+            quarantined.join("seg-000009.evej").is_file(),
+            "the corrupt bytes are kept for inspection, not deleted"
+        );
+
+        let mut repaired = session(&dir, None);
+        type_line(&mut repaired, "/goal");
+        let lines = system_lines(&repaired);
+        assert!(
+            lines.iter().any(|line| line.contains("no active goal")),
+            "the repaired session starts with no goal: {lines:?}"
+        );
+        type_line(&mut repaired, "/goal open after the repair");
+        assert!(
+            system_lines(&repaired)
+                .iter()
+                .any(|line| line.contains("opened")),
+            "the repaired session can track a goal again"
+        );
+    }
+
+    /// The repair refuses while a session is live. Renaming the ledger
+    /// under a running session would leave its writer holding a path that
+    /// no longer exists, and a ledger that cannot open is a smaller problem
+    /// than one that writes into nothing.
+    #[test]
+    fn the_goal_repair_refuses_while_a_session_holds_the_root() {
+        let dir = scratch();
+        let live = session(&dir, None);
+        let error = quarantine_goal_ledger(&dir).expect_err("a live session refuses the repair");
+        assert!(
+            error.contains("locked"),
+            "the refusal names the lock: {error}"
+        );
+        assert!(
+            dir.join("goals").is_dir(),
+            "a refused repair changes nothing: {}",
+            error
+        );
+        drop(live);
+        assert!(
+            quarantine_goal_ledger(&dir).is_ok(),
+            "the repair works once the session is gone"
+        );
+    }
+
+    /// Nothing to repair is said plainly, and the exit is a failure so a
+    /// script does not read a no-op as a fix.
+    #[test]
+    fn the_goal_repair_refuses_a_root_with_no_ledger() {
+        let dir = scratch();
+        let error = quarantine_goal_ledger(&dir).expect_err("no ledger, nothing to repair");
+        assert!(
+            error.contains("no goal ledger at"),
+            "the refusal is plain: {error}"
         );
     }
 
