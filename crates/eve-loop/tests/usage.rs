@@ -77,6 +77,145 @@ fn billed(model: &str, prompt: u64, completion: u64, cost: Option<u64>) -> CallU
     }
 }
 
+/// Every usage frame currently durable, in order.
+fn usage_frames(set_dir: &std::path::Path) -> Vec<CallUsage> {
+    let mut found: Vec<CallUsage> = Vec::new();
+    eve_core::segments::replay_session_dir(set_dir, &session(), |item| {
+        let ReplayItem::Record(record) = item else {
+            return true;
+        };
+        if record.event().kind == EventKind::Usage {
+            let payload = String::from_utf8_lossy(&record.event().payload);
+            found.push(CallUsage::parse(&payload).expect("usage parses"));
+        }
+        true
+    })
+    .expect("replay works");
+    found
+}
+
+/// A kill between turns must not re-bill what was already billed.
+///
+/// The follow-up contract says "every round already committed its text
+/// turn and its `CallUsage` before the next round started, so an
+/// interrupted line keeps the tokens it spent and **never bills them
+/// twice**", and that a crashed-then-reopened line "replays without
+/// duplicating tool results or losing the usage it journaled".
+///
+/// The transcript half of that has a fixture
+/// (`kill_and_reopen_restores_transcript`); the billing half had none,
+/// so the claim rested on the live-run count alone. Reopening runs
+/// reconcile, and reconciliation is exactly where a second bill would be
+/// minted — a `CallUsage` frame re-emitted for a call that already
+/// committed one would inflate the ledger silently, and no live-run
+/// fixture can see it because nothing reopens mid-life.
+#[test]
+fn reopening_a_session_never_bills_a_committed_turn_twice() {
+    let dir = root("reopen-billing");
+    let set_dir = dir.join("segments");
+    // Two billed turns, committed, then the process "dies" (drop stands
+    // in for the kill, as the transcript fixture does).
+    {
+        let mut agent_loop = AgentLoop::open(
+            &set_dir,
+            session(),
+            branch(),
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: 1 << 26,
+            },
+            ToolCatalog::default(),
+            ApprovalPolicy::new(PolicyRule::Allow),
+            LoopConfig {
+                max_turns: 8,
+                max_turn_bytes: 1 << 20,
+                admission: AdmissionConfig {
+                    max_output_bytes: 1024,
+                },
+            },
+            NullExecutor,
+            QueuedProvider {
+                events: VecDeque::from([
+                    ProviderEvent::TextChunk(b"first".to_vec()),
+                    ProviderEvent::Usage(billed("gpt-4o-mini", 10, 5, Some(4))),
+                    ProviderEvent::TurnEnd,
+                    ProviderEvent::TextChunk(b"second".to_vec()),
+                    ProviderEvent::Usage(billed("gpt-4o-mini", 7, 3, Some(2))),
+                    ProviderEvent::TurnEnd,
+                    ProviderEvent::RunEnd,
+                ]),
+            },
+        )
+        .expect("loop opens");
+        agent_loop.run(1).expect("run completes");
+    }
+    // The frames committed before the kill.
+    let before = usage_frames(&set_dir);
+    assert_eq!(before.len(), 2, "one frame per billed turn: {before:?}");
+    let total_before: u64 = before.iter().map(|frame| frame.total_tokens).sum();
+
+    // Reopen: the same journal, with reconciliation running.
+    {
+        let mut reopened = AgentLoop::open(
+            &set_dir,
+            session(),
+            branch(),
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: 1 << 26,
+            },
+            ToolCatalog::default(),
+            ApprovalPolicy::new(PolicyRule::Allow),
+            LoopConfig {
+                max_turns: 8,
+                max_turn_bytes: 1 << 20,
+                admission: AdmissionConfig {
+                    max_output_bytes: 1024,
+                },
+            },
+            NullExecutor,
+            QueuedProvider {
+                // A reopened session that bills anything on its own is
+                // the bug: this provider has nothing to say, so any new
+                // frame is reconciliation minting a bill.
+                events: VecDeque::new(),
+            },
+        )
+        .expect("the session reopens");
+        // Reconciliation is driven by `open` itself; holding the reopened
+        // loop to the end of this block is the "process ran" part. Turn
+        // numbering must resume *after* the committed history: a reopen
+        // that restarted at 1 would re-run a billed turn under a
+        // colliding number, which is the same double bill from the
+        // other side.
+        assert_eq!(
+            reopened.next_turn(),
+            3,
+            "the reopened loop resumes after the two committed turns"
+        );
+    }
+
+    let after = usage_frames(&set_dir);
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "a reopen must not mint a second bill for a committed turn: {before:?} -> {after:?}"
+    );
+    assert_eq!(
+        after.iter().map(|frame| frame.total_tokens).sum::<u64>(),
+        total_before,
+        "and the billed total is unchanged, not merely the count"
+    );
+    assert_eq!(
+        after, before,
+        "byte-for-byte the same frames, in the same order"
+    );
+}
+
 /// Every `Usage` event journals exactly one usage frame with the
 /// billed facts, inside the turn's commit.
 #[test]

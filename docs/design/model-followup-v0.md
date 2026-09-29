@@ -54,7 +54,15 @@ driver over the existing adapter, journal, and approval seams.
    rather than resuming it. What is durable is billing: every round
    already committed its text turn and its `CallUsage` before the
    next round started, so an interrupted line keeps the tokens it
-   spent and never bills them twice. Retries within a round reuse
+   spent and never bills them twice. **Both halves are pinned across a
+   kill**, not just within a live run
+   (`reopening_a_session_never_bills_a_committed_turn_twice`): the
+   frames committed before the drop are still exactly those frames
+   after the reopen, in order and with an unchanged total, and turn
+   numbering resumes *after* the committed history rather than
+   restarting at 1. The transcript half of the same survival claim is
+   `kill_and_reopen_restores_transcript`; the live-run count is
+   `usage_events_journal_billed_facts`. Retries within a round reuse
    the existing `TurnEvent::Retry` repaint contract.
 6. **Approvals.** Follow-up rounds never bypass approval: plans
    assembled by round N+1 queue behind the same Ask seam, and a
@@ -90,12 +98,13 @@ through dispatch; names and ids are re-validated at render time
 - Refusal/denial results surface `success: false` with the reason.
 - Round bound: a mock that always emits tool calls stops after
   `MAX_FOLLOWUP_ROUNDS` with a visible error and journaled
-  partial history.
+  partial history (`followup_round_bound_ends_chain_loudly`).
 - Budget: history exceeding `context_budget` ends the chain loudly.
 - Shape guard: follow-up history to Anthropic/Gemini shapes errors
   before any byte is sent.
 - Journal replay: a crashed-then-reopened line replays without
-  duplicating tool results or losing the usage it journaled.
+  duplicating tool results or losing the usage it journaled
+  (`reopening_a_session_never_bills_a_committed_turn_twice`).
 
 ## Rollout
 
