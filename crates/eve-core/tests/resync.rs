@@ -333,6 +333,104 @@ fn lagged_batch_does_not_consume_post_gap_events() {
     assert_eq!(reducer.applied, vec![1]);
 }
 
+/// A closed ring is not a gap, and a closed ring does not cancel one.
+///
+/// The contract says a `Closed` marker "ends joining; it is not a gap",
+/// while every `Lagged` marker "triggers a fresh cycle". Nothing
+/// asserted the `closed` flag at all, so both failure directions were
+/// open: a consumer that treated `Closed` as a gap would re-cycle
+/// forever against a ring that will never produce another fact, and one
+/// that let `Closed` override an earlier `Lagged` would declare a clean
+/// join over a ring that had already dropped facts — the exact silent
+/// loss this cursor exists to prevent.
+#[test]
+fn a_closed_ring_is_not_a_gap_and_does_not_cancel_one() {
+    // A closed ring on its own: joining ends, and nothing re-cycles.
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let first = decode_envelope(&message(1)).unwrap();
+    let report = cursor
+        .join_live(
+            &mut reducer,
+            &[SpineEvent::Event(first), SpineEvent::Closed],
+        )
+        .unwrap();
+    assert_eq!(
+        report.applied, 1,
+        "the event before the close still applied"
+    );
+    assert!(report.closed, "the close is reported as a close");
+    assert!(
+        !report.gap,
+        "a closed ring is not a gap: a consumer keyed on gap must not re-cycle forever against a ring that will never produce another fact"
+    );
+
+    // The dangerous order: the ring overflowed, then closed. The gap
+    // stands, because the dropped range still has to be replayed.
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let first = decode_envelope(&message(1)).unwrap();
+    let after = decode_envelope(&message(9)).unwrap();
+    let report = cursor
+        .join_live(
+            &mut reducer,
+            &[
+                SpineEvent::Event(first),
+                SpineEvent::Lagged {
+                    dropped: 1,
+                    first_dropped: 2,
+                    last_dropped: 2,
+                },
+                SpineEvent::Closed,
+                SpineEvent::Event(after),
+            ],
+        )
+        .unwrap();
+    assert!(report.closed, "the close is still reported");
+    assert!(
+        report.gap,
+        "and the gap survives it: a later close must not report a clean join over dropped facts"
+    );
+    assert_eq!(
+        report.applied, 1,
+        "nothing after the gap marker applies, close or not"
+    );
+    assert_eq!(
+        cursor.consumed().map(|sequence| sequence.get()),
+        Some(1),
+        "the resume point stopped at the last safely applied fact"
+    );
+    assert_eq!(reducer.applied, vec![1], "the reducer saw no post-gap fact");
+
+    // And the two markers stay distinguishable in isolation, so a
+    // consumer can branch on them rather than guessing.
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let only_close = cursor
+        .join_live(&mut reducer, &[SpineEvent::Closed])
+        .unwrap();
+    assert!(
+        only_close.closed && !only_close.gap,
+        "Closed alone: closed, never a gap"
+    );
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let only_lag = cursor
+        .join_live(
+            &mut reducer,
+            &[SpineEvent::Lagged {
+                dropped: 1,
+                first_dropped: 2,
+                last_dropped: 2,
+            }],
+        )
+        .unwrap();
+    assert!(
+        only_lag.gap && !only_lag.closed,
+        "Lagged alone: a gap, never a close"
+    );
+}
+
 #[test]
 fn repeated_gaps_converge() {
     let dir = root("gaps");
