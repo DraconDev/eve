@@ -136,16 +136,53 @@ worker is still working.
 
 ## Where the proof lives
 
+Every claim below names the fixture that carries it.
+
 - `crates/eve-fanout/tests/fanout.rs` — one session runs a fan-out of real
-  worker processes and every worker is journaled; a worker killed mid-call
-  settles failed; a worker past the call deadline is killed and settled; a
-  worker that never starts is settled; a raised stop signal settles every
-  worker it started; a finished fan-out leaves no worker process behind.
+  worker processes and every worker is journaled
+  (`one_session_runs_a_fan_out_and_journals_every_worker`); a worker killed
+  mid-call settles failed rather than left open
+  (`a_killed_worker_is_settled_failed_rather_than_left_open`); a worker
+  past the call deadline is killed and settled
+  (`a_worker_that_never_answers_is_killed_at_the_deadline_and_settled`); a
+  worker that never starts is still settled
+  (`a_program_that_cannot_start_settles_every_worker_it_was_promised`); a
+  raised stop signal settles every worker it started
+  (`a_raised_stop_signal_settles_every_worker_it_started`); a finished
+  fan-out leaves no worker process behind
+  (`a_completed_fan_out_leaves_no_worker_process_behind`).
+- The same file also carries the durability claims made above: a second
+  fan-out never reuses a worker identity
+  (`a_second_fan_out_in_the_same_root_never_reuses_a_worker_identity`), a
+  spawn with no terminal reads as running rather than as work in progress
+  (`a_worker_spawned_without_a_terminal_reads_as_running`), a reader is
+  answered while the journal is still being written
+  (`a_reader_reads_a_journal_a_fan_out_is_still_writing`), a root that
+  never ran a fan-out projects as empty and creates nothing
+  (`a_root_that_never_ran_a_fan_out_projects_as_empty_and_creates_nothing`),
+  a relative worker program is refused before any child exists
+  (`a_relative_worker_program_is_refused_before_any_child_exists`), and an
+  answer over the cap kills the worker rather than being truncated
+  (`a_worker_that_answers_too_much_is_killed_and_its_answer_is_not_truncated`).
 - `crates/eve-cli/tests/fanout.rs` — the shipped `eve fanout`, `eve exec`
   `/fanout`, and `eve worker` binaries, end to end, with the local echo
-  provider: two real workers complete inside a real session, a brief that
-  is a session command is refused, and a malformed brief is refused.
-- `crates/eve-cli/src/session.rs` — `/fanout` from a live session: a line
-  per worker, a total, and a refused request that starts nothing.
+  provider: two real workers complete inside a real session
+  (`one_session_runs_a_fan_out_and_every_worker_is_journaled`,
+  `a_session_runs_a_fan_out_with_real_workers_and_journals_each_one`); a
+  brief that is a session command is refused
+  (`a_worker_refuses_a_brief_that_is_a_session_command`); a malformed
+  brief is refused and a bounded one answered
+  (`a_worker_answers_one_bounded_brief_and_refuses_a_malformed_one`); a
+  worker refuses a session root that is not named for its identity
+  (`a_worker_refuses_a_root_that_is_not_named_for_its_identity`); a worker
+  that cannot start is settled failed, not left open
+  (`a_worker_that_cannot_start_is_settled_failed_not_left_open`); and a
+  worker missing an argument refuses to start at all
+  (`a_worker_needs_both_arguments`).
+- `crates/eve-cli/src/session.rs` — `/fanout` from a live session: a
+  terminal for every worker
+  (`a_session_fan_out_journals_a_terminal_for_every_worker`), and a
+  refused request that starts nothing
+  (`a_session_fan_out_refuses_a_bad_request_before_any_worker`).
 - `crates/eve-web/src/lib.rs` — the `workers` route contract and the page
   renderer, executed against the served page.
