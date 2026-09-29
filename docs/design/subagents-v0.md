@@ -75,18 +75,49 @@ can show that review is incomplete.
 All lifecycle facts are `EventKind::Custom` envelopes with plugin
 `eve-subagents` and schema `eve/subagent-handoff-v0`. The body is a versioned,
 space-delimited field record; identifiers and byte fields are hex encoded so
-spaces, newlines, NUL bytes, and delimiter characters cannot alter parsing.
-Records are committed individually and replayed in sequence order. Unknown or
-malformed records from this plugin fail review rather than being silently
-skipped. `read_records(dir, session)` is the same decode over
+spaces, newlines, NUL bytes, and delimiter characters cannot alter parsing
+(`wire_records_round_trip_without_free_text_delimiter_risk`). Records are
+committed individually and replayed in sequence order. Unknown or malformed
+records from this plugin fail review rather than being silently skipped
+(`a_malformed_handoff_record_fails_the_replay_instead_of_being_skipped`) —
+another plugin's facts in the same journal are still ignored, because only
+ours are ours to read. `read_records(dir, session)` is the same decode over
 `eve_core::segments::replay_session_dir`: it is the lock-free read a host
 uses to project a journal (the workbench's worker view) without taking the
 writer's session lock, so a reader is never told "busy" by the one journal
 it exists to report on.
 
 The crate also exposes registry metadata for host approval catalogs:
-`subagent/spawn` and `subagent/review`. These descriptors do not create a
+`subagent/spawn` and `subagent/review`
+(`manifest_exposes_both_host_operations`). These descriptors do not create a
 runner; execution remains parent-owned and therefore testable with a fresh
 runtime/reviewer implementation. A shipped fan-out parent does not stage
 that manifest, so neither descriptor is model-callable in a session that
-has not staged it.
+has not staged it
+(`the_descriptors_are_refused_until_a_host_stages_the_manifest`).
+
+## Where the proof lives
+
+Every clause above is carried by a fixture in
+`crates/eve-subagents/src/lib.rs`:
+
+- begin/settle/abandon: a begun child is finished exactly once, and a
+  failure terminal lands in both journals
+  (`abandoning_a_begun_child_settles_it_failed_in_both_journals`);
+  settling twice is idempotent and a double terminal is refused
+  (`abandon_unknown_is_idempotent_but_refuses_terminal`).
+- contract step 1: a child identity that collides with its parent, and
+  input over the budget, are refused before any journal is touched
+  (`request_rejects_parent_identity_and_oversized_input_before_journal`).
+- contract steps 2-6: the spawn fact and both terminals are journaled on
+  the two sides (`spawn_bounds_stream_and_journals_both_sides`).
+- contract step 5: the coordinator counts the stream itself, and no
+  attempt completes with a counter left over
+  (`every_child_counter_is_enforced_before_completion`); crossing a bound
+  records a failure in both journals
+  (`output_bound_fails_closed_and_records_failure`).
+- fresh review: the reviewer sees the child identity, task, bounded
+  output, and summary — no parent journal, transcript, or coordinator
+  handle (`review_is_fresh_and_journaled`); a review over its bound is
+  journaled as a failed review, not a truncated one
+  (`review_bound_records_a_failed_review`).

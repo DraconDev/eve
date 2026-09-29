@@ -1610,6 +1610,83 @@ mod tests {
         assert_eq!(decode_record(&encoded), Some(record));
     }
 
+    /// A handoff fact this plugin wrote that cannot be read is
+    /// corruption, not a fact to skip: a reader told "everything fine"
+    /// about a journal that dropped a terminal is the one answer the
+    /// workbench's worker view must never give. The other plugin's
+    /// custom facts in the same journal are still ignored -- only ours
+    /// are ours to read.
+    #[test]
+    fn a_malformed_handoff_record_fails_the_replay_instead_of_being_skipped() {
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        use eve_core::writer::WriteMode;
+
+        let root = temp("malformed");
+        let parent_dir = root.join("parent");
+        {
+            let mut coordinator = coordinator(&root);
+            let mut spawner = Spawner {
+                seen: None,
+                events: VecDeque::from([Ok(ChildEvent::Complete {
+                    summary: b"summary".to_vec(),
+                })]),
+            };
+            coordinator
+                .spawn(&root.join("child"), request(), &mut spawner)
+                .expect("the handoff settles");
+        }
+        // The reader is honest about a journal it can read in full.
+        let whole = read_records(&parent_dir, &id("parent-1")).expect("the handoff journal reads");
+        assert!(!whole.is_empty(), "the settled handoff is there to lose");
+
+        // One more fact, attributed to this plugin, carrying a body the
+        // decoder cannot read.
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            &parent_dir,
+            id("parent-1"),
+            WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            eve_core::quota::QuotaConfig {
+                budget_bytes: u64::MAX,
+            },
+        )
+        .expect("the raw writer reopens the same journal");
+        let high_water = writer.high_water().expect("the journal has a high-water");
+        let sequence = high_water.next().expect("the next sequence allocates");
+        let mut payload = HANDOFF_SCHEMA.as_bytes().to_vec();
+        payload.push(b'\n');
+        payload.extend_from_slice(b"v=1 kind=spawned child=not-hex");
+        writer
+            .append(
+                encode_envelope(&EventEnvelope {
+                    session: id("parent-1"),
+                    branch: branch("main"),
+                    sequence,
+                    parent: Some(high_water),
+                    kind: EventKind::Custom,
+                    call: None,
+                    plugin: Some(PluginId::new(PLUGIN_ID).expect("static plugin id")),
+                    schema: SchemaVersion::V0,
+                    payload,
+                })
+                .as_bytes(),
+            )
+            .expect("the unreadable fact is durable");
+        writer.commit().expect("the unreadable fact commits");
+        drop(writer);
+
+        // A reader must not answer with the records it could parse.
+        let error = read_records(&parent_dir, &id("parent-1"))
+            .expect_err("a malformed handoff fact fails the replay");
+        assert!(
+            matches!(error, HandoffError::Corrupt(_)),
+            "the failure names corruption, not a partial answer: {error:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn manifest_exposes_both_host_operations() {
         let manifest = manifest();
