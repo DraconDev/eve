@@ -633,6 +633,95 @@ fn session_runtime_orders_lifecycle_and_reports_task_completion() {
     supervisor.shutdown_all();
 }
 
+/// A session must not claim its terminal lifecycle event while it still
+/// owns work: `finish` refuses while a task is active, and — the part
+/// that matters — no `session_finished` reaches the hooks on that
+/// refusal. The refusal is the whole contract, so a session that
+/// announced its end over a running task would have told every
+/// observer a lie the journal cannot correct. The task is released at
+/// the end so the test leaves no thread behind.
+#[test]
+fn finish_refuses_while_a_task_is_active_and_no_session_finished_is_delivered() {
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-active-advisor", &[]);
+    spawn(&mut supervisor, "h-active-observer", &[]);
+    let mut registry = Registry::new();
+    for (name, class, declared) in [
+        ("h-active-advisor", "active-advisor", HookClass::Advisory),
+        ("h-active-observer", "active-observer", HookClass::Observer),
+    ] {
+        stage_hook(&mut registry, name, class, declared);
+    }
+    let session = SessionId::new("s-active-task").unwrap();
+    let mut runtime = SessionRuntime::new(
+        &mut supervisor,
+        &registry,
+        &[
+            ("active-advisor".to_string(), HookClass::Advisory),
+            ("active-observer".to_string(), HookClass::Observer),
+        ],
+        config(),
+        session,
+        TaskLimits::default(),
+    )
+    .expect("runtime builds");
+    runtime.start().expect("session starts");
+
+    // A worker that parks until this test releases it: the task is
+    // active for as long as the refusal matters, with no sleep to bound.
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    runtime
+        .submit_task("parked", move |_ctx| {
+            while !gate.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Ok(b"released".to_vec())
+        })
+        .expect("task admitted");
+    assert_eq!(runtime.active_tasks(), 1, "the task is still owned");
+
+    let error = runtime
+        .finish("completed")
+        .expect_err("a session with live work cannot claim its terminal event");
+    assert!(
+        matches!(error, eve_hooks::SessionError::OutstandingTasks(1)),
+        "the refusal names the outstanding work: {error:?}"
+    );
+    assert_eq!(
+        runtime.active_tasks(),
+        1,
+        "a refused finish reaps nothing and claims nothing"
+    );
+
+    // Releasing the worker lets the session finish for real, which is
+    // the other half: the refusal is about live work, not a session
+    // that can never end.
+    release.store(true, Ordering::SeqCst);
+    runtime
+        .wait_for_tasks(Duration::from_secs(5))
+        .expect("the released task settles");
+    assert_eq!(runtime.active_tasks(), 0);
+    runtime
+        .finish("completed")
+        .expect("a drained session finishes");
+    // Exactly one terminal event, at the real end: a session that had
+    // announced its end over the running task would have delivered two
+    // (or the refused finish would have succeeded), and no observer
+    // can tell those apart afterwards except by counting.
+    drop(runtime);
+    let delivered = hook_events(&mut supervisor, &pid("h-active-observer"));
+    assert_eq!(
+        delivered,
+        vec![
+            "session_started".to_string(),
+            "task_completed".to_string(),
+            "session_finished".to_string(),
+        ]
+    );
+    supervisor.shutdown_all();
+}
+
 #[test]
 fn session_bound_decorators_project_tool_and_turn_completion() {
     let mut supervisor = Supervisor::new(supervise_config());

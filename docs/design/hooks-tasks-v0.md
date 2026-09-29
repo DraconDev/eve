@@ -29,47 +29,63 @@ The public `eve_hooks::SessionEvent` values are:
 
 The wire body is a strict, flat object with an `event` discriminator and a
 validated session id. Counters are unsigned decimal values and `ok` is `1`
-or `0`. Task output is deliberately represented by its bounded byte count;
-the task report remains the host-owned result. Event fields are bounded
-before a call or notification is attempted.
+or `0` (`session_event_shapes_and_event_names`). Task output is deliberately
+represented by its bounded byte count; the task report remains the
+host-owned result, and an error longer than the event's own bound still
+projects the completion rather than being dropped
+(`session_task_error_beyond_event_bound_still_projects_completion`). Event
+fields are bounded before a call or notification is attempted.
 
 For an advisory hook, the host calls `hook/session` and accepts the same
 optional `{\"note\":\"...\"}` reply shape used by post-tool hooks. A
 transport, plugin, timeout, or malformed reply is fail-open and enters the
-bounded hook error log. Observer hooks receive the same body as a
-non-blocking `hook/observe` notification. Permission hooks remain limited to
+bounded hook error log (`session_advisory_failures_are_fail_open`, and
+`advisory_fail_open_and_notes` for the post-tool shape it shares). Observer
+hooks receive the same body as a
+non-blocking `hook/observe` notification (`observers_never_block`). Permission hooks remain limited to
 pre-tool admission and are not invoked for lifecycle facts: a lifecycle
 fact cannot safely be made into an authorization decision after the effect
 has happened.
 
 The chain may be bound to a session with `HookChain::for_session`. The
 existing `HookExecutor` and `SteeringProvider` then project tool and turn
-completion facts automatically, while hosts explicitly project start,
-turn-start, task-completion, and finish boundaries through
-`SessionRuntime`.
+completion facts automatically
+(`session_bound_decorators_project_tool_and_turn_completion`), while hosts
+explicitly project start, turn-start, task-completion, and finish
+boundaries through `SessionRuntime`
+(`session_runtime_orders_lifecycle_and_reports_task_completion`).
 
 ## Background task contract
 
 `TaskManager` is constructed for one host/session and accepts only explicit
 `Send + 'static` closures. `TaskLimits` bounds active tasks, retained
 completion reports, label bytes, error bytes, and result bytes; each bound is
-also checked against an absolute manager cap. A full active set refuses a new
-submission before spawning a thread. Task ids are
+also checked against an absolute manager cap, so a pathological host
+configuration is still bounded (`invalid_limits_and_labels_refuse_without_workers`).
+A full active set refuses a new submission before spawning a thread
+(`active_bound_is_checked_before_spawn`). Task ids are
 manager-generated (`task-N`) and never reused by that manager.
 
 A worker receives a cooperative `TaskContext`; it can observe cancellation or
 return `Cancelled` at a checkpoint. Cancellation is a request, not a claim
-that an arbitrary closure was preempted. Panics are caught and become a
-bounded failed report. A result larger than the configured output bound is
-reported as `OutputLimit` and is never retained. `poll_completed` is
+that an arbitrary closure was preempted
+(`cancellation_is_reported_after_worker_returns`). Panics are caught and
+become a bounded failed report, and a result over the output bound is
+reported as `OutputLimit` and never retained
+(`failure_panic_and_output_limit_are_typed_and_bounded`).
+`poll_completed` is
 non-blocking and deterministic by task id; `wait_for_all` uses a caller
 provided deadline. Pending completion reports are never silently evicted;
-only already-returned historical reports age out, and that count is bounded.
+only already-returned historical reports age out, and that count is bounded
+(`completion_is_reported_once_and_retained_in_history`).
 
 `SessionRuntime` owns the manager, projects each drained report exactly once
 to `task_completed`, and refuses `finish` while active work remains. This
 keeps a session from claiming its terminal lifecycle event while a task is
-still owned by it. The runtime does not silently retry work, execute plugin
+still owned by it: a refused finish delivers no `session_finished`, and the
+observer sees exactly one terminal event, at the real end
+(`finish_refuses_while_a_task_is_active_and_no_session_finished_is_delivered`).
+The runtime does not silently retry work, execute plugin
 files, or write a second journal: hosts remain responsible for durable task
 records if they need replay beyond the session hook observation.
 
