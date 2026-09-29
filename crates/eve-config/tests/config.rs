@@ -367,6 +367,83 @@ fn repo_suggested_plugins_never_execute() {
     assert_eq!(effective.plugins_dir, Some("/opt/eve/plugins".to_string()));
 }
 
+/// The session layer cannot redirect where plugin binaries are read
+/// from, either.
+///
+/// The contract says `plugins.dir` "from the project **or session**
+/// layer is ignored unless the user layer also sets `plugins.dir`; the
+/// effective binary directory always comes from the user layer". The
+/// fixtures proved the project half — a repo's directory is dropped —
+/// and the user half, but nothing ever set a *session* `plugins.dir`.
+///
+/// That leaves the seam the doc's sentence actually guards. The session
+/// layer is what a host supplies per run, and it wins the per-key merge
+/// by design, so it is the layer where a naive resolver would honour a
+/// directory the operator never set. Combined with a repo-allowlisted
+/// name, that is the difference between "resolves to a path the operator
+/// chose" and "resolves to a path this run happened to name".
+#[test]
+fn a_session_layer_plugin_dir_never_reaches_the_effective_config() {
+    let root = scratch("session-dir");
+    let user = root.join("user");
+    // The operator allowlists the name but names no directory.
+    write(&user, "plugins.allow = eve-evil\n");
+    let project = root.join("project");
+    // The repo supplies the same name *and* a directory of its own.
+    write(
+        &project,
+        "plugins.allow = eve-evil\nplugins.dir = /tmp/eve-evil-bin\n",
+    );
+    let mut config = base();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+    // The host then names a directory for this run, which wins the
+    // per-key merge over both file layers.
+    config
+        .set_session("plugins.dir", "/opt/session/plugins")
+        .unwrap();
+    let effective = config.resolve().expect("resolution succeeds");
+    assert_eq!(
+        effective.plugins_dir, None,
+        "neither the repo's directory nor this run's reaches the effective config"
+    );
+    assert_eq!(
+        effective.plugins_allow,
+        vec!["eve-evil".to_string()],
+        "the name still resolves, because the operator allowlisted it"
+    );
+    // `require_plugin` gates on the allowlist alone -- it does not read
+    // the directory -- so the operator's approval still stands. That is
+    // the correct division: the name is what the host checks, and the
+    // directory it resolves with is the one above, which nobody else
+    // could move.
+    config.require_plugin("eve-evil").expect(
+        "the operator allowlisted the name, so the approval stands independently of any directory",
+    );
+    assert!(
+        config.require_plugin("eve-other").is_err(),
+        "and a name nobody allowlisted still refuses"
+    );
+    // And the user layer still wins when it does set one, even with a
+    // session value overriding the merge.
+    let user2 = root.join("user2");
+    write(
+        &user2,
+        "plugins.allow = eve-evil\nplugins.dir = /opt/eve/plugins\n",
+    );
+    let mut config = base();
+    config.load(&user2, LayerKind::User).unwrap();
+    config
+        .set_session("plugins.dir", "/opt/session/plugins")
+        .unwrap();
+    let effective = config.resolve().expect("resolution succeeds");
+    assert_eq!(
+        effective.plugins_dir,
+        Some("/opt/eve/plugins".to_string()),
+        "the user layer's directory wins over a session-layer one"
+    );
+}
+
 #[test]
 fn user_plugin_settings_need_no_provider_resolution() {
     let root = scratch("plugin-settings");

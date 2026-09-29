@@ -21,10 +21,11 @@ layer can cause a plugin binary to execute on its own.
    implicitly.
 
 Merge is per-key; a higher layer replaces the whole value for a
-key it sets. A higher layer cannot delete a key, only replace it.
-Unknown sections or keys in any layer are a load error
+key it sets. A higher layer cannot delete a key, only replace it
+(`precedence_user_project_session_per_key`). Unknown sections or keys
+in any layer are a load error
 (schema-before-value, per the EVE-18 doctrine), never silently
-ignored.
+ignored (`unsafe_defaults_refused_with_actionable_errors`).
 
 ## Format
 
@@ -47,11 +48,14 @@ session.quota_bytes = 1073741824
   whitespace trimmed; inner whitespace kept verbatim.
 - Duplicate key in one file is `DuplicateKey`. A line without
   `=` (other than blank/comment) is `MalformedLine`; both carry
-  the 1-based line number.
+  the 1-based line number (`malformed_duplicate_unknown_carry_line_numbers`,
+  with the path and line in the rendered error
+  (`file_layer_value_errors_carry_path_and_line`)).
 - File cap `MAX_CONFIG_BYTES = 32768`; larger files are refused
   before parsing. Missing file is NOT an error: that layer is
   simply empty (explicit paths that fail to read for other
-  reasons are `Io` errors).
+  reasons are `Io` errors)
+  (`missing_file_is_empty_layer_oversize_refused`).
 
 ## Settings
 
@@ -78,7 +82,9 @@ Validation (`InvalidValue`, naming the key and the constraint):
 - `api_key = <literal>` is not a setting at all: any key ending
   in `api_key`, `secret`, `token`, or `password` is `UnknownKey`
   with a hint pointing at the `*_env` form. Raw secrets in config
-  files are unrepresentable by construction.
+  files are unrepresentable by construction
+  (`raw_secrets_unrepresentable_in_config` — every such key is refused,
+  and the `_env` reference form itself parses).
 
 ## Secrets
 
@@ -93,17 +99,23 @@ never holds key material. Resolution fails closed:
 - `api_key_env` unset → `MissingCredential` naming the config
   key, not the environment.
 
+Both directions fail closed (`missing_credentials_fail_closed`).
+
 Redaction: `EffectiveConfig` holds only the credential variable's
 *name* (derived `Debug`, no secret field to print), so there is
 no accessor that leaks key material — the host moves the value
 straight into `ProviderConfig`. `redacted_summary()` renders every
-layer, every key, and every value except secrets. No secret value is
+layer, every key, and every value except secrets
+(`summaries_and_errors_redact_secrets`). No secret value is
 ever written to the journal: journaled facts contain at most the
-env var *name*.
+env var *name*, and the error map has no surface that could carry one
+(`error_map_proves_no_journal_leak_surface`).
 
 Unix file permission check: a user- or project-layer file that
 is group/other-readable or writable is refused with
-`UnsafePermissions` (octal mode in the message) before parsing.
+`UnsafePermissions` (octal mode in the message) before parsing
+(`group_readable_config_refused_before_parsing` — refused *before*
+parsing, so a permissive file never gets to influence a value).
 Secrets-adjacent settings deserve no weaker posture, and temp-dir
 test fixtures pass with default umasks.
 
@@ -119,11 +131,16 @@ execute:
   (`PluginDisabled`), with the reason naming the missing
   user-layer allowlisting. The user-layer allowlist is snapshotted
   at apply time, so a project layer merged later cannot erase the
-  operator's decision from the merged view.
+  operator's decision from the merged view
+  (`allowlist_trust_ignores_layer_load_order`).
 - `plugins.dir` from the project or session layer is ignored
   unless the user layer also sets `plugins.dir`; the effective
   binary directory always comes from the user layer (or stays
-  unset). A repo can never redirect binary resolution.
+  unset). A repo can never redirect binary resolution
+  (`repo_suggested_plugins_never_execute` for the project half, and
+  `a_session_layer_plugin_dir_never_reaches_the_effective_config`
+  for the session half — the layer that *wins* the per-key merge by
+  design, and the one the contract sentence actually guards).
 - Even when enabled, config never spawns anything: it resolves
   to paths/names the host then activates through the normal
   registry + approval path. There is no "run on load" hook, no
