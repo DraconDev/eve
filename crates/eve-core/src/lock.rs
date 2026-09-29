@@ -177,6 +177,68 @@ mod tests {
         drop(guard);
         std::fs::remove_file(path).unwrap();
     }
+    /// The whole design rests on one sentence: the lock is a
+    /// *persistent companion inode*, and the successor takes the **same**
+    /// inode's lock. If a future change ever reached for the classic
+    /// stale-lock fix -- unlink the file and recreate it -- mutual
+    /// exclusion would silently stop excluding (the old holder still owns
+    /// the old inode) and the diagnostic record would be gone, because a
+    /// fresh file has no stale bytes to read. Nothing else in the suite
+    /// can see that: every other fixture would still pass, because a
+    /// recreated file is still a working file.
+    #[test]
+    fn the_lock_file_is_the_same_inode_across_a_release_and_reacquire() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = path("same-inode");
+        let mut first = SessionLock::acquire(path.clone()).expect("the first lock is acquired");
+        first
+            .renew(0x1111_2222_3333_4444)
+            .expect("the heartbeat lands");
+        let inode = std::fs::metadata(&path)
+            .expect("the lock file exists")
+            .ino();
+        // Refused while held: the exclusion is real, and it is this
+        // inode that grants it.
+        assert!(
+            matches!(SessionLock::acquire(path.clone()), Err(LockError::Held(_))),
+            "a second acquirer is refused while the descriptor is held"
+        );
+        let prior = first.owner().clone();
+        drop(first);
+
+        // The release must not have touched the namespace: no unlink, no
+        // recreate, no rename. The successor's lock is the same inode's.
+        let second = SessionLock::acquire(path.clone()).expect("the successor acquires");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("the lock file still exists")
+                .ino(),
+            inode,
+            "the lock file is the same inode after release, never a recreated one"
+        );
+        assert_eq!(
+            second.replaced_owner(),
+            Some(&prior),
+            "the stale record survives as evidence, which an unlink would have destroyed"
+        );
+        // Still held against the same inode, so the exclusion did not
+        // lapse while the file was being reopened.
+        assert!(
+            matches!(SessionLock::acquire(path.clone()), Err(LockError::Held(_))),
+            "the successor excludes too"
+        );
+        drop(second);
+        assert!(path.exists(), "the file outlives every writer");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("the lock file still exists")
+                .ino(),
+            inode,
+            "and it is still the same inode after the last release"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn stale_identity_never_overrides_live_kernel_lock() {
         let path = path("stale");

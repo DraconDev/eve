@@ -11,7 +11,11 @@ is touched; tests use fixture files only.
 The journal file and its lock are separate files: `<name>` (journal, any
 extension chosen by the host) and `<name>.lock`. The lock file is a
 **persistent companion inode**: created if absent, never unlinked, renamed or
-replaced while any writer may exist. Mutual exclusion is granted exclusively
+replaced while any writer may exist
+(`the_lock_file_is_the_same_inode_across_a_release_and_reacquire` — the same
+inode before and after a release, the file outliving every writer, and the
+stale record surviving as evidence; the classic unlink-and-recreate fix is
+what that fixture exists to reject). Mutual exclusion is granted exclusively
 by the kernel (`flock`-style exclusive advisory lock via `try_lock_exclusive`):
 a second `acquire` fails with `LockHeld` while any descriptor is held, exactly
 like `O_EXCL` would — but without an unlink race.
@@ -28,13 +32,20 @@ the on-disk record verbatim (typed `Held(Option<LockOwner>)`), so the host can
 see the likely previous owner. Crash recovery needs no theft: when the owner
 process dies, the kernel releases its descriptor and the next acquirer takes
 the SAME inode's lock, reading the stale record into `replaced_owner` as
-evidence. A corrupt or partial record refuses acquisition with `LockCorrupt`
+evidence (`process_exit_releases_lock_without_unlink_or_pid_guessing`).
+A corrupt or partial record refuses acquisition with `LockCorrupt`
 (the bytes are preserved byte-for-byte, never auto-deleted). The lock file and
 its parent directory entry are synced before any journal append is allowed.
 
 Holding the lock does not depend on wall-clock renewal; `renew(heartbeat)`
 updates the diagnostic field through the owned descriptor and fails closed
-(poisoned) on storage error, without ever releasing the mutex. `Drop` closes
+(poisoned) on storage error, without ever releasing the mutex. **What no
+fixture can show:** the storage-error half. The owner record is written
+straight to the owned descriptor with no injectable seam, so that failure
+path is a code-level guarantee; what *is* observed is that a heartbeat
+round-trips exactly and never releases the lock
+(`second_writer_refused_and_heartbeat_round_trips_exactly`).
+`Drop` closes
 the owned descriptor (releasing the kernel lock); the file itself remains.
 
 ## Group commit and relaxed mode
@@ -42,15 +53,19 @@ the owned descriptor (releasing the kernel lock); the file itself remains.
 `WriteMode::Strict` (default) fsyncs the journal on every append (group size
 1, identical to EVE-08's per-record sync). `WriteMode::Relaxed` flushes each
 append and fsyncs when a byte-threshold OR a record-count threshold is
-reached, or on explicit `commit()`. The acknowledgement type distinguishes
+reached, or on explicit `commit()`
+(`byte_threshold_and_explicit_group_each_sync_once`). The acknowledgement type distinguishes
 durability un-fakeably: `Ack::Durable` (private-construction receipt, strict
 or group path), `Ack::FlushedNotDurable(record)` (flushed, may be lost in a
 crash), and `Ack::GroupDurable(GroupReceipt)` (threshold sync committed this
 record and every earlier flushed frame). `GroupReceipt` has private fields and
 no public constructor, so a flushed record can never be re-wrapped into a
-durable acknowledgement by application code. The mode is persisted as journal
+durable acknowledgement by application code
+(`group_receipt_is_opaque_to_application_code`,
+`flushed_record_cannot_fabricate_group_durable`). The mode is persisted as journal
 metadata (below) so reopen reports the true durability boundary; reopen
-reports the durable high-water and the written high-water separately.
+reports the durable high-water and the written high-water separately
+(`relaxed_thresholds_reopen_and_durable_high_water_are_distinct`).
 
 Mode is recorded in an EXPLICIT length-delimited header metadata region
 (journal framing version 2): after magic/version/session, a u16 BE metadata
@@ -60,7 +75,11 @@ plus the 8-byte big-endian byte threshold and 8-byte big-endian record
 threshold (relaxed only). Parsing never infers metadata from frame bytes: v1
 files consume no metadata and read as strict; v2 files reject oversized or
 truncated regions and unknown tags as typed errors (`UnsupportedMode`,
-`InvalidMetadata`). Mode changes after reopen are refused (`ModeMismatch`)
+`InvalidMetadata`)
+(`literal_v1_fixture_and_v2_metadata_never_probe_frame_bytes`,
+`every_partial_v2_header_is_rejected_and_unknown_metadata_is_typed`,
+`corrupt_metadata_is_bounded_and_preserved`). Mode changes after reopen are
+refused (`ModeMismatch`)
 because switching durability semantics mid-history without an explicit
 operator decision would make acknowledgement meaning ambiguous.
 
@@ -77,16 +96,22 @@ magic `EVERCV01`, retained bytes (u64 BE), original bytes (u64 BE), last
 complete sequence (u64 BE, 0 = header only). Only then is the journal
 truncated to the last complete frame boundary and the truncation fsynced. A
 partial (unaligned) intent record — a crash mid-write to the sidecar — blocks
-automatic recovery AND subsequent opens (`Corrupt`); an operator reconciles.
+automatic recovery AND subsequent opens (`Corrupt`); an operator reconciles
+(`interruption_between_intent_and_truncation_retries_with_full_evidence`).
 Sidecar evidence is validated structurally (magic, ordering, alignment, 64 KiB
 cap) at open time even on clean journals: `reopen_file`, `recover`, and the
 new-file `LockedSessionWriter::create_or_recover` branch refuse
-an invalid sidecar rather than ignore it. A non-empty orphan sidecar with no
+an invalid sidecar rather than ignore it
+(`facade_refuses_partial_or_invalid_recovery_evidence`,
+`facade_create_refuses_orphan_sidecar_and_syncs_namespace`). A non-empty orphan sidecar with no
 journal refuses creation (no phantom tails); a missing sidecar is clean history.
 
 Repair evidence is never silently forgotten: the loaded sidecar history is
 emitted by EVERY subsequent `replay` as typed `ReplayItem::RecoveredTail
-{ dropped_bytes }` notices, positioned before the first post-repair record
+{ dropped_bytes }` notices
+(`interrupted_repair_remains_visible_in_every_subsequent_replay`),
+positioned before the first post-repair record
+(`recovered_tail_is_ordered_before_first_post_repair_record`)
 (end-of-stream for an empty journal). Replay order is interleaved: prior
 records, then each tail whose retained boundary has been passed, then
 post-repair records. New-file creation shares the EVE-08 namespace rule:
@@ -97,7 +122,13 @@ but truncation not (yet) done — is retried by the next `recover` call, which
 appends a second complete intent record; interruption after truncation leaves
 the notice permanently visible through replay via the sidecar. Truncation
 preserves the last acknowledged durable prefix by construction: only bytes
-after the final complete frame boundary are removed. Torn data is never
+after the final complete frame boundary are removed
+(`every_torn_final_frame_preserves_acknowledged_prefix_and_records_recovery`,
+`locked_facade_second_writer_preserves_acknowledged_prefix`,
+`failed_group_sync_preserves_prior_acknowledged_prefix_and_poisoning`).
+Torn data is never
 replayed, never re-encoded, never silently ignored. Complete unacknowledged
 frames that survived a failed sync are reconciled by reopen's
-validate-and-sync, not silently retried.
+validate-and-sync, not silently retried
+(`complete_unacknowledged_tail_is_reconciled_not_auto_retried`,
+`create_refuses_existing_history_and_replay_io_failure_poisoning_is_explicit`).
