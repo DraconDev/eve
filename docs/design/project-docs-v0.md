@@ -10,7 +10,8 @@ natively but are never executed, rewritten, or converted. The
 canonical reader is `eve_config::discover::discover_project_docs`;
 the session delegates to it so headless and web/RPC projections agree. Foreign
 docs (`AGENTS.md`, `CLAUDE.md`) carry `foreign: true` — untrusted
-input until project trust allows them (Unit 9 seam); only `EVE.md`
+input until project trust allows them (Unit 9 seam, and it holds
+across refreshes as the reload rule below requires); only `EVE.md`
 is first-party content.
 
 ## Contract
@@ -24,7 +25,10 @@ is first-party content.
 - Budgets: 16 KiB per file (`DOC_FILE_MAX`) with a
   `[... truncated to 16 KiB]` marker; 48 KiB total
   (`DOC_TOTAL_MAX`) — three full files fit exactly, and the
-  joined prefix hard-truncates past it with its own marker.
+  joined prefix hard-truncates past it with its own marker
+  (`project_docs_budgets_and_absence`, which also covers absence as
+  an explicit "project docs: none" rather than an error). Loading into
+  a provider-bound turn is `project_docs_load_into_context`.
 - Directories, symlinks, unreadable files, and NUL-containing
   (binary) files skip silently: docs are ambient context, so a
   weird file must never block chat the way a bad `@mention`
@@ -33,7 +37,15 @@ is first-party content.
 - Reload on change is a per-submit poll, not a background watcher:
   each submit compares size + mtime against the loaded set,
   re-reads what moved, and announces `project docs reloaded:
-  <names>` (vanished files named too). No threads, no
+  <names>` (vanished files named too)
+  (`project_docs_reload_on_change`). **The refresh honours the trust
+  decision, not just the open**: with trust `never`, a foreign doc the
+  repo edits afterwards stays out, and a foreign file the repo invents
+  afterwards never enters — while the first-party `EVE.md` keeps
+  reloading, because the filter is "not foreign", not "nothing"
+  (`distrust_keeps_edited_and_new_foreign_docs_out_across_refreshes`).
+  Without that, `/trust never` would be a snapshot rather than a
+  decision. No threads, no
   dependencies, exactly testable.
 - Provenance: the open-time `project docs: ...` system line and
   the `/docs` command (names, byte sizes, truncation flags) always

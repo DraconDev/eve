@@ -6529,6 +6529,81 @@ mod tests {
         );
     }
 
+    /// Distrust is not a one-shot drop: it keeps foreign docs out of
+    /// every later refresh, including files the repo edits afterwards
+    /// and files it invents later.
+    ///
+    /// The safety doc says `/trust never` "drops foreign docs immediately
+    /// **and keeps them out of refreshes**". The reload path is tested
+    /// (`project_docs_reload_on_change`), and the distrust drop is tested
+    /// (`project_trust_matrix`) — but never *together*: no fixture ever
+    /// edited a doc after a `never` decision. So the half that makes a
+    /// trust decision more than a snapshot had no evidence, and it is the
+    /// half a repo controls: the operator says never, the repo rewrites
+    /// `AGENTS.md`, and the foreign instructions are back in context on
+    /// the next submit.
+    ///
+    /// A newly created foreign file is the same hole with a different
+    /// door, so it is covered too, and the first-party `EVE.md` is
+    /// required to keep reloading, because the filter is "not foreign",
+    /// not "nothing".
+    #[test]
+    fn distrust_keeps_edited_and_new_foreign_docs_out_across_refreshes() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("AGENTS.md"), "foreign version one").expect("agents writes");
+        std::fs::write(project.join("EVE.md"), "native words").expect("eve writes");
+        let mut session = session(&dir, None);
+        session.project_dir = project.clone();
+        session.apply_project_trust();
+        type_line(&mut session, "/trust never");
+        assert_eq!(session.trust, Some(eve_config::trust::Trust::Never));
+        assert!(
+            session.project_docs.iter().all(|doc| !doc.foreign),
+            "distrust drops foreign docs at once"
+        );
+        assert!(
+            session.project_docs.iter().any(|doc| doc.name == "EVE.md"),
+            "but keeps the first-party doc"
+        );
+
+        // The repo now edits the doc it was told not to load, and invents
+        // a second one that did not exist when the decision was made.
+        std::fs::write(project.join("AGENTS.md"), "foreign version two!!")
+            .expect("agents rewrites");
+        std::fs::write(project.join("CLAUDE.md"), "foreign version three!!")
+            .expect("claude writes");
+        type_line(&mut session, "after the repo edited its docs");
+
+        let names: Vec<&str> = session.project_docs.iter().map(|doc| doc.name).collect();
+        assert!(
+            !names.contains(&"AGENTS.md"),
+            "an edited foreign doc must not re-enter: {names:?}"
+        );
+        assert!(
+            !names.contains(&"CLAUDE.md"),
+            "a foreign doc invented after the decision must not enter: {names:?}"
+        );
+        assert!(
+            names.contains(&"EVE.md"),
+            "the first-party doc still refreshes: {names:?}"
+        );
+        // And the context the model actually saw carries none of it.
+        let quoted: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        for forbidden in ["version two!!", "version three!!"] {
+            assert!(
+                !quoted.iter().any(|text| text.contains(forbidden)),
+                "foreign bytes reached context after distrust: {forbidden}"
+            );
+        }
+    }
+
     /// Editing a doc reloads it on the next submit: the new bytes
     /// reach context and a reload notice names the file.
     #[test]
