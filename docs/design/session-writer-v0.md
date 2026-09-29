@@ -18,7 +18,16 @@ stale record surviving as evidence; the classic unlink-and-recreate fix is
 what that fixture exists to reject). Mutual exclusion is granted exclusively
 by the kernel (`flock`-style exclusive advisory lock via `try_lock_exclusive`):
 a second `acquire` fails with `LockHeld` while any descriptor is held, exactly
-like `O_EXCL` would — but without an unlink race.
+like `O_EXCL` would — but without an unlink race. **"Any descriptor" means
+any**: the kernel lock attaches to the *open file description*, so a forked
+child that inherited the descriptor keeps the lock alive after the parent
+drops its own, until it execs (the descriptor is `O_CLOEXEC`, so it does not
+survive the exec). That is the guarantee working, not failing — it is why a
+process that dies takes nothing with it but a still-living child keeps
+holding the lock — and it is why a test harness in this repository retries a
+bounded 5s after a release rather than assuming the next acquire wins
+(`stale_identity_never_overrides_live_kernel_lock`, where a stale record is
+evidence and never a takeover).
 
 The owner record `{ pid: u32, boot_id: u64, heartbeat_nanos: u64, owner_hint:
 u64, magic: "EVELOCK\x01" }` (36 bytes, little-endian fields, fixed 36-byte

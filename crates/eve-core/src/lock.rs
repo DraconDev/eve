@@ -256,7 +256,27 @@ mod tests {
             Err(LockError::Held(_))
         ));
         drop(guard);
-        let successor = SessionLock::acquire(path.clone()).unwrap();
+        // The exclusion is per open file description, and a forked child
+        // inherits that description across the fork -- it disappears only
+        // at exec, because the descriptor is O_CLOEXEC. So any sibling
+        // test in this binary that spawns while our lock is open leaves a
+        // pre-exec child holding it, and the immediate reacquire can
+        // legitimately still be Held. That is a property of the
+        // guarantee, not a violation of it: "while any descriptor is
+        // held" means *any*, including an inherited copy. The child
+        // execs-or-exits within milliseconds, so retry a bounded 5s --
+        // the same remedy the session and goal tests use -- and a
+        // genuinely live holder still fails loudly afterwards.
+        let start = std::time::Instant::now();
+        let successor = loop {
+            match SessionLock::acquire(path.clone()) {
+                Ok(lock) => break lock,
+                Err(LockError::Held(_)) if start.elapsed() < std::time::Duration::from_secs(5) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                other => panic!("a stale record is evidence, never a takeover: {other:?}"),
+            }
+        };
         assert_eq!(successor.replaced_owner(), Some(&stale));
         drop(successor);
         std::fs::remove_file(path).unwrap();
