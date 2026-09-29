@@ -167,6 +167,84 @@ fn duplicate_and_per_plugin_quota() {
     assert_eq!(registry.len(), MAX_ITEMS_PER_PLUGIN);
 }
 
+/// The host-wide cap holds, and a refused registration changes nothing.
+///
+/// `MAX_CONTRIBUTIONS` is the only bound that protects the *host* rather
+/// than one plugin, and it had no fixture at all — the per-plugin cap was
+/// covered, the aggregate one was not. The opening claim of
+/// `ui-contrib-v0.md` is that the host "enforces per-plugin item/byte
+/// budgets **before display**"; a host that let 200 plugins each
+/// contribute 16 items would pass every existing fixture and still blow
+/// the budget the host is supposed to own.
+///
+/// The "committed set never changes on a refused call" half is asserted
+/// here too, for the aggregate path: the refused entry is absent, the
+/// count is exactly at the cap, and everything already committed still
+/// projects.
+#[test]
+fn the_host_wide_contribution_cap_holds_and_changes_nothing_on_refusal() {
+    use eve_frontend::contrib::MAX_CONTRIBUTIONS;
+    // Enough plugins that the per-plugin cap is never the binding one:
+    // 9 x 15 = 135 > 128, so the host cap trips partway through.
+    let owners: Vec<PluginId> = (0..9).map(|n| plugin(&format!("plug-{n}"))).collect();
+    let names: Vec<&str> = owners.iter().map(|id| id.as_str()).collect();
+    let mut registry = registry_with(&names);
+
+    let mut registered = 0usize;
+    for (index, owner) in owners.iter().enumerate() {
+        for item in 0..15 {
+            let name = format!("item-{index}-{item}");
+            match registry.register(owner.clone(), &name, UiKind::StatusItem, spec("S", "v")) {
+                Ok(()) => registered += 1,
+                Err(error) => {
+                    // It must be the host cap, not a per-plugin one.
+                    assert!(
+                        matches!(error, eve_frontend::contrib::UiError::QuotaExceeded { limit, .. }
+                            if limit == MAX_CONTRIBUTIONS),
+                        "the host-wide cap is what refuses: {error:?}"
+                    );
+                    assert_eq!(
+                        registered, MAX_CONTRIBUTIONS,
+                        "registration stops exactly at the cap"
+                    );
+                    assert!(
+                        !match registry.render(eve_frontend::FrontendKind::Rpc) {
+                            ModeView::Rows(rows) => {
+                                rows.iter().any(|row| row.name == name)
+                            }
+                            other => panic!("unexpected projection: {other:?}"),
+                        },
+                        "the refused contribution is not committed"
+                    );
+                    assert_eq!(
+                        registry.len(),
+                        MAX_CONTRIBUTIONS,
+                        "and the committed set is unchanged"
+                    );
+                    // What was already committed is still projectable: the
+                    // host is not left holding a half-applied batch.
+                    match registry.render(eve_frontend::FrontendKind::Rpc) {
+                        ModeView::Rows(rows) => assert_eq!(
+                            rows.len(),
+                            MAX_CONTRIBUTIONS,
+                            "every committed contribution still projects"
+                        ),
+                        other => panic!("unexpected projection: {other:?}"),
+                    }
+                    // An update to an already-committed entry still works, so
+                    // the refusal did not poison the rest of the registry.
+                    let kept = "item-0-0";
+                    registry
+                        .update(&owners[0], kept, UiUpdate::SetBadge("v2".to_string()))
+                        .expect("committed contributions stay live");
+                    return;
+                }
+            }
+        }
+    }
+    panic!("the host-wide cap never tripped after {registered} registrations");
+}
+
 #[test]
 fn orphaned_updates_refused_and_state_kept() {
     let mut registry = registry_with(&["plug"]);

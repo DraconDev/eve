@@ -8,9 +8,11 @@
 Panels, status items, and prompt widgets contributed by plugins under
 host-owned rendering. A contribution is declarative content plus
 typed update events — never a draw loop. The host validates schema,
-enforces per-plugin item/byte budgets before display, projects every
+enforces per-plugin item/byte budgets **and** a host-wide item cap
+before display, projects every
 contribution into each surface mode itself, and disposes contributions
-with their owning plugin in reverse registration order.
+with their owning plugin in reverse registration order
+(`disposal_runs_in_reverse_commit_order`).
 
 ## Non-goals
 
@@ -64,9 +66,18 @@ notice per entry, in disposal order, so tests observe the order.
 
 ## Quotas (checked before display, never after)
 
-- Per-spec bytes: `body.len() <= MAX_SPEC_BYTES` (4096).
-- Per-plugin items: `MAX_ITEMS_PER_PLUGIN = 16` contributions.
-- Host-wide items: `MAX_CONTRIBUTIONS = 128` contributions.
+- Per-spec bytes: `body.len() <= MAX_SPEC_BYTES` (4096)
+  (`invalid_specs_rejected`).
+- Per-plugin items: `MAX_ITEMS_PER_PLUGIN = 16` contributions
+  (`duplicate_and_per_plugin_quota`).
+- Host-wide items: `MAX_CONTRIBUTIONS = 128` contributions
+  (`the_host_wide_contribution_cap_holds_and_changes_nothing_on_refusal`).
+  This is the only bound that protects the *host* rather than one
+  plugin, and it is checked independently: the fixture registers across
+  nine plugins so the per-plugin cap is never the binding one, and
+  requires the refusal to name the host limit, to leave the committed
+  set at exactly the cap, and to leave every already-committed entry
+  still projectable and still updatable.
 - Past any cap the register/update fails as `QuotaExceeded { what,
   limit }` — the committed set never changes on a refused call.
 
@@ -77,12 +88,14 @@ notice per entry, in disposal order, so tests observe the order.
 - `UiUpdate::{SetBody(Vec<u8>), SetTitle(String), SetBadge(String)}`
   — `SetBadge` only for `StatusItem`, `SetTitle` only for
   `Panel`/`PromptWidget`; a mistyped update fails as
-  `MistypedUpdate { kind, update }`, never a silent no-op.
+  `MistypedUpdate { kind, update }`, never a silent no-op
+  (`mistyped_updates_refused`).
 - Updates re-run the byte quota (`SetBody` past 4096 fails
   `QuotaExceeded`); the old content is kept on refusal.
 - Updates to unknown `(plugin, name)` fail as
   `UnknownContribution { plugin, name }` — orphaned updates are
-  refused visibly, never buffered for a future registration.
+  refused visibly, never buffered for a future registration
+  (`orphaned_updates_refused_and_state_kept`).
 
 ## Mode representations (host-owned projection)
 
@@ -94,7 +107,9 @@ notice per entry, in disposal order, so tests observe the order.
   (`PromptWidget` rows carry the `prompt-widget` tag).
 - `ModeView::Null` for headless: explicit absence, never silent.
   Headless callers see `Null`, not an empty row list that could be
-  mistaken for "no contributions".
+  mistaken for "no contributions" (`mode_behavior`; the same rule is
+  pinned from a frontend's own side in
+  `ui_contribution_projection_conformance`).
 - Rendering never fails: rows are projections of already-validated
   state, so `render` returns no `Result`.
 
