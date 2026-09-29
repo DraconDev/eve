@@ -14,7 +14,14 @@ either label.
 - The v0 wire bytes never change incompatibly: one LF-terminated UTF-8
   JSON object per line, the `eve/handshake` shape, `tool/*` /
   `provider/*` / `eve/*` method envelopes, canonical member order on
-  encode, and the 1 MiB frame cap are fixed.
+  encode, and the 1 MiB frame cap are fixed. **The two frozen scalars
+  are gated across every carrier, not asserted here**: the protocol
+  label and the frame cap each live in several hand-written literals —
+  the SDK crate is dependency-free, so it cannot import the API's, and
+  each template carries its own `MAX_LINE` — and no gate compared them
+  until `eve-conformance` did
+  (`every_starter_template_bounds_a_line_at_the_frozen_frame_cap`
+  alongside the three label and handshake checks below).
 - Evolution happens in SDKs, not on the wire. `crates/eve-plugin-sdk`
   (Rust; Python/TypeScript to follow) absorbs convenience and
   hardening; plugins written against the SDK keep working across SDK
@@ -47,7 +54,8 @@ either label.
   `every_starter_sdk_compares_an_inbound_handshake_against_that_label`,
   `the_non_rust_templates_answer_the_frozen_handshake_method`). Editing
   a template to `1.0.0` fails a gate now instead of producing a plugin
-  no v0 host will talk to.
+  no v0 host will talk to. The gate compares literals; it does not
+  execute the templates, whose own suites still need their interpreters.
 
 ## Non-goals
 

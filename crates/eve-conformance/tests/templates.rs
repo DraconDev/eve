@@ -20,8 +20,61 @@
 //! This gate is hermetic: it reads the carriers and compares them, with no
 //! interpreter required, so it runs in every gate rather than only where
 //! Python or Node happen to be installed.
-use eve_plugin_api::PROTOCOL_V0;
+//!
+//! It binds both frozen scalars the policy names: the protocol label and
+//! the 1 MiB frame cap. The cap is the worse of the two to drift — a
+//! template with a stale `MAX_LINE` refuses frames the host considers
+//! legal, and one with a raised one would read a frame the host never
+//! writes, so "the cap is fixed" would hold only for the Rust template.
+use eve_plugin_api::{MAX_FRAME_BYTES, PROTOCOL_V0};
 use std::path::{Path, PathBuf};
+
+/// Every carrier of the frame cap, with the declaration that binds it.
+const CAP_CARRIERS: [(&str, &str); 3] = [
+    (
+        "templates/plugin-rust/src/sdk.rs",
+        "pub const MAX_LINE: usize =",
+    ),
+    ("templates/plugin-python/eve_sdk.py", "MAX_LINE ="),
+    (
+        "templates/plugin-typescript/eve_sdk.mjs",
+        "export const MAX_LINE =",
+    ),
+];
+
+/// The first integer literal on the line declaring `constant`, with
+/// `_` digit separators removed.
+fn declared_number(text: &str, line_prefix: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(line_prefix.trim()))
+        .unwrap_or_else(|| panic!("no declaration starting {line_prefix:?}"));
+    let digits: String = line
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || *c == '_')
+        .filter(|c| *c != '_')
+        .collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("declaration has no integer literal: {line:?}"))
+}
+
+#[test]
+fn every_starter_template_bounds_a_line_at_the_frozen_frame_cap() {
+    // The SDK crate reads through `eve-plugin-api`, so it cannot drift;
+    // the three templates each carry their own `MAX_LINE` literal, and a
+    // mismatch is invisible to every gate that does not compare them.
+    for (relative, prefix) in CAP_CARRIERS {
+        let text = read(relative);
+        assert_eq!(
+            declared_number(&text, prefix),
+            u64::from(MAX_FRAME_BYTES),
+            "{relative} must bound a line at the frozen frame cap ({MAX_FRAME_BYTES} bytes); \
+             a stale cap refuses frames the host writes, a raised one reads frames it does not"
+        );
+    }
+}
 
 /// Every starter SDK: its path, the declaration that binds it to the
 /// label, and the identifier it compares an inbound handshake against.
