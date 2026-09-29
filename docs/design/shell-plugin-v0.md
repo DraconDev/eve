@@ -3,7 +3,10 @@
 First-party subprocess plugin executing user-approved shell commands
 through the production plugin protocol. Single method `bash/run`;
 the host approves every call through the `eve-plugin-api` approval
-gate before dispatch.
+gate before dispatch. The manifest advertises exactly that one method
+(`manifest_matches_served_method`), and the plugin answers the shared
+protocol conformance suite alongside the other first-party plugins
+(`shared_conformance_suite`).
 
 ## Method
 
@@ -11,12 +14,16 @@ gate before dispatch.
 
 - `command`: non-empty string, `<= 32768` bytes. Executed as
   `/bin/sh -c <command>` with stdin `/dev/null`, environment
-  inherited (documented, not scrubbed).
+  inherited (documented, not scrubbed). The cap and the empty-command
+  refusal are `-32013` and `-32602`
+  (`malformed_and_bounds_map_to_taxonomy`, which also pins `-32011` for a
+  relative or missing `workdir` and `-32601` for the unknown method).
 - `timeout_ms`: integer `1..=300000`, default `30000`. Past the
   deadline the whole process group is `SIGKILL`ed and the call
-  fails `timeout`.
+  fails `timeout` (`timeout_kills_and_plugin_survives`).
 - `workdir`: optional absolute path to an existing directory; the
-  child starts there. Relative or missing paths are refused.
+  child starts there. Relative or missing paths are refused
+  (`echo_and_workdir_fixtures`).
 
 ## Cancellation
 
@@ -31,24 +38,45 @@ ladder as core's `CancelledBeforeStart`. Further calls while busy
 queue FIFO; nothing is ever refused for being busy. Cancel wins
 every tie (saturation, timeout, exit); saturation wins the rest.
 
+**What is proven here, and what is not.** The in-flight half is
+pinned, with the plugin's survival after a mid-call group kill
+(`cancel_kills_inflight_call_and_plugin_survives`), along with timeout
+and saturation taking their own codes and leaving the plugin usable
+(`timeout_kills_and_plugin_survives`,
+`saturation_is_reported_so_hosts_can_refuse_a_killed_build`).
+The *queued-behind* half is **not observable from the public harness**,
+and this clause previously read as though it were.
+`Supervisor::call` takes `&mut self` and awaits its own correlated
+response, so one handle can never have two calls in flight, and a
+second `Supervisor` over the same binary spawns a second process
+rather than queueing behind the first. The core half of the same ladder
+*is* covered, one layer down, by the unstarted-work path
+(`cancel_closes_admissions_and_settles_unstarted` in `eve-supervise`).
+Exercising the plugin's own FIFO would need a non-blocking call entry
+or a raw-stdin handle; neither exists, so the claim stands as
+documented intent rather than as a checked fact.
+
 ## Execution model
 
 - The shell spawns as a **process-group leader** (`setsid` in
   `pre_exec`, the only `unsafe` in the crate). Timeout and
   saturation kills target the negative pgid, so grandchildren
   (`sleep & wait` style) die with the shell. Killing only the
-  direct child would orphan them; v0 does the full group kill.
+  direct child would orphan them; v0 does the full group kill
+  (`timeout_cleans_grandchildren`).
 - Output pumps run on threads into a bounded buffer
   (`MAX_OUTPUT_BYTES = 49152`, under the 64 KiB call budget).
   Past the cap the group is killed and the call succeeds with the
   capped prefix plus a trailing
-  `\n[eve-bash: output truncated at 49152 bytes]\n` marker.
-  Stderr is merged into the same buffer with a
+  `\n[eve-bash: output truncated at 49152 bytes]\n` marker
+  (`saturation_caps_output_with_marker`). Stderr is merged into the
+  same buffer with a
   `\n[stderr follows]\n` separator only when stderr is non-empty.
 - `exit 0` returns the bytes; nonzero exit fails `exit-status(N)`
   carrying the first non-blank output lines sanitized to the
   frame layer's token alphabet (printable ASCII, no `"`/`\`),
-  because error replies must encode as single-line frames. The call
+  because error replies must encode as single-line frames
+  (`nonzero_exit_reports_status`). The call
   never blocks past `timeout_ms` plus a bounded reap.
 
 ## Errors
