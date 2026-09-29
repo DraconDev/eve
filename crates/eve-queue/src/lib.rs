@@ -1473,10 +1473,12 @@ fn project(dir: &Path, records: Vec<QueueRecord>) -> Result<QueueProjection, Que
         });
     }
     // The reader checks the attempt shape the writer guarantees: no
-    // terminal without a start, no second close. A journal that breaks
-    // it is corruption to a reader exactly as it is to a run. Deeper
-    // lifecycle rules (digest agreement, unopened runs) belong to the
-    // writer, which holds the queue file the reader never sees.
+    // terminal without a start, no second close, and one queue file per
+    // journal. A journal that breaks any of these is corruption to a
+    // reader exactly as it is to a run. The rules that need the queue
+    // file itself (is *this* the file the journal settled?) belong to
+    // the writer, which holds it; the rules below need only the
+    // journal, so both paths answer alike.
     let mut attempts: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
     for record in &records {
         match record {
@@ -1500,6 +1502,23 @@ fn project(dir: &Path, records: Vec<QueueRecord>) -> Result<QueueProjection, Que
         .any(|(starts, terminals)| terminals > starts)
     {
         return Err(QueueError::Corrupt("terminal without an open attempt"));
+    }
+    // One journal is one queue file. Two runs that opened against
+    // different bytes are not two runs of one queue, and projecting
+    // them as one would show an operator a work list nobody ever
+    // queued. The writer refuses this at open; the reader refuses it
+    // here, so a lock-free read cannot answer a question the writer
+    // would have called corruption.
+    let mut digests: Vec<&str> = Vec::new();
+    for record in &records {
+        if let QueueRecord::RunOpened { digest, .. } = record {
+            if !digests.contains(&digest.as_str()) {
+                digests.push(digest);
+            }
+        }
+    }
+    if digests.len() > 1 {
+        return Err(QueueError::Corrupt("journal mixes two queue files"));
     }
     let mut closed: Vec<&str> = Vec::new();
     for record in &records {

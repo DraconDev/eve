@@ -581,6 +581,110 @@ fn corrupt_records_fail_the_replay() {
 }
 
 #[test]
+fn a_journal_that_mixes_two_queue_files_is_refused_by_both_paths() {
+    use eve_core::quota::QuotaConfig;
+    use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+    use eve_core::writer::WriteMode;
+    use eve_core::{encode_envelope, EventEnvelope, EventKind, SchemaVersion};
+
+    /// One `RunOpened` fact, written the way the run writes it: the
+    /// run id and the item list are hex-encoded, the digest is the
+    /// file's own, exactly as the record codec emits them.
+    fn run_opened(number: u64, digest: &str) -> Vec<u8> {
+        fn hex(text: &str) -> String {
+            text.bytes().map(|byte| format!("{byte:02x}")).collect()
+        }
+        let body = format!(
+            "v=1 kind=run-opened run={} digest={digest} items={} policy=allow",
+            hex(&format!("run-{number}")),
+            hex("one")
+        );
+        let mut payload = eve_queue::QUEUE_SCHEMA.as_bytes().to_vec();
+        payload.push(b'\n');
+        payload.extend_from_slice(body.as_bytes());
+        encode_envelope(&EventEnvelope {
+            session: session(),
+            branch: branch(),
+            sequence: eve_core::Sequence::new(number).expect("sequence allocates"),
+            // Zero is the reserved "no fact" sentinel, so the first
+            // record has no parent rather than parent 0.
+            parent: number
+                .checked_sub(1)
+                .filter(|raw| *raw > 0)
+                .map(|raw| eve_core::Sequence::new(raw).expect("parent")),
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(
+                eve_core::ids::PluginId::new(eve_queue::PLUGIN_ID).expect("static plugin id"),
+            ),
+            schema: SchemaVersion::V0,
+            payload,
+        })
+        .as_bytes()
+        .to_vec()
+    }
+
+    let dir = journal(&root("mixed"), "probe");
+    std::fs::create_dir_all(&dir).expect("the journal dir exists");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: u64::MAX,
+        },
+    )
+    .expect("the writer opens");
+    for (number, digest) in [(1_u64, "1111111111111111"), (2, "2222222222222222")] {
+        writer
+            .append(&run_opened(number, digest))
+            .expect("the fact lands");
+    }
+    writer.commit().expect("the facts commit");
+    drop(writer);
+
+    // The lock-free reader refuses: two queue files are not one queue.
+    match eve_queue::read_queue(&dir, &session()) {
+        Err(QueueError::Corrupt(reason)) => assert!(reason.contains("two queue files"), "{reason}"),
+        other => panic!("a mixed journal must not read, got {other:?}"),
+    }
+    // And the writer refuses it too, rather than continuing a list that
+    // is not the file it holds.
+    let held = queue_of(b"one\tfirst\n");
+    let refused = QueueRun::open(&dir, session(), branch(), JournalConfig::default(), &held);
+    match refused {
+        Err(QueueError::DigestChanged { .. }) | Err(QueueError::Corrupt(_)) => {}
+        other => panic!("a mixed journal must not open, got {other:?}"),
+    }
+    // A single-digest journal is untouched by the check.
+    let single = journal(&root("single"), "probe");
+    std::fs::create_dir_all(&single).expect("the journal dir exists");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &single,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: u64::MAX,
+        },
+    )
+    .expect("the writer opens");
+    writer
+        .append(&run_opened(1, &held.digest))
+        .expect("the fact lands");
+    writer.commit().expect("the fact commits");
+    drop(writer);
+    let projection = eve_queue::read_queue(&single, &session()).expect("one file still reads");
+    assert_eq!(projection.runs.len(), 1);
+    assert_eq!(projection.runs[0].digest, held.digest);
+}
+
+#[test]
 fn item_and_run_identities_reject_bad_shapes() {
     assert!(ItemId::new("").is_err());
     assert!(ItemId::new("has space").is_err());

@@ -89,13 +89,19 @@ run with a `RunOpened` and no `RunClosed` is an **interrupted run** —
 that is the kill, visible in the journal rather than inferred from a
 process table.
 
-Invariants a replay enforces, and corruption when broken:
+Invariants a replay enforces, and corruption when broken. Every rule
+here holds on **both** replay paths — the writer's and the lock-free
+reader's — so a projection can never answer a question the writer
+would have called corruption:
 
 1. A terminal names the run that started its attempt.
 2. Every attempt has exactly one terminal — a second terminal for the
    same `(item, run)` pair is corruption, and so is a terminal with no
-   start.
-3. `RunOpened` digests never disagree inside one journal.
+   start (`corrupt_records_fail_the_replay`).
+3. `RunOpened` digests never disagree inside one journal: two runs that
+   opened against different bytes are not two runs of one queue, and
+   the reader refuses rather than project a list nobody queued
+   (`a_journal_that_mixes_two_queue_files_is_refused_by_both_paths`).
 4. A `RunClosed` names a run that was opened, and each run closes once.
 
 ## The order is the contract
@@ -202,19 +208,51 @@ Two shapes are refused before a turn:
 ## Where the proof lives
 
 - `crates/eve-queue/tests/queue.rs` — the contract: items run in order
-  and each attempt gets one terminal; a refused queue writes nothing; a
-  changed file is refused; a kill between items leaves the first
-  attempts settled and the next run starts at the unsettled item; a
-  corrupt record fails the replay; every digest, bound, and refusal has
-  a named fixture.
+  and each attempt gets one terminal
+  (`items_run_in_order_and_each_attempt_gets_one_terminal`); a failed
+  item does not abort the queue
+  (`a_failed_item_does_not_abort_the_queue`); a refused queue writes
+  nothing (`a_refused_queue_writes_no_journal`) and every parse
+  refusal names its line (`queue_file_refusals_name_the_line`, with the
+  grammar's comments, blanks, and CRLF proven
+  `comments_blank_lines_and_crlf_are_not_items`); a changed file is
+  refused (`a_changed_file_is_refused_rather_than_resumed`); a kill
+  between items leaves the first attempts settled and the next run
+  starts at the unsettled item, with the interrupted attempt settled
+  `unknown` first (`a_kill_between_items_is_continued_not_restarted`),
+  a second resume does nothing at all
+  (`a_second_resume_is_idempotent`), and run identities continue across
+  runs (`run_identities_continue_across_runs`); a stop signal closes
+  the run early with the rest still pending
+  (`a_stopped_run_closes_early_and_leaves_the_rest_pending`); a
+  corrupt record fails the replay
+  (`corrupt_records_fail_the_replay`) and a mixed journal fails both
+  paths (`a_journal_that_mixes_two_queue_files_is_refused_by_both_paths`);
+  each attempt carries the session's durable cursor
+  (`the_journal_records_the_session_cursor_per_attempt`) and terminal
+  text is bounded at write time, with the full length still carried
+  (`long_terminal_text_is_bounded_at_write_time`).
 - `crates/eve-cli/tests/queue.rs` — the shipped binary end to end with
   the local echo provider: three queued items produce three journaled
-  `completed` outcomes readable by `eve queue status`, a `SIGKILL`
-  mid-queue followed by a second `eve queue run` continues rather than
-  restarting (asserted by the absence of a second start for the
-  settled items and by the echoed turn count), and a queue file edited
-  between runs is refused.
+  `completed` outcomes readable by `eve queue status`
+  (`three_items_run_headless_and_each_outcome_is_journaled`), a
+  `SIGKILL` mid-queue followed by a second `eve queue run` continues
+  rather than restarting
+  (`a_killed_run_is_continued_not_restarted`), a queue file edited
+  between runs is refused (`an_edited_queue_file_is_refused`), a
+  session-command item fails without taking the queue down
+  (`a_session_command_item_fails_without_aborting_the_queue`), and a
+  malformed file refuses before anything runs
+  (`a_malformed_queue_file_refuses_before_anything_runs`).
 - `crates/eve-cli/src/queue.rs` — argv parsing that fails closed before
   any filesystem work, and the per-item turn host.
-- `crates/eve-queue/src/lib.rs` — unit fixtures for the record codec, the
-  digest, and the projection.
+- `crates/eve-queue/src/lib.rs` — unit fixtures for the record codec
+  over every record shape including a hostile one
+  (`the_record_codec_round_trips_every_shape`), the digest
+  (`the_digest_is_stable_and_hex`, `digests_change_with_the_bytes`),
+  char-boundary truncation
+  (`summaries_truncate_at_a_char_boundary`), the run policy codec
+  (`run_policies_round_trip`), identity shapes
+  (`item_and_run_identities_reject_bad_shapes`), and an empty journal
+  reading empty without creating anything
+  (`a_journal_with_no_records_reads_empty`).
