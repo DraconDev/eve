@@ -280,6 +280,59 @@ fn schema_rejects_before_policy_is_consulted() {
     assert_eq!(seqs(&gate), (1..=10).collect::<Vec<u64>>());
 }
 
+/// A per-tool rule beats the default in **both** directions.
+///
+/// The safety doc used to say `/policy deny` "owns every tool, pin
+/// included". It does not: `ApprovalPolicy::rule_for` is per-tool first,
+/// unconditionally, so a `Deny` default with a per-tool `Allow` pin
+/// admits that tool. The existing fixtures only ever exercised the
+/// *loosening* direction (a `Deny` default with an `Ask` pin), which
+/// reads the same way and hides the asymmetry entirely.
+///
+/// This pins the real precedence rather than the aspirational one, and
+/// the doc now says so. It matters because the tightening direction is
+/// the one an operator's threat model leans on, and it is the direction
+/// that would be silently wrong the moment a per-tool setter ships: a
+/// stale `Allow` pin left in host config would re-admit a tool under a
+/// session that had denied everything.
+#[test]
+fn a_per_tool_rule_beats_a_deny_default_in_both_directions() {
+    // Direction 1 (the loosening one, already relied on elsewhere): a
+    // Deny default with an Ask pin consults the approver.
+    let consulted = Rc::new(RefCell::new(Vec::new()));
+    let mut loosening = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Deny).with_rule("tool/read".to_string(), PolicyRule::Ask),
+    );
+    loosening.set_approver(Box::new(Scripted::allow(&consulted)));
+    loosening
+        .check("tool/read", br#"{"path": "a"}"#)
+        .expect("the per-tool Ask wins over the Deny default");
+
+    // Direction 2 (the tightening one, asserted nowhere before): a
+    // Deny default with an Allow pin still *admits* that tool, because
+    // the per-tool rule is consulted first in both directions.
+    let mut tightening = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Deny).with_rule("tool/read".to_string(), PolicyRule::Allow),
+    );
+    tightening.check("tool/read", br#"{"path": "b"}"#).expect(
+        "the shipped precedence is per-tool first: this documents what the code does, \
+             not what the old doc claimed",
+    );
+    // And a tool with no pin is still denied, so the default is not
+    // being ignored wholesale.
+    match tightening
+        .check("tool/write", br#"{"path": "c"}"#)
+        .expect_err("an unpinned tool still follows the Deny default")
+    {
+        ApprovalError::Denied { decision, .. } => {
+            assert_eq!(decision, ApprovalDecision::DeniedByPolicy);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
 #[test]
 fn ask_approves_once_per_session_then_remembers() {
     let consulted = Rc::new(RefCell::new(Vec::new()));

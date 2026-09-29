@@ -23,8 +23,20 @@ this executable policy remains authoritative.
   session and survive restarts through persisted approvals, so the
   cost is one `y` per classified operation until the session grant
   applies. `/policy allow` cannot relax this by accident — only
-  the flag releases it; `/policy deny` owns every tool, pin
-  included. `/edit` is not one of those four names: it previews a
+  the flag releases it (`destructive_gate_asks_once_then_caches` types
+  `/policy allow` and requires the four tools to stay Ask).
+  **Precedence, stated as the code actually implements it:** a per-tool
+  rule beats the default in *both* directions, so a `Deny` default does
+  **not** override a per-tool `Allow` pin
+  (`a_per_tool_rule_beats_a_deny_default_in_both_directions`, which pins
+  the tightening direction the older fixtures never covered). *This
+  corrects an earlier draft of this document*, which said `/policy
+  deny` "owns every tool, pin included" — the policy object does not
+  implement that, and the two directions are easy to confuse. It is not
+  reachable from the product today: there is no CLI setter for per-tool
+  rules, so pins are host configuration only. Anyone adding that setter
+  must decide the precedence deliberately rather than inherit this one.
+  `/edit` is not one of those four names: it previews a
   diff, remains user-invoked, and model-originated `tool/edit` calls
   are forced through the explicit approval seam.
 - **Project trust (`ask`/`always`/`never`).** The first open of a
@@ -70,10 +82,13 @@ this executable policy remains authoritative.
 
 ## Negative fixtures
 
-- Trust matrix (`ask`/`always`/`never` + forget) and the
-  destructive on/off/persisted-grant behavior are pinned in
-  `crates/eve-cli/src/session.rs` tests and
-  `crates/eve-config/tests/trust.rs`.
+- Trust matrix (`ask`/`always`/`never` + forget) is pinned by
+  `project_trust_matrix` and the eve-config trust fixtures; the
+  destructive gate's on/off matrix and its persisted grants by
+  `destructive_flag_matrix` and `destructive_gate_asks_once_then_caches`;
+  the policy default's persistence by `policy_default_survives_reopen`;
+  and the precedence itself by
+  `a_per_tool_rule_beats_a_deny_default_in_both_directions`.
 - A torn trust store or user config fails closed (undecided /
   prompts on) with a one-line notice — never a refusal to start,
   never a silent grant.
