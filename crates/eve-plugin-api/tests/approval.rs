@@ -93,6 +93,9 @@ fn catalog() -> ToolCatalog {
 struct Scripted {
     answers: Vec<Result<bool, String>>,
     consulted: Rc<RefCell<Vec<String>>>,
+    /// Answer yes without consuming a scripted answer; set by
+    /// [`Scripted::allow_always`].
+    always: bool,
 }
 
 impl Scripted {
@@ -100,6 +103,17 @@ impl Scripted {
         Self {
             answers: vec![Ok(true)],
             consulted: Rc::clone(consulted),
+            always: false,
+        }
+    }
+
+    /// Says yes every time it is consulted, for the cases where the
+    /// property under test is *how many times* it gets consulted.
+    fn allow_always(consulted: &Rc<RefCell<Vec<String>>>) -> Self {
+        Self {
+            answers: Vec::new(),
+            consulted: Rc::clone(consulted),
+            always: true,
         }
     }
 }
@@ -107,6 +121,9 @@ impl Scripted {
 impl Approver for Scripted {
     fn decide(&mut self, request: &ApprovalRequest<'_>) -> Result<bool, String> {
         self.consulted.borrow_mut().push(request.tool.to_string());
+        if self.always {
+            return Ok(true);
+        }
         if self.answers.is_empty() {
             return Ok(false);
         }
@@ -310,6 +327,67 @@ fn ask_approves_once_per_session_then_remembers() {
     );
 }
 
+/// One approval covers one tool.
+///
+/// The contract says the approver "cannot grant beyond one tool", and
+/// no fixture had two `Ask` tools in one gate -- so nothing showed that
+/// a grant is keyed to the tool that was asked about. A grant cached on
+/// the gate rather than per tool, or keyed to the approver instead of
+/// the call, would let one yes become a standing yes for every other
+/// `Ask` tool in the session: the operator approved a read, and a write
+/// ran without ever being put to them. That is the escalation this
+/// rule exists to stop, and it is invisible while only one tool is Ask.
+#[test]
+fn an_approval_covers_only_the_tool_that_was_asked_about() {
+    let consulted = Rc::new(RefCell::new(Vec::new()));
+    let mut gate = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Ask)
+            .with_rule("tool/read".to_string(), PolicyRule::Ask)
+            .with_rule("tool/write".to_string(), PolicyRule::Ask),
+    );
+    gate.set_approver(Box::new(Scripted::allow_always(&consulted)));
+    gate.check("tool/read", br#"{"path": "a"}"#)
+        .expect("asked and allowed");
+    // A *different* Ask tool is put to the approver, not waved through
+    // on the read's approval.
+    gate.check("tool/write", br#"{"path": "b"}"#)
+        .expect("asked separately and allowed");
+
+    assert_eq!(
+        consulted.borrow().as_slice(),
+        &["tool/read".to_string(), "tool/write".to_string()],
+        "each Ask tool is consulted in its own right: one grant is not a session-wide yes"
+    );
+    // Repeating the read rides its own remembered grant; the write does
+    // not inherit the read's, and vice versa.
+    gate.check("tool/read", br#"{"path": "c"}"#)
+        .expect("the read remembers its own approval");
+    gate.check("tool/write", br#"{"path": "d"}"#)
+        .expect("the write remembers its own approval");
+    assert_eq!(
+        consulted.borrow().len(),
+        2,
+        "a remembered grant is per tool, so no further consultation happens"
+    );
+    assert_eq!(
+        gate.session_approvals(),
+        vec!["tool/read".to_string(), "tool/write".to_string()],
+        "the session records one grant per approved tool, and only for Ask tools"
+    );
+    // And the decisions read the way the policy says: two asks, then two
+    // remembered grants -- never an Allow that was never given.
+    assert_eq!(
+        decisions(&gate),
+        vec![
+            ApprovalDecision::AllowedByAsk,
+            ApprovalDecision::AllowedByAsk,
+            ApprovalDecision::AllowedBySession,
+            ApprovalDecision::AllowedBySession,
+        ]
+    );
+}
+
 #[test]
 fn refusal_and_hook_failure_prevent_dispatch() {
     // A refusing approver denies without granting.
@@ -317,6 +395,7 @@ fn refusal_and_hook_failure_prevent_dispatch() {
     let mut gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Ask));
     gate.set_approver(Box::new(Scripted {
         answers: vec![Ok(false)],
+        always: false,
         consulted: Rc::clone(&consulted),
     }));
     let err = gate.check("tool/read", br#"{"path": "a"}"#).unwrap_err();
@@ -332,6 +411,7 @@ fn refusal_and_hook_failure_prevent_dispatch() {
     let mut gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Ask));
     gate.set_approver(Box::new(Scripted {
         answers: vec![Err("hook wedged".to_string())],
+        always: false,
         consulted: Rc::clone(&consulted),
     }));
     let err = gate.check("tool/read", br#"{"path": "a"}"#).unwrap_err();

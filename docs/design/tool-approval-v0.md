@@ -30,9 +30,11 @@ in host-provided `ToolDescriptor`s:
   directions: every descriptor names a **committed tool** (unknown →
   `UnknownTool`), and every committed tool has **exactly one**
   descriptor (undescribed → `UndescribedTool`, duplicate →
-  `DuplicateTool`). Providers and hooks need no descriptors.
+  `DuplicateTool`) (`catalog_build_fails_in_every_direction`). Providers
+  and hooks need no descriptors.
 - Discovery is `catalog.iter()`: name, owning plugin, description,
-  schema. Descriptors are host config in v0; manifest-carried schemas
+  schema (`discovery_lists_tools_with_owners_and_schemas`).
+  Descriptors are host config in v0; manifest-carried schemas
   are future work, not claimed.
 
 ## Schema validation (before policy)
@@ -42,7 +44,10 @@ malformed call is rejected as malformed — never approved, never
 asked, never dispatched:
 
 - Args must parse as a top-level JSON object (dependency-free,
-  bounded reader; depth cap 32 inherited).
+  bounded reader; depth cap 32 inherited), and validation runs before
+  policy is consulted at all — a malformed call is never approved, never
+  asked, and never reaches an approver
+  (`schema_rejects_before_policy_is_consulted`).
 - Required fields present with matching kinds; optional fields, when
   present, match; **unknown fields rejected** (strict: catches agent
   hallucinations at the gate, documented as v0 strictness).
@@ -64,11 +69,15 @@ default). The gate (`ApprovalGate`) resolves a schema-valid call:
   else consult the approver hook: approve → remember for the session
   and grant (`AllowedByAsk`); refuse → deny (`DeniedByAsk`); hook
   error → deny fail-closed (`DeniedHookFailed`, reason carried).
-- `Deny` → deny (`DeniedByPolicy`); the approver is never consulted.
+- `Deny` → deny (`DeniedByPolicy`); the approver is never consulted
+  (a consultation record proves it, not just the decision).
 - Headless gate (no approver installed): any `Ask` denies loudly
-  (`DeniedHeadless`). Ask without a decider is not silent approval.
+  (`DeniedHeadless`) — Ask without a decider is not silent approval
+  (`headless_ask_denies_loudly_without_a_decider`).
 - Unknown tools and schema failures deny before policy
   (`UnknownTool`, `SchemaRejected`).
+- A refusal and a hook failure both deny, with the reason carried
+  (`refusal_and_hook_failure_prevent_dispatch`).
 
 ## Session scope and audit
 
@@ -78,10 +87,17 @@ default). The gate (`ApprovalGate`) resolves a schema-valid call:
 - Every `check` appends one `ApprovalRecord { seq, tool, plugin,
   decision, detail }` with dense `seq` from 1. The log is the audit
   trail: the owner drains it into the session journal (EVE-19 loop);
-  the gate itself persists nothing.
+  the gate itself persists nothing
+  (`audit_log_covers_every_path_with_provenance`).
 - `Approver::decide` receives tool, owning plugin, and the
   schema-validated args bytes. It answers approve/refuse/fail; it
   cannot grant beyond one tool, and `Deny`-ruled tools never reach it.
+  **One grant, one tool** — a grant is keyed to the tool that was asked
+  about, so a second `Ask` tool is put to the approver in its own right
+  rather than inheriting the first tool's yes
+  (`an_approval_covers_only_the_tool_that_was_asked_about`; the
+  `Deny` half is the other direction of the same rule, and the
+  remembering behaviour is `ask_approves_once_per_session_then_remembers`).
 
 ## Bounds
 
