@@ -142,30 +142,84 @@ contract's whole point is that coordination lives in the plugin.
 ## Fixture-based verification requirements (for the full supervision extension)
 
 The full supervision implementation must ship fixtures proving each claim
-below. EVE-63 instead ships bounded-stream, fresh-context, persistence, and
-failure-record fixtures in `crates/eve-subagents/src/lib.rs`:
+below. What the extension *already* proves, through the supervised
+process fan-out, is marked **shipped** below with the test that proves
+it; what it does not prove is marked **future**, and no shipped
+behaviour is claimed for it. EVE-63's own four fixture kinds live in
+`crates/eve-subagents/src/lib.rs`: the bounded stream
+(`spawn_bounds_stream_and_journals_both_sides`), the fresh review
+context (`review_is_fresh_and_journaled`), the durable record
+(`wire_records_round_trip_without_free_text_delimiter_risk`), and the
+failure record
+(`output_bound_fails_closed_and_records_failure`,
+`abandoning_a_begun_child_settles_it_failed_in_both_journals`). A
+fan-out begins every child before it settles any
+(`a_fan_out_begins_every_child_before_it_settles_any`), and a reader
+can replay the handoff journal while it is still being written
+(`a_reader_reads_a_journal_a_fan_out_is_still_writing`).
 
 1. Depth refusal: spawn at the cap journals `refused-depth` with no
-   session dir created and no process spawned.
+   session dir created and no process spawned. **Future** — no
+   `refused-depth` record exists and no cap is stamped. What holds the
+   property today is absence, not a counter: a child refuses a brief
+   that is a session command
+   (`a_worker_refuses_a_brief_that_is_a_session_command`).
 2. Concurrency cap: `max_children + 1` concurrent spawns queue or
    refuse per config; overflow refuses loudly with the brief hash.
+   **Partly shipped** — the fan-out refuses rather than queues, before
+   any child exists: a relative worker program
+   (`a_relative_worker_program_is_refused_before_any_child_exists`),
+   a refused plan (`a_plan_refuses_before_any_child_exists`), and a
+   worker count over `MAX_WORKERS`
+   (`a_fan_out_needs_a_count_and_a_brief`). The brief hash and the
+   queueing branch are **future**.
 3. Budget carving: spawn reserves up front; over-budget spawn
-   refuses; dead-child spend charges in full against the parent
-   ledger (ledger balances asserted).
+   refuses; dead-child spend charges in full against the parent ledger
+   (ledger balances asserted). **Partly shipped** — the per-handoff
+   budget is enforced before an attempt can complete
+   (`every_child_counter_is_enforced_before_completion`) and an
+   over-budget answer settles rather than truncating
+   (`output_bound_fails_closed_and_records_failure`). Carving a child's
+   budget out of a parent quota, and reconciling the child's spend back
+   to it, is **future**.
 4. Cancel-all reaps all: parent cancel with N live children leaves
-   zero child processes (process-table assertion) and N
-   `cancelled` terminals before the parent's own.
-5. Unknown propagation: a child cancelled mid-call delivers Unknown
-   to the parent, never a fabricated result.
-6. No escalation: a child catalog without the spawn tool cannot
-   spawn (attempt fails at the gate); depth-keyed policy denies a
-   configured tool below its allowed depth.
-7. Provenance replay: every terminal names session + final sequence;
-   a result payload without a producing session is rejected by the
-   admission helper.
+   zero child processes (process-table assertion) and N `cancelled`
+   terminals before the parent's own. **Shipped** — a raised stop
+   signal settles every worker it started
+   (`a_raised_stop_signal_settles_every_worker_it_started`) and a
+   finished fan-out leaves no worker process behind
+   (`a_completed_fan_out_leaves_no_worker_process_behind`).
+5. Unknown propagation: a child cancelled mid-call delivers Unknown to
+   the parent, never a fabricated result. **Shipped** — a worker
+   killed mid-call settles with its effects unknown rather than open
+   (`a_killed_worker_is_settled_failed_rather_than_left_open`), and a
+   worker past the call deadline is killed and settled
+   (`a_worker_that_never_answers_is_killed_at_the_deadline_and_settled`).
+6. No escalation: a child catalog without the spawn tool cannot spawn
+   (attempt fails at the gate); depth-keyed policy denies a configured
+   tool below its allowed depth. **Partly shipped** — no escalation is
+   proved by absence, because a worker refuses a session-command brief
+   (`a_worker_refuses_a_brief_that_is_a_session_command`).
+   Depth-keyed policy is **future**: no depth is stamped anywhere.
+7. Provenance replay: every terminal names session + final sequence; a
+   result payload without a producing session is rejected by the
+   admission helper. **Partly shipped** — a child identity that
+   collides with its parent is refused before any journal is touched
+   (`request_rejects_parent_identity_and_oversized_input_before_journal`),
+   and every worker's terminal names that worker's own session
+   (`one_session_runs_a_fan_out_and_journals_every_worker`). A reader
+   never guesses a worker's fate from a missing terminal: a spawn with
+   none reads as running
+   (`a_worker_spawned_without_a_terminal_reads_as_running`). The final
+   sequence in the terminal and the admission helper that refuses a
+   payload without a producing session are **future**.
 8. Orphan impossibility: killing the parent handle (drop) with live
    children reaps them (Drop contract like supervision shutdown —
-   best-effort kill, journaled where a writer still exists).
+   best-effort kill, journaled where a writer still exists). **Shipped**
+   — a worker that never starts still ends with a terminal in both
+   journals (`a_program_that_cannot_start_settles_every_worker_it_was_promised`)
+   and no worker process outlives the run
+   (`a_completed_fan_out_leaves_no_worker_process_behind`).
 
 Non-goals for v0: cross-child messaging, child-to-parent streaming
 (results only, at termination), migration of a child between
