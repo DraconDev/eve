@@ -12,21 +12,33 @@ log is append-only truth.
 - **Allow**: dispatch at once. The grant records `AllowedByPolicy`;
   call frames plus bounded output journal; the view shows the
   output and a view-local `[approval tool/shell: …]` line naming
-  the authority.
+  the authority (`shell_output_truncates_at_cap` for the capped-output
+  path, at a lowered cap).
 - **Deny**: dispatch headless (no approver consulted). Nothing
   runs; the `DeniedByPolicy` row journals as its own
   approval-record turn, shown back verbatim so view and journal
   converge. The loop itself journals nothing on deny — a pinned
-  core invariant — so the session transcripts the decision
-  exactly once at its own layer.
+  core invariant, and the refusal is visible to the model with no
+  approval row
+  (`model_sandbox_refusal_is_visible_without_an_approval_record`) — so
+  the session transcripts the decision
+  exactly once at its own layer. A stored approval rule naming an
+  unknown tool fails closed rather than being honoured
+  (`unknown_stored_approval_rule_fails_closed`), and a kill while an
+  Ask is pending settles the call instead of leaving it open
+  (`killed_pending_approval_fails_closed`).
 - **Ask**: the first escape pauses for the active frontend approval prompt
   (`y allow / n deny: allow tool/shell <command>?`), rendered from the
-  existing `PermissionPrompt` with the decision hint first. `y` seeds one approval and dispatches — the gate caches
+  existing `PermissionPrompt` with the decision hint first
+  (`ask_pauses_for_prompt`, and the keyboard precedence in
+  `pending_approval_keeps_keyboard_priority_over_an_open_palette`). `y` seeds one approval and dispatches — the gate caches
   it, so later escapes skip the prompt and record
-  `AllowedBySession`. `n` seeds one refusal and still dispatches,
+  `AllowedBySession` (`ask_yes_caches_session_approval`). `n` seeds one refusal and still dispatches,
   so the `DeniedByAsk` row exists before it journals; refusals
-  never cache, so the next escape re-prompts. `Esc` backs out:
-  nothing runs, nothing journals, no audit row. Other keys are
+  never cache, so the next escape re-prompts
+  (`ask_no_records_denial_and_reprompts`). `Esc` backs out:
+  nothing runs, nothing journals, no audit row
+  (`ask_esc_cancels_cleanly`). Other keys are
   swallowed while the modal owns the keyboard.
 
 ## Machinery
@@ -40,7 +52,21 @@ log is append-only truth.
   ships no JSON dependency, and the gate schema-validates before
   the executor decodes). Anything else fails closed.
 - The executor stashes rendered output for display; the echoed
-  `$ command` line excerpts at 512 chars so granted output always
-  fits the admission bound (both capped streams plus slack).
+  `$ command` line excerpts at 512 chars so a long typed line never
+  inflates the call's charge. **What actually bounds one call is the
+  executor cap**, not the admission constant: a shell call admits with
+  `max_output_bytes = 2 * SHELL_OUTPUT_MAX + 2048`, and the executor
+  truncates at `SHELL_OUTPUT_MAX` *before* the charge, so the charged
+  bytes never approach a single stream's worth. *This corrects an earlier
+  draft*, which said the 512 excerpt exists "so granted output always
+  fits the admission bound (both capped streams plus slack)" — that
+  attribution is not demonstrable: nothing can distinguish `1 *` from
+  `2 *` on the CLI path, because the cap already bounds the charge.
+  What is demonstrable is the band between them, and it is pinned: a
+  call whose output exceeds one cap is **executed and truncated**,
+  never refused by its own admission bound
+  (`a_shell_call_larger_than_one_output_cap_is_still_admitted`, at the
+  shipped defaults — the existing truncation fixture lowers the cap to
+  64 bytes, so no fixture covered the default band).
 - Call ids are `shell-{n}` from a session counter — unique per
   session, stable in the journal.

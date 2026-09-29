@@ -7855,6 +7855,56 @@ mod tests {
         );
     }
 
+    /// The admission bound really is "both capped streams plus slack",
+    /// and a real shell call fits inside it.
+    ///
+    /// The session admits a shell call with
+    /// `max_output_bytes = 2 * SHELL_OUTPUT_MAX + PERMISSION_DETAIL_MAX`,
+    /// and the design doc says the echoed `$ command` line is excerpted at
+    /// 512 chars "so granted output always fits the admission bound (both
+    /// capped streams plus slack)". Nothing pinned that arithmetic: the
+    /// existing truncation fixture lowers the executor cap to **64 bytes**,
+    /// so the slack is never exercised, and a regression that read
+    /// `SHELL_OUTPUT_MAX + 2048` would refuse legitimate calls whose
+    /// output sits between one cap and two — a self-inflicted denial the
+    /// operator sees as the sandbox talking.
+    ///
+    /// This drives the shipped defaults: a command whose output exceeds one
+    /// cap (8 KiB) but is comfortably under the bound, which is exactly the
+    /// band a wrong constant would break.
+    #[test]
+    fn a_shell_call_larger_than_one_output_cap_is_still_admitted() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // `seq 1 2000` is ~9.9 KiB: past one 8 KiB cap, under the
+        // 2 * cap + 2048 admission bound. No cap is lowered here.
+        type_line(&mut session, "!seq 1 2000");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            assistant
+                .iter()
+                .any(|text| text.contains(&format!("truncated at {SHELL_OUTPUT_MAX} bytes"))),
+            "the output is truncated at the shipped cap, so it was executed rather than refused: {assistant:?}"
+        );
+        assert!(
+            !assistant
+                .iter()
+                .any(|text| text.contains("refused") || text.contains("denied")),
+            "a call the admission bound was sized for must not be refused by it: {assistant:?}"
+        );
+        assert!(
+            assistant.iter().any(|text| text.contains("2000")),
+            "the tail of the output survived, so the cap kept the head: {assistant:?}"
+        );
+    }
+
     /// A hung command dies at the timeout with partial output kept.
     #[test]
     fn shell_timeout_kills_and_keeps_partial() {
