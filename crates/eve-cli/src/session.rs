@@ -237,8 +237,16 @@ impl Sandbox {
         }
     }
 
-    /// Refuses shell dispatch at `ReadOnly`; everything else runs
-    /// (workspace containment happens via the spawn working dir).
+    /// Refuses shell dispatch at `ReadOnly`; everything else runs.
+    ///
+    /// `Workspace` is *not* a working-directory hint: `shell_command`
+    /// re-execs the shell under `unshare` (user + mount namespace,
+    /// forked), populates a private tmpfs root, bind-mounts the project
+    /// read-only, and `chroot`s into it. This comment used to say
+    /// "workspace containment happens via the spawn working dir", which
+    /// described an earlier design and under-read the code by a
+    /// namespace -- a reader checking the boundary would have taken the
+    /// weaker claim as the real one.
     fn check_shell(&self) -> Result<(), String> {
         if self.level == SandboxLevel::ReadOnly {
             return Err("sandbox read-only: shell escapes disabled".to_string());
