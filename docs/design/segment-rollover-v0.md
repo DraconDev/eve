@@ -16,7 +16,7 @@ One segment set per session is a directory chosen by the host (e.g.
 `seg-000002.evej`, …). There is no manifest file: the dense numeric order IS
 the manifest, so there is no second source of truth to reconcile after a
 crash. Gaps in the numeric order refuse to open (missing history is a visible
-error, never a silent skip). Unknown files in the directory are ignored only
+error, never a silent skip) (`gap_refuses_open`). Unknown files in the directory are ignored only
 if they do not match the `seg-*.evej` pattern; lock (`*.lock`) and recovery
 (`*.recovery`) sidecars live next to their segment, never inside another
 segment's bytes.
@@ -51,19 +51,30 @@ make the active segment exceed `max_segment_bytes`, the writer seals the
 active segment (flush + `sync_all` + parent-dir sync, exactly the EVE-08
 namespace rule) and creates the next index with `create_new` (header file-sync
 + parent-dir sync before exposure, the EVE-09 facade rule). The pending frame
-goes wholly into the new segment; frames are never split across segments. An
+goes wholly into the new segment; frames are never split across segments
+(`rollover_is_lossless_and_byte_exact_across_segments`, which replays a
+multi-segment set and a single journal built from the same envelopes and
+compares raw bytes plus sequences). An
 empty head never triggers rollover — only the trailing segment may be empty,
 so sealing an empty head would brick the set; an oversized first frame is
-admitted whole into the current head.
+admitted whole into the current head
+(`oversized_first_frame_is_admitted_without_sealing_an_empty_head`).
+A refused append or rollover leaves no empty segment behind
+(`rejected_inputs_leave_no_empty_segments`).
 
 Sequences stay dense and session-wide across the boundary: the first sequence
 of segment N+1 is exactly one past the last sequence of segment N. The first
 segment starts at 1. Rollover never resets, skips, or reuses a sequence. A
 crash between seal and create leaves a sealed prefix plus no next segment;
 recovery reopens the sealed prefix and creates the next segment on the next
-append. A crash after `create_new` but before the first frame leaves an empty
+append (`reopen_continues_dense_history_across_rollover`). A crash after
+`create_new` but before the first frame leaves an empty
 trailing segment (header only); open accepts it as the active head and the
-next append continues there — it is not deleted.
+next append continues there — it is not deleted
+(`an_empty_trailing_segment_is_kept_and_the_next_append_continues_in_it`,
+which builds that exact artifact from `create_new` plus a strict-mode
+header and requires the segment to survive the open, be indexed as an
+empty head, and receive the next append at a dense sequence).
 
 ## Incremental index (no whole-history reads)
 
@@ -90,7 +101,9 @@ active head under the single-writer lock, but history loaded from any
 segment's sidecar is still surfaced rather than dropped). Consumers may stop
 early: iteration opens segment files lazily in order and opens no further
 segment files after the consumer returns `false` (the in-progress segment
-drains without invoking the visitor). There is no `collect`-all API on the segment reader;
+drains without invoking the visitor)
+(`incremental_replay_stops_between_segments_and_stays_usable` — the early
+stop yields exactly the consumed prefix and leaves the reader usable). There is no `collect`-all API on the segment reader;
 callers that need owned history perform their own explicitly bounded
 collection.
 
@@ -103,7 +116,8 @@ comparing raw bytes plus sequences.
 ## Version gate
 
 Incompatible record versions fail visibly at open and during replay, never by
-skipping. Unknown journal format versions refuse with `FormatVersion`;
+skipping (`incompatible_versions_fail_visibly`). Unknown journal format
+versions refuse with `FormatVersion`;
 envelope decode/schema failures refuse with the existing `Envelope` /
 `MissingPlugin` typed errors, naming the offending segment index. A set whose
 segments disagree on format version or writer metadata refuses to open even

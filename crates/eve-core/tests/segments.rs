@@ -101,6 +101,121 @@ fn oversized_first_frame_is_admitted_without_sealing_an_empty_head() {
 }
 
 #[test]
+/// A crash between `create_new` and the first frame leaves a header-only
+/// trailing segment. The contract says that segment is *not* deleted:
+/// open accepts it as the active head and the next append continues
+/// there, so no index is created and no sequence is skipped.
+///
+/// That is a rule about recovery shape, not about bytes — nothing was
+/// acknowledged in the lost segment, so the lossless fixtures all pass
+/// whether or not the segment is tidied away. What would break is the
+/// documented behaviour itself: an "empty trailing segments are just
+/// wasted space" cleanup would make the next append create a *new*
+/// segment and re-derive its base, and every existing fixture would
+/// still pass. The artifact is built from the same primitive the writer
+/// uses (`create_new` plus a strict-mode header), so it is the real
+/// on-disk shape of that crash, not a hand-rolled imitation.
+#[test]
+fn an_empty_trailing_segment_is_kept_and_the_next_append_continues_in_it() {
+    let root = dir("empty-trailing");
+    let set_dir = root.join("set.segments");
+    {
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            config(),
+        )
+        .unwrap();
+        for seq in 1..=6 {
+            writer.append(&raw(seq)).unwrap();
+        }
+        assert_eq!(writer.high_water().map(|s| s.get()), Some(6));
+    }
+    // The crash artifact: a header-only segment at the next index,
+    // carrying the same v2 writer metadata a strict segment 1 carries.
+    let sealed_before = std::fs::read_dir(&set_dir).unwrap().count();
+    let last_index = std::fs::read_dir(&set_dir)
+        .unwrap()
+        .map(|entry| {
+            entry
+                .expect("the set lists")
+                .file_name()
+                .to_string_lossy()
+                .rsplit('-')
+                .next()
+                .and_then(|raw| {
+                    raw.strip_suffix(".evej")
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .expect("a seg-NNNNNN.evej name")
+        })
+        .max()
+        .expect("the set has at least one segment");
+    let empty_segment = set_dir.join(format!("seg-{:06}.evej", last_index + 1));
+    {
+        use std::fs::OpenOptions;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&empty_segment)
+            .expect("create_new, exactly as rollover does before the first frame");
+        let journal =
+            eve_core::journal::Journal::create_with_extension(file, session(), &[0_u8; 17])
+                .expect("the header lands");
+        drop(journal);
+    }
+
+    // Open accepts it, indexes it as an empty head, and does not delete it.
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, config())
+            .unwrap();
+    let summaries = writer.summaries();
+    let head = summaries.last().expect("the trailing segment is indexed");
+    assert_eq!(
+        head.count, 0,
+        "an empty trailing segment contributes no records"
+    );
+    assert_eq!(
+        head.base_sequence, None,
+        "and no base: it is the head, not a continuation"
+    );
+    assert!(
+        empty_segment.is_file(),
+        "the empty trailing segment is kept, not tidied away"
+    );
+    assert_eq!(
+        std::fs::read_dir(&set_dir).unwrap().count(),
+        sealed_before + 1,
+        "open added and removed nothing"
+    );
+
+    // The next append continues there: same index, dense sequence.
+    writer.append(&raw(7)).unwrap();
+    assert_eq!(writer.high_water().map(|s| s.get()), Some(7));
+    let after = writer.summaries();
+    assert_eq!(
+        after.last().expect("still the head").count,
+        1,
+        "the record landed in the empty trailing segment, not a new one"
+    );
+    let mut seen = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                seen.push(record.event().sequence.get());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        vec![1, 2, 3, 4, 5, 6, 7],
+        "history is dense across the recovered head"
+    );
+}
+
 fn rollover_is_lossless_and_byte_exact_across_segments() {
     let root = dir("rollover");
     let set_dir = root.join("set.segments");
