@@ -5,7 +5,10 @@ over their stdio, issues sequential calls with deadlines, and owns every
 child lifetime: unexpected death, malformed output, or a missed deadline
 kills, reaps, and unregisters the child while the host stays usable.
 Crash, hang, malformed-output, and shutdown fixtures prove host
-responsiveness. This is **not a sandbox** (see Ambient authority).
+responsiveness (`crash_reports_status_and_host_survives`,
+`stalled_startup_is_dropped_and_writer_reopens`,
+`cooperative_plugin_drains_through_cancel`,
+`ignored_cancel_escalates_to_bounded_kill_and_durable_unknown`). This is **not a sandbox** (see Ambient authority).
 
 ## Activation is explicit
 
@@ -16,7 +19,8 @@ responsiveness. This is **not a sandbox** (see Ambient authority).
   and reads exactly one frame back within `handshake_deadline`.
   Anything else (timeout, EOF/exit, rejection, malformed bytes) kills
   and reaps the child and returns a provenanced error. No half-open
-  child is ever registered.
+  child is ever registered
+  (`hang_hits_handshake_deadline`, `activation_is_explicit_and_roundtrip_echoes`).
 - One child per plugin id. A second spawn for a running id is
   `AlreadyRunning`, not a replacement: replacement would orphan the
   first child's lifetime.
@@ -27,12 +31,20 @@ responsiveness. This is **not a sandbox** (see Ambient authority).
   Each call carries a caller deadline; the pump loop ignores advisory
   events and returns only the correlated response id. A response for an
   unknown id, a missed deadline, EOF, or a decoder fault kills, reaps,
-  and unregisters the child with its bounded stderr tail attached.
+  and unregisters the child with its bounded stderr tail attached
+  (`hang_call_hits_deadline_and_kills`, `malformed_output_kills_and_reports`,
+  `call_write_obeys_deadline_when_child_stops_draining_stdin`).
 - Success bytes are charged to a per-call `CallOutputBudget` (64 KiB).
   Over-limit output kills the child and fails the call: truncation
-  would be a silent lie, and the connection is no longer trustworthy.
+  would be a silent lie, and the connection is no longer trustworthy
+  (`oversize_reply_kills_without_truncation`).
 - Plugin error responses (`CallFailed` with code/message) are ordinary
-  outcomes, not supervision failures: the child stays registered.
+  outcomes, not supervision failures: the child stays registered, and
+  answers the next call
+  (`a_plugin_error_is_an_outcome_and_the_child_stays_registered`, driven
+  by a fixture plugin that fails its first call and then stays alive: a
+  refused tool call must not tear down the session's plugin, which is
+  what routing it through the fatal kill-reap-remove path would do).
 
 ## Bounded pipes
 
@@ -42,7 +54,7 @@ responsiveness. This is **not a sandbox** (see Ambient authority).
 - Stderr drains on its own thread into a last-N-bytes ring
   (`stderr_cap_bytes`, default 64 KiB) with a truncation flag, so a
   flooding child cannot grow the host. The tail rides along on fatal
-  errors for diagnosis.
+  errors for diagnosis (`stderr_flood_stays_bounded_on_a_live_child`).
 - The frame channel holds at most 16 frames: a chatty child backs up on
   its own full pipe (natural backpressure), never on host memory.
 
@@ -50,9 +62,11 @@ responsiveness. This is **not a sandbox** (see Ambient authority).
 
 `spawn_supervised` retries spawn-plus-handshake at most `max_restarts`
 times with `base * 2^attempt` capped at `restart_max` between attempts
-(pure `BackoffPolicy`, unit-tested without sleeping). Exhaustion
+(pure `BackoffPolicy`, unit-tested without sleeping:
+`backoff_doubles_and_caps`, `backoff_zero_base_stays_zero`, and
+`backoff_never_wraps_on_huge_attempts`). Exhaustion
 returns `RestartBudgetExhausted` with the attempt count and the last
-error. Calls never auto-restart: redelivery is a caller decision with
+error (`restart_budget_exhausts_deterministically`). Calls never auto-restart: redelivery is a caller decision with
 journal semantics (EVE-12), not a supervision reflex.
 
 ## Shutdown owns the lifetime
@@ -62,7 +76,10 @@ journal semantics (EVE-12), not a supervision reflex.
   clean exit (polled `try_wait`; production-only pacing, no test
   timing depends on it), then kills and reaps. The report states
   `graceful`, the exit status when known, whether kill was used, and
-  that the child was reaped.
+  that the child was reaped
+  (`shutdown_reaps_cooperative_and_kills_stubborn`, with the
+  process-group assertion in
+  `shutdown_kills_the_plugins_whole_process_group`).
 - `shutdown_all` tears down a whole session; `Drop` kills any remainder
   best-effort. Only explicit shutdown reaps: prefer it in tests and
   session teardown so no zombie is left for init.
@@ -83,7 +100,7 @@ journal semantics (EVE-12), not a supervision reflex.
 Every error leads with the plugin id, then the phase (handshake/call),
 the call id where relevant, the deadline or exit status, and the
 bounded stderr tail on fatal paths. `Display` renders this in one line
-for log attribution.
+for log attribution (`errors_lead_with_plugin_id`).
 
 ## Ambient authority (not a sandbox)
 

@@ -309,6 +309,77 @@ fn oversize_reply_kills_without_truncation() {
 /// forked kept running with the user's uid, environment, and file
 /// descriptors, while the architecture doc claimed descendant-aware kill.
 #[cfg(unix)]
+/// A plugin that reports a failure has not ended its lifetime.
+///
+/// The contract says error responses "are ordinary outcomes, not
+/// supervision failures: the child stays registered" -- and nothing
+/// showed it, because the only fixture that emitted an error result also
+/// exited immediately afterwards. That left the rule indistinguishable
+/// from the alternative: `PluginFailure` and a fatal framing fault are
+/// both errors, and routing the first through the same kill-reap-remove
+/// path as the second would tear down the session's plugin on every
+/// ordinary refused tool call, silently, with the host still healthy.
+///
+/// So the fixture plugin fails its first call and then stays alive to
+/// answer the next one, and the host must still be holding that child.
+#[test]
+fn a_plugin_error_is_an_outcome_and_the_child_stays_registered() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-fail"), &bin, &args("fail-then-ok"))
+        .unwrap();
+    assert!(
+        supervised.is_running(&pid("p-fail")),
+        "the plugin is registered after its handshake"
+    );
+
+    // The failure is reported to the caller, code and message intact.
+    let failure = supervised
+        .call(
+            &pid("p-fail"),
+            "tool/echo",
+            b"first",
+            Duration::from_secs(5),
+        )
+        .expect("the call is answered")
+        .expect_err("the plugin refused it");
+    assert_eq!(
+        failure.code, -32_001,
+        "the plugin's own code survives: {failure:?}"
+    );
+    assert!(failure.message.contains("tool refused"), "{failure:?}");
+
+    // And the child is still there: still running, still registered, and
+    // still answering calls.
+    assert!(
+        supervised.is_running(&pid("p-fail")),
+        "a refused call is not a supervision failure: the child stays registered"
+    );
+    let reply = supervised
+        .call(
+            &pid("p-fail"),
+            "tool/echo",
+            b"second",
+            Duration::from_secs(5),
+        )
+        .expect("the same child answers the next call")
+        .expect("and this one succeeds");
+    assert_eq!(
+        reply,
+        b"second".to_vec(),
+        "the surviving child works normally"
+    );
+
+    // Shutdown still owns it, which is the other half: not reaped early,
+    // not leaked.
+    let report = supervised.shutdown_plugin(&pid("p-fail"));
+    assert!(
+        report.was_running,
+        "the child the plugin failed on was still running to be shut down"
+    );
+}
+
 #[test]
 fn shutdown_kills_the_plugins_whole_process_group() {
     let bin = fixture();

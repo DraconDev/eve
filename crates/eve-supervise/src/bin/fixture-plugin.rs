@@ -73,6 +73,37 @@ fn main() {
             let mut protocol = serve_handshake(&mut input, &mut out);
             serve_calls(&mut input, &mut out, &mut protocol);
         }
+        // A plugin that reports a *failure* for the first call and stays
+        // alive to answer the next one. A refused tool call is an ordinary
+        // outcome, not the end of the plugin's lifetime, and only a
+        // fixture that outlives its own error can show that.
+        "fail-then-ok" => {
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            let mut failed = false;
+            loop {
+                let Some(line) = read_line(&mut input, "fixture reads call") else {
+                    std::process::exit(0);
+                };
+                let frame = decode_frame(&line).expect("call decodes");
+                let should_fail = !failed;
+                let reply = protocol
+                    .receive(&frame, &["tool/echo"], |_, params| {
+                        if should_fail {
+                            failed = true;
+                            Err(RpcError {
+                                code: -32_001,
+                                message: "tool refused".to_string(),
+                            })
+                        } else {
+                            Ok(params.to_vec())
+                        }
+                    })
+                    .expect("call dispatched");
+                if let Some(reply) = reply {
+                    write_frame(&mut out, &reply);
+                }
+            }
+        }
         // Die before reading anything (supervisor sees exit-on-write or EOF).
         "exit-early" => {
             let code = std::env::args()
