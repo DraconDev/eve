@@ -71,6 +71,20 @@ and refuses to stamp any other triple as validated. Adding a
 platform means adding a runner, running the same smoke, and
 extending this table — never editing the table by hand.
 
+**What the gate proves, and what it cannot.** The smoke reads the
+manifest back out of the shipped tarball (the staging copy is removed
+by the script's EXIT trap, so the tarball is the artifact an operator
+receives) and requires the stamped `target` to be the host triple this
+run actually saw — a manifest naming a different triple fails the gate
+(`packaged_artifacts_smoke`, whose manifest reader is `Manifest::parse`). The `validated` flag is checked for
+*agreement* with that triple, not for being computed: this gate only
+runs on the one host where the two are indistinguishable, so a
+hardcoded `true` would look identical to a computed one here. Proving
+the computation needs a `rustc` shim on `PATH` reporting a foreign
+triple, which costs a full package build inside the workspace's
+heaviest fixture; it is the named next step, not a claim this gate
+makes.
+
 ## Smoke contract (`dist/smoke.sh` + `eve-cli/tests/package.rs`)
 
 1. `SHA256SUMS -c` passes for both bundles.
