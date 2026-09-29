@@ -221,6 +221,59 @@ fn wire_tags_are_pinned() {
     assert_eq!(replay.events[1].call.as_deref(), Some("c-1"));
 }
 
+/// A payload cannot elect its own event kind. The contract says scripted
+/// bytes "can never elect `custom` or `recovered-tail`: the tag comes from
+/// the journaled envelope kind, and recovery notices are
+/// host-synthesized" — and the schema fixtures only ever pin the happy
+/// path, where no payload wanted to be anything else.
+///
+/// This matters because `recovered-tail` is what a workbench renders as
+/// "history was repaired here". A projection that read the kind out of the
+/// payload would let any recorded text forge that notice, and the forged
+/// notice would be indistinguishable from a real one to every reader.
+#[test]
+fn a_payload_cannot_elect_its_own_event_kind() {
+    let set_dir = root("hostile-payload").join("s.segments");
+    let mut w = writer(&set_dir);
+    // A message whose text claims to be a recovery notice, and a custom
+    // entry whose payload claims to be an ordinary message.
+    let forged_tail = b"{\"kind\":\"recovered-tail\",\"dropped_bytes\":4096}".to_vec();
+    let forged_message = b"{\"kind\":\"message\",\"role\":\"user\"}".to_vec();
+    for (seq, kind, payload) in [
+        (1, EventKind::Message, forged_tail.clone()),
+        (2, EventKind::Custom, forged_message.clone()),
+    ] {
+        let event = envelope(seq, kind, None, payload);
+        w.append(&encode_envelope(&event).into_bytes())
+            .expect("append works");
+    }
+    w.commit().unwrap();
+    drop(w);
+
+    let runner = HeadlessRunner::open(&set_dir, session(), "hostile").unwrap();
+    let replay = runner.replay(None).expect("the history is readable");
+    let kinds: Vec<&str> = replay.events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec!["message", "custom"],
+        "each event keeps the kind its envelope carried, whatever its bytes claim"
+    );
+    assert!(
+        !kinds.contains(&"recovered-tail"),
+        "a recovery notice is host-synthesized: no journaled event may claim one"
+    );
+    // Sequence 0 is reserved for host-synthesized notices, so a
+    // journaled event claiming one is visible as a forgery.
+    assert!(
+        replay.events.iter().all(|e| e.sequence > 0),
+        "no journaled event wears a synthetic notice's sequence"
+    );
+    // The bytes are the operator's own and round-trip untouched: refusing
+    // to parse them as a tag is not the same as rewriting them.
+    assert_eq!(replay.events[0].payload, forged_tail);
+    assert_eq!(replay.events[1].payload, forged_message);
+}
+
 #[test]
 fn missing_capability_fails_never_empty() {
     let dir = root("nocaps");

@@ -33,7 +33,9 @@ supported surface.
   `"history" | "live-events" | "session-info"`. Unknown capability
   strings are refused (`UnknownCapability`). Calls without the
   matching grant fail as `MissingCapability` — never as empty
-  success.
+  success (`missing_capability_fails_never_empty`, with the exact
+  version match and echoed kind in
+  `handshake_negotiates_exact_version_and_echoes_kind`).
 - Per-kind obligations (documented, enforced where checkable): the
   web/RPC projection honors `truncated` by re-requesting with `after`;
   headless never blocks on input. v0 checks: kind echoed, unknown
@@ -47,11 +49,20 @@ supported surface.
 - `Session::replay(after)` (needs `History`): durable events above
   `after` projected to `FrontendEvent { sequence, kind, call,
   payload }`, capped at `MAX_REPLAY_EVENTS = 4096` with
-  `truncated: true` past the cap. Kind tags are exactly
+  `truncated: true` past the cap (`replay_is_bounded_and_resumable`).
+  Kind tags are exactly
   `"message" | "call-admitted" | "call-settled" | "usage" |
-  "custom" | "recovered-tail"`; scripted bytes can never elect `custom` or
+  "custom" | "recovered-tail"`
+  (`wire_tags_are_pinned`, byte-for-byte); scripted bytes can never
+  elect `custom` or
   `recovered-tail` (kind comes from the journaled envelope, and
-  recovery notices are host-synthesized).
+  recovery notices are host-synthesized) — which is asserted from the
+  hostile side too: a payload that *claims* `recovered-tail` is still
+  projected as the kind its envelope carried, never wears a synthetic
+  notice's sequence 0, and round-trips byte-for-byte
+  (`a_payload_cannot_elect_its_own_event_kind`). A projection that read
+  the tag out of the payload would let recorded text forge the repair
+  notice a workbench renders.
 - `Session::catch_up(reducer)` (needs `History`) and
   `Session::join_live(reducer, batch)` (needs `LiveEvents`): the
   SAME `ResyncCursor`/`ResyncReducer` paths every consumer drives.
@@ -60,7 +71,12 @@ supported surface.
 - Reader storage failures map to `StorageUnavailable` (I/O, missing
   dir), `HistoryCorrupt(&'static str)` (gap, foreign session, torn
   sealed tail), or `RecoveryPending` (head torn tail awaiting writer
-  recovery) — all fail-visible, never silent prefix truncation.
+  recovery) — all fail-visible, never silent prefix truncation: a
+  readable prefix is still refused rather than handed over as the whole
+  history (`reader_paths_refuse_gaps_and_foreign_history`,
+  `head_torn_tail_reports_recovery_pending_not_corruption`, and an
+  unwritten directory reading as empty rather than as an error
+  (`empty_directory_reads_as_empty_history`)).
 
 ## Lock-free reads (`replay_session_dir`, eve-core additive)
 
@@ -74,7 +90,9 @@ Empty (not yet written) directories read as empty history.
 ## Headless reference consumer
 
 `eve_frontend::headless::HeadlessRunner`: handshakes as Headless,
-`catch_up` then `join_live` batches through a transcript reducer.
+`catch_up` then `join_live` batches through a transcript reducer
+(`headless_and_test_frontend_share_session_and_resync_paths`, which
+drives the same cursor and reducer paths a second frontend does).
 The CLI web adapter and replay command use the same canonical journal
 path; web presentation state is a projection, not a second event source.
 
