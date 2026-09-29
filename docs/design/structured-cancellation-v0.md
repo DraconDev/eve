@@ -12,10 +12,18 @@ bounded termination through escalation.
 
 1. **Close admissions.** `admit` refuses from here with
    `AdmissionClosed`. No new work enters after cancel, so the drain set
-   is fixed and finite.
+   is fixed and finite
+   (`cancel_closes_admissions_and_settles_unstarted`, which also requires
+   the units already queued to settle and nothing to be signalled).
 2. **Settle unstarted.** Every queued-but-undispatched unit settles
    immediately as `CancelledBeforeStart`: it never touched a child, so
-   its effects are known-absent, never unknown. No I/O, no waiting.
+   its effects are known-absent, never unknown. No I/O, no waiting
+   (`cancel_closes_admissions_and_settles_unstarted` pins the *variant*,
+   not just the count: two queued units both read
+   `CancelledBeforeStart`, so a session that did nothing is not
+   reported as one whose work is unobservable). An idle cancel is empty
+   and refuses an unknown plugin
+   (`idle_cancel_is_empty_and_unknown_plugins_refused`).
 3. **Signal started.** Each in-flight unit's child gets one
    `eve/cancel` notification naming the work id. Delivery is
    best-effort and non-blocking (a contended pipe lock skips to
@@ -30,7 +38,13 @@ bounded termination through escalation.
    is killed (direct child, blocking reap for the true status) and
    recorded as `UnknownAfterCancel`: started, effect unobservable.
    Exactly one outcome per unit — cancel steals the in-flight entry,
-   so a late worker return is discarded, never double-recorded.
+   so a late worker return is discarded, never double-recorded
+   (`ignored_cancel_escalates_to_bounded_kill_and_durable_unknown`
+   compares the worker's own return against the stolen unknown, and
+   persists the Unknown terminal so it survives reopen). At the journal
+   level the same rule is enforced: an abandoned unknown refuses a
+   later terminal rather than gaining a second one
+   (`abandon_unknown_is_idempotent_but_refuses_terminal`).
 
 ## Outcome → journal rule
 
@@ -57,15 +71,29 @@ polls (drain, grace), which no test timing depends on.
 
 ## Platform limits (explicit)
 
-- v0 terminates **direct children only** via safe-std kill. A plugin
-  that double-forks detaches grandchildren beyond v0 reach:
-  process-group termination needs platform signal APIs outside the
-  workspace's safe-std boundary (`unsafe_code = "forbid"`), so it is
-  future hardening, documented here — never claimed.
+- **Escalation kills the whole process group, not just the direct
+  child.** Each supervised child is put in its own process group at
+  spawn, and every kill path signals the group
+  (`rustix::process::kill_process_group`, a safe API — the workspace
+  still forbids `unsafe`, and nothing here needs it). So a plugin that
+  double-forks does *not* detach grandchildren beyond reach: they die
+  with the plugin, and a finished fan-out leaves no descendant behind
+  (`shutdown_kills_the_plugins_whole_process_group`, which records a
+  forked grandchild's pid and requires it gone). *This corrects an
+  earlier draft of this document*, which said v0 terminated direct
+  children only and that group termination was future hardening "never
+  claimed" — that was true when written and stopped being true when
+  supervision adopted descendant-aware kill. An operator reading the old
+  text would wrongly believe a double-forking plugin's grandchildren
+  survive a cancel.
+- The group is signalled only while the child is still running, so a
+  reaped pid can never have its group id recycled into someone else's.
 - Cooperative cancel needs a plugin that observes notifications; v0
   protocol plugins ignore them by design and always take the
-  escalation path. The `cancel-ack` fixture proves the cooperative
-  branch; `ignore-eof` proves the escalation branch.
+  escalation path. The `cancel-ack` fixture mode proves the cooperative
+  branch (`cooperative_plugin_drains_through_cancel`); `ignore-eof`
+  proves the escalation branch
+  (`ignored_cancel_escalates_to_bounded_kill_and_durable_unknown`).
 - `Drop` on the session kills leftovers best-effort; explicit
   `cancel` + `shutdown_all` is the complete teardown (kill, reap,
   outcomes recorded).
