@@ -276,6 +276,67 @@ fn stdio_crash_mid_session_is_transport_death() {
     assert!(matches!(error, McpError::Transport(_)), "{error}");
 }
 
+/// A server that dies mid-call must not be retried, and the call that
+/// died must be the only one that was ever sent.
+///
+/// The contract's exactly-once rule covers "op timeout, **child
+/// death**, EOF, HTTP close mid-stream" in one sentence, and the
+/// timeout branch is proved with the receipt file
+/// (`stdio_timeout_settles_unknown_and_never_replays`). The death
+/// branch was not: `stdio_crash_mid_session_is_transport_death` spawns
+/// the fixture with **no receipt** and never counts anything, so the
+/// one branch where a client is most tempted to recover was the one
+/// with no evidence.
+///
+/// That matters because a crash is what a reconnect-and-retry
+/// implementation reaches for, and `tools/call` is the non-idempotent
+/// op: a retry duplicates whatever the server was already doing. The
+/// fixture counts every `tools/call` it receives, so "written at most
+/// once" is countable rather than arguable.
+#[test]
+fn a_server_dying_mid_call_is_never_retried_or_reconnected() {
+    let receipt = temp_receipt("die-after");
+    let bin = sibling_bin("fixture-mcp");
+    let mut client = McpClient::spawn_stdio(
+        "fx",
+        bin.to_str().unwrap(),
+        &["die-after=2", "--receipt", receipt.to_str().unwrap()],
+        McpConfig {
+            handshake_deadline: Duration::from_secs(5),
+            op_deadline: Duration::from_millis(500),
+        },
+    )
+    .expect("fixture spawns");
+    client.negotiate().expect("handshake");
+    client.list_tools().expect("list served before the crash");
+    // No `tools/call` has gone out yet, so any count is a retry.
+    assert_eq!(receipt_lines(&receipt).len(), 0, "nothing was called yet");
+
+    // This one is written, and the server dies without answering it.
+    let error = client.call_tool("echo", "{\"text\":\"x\"}").unwrap_err();
+    assert!(
+        matches!(error, McpError::Transport(_)),
+        "death mid-call is transport death with outcome unknown: {error}"
+    );
+    assert_eq!(
+        receipt_lines(&receipt).len(),
+        1,
+        "exactly one call reached the wire, and it was never replayed"
+    );
+
+    // Anything the host tries afterwards must not reach the server
+    // either: the client is poisoned, and a fresh client is the only
+    // documented path back. A second call is refused locally.
+    let error = client.call_tool("echo", "{\"text\":\"y\"}").unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+    assert_eq!(
+        receipt_lines(&receipt).len(),
+        1,
+        "the retry after a death must not put a second non-idempotent call on the wire"
+    );
+    std::fs::remove_file(&receipt).ok();
+}
+
 #[test]
 fn stdio_death_before_reply_is_transport() {
     // No reply at all: the awaiting handshake sees EOF.

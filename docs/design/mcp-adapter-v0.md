@@ -85,6 +85,18 @@ fresh `McpClient` (new handshake, new ids) is the only path
 back. Timeouts kill stdio children (group kill) and close HTTP
 conns; crash death names the exit status/signal when known.
 
+Both branches are counted with the fixture's receipt file, which
+records every `tools/call` the server *receives*: the timeout branch
+(`stdio_timeout_settles_unknown_and_never_replays`) and the death
+branch (`a_server_dying_mid_call_is_never_retried_or_reconnected`,
+where the server reads the call, records it, and dies without
+answering — the case where a client is most tempted to recover). *What
+the receipt cannot see:* a retry aimed at an already-dead pipe, because
+it never reaches a server to be counted. It does guard the dangerous
+direction — a client that respawned the server and re-sent would append
+a second `call` line — which is the reconnect-replay counterexample
+this rule exists to prevent.
+
 ## Errors
 
 `McpError::{Transport(String), Timeout(String),
@@ -115,8 +127,9 @@ is `Protocol` without touching the transport.
 Stdio fixture `fixture-mcp <mode> [--receipt <path>]` (argv-driven,
 std-only): `good` (echo/fail/slow tools, one resource, one prompt),
 `hang`/`slow` (park; `slow` writes a receipt first),
-`die-after=N` (serve N replies, read one more line, die *without*
-answering — the next op deterministically fails as transport
+`die-after=N` (serve N replies, read one more line, record it in the
+receipt file, then die *without* answering — the next op
+deterministically fails as transport
 death), `die-on-init` (exit before any reply), `bad-version`,
 `garbage`, `oversize` (300 KB line), `probe` (interleaves `ping` +
 `sampling/createMessage` + `roots/list` before the `tools/list`

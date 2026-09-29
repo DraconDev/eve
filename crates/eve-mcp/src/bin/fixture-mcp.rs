@@ -143,9 +143,27 @@ fn main() {
                 // bytes were written exactly once; the outcome is
                 // unknown (never replayed). EOF means the client
                 // went away first: exit quietly.
-                line.clear();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
+                let received = {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    line.trim().to_string()
+                };
+                // Record that the request was *received* before dying.
+                // Without this the receipt cannot witness the thing it
+                // exists to witness: a fixture that dies on read shows
+                // zero lines whether the client wrote once or replayed
+                // three times, because the request never reached
+                // dispatch. This is the non-idempotent op, so counting
+                // its arrivals is the whole point.
+                if let Some(path) = &receipt {
+                    let kind = if received.contains("\"method\":\"tools/call\"") {
+                        "call"
+                    } else {
+                        "request"
+                    };
+                    append(path, &format!("{kind} {}\n", snip(&received, 160)));
                 }
                 std::process::exit(1);
             }
