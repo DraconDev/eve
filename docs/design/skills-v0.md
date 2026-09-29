@@ -27,8 +27,9 @@ The required fields are `name` and `description`. Names are lowercase ASCII
 alphanumeric segments separated by single hyphens and are at most 64 bytes.
 `allowed-tools` is an explicit metadata list; it grants no approval by
 itself. The frontmatter parser accepts scalar values, comma-separated lists,
-and indented list items. Unknown metadata is retained only as bounded input
-and has no behavior.
+and indented list items (`frontmatter_and_inline_tool_parse`,
+`scalar_indented_tool_list_is_parsed`). Unknown metadata is retained only as
+bounded input and has no behavior.
 
 A skill may instead (or additionally) declare tools as one frontmatter list
 item per tool. Per-tool manifests may be placed directly under `tools/`:
@@ -44,7 +45,8 @@ optional-params: draft:boolean
 
 Tool names are local to the skill. The catalog name is always
 `skill/<skill-name>/<tool-name>`, which prevents an installed directory from
-claiming an unrelated host tool. Tool descriptions and the four scalar
+claiming an unrelated host tool (`qualified_tool_name_bound_is_enforced`
+covers the bound itself). Tool descriptions and the four scalar
 parameter kinds (`string`, `integer`, `number`, `boolean`) map directly to
 Eve's existing `ToolDescriptor`/`ParamSchema` contract.
 
@@ -59,12 +61,17 @@ wins; a different later definition is reported as a collision, while a
 content-identical later definition is recorded as an identical shadow.
 
 Missing or unreadable explicit roots are fatal. A malformed skill is reported
-with its path and remains isolated from valid skills. A present but non-regular
+with its path and remains isolated from valid skills
+(`malformed_and_colliding_skills_do_not_hide_valid_ones`, which also
+covers the deterministic collision and identical-shadow handling). A
+present but non-regular
 `SKILL.md` is also a malformed skill boundary, so nested content cannot bypass
-that refusal. Symlink roots and all symlinked ancestor components, skill
+that refusal (`malformed_manifest_directory_is_a_skill_boundary`).
+Symlink roots and all symlinked ancestor components, skill
 directories, manifests, tool directories, and tool files are refused rather
 than followed. Resource files are data only; only `SKILL.md` and direct
-`tools/*.md` files affect the catalog.
+`tools/*.md` files affect the catalog
+(`tool_manifest_is_scoped_and_cataloged`).
 
 ## Local installation
 
@@ -73,13 +80,25 @@ validates the complete skill before copying, and stages every regular file
 under the configured root. Each file is capped at 1 MiB, an install is capped
 at 256 files and 8 MiB total, and symlinks/special files are refused. The
 staging directory is revalidated and atomically renamed to
-`<root>/<skill-name>`. Existing installs are refused unless `replace` is set;
+`<root>/<skill-name>` (`install_local_directory_then_discover` for the
+whole path through to a discovered, catalogued skill).
+Existing installs are refused unless `replace` is set;
 replacement parks the old directory and removes it only after the new one is
-in place. If either the replacement rename or rollback fails, the error reports
+in place (`replacement_is_atomic_and_symlinks_are_refused`). If either
+the replacement rename or rollback fails, the error reports
 the destination and backup paths rather than silently discarding the recovery
-failure. Install roots and their existing ancestor components must not be
-symlinks. A source inside the install root is refused to avoid copying into
-its own staging tree.
+failure (`replacement_rollback_failure_is_reported`). Install roots and
+their existing ancestor components must not be
+symlinks (`symlinked_ancestors_are_refused_for_scopes_and_install_roots`).
+A source inside the install root is refused to avoid copying into
+its own staging tree (`a_source_inside_the_install_root_is_refused` — the
+install root itself and a directory nested below it, the refusal naming
+the source and the reason, and the root left holding exactly what it held
+before). That guard is containment, not a string prefix: both paths are
+canonicalised first. It matters more than its size suggests, because
+staging lives *under* the install root — an unguarded install copies a
+tree into itself, and lands the skill inside the directory it was read
+from.
 
 The CLI proof path is offline:
 
@@ -101,7 +120,13 @@ The crate enforces 64 KiB `SKILL.md`, 16 KiB frontmatter, 16 KiB tool
 manifests, 64 tools per skill, bounded descriptions and names, qualified tool
 names no longer than the existing 128-byte registry limit, and existing
 catalog schema limits. Tool-count admission happens before parsing an over-limit
-manifest. Tests cover frontmatter, scalar and structured inline tools, file
+manifest (`too_many_tool_manifests_are_rejected_before_the_next_parse`).
+Capped reads are exact at the boundary and still bounded when a file's
+`stat` size understates it (`read_capped_honors_exact_boundaries`,
+`read_capped_bounds_files_whose_stat_size_lies`), and a catalog failure
+rolls the registry entries back rather than leaving a half-built catalog
+(`catalog_failure_rolls_back_skill_registry_entries`). Tests cover
+frontmatter, scalar and structured inline tools, file
 tools, local install/replacement, deterministic collision handling, malformed
 boundary isolation, ancestor and direct symlink refusal, and catalog ownership.
 No network or subprocess is used.

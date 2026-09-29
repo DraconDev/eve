@@ -1769,6 +1769,77 @@ mod tests {
         );
     }
 
+    /// A source inside the install root is refused, so staging can never
+    /// copy a skill into its own tree.
+    ///
+    /// The contract names this refusal, and the code implements it by
+    /// canonicalising both paths and testing containment — but no
+    /// fixture anywhere installed from inside the root, so the guard was
+    /// unexercised. That is worth pinning on its own terms: the staging
+    /// directory lives *under the install root*, so a source inside it
+    /// means the copy walks a tree that is gaining the copy as it goes.
+    ///
+    /// The two refusals are the same rule at different depths, and an
+    /// operator needs both: the install root itself, and any directory
+    /// nested below it.
+    #[test]
+    fn a_source_inside_the_install_root_is_refused() {
+        let _serial = SERIAL.lock().unwrap();
+        let root = temp("inside-root");
+        let install_root = root.join("installed");
+        fs::create_dir_all(&install_root).unwrap();
+
+        // The install root itself.
+        let at_root = write_skill(&root, "installed", "Do the work.");
+        let installer = SkillInstaller::new(&install_root);
+        match installer.install_local(&at_root, InstallOptions::default()) {
+            Err(SkillError::SourceInsideInstallRoot { source, root: r }) => {
+                assert_eq!(
+                    fs::canonicalize(&source).unwrap(),
+                    fs::canonicalize(&at_root).unwrap(),
+                    "the refusal names the source that was refused"
+                );
+                assert_eq!(
+                    fs::canonicalize(&r).unwrap(),
+                    install_root.canonicalize().unwrap()
+                );
+                assert!(
+                    SkillError::SourceInsideInstallRoot {
+                        source: at_root.clone(),
+                        root: install_root.clone()
+                    }
+                    .to_string()
+                    .contains("inside install root"),
+                    "and the error says why, rather than leaving the operator guessing"
+                );
+            }
+            other => panic!("a source at the install root must be refused: {other:?}"),
+        }
+
+        // A directory nested below it: the staging tree would be inside
+        // the source being copied.
+        let nested = write_skill(&install_root, "nested", "Do the work.");
+        match installer.install_local(&nested, InstallOptions::default()) {
+            Err(SkillError::SourceInsideInstallRoot { .. }) => {}
+            other => panic!("a nested source must be refused: {other:?}"),
+        }
+
+        // The refusal happens before anything is written, so the root
+        // still holds exactly what this fixture planted -- the
+        // manifest for the at-root source and the nested source -- and
+        // no staging tree for the next install to trip over.
+        let mut entries: Vec<String> = fs::read_dir(&install_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["SKILL.md".to_string(), "nested".to_string()],
+            "the refused installs added nothing to the install root"
+        );
+    }
+
     #[test]
     fn install_local_directory_then_discover() {
         let _serial = SERIAL.lock().unwrap();
