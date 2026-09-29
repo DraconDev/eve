@@ -170,6 +170,104 @@ fn rejects_allocations_before_budget_exceeded() {
     assert!(seqs.is_empty());
 }
 
+/// Exhaustion must never cost an operator the history they already had.
+/// The refusal path is only ever exercised against an *empty* session in
+/// `rejects_allocations_before_budget_exceeded` — the budget is spent on
+/// creation, so `high_water` is `None` and there is nothing to lose. This
+/// fixture fills the budget *after* a session has durable history, which
+/// is the case the claim is really about: a session that ran out of room
+/// still replays its transcript, still reports its durable high-water, and
+/// still shows its summaries, so the owner can export what was written.
+/// A regression that made replay respect the budget, or collapsed
+/// `high_water` on exhaustion, would be invisible without it.
+#[test]
+fn an_exhausted_session_still_replays_the_history_it_had() {
+    let dir = root("exhausted-readable");
+    let set_dir = dir.join("set.segments");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        seg_config(),
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    // Two acknowledged turns, so there is real history to lose.
+    for seq in 1..=2 {
+        writer
+            .append(&raw(seq))
+            .expect("the early appends are admitted");
+    }
+    assert_eq!(writer.high_water().map(|s| s.get()), Some(2));
+    let summaries_before = writer.summaries().len();
+    assert!(summaries_before > 0, "the session has something to show");
+
+    // Now shrink the budget under it, which is the documented owner action
+    // for regaining control, and let the next append hit the ceiling. The
+    // budget lives in host configuration, not in the journal, so this is a
+    // reopen with a smaller ceiling over the same durable history.
+    let admitted = writer.quota_total();
+    drop(writer);
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        seg_config(),
+        QuotaConfig {
+            budget_bytes: admitted,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        writer.quota_available(),
+        0,
+        "the budget now covers exactly what is already written"
+    );
+    let files_before = std::fs::read_dir(&set_dir).unwrap().count();
+    let err = writer
+        .append(&raw(3))
+        .expect_err("an append past the budget is refused, not admitted");
+    assert!(
+        matches!(err, WriterError::QuotaExceeded { .. }),
+        "the refusal is typed: {err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&set_dir).unwrap().count(),
+        files_before,
+        "the refusal left no file, segment, or empty segment behind"
+    );
+
+    // The whole point: the transcript is still there, intact and in order.
+    let mut seqs = Vec::new();
+    writer
+        .replay(|item| {
+            if let eve_core::journal::ReplayItem::Record(record) = item {
+                seqs.push(record.event().sequence.get());
+            }
+            true
+        })
+        .expect(
+            "an exhausted session still replays: the budget is an admission rule, not a read rule",
+        );
+    assert_eq!(
+        seqs,
+        vec![1, 2],
+        "every acknowledged record is still readable, in order"
+    );
+    assert_eq!(
+        writer.high_water().map(|s| s.get()),
+        Some(2),
+        "the durable high-water survives exhaustion: the refused append was never a fact"
+    );
+    assert_eq!(
+        writer.summaries().len(),
+        summaries_before,
+        "summaries keep working past exhaustion"
+    );
+}
+
 #[test]
 fn rollover_needing_a_new_file_is_refused_without_side_effects() {
     let dir = root("rollover-quota");
