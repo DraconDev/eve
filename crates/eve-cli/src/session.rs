@@ -1697,6 +1697,19 @@ impl ChatSession {
         self.agent_loop.high_water().map(|sequence| sequence.get())
     }
 
+    /// The approval policy this session runs under, in the queue
+    /// journal's provenance vocabulary. The same mapping the status
+    /// line reports, so a run records exactly the policy the session
+    /// shows.
+    pub(crate) fn run_policy(&self) -> eve_queue::RunPolicy {
+        match self.policy_rule {
+            PolicyRule::Allow if self.destructive_ask => eve_queue::RunPolicy::AllowDestructiveAsk,
+            PolicyRule::Allow => eve_queue::RunPolicy::Allow,
+            PolicyRule::Ask => eve_queue::RunPolicy::Ask,
+            PolicyRule::Deny => eve_queue::RunPolicy::Deny,
+        }
+    }
+
     /// Current durable session root. Restore recovery may move the live
     /// loop to a fresh sibling root, so adapters must not cache the
     /// constructor path independently.
@@ -4126,6 +4139,10 @@ impl ChatSession {
             | CommandId::List
             | CommandId::Eval
             | CommandId::Goals
+            // A queue run drives the session headless with no human in
+            // the loop; typing `/queue` inside the session it would
+            // drive is a category error, not a feature.
+            | CommandId::Queue
             // A worker is what a fan-out starts. A human typing `/worker`
             // would start a supervised child nobody is holding a handle to.
             | CommandId::Worker

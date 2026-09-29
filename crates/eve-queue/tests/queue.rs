@@ -1,0 +1,593 @@
+//! The durable queue contract, proved against the journal.
+//!
+//! Every case here runs the shipped path: [`QueueRun`] journals typed
+//! records onto a locked segment writer, and [`read_queue`] replays them
+//! back lock-free. A kill is modelled exactly the way one is durable —
+//! records committed before the death stay, the run's close never lands
+//! — by panicking the fake runner between items and catching it at the
+//! test boundary, so the journal state after the catch is the journal
+//! state a `SIGKILL` would have left. The binary test adds the real
+//! signal on top.
+use eve_core::{BranchId, SessionId};
+use eve_queue::{
+    ItemDone, ItemId, ItemOutcome, ItemRunner, ItemState, JournalConfig, Queue, QueueError,
+    QueueRecord, QueueRun, RunId, RunPolicy, StopFlag, QUEUE_SCHEMA,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+fn session() -> SessionId {
+    SessionId::new("chat").expect("static id")
+}
+
+fn branch() -> BranchId {
+    BranchId::new("b").expect("static branch")
+}
+
+/// A queue root, unique per test and per process. Journal bytes land
+/// under it, so the quota walk and the lock paths are the real ones.
+fn root(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "eve-queue-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("queue test root");
+    path
+}
+
+fn journal(root: &Path, name: &str) -> PathBuf {
+    root.join("queues").join(name)
+}
+
+fn queue_of(bytes: &[u8]) -> Queue {
+    Queue::parse("probe", bytes).expect("the fixture queue parses")
+}
+
+fn three_items() -> Queue {
+    queue_of(b"one\tfirst task\ntwo\tsecond task\nthree\tthird task\n")
+}
+
+/// A runner with a script: which items complete, which fail, and where
+/// the process "dies". A panic in `run_item` is the test's kill: it
+/// unwinds through [`QueueRun::run`] without a `RunClosed`, exactly the
+/// journal state a signal would leave, and the test catches it at the
+/// boundary.
+#[derive(Debug, Default)]
+struct Script {
+    fail: Vec<String>,
+    die_on: Vec<String>,
+    calls: Vec<String>,
+    cursor: u64,
+}
+
+impl Script {
+    fn failing(names: &[&str]) -> Self {
+        Self {
+            fail: names.iter().map(|name| name.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn dying_on(names: &[&str]) -> Self {
+        Self {
+            die_on: names.iter().map(|name| name.to_string()).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl ItemRunner for Script {
+    fn run_item(&mut self, item: &eve_queue::WorkItem, _run: &RunId) -> Result<ItemDone, String> {
+        self.calls.push(item.id.as_str().to_string());
+        self.cursor += 1;
+        if self.die_on.iter().any(|name| name == item.id.as_str()) {
+            panic!("the driver died on {}", item.id.as_str());
+        }
+        if self.fail.iter().any(|name| name == item.id.as_str()) {
+            return Err(format!("{} refused", item.id.as_str()));
+        }
+        Ok(ItemDone::new(format!("did {}", item.id.as_str()), 7))
+    }
+
+    fn cursor(&self) -> Option<u64> {
+        Some(self.cursor)
+    }
+}
+
+fn run_journal(
+    dir: &Path,
+    queue: &Queue,
+    script: &mut impl ItemRunner,
+    stop: &StopFlag,
+) -> Result<eve_queue::RunReport, QueueError> {
+    let run = QueueRun::open(dir, session(), branch(), JournalConfig::default(), queue)?;
+    run.run(queue, RunPolicy::Allow, stop, script)
+}
+
+fn starts_for(dir: &Path, name: &str, item: &str) -> usize {
+    let projection =
+        eve_queue::read_queue(&journal(dir, name), &session()).expect("the journal reads");
+    projection
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(record, QueueRecord::ItemStarted { item: started, .. } if started.as_str() == item)
+        })
+        .count()
+}
+
+#[test]
+fn items_run_in_order_and_each_attempt_gets_one_terminal() {
+    let dir = root("order");
+    let queue = three_items();
+    let mut script = Script::default();
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the run succeeds");
+    assert_eq!(script.calls, vec!["one", "two", "three"]);
+    assert_eq!(report.started, 3);
+    assert_eq!(
+        (
+            report.completed,
+            report.failed,
+            report.unknown,
+            report.pending
+        ),
+        (3, 0, 0, 0)
+    );
+    assert!(!report.stopped);
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    assert_eq!(projection.name, "probe");
+    assert_eq!(
+        projection.records.len(),
+        8,
+        "open + 3 starts + 3 settles + close"
+    );
+    for item in &projection.items {
+        assert_eq!(item.attempts, 1, "{} ran once", item.id.as_str());
+        assert_eq!(item.state, ItemState::Completed);
+    }
+    assert_eq!(projection.runs.len(), 1);
+    assert!(projection.runs[0].closed);
+    assert_eq!(projection.runs[0].run.as_str(), report.run.as_str());
+}
+
+#[test]
+fn a_failed_item_does_not_abort_the_queue() {
+    let dir = root("failure");
+    let queue = three_items();
+    let mut script = Script::failing(&["two"]);
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the run itself succeeds");
+    assert_eq!(script.calls, vec!["one", "two", "three"]);
+    assert_eq!(
+        (
+            report.completed,
+            report.failed,
+            report.unknown,
+            report.pending
+        ),
+        (2, 1, 0, 0)
+    );
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let states: HashMap<&str, ItemState> = projection
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.state))
+        .collect();
+    assert_eq!(states["one"], ItemState::Completed);
+    assert_eq!(states["two"], ItemState::Failed);
+    assert_eq!(states["three"], ItemState::Completed);
+    assert_eq!(
+        projection
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == "two")
+            .expect("two projected")
+            .last_reason,
+        "two refused"
+    );
+}
+
+#[test]
+fn a_kill_between_items_is_continued_not_restarted() {
+    let dir = root("resume");
+    let queue = three_items();
+    // The first run dies while turning the second item: its start is
+    // durable, its terminal never lands, and no close is journaled.
+    let mut dying = Script::dying_on(&["two"]);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_journal(
+            &journal(&dir, "probe"),
+            &queue,
+            &mut dying,
+            &StopFlag::new(),
+        )
+    }));
+    assert!(outcome.is_err(), "the kill unwinds through the run");
+    drop(outcome);
+
+    let mid =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    assert_eq!(mid.runs.len(), 1);
+    assert!(!mid.runs[0].closed, "the killed run never closed");
+    let states: HashMap<&str, ItemState> = mid
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.state))
+        .collect();
+    assert_eq!(states["one"], ItemState::Completed);
+    assert_eq!(states["two"], ItemState::Interrupted);
+    assert_eq!(states["three"], ItemState::Pending);
+
+    // The resumed run settles the interrupted attempt as unknown, then
+    // re-runs only what is outstanding: no second start for `one`.
+    let mut alive = Script::default();
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut alive,
+        &StopFlag::new(),
+    )
+    .expect("the resumed run succeeds");
+    assert_eq!(
+        alive.calls,
+        vec!["two", "three"],
+        "settled items are not re-run"
+    );
+    assert_eq!(report.started, 2);
+    assert_eq!(
+        (
+            report.completed,
+            report.failed,
+            report.unknown,
+            report.pending
+        ),
+        (3, 0, 0, 0)
+    );
+
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    assert_eq!(projection.runs.len(), 2);
+    assert_eq!(
+        starts_for(&dir, "probe", "one"),
+        1,
+        "one was never restarted"
+    );
+    assert_eq!(starts_for(&dir, "probe", "two"), 2, "two was retried once");
+    let two_attempts: Vec<&QueueRecord> = projection
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record,
+                QueueRecord::ItemSettled { item, .. } if item.as_str() == "two"
+            )
+        })
+        .collect();
+    assert_eq!(two_attempts.len(), 2);
+    assert!(
+        matches!(
+            two_attempts[0],
+            QueueRecord::ItemSettled {
+                outcome: ItemOutcome::Unknown,
+                ..
+            }
+        ),
+        "the interrupted attempt reads unknown, never a fabricated result"
+    );
+    assert!(
+        matches!(
+            two_attempts[1],
+            QueueRecord::ItemSettled {
+                outcome: ItemOutcome::Completed,
+                ..
+            }
+        ),
+        "the retry completes"
+    );
+}
+
+#[test]
+fn a_second_resume_is_idempotent() {
+    let dir = root("idempotent");
+    let queue = three_items();
+    let mut first = Script::default();
+    run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut first,
+        &StopFlag::new(),
+    )
+    .expect("the first run succeeds");
+    let mut second = Script::default();
+    let report = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut second,
+        &StopFlag::new(),
+    )
+    .expect("the second run succeeds");
+    assert!(second.calls.is_empty(), "nothing is re-run");
+    assert_eq!(report.started, 0);
+    assert_eq!(report.pending, 0);
+}
+
+#[test]
+fn a_changed_file_is_refused_rather_than_resumed() {
+    let dir = root("changed");
+    let before = three_items();
+    let mut script = Script::default();
+    run_journal(
+        &journal(&dir, "probe"),
+        &before,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the first run succeeds");
+    let after = queue_of(b"one\tfirst task\ntwo\tSECOND task\nthree\tthird task\n");
+    assert_ne!(before.digest, after.digest);
+    // The refusal happens at open, before any runner could be built:
+    // nothing runs, and the journal keeps the old run's records.
+    match QueueRun::open(
+        &journal(&dir, "probe"),
+        session(),
+        branch(),
+        JournalConfig::default(),
+        &after,
+    ) {
+        Err(QueueError::DigestChanged { .. }) => {}
+        other => panic!("a changed file must be refused, got {other:?}"),
+    }
+    assert_eq!(
+        starts_for(&dir, "probe", "one"),
+        1,
+        "no new attempt started"
+    );
+}
+
+#[test]
+fn a_refused_queue_writes_no_journal() {
+    let dir = root("refused");
+    let target = journal(&dir, "probe");
+    assert!(Queue::parse("probe", b"one\tfirst\none\tsecond\n").is_err());
+    assert!(!target.exists(), "a refused queue writes nothing");
+}
+
+#[test]
+fn a_stopped_run_closes_early_and_leaves_the_rest_pending() {
+    let dir = root("stopped");
+    let queue = three_items();
+    let stop = StopFlag::new();
+    stop.raise();
+    let mut script = Script::default();
+    let report = run_journal(&journal(&dir, "probe"), &queue, &mut script, &stop)
+        .expect("a stopped run still closes");
+    assert!(report.stopped);
+    assert!(script.calls.is_empty());
+    assert_eq!(report.pending, 3);
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    assert!(projection.runs[0].closed);
+    assert!(projection.runs[0].stopped);
+    assert!(projection
+        .items
+        .iter()
+        .all(|item| item.state == ItemState::Pending));
+}
+
+#[test]
+fn run_identities_continue_across_runs() {
+    let dir = root("runs");
+    let queue = three_items();
+    let mut first = Script::dying_on(&["three"]);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_journal(
+            &journal(&dir, "probe"),
+            &queue,
+            &mut first,
+            &StopFlag::new(),
+        )
+    }));
+    let mut second = Script::default();
+    let _ = run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut second,
+        &StopFlag::new(),
+    )
+    .expect("the resumed run succeeds");
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let ids: Vec<&str> = projection.runs.iter().map(|run| run.run.as_str()).collect();
+    assert_eq!(ids, vec!["run-1", "run-2"]);
+}
+
+#[test]
+fn the_journal_records_the_session_cursor_per_attempt() {
+    let dir = root("cursors");
+    let queue = three_items();
+    let mut script = Script::default();
+    run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut script,
+        &StopFlag::new(),
+    )
+    .expect("the run succeeds");
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    let mut saw = 0;
+    for record in &projection.records {
+        if let QueueRecord::ItemSettled { item, to, .. } = record {
+            assert!(to.is_some(), "{} carries its durable cursor", item.as_str());
+            saw += 1;
+        }
+    }
+    assert_eq!(saw, 3);
+}
+
+#[test]
+fn queue_file_refusals_name_the_line() {
+    for (bytes, line) in [
+        ("first task with no id\n", 1),
+        ("ok\tfine\n\tno id here\n", 2),
+        ("ok\tfine\nbad id!\ttask\n", 2),
+        ("one\ttask with\ta tab\n", 1),
+        ("one\t\n", 1),
+        ("one\ttask\none\tagain\n", 2),
+    ] {
+        match Queue::parse("probe", bytes.as_bytes()) {
+            Err(QueueError::Parse { line: got, .. }) => assert_eq!(got, line, "{bytes:?}"),
+            other => panic!("{bytes:?} must be refused, got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        Queue::parse("probe", b""),
+        Err(QueueError::Invalid(_))
+    ));
+    assert!(matches!(
+        Queue::parse("probe", b"# nothing but a comment\n\n"),
+        Err(QueueError::Invalid(_))
+    ));
+    assert!(matches!(
+        Queue::parse("bad name", b"one\ttask\n"),
+        Err(QueueError::Invalid(_))
+    ));
+}
+
+#[test]
+fn comments_blank_lines_and_crlf_are_not_items() {
+    let queue = queue_of(b"# a comment\n\none\tfirst\r\n\n# another\ntwo\tsecond\n");
+    let ids: Vec<&str> = queue.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["one", "two"]);
+    assert_eq!(queue.items[0].task, b"first");
+}
+
+#[test]
+fn digests_change_with_the_bytes() {
+    let left = queue_of(b"one\tfirst\n");
+    let right = queue_of(b"one\tfirst \n");
+    assert_ne!(left.digest, right.digest);
+    assert_eq!(left.digest.len(), 16);
+}
+
+#[test]
+fn long_terminal_text_is_bounded_at_write_time() {
+    let dir = root("bounds");
+    let queue = queue_of(b"one\ttask\n");
+    struct Loud;
+    impl ItemRunner for Loud {
+        fn run_item(
+            &mut self,
+            _item: &eve_queue::WorkItem,
+            _run: &RunId,
+        ) -> Result<ItemDone, String> {
+            Ok(ItemDone {
+                summary: "x".repeat(4096),
+                reply_bytes: 4096,
+            })
+        }
+    }
+    let mut runner = Loud;
+    run_journal(
+        &journal(&dir, "probe"),
+        &queue,
+        &mut runner,
+        &StopFlag::new(),
+    )
+    .expect("the run succeeds");
+    let projection =
+        eve_queue::read_queue(&journal(&dir, "probe"), &session()).expect("the journal reads");
+    match projection.records.iter().find_map(|record| match record {
+        QueueRecord::ItemSettled { reason, bytes, .. } => Some((reason, bytes)),
+        _ => None,
+    }) {
+        Some((reason, bytes)) => {
+            assert!(
+                reason.len() <= eve_queue::MAX_SUMMARY_BYTES,
+                "the summary is bounded"
+            );
+            assert_eq!(*bytes, 4096, "the full length is still carried");
+        }
+        None => panic!("no terminal was journaled"),
+    }
+}
+
+#[test]
+fn corrupt_records_fail_the_replay() {
+    use eve_core::quota::QuotaConfig;
+    use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+    use eve_core::writer::WriteMode;
+    use eve_core::{encode_envelope, EventEnvelope, EventKind, PluginId, SchemaVersion};
+
+    let dir = journal(&root("corrupt"), "probe");
+    std::fs::create_dir_all(&dir).expect("the journal dir exists");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: u64::MAX,
+        },
+    )
+    .expect("the writer opens");
+    let mut tagged = QUEUE_SCHEMA.as_bytes().to_vec();
+    tagged.push(b'\n');
+    tagged.extend_from_slice(b"v=1 kind=item-settled item=zz run=zz");
+    writer
+        .append(
+            encode_envelope(&EventEnvelope {
+                session: session(),
+                branch: branch(),
+                sequence: eve_core::Sequence::FIRST,
+                parent: None,
+                kind: EventKind::Custom,
+                call: None,
+                plugin: Some(PluginId::new(eve_queue::PLUGIN_ID).expect("static id")),
+                schema: SchemaVersion::V0,
+                payload: tagged,
+            })
+            .as_bytes(),
+        )
+        .expect("the corrupt record lands");
+    writer.commit().expect("the corrupt record commits");
+    drop(writer);
+    match eve_queue::read_queue(&dir, &session()) {
+        Err(QueueError::Corrupt(_)) => {}
+        other => panic!("a terminal with no start is corruption, got {other:?}"),
+    }
+}
+
+#[test]
+fn item_and_run_identities_reject_bad_shapes() {
+    assert!(ItemId::new("").is_err());
+    assert!(ItemId::new("has space").is_err());
+    assert!(ItemId::new("no+plus").is_err());
+    assert!(ItemId::new("ok_1.-x").is_ok());
+    assert!(RunId::new("1").is_err());
+    assert!(RunId::new("run-").is_err());
+    assert!(RunId::new("run-1x").is_err());
+    assert_eq!(RunId::mint(7).as_str(), "run-7");
+}

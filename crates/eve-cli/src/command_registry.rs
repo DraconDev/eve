@@ -99,6 +99,7 @@ pub enum CommandId {
     Worker,
     Eval,
     Goals,
+    Queue,
 }
 
 impl CommandId {
@@ -138,6 +139,7 @@ impl CommandId {
             Self::Worker => "worker",
             Self::Eval => "eval",
             Self::Goals => "goals",
+            Self::Queue => "queue",
         }
     }
 }
@@ -792,6 +794,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "read the goal ledger, or repair one that will not open",
             "eve goals status|progress|cursor [session-root] [--json]; eve goals quarantine [session-root]",
         ),
+        spec(
+            CommandId::Queue,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a queue run drives the session
+            // headless with no human in the loop, and its reads are for
+            // an operator or a script watching from outside it.
+            CommandSurface::Argv,
+            "run a queue of headless turns, or read back each outcome",
+            "eve queue run <queue-file> [--session-root <dir>] [--name <queue>]; eve queue status [session-root] [--name <queue>] [--json]",
+        ),
     ]
 }
 
@@ -858,6 +871,15 @@ fn spec(
         // seam — the operator asked for it by name.
         CommandId::Goals => (
             "<status|progress|cursor|quarantine> [session-root] [--json]",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and not destructive by itself: the queue file is the
+        // operator's own, and every item's turn runs under the session's
+        // existing approval policy — the queue adds ordering and a
+        // journal, not new authority.
+        CommandId::Queue => (
+            "<run|status> [queue-file|session-root] [--session-root <dir>] [--name <queue>] [--json]",
             CommandTrust::Builtin,
             false,
         ),

@@ -1,0 +1,394 @@
+//! `eve queue run` and `eve queue status` through the shipped binary.
+//!
+//! Every case here runs the real `eve` binary with an isolated
+//! credentials file that does not exist, so there is no live provider
+//! and every turn is the local echo: no network, no secret, no model.
+//! The journal assertions go through [`eve_queue::read_queue`], the
+//! same lock-free reader `status` uses, so the test proves what an
+//! operator would see — not what the process printed.
+//!
+//! The kill case is a real `SIGKILL` of a live run, not a modelled
+//! one: the test polls the journal until the second item settles, kills
+//! the process, resumes with the same command, and asserts the settled
+//! items were not restarted. Sequential order is what makes the
+//! assertions timing-proof: item one settling before item two is a
+//! journal fact, not a race.
+
+use eve_core::SessionId;
+use eve_queue::{ItemState, QueueRecord};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+fn eve() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_eve"))
+}
+
+fn chat() -> SessionId {
+    SessionId::new("chat").expect("static id")
+}
+
+/// A private scratch directory per call, with a credentials *path* that
+/// does not exist: `discover_live` finds no provider that way, exactly
+/// as `eve exec`'s fixture does, and every turn is the local echo.
+fn scratch(name: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let attempt = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "eve-queue-cli-{name}-{}-{attempt}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("scratch root");
+    path
+}
+
+fn queue_file(dir: &Path, name: &str, items: &[(&str, &str)]) -> PathBuf {
+    let path = dir.join(name);
+    let mut text = String::new();
+    for (id, task) in items {
+        text.push_str(id);
+        text.push('\t');
+        text.push_str(task);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).expect("queue file writes");
+    path
+}
+
+fn journal(root: &Path, name: &str) -> PathBuf {
+    root.join("queues").join(name)
+}
+
+fn run_queue(cwd: &Path, root: &Path, file: &Path) -> Output {
+    let mut command = Command::new(eve());
+    command
+        .current_dir(cwd)
+        .arg("queue")
+        .arg("run")
+        .arg(file)
+        .arg("--session-root")
+        .arg(root);
+    command.env("EVE_CREDENTIALS_FILE", cwd.join("no-credentials.env"));
+    command.output().expect("eve queue run runs")
+}
+
+fn status(cwd: &Path, root: &Path, extra: &[&str]) -> Output {
+    let mut command = Command::new(eve());
+    command
+        .current_dir(cwd)
+        .arg("queue")
+        .arg("status")
+        .arg(root)
+        .args(extra);
+    command.env("EVE_CREDENTIALS_FILE", cwd.join("no-credentials.env"));
+    command.output().expect("eve queue status runs")
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn projection(root: &Path, name: &str) -> eve_queue::QueueProjection {
+    eve_queue::read_queue(&journal(root, name), &chat()).expect("the journal reads")
+}
+
+fn starts_of(root: &Path, name: &str, item: &str) -> usize {
+    projection(root, name)
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(record, QueueRecord::ItemStarted { item: started, .. } if started.as_str() == item)
+        })
+        .count()
+}
+
+#[test]
+fn three_items_run_headless_and_each_outcome_is_journaled() {
+    let dir = scratch("three");
+    let root = dir.join("sess");
+    let file = queue_file(
+        &dir,
+        "work.queue",
+        &[
+            ("one", "first thing"),
+            ("two", "second thing"),
+            ("three", "third thing"),
+        ],
+    );
+    let output = run_queue(&dir, &root, &file);
+    assert!(
+        output.status.success(),
+        "a clean queue exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("item one — completed"), "{stdout}");
+    assert!(stdout.contains("item two — completed"), "{stdout}");
+    assert!(stdout.contains("item three — completed"), "{stdout}");
+    assert!(
+        stdout.contains("queue work run-1: 3 completed, 0 failed, 0 unknown, 0 pending of 3"),
+        "{stdout}"
+    );
+
+    // The journal — not the stdout — is the assertion that matters.
+    let journal = projection(&root, "work");
+    assert_eq!(
+        journal.records.len(),
+        8,
+        "open + 3 starts + 3 settles + close"
+    );
+    for item in &journal.items {
+        assert_eq!(item.attempts, 1, "{} ran once", item.id.as_str());
+        assert_eq!(item.state, ItemState::Completed, "{}", item.id.as_str());
+        assert!(
+            item.to.is_some(),
+            "{} carries its session cursor",
+            item.id.as_str()
+        );
+    }
+    assert_eq!(journal.runs.len(), 1);
+    assert!(journal.runs[0].closed);
+
+    // And the status surface reads the same facts back.
+    let output = status(&dir, &root, &[]);
+    assert!(
+        output.status.success(),
+        "status exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+    let text = stdout_of(&output);
+    assert!(text.contains("queue: work"), "{text}");
+    assert!(text.contains("one: completed"), "{text}");
+    assert!(
+        text.contains("totals: 3 completed, 0 failed, 0 unknown, 0 pending of 3"),
+        "{text}"
+    );
+
+    let output = status(&dir, &root, &["--json"]);
+    assert!(
+        output.status.success(),
+        "json status exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+    let json = stdout_of(&output);
+    assert!(
+        json.contains("\"id\":\"one\",\"state\":\"completed\""),
+        "{json}"
+    );
+    assert!(json.contains("\"attempts\":1"), "{json}");
+}
+
+#[test]
+fn a_killed_run_is_continued_not_restarted() {
+    let dir = scratch("kill");
+    let root = dir.join("sess");
+    let items: Vec<(String, String)> = (1..=8)
+        .map(|number| (format!("i{number}"), format!("task number {number}")))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = items
+        .iter()
+        .map(|(id, task)| (id.as_str(), task.as_str()))
+        .collect();
+    let file = queue_file(&dir, "work.queue", &borrowed);
+
+    let mut child = Command::new(eve())
+        .current_dir(&dir)
+        .arg("queue")
+        .arg("run")
+        .arg(&file)
+        .arg("--session-root")
+        .arg(&root)
+        .env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"))
+        .spawn()
+        .expect("the run starts");
+    // The journal is the tripwire: item two cannot settle before item
+    // one has, so seeing it settled means the kill lands mid-queue —
+    // never on a guess about timing.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let settled_two = read_queue_now(&journal(&root, "work"))
+            .map(|journal| {
+                journal
+                    .items
+                    .iter()
+                    .any(|item| item.id.as_str() == "i2" && item.state == ItemState::Completed)
+            })
+            .unwrap_or(false);
+        if settled_two {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run never reached its second item"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().expect("the kill lands");
+    let _ = child.wait();
+
+    // The same command resumes: no new mode, no extra flag.
+    let output = run_queue(&dir, &root, &file);
+    assert!(
+        output.status.success(),
+        "the resumed run exits 0, stderr: {}",
+        stderr_of(&output)
+    );
+
+    let journal = projection(&root, "work");
+    assert_eq!(
+        journal.runs.len(),
+        2,
+        "the resume opened a second run, not a second queue"
+    );
+    assert!(journal.runs[1].closed, "the resumed run closed");
+    for item in &journal.items {
+        assert_eq!(item.state, ItemState::Completed, "{}", item.id.as_str());
+    }
+    // Item one settled before the tripwire fired, so it has exactly
+    // one start: the proof nothing settled is ever re-run.
+    assert_eq!(
+        starts_of(&root, "work", "i1"),
+        1,
+        "settled items are not restarted"
+    );
+    // Sequential order means at most one attempt could have been open
+    // when the kill landed, so the whole queue holds at most nine
+    // starts for eight items — whatever the exact timing was.
+    let total_starts: usize = (1..=8)
+        .map(|n| starts_of(&root, "work", &format!("i{n}")))
+        .sum();
+    assert!(
+        total_starts <= 9,
+        "at most one interrupted attempt was retried, got {total_starts}"
+    );
+    // And any retried attempt shows its history honestly: unknown
+    // first, completed after.
+    let mut unknowns = 0;
+    for item in &journal.items {
+        if item.attempts == 2 {
+            unknowns += 1;
+            let terminals: Vec<ItemState> = journal
+                .records
+                .iter()
+                .filter_map(|record| match record {
+                    QueueRecord::ItemSettled {
+                        item: settled,
+                        outcome,
+                        ..
+                    } if settled == &item.id => Some(match outcome {
+                        eve_queue::ItemOutcome::Completed => ItemState::Completed,
+                        eve_queue::ItemOutcome::Failed => ItemState::Failed,
+                        eve_queue::ItemOutcome::Unknown => ItemState::Unknown,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                terminals,
+                vec![ItemState::Unknown, ItemState::Completed],
+                "{} was interrupted, then retried",
+                item.id.as_str()
+            );
+        }
+    }
+    assert!(
+        unknowns <= 1,
+        "at most one attempt was interrupted, got {unknowns}"
+    );
+}
+
+/// A lock-free read that tolerates the journal not existing yet: the
+/// run creates it, and the poll must not fail before that.
+fn read_queue_now(dir: &Path) -> Result<eve_queue::QueueProjection, eve_queue::QueueError> {
+    if !dir.is_dir() {
+        return Err(eve_queue::QueueError::Invalid("not yet created"));
+    }
+    eve_queue::read_queue(dir, &chat())
+}
+
+#[test]
+fn an_edited_queue_file_is_refused() {
+    let dir = scratch("edited");
+    let root = dir.join("sess");
+    let file = queue_file(&dir, "work.queue", &[("one", "first"), ("two", "second")]);
+    let first = run_queue(&dir, &root, &file);
+    assert!(
+        first.status.success(),
+        "the first run exits 0: {}",
+        stderr_of(&first)
+    );
+
+    std::fs::write(&file, "one\tfirst\ntwo\tSECOND\n").expect("the file is edited");
+    let second = run_queue(&dir, &root, &file);
+    assert_eq!(second.status.code(), Some(2), "a changed file refuses");
+    assert!(
+        stderr_of(&second).contains("changed"),
+        "the refusal names the change: {}",
+        stderr_of(&second)
+    );
+    assert_eq!(starts_of(&root, "work", "one"), 1, "nothing new started");
+}
+
+#[test]
+fn a_session_command_item_fails_without_aborting_the_queue() {
+    let dir = scratch("command");
+    let root = dir.join("sess");
+    let file = queue_file(
+        &dir,
+        "work.queue",
+        &[
+            ("ok-one", "a normal task"),
+            ("evil", "/fanout 1 hi"),
+            ("ok-two", "another task"),
+        ],
+    );
+    let output = run_queue(&dir, &root, &file);
+    assert_eq!(output.status.code(), Some(1), "one failed item exits 1");
+    let journal = projection(&root, "work");
+    let states: std::collections::HashMap<&str, ItemState> = journal
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item.state))
+        .collect();
+    assert_eq!(states["ok-one"], ItemState::Completed);
+    assert_eq!(
+        states["ok-two"],
+        ItemState::Completed,
+        "the queue continued past the refusal"
+    );
+    assert_eq!(states["evil"], ItemState::Failed);
+    let evil = journal
+        .items
+        .iter()
+        .find(|item| item.id.as_str() == "evil")
+        .expect("evil projected");
+    assert!(
+        evil.last_reason.contains("not a session command"),
+        "{}",
+        evil.last_reason
+    );
+}
+
+#[test]
+fn a_malformed_queue_file_refuses_before_anything_runs() {
+    let dir = scratch("malformed");
+    let root = dir.join("sess");
+    let file = queue_file(&dir, "work.queue", &[("one", "first"), ("one", "again")]);
+    let output = run_queue(&dir, &root, &file);
+    assert_eq!(output.status.code(), Some(2), "a bad file refuses");
+    assert!(
+        stderr_of(&output).contains("duplicate item id"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert!(
+        !root.join("queues").exists(),
+        "a refused queue journals nothing, not even a directory"
+    );
+}

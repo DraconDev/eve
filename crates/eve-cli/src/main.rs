@@ -5,6 +5,7 @@ mod goals;
 mod loadout;
 mod oauth;
 mod plugin;
+mod queue;
 mod session;
 mod turn;
 mod web;
@@ -53,6 +54,8 @@ fn usage() -> ! {
     eprintln!("       eve goals progress [session-root] [--json]");
     eprintln!("       eve goals cursor [session-root] [--json]");
     eprintln!("       eve goals quarantine [session-root]");
+    eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
+    eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
     eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!("With no subcommand, eve starts the local web workbench.");
     eprintln!("`eve chat` is retired; it prints that notice and exits 2.");
@@ -239,6 +242,7 @@ fn main() {
             run_eval(Path::new(&dir));
         }
         CommandId::Goals => goals::run(args.collect()),
+        CommandId::Queue => queue::run(args.collect()),
         CommandId::Fanout => {
             let rest: Vec<String> = args.collect();
             run_fanout(&rest);

@@ -1,0 +1,220 @@
+# Headless queue run (v0)
+
+Status: implemented. `eve-queue` owns the durable queue contract;
+`eve-cli` owns the argv surface and the per-item turn; the session
+journal under the same root is the record of what each turn actually
+did. The supervised parallel sibling is
+[`subagent-fanout-v0.md`](subagent-fanout-v0.md); the goal ledger this
+reuses its journal shape from is
+[`goal-ledger-v0.md`](goal-ledger-v0.md).
+
+## What a queue run is
+
+A queue is an ordered file of work items. One run drives the file from
+the binary with no human in the loop: it opens the session, turns each
+item into **one headless turn in that session**, journals a start and
+exactly one terminal per attempt, and closes with a run terminal. A run
+that is killed and started again does not start the file over: it reads
+its own journal, keeps the items that already have a terminal, and
+continues at the first item that does not.
+
+```
+eve queue run  <queue-file> [--session-root <dir>] [--name <queue>]
+eve queue status [session-root] [--name <queue>] [--json]
+```
+
+- `run` is the only verb that mutates. It refuses a queue it cannot
+  parse before it opens the session or writes a byte, and it refuses a
+  queue *file that changed* when a journal already exists — a resumed
+  run must continue the same work, not a different list under the same
+  name.
+- `status` reads `<root>/queues/<name>` lock-free, creates nothing, and
+  answers from the journal. It is the query surface: item states,
+  attempt counts, run terminals, and the session cursor each outcome was
+  stamped with.
+- Exit `0` when every item completed, `1` when any item failed or the
+  run stopped early, `2` for a refusal (usage, parse, digest, journal
+  corruption).
+
+## The queue file
+
+One item per line, `<item-id><TAB><task>`:
+
+```
+# lines starting with '#' and blank lines are ignored
+read-caps      what byte cap does the session journal enforce?
+fix-caps       raise the journal cap in crates/eve-core/src/segments.rs
+```
+
+- An id is 1..=32 bytes of `[A-Za-z0-9._-]` and is unique in the file.
+  The id is the item's durable identity across runs; the ordinal is
+  not, because a resumed run counts what is settled, not what it
+  re-reads.
+- A task is the rest of the line: 1..=8192 bytes of UTF-8 with no tab
+  (a tab is the separator, so a second tab is a refusal, not a second
+  field). A task may be `!`- or `/`-shaped text — the queue file is the
+  operator's own, and the per-item turn treats every item as a task (see
+  *What a turn is* below for the one shape it refuses).
+- At most 64 items and 256 KiB per file.
+- **Every** violation refuses the whole file, with the line number. A
+  queue that starts and then refuses at item 40 has already run work
+  nobody asked it to run.
+
+The file's bytes are digested (FNV-1a 64, printed as 16 hex digits) into
+every `RunOpened` record. The digest is a change detector, not a
+security digest: it exists so a resume can prove the settled items
+belong to the same list, and a collision would mean two different
+queues run under one name.
+
+## The journal
+
+Root `<session-root>/queues/<name>`; `--name` defaults to the file
+stem. Records are `eve/queue-run-v0` custom envelopes
+(`PluginId::new("eve-queue")`) on a locked segment writer with an 8 MiB
+budget — the same shape and the same bounded-record discipline the goal
+ledger uses (`v=1` then hex `key=value` fields, so a task with spaces,
+newlines, tabs, or NULs cannot re-parse as a different record).
+
+| record | meaning |
+| --- | --- |
+| `RunOpened { run, digest, items, policy }` | a driver started against this queue file, with the approval policy in force |
+| `ItemStarted { item, run, from }` | an attempt began; `from` is the session cursor before the turn |
+| `ItemSettled { item, run, outcome, reason, bytes, to }` | the attempt's single terminal: `completed`, `failed`, or `unknown`; `to` is the session cursor after the turn |
+| `RunClosed { run, completed, failed, unknown, pending, stopped }` | the run finished, with its counts |
+
+A reader's answer is derived, never stored: an item's state is its last
+terminal (`completed` / `failed` / `unknown`), an item with a start and
+no terminal is `interrupted`, and an item with no start is `pending`. A
+run with a `RunOpened` and no `RunClosed` is an **interrupted run** —
+that is the kill, visible in the journal rather than inferred from a
+process table.
+
+Invariants a replay enforces, and corruption when broken:
+
+1. A terminal names the run that started its attempt.
+2. Every attempt has exactly one terminal — a second terminal for the
+   same `(item, run)` pair is corruption, and so is a terminal with no
+   start.
+3. `RunOpened` digests never disagree inside one journal.
+4. A `RunClosed` names a run that was opened, and each run closes once.
+
+## The order is the contract
+
+`QueueRun::run` is seven steps:
+
+1. **Validate the queue.** Parse, bounds, uniqueness, digest. A refusal
+   writes nothing and starts nothing.
+2. **Open the journal** and replay it. A record that breaks an
+   invariant is corruption, refused loudly: a journal that will not
+   replay is unreadable, not empty.
+3. **Guard the digest.** Every prior `RunOpened` must carry this
+   file's digest. Otherwise refuse — resuming a changed list would run
+   settled items' neighbours against new text and call it continuity.
+4. **Close the attempts a kill left open.** For every item with a start
+   and no terminal, journal `ItemSettled { outcome: unknown, reason:
+   "run <r> ended without a terminal" }`. Nothing is re-run before its
+   predecessor is accounted for, and no attempt is ever left open.
+5. **Journal `RunOpened`** for this run (`run-<n>`, continuing across
+   runs in the same journal, exactly as worker identity does).
+6. **Run the outstanding items in file order.** Per item: check the
+   stop signal, journal `ItemStarted`, run the turn, journal
+   `ItemSettled`. A failed item does **not** abort the queue — the whole
+   point of a queue is that item 7 still runs when item 3 was refused;
+   the exit status is what reports the failures.
+7. **Journal `RunClosed`** with the counts and whether the stop signal
+   ended it early. An early stop leaves the rest `pending`, not
+   `unknown`: nothing was attempted, and the journal must not claim an
+   attempt that never began.
+
+## Resuming is the same code path
+
+There is no separate "resume" mode: every run reads its own journal and
+runs what is outstanding. That is what makes the contract testable —
+"continues rather than restarts" is the same assertion as "the second
+run journals no start for an item that already has a terminal".
+
+- An interrupted item is **re-run** in the new attempt, after step 4
+  has journaled the interrupted attempt as `unknown`. Re-running is the
+  useful default for a queue of *work items*; the journal never claims
+  the interrupted attempt succeeded, it claims exactly what it knows.
+- The session is reopened through the same `ChatSession::open` a workbench
+  uses, so a resumed run continues the same durable transcript rather
+  than starting a fresh one.
+- The run identity is per run, not per queue, so a resumed run's records
+  never overwrite the run that was killed.
+
+## What a turn is
+
+The per-item turn is the **existing headless turn**: `ChatSession::exec_turn`,
+the same path `eve exec` and `eve worker` drive — no second agent
+runtime, no second provider path, no parallel queue session. The
+headless reference consumer (`eve run --headless`, the M0 scripted
+provider in `main.rs`) is *not* re-run per item: it is a fixture that
+proves the null frontend, and driving a real queue through it would
+journal scripted answers. What the queue reuses from that surface is
+its discipline: after every item the run reads the session's durable
+cursor back and stamps it into the item's records, so an outcome is
+correlatable with the journal that produced it.
+
+Two shapes are refused before a turn:
+
+- a task that is a *session command* (a leading `/` or `!`), because
+  `exec_turn` forks on those and an item would run `/fanout` or a shell
+  escape in the queue's own session;
+- a turn that needs an approval. Headless has no approver, so a pending
+  `Ask` fails the item (`exec_turn` already refuses it) instead of
+  hanging a run nobody is watching. Under the default `allow` policy a
+  tool runs with the operator's own authority — that is the shipped
+  safety posture, not a queue-specific sandbox, and nothing here
+  narrows it.
+
+## Bound and honest claims
+
+- **Not a sandbox.** A queue turn is a session turn: tools run with the
+  user's authority, environment, and working directory. The bounds here
+  cover items, bytes, attempts, and the journal — never child
+  allocation or privilege.
+- **Sequential and single-writer.** A queue run holds the session for
+  its whole run, so a second run against the same session is refused by
+  the session kernel lock. Parallel independent work is the fan-out's
+  job ([`subagent-fanout-v0.md`](subagent-fanout-v0.md)), not this
+  one's; a queue is ordered work, and ordering is the contract.
+- **No per-item deadline.** The turn is in-process and cannot be
+  preempted without killing the run, which is what a kill does — and
+  what the interrupted attempt then records. Claiming a deadline here
+  would be claiming a cancellation this surface does not have.
+- **A stop signal settles, it does not abandon.** The run closes with
+  `stopped` and the rest of the queue stays `pending`; a later run picks
+  it up.
+- **The reader reads the journal, never the report.** `eve queue
+  status` replays `<root>/queues/<name>` lock-free, so it is answered
+  while a run is still writing, and it creates nothing to answer.
+- **Not a goal ledger.** A queue file is the operator's own input and is
+  not journaled; the ledger records *that* an item ran and how it ended,
+  not the item text beyond the bounds above. Session goals stay
+  [`goal-ledger-v0.md`](goal-ledger-v0.md); the two are independent, and
+  a queue run does not open a goal.
+- **No fleet, no scheduler, no watch.** One run, one queue, one process.
+  Watching a queue, several queues, and cross-queue budgets are the
+  follow-up extensions in
+  [`orchestration-v0.md`](orchestration-v0.md).
+
+## Where the proof lives
+
+- `crates/eve-queue/tests/queue.rs` — the contract: items run in order
+  and each attempt gets one terminal; a refused queue writes nothing; a
+  changed file is refused; a kill between items leaves the first
+  attempts settled and the next run starts at the unsettled item; a
+  corrupt record fails the replay; every digest, bound, and refusal has
+  a named fixture.
+- `crates/eve-cli/tests/queue.rs` — the shipped binary end to end with
+  the local echo provider: three queued items produce three journaled
+  `completed` outcomes readable by `eve queue status`, a `SIGKILL`
+  mid-queue followed by a second `eve queue run` continues rather than
+  restarting (asserted by the absence of a second start for the
+  settled items and by the echoed turn count), and a queue file edited
+  between runs is refused.
+- `crates/eve-cli/src/queue.rs` — argv parsing that fails closed before
+  any filesystem work, and the per-item turn host.
+- `crates/eve-queue/src/lib.rs` — unit fixtures for the record codec, the
+  digest, and the projection.

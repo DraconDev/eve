@@ -115,6 +115,14 @@ closing the chat gap.
   outcome over `GET /api/v1/workers`. A killed worker settles as
   `failed`; it is never left open. Depth stamping, parent-ledger budget
   carving, and per-worker brief templating remain open.
+- Headless queue runs over ordered work (see
+  `docs/design/headless-queue-run-v0.md`): `eve queue run` drives a
+  queue file through the existing headless turn — one turn per item in
+  the session's own transcript — journals one start and exactly one
+  terminal per attempt in the session's queue journal, and a resumed
+  run continues at the first unsettled item instead of restarting. An
+  interrupted attempt is settled `unknown` before its retry; a changed
+  queue file is refused rather than resumed.
 - Skills system (EVE-64 implemented in `eve-skills`: directory-scoped
   capabilities, bounded frontmatter manifests, local atomic install,
   and approval-catalog projection).

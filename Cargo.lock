@@ -407,6 +407,7 @@ dependencies = [
  "eve-loop",
  "eve-plugin-api",
  "eve-provider",
+ "eve-queue",
  "eve-skills",
  "eve-supervise",
  "eve-test-support",
@@ -639,6 +640,14 @@ dependencies = [
  "eve-loop",
  "eve-plugin-api",
  "eve-supervise",
+]
+
+[[package]]
+name = "eve-queue"
+version = "0.1.0"
+dependencies = [
+ "eve-core",
+ "eve-plugin-api",
 ]
 
 [[package]]

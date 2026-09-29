@@ -36,6 +36,7 @@ members = [
     "crates/eve-share",
     "crates/eve-eval",
     "crates/eve-goals",
+    "crates/eve-queue",
 ]
 exclude = ["crates/eve-wasm-guest-fixture"]
 
