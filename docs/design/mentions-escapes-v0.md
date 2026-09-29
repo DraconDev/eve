@@ -13,17 +13,31 @@ stripped). Mid-word `@` stays literal — `user@host` never matches.
 Each mention appends a fenced `<file path="…">…</file>` block to
 the provider-bound text; the user's own words stay verbatim up
 front, and the view names every inclusion (`included @path (N
-bytes)`). The echo fallback echoes the expanded text, which is
+bytes)`) (`mention_inlines_file_with_budget_note`). The echo
+fallback echoes the expanded text, which is
 what makes mentions testable without a live provider.
 
-Budgets (bytes, enforced before any provider call):
+Budgets (bytes, enforced before any provider call), and the two are
+deliberately *opposite* policies:
 
 - Per file: truncate at 32 KiB with a `[…truncated at …]` marker;
   the turn still submits.
 - Per turn: refuse past 64 KiB total — never bill half-context.
 
+Both halves are pinned together
+(`mention_budgets_refuse_the_turn_and_truncate_the_file`), because the
+asymmetry is the whole contract: one oversized file **degrades**, three
+of them **abort**. The abort has to happen before the provider call, so
+nothing is billed and — checked through a reopen, so it is the journal
+and not the view — nothing is journaled either. A regression that
+submitted the turn and then complained would bill the operator for a
+context they never agreed to, and would leave a refused turn sitting in
+the transcript.
+
 Refusals (loud banner, turn aborted, nothing journaled): missing
-or unreadable paths, directories, and NUL-bearing (binary) files.
+or unreadable paths (`missing_mention_refuses_loudly`), directories
+and NUL-bearing (binary) files
+(`directory_and_binary_mentions_refused`).
 No tilde expansion in v0; relative paths resolve against the
 process working directory.
 
@@ -36,21 +50,27 @@ refuses without running, `Ask` prompts in the active frontend first. Grants run 
 process `sh -c`; in `workspace` they use the Linux private
 namespace described in `exec-sandbox-v0.md` (and fail closed if
 that namespace cannot be created). The bounded output journals as
-the call's output frames; denials journal one approval-record
+the call's output frames (`shell_escape_journals_bounded_output`);
+denials journal one approval-record
 turn, so `/resume` and `/diff` see exactly what the user saw.
 
 Three bounds, all marked in the journaled verdict line:
 
 - Wall timeout (10 s): the child is killed and reaped (no
-  zombie), pre-kill output kept, `[timed out after …]` recorded.
+  zombie), pre-kill output kept, `[timed out after …]` recorded
+  (`shell_timeout_kills_and_keeps_partial`).
 - Per-stream caps (8 KiB stdout, 8 KiB stderr): each truncates
-  with a marker. Pipes drain on reader threads — a child filling
+  with a marker (`shell_output_truncates_at_cap`). Pipes drain on
+  reader threads — a child filling
   its pipe cannot deadlock the waiter, and an infinite emitter
   cannot OOM the active projection (readers stop past the cap and drop the
   pipe).
 - Verdict: `[exit 0]`, `[exit N]`, or the timeout note. Failing
   commands journal output plus code — the output is the result,
   not an error banner. Stderr journals labeled, only when
-  non-empty. Spawn failures become journaled text, never panics.
+  non-empty. Spawn failures become journaled text, never panics
+  (`cap_result_output_truncates_with_marker`).
 
-Empty `!` lines error without running anything.
+Empty `!` lines error without running anything, and an escape that
+would otherwise continue the chain ends it
+(`followup_escape_ends_chain_without_followup`).

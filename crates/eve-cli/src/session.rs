@@ -7675,6 +7675,109 @@ mod tests {
     /// `@path` mentions enter context: the echo reply carries the
     /// fenced file block and the view names the inclusion.
     #[test]
+    /// A mention past the *turn* budget refuses the turn; one past the
+    /// *file* budget truncates and still submits.
+    ///
+    /// The design doc states both budgets and gives the reason for the
+    /// second: "Per turn: refuse past 64 KiB total — **never bill
+    /// half-context**." Neither budget had a fixture: they appear in the
+    /// implementation and in its doc comments, and nothing drives them.
+    ///
+    /// The refusal half is the one that matters operationally. A
+    /// `@`-mention is the easiest way for a user to hand the turn a
+    /// hundred kilobytes of file, and a turn that submits anyway is
+    /// billed for a context the operator never saw and did not agree
+    /// to. So the refusal has to happen *before* the provider call, with
+    /// a loud banner and nothing journaled — and a regression that
+    /// submitted and then complained would be invisible here.
+    ///
+    /// The truncate half is the opposite policy on purpose: one big file
+    /// degrades, with a marker, rather than aborting the turn.
+    #[test]
+    fn mention_budgets_refuse_the_turn_and_truncate_the_file() {
+        let dir = scratch();
+        let files = scratch();
+        // One file past the per-file cap: 40 KiB against a 32 KiB cap.
+        let big = files.join("big.txt");
+        std::fs::write(&big, "a".repeat(40 * 1024)).expect("fixture writes");
+        let mut single = session(&dir, None);
+        type_line(&mut single, &format!("read @{}", big.display()));
+        let assistant: Vec<&str> = single
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            !assistant.is_empty(),
+            "a single oversized file degrades rather than aborting the turn: {assistant:?}"
+        );
+        assert!(
+            assistant.iter().any(|text| text.contains("truncated at")),
+            "and says so: {assistant:?}"
+        );
+        let banner = banner_text(&single);
+        assert!(
+            !banner.contains("truncated at"),
+            "one file past the file cap is a marker, not a refusal: {banner}"
+        );
+        drop(single);
+
+        // Three such files: 3 x 32 KiB of inlined bytes passes the
+        // 64 KiB per-turn budget, so the turn must refuse -- before any
+        // provider call, so nothing is billed and nothing is journaled.
+        let dir = scratch();
+        let files = scratch();
+        let mut names = Vec::new();
+        for index in 0..3 {
+            let path = files.join(format!("part-{index}.txt"));
+            std::fs::write(&path, "a".repeat(40 * 1024)).expect("fixture writes");
+            names.push(path.display().to_string());
+        }
+        let mut warm = session(&dir, None);
+        type_line(
+            &mut warm,
+            &format!("compare @{} and @{}", names[0], names[1]),
+        );
+        drop(warm);
+        // A third mention, added on a fresh session so the first turn's
+        // echo cannot be mistaken for this refusal.
+        let mut refused = session(&dir, None);
+        type_line(
+            &mut refused,
+            &format!("read @{} @{} and @{}", names[0], names[1], names[2]),
+        );
+        let banner = banner_text(&refused);
+        assert!(
+            banner.contains("mentions exceed"),
+            "three oversized mentions must refuse the turn loudly: {banner}"
+        );
+        // Refused input must not become durable transcript history. The
+        // warm turn above did journal, so the journal is live and its
+        // absence here means the refusal, not a broken replay. The
+        // refused session is dropped first: it still holds the session
+        // lock, and one session per root is the rule the whole test
+        // module observes.
+        drop(refused);
+        let reopened = session(&dir, None);
+        let replayed: Vec<&str> = reopened
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            replayed.iter().any(|text| text.contains("compare")),
+            "the admitted turn is journaled: {replayed:?}"
+        );
+        assert!(
+            !replayed.iter().any(|text| text.contains("part-2.txt")),
+            "and the refused turn is not: {replayed:?}"
+        );
+    }
+
     fn mention_inlines_file_with_budget_note() {
         let dir = scratch();
         // Fixtures live outside the session root: the loop writer
