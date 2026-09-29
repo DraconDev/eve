@@ -5888,6 +5888,79 @@ mod tests {
         assert_eq!(restored, frozen, "reopened restore is byte-identical");
     }
 
+    /// A checkpoint never captures live lock state, and a restore never
+    /// writes it back.
+    ///
+    /// The design doc says `*.lock` sidecars and subdirectories "are not
+    /// journal state", and both sides of the path filter them: capture
+    /// skips them, and restore leaves them alone "because the session
+    /// lock belongs to the live loop". Neither filter had a fixture, and
+    /// the failure they prevent is silent — a lock sidecar captured into
+    /// a snapshot is bytes on disk that a restore would write straight
+    /// over the *live* session's lock record, replacing a real owner
+    /// entry with a stale one. Nothing errors; the lock file simply
+    /// starts naming a process that is long gone, and that file is what
+    /// every "who holds this session?" answer reads.
+    ///
+    /// The subdirectory half matters for the same reason: a captured
+    /// directory would be written back as bytes that are not a segment.
+    #[test]
+    fn a_checkpoint_never_captures_or_rewrites_lock_sidecars() {
+        let dir = scratch();
+        {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "first turn");
+            // Plant the two things a snapshot must not take, plus a
+            // subdirectory that is genuinely not journal state.
+            std::fs::write(
+                dir.join("segments").join("stray.lock"),
+                b"stale-lock-record-from-another-process",
+            )
+            .expect("plant a lock sidecar");
+            std::fs::create_dir_all(dir.join("segments").join("nested"))
+                .expect("plant a subdirectory");
+            std::fs::write(
+                dir.join("segments").join("nested").join("seg-000009.evej"),
+                b"x",
+            )
+            .expect("plant a file inside it");
+            type_line(&mut first, "/checkpoint with-strays");
+
+            // Capture side: neither strays is in the snapshot.
+            let captured = snapshot_journals(&dir).expect("snapshot reads");
+            let names: Vec<&str> = captured.iter().map(|(name, _)| name.as_str()).collect();
+            assert!(
+                !names.iter().any(|name| name.ends_with(".lock")),
+                "a lock sidecar was captured: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| name.contains("nested")),
+                "a subdirectory was captured as journal state: {names:?}"
+            );
+            assert!(
+                !names.is_empty(),
+                "the real journal was still captured, so this is not a vacuous pass"
+            );
+        }
+
+        // Record what the live lock sidecar holds now, so the restore
+        // can be shown not to have rewritten it.
+        let live_lock = dir.join("segments").join("stray.lock");
+        let before = std::fs::read(&live_lock).expect("the sidecar is still there");
+        let mut reopened = session(&dir, None);
+        type_line(&mut reopened, "second turn");
+        type_line(&mut reopened, "/restore with-strays");
+        assert_eq!(
+            std::fs::read(&live_lock).expect("the sidecar survives the restore"),
+            before,
+            "the restore rewrote a lock sidecar it had no business touching"
+        );
+        assert!(
+            dir.join("segments").join("nested").is_dir(),
+            "and it did not flatten a subdirectory into journal state"
+        );
+    }
+
     #[test]
     fn web_submit_refuses_while_an_approval_is_pending() {
         // The web surface has no key routing, so nothing stopped a second
