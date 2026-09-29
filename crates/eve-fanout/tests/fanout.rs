@@ -76,6 +76,47 @@ fn rows(root: &Path) -> Vec<eve_fanout::WorkerStatus> {
     read_workers(root, &parent()).expect("the handoff journal projects")
 }
 
+/// A fan-out that lost a race with a forked sibling's inherited
+/// descriptor, rather than a fan-out that failed.
+///
+/// The journal's lock attaches to the open file description, and a
+/// sibling test in this binary that spawns a real worker leaves that
+/// child holding a duplicate of every open lock fd until it execs (the
+/// descriptor is `O_CLOEXEC`, so the window closes there). Several
+/// fixtures here run one fan-out immediately after another in the same
+/// root, so the reopen can legitimately see `Held` — reported with
+/// another process's pid, which is what the failure looked like.
+///
+/// The child execs-or-exits within milliseconds, so retry a bounded 5s
+/// and let a genuinely live holder still fail loudly. Typed matching, not
+/// a substring: the lock error is a value here, and a string test would
+/// quietly stop biting if the error's Display changed.
+fn retry_while_held<T>(
+    what: &str,
+    mut attempt: impl FnMut() -> Result<T, eve_fanout::FanoutError>,
+) -> Result<T, eve_fanout::FanoutError> {
+    use eve_core::lock::LockError;
+    use eve_core::writer::WriterError;
+    let start = std::time::Instant::now();
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let held = matches!(
+                    &error,
+                    eve_fanout::FanoutError::Handoff(eve_subagents::HandoffError::Journal(
+                        WriterError::Lock(LockError::Held(_))
+                    ))
+                );
+                if !held || start.elapsed() >= std::time::Duration::from_secs(5) {
+                    panic!("{what} failed for a reason retrying cannot fix: {error:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 fn spec(name: &str, task: &str) -> WorkerSpec {
     WorkerSpec {
         name: name.to_string(),
@@ -241,12 +282,14 @@ fn a_second_fan_out_in_the_same_root_never_reuses_a_worker_identity() {
     // worker and a reader saw one row where two runs had happened.
     let root = root("twice");
     let mut fan = fanout(&root, "ok", config(Duration::from_secs(30)));
-    let first = fan
-        .run(&[spec("w1", "first run")], &StopFlag::new())
-        .expect("first fan-out runs");
-    let second = fan
-        .run(&[spec("w1", "second run")], &StopFlag::new())
-        .expect("second fan-out runs");
+    let first = retry_while_held("first fan-out", || {
+        fan.run(&[spec("w1", "first run")], &StopFlag::new())
+    })
+    .expect("first fan-out runs");
+    let second = retry_while_held("second fan-out", || {
+        fan.run(&[spec("w1", "second run")], &StopFlag::new())
+    })
+    .expect("second fan-out runs");
     assert_eq!(first.results[0].child_session, "worker-w1-1");
     assert_eq!(second.results[0].child_session, "worker-w1-2");
 

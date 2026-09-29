@@ -32,7 +32,20 @@ same way in the ledger: a terminal.
 - Worker identity is session-scoped, not run-scoped:
   `worker-<name>-<n>` with `n` continuing across fan-outs in the same
   root, so a second `/fanout` never lands its terminal on the first run's
-  worker.
+  worker
+  (`a_second_fan_out_in_the_same_root_never_reuses_a_worker_identity`).
+  **What "in the same root" needs to mean to a test harness:** the
+  handoff journal's lock attaches to the *open file description*, and a
+  forked sibling that inherits the descriptor keeps it held until it
+  execs (the descriptor is `O_CLOEXEC`, so the window closes there). A
+  second fan-out immediately after the first can therefore see
+  `Lock(Held(pid_of_a_sibling_child))` — a *transient* hold, not a real
+  owner — so the fixture retries a bounded 5s and lets a genuinely live
+  holder still fail loudly
+  (`retry_while_held`, which matches the typed lock error rather than a
+  substring, and which the identity assertions above still catch: with
+  numbering regressed to restart at 1, the fixture goes red at the
+  assertion, not at the retry).
 
 ## The order is the contract
 
