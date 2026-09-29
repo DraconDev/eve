@@ -83,6 +83,26 @@ extending this table — never editing the table by hand.
    crates/eve-cli --root <tmp>` succeeds and the installed `eve --version`
    matches (cargo channel retained).
 6. No network access: scripts never fetch, upload, or publish.
+7. **Provenance, not just shape.** A guest `.wasm` found in more than
+   one candidate build directory is a refusal, not a first-sorted pick:
+   the packager must not silently ship an artifact whose provenance it
+   cannot prove. The fixture plants a stale component outside the
+   package's own build dirs (so the pre-build sweep misses it) and
+   requires the uniqueness check to fail closed
+   (`stale_wasm_artifact_fails_closed`). This was enforced before it
+   was written down; it is in the contract because a release gate that
+   ships an unproven artifact is the failure this whole milestone
+   exists to prevent.
+
+The two fixtures in `crates/eve-cli/tests/package.rs` serialize against
+each other on one lock because both drive `dist/package.sh` against the
+shared `target/` tree. **The smoke re-enters cargo**: `package.sh` runs
+`cargo build --locked --offline`, so it contends for the same target
+lock the suite that invoked it is holding. It is therefore the heaviest
+gate in the workspace, and a transient failure here is an environment
+symptom until proven otherwise — not a contract breach, and not a reason
+to relax what it checks
+(`packaged_artifacts_smoke`).
 
 ## Non-goals
 
