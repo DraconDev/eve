@@ -22,13 +22,17 @@ gate, then funnel into the existing staged path with
 3. A pin file (`.pins/<name>`, exact version string) refuses any
    other version with `PinViolation`. Pins are operator-written
    via `pin` / removed via `unpin`; every install and upgrade
-   honors them.
+   honors them (`pin_flow`).
 4. The staged tree is verified (checksums re-hashed from staged
    bytes) and committed by atomic rename; the previous tree is
    **retained** in `.backup/` (installs drop it, upgrades keep
    it) so `rollback` has something to restore.
 
-Outcome is `Upgraded { old_version, version }`.
+Outcome is `Upgraded { old_version, version }`. The gate itself is
+`downgrade_policy` (ordering, equal versions, explicit
+`allow_downgrade`), and a name that already exists without
+`replace: true` is refused rather than silently replaced
+(`conflict_requires_explicit_replace`).
 
 ## Rollback
 
@@ -42,22 +46,45 @@ approved+ran record and `enable` works immediately. A second
 rollback toggles back (documented, fixture-pinned); there is
 exactly one generation of backup, never a history.
 
+**A rollback is a one-shot token, and that has an operator-visible
+consequence.** Holding a backup makes the store refuse the next
+install or upgrade with `StagingBusy` — "stale staging/backup busy;
+reopen swept it or remove by hand" — so the toggle has to be resolved
+before the plugin can move again. Reopening the store sweeps the
+backup and reports it as `dropped_backup`, which both clears the block
+and drops the toggled-forward tree for good. That is the mechanism
+behind "never a history": a second upgrade's backup is the
+*immediately previous* tree, and the tree a rollback toggled *away*
+from is unreachable afterwards
+(`a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history` — the
+refusal names both the plugin and the repair, the reopen reports the
+sweep, and the later rollback lands on 1.0.0 rather than the older
+2.0.0 a stack would have kept). The plain toggle path is
+`rollback_flow`.
+
 ## Failure preservation
 
 Every failure below leaves the previous installed tree,
 its manifest, and its enabled state byte-identical:
 
 - **Checksum mismatch** (staged re-hash or tarball hash):
-  staging is removed, backup untouched.
+  staging is removed, backup untouched
+  (`checksum_mismatch_preserves_previous`).
 - **Incompatible version** (unsupported `manifest_version`,
-  unorderable version, downgrade): refused before staging.
+  unorderable version, downgrade): refused before staging
+  (`incompatible_version_preserves_previous`, with the
+  `manifest_version` matrix in `manifest_version_matrix`).
 - **Interrupted upgrade** (`fail_after_files` hook standing in
   for a crash): intent-marked staging plus a parked backup are
   swept by the next `open` — backup restored, staging
-  discarded, all reported in `RecoveryReport`.
+  discarded, all reported in `RecoveryReport`
+  (`interrupted_upgrade_preserves_previous`, and
+  `recovery_sweep_reports_every_leftover` for what the sweep
+  reports).
 - **Uninstall**: removes the tree and scrubs the enabled entry;
   other plugins are untouched, and the same source reinstalls
-  cleanly afterward.
+  cleanly afterward (`idempotent_remove_disables_first` removes
+  before uninstalling so a second remove is a no-op).
 
 ## Lifecycle-script policy
 
@@ -68,12 +95,16 @@ its manifest, and its enabled state byte-identical:
    the exact command hash).
 2. Approval is per (version, script hash). Upgrades void it:
    the new manifest starts unapproved and `enable` refuses with
-   `BuildPending` until re-approval.
+   `BuildPending` until re-approval
+   (`build_script_needs_explicit_approval`,
+   `a_noisy_build_never_becomes_approved`).
 3. Rollback restores the old manifest verbatim, approval
-   included — no re-approval after rolling back.
+   included — no re-approval after rolling back
+   (`lifecycle_policy_across_upgrade_and_rollback`).
 4. `remove` never executes anything. Nothing else in a plugin
    tree ever executes: postinstall decoys and dotfiles ride
-   along as inert hashed data or not at all.
+   along as inert hashed data or not at all
+   (`ambient_lifecycle_scripts_never_run`).
 
 ## Packaging workflows (all local)
 

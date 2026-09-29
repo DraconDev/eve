@@ -594,6 +594,134 @@ fn rollback_flow() {
     );
 }
 
+/// A rollback is a one-shot token: it arms a toggle, and the next
+/// install or upgrade is refused until the store is reopened.
+///
+/// The contract says a rollback toggles back and that "there is exactly
+/// one generation of backup, never a history". The existing fixture
+/// proves the toggle and stops, so "never a history" rested on the word
+/// "one", and the *consequence* of holding a backup — that the store is
+/// locked against any further install — was documented nowhere.
+///
+/// That consequence is the operator-visible half: roll a plugin back,
+/// then try to upgrade it, and you get `StagingBusy` ("stale
+/// staging/backup busy; reopen swept it or remove by hand") until the
+/// installer is reopened and the backup is swept. Both halves are
+/// pinned here, and the second upgrade then proves the point: the
+/// toggled-forward tree is unreachable.
+#[test]
+fn a_rollback_arms_a_one_shot_toggle_and_never_keeps_a_history() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("rollback-one-generation");
+    let plugins = root.join("plugins");
+    let v1 = make_source(
+        &root,
+        "gen-v1",
+        "gen",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v1\n")],
+        None,
+        None,
+    );
+    let v2 = make_source(
+        &root,
+        "gen-v2",
+        "gen",
+        "2.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v2\n")],
+        None,
+        None,
+    );
+    let v3 = make_source(
+        &root,
+        "gen-v3",
+        "gen",
+        "3.0.0",
+        &[("tool.sh", "#!/bin/sh\necho v3\n")],
+        None,
+        None,
+    );
+    let mut installer = open(&plugins);
+    installer
+        .install_local("gen", &v1, &opts(false))
+        .expect("v1 installs");
+    installer.enable("gen").expect("v1 enables");
+    installer
+        .upgrade_local("gen", &v2, &upgrade_opts())
+        .expect("v2 upgrades");
+    // Toggling back puts v1 in place and v2 behind it, ready for the
+    // forward toggle.
+    installer.rollback("gen").expect("rollback toggles back");
+    assert_eq!(installer.status("gen").expect("status").version, "1.0.0");
+
+    // The armed toggle blocks the next install outright -- and says how
+    // to clear it, rather than failing as a corrupt store.
+    match installer.upgrade_local("gen", &v3, &upgrade_opts()) {
+        Err(error @ eve_install::InstallError::StagingBusy { .. }) => {
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains("gen"),
+                "the refusal names the plugin: {rendered}"
+            );
+            assert!(
+                rendered.contains("reopen swept it"),
+                "and the repair, so an operator is not left guessing: {rendered}"
+            );
+        }
+        other => panic!("an armed rollback must refuse the next install: {other:?}"),
+    }
+
+    // Reopening sweeps the backup, which resolves the toggle and drops
+    // the reachable v2 tree with it.
+    let (mut installer, report) = eve_install::Installer::open(&plugins).expect("reopen works");
+    assert_eq!(
+        report.dropped_backup,
+        vec!["gen".to_string()],
+        "the armed backup is swept"
+    );
+
+    installer
+        .upgrade_local("gen", &v3, &upgrade_opts())
+        .expect("v3 upgrades");
+    assert_eq!(installer.status("gen").expect("status").version, "3.0.0");
+    let back = installer.rollback("gen").expect("the backup rolls back");
+    assert_eq!(
+        back,
+        eve_install::RollbackOutcome::RolledBack {
+            version: "1.0.0".to_string()
+        },
+        "the backup is the immediately previous tree, not the oldest one kept"
+    );
+    let out = run_entry(
+        &find_binary("sh"),
+        &[installed_entry(&plugins, "gen", "tool.sh")
+            .to_str()
+            .unwrap()],
+    );
+    assert_eq!(
+        out, "v1",
+        "the rolled-back tree is the one that runs, not a label"
+    );
+    // Toggling forward returns to what is current. There is no third
+    // destination: v2 exists nowhere in the store now.
+    let fwd = installer
+        .rollback("gen")
+        .expect("toggling forward still works");
+    assert_eq!(
+        fwd,
+        eve_install::RollbackOutcome::RolledBack {
+            version: "3.0.0".to_string()
+        }
+    );
+    let out = run_entry(
+        &find_binary("sh"),
+        &[installed_entry(&plugins, "gen", "tool.sh")
+            .to_str()
+            .unwrap()],
+    );
+    assert_eq!(out, "v3", "and forward lands on the current tree");
+}
+
 #[test]
 fn rollback_unavailable_without_upgrade() {
     let _serial = SERIAL.lock().unwrap();
