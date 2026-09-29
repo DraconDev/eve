@@ -529,6 +529,79 @@ fn recovery_sweep_reports_every_leftover() {
     assert_eq!(reopened.status("eps").unwrap().version, "0.2.0");
 }
 
+/// A crash in the *second* commit window keeps the new tree; a crash in
+/// the first restores the old one. Both windows, both directions.
+///
+/// The contract says a failure "between the renames leaves
+/// `.backup/<name>` + no commit marker" and that interrupted installs
+/// resolve to the previous tree. That covers the first window (the
+/// staging rename never landed, so current is missing and the backup
+/// wins). It does not cover the second: if the staging rename *did*
+/// land and the crash came before the backup was dropped, the store
+/// holds a fully verified new current **and** the old backup — and
+/// recovery must keep the new tree, not roll a successful install back.
+///
+/// The existing recovery fixture plants exactly that state and asserts
+/// only the report (`dropped_backup`), never what a reader then sees.
+/// So "the interrupted install resolved to the previous working tree"
+/// was true for one window and assumed for the other, and the
+/// difference decides whether an operator who saw an install fail ends
+/// up on the old version or the new one.
+#[test]
+fn a_crash_in_each_commit_window_resolves_the_way_its_state_implies() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("recovery-windows");
+    let plugins = root.join("plugins");
+    let v1 = make_source(&root, "win", "0.1.0", &[("bin/tool", "tool v1\n")], None);
+    let v2 = make_source(&root, "win", "0.2.0", &[("bin/tool", "tool v2\n")], None);
+    let mut installer = open(&plugins);
+    installer.install_local("win", &v1, &opts(false)).unwrap();
+    drop(installer);
+
+    // Window 2: the new tree is in place and the old one is still
+    // parked as the backup -- the crash came after the staging rename
+    // but before the backup was dropped.
+    let mut installer = open(&plugins);
+    installer.install_local("win", &v2, &opts(true)).unwrap();
+    drop(installer);
+    copy_dir(&plugins.join("win"), &plugins.join(".backup/win"));
+    let (reopened, report) = Installer::open(&plugins).expect("reopen works");
+    assert_eq!(
+        report.restored_from_backup,
+        Vec::<String>::new(),
+        "nothing was restored over a valid current"
+    );
+    assert_eq!(
+        report.dropped_backup,
+        vec!["win".to_string()],
+        "the parked old tree is swept"
+    );
+    assert_eq!(
+        reopened.status("win").expect("status").version,
+        "0.2.0",
+        "the new tree survives: the staging rename had already landed, so rolling back here would discard a verified install"
+    );
+
+    // Window 1: current missing, backup present -- the crash came
+    // between the two renames, so the old tree is restored.
+    let mut installer = open(&plugins);
+    installer.install_local("win", &v1, &opts(true)).unwrap();
+    drop(installer);
+    copy_dir(&plugins.join("win"), &plugins.join(".backup/win"));
+    std::fs::remove_dir_all(plugins.join("win")).unwrap();
+    let (reopened, report) = Installer::open(&plugins).expect("reopen works");
+    assert_eq!(
+        report.restored_from_backup,
+        vec!["win".to_string()],
+        "the backup is restored"
+    );
+    assert_eq!(
+        reopened.status("win").expect("status").version,
+        "0.1.0",
+        "an install that never landed leaves the previous working tree"
+    );
+}
+
 #[test]
 fn idempotent_remove_disables_first() {
     let _serial = SERIAL.lock().unwrap();

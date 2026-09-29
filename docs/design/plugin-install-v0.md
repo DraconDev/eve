@@ -101,25 +101,41 @@ content and `replace:false` → `Conflict` naming both versions.
    (8 MiB) refused before copy).
 2. **Verify**: re-hash staged files against the manifest;
    any mismatch → abort (staging removed), `ChecksumMismatch`
-   naming the path.
+   naming the path (`checksum_mismatch_aborts_and_keeps_old_tree`).
 3. **Commit**: `rename <name> → .backup/<name>` (if present),
-   `rename staging → <name>`, write commit marker, fsync
-   parent, remove backup. Failure between the renames leaves
-   `.backup/<name>` + no commit marker.
+   `rename staging → <name>`, fsync parent, drop the backup unless
+   this call keeps it (upgrades do). **There is no commit marker.**
+   *This corrects an earlier draft of this document*, which described
+   writing one and said a failure "leaves `.backup/<name>` + no commit
+   marker": the implementation has no such marker, and recovery keys
+   on whether the current tree parses, not on a marker file.
 
 **Crash recovery** (`Installer::open` runs it): staging dirs
-with an intent but no commit marker are discarded; a `.backup`
-with no commit marker is renamed back over current. Every
+with an intent but no commit marker are discarded; a `.backup` is
+renamed back over current **only when the current tree is missing or
+unparseable** — if the current tree parses, the backup is dropped and
+the current tree is kept. Every
 recovery is reported (`Recovered{discarded, restored}`), never
-silent. Interrupted installation therefore always resolves to
-the previous working tree or a clean absent — pinned by the
-interrupted-install test (failure hook after N files, then
-reopen + assert old version intact and staging gone).
+silent. **Which tree an interrupted install resolves to depends on
+which of the two commit windows the crash fell in**, and both are
+pinned (`a_crash_in_each_commit_window_resolves_the_way_its_state_implies`):
+before the staging rename lands, the previous working tree is
+restored; after it lands, the new tree — fully verified, and renamed
+into place — survives and the parked old tree is swept. *This corrects
+an earlier draft*, which said an interrupted installation "always
+resolves to the previous working tree or a clean absent": that holds
+for the first window only, and rolling back a landed install in the
+second would discard a verified tree. The interrupted-install path
+itself is `interrupted_install_resolves_to_old_tree` (a failure hook
+after N files, then reopen with the old version intact and staging
+gone), and the sweep's own reporting is
+`recovery_sweep_reports_every_leftover`.
 
 **Locking**: `.install.lock` via `try_lock_exclusive` (the
 kernel-mutex doctrine). Contention fails fast with
 `Locked{holder}` (PID/boot diagnostics only) — no waiting, no
-deadlines. The lock is held for stage+verify+commit only;
+deadlines (`lock_contention_fails_fast`). The lock is held for
+stage+verify+commit only;
 `status`/`list` never lock.
 
 ## Build scripts: approval is the boundary, never sandbox
