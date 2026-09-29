@@ -49,7 +49,15 @@ no binary). Two layers:
   chunked`, or close-delimited bodies.
 - Caps: `MAX_RESPONSE_BYTES = 1 MiB` total, `MAX_LINE_BYTES =
   64 KiB` per SSE line, connect+send deadline and idle-read
-  deadline from config (default 30 s / 300 s max).
+  deadline from config (default 30 s / 300 s max). Both are the bounds
+  between a broken or hostile server and the host's memory, on the only
+  path where a server chooses how much to send, and both are pinned by
+  fixtures that make the cap the *discriminator*: the same framing
+  streams fine small and is refused large
+  (`the_response_cap_refuses_a_stream_the_same_framing_accepts_small`,
+  `the_line_cap_refuses_one_line_the_same_stream_accepts_small`).
+  Neither cap had a fixture before — they existed in the
+  implementation and in this sentence only.
 - Header parsing: status line `HTTP/1.x NNN`; anything else is
   `Protocol`. Non-2xx → drain bounded body head → `Status`
   (oversize error bodies truncate to the head cap; the status

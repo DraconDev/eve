@@ -114,6 +114,119 @@ fn sse_data(json: &str) -> String {
     format!("data: {json}\n\n")
 }
 
+/// A hostile stream cannot make the host allocate without bound, and the
+/// cap is provably the thing that refuses it.
+///
+/// `provider-v0.md` caps the streaming path at `MAX_RESPONSE_BYTES`
+/// (1 MiB total) and `MAX_LINE_BYTES` (64 KiB per SSE line), and
+/// justifies the reader: "no `read_to_end` or read-to-end demand
+/// unbounded reads on close-delimited bodies". Neither cap had a fixture
+/// — both appeared only in the implementation and the doc, and the one
+/// oversize fixture covers a non-2xx *error* body, not the success path a
+/// real provider streams on.
+///
+/// Each pair below serves **identical framing** and differs only in size,
+/// and asserts the small case is accepted and the large one refused.
+/// Without the small case a refusal could come from the framing rather
+/// than the cap, and the fixture would pass for the wrong reason — the
+/// first draft of this test did exactly that.
+#[test]
+fn the_response_cap_refuses_a_stream_the_same_framing_accepts_small() {
+    // A legal stream: N content chunks, then a finish chunk, then [DONE].
+    let serve_stream = |chunks: usize| {
+        let body = [
+            sse_data(r#"{"choices":[{"delta":{"content":"0123456789"},"finish_reason":null}]}"#)
+                .repeat(chunks),
+            sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#).to_string(),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        serve(move |_, stream| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            // Segmented writes, so the total is only knowable by counting.
+            let (a, b) = body.as_bytes().split_at(body.len() / 2);
+            stream.write_all(a).unwrap();
+            stream.flush().unwrap();
+            stream.write_all(b).unwrap();
+            stream.flush().unwrap();
+        })
+    };
+
+    // Small, same framing: accepted, so the refusal below is the cap.
+    let small = serve_stream(3);
+    let (_chunks, outcome) = collect(&adapter(&small), &request(), &CancelFlag::new());
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::Stop),
+        "the same stream, small, streams fine: {outcome:?}"
+    );
+
+    // 40_000 content chunks is comfortably past 1 MiB, each chunk legal
+    // on its own, so only the running total can refuse it.
+    let large = serve_stream(40_000);
+    let (_chunks, outcome) = collect(&adapter(&large), &request(), &CancelFlag::new());
+    assert!(
+        outcome.is_err(),
+        "the same stream past the response cap is refused, not buffered: {outcome:?}"
+    );
+}
+
+#[test]
+fn the_line_cap_refuses_one_line_the_same_stream_accepts_small() {
+    // One content line of the given length, then a finish chunk and
+    // [DONE] — the same shape in both cases, differing only in size.
+    let serve_one_line = |content_len: usize| {
+        let payload = "x".repeat(content_len);
+        let body = [
+            format!(
+                "data: {}\n\n",
+                format!(
+                    r#"{{"choices":[{{"delta":{{"content":"{payload}"}},"finish_reason":null}}]}}"#
+                )
+            ),
+            sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#).to_string(),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        serve(move |_, stream| {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        })
+    };
+
+    // A short line, same shape: accepted, so a refusal below is the cap.
+    let small = serve_one_line(32);
+    let (chunks, outcome) = collect(&adapter(&small), &request(), &CancelFlag::new());
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::Stop),
+        "a short content line streams: {outcome:?}"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::Text(text) if text.contains("xxxx"))),
+        "and its content arrived: {chunks:?}"
+    );
+
+    // One line past 64 KiB: refused, though its JSON is otherwise valid.
+    let huge = serve_one_line(70 * 1024);
+    let (_chunks, outcome) = collect(&adapter(&huge), &request(), &CancelFlag::new());
+    assert!(
+        outcome.is_err(),
+        "one line past the cap is refused rather than buffered: {outcome:?}"
+    );
+}
+
 #[test]
 fn streams_text_usage_and_finish_over_content_length() {
     let body = [
