@@ -8961,6 +8961,56 @@ mod tests {
         );
     }
 
+    /// The repair holds **both** journals' locks, and this fixture is
+    /// the one that says so: a live session holds the turn journal and
+    /// the goal journal together, so its refusal cannot name which lock
+    /// stopped the rename. Here only the goal journal is held, by a
+    /// ledger with no session around it. A repair that probed just the
+    /// turn journal would rename the ledger aside under a writer that
+    /// still has it open, and no other test would notice.
+    #[test]
+    fn the_goal_repair_refuses_while_only_the_goal_journal_is_held() {
+        let dir = scratch();
+        let mut ledger = eve_goals::GoalLedger::open(
+            &dir.join("goals"),
+            eve_core::SessionId::new("chat").expect("static session id"),
+            eve_core::BranchId::new("b").expect("static branch"),
+            eve_goals::JournalConfig::default(),
+        )
+        .expect("the ledger opens and takes its own lock");
+        let error =
+            quarantine_goal_ledger(&dir).expect_err("a held goal journal refuses the repair");
+        assert!(
+            error.contains("goals") && error.contains("locked"),
+            "the refusal names the goal journal, not the turn journal: {error}"
+        );
+        assert!(
+            dir.join("goals").is_dir(),
+            "a refused repair changes nothing: {error}"
+        );
+        drop(ledger);
+        let start = std::time::Instant::now();
+        loop {
+            match quarantine_goal_ledger(&dir) {
+                Ok(path) => {
+                    assert!(
+                        path.join("seg-000001.evej").is_file(),
+                        "and it moved the ledger aside: {}",
+                        path.display()
+                    );
+                    break;
+                }
+                Err(error)
+                    if error.contains("locked")
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("the repair works once the ledger is gone: {error}"),
+            }
+        }
+    }
+
     /// Nothing to repair is said plainly, and the exit is a failure so a
     /// script does not read a no-op as a fix.
     #[test]

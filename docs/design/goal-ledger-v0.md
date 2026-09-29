@@ -55,7 +55,9 @@ versioned, space-delimited field record; text fields are hex
 encoded so spaces, newlines, NUL bytes, and delimiter characters
 cannot alter parsing. Records commit individually and replay in
 sequence order. Unknown or malformed records from this plugin fail
-replay with a typed error rather than being silently skipped.
+replay with a typed error rather than being silently skipped
+(`corrupt_body_fails_replay`), while another plugin's records in the
+same journal are ignored (`foreign_plugin_records_are_ignored`).
 
 ## Import and resume
 
@@ -146,10 +148,17 @@ recovered, and the command never touches the turn journal: a corrupt
 The repair holds both the turn journal's and the goal journal's
 kernel locks across the rename and refuses while either is held —
 renaming under a live `eve` would leave its writer holding a path
-that no longer exists. It refuses a root with no ledger ("no goal
-ledger at …") and exits non-zero, so a script cannot read a no-op as
-a fix. Two repairs never collide: the name carries a nanosecond
-timestamp and the pid, and a name already taken gets a counter.
+that no longer exists. Both halves are asserted separately, because a
+live session holds the two locks together and its refusal alone cannot
+say which one stopped the rename: a live session
+(`the_goal_repair_refuses_while_a_session_holds_the_root`) and a goal
+journal held with no session around it
+(`the_goal_repair_refuses_while_only_the_goal_journal_is_held`). It
+refuses a root with no ledger ("no goal ledger at …") and exits
+non-zero, so a script cannot read a no-op as a fix
+(`the_goal_repair_refuses_a_root_with_no_ledger`). Two repairs never
+collide: the name carries a nanosecond timestamp and the pid, and a
+name already taken gets a counter.
 
 Because the quarantined directory is ordinary session state for
 the quota walk, its bytes stay accounted against the session budget
