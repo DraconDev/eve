@@ -1,10 +1,28 @@
 # Bounded context and compaction hooks v0 (EVE-36)
 
-Model context is a bounded view over history, never history itself.
 The journal only grows: compaction appends a summary entry and narrows
-future views; it never deletes, rewrites, or seals past records.
-Any test that confuses the two — asserting the journal shrank, or
-replaying fewer authoritative facts after compaction — fails the item.
+future views; it never deletes, rewrites, or seals past records
+(`compaction_appends_only_never_rewrites`). Any test that confuses
+the two — asserting the journal shrank, or replaying fewer
+authoritative facts after compaction — fails the item
+(`assert_dense_chain` and the record-count assertions in every fixture
+here check exactly that).
+
+**What the bounded view actually bounds — corrected against the code.**
+An earlier draft of this document opened "Model context is a bounded
+view over history, never history itself", which describes an intent
+the shipped loop does not implement. In `eve-loop` the
+`ContextBudget` is consumed in exactly one place: `maybe_compact`,
+*after* the turn commits, to decide whether `dropped > 0` means
+compaction is due. The selected window is not fed to the provider —
+nothing between `budget.select(&events)` and the compactor's
+candidates reads `window.included` except the dropped-prefix walk that
+builds the hook's `detail`. So today the bound governs *when the
+session summarizes*, not the bytes handed to a model; the turn's own
+`max_turn_bytes` and the admission bound are the byte caps actually in
+force on a turn. A future change that routes the window into the
+provider request would make the original sentence true, and would have
+to say so here first.
 
 ## Budgeting (core-owned, `eve_core::context`)
 
@@ -19,7 +37,11 @@ selects the view:
   session root) are always admitted even when the budget is blown —
   protection is about navigability, not size: an oversized input is
   still journaled whole, and the view degrades to protected-only
-  rather than lying about coverage.
+  rather than lying about coverage
+  (`protected_entries_always_admit_even_past_budget`; the newest
+  fitting suffix is `selects_most_recent_fitting_suffix`, and a zero
+  budget admits only protected entries
+  (`zero_budget_admits_only_protected`)).
 - The result is `ContextWindow { included, dropped }` where `dropped`
   counts events (and bytes) excluded from the view. `dropped > 0` is
   the exact signal that compaction is due — never a guess, never a
@@ -46,7 +68,10 @@ eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n>\n<summary>
   entries from other plugins are never eligible for coverage: only
   the loop may summarize, and only message/admission/settlement/turn
   facts fall inside a covered range. Foreign custom entries always
-  survive outside summaries.
+  survive outside summaries
+  (`foreign_custom_compaction_header_cannot_forge_coverage` — a custom
+  entry wearing the compaction schema header is still not eligible,
+  so a plugin cannot forge coverage over another plugin's facts).
 
 ## The hook (explicit, fallible, host-owned)
 
@@ -65,27 +90,47 @@ trait CompactPolicy {
   the next view falls back to protected-plus-tail, and the failure is
   counted in `RunReport.compactions_failed`. No retry storm, no
   blocked loop, no missing history — the dropped prefix stays
-  journaled and becomes eligible again next turn.
+  journaled and becomes eligible again next turn
+  (`failed_compaction_completes_with_history_intact`: three turns, the
+  first ineligible, two hook failures, `compactions_done == 0`, no
+  summary journaled, and the dense chain and record count unchanged).
 - `RunReport` gains `compactions_done` and `compactions_failed`.
   Resume rebuilds nothing: the next `open` replays, the window is
   recomputed from durable facts, and an already-journaled summary
-  suppresses re-compaction of its range (provenance survives restart).
+  suppresses re-compaction of its range (provenance survives restart)
+  (`resume_suppresses_recompaction_of_provenanced_range`). An oversize
+  summary fails closed rather than journaling truncated provenance
+  (`oversize_summary_fails_closed`), and an oversized input still
+  journals whole (`oversized_input_journals_whole_and_compacts`).
 
 ## Branch context
 
 Selection walks session-wide sequence order across branches (branches
 are labels with ancestry, EVE-35): a fork's view includes the shared
 prefix tail it fits, and a summary covering `first..=last` covers both
-branches' facts in that range. The summary header records the branch
+branches' facts in that range
+(`branch_context_shares_covered_prefix`). The summary header records
+the branch
 the loop was bound to when compacting — advisory, not a boundary.
 
 ## Gates (no network, no paid calls)
 
-Oversized-input fixture (one event past budget journals whole; view
-degrades to protected-only), branch-context fixture (fork shares the
-covered prefix), failed-compaction fixture (hook errors every turn:
-loop completes, history intact, failures counted), resume fixture
-(summary journaled before restart suppresses re-compaction after),
-journal-intact proofs (high-water and record counts identical before
-and after every compaction path), plus the workspace-wide EVE-03
-gates and repeated default-parallel runs.
+`crates/eve-loop/tests/compact.rs`, all against the real loop and a
+scripted provider: the oversized-input path
+(`oversized_input_journals_whole_and_compacts`), the branch-context
+path (`branch_context_shares_covered_prefix`), the failed-compaction
+path (`failed_compaction_completes_with_history_intact`), the resume
+path (`resume_suppresses_recompaction_of_provenanced_range`), the
+oversize-summary refusal (`oversize_summary_fails_closed`), the
+forged-coverage refusal
+(`foreign_custom_compaction_header_cannot_forge_coverage`), the
+on-demand summarisation entry point (`compact_now_summarizes_on_demand`),
+and the zero-turn bound (`zero_turn_bound_never_polls_provider`).
+Journal-intact proofs ride along in every case: `assert_dense_chain`
+requires the sequence chain to stay dense and the record counts are
+asserted exactly, so history is provably the same size before and
+after every compaction path. The core selection itself is unit-tested
+in `crates/eve-core/src/context.rs` (`selects_most_recent_fitting_suffix`,
+`protected_entries_always_admit_even_past_budget`,
+`zero_budget_admits_only_protected`), and the workspace-wide EVE-03
+gates and repeated default-parallel runs cover the rest.
