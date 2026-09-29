@@ -1172,7 +1172,38 @@ mod tests {
             service.commands("nope").expect_err("commands").code,
             "not-found"
         );
+        assert_eq!(
+            service.workers("nope").expect_err("workers").code,
+            "not-found"
+        );
         assert_eq!(service.usage("nope").expect_err("usage").code, "not-found");
+    }
+
+    /// A decision outside allow/deny/cancel is `invalid-request` on both
+    /// answer paths, before the session is touched: the page offers
+    /// exactly those three, so anything else is a client mistake, not a
+    /// turn outcome.
+    #[test]
+    fn an_unknown_decision_is_an_invalid_request() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("service opens");
+        assert_eq!(
+            service.answer("chat", "maybe").expect_err("answer").code,
+            "invalid-request"
+        );
+        let mut emitted = 0;
+        let mut emit = |_: eve_web::StreamEvent| {
+            emitted += 1;
+            Ok(())
+        };
+        assert_eq!(
+            service
+                .answer_stream("chat", "maybe", &mut emit)
+                .expect_err("stream")
+                .code,
+            "invalid-request"
+        );
+        assert_eq!(emitted, 0, "a refusal emits nothing");
     }
 
     /// Diff parity: a converged session reports no divergence;

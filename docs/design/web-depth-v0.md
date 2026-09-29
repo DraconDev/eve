@@ -1,5 +1,12 @@
 # Web depth v0 (R2)
 
+> Historical record. This was the design as drafted for R2, amended in
+> place through 2026-09-28. The shipped contract is now
+> [`workbench-contract-v1.md`](workbench-contract-v1.md), which wins
+> everywhere the two disagree (the two disagreements are named in its
+> §11). This file is kept unchanged as the record of what was decided
+> and when.
+
 ## Goal
 
 Deepen the localhost web workbench from a single-session debug

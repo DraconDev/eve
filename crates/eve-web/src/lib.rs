@@ -199,7 +199,7 @@ pub struct SessionState {
     pub phase: String,
     pub pending_approval: Option<PendingApproval>,
     /// The tail of the view's lines, at most [`MAX_TRANSCRIPT_LINES`]
-    /// entries. The full history is not lost: `/api/v1/replay` serves it
+    /// entries. The full history is not lost: `/api/v1/events` serves it
     /// from the journal, which is the durable record.
     pub transcript: Vec<TranscriptLine>,
     /// True when `transcript` is a window and older lines exist.
@@ -210,7 +210,7 @@ pub struct SessionState {
 /// Transcript lines served per poll. The view appends every streamed
 /// token forever, so cloning and re-serializing all of it on each poll
 /// made a long session's page — and the daemon's work per request — grow
-/// without bound. The window is the tail; `/api/v1/replay` remains the
+/// without bound. The window is the tail; `/api/v1/events` remains the
 /// complete, journal-backed history.
 pub const MAX_TRANSCRIPT_LINES: usize = 2_000;
 
@@ -2297,22 +2297,87 @@ mod tests {
     #[test]
     fn read_view_routes_reject_a_missing_session() {
         let fake = Fake::default();
-        for path in [
-            "/api/v1/diff",
-            "/api/v1/checkpoints",
-            "/api/v1/commands",
-            "/api/v1/usage",
+        // Every session-addressed route names the missing session with
+        // a 400 before it touches the service: the four read views, the
+        // session and event reads, the worker projection, and cancel.
+        for (method, path) in [
+            ("GET", "/api/v1/session"),
+            ("GET", "/api/v1/events"),
+            ("GET", "/api/v1/diff"),
+            ("GET", "/api/v1/checkpoints"),
+            ("GET", "/api/v1/commands"),
+            ("GET", "/api/v1/workers"),
+            ("GET", "/api/v1/usage"),
+            ("POST", "/api/v1/cancel"),
         ] {
             let request = Request {
-                method: "GET".into(),
+                method: method.into(),
                 accept: None,
                 path: path.into(),
                 body: String::new(),
             };
             let response = route(&request, &fake);
-            assert_eq!(response.status, 400, "{path}");
-            assert!(response.body.contains("missing session"), "{path}");
+            assert_eq!(response.status, 400, "{method} {path}");
+            assert!(response.body.contains("missing session"), "{method} {path}");
         }
+    }
+
+    /// An unknown path is a 404 with a named error, never a guess at
+    /// which route was meant and never a call into the service.
+    #[test]
+    fn unknown_paths_answer_404_without_touching_the_service() {
+        let fake = Fake::default();
+        for (method, path) in [
+            ("GET", "/api/v1/replay"),
+            ("GET", "/api/v1/prompt"),
+            ("POST", "/api/v1/session"),
+            ("DELETE", "/api/v1/session?session=chat"),
+        ] {
+            let request = Request {
+                method: method.into(),
+                accept: None,
+                path: path.into(),
+                body: String::new(),
+            };
+            let response = route(&request, &fake);
+            assert_eq!(response.status, 404, "{method} {path}");
+            assert!(
+                response.body.contains("\"error\":\"not found\""),
+                "{method} {path}"
+            );
+        }
+        assert!(
+            fake.submitted.lock().expect("lock").is_empty(),
+            "no write reached the service"
+        );
+    }
+
+    /// The two writes name their missing fields with a 400 before the
+    /// service is consulted: a prompt needs its session and its text,
+    /// an approval answer needs its session and its decision.
+    #[test]
+    fn prompt_and_approval_refuse_missing_fields_before_touching_the_service() {
+        let fake = Fake::default();
+        for (path, body, missing) in [
+            ("/api/v1/prompt", "text=hi", "missing session"),
+            ("/api/v1/prompt", "session=chat", "missing text"),
+            ("/api/v1/approval", "decision=allow", "missing session"),
+            ("/api/v1/approval", "session=chat", "missing decision"),
+        ] {
+            let request = Request {
+                method: "POST".into(),
+                accept: None,
+                path: path.into(),
+                body: body.into(),
+            };
+            let response = route(&request, &fake);
+            assert_eq!(response.status, 400, "{path} {body}");
+            assert!(response.body.contains(missing), "{path} {body}");
+        }
+        assert!(
+            fake.submitted.lock().expect("lock").is_empty(),
+            "no write reached the service"
+        );
     }
 
     fn serve_fake() -> u16 {
@@ -3699,6 +3764,40 @@ OUT.push('inlineCapKeepsText: ' + (textOf(NODES.state).indexOf('`c`') >= 0));
         let response = error_response(ServiceError::new("submit-failed", "turn failed"));
         assert_eq!(response.status, 500);
         assert!(response.body.contains("submit-failed"));
+    }
+
+    /// Every service error code the contract names maps to its status:
+    /// the client branches on the code, and the status says how to
+    /// treat it. `conflict` is mapped though nothing emits it yet, so
+    /// the first emitter cannot silently inherit the 500 fallback.
+    #[test]
+    fn error_codes_map_to_their_status() {
+        for (code, status) in [
+            ("not-found", 404),
+            ("invalid-request", 400),
+            ("conflict", 409),
+            ("session-busy", 503),
+            ("turn-cancelled", 409),
+            ("submit-failed", 500),
+            ("history-unavailable", 500),
+            ("session-lock-failed", 500),
+            ("session-open-failed", 500),
+            ("something-new", 500),
+        ] {
+            let response = error_response(ServiceError::new(code, "detail"));
+            assert_eq!(response.status, status, "{code}");
+            assert!(response.body.contains(code), "{code}");
+            assert_eq!(
+                reason_phrase(status),
+                match status {
+                    404 => "Not Found",
+                    400 => "Bad Request",
+                    409 => "Conflict",
+                    503 => "Service Unavailable",
+                    _ => "Internal Server Error",
+                }
+            );
+        }
     }
 
     #[test]
