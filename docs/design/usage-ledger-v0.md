@@ -29,7 +29,13 @@ fallback pushes none (no provider call, nothing to bill), and a
 failed turn journals nothing (no facts to record). The parser
 refuses version drift, truncation, and overflowing counters —
 a corrupt usage line is skipped and counted by the summary, never
-fatal.
+fatal. **Counted, not silent:** a ledger that dropped a bad frame
+quietly would look complete while under-reporting spend, so the
+skipped count is part of the answer and is printed
+(`a_corrupt_usage_record_is_skipped_counted_and_never_fatal` — a
+planted unparseable frame, the good turn still summing, the summary
+still exiting 0, and `skipped corrupt usage records: 1` on the
+output).
 
 ## Pricing
 
@@ -37,7 +43,8 @@ fatal.
 (`PRICING_VERSION = 1`): well-known families as micro-USD per
 million tokens, first substring match wins (specific ids precede
 family prefixes). Unknown models yield `None` — the record still
-journals tokens and latency with cost null — rather than a
+journals tokens and latency with cost null, and the summary counts it
+as an unpriced turn — rather than a
 fabricated number. Arithmetic saturates instead of wrapping.
 
 ## `eve usage [session-root]`
@@ -47,6 +54,12 @@ billed turns, token totals, estimated cost in dollars, summed
 latency, a per-model turn/token breakdown, the unpriced-turn
 count, and the skipped-corrupt count. An empty session reports
 zeros.
+
+Two billed turns — one priced, one unpriced — aggregate through the
+real binary, with cost summing the priced turn only
+(`usage_summarizes_billed_turns`), and an empty session reports
+zeros rather than failing (`usage_on_empty_session_reports_zeros`):
+no billed calls is a valid ledger, not an error.
 
 ## Boundaries
 
