@@ -87,11 +87,20 @@ caller replays the journal:
 3. Session or branch mismatch → None (a snapshot never crosses sessions).
 4. Payload length past the cap, trailing bytes, `covered` mismatch, or
    checksum failure → None (corrupted snapshots are discarded as caches;
-   the file is left for owner inspection, not deleted, not repaired).
+   the file is left for owner inspection, not deleted, not repaired
+   (`a_rejected_snapshot_is_left_exactly_as_it_was_found`: a corrupt, a
+   truncated, and an oversize cache are each rejected *and left byte-for-
+   byte as found*, so a "reclaim the bad cache" cleanup or a "repair"
+   that re-checksums would be caught). Every defect falls back to the
+   journal (`corrupted_snapshot_falls_back_to_replay`,
+   `incompatible_snapshot_falls_back_to_replay`, and an empty history
+   reducing to nothing
+   (`empty_history_reduces_to_nothing_and_loads_nothing`)).
 
 Publish refuses before I/O when the payload exceeds
 `max_snapshot_bytes`: it returns `SkippedOversize` (an expected outcome,
-not an error) and writes nothing.
+not an error) and writes nothing
+(`oversize_payload_skips_before_any_io`).
 
 ## Publication (all-or-nothing, quota-charged)
 
@@ -101,9 +110,18 @@ not an error) and writes nothing.
 2. `ledger.reserve(accounted_len(tmp_bytes))`; refusal → `QuotaExceeded`,
    nothing written (same typed refusal as admissions).
 3. `create_new` the `.tmp` scratch, write, `sync_all`.
-4. Verify by reading back: bytes equal and checksum matches. Mismatch →
+4. Verify by reading back: the written bytes equal what was encoded (which
+   subsumes the embedded checksum, since the checksum travels inside
+   those bytes). Mismatch →
    discard scratch, release, `Err` (failed publication keeps the prior
-   snapshot and the journal intact).
+   snapshot and the journal intact
+   (`failed_publication_keeps_prior_snapshot_and_journal`)). **What no
+   fixture can show:** the barrier itself. The scratch is written
+   through a plain file handle with no injectable storage seam, so a torn
+   write cannot be induced from a test — and the consequence it protects
+   is covered from the other side, by the load fixture above refusing a
+   corrupt file. Deleting this read-back today leaves every snapshot
+   fixture green.
 5. Atomic rename `.tmp` → `.snap`, directory fsync.
 6. Delete superseded older `.snap` files; `ledger.settle` (one refresh
    captures the new file as disk truth and the deleted olds as gone,
@@ -114,7 +132,12 @@ Any failure after step 2 removes the scratch when safe, releases the
 reservation, and returns `Err`: the prior snapshot (if any) still loads,
 and the journal is untouched throughout — snapshot code never writes the
 journal. A failed publication therefore always falls back to the prior
-snapshot or full replay.
+snapshot or full replay
+(`failed_publication_keeps_prior_snapshot_and_journal`). A published
+snapshot reduces the same journal to the same resume state
+(`publish_load_roundtrip_matches_journal`), and only a terminal record
+may set a terminal outcome
+(`terminal_outcome_rejects_non_terminal_frames`).
 
 ## Quota interaction
 
@@ -122,7 +145,9 @@ Old, new, and temp allocations are all charged against the session budget
 through the shared ledger: the `.tmp` scratch (snapshots bucket while
 pending), the new `.snap` (settle converts the reservation to disk
 truth), superseded olds (released on delete), and crash leftovers
-(counted by the restart scan). Publication at saturation is refused
+(counted by the restart scan) — all of it one budget
+(`old_new_temp_allocations_charge_one_budget`). Publication at saturation
+is refused
 before I/O; already-published snapshots keep accelerating reads.
 
 ## Versioning

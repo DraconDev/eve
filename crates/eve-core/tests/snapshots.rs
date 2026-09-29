@@ -310,6 +310,79 @@ fn incompatible_snapshot_falls_back_to_replay() {
     assert_eq!(count, 8);
 }
 
+/// A rejected snapshot is left alone. The contract says a corrupt file
+/// is "left for owner inspection, not deleted, not repaired" — and the
+/// existing fixture only asserts that `load` returns `None`, which is
+/// also exactly what a "reclaim corrupt caches" cleanup would leave
+/// behind. Nothing said the file survives, so a tidy-up that unlinked a
+/// bad snapshot would pass every fixture while quietly destroying the
+/// only evidence of what went wrong, and a "repair" that re-checksummed
+/// or truncated the file would pass them too while handing back a cache
+/// claiming a `covered` it never held.
+#[test]
+fn a_rejected_snapshot_is_left_exactly_as_it_was_found() {
+    let dir = root("rejected-left-alone");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let good = std::fs::read(&path).unwrap();
+    assert!(store
+        .load(&session(), &branch(), snap_config())
+        .unwrap()
+        .is_some());
+
+    // A flipped payload byte: rejected for a bad checksum.
+    let mut corrupt = good.clone();
+    let last_payload = corrupt.len() - 9;
+    corrupt[last_payload] ^= 0x01;
+    std::fs::write(&path, &corrupt).unwrap();
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None,
+        "a corrupt cache is discarded as a cache"
+    );
+    assert!(
+        path.is_file(),
+        "and left on disk for the owner, not deleted"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        corrupt,
+        "and not repaired: the bytes the owner must inspect are the bytes found"
+    );
+
+    // A truncated file: rejected for a short header, and also left alone.
+    let truncated = good[..20].to_vec();
+    std::fs::write(&path, &truncated).unwrap();
+    assert_eq!(
+        store.load(&session(), &branch(), snap_config()).unwrap(),
+        None
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        truncated,
+        "a truncated cache is left exactly as found, never grown or re-checksummed"
+    );
+
+    // An oversize file: skipped, never truncated into validity, never
+    // deleted either — the ledger still charges it until the owner acts.
+    std::fs::write(&path, &good).unwrap();
+    let oversize = SnapshotConfig {
+        max_snapshot_bytes: 8,
+    };
+    assert_eq!(store.load(&session(), &branch(), oversize).unwrap(), None);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        good,
+        "an oversize cache is skipped whole, not trimmed to fit"
+    );
+}
+
 #[test]
 fn corrupted_snapshot_falls_back_to_replay() {
     let dir = root("corrupt");
