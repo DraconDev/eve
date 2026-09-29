@@ -178,7 +178,15 @@ rules). Each unit is independently shippable and gated.
 - **Unit 6 — Python + TypeScript SDKs.**
   Surfaces: `templates/plugin-python` (`eve_sdk.py` → real SDK),
   `templates/plugin-typescript` (same), both tested against
-  `eve-conformance`. Rust SDK first (Units 1–2 unblock authors).
+  `eve-conformance`. *A note on what "tested" means for these two:* the
+  per-template `test.sh` scripts are run by no gate, so their coverage
+  comes from the hermetic cross-template gate instead
+  (`every_starter_sdk_declares_the_frozen_protocol_label`,
+  `every_starter_sdk_compares_an_inbound_handshake_against_that_label`,
+  `the_non_rust_templates_answer_the_frozen_handshake_method`, in
+  `crates/eve-conformance/tests/templates.rs`) — those bind the frozen
+  protocol facts, they do not execute the templates. Rust SDK first
+  (Units 1–2 unblock authors).
 - **Unit 7 — Default loadout bundle.**
   Surfaces: bundle definition (core + fs/bash/git/provider/skills/
   web/headless projections, pinned versions), clean-profile mocked workflows, bundle

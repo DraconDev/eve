@@ -34,6 +34,20 @@ either label.
   TypeScript) always target the frozen ABI through their SDKs;
   `crates/eve-plugin-sdk/src/lib.rs` is byte-identical with the Rust
   template's `sdk.rs` (enforced by `tests/sync.rs`).
+- **The frozen label itself is gated, not just the Rust pair.** It lives
+  in four places — `PROTOCOL_V0` in `eve-plugin-api`, the SDK crate's
+  own literal (it is dependency-free, so it cannot import the API's), and
+  each non-Rust template's literal — and the templates' own `test.sh`
+  scripts are run by no gate. A new gate in `eve-conformance` binds them
+  instead: every carrier must declare exactly `PROTOCOL_V0`, must
+  *compare* an inbound handshake against that constant rather than merely
+  declare it, and the Python and TypeScript templates must answer the
+  same frozen handshake method the Rust SDK answers
+  (`every_starter_sdk_declares_the_frozen_protocol_label`,
+  `every_starter_sdk_compares_an_inbound_handshake_against_that_label`,
+  `the_non_rust_templates_answer_the_frozen_handshake_method`). Editing
+  a template to `1.0.0` fails a gate now instead of producing a plugin
+  no v0 host will talk to.
 
 ## Non-goals
 
