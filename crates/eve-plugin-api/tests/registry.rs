@@ -259,6 +259,100 @@ fn disposal_failure_removes_ghosts_and_reports_provenance() {
     );
 }
 
+/// A failing disposer leaves no ghost of *any* kind.
+///
+/// The contract says `unregister` removes tools, providers, and hook
+/// subscriptions "from every index **before** disposing resources, so
+/// even a failing disposer cannot leave a callable ghost" — but the
+/// disposal-failure fixture contributed only tools, and the fixtures
+/// that do use a provider and a hook cover the *successful* unregister
+/// and the failed-*activation* rollback instead. So the rule was proved
+/// for one of the three index kinds.
+///
+/// That gap is the one that matters: a ghost left behind by a failing
+/// disposer is a provider the host would still call, or a hook that
+/// would still run on every event, and nothing in the suite would have
+/// noticed.
+#[test]
+fn a_failing_disposer_leaves_no_provider_or_hook_ghost() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(
+            plugin("p-ghost"),
+            vec![tool("t-ghost"), provider("pr-ghost"), hook("h-ghost")],
+        )
+        .unwrap();
+    registry
+        .activate(
+            staged,
+            vec![
+                succeeding("t-ghost", &log),
+                succeeding("pr-ghost", &log),
+                succeeding_fail_dispose("h-ghost", &log),
+            ],
+        )
+        .expect("activation commits every kind");
+    assert_eq!(registry.tool_owner("t-ghost"), Some(&plugin("p-ghost")));
+    assert_eq!(
+        registry.provider_owner("pr-ghost"),
+        Some(&plugin("p-ghost"))
+    );
+    assert_eq!(registry.hook_owner("h-ghost"), Some(&plugin("p-ghost")));
+
+    let err = registry
+        .unregister(&plugin("p-ghost"))
+        .expect_err("the failing disposer is reported");
+    match &err {
+        RegistryError::DisposalFailed {
+            plugin: owner,
+            failures,
+        } => {
+            assert_eq!(owner, &plugin("p-ghost"), "provenance names the plugin");
+            assert_eq!(failures.len(), 1, "one resource failed: {failures:?}");
+            assert!(
+                failures[0].contains("h-ghost"),
+                "and names it: {failures:?}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // The claim: every index is clear, so nothing the operator could
+    // call is still bound to a plugin whose resources are gone.
+    assert_eq!(registry.tool_owner("t-ghost"), None, "no tool ghost");
+    assert_eq!(
+        registry.provider_owner("pr-ghost"),
+        None,
+        "no provider ghost: a ghost provider is a model the host would still call"
+    );
+    assert_eq!(
+        registry.hook_owner("h-ghost"),
+        None,
+        "no hook ghost: a ghost hook would still run on every event"
+    );
+    assert!(
+        !registry.is_registered(&plugin("p-ghost")),
+        "and the plugin itself is unregistered despite the disposer failure"
+    );
+    // The disposers still ran, once each, in reverse order.
+    let disposed: Vec<String> = log
+        .borrow()
+        .iter()
+        .filter(|entry| entry.starts_with("dispose "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        disposed,
+        vec![
+            "dispose h-ghost".to_string(),
+            "dispose pr-ghost".to_string(),
+            "dispose t-ghost".to_string()
+        ],
+        "every resource disposes exactly once, in reverse, even when one fails"
+    );
+}
+
 #[test]
 fn name_collision_disposes_staged_and_keeps_owner() {
     let log = Rc::new(RefCell::new(Vec::new()));

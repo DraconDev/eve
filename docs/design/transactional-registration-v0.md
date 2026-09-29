@@ -19,14 +19,18 @@ fake child whose dispose marks it killed) — no real processes.
   bytes of printable ASCII minus quote/backslash (the protocol's method
   discipline), unique within the manifest. It runs no activators, touches
   no global state, and allocates nothing observable. Invalid manifests
-  are typed errors with the plugin id, never panics.
+  are typed errors with the plugin id, never panics
+  (`manifest_shape_refused_before_any_activation` — refused before *any*
+  activator runs).
 - `activate(staged, activators)` runs one activator per contribution, in
   manifest order. Each activator either yields an owned resource or fails
   with a reason string. Re-activating an already-registered plugin id is
   refused (`AlreadyRegistered`) — unregister before re-registering — so
   the prior entry's resources and index rows can never be orphaned.
 - Commit happens only after all activators succeed **and** no staged
-  name collides with an already-committed contribution. Commit publishes
+  name collides with an already-committed contribution
+  (`name_collision_disposes_staged_and_keeps_owner` — the staged
+  resources are disposed and the sitting owner kept). Commit publishes
   tools, providers, and hook subscriptions atomically (one map batch —
   no half-visible plugin).
 
@@ -37,13 +41,23 @@ each exactly once, and activation returns `ActivationFailed` with the
 plugin id, the failing contribution name, and the reason. Activators
 after `k` never run. The registry is unchanged: lookups for the failed
 plugin's names resolve to nothing (no ghosts), and earlier plugins are
-untouched.
+untouched (`partial_activation_rolls_back_without_ghosts`; with real
+spawned children, `failed_activation_kills_started_children_reverse`).
+The successful path commits every kind and unregisters in reverse
+(`activate_commits_and_unregister_disposes_reverse`).
 
 ## Disposal: reverse order, ghosts removed first
 
 `unregister(plugin)` removes the plugin's tools, providers, and hook
 subscriptions from every index **before** disposing resources, so even a
-failing disposer cannot leave a callable ghost. Resources then dispose
+failing disposer cannot leave a callable ghost. Every index, not just
+the tool one: a ghost provider is a model the host would still call, and
+a ghost hook would still run on every event
+(`a_failing_disposer_leaves_no_provider_or_hook_ghost` — a disposer that
+fails, with all three contribution kinds registered, and every one of
+them resolving to nothing afterwards; the tool-only half is
+`disposal_failure_removes_ghosts_and_reports_provenance`). Resources
+then dispose
 in reverse registration order, each exactly once, even when one fails:
 failures are collected and returned as `DisposalFailed` with the plugin
 id and every failed resource's description. A failed disposal still
