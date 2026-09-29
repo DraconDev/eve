@@ -23,11 +23,14 @@ and observes cancellation through `CancelSession::outcome` /
 It is deliberately not a second frontend renderer: there are no pixels, no event
 loop, no input handling. Replacement is proven at the contract
 seam — identical observable outcomes from an independent
-implementation — not by re-skinning widgets.
+implementation — not by re-skinning widgets. Scenario 5 is the
+contribution half of that claim, and it is the one an independent
+frontend most needs: a UI row it renders itself, never a widget handle
+the host retained.
 
 ## Conformance shape
 
-`tests/conformance.rs` runs four scenarios through a `Driver` trait
+`tests/conformance.rs` runs five scenarios through a `Driver` trait
 implemented once for `HeadlessRunner` (the default reference UI)
 and once for `FixtureFrontend`:
 
@@ -50,11 +53,30 @@ and once for `FixtureFrontend`:
 4. **Lag/resync**: the writer advances while the reader lags; the
    reader's `catch_up` reconstructs the full transcript (the M0
    lag→resync reconstruction check); a gapped live batch surfaces
-   the resync refusal identically on both drivers.
+   the resync refusal identically on both drivers
+   (`lag_resync_conformance`).
+5. **UI contributions** (`ui_contribution_projection_conformance`): the
+   fixture registers a panel as a member plugin and the Rpc projection
+   returns it as a row owned by that plugin — rows, never a widget
+   handle the host kept. A plugin outside the member set cannot
+   contribute, and the refused contribution is absent from the next
+   projection. The mode-dependent half is asserted, not assumed: the
+   same registry rendered as `Headless` is `ModeView::Null` — explicit
+   absence, never an empty row list that reads like "there is nothing
+   here" — while `Rpc` gets rows, and both frontends read the same
+   schema version. *This scenario was missing for the life of the
+   fixture*: the registration and projection path existed and the doc
+   claimed it was exercised, but no scenario drove it, so the one
+   surface whose whole purpose is *replacement* had no evidence.
 
 Journal setup (segment writers, envelopes) lives in the test file
 only — the same scaffolding split `host.rs` already uses. The
-fixture library itself never names `eve-core`.
+fixture library itself never names `eve-core`, and that is not a
+convention the suite has to police: `eve-core` is a **dev-dependency**
+of this crate, so the library target could not name it even if it
+tried. The re-export block exists so the fixture does not have to
+reach for the core types the contract needs
+(`SessionId`, `Sequence`, `SpineEvent`, `ResyncReducer`, `PluginId`, …).
 
 ## Non-goals
 

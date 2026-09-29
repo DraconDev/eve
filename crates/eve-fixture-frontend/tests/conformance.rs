@@ -21,6 +21,7 @@ use eve_core::{
     SessionId,
 };
 use eve_fixture_frontend::{FixtureFrontend, ScriptedApprover};
+use eve_frontend::contrib::{ModeView, UiKind, UiSpec};
 use eve_frontend::headless::{HeadlessRunner, TranscriptReducer};
 use eve_frontend::{
     CatchUpReport, FrontendKind, HostError, JoinReport, PluginId, ReplayResult, SessionInfo,
@@ -481,6 +482,119 @@ fn cancellation_conformance() {
     session.supervisor().lock().unwrap().shutdown_all();
     session2.supervisor().lock().unwrap().shutdown_all();
     let _ = (headless, fixture);
+}
+
+/// An independent frontend renders host UI contributions, and the
+/// headless surface loses them explicitly.
+///
+/// The fixture has carried a full contribution path -- register, then
+/// project through `ModeView` -- since it was written, and the design
+/// doc says the fixture "renders UI contributions through the Rpc
+/// projection". Nothing drove it: the four conformance scenarios cover
+/// session reads, approval, cancellation, and lag/resync, and none
+/// mentions contributions. So the one surface whose whole point is
+/// *replacement* -- a third-party frontend standing in for the host's
+/// own -- had no evidence, and a regression in the projection would
+/// have passed the suite that is supposed to prove replacement.
+///
+/// The mode-dependent half is the point as much as the rows: an Rpc
+/// frontend gets rows, a headless one gets `ModeView::Null`. That is
+/// "explicit absence, never silent undefined", and it is asserted here
+/// rather than assumed.
+#[test]
+fn ui_contribution_projection_conformance() {
+    let dir = root("contrib");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "a turn so the session is not empty");
+    w.commit().unwrap();
+
+    let owner = eve_core::ids::PluginId::new("ui-owner").unwrap();
+    let mut members = std::collections::BTreeSet::new();
+    members.insert(owner.clone());
+    let mut frontend = FixtureFrontend::open(&set_dir, session(), "conform-contrib", members)
+        .expect("the fixture frontend opens");
+    frontend
+        .contrib_register(
+            owner.clone(),
+            "panel.inspect",
+            UiKind::Panel,
+            UiSpec {
+                title: "Inspect".to_string(),
+                body: b"inspect the tree".to_vec(),
+            },
+        )
+        .expect("a member plugin registers a panel");
+
+    // The Rpc projection: rows, in registration order, owned by the
+    // registering plugin -- not a widget handle the host kept.
+    match frontend.contrib_view() {
+        ModeView::Rows(rows) => {
+            assert_eq!(rows.len(), 1, "the registered contribution is projected");
+            assert_eq!(rows[0].name, "panel.inspect");
+            assert_eq!(rows[0].owner, owner);
+        }
+        other => panic!("an Rpc frontend must see rows, got {other:?}"),
+    }
+
+    // A non-member plugin cannot smuggle a contribution in: the
+    // registry is bound to the member set, so this is refused rather
+    // than projected and later "fixed" by a host that trusted it.
+    let stranger = eve_core::ids::PluginId::new("ui-stranger").unwrap();
+    assert!(
+        frontend
+            .contrib_register(
+                stranger,
+                "panel.sneaky",
+                UiKind::Panel,
+                UiSpec {
+                    title: "Sneaky".to_string(),
+                    body: Vec::new(),
+                },
+            )
+            .is_err(),
+        "a plugin outside the member set cannot contribute UI"
+    );
+    match frontend.contrib_view() {
+        ModeView::Rows(rows) => assert_eq!(rows.len(), 1, "the refused contribution is absent"),
+        other => panic!("unexpected projection: {other:?}"),
+    }
+
+    // The headless surface loses contributions *explicitly*: the same
+    // registry rendered as Headless is Null, not an empty row list that
+    // reads like "there is nothing here".
+    let mut headless_registry =
+        eve_frontend::contrib::UiRegistry::new(|id: &eve_core::ids::PluginId| {
+            id.as_str() == "ui-owner"
+        });
+    headless_registry
+        .register(
+            owner.clone(),
+            "panel.inspect",
+            UiKind::Panel,
+            UiSpec {
+                title: "Inspect".to_string(),
+                body: b"inspect the tree".to_vec(),
+            },
+        )
+        .expect("the same registration succeeds");
+    assert_eq!(
+        headless_registry.render(FrontendKind::Headless),
+        ModeView::Null,
+        "headless is explicit absence, not an empty projection"
+    );
+    assert!(
+        matches!(
+            headless_registry.render(FrontendKind::Rpc),
+            ModeView::Rows(_)
+        ),
+        "while the same registry projects rows for an Rpc peer"
+    );
+    assert_eq!(
+        frontend.contrib_view().version(),
+        headless_registry.render(FrontendKind::Rpc).version(),
+        "both frontends read the same schema version, so they can be replaced"
+    );
 }
 
 #[test]
