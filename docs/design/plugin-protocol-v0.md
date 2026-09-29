@@ -11,13 +11,19 @@ not an alternate supported protocol. There is no legacy-wire compatibility.
 Exactly one UTF-8 JSON object per LF-terminated line. CRLF and horizontal JSON
 whitespace are accepted. Interior raw LF, unterminated EOF, batches, duplicate
 members (including nested unknown members), malformed JSON, trailing values,
-and nesting of 32 or more parser levels are rejected. Unknown well-formed
-members/values are ignored. Numbers obey JSON grammar (no leading zeroes or
-plus sign); escaped surrogate pairs are supported and lone surrogates fail.
+and nesting of 32 or more parser levels are rejected
+(`malformed_and_unknown_fields_use_production_decoder`, which covers each
+shape against the production decoder rather than a model of it). Unknown
+well-formed members/values are ignored. Numbers obey JSON grammar (no leading zeroes or
+plus sign); escaped surrogate pairs are supported and lone surrogates fail
+(`public_fields_cannot_bypass_encoder_validation` covers the encoder's
+own revalidation, so a hand-built `Frame` cannot smuggle a shape past it).
 
-`MAX_FRAME_BYTES = 1,048,576` includes LF. Decode checks the cap before parsing.
+`MAX_FRAME_BYTES = 1,048,576` includes LF. Decode checks the cap before parsing
+(`exact_cap_and_oversize_are_fail_closed`).
 `FrameDecoder::feed` buffers at most one line, returns consumed bytes and at most
-one frame, and never queues frames. The caller must resubmit the unconsumed
+one frame, and never queues frames
+(`real_incremental_decoder_at_every_split_and_coalesced`). The caller must resubmit the unconsumed
 suffix. An unterminated prefix of cap bytes cannot become valid and is rejected
 immediately. Framing failure poisons the decoder; EOF closes it. No resync via
 silently discarded/truncated lines. JSON parse storage is O(frame bytes) with
@@ -25,7 +31,8 @@ bounded depth; the cap is not a promise that total allocator usage is 1 MiB.
 
 Canonical encoding uses alphabetical member order, no optional whitespace,
 standard padded base64 for opaque bytes (including empty string for empty
-bytes), and one LF. Nonzero base64 padding bits or misplaced padding fail.
+bytes), and one LF
+(`canonical_json_rpc_roundtrip_all_kinds_and_base64_lengths`). Nonzero base64 padding bits or misplaced padding fail.
 Every encode revalidates public Frame fields and the wire cap.
 
 ### Message shapes
@@ -52,7 +59,13 @@ quote/backslash. Error codes are signed i32 JSON integers. Null/numeric ids,
 missing params, positional params, and generic arbitrary application JSON are
 not supported in v0; application schemas are opaque bytes inside `data`.
 `eve/handshake` is reserved. Requests cannot contain result/error; responses
-cannot contain method/params and require exactly one of result/error. Handshake
+cannot contain method/params and require exactly one of result/error — a
+response claiming both a success and a failure is refused, because the
+outcome a caller reads would otherwise depend on which field it checked
+first, and a response claiming neither is refused for the same reason
+(`a_response_carries_exactly_one_outcome_and_no_request_fields`, which
+pins the response side; the request side is pinned by
+`malformed_and_unknown_fields_use_production_decoder`). Handshake
 and data payloads cannot mix `protocol` and `data`. Unknown extensions remain
 ignored, but do not excuse malformed JSON or duplicate keys.
 
@@ -61,14 +74,16 @@ ignored, but do not excuse malformed JSON or duplicate keys.
 1. Host uses `HostHandshake::begin(id)` to create its opening request.
 2. Plugin's `PluginProtocol::receive` accepts exactly one opening and echoes its
    id and exact version `0.1.0`. Different versions are `VersionMismatch`, not
-   silently downgraded. Handshake failures require closing the connection.
+   silently downgraded. Handshake failures require closing the connection
+   (`handshake_version_order_and_correlation`).
 3. Host accepts only the matching handshake-response id/version; `ready()`
    remains false after failure. Caller must gate admissions on this result.
 4. Plugin rejects pre-handshake requests and repeated/out-of-order handshakes,
    then remains closed. Transport/version errors likewise require teardown.
 5. For a syntactically valid request with an unsupported method,
    `PluginProtocol::receive` returns an immediate correlated -32601
-   `unknown_method` response without invoking application code. Valid unknown
+   `unknown_method` response without invoking application code
+   (`real_dispatch_returns_unknown_error_with_exact_id`). Valid unknown
    notifications are ignored without a response (JSON-RPC notification rules).
 
 Malformed/profile-invalid wire input is a typed local error and terminal
@@ -86,7 +101,8 @@ call in v0, not streaming responses or negotiated output limits. Notifications
 are advisory and must not carry correlated call output to evade accounting.
 
 `CallOutputBudget::charge` checks cumulative addition without overflow; on
-exhaustion it remains failed and preserves prior usage. Production plugin
+exhaustion it remains failed and preserves prior usage
+(`output_limit_boundary_cumulative_overflow_and_dispatch`). Production plugin
  dispatch checks handler success bytes before constructing the reply and
 returns -32002 `call_output_limit` instead of truncating. Invalid error markers
 from handlers yield -32603 `invalid_handler_output` with the original id.

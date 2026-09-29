@@ -31,6 +31,69 @@ fn open() -> PluginProtocol {
     assert!(host.ready());
     plugin
 }
+/// A response carries exactly one outcome, and the ABI proves it from
+/// both sides.
+///
+/// The profile says "responses cannot contain method/params and require
+/// exactly one of result/error" — and the existing malformed-frame sweep
+/// only ever added `result` to a *request*, so the response-side rule
+/// was implemented and untested.
+///
+/// A response carrying **both** is the shape that makes a call's outcome
+/// ambiguous: a reader that checks `error` first reports failure, one
+/// that checks `result` first reports success and hands back fabricated
+/// data for a call that failed. For a protocol whose whole point is that
+/// a terminal outcome is unambiguous, "be liberal in what you accept" on
+/// this one field is not harmless — and the fix is a single clause, which
+/// is exactly what makes it plausible.
+#[test]
+fn a_response_carries_exactly_one_outcome_and_no_request_fields() {
+    // A well-formed success and error response, as the baseline the
+    // refusals below are measured against.
+    let ok = encode_frame(&result(vec![7])).unwrap();
+    assert!(
+        decode_frame(ok.as_bytes()).is_ok(),
+        "the good response still decodes"
+    );
+    let err = encode_frame(
+        &Frame::new(
+            FrameKind::Response,
+            Payload::Result {
+                id: "c1".into(),
+                outcome: Err(RpcError {
+                    code: -32_000,
+                    message: "refused".into(),
+                }),
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        decode_frame(err.as_bytes()).is_ok(),
+        "a plain error response decodes"
+    );
+
+    let marker = "\"id\":\"c1\",\"jsonrpc\":\"2.0\"";
+    for ambiguous in [
+        // Both outcomes: a success and a failure, side by side.
+        format!("{{{marker},\"result\":{{\"data\":\"\"}},\"error\":{{\"code\":-1,\"message\":\"no\"}}}}\n"),
+        // Neither outcome: a terminal with no terminal claim at all.
+        format!("{{{marker}}}\n"),
+        // A response carrying request-shaped fields.
+        format!("{{{marker},\"result\":{{\"data\":\"\"}},\"method\":\"tool/echo\"}}\n"),
+        format!("{{{marker},\"result\":{{\"data\":\"\"}},\"params\":{{\"data\":\"\"}}}}\n"),
+        // And the reverse: a request carrying a response field, which the
+        // request side already refuses and must keep refusing.
+        format!("{{{marker},\"method\":\"tool/echo\",\"params\":{{\"data\":\"\"}},\"result\":{{\"data\":\"\"}}}}\n"),
+    ] {
+        assert!(
+            decode_frame(ambiguous.as_bytes()).is_err(),
+            "an ambiguous outcome was accepted: {ambiguous:?}"
+        );
+    }
+}
+
 #[test]
 fn canonical_json_rpc_roundtrip_all_kinds_and_base64_lengths() {
     let mut plugin = PluginProtocol::default();
