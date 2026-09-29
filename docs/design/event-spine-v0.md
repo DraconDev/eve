@@ -24,32 +24,63 @@ state. Durable-state reconstruction reads the journal, not the live bus.
    that were actually delivered (over-coverage), but never under-covers,
    so consumers can resync by deduplicating sequences against the
    journal. A single event whose accounted cost exceeds the whole empty
-   channel is never delivered nor copied; it is announced as dropped.
+   channel is never delivered nor copied; it is announced as dropped
+   (`byte_cap_bounds_ring_and_oversize_events_are_marked_dropped`,
+   `mixed_fitting_and_oversized_events_keep_exact_ordered_markers`).
    Rejection shares the same combined event-plus-marker record cap: if
    the ring is full of events, evict the oldest to create a marker slot;
-   otherwise expand an existing marker conservatively. Counts represent
-   dropped publications (including duplicates), not range cardinality.
-   A drop is never silent. Before fan-out, checked arithmetic reserves
+   otherwise expand an existing marker conservatively
+   (`oversized_rejection_at_full_ring_preserves_combined_cap`,
+   `marker_pressure_coalesces_across_holes_and_bridging_normalizes`,
+   `terminal_sequence_and_bridging_drops_normalize_without_overflow`).
+   Counts represent
+   dropped publications (including duplicates), not range cardinality:
+   a sequence published twice and dropped twice reports `dropped: 2`
+   over a range one sequence wide, and marker pressure merges ranges
+   into one that over-covers rather than under-covers
+   (`a_marker_counts_dropped_publications_not_distinct_sequences`, which
+   also pins that ranges stay sorted, non-overlapping, and inside the
+   published high-water). A consumer must therefore resync from the
+   *range* and treat `dropped` as a count, never as a sequence count.
+   A drop is never silent
+   (`slow_consumer_allocation_stays_bounded_and_gaps_are_exact`,
+   `byte_cap_bounds_ring_and_oversize_events_are_marked_dropped`).
+   Before fan-out, checked arithmetic reserves
    worst-case counter headroom (all buffered events plus this publication
    dropping per subscriber, and the aggregate return count). Insufficient
    headroom returns `CounterExhausted` before any state/high-water change;
-   draining restores headroom. No counts silently wrap or saturate.
+   draining restores headroom. No counts silently wrap or saturate. **What
+   no fixture can show:** the `CounterExhausted` path itself. The
+   headroom is a `usize` sum over ring contents that the fixed
+   `max_messages`/`max_bytes` bounds keep tiny, so no publication can
+   drive it near overflow and the branch is defence in depth rather than
+   a reachable outcome.
 3. **Control/cancellation is independent of bulk data.** Each subscriber
    has a small bounded control ring; `drain_controls` polls only controls,
-   without traversing or consuming bulk. `drain` is a convenience that
+   without traversing or consuming bulk
+   (`control_is_observed_independently_of_bulk_and_reaches_every_subscriber`,
+   `control_signals_stay_responsive_under_bulk_flood`). `drain` is a
+   convenience that
    returns both bulk and control buffers. Fan-out to all live subscribers is all-or-nothing: if any ring
    is at capacity, nothing is delivered and `ControlOverflow` is
-   returned loudly — never silently queued or partially delivered.
+   returned loudly — never silently queued or partially delivered
+   (`control_overflow_fanout_is_atomic_when_only_one_subscriber_is_full`).
 4. **Per-subscriber isolation.** One lagging subscriber never blocks the
    publisher or steals capacity from other subscribers; drops are local
-   to the lagging channel. Subscriber tokens are bound to their owning
-   spine and rejected by any other.
+   to the lagging channel
+   (`publisher_never_blocks_and_subscribers_are_isolated`). Subscriber
+   tokens are bound to their owning
+   spine and rejected by any other (`foreign_tokens_and_sessions_are_rejected`).
+   A subscriber or limit that is out of bounds refuses at construction
+   (`subscriber_limit_and_invalid_limits_are_refused`).
 5. **Total operations, no hangs, no threads spawned.** All operations are
    synchronous and deterministic; tests use explicit operations, never
    sleeps (fixture doctrine).
 6. **One session per spine.** The spine is constructed for a single
    `SessionId`; publishing an envelope of another session is refused
-   (`ForeignSession`). This bounds metadata and keeps gap markers
+   (`ForeignSession`)
+   (`close_lifecycle_high_water_and_single_session`,
+   `foreign_tokens_and_sessions_are_rejected`). This bounds metadata and keeps gap markers
    session-unambiguous; multi-session hosts create one spine per
    session.
 

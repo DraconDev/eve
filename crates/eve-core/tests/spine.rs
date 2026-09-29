@@ -375,6 +375,118 @@ fn oversized_rejection_at_full_ring_preserves_combined_cap() {
     );
 }
 
+/// A marker's count is dropped *publications*, not distinct sequences.
+///
+/// The contract says duplicates are accepted and that "counts represent
+/// dropped publications (including duplicates), not range cardinality",
+/// and nothing tested either half: a consumer that read `dropped` as
+/// "how many sequences am I missing" would mis-model its catch-up the
+/// first time a session republished a sequence — which the loop does
+/// whenever a follow-up chain re-emits an unknown terminal.
+///
+/// The range is the safe half and stays a superset, so this fixture also
+/// pins that a duplicate-dropped marker still normalises: the next
+/// marker starts after it, so a consumer deduplicating by sequence
+/// converges exactly as the resync contract requires.
+#[test]
+fn a_marker_counts_dropped_publications_not_distinct_sequences() {
+    let mut spine = Spine::new(session("s"), tight_limits(2, 128));
+    let token = spine.subscribe(sub(2, 128)).unwrap();
+    // The same sequence published twice: both are accepted, both are
+    // buffered, and neither is coalesced away.
+    assert_eq!(spine.publish(&env("s", 5, 0)), Ok(0));
+    assert_eq!(spine.publish(&env("s", 5, 0)), Ok(0));
+    assert_eq!(
+        spine.drain(&token).unwrap().0,
+        vec![
+            SpineEvent::Event(env("s", 5, 0)),
+            SpineEvent::Event(env("s", 5, 0))
+        ],
+        "a duplicate publication is buffered, not folded into the first"
+    );
+
+    // Overflowing now drops both copies of sequence 5: two publications,
+    // one distinct sequence.
+    let mut spine = Spine::new(session("s"), tight_limits(2, 128));
+    let token = spine.subscribe(sub(2, 128)).unwrap();
+    spine.publish(&env("s", 5, 0)).unwrap();
+    spine.publish(&env("s", 5, 0)).unwrap();
+    assert_eq!(spine.publish(&env("s", 9, 0)), Ok(2));
+    assert_eq!(spine.high_water(), Some(9));
+    assert_eq!(
+        spine.drain(&token).unwrap().0,
+        vec![gap(2, 5, 5), SpineEvent::Event(env("s", 9, 0))],
+        "two dropped publications, reported over a range one sequence wide"
+    );
+
+    // The range half a consumer actually resyncs from: a later drop
+    // starts after the previous range's end, so deduplicating by
+    // sequence still converges and no sequence is claimed twice.
+    let mut spine = Spine::new(session("s"), tight_limits(2, 128));
+    let token = spine.subscribe(sub(2, 128)).unwrap();
+    spine.publish(&env("s", 5, 0)).unwrap();
+    spine.publish(&env("s", 5, 0)).unwrap();
+    spine.publish(&env("s", 9, 0)).unwrap();
+    spine.publish(&env("s", 10, 0)).unwrap();
+    spine.publish(&env("s", 12, 0)).unwrap();
+    spine.publish(&env("s", 13, 0)).unwrap();
+    spine.publish(&env("s", 20, 0)).unwrap();
+    let drained = spine.drain(&token).unwrap().0;
+    let ranges: Vec<(usize, u64, u64)> = drained
+        .iter()
+        .filter_map(|event| match event {
+            SpineEvent::Lagged {
+                dropped,
+                first_dropped,
+                last_dropped,
+            } => Some((*dropped, *first_dropped, *last_dropped)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !ranges.is_empty(),
+        "the overflow was reported as a marker, never silently"
+    );
+    assert!(
+        ranges.windows(2).all(|pair| pair[0].2 < pair[1].1),
+        "ranges are sorted and never overlap, so a consumer deduplicating by sequence converges: {ranges:?}"
+    );
+    assert!(
+        ranges.iter().all(|(_, _, last)| *last <= 20),
+        "no range names a sequence past what the spine published: {ranges:?}"
+    );
+    // Under marker pressure the ranges coalesce: one marker covering
+    // 5..=13 for six dropped publications, so it names sequences 6-8 and
+    // 11 that were in fact delivered. That over-coverage is the documented
+    // safe direction -- a consumer resyncing that range re-reads a few
+    // sequences twice and converges -- and the duplicate pair is inside
+    // it, so its second publication is counted without the range
+    // pretending to name two distinct sequences.
+    assert_eq!(
+        ranges,
+        vec![(6, 5, 13)],
+        "marker pressure coalesces into one conservatively over-covering range"
+    );
+    assert_eq!(
+        ranges[0].0 as u64, 6,
+        "the count stays the number of dropped publications, duplicates included"
+    );
+    assert!(
+        ranges[0].2 - ranges[0].1 + 1 > ranges[0].0 as u64,
+        "and the range is wider than its count: over-coverage, which deduplication absorbs"
+    );
+    assert_eq!(
+        drained.last(),
+        Some(&SpineEvent::Event(env("s", 20, 0))),
+        "the event that fit is still delivered, after the markers"
+    );
+    assert_eq!(
+        spine.high_water(),
+        Some(20),
+        "the high-water is the last publication, not the last drop"
+    );
+}
+
 #[test]
 fn terminal_sequence_and_bridging_drops_normalize_without_overflow() {
     let mut spine = Spine::new(session("s"), tight_limits(4, 1));
