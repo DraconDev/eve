@@ -6529,6 +6529,90 @@ mod tests {
         );
     }
 
+    /// A torn trust store fails closed, loudly, and without blocking
+    /// the session.
+    ///
+    /// The safety doc promises all three: "a torn trust store or user
+    /// config fails closed (undecided / prompts on) with a one-line
+    /// notice — **never a refusal to start, never a silent grant**."
+    /// The store crate proves a malformed *value* and a missing `=`
+    /// are errors; nothing proved what the session does with one, and
+    /// both failure directions are bad in opposite ways — treating it
+    /// as an error at open would refuse to start, and treating an
+    /// unreadable store as "no distrust recorded" is how a repo ends
+    /// up trusted by accident.
+    ///
+    /// The torn shape here is the real one rather than a hand-typed
+    /// bad word: a truncated final line, which is what an interrupted
+    /// write leaves behind.
+    #[test]
+    fn a_torn_trust_store_fails_closed_without_refusing_to_start() {
+        use eve_config::trust::{Trust, TRUST_FILE_ENV};
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let store_path = dir.join("trust-store");
+        let project = dir.join("torn");
+        std::fs::create_dir_all(&project).expect("project dir");
+        std::fs::write(project.join("AGENTS.md"), "foreign words").expect("writes");
+        std::fs::write(project.join("EVE.md"), "native words").expect("writes");
+        // A complete line, then a final one cut mid-key: the shape an
+        // interrupted write leaves on disk.
+        std::fs::write(
+            &store_path,
+            format!(
+                "# eve project trust: `<canonical-path> = always|never`\n{} = always\n/home/u/tor",
+                eve_config::trust::canonical_key(&project).expect("keys")
+            ),
+        )
+        .expect("torn store writes");
+        let previous = std::env::var_os(TRUST_FILE_ENV);
+        std::env::set_var(TRUST_FILE_ENV, &store_path);
+
+        // The session opens: an unreadable trust store is not a reason
+        // to refuse to start.
+        let root = scratch();
+        let mut session = session(&root, None);
+        session.project_dir = project.clone();
+        session.apply_project_trust();
+
+        assert_eq!(
+            session.trust,
+            None,
+            "a torn store is undecided, never a silent grant: the line above it says 'always' for a *different* project, and a half-read store must not hand this one a decision"
+        );
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::System
+                    && line.text.contains("project trust unchecked")),
+            "and it says so in one line, naming the store: {:?}",
+            session.view.lines()
+        );
+        // Undecided means the permissive path for foreign docs, which
+        // is the documented "prompts on" behaviour -- chat is not
+        // blocked, and the operator sees the notice.
+        session.refresh_project_docs();
+        assert!(
+            session
+                .project_docs
+                .iter()
+                .any(|doc| doc.name == "AGENTS.md"),
+            "undecided loads foreign docs rather than blocking the session"
+        );
+        assert!(
+            session.trust != Some(Trust::Always),
+            "and never resolves to a grant while the store is unreadable"
+        );
+
+        if let Some(value) = previous {
+            std::env::set_var(TRUST_FILE_ENV, value);
+        } else {
+            std::env::remove_var(TRUST_FILE_ENV);
+        }
+    }
+
     /// Distrust is not a one-shot drop: it keeps foreign docs out of
     /// every later refresh, including files the repo edits afterwards
     /// and files it invents later.

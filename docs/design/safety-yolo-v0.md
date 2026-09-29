@@ -90,5 +90,19 @@ this executable policy remains authoritative.
   and the precedence itself by
   `a_per_tool_rule_beats_a_deny_default_in_both_directions`.
 - A torn trust store or user config fails closed (undecided /
-  prompts on) with a one-line notice — never a refusal to start,
-  never a silent grant.
+  prompts on) with a one-line notice — **never a refusal to start,
+  never a silent grant**
+  (`a_torn_trust_store_fails_closed_without_refusing_to_start`, driven by
+  the real shape an interrupted write leaves: a complete line plus a final
+  one cut mid-key). All three halves are asserted, and the two failure
+  directions are opposite: treating the unreadable store as an error
+  would refuse to start, and treating it as "no distrust recorded" is
+  how a repo ends up trusted by accident. The store crate's own fixtures
+  cover a malformed value and a missing `=`
+  (`trust_rejects_malformed_lines`); the session-level fail-closed
+  behaviour had none.
+  The store itself is owner-only and written atomically
+  (`trust_store_is_owner_only_and_atomic`), decisions round-trip and
+  forget (`trust_round_trips_and_forgets`), keys are canonical paths
+  (`trust_keys_canonicalize`), and the file location has an env
+  override (`trust_path_env_override`).
