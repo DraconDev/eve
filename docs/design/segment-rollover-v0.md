@@ -165,6 +165,27 @@ stop yields exactly the consumed prefix and leaves the reader usable). There is 
 callers that need owned history perform their own explicitly bounded
 collection.
 
+`replay_session_dir` is the read path the frontend, CLI, loop, eval,
+subagent, and queue all read sessions through, and it promises to take
+no session lock, reconcile nothing, and leave the directory alone. That
+promise had no fixture, and "leave the directory alone" is the kind of
+claim that is easy to state and easy to break, so it is measured
+(`replay_session_dir_never_writes_the_session_it_reads`). The proof is
+the filesystem's rather than the test's: a read-only descriptor cannot
+write, so a replay that succeeds against a `0444` segment inside a `0555`
+directory is one that never asked. It then checks the rest against a
+writable directory, where a repair would succeed and so be visible: a
+torn head is reported and left in place for the writer to reconcile, the
+records before the tear are still yielded, and recovery evidence is
+emitted as `RecoveredTail` without being rewritten. No lock, sidecar, or
+temp file appears in the directory afterwards.
+
+**What no fixture can show:** the flush and sync half. The kernel permits
+`fsync` on a read-only descriptor, so routing this path through the
+syncing reopen changes nothing observable and the assertion would be
+false confidence. Three of the four halves are pinned — no write open, no
+repair, no evidence rewrite — and the fourth is a code-level guarantee.
+
 Cross-segment reconstruction is byte-exact: concatenating the per-segment
 record byte streams in index order equals the single-journal byte stream for
 the same admission order. The regression suite asserts this by replaying a

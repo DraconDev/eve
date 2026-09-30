@@ -961,3 +961,164 @@ fn the_segment_size_floor_is_sixty_four_and_is_below_one_frame() {
         "a degenerate set still replays dense history"
     );
 }
+
+/// "It does not open for write, repair, flush, or sync; recovery evidence
+/// is read and emitted but never altered" describes
+/// `Journal::replay_file_readonly`, which every `replay_session_dir` call
+/// goes through. `replay_session_dir` is what the frontend, CLI, loop,
+/// eval, subagent, and queue read sessions with — a dozen call sites —
+/// and nothing tested the promise that reading does not write.
+///
+/// The proof that it never opens for write is the filesystem's, not
+/// the test's: a read-only descriptor cannot write, so a replay that
+/// succeeded against a `0444` segment inside a `0555` directory is a
+/// replay that never asked. The proof that it never repairs is
+/// separate, because a read-only fixture would fail on the write rather
+/// than show the absence of one — so the torn tail is replayed against a
+/// writable directory and the bytes are compared.
+#[test]
+fn replay_session_dir_never_writes_the_session_it_reads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A writable multi-segment set, plus its root and per-segment paths.
+    fn build(tag: &str) -> (std::path::PathBuf, Vec<u64>) {
+        let root = dir(tag);
+        let set_dir = root.join("set.segments");
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            config(),
+        )
+        .unwrap();
+        for seq in 1..=4u64 {
+            writer.append(&raw(seq)).unwrap();
+        }
+        drop(writer);
+        let (seqs, _) = stream_set(&set_dir);
+        (root, seqs)
+    }
+
+    fn segments(set_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(set_dir)
+            .expect("set is readable")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "evej"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    // 1. A read-only session replays in full. If any step opened for
+    //    write, created a sidecar, or took the session lock, this fails
+    //    with EACCES.
+    let (root, expected) = build("readonly-replay");
+    let set_dir = root.join("set.segments");
+    let before: Vec<Vec<u8>> = segments(&set_dir)
+        .iter()
+        .map(|path| std::fs::read(path).expect("segment readable"))
+        .collect();
+    for path in segments(&set_dir) {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+            .expect("segment becomes read-only");
+    }
+    std::fs::set_permissions(&set_dir, std::fs::Permissions::from_mode(0o555))
+        .expect("set directory becomes read-only");
+    let mut replayed = Vec::new();
+    eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            replayed.push(record.event().sequence.get());
+        }
+        true
+    })
+    .expect("a read-only session replays without opening for write");
+    assert_eq!(replayed, expected, "and yields the whole history");
+    let after: Vec<Vec<u8>> = segments(&set_dir)
+        .iter()
+        .map(|path| std::fs::read(path).expect("segment still readable"))
+        .collect();
+    assert_eq!(after, before, "a read replay is byte-for-byte inert");
+    // Nothing new appeared either: no lock, no sidecar, no temp file.
+    let names: Vec<String> = std::fs::read_dir(&set_dir)
+        .expect("set still readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        names.iter().all(|name| name.ends_with(".evej")),
+        "and the directory still holds nothing but segments: {names:?}"
+    );
+
+    // Restore write permission so the fixture can be cleaned up.
+    std::fs::set_permissions(&set_dir, std::fs::Permissions::from_mode(0o755))
+        .expect("set directory writable again");
+    for path in segments(&set_dir) {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("segment writable again");
+    }
+
+    // 2. A read-only replay does not repair a torn tail. The directory is
+    //    writable here on purpose, so this fails on the absence of a
+    //    write rather than on permission.
+    let (root, _) = build("readonly-no-repair");
+    let set_dir = root.join("set.segments");
+    let head = segments(&set_dir).pop().expect("a head segment");
+    let clean = std::fs::read(&head).expect("head readable");
+    let mut torn = clean.clone();
+    torn.extend_from_slice(b"\0\0\0\x05he");
+    std::fs::write(&head, &torn).expect("tail is torn");
+    let mut seen = Vec::new();
+    let result = eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            seen.push(record.event().sequence.get());
+        }
+        true
+    });
+    assert_eq!(
+        seen,
+        vec![1, 2, 3],
+        "readers observe exactly what was journaled, stopping at the tear"
+    );
+    assert!(
+        result.is_err(),
+        "and a torn head is reported, never silently repaired: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(&head).unwrap(),
+        torn,
+        "the tear is left in place for the writer to reconcile"
+    );
+
+    // 3. Recovery evidence is read and emitted, never altered.
+    let (root, _) = build("readonly-evidence");
+    let set_dir = root.join("set.segments");
+    let head = segments(&set_dir).pop().expect("a head segment");
+    let mut evidence = vec![0u8; 32];
+    evidence[..8].copy_from_slice(b"EVERCV01");
+    evidence[8..16].copy_from_slice(&0u64.to_be_bytes());
+    evidence[16..24].copy_from_slice(&16u64.to_be_bytes());
+    let sidecar = head.with_extension("evej.recovery");
+    std::fs::write(&sidecar, &evidence).expect("evidence present");
+    let mut tails = 0usize;
+    eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::RecoveredTail(_) = item {
+            tails += 1;
+        }
+        true
+    })
+    .expect("evidence is not a reason to refuse a read");
+    assert_eq!(
+        tails, 1,
+        "and the earlier repair stays visible to the reader"
+    );
+    assert_eq!(
+        std::fs::read(&sidecar).unwrap(),
+        evidence,
+        "but the reader never rewrites it"
+    );
+}
