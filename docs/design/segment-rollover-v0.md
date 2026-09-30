@@ -27,9 +27,17 @@ metadata region, then u32-BE-length-delimited original envelope bytes. Every
 segment repeats the session ID, format version, and writer metadata, so any
 segment opened alone still validates ownership and mode. All segments in a
 set must carry the same session, the same format version, and byte-identical
-v2 writer metadata; a mismatch fails the open visibly (`ForeignSession`,
-`FormatVersion`, or writer `ModeMismatch`/`InvalidMetadata`) rather than
-replaying a mixed history.
+v2 writer metadata; a mismatch fails the open visibly rather than replaying a
+mixed history. The three errors are not interchangeable, and each is its own
+branch: a session mismatch is `ForeignSession`, a version mismatch is
+`FormatVersion`, and a metadata mismatch is
+`Journal(Corrupt("segment writer metadata mismatch"))` — **not** the writer's
+own `ModeMismatch`/`InvalidMetadata`, which compare a *requested* mode against
+the persisted one and say nothing about a set that disagrees with itself
+(`segments_disagreeing_on_writer_metadata_refuse_to_open`, which splices a
+relaxed-mode segment into a strict-mode set, opens both source sets first so
+each segment is provably well-formed on its own, and requires the mixed set to
+refuse with the metadata error and to replay nothing).
 
 Sequences are session-wide, so a continuation segment's first record does not
 start at 1. The journal's density check is therefore base-relative: creation,

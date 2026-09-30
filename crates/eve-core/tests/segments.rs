@@ -1,7 +1,7 @@
 //! Segment rollover keeps every acknowledged byte and replays incrementally.
 use eve_core::journal::{Journal, JournalError, ReplayItem};
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
-use eve_core::writer::{Ack, RelaxedLimits, WriteMode};
+use eve_core::writer::{Ack, RelaxedLimits, WriteMode, WriterError};
 use eve_core::{
     encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
 };
@@ -566,4 +566,113 @@ fn settle_failure_keeps_cursors_truthful_and_refuses_retry() {
         .append(&raw(3))
         .expect("writer advances after settle failure");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// "A set whose segments disagree on format version or writer metadata
+/// refuses to open even if each segment is individually well-formed" was
+/// asserted for the format-version half only. `incompatible_versions_fail_visibly`
+/// covers a future *envelope* schema and a segment whose format version is
+/// 99, but no test built a set whose segments disagree on v2 writer
+/// metadata, even though that is the third branch the rule names.
+///
+/// The fixture is assembled the way a mixed set actually appears: two
+/// segment sets written by the same session under different durability
+/// policies, same records, same sequences. Each set is opened first and
+/// must be individually well-formed, so the spliced set cannot be
+/// dismissed as corrupt bytes — it is a set of good segments that do not
+/// belong together, which is exactly what must not replay.
+#[test]
+fn segments_disagreeing_on_writer_metadata_refuse_to_open() {
+    let root = dir("mixed-metadata");
+    let strict_dir = root.join("strict.segments");
+    let relaxed_dir = root.join("relaxed.segments");
+    let relaxed_mode = WriteMode::Relaxed(RelaxedLimits {
+        max_bytes: 1 << 20,
+        max_records: 64,
+    });
+
+    // Both sets carry the same four records and roll into two segments,
+    // so only the v2 metadata region differs between them.
+    let mut strict =
+        LockedSegmentWriter::create_or_recover(&strict_dir, session(), WriteMode::Strict, config())
+            .unwrap()
+            .0;
+    let mut relaxed =
+        LockedSegmentWriter::create_or_recover(&relaxed_dir, session(), relaxed_mode, config())
+            .unwrap()
+            .0;
+    for seq in 1..=4u64 {
+        strict.append(&raw(seq)).unwrap();
+        relaxed.append(&raw(seq)).unwrap();
+    }
+    drop(strict);
+    drop(relaxed);
+
+    // Each set is well-formed on its own terms.
+    assert!(
+        LockedSegmentWriter::create_or_recover(&strict_dir, session(), WriteMode::Strict, config())
+            .is_ok(),
+        "the strict set opens"
+    );
+    assert!(
+        LockedSegmentWriter::create_or_recover(&relaxed_dir, session(), relaxed_mode, config())
+            .is_ok(),
+        "the relaxed set opens"
+    );
+    let names: Vec<String> = std::fs::read_dir(&strict_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().filter(|n| n.ends_with(".evej")).count() >= 2,
+        "the fixture needs a sealed predecessor and a head: {names:?}"
+    );
+
+    // Splice the relaxed tail into the strict set. Every segment is
+    // individually valid; the set as a whole mixes durability policies.
+    std::fs::copy(
+        relaxed_dir.join("seg-000002.evej"),
+        strict_dir.join("seg-000002.evej"),
+    )
+    .expect("the relaxed tail replaces the strict one");
+
+    let opened =
+        LockedSegmentWriter::create_or_recover(&strict_dir, session(), WriteMode::Strict, config());
+    assert!(
+        opened.is_err(),
+        "a set mixing durability policies opened and indexed {} segments",
+        opened
+            .map(|(writer, _)| writer.summaries().len())
+            .unwrap_or_default()
+    );
+    let err = opened.err().expect("the open already refused");
+    assert!(
+        matches!(
+            err,
+            WriterError::Journal(JournalError::Corrupt("segment writer metadata mismatch"))
+        ),
+        "the open names the metadata mismatch: {err:?}"
+    );
+
+    // The refusal is total: the mixed set yields no replay at all,
+    // rather than silently continuing the history from the segment
+    // whose metadata happened to be read first.
+    let mut reader =
+        LockedSegmentWriter::create_or_recover(&relaxed_dir, session(), relaxed_mode, config())
+            .unwrap()
+            .0;
+    let mut replayed = Vec::new();
+    reader
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                replayed.push(record.event().sequence.get());
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        replayed,
+        vec![1, 2, 3, 4],
+        "the intact set still replays completely, so the splice is the only fault"
+    );
 }
