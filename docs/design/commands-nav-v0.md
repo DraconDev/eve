@@ -42,6 +42,20 @@ Look at {args} and report issues in priority order.
 - `{args}` in the body expands to the invocation's argument text
   (verbatim, no quoting or shell interpretation). Unknown `{...}`
   tokens are left literal — never an error, never executed.
+
+  The expansion is **single-pass**, which the "verbatim" wording depends
+  on and which is measured
+  (`args_are_substituted_once_and_are_never_rescanned`). A token inside
+  the *argument* is inserted and never re-expanded: `/echo {args}` yields
+  `body[{args}]`, not something expanded twice. A loop-until-stable
+  substitution would satisfy the body-side fixture — `{unknown}` and
+  `{{args}}` both survive — while quietly re-expanding the caller's own
+  text, which is the closest this path comes to interpreting its input.
+  The same fixture pins the two boundary cases the one-line expansion
+  also decides: an invocation with no arguments expands the token to
+  nothing rather than failing, and the whitespace separating the name
+  from the arguments is consumed while the arguments' own trailing
+  whitespace is left as the caller wrote it.
 - No frontmatter, no YAML, no includes, no directives: anything beyond
   the shape above is body text, not behavior.
 

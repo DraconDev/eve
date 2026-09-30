@@ -565,3 +565,109 @@ fn description_lines_are_capped_by_character_and_join_with_newlines() {
         "and defaults to empty, not to an error"
     );
 }
+
+/// `apply` substitutes `{args}` once. The existing
+/// `apply_leaves_unknown_tokens_literal` covers the *body* side —
+/// `{unknown}` and `{{args}}` both survive as literals — but nothing
+/// checked the side that matters more: the substituted text is not
+/// rescanned.
+///
+/// The doc calls the expansion "verbatim, no quoting or shell
+/// interpretation" and the tokens "never executed". A loop-until-stable
+/// substitution would still satisfy the body fixture — the body has no
+/// second `{args}` to expand — while quietly re-expanding a caller's own
+/// text. `/weird {args}` would then expand the argument into the
+/// argument, which is a caller-visible surprise and the closest this
+/// path comes to interpreting its input.
+///
+/// The other two halves are the same one-line function and are equally
+/// unasserted: an invocation with no arguments at all, and the trimming
+/// rule at the argument boundary. `resolve` trims the whitespace that
+/// separates the name from the arguments but does not trim the
+/// arguments themselves, so trailing whitespace is the caller's to have
+/// chosen — and that asymmetry is only visible by testing both sides.
+#[test]
+fn args_are_substituted_once_and_are_never_rescanned() {
+    let dir = std::env::temp_dir().join(format!(
+        "eve-cmd-args-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    std::fs::write(dir.join("echo.md"), "# echo\n---\nbody[{args}]\n").expect("asset written");
+    let report = CommandIndex::discover(&[&dir]).expect("dirs read");
+    assert_eq!(
+        report.malformed.len(),
+        0,
+        "the fixture parses: {:?}",
+        report.malformed
+    );
+
+    // The load-bearing case: an argument that itself contains the
+    // token. It is inserted verbatim and not expanded a second time.
+    let resolved = report.index.resolve("/echo {args}").expect("resolves");
+    assert_eq!(resolved.args, "{args}", "the argument is taken verbatim");
+    assert_eq!(
+        resolved.apply(),
+        "body[{args}]",
+        "and substitution is single-pass: the token inside the argument is \
+         never re-expanded"
+    );
+
+    // A second round would produce "body[body[{args}]]" or similar, so
+    // the string above is itself the proof there was no loop.
+    let nested = report.index.resolve("/echo a{args}b").expect("resolves");
+    assert_eq!(
+        nested.apply(),
+        "body[a{args}b]",
+        "a token embedded mid-argument is equally untouched"
+    );
+
+    // No arguments at all: the token expands to nothing rather than
+    // failing or being left in place.
+    let bare = report.index.resolve("/echo").expect("resolves");
+    assert_eq!(
+        bare.args, "",
+        "an invocation with no arguments has empty args"
+    );
+    assert_eq!(
+        bare.apply(),
+        "body[]",
+        "and the token expands to nothing, leaving the surrounding text"
+    );
+
+    // The boundary between name and arguments: separating whitespace is
+    // consumed, the argument's own trailing whitespace is not.
+    let padded = report
+        .index
+        .resolve("/echo    spaced   ")
+        .expect("resolves");
+    assert_eq!(
+        padded.args, "spaced   ",
+        "leading separator whitespace is trimmed and trailing argument \\
+         whitespace is the caller's"
+    );
+    assert_eq!(padded.apply(), "body[spaced   ]");
+
+    // The doc's "never prefix-guessed": a bare word is not a command,
+    // and an unknown name after a slash is not a near miss.
+    assert!(
+        matches!(
+            report.index.resolve("echo x"),
+            Err(ResolveError::MissingSlash { .. })
+        ),
+        "a bare word is refused rather than treated as an implied slash"
+    );
+    assert!(
+        matches!(
+            report.index.resolve("/echoo x"),
+            Err(ResolveError::Unknown { .. })
+        ),
+        "and a near-miss name is unknown, never resolved to the closest match"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
