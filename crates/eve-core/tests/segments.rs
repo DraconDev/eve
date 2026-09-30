@@ -1328,3 +1328,132 @@ fn an_empty_segment_directory_replays_as_empty_history_and_a_missing_one_errors(
          or equivalent rather than to empty history: {err:?}"
     );
 }
+
+/// The early-stop half of `replay_session_dir` had no fixture. Every
+/// other test of this function drives the visitor to completion, and the
+/// `false` return is a resource bound rather than a convenience: the
+/// frontend returns it at `MAX_REPLAY_EVENTS` and flags the result
+/// truncated, and six call sites read sessions this way.
+///
+/// Two properties are load-bearing, and one of them is easy to state and
+/// easy to lose. First, `false` stops *delivery* — the segment in
+/// progress drains without invoking the visitor, so a consumer that
+/// stops mid-segment is not handed the rest of it. Second, no further
+/// segment file is opened after the stop. The second is the one the
+/// fixture attacks: the later segments are replaced with garbage, so a
+/// walk that kept going would fail on them rather than merely waste
+/// time. Stopping early has to mean the tail was never touched.
+#[test]
+fn replay_session_dir_stops_early_without_opening_later_segments() {
+    // Many segments, so there is a real tail to avoid.
+    let root = dir("stop-early-multi");
+    let set_dir = root.join("set.segments");
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, config())
+            .unwrap();
+    for seq in 1..=4u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    let segments = writer.summaries().len();
+    drop(writer);
+    assert!(
+        segments >= 3,
+        "the fixture needs a tail: {segments} segments"
+    );
+
+    // The complete history, for comparison.
+    let mut complete = Vec::new();
+    eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            complete.push(record.event().sequence.get());
+        }
+        true
+    })
+    .expect("a full replay succeeds");
+    assert_eq!(complete, vec![1, 2, 3, 4]);
+
+    // Everything after the first segment is now unopenable. Nothing in
+    // the contract says the set may not be damaged past the stop point,
+    // so a walk that continued would surface the damage.
+    // `read_dir` order is arbitrary, so the tail is chosen by sorted
+    // name: skipping the first *entry* would sometimes overwrite the
+    // head, and the fixture would fail for the wrong reason.
+    let mut names: Vec<String> = std::fs::read_dir(&set_dir)
+        .expect("set readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".evej"))
+        .collect();
+    names.sort();
+    // The damage starts at the *third* segment, because both stop points
+    // below land inside the first two. Damaging from the second would
+    // make the second probe fail on a segment the consumer legitimately
+    // asked for.
+    for name in names.iter().skip(2) {
+        std::fs::write(set_dir.join(name), b"not a segment at all").unwrap();
+    }
+
+    for stop_after in 1..=2usize {
+        let mut delivered = Vec::new();
+        let result = eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+            if let ReplayItem::Record(record) = item {
+                delivered.push(record.event().sequence.get());
+                // Stop once enough has been seen; the first segment
+                // holds one record, so this leaves later segments to be
+                // opened or not.
+                return delivered.len() < stop_after;
+            }
+            true
+        });
+        assert!(
+            result.is_ok(),
+            "stopping after {stop_after} succeeded rather than reading the \
+             damaged tail: {result:?}"
+        );
+        assert_eq!(
+            delivered,
+            (1..=stop_after as u64).collect::<Vec<u64>>(),
+            "and delivered exactly the prefix the consumer asked for"
+        );
+    }
+
+    // The in-progress segment drains without invoking the visitor. This
+    // set puts every record in one segment, so stopping after two must
+    // still not hand over records three and four.
+    let single_root = dir("stop-early-single");
+    let single_dir = single_root.join("set.segments");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+        &single_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    for seq in 1..=4u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    assert_eq!(writer.summaries().len(), 1, "one segment holds all four");
+    drop(writer);
+
+    let mut delivered = Vec::new();
+    eve_core::segments::replay_session_dir(&single_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            delivered.push(record.event().sequence.get());
+            return delivered.len() < 2;
+        }
+        true
+    })
+    .expect("stopping mid-segment succeeds");
+    assert_eq!(
+        delivered,
+        vec![1, 2],
+        "the rest of the segment drains without being delivered"
+    );
+}

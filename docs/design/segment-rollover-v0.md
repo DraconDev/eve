@@ -198,6 +198,20 @@ base sequence read from the writer instead of assumed — so the sequence
 check cannot fire first and mask what is being measured. Reading the set as
 either session refuses, from opposite ends.
 
+The same early-stop rule holds for `replay_session_dir`, which is the
+entry point the frontend, CLI, loop, eval, subagent, and queue use, and it
+had no fixture at all — every other test of that function drove the visitor
+to completion. Returning `false` is a resource bound there, not a
+convenience: the frontend returns it at `MAX_REPLAY_EVENTS` and flags the
+result truncated. Two properties are load-bearing
+(`replay_session_dir_stops_early_without_opening_later_segments`). The
+segment in progress drains without invoking the visitor, so a consumer
+stopping mid-segment is not handed the rest of it. And no further segment
+file is opened after the stop — which the fixture attacks by replacing
+every segment past the second with garbage, so a walk that kept going
+would surface the damage rather than merely waste time. Stopping early has
+to mean the tail was never touched.
+
 "An empty (not yet written) directory replays as empty history" names one
 case, and it is the one that works. The neighbouring case is not named and
 does not behave the same way: a directory that was never created is not
