@@ -121,8 +121,19 @@ call), `wrong-id` (reply id never correlates),
 Matrix rule: each broken mode runs the checks that target
 its fault and fails exactly those with the catalogued
 diagnostic; `fixture-good` passes the full standard suite.
-Every hang/timeout test asserts an elapsed bound
-(deadline + slack), proving timeouts are timeouts.
+A timeout is proved by an elapsed bound, not by the word
+"timeout" in a message — and which tests carry that bound is
+worth being exact about: the two hang fixtures do
+(`hang_handshake_times_out_bounded`, `hang_call_times_out_bounded`,
+each naming the deadline in the detail and bounding the wall
+clock). The grace-bounded kill of a *permanently parked* child
+(`stubborn_discrimination`) now carries the bound too, because
+that fixture only terminates if the kill happens: without it, a kill
+path that stopped killing would hang the suite, and a hung suite
+reports nothing at all. The cooperative-cancel and output-limit
+paths assert the *outcome* — cancelled, killed, never truncated —
+and not an elapsed bound, so they are not covered by the claim
+this paragraph used to make.
 
 ## First-party adoption
 

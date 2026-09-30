@@ -121,11 +121,21 @@ fn good_provider_walks_and_closes() {
 
 #[test]
 fn stubborn_discrimination() {
+    let started = Instant::now();
     // The kill check passes on a stubborn binary...
     let report = Suite::new(RunnerConfig::default())
         .stubborn()
         .run(&good("stubborn"));
     assert_eq!(report.failed(), 0);
+    // The `stubborn` fixture parks forever and ignores EOF, so this
+    // check is only safe because the grace-bounded kill happens. Without
+    // an elapsed bound, a kill path that stopped killing would hang the
+    // suite rather than fail it -- and a hung suite reports nothing at
+    // all, which is the one outcome a conformance gate must never have.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "a parked child is killed within one grace, not forever"
+    );
     // ...while clean-eof fails it by design, with the fix named.
     let report = Suite::new(RunnerConfig::default())
         .lifecycle()
