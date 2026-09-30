@@ -71,7 +71,14 @@ documented intent rather than as a checked fact.
   `\n[eve-bash: output truncated at 49152 bytes]\n` marker
   (`saturation_caps_output_with_marker`). Stderr is merged into the
   same buffer with a
-  `\n[stderr follows]\n` separator only when stderr is non-empty.
+  `\n[stderr follows]\n` separator only when stderr is non-empty
+  (`stderr_merges_once_under_one_separator`, which asserts the
+  present half — a flood crossing the pump's 8 KiB read buffer
+  returns stderr bytes under exactly one separator, so the
+  one-shot `stderr_open` guard cannot regress into per-read
+  emission; `echo_and_workdir_fixtures` pins the absent half). The
+  stdout and stderr pumps share one buffer, so their relative order
+  is racy and deliberately unspecified.
 - `exit 0` returns the bytes; nonzero exit fails `exit-status(N)`
   carrying the first non-blank output lines sanitized to the
   frame layer's token alphabet (printable ASCII, no `"`/`\`),

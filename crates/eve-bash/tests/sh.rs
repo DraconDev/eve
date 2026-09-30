@@ -86,6 +86,59 @@ fn nonzero_exit_reports_status() {
     assert_eq!(out, b"again\n");
 }
 
+/// The stderr half of the merge was asserted only on its quiet side:
+/// `echo_and_workdir_fixtures` proves the separator is *absent* when
+/// stderr is empty, and nothing proved stderr bytes reach the returned
+/// buffer at all, nor that the separator is written once.
+///
+/// `stderr_open` in the pump is the whole mechanism, and it can only
+/// show up when a pump reads more than once — so the fixture has to
+/// force a second read. One shell loop writing 20 500 bytes to stderr
+/// crosses the 8 KiB pump buffer no matter how the two threads are
+/// scheduled, so a guard that regressed to per-read emission would
+/// print the separator three or more times. A sleep-separated writer
+/// would have been schedule-dependent; this is not.
+///
+/// The stdout and stderr pumps contend for one buffer, so their
+/// relative order is genuinely racy and is not asserted. What is
+/// deterministic is that the same pump thread, under one lock hold,
+/// writes the separator before the chunk that introduced it.
+#[test]
+fn stderr_merges_once_under_one_separator() {
+    const SEPARATOR: &str = "\n[stderr follows]\n";
+    let mut supervised = spawn();
+    let out = call(
+        &mut supervised,
+        r#"{"command": "echo kept; i=0; while [ $i -lt 500 ]; do printf '0123456789012345678901234567890123456789\n' >&2; i=$((i+1)); done"}"#,
+    )
+    .expect("a command that writes stderr still succeeds");
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(
+        text.matches(SEPARATOR).count(),
+        1,
+        "the separator is written once, not once per pump read: {:?}",
+        &text[..text.len().min(120)]
+    );
+    let separator = text.find(SEPARATOR).expect("stderr is merged at all");
+    let first_stderr = text
+        .find("0123456789")
+        .expect("stderr bytes survive the merge");
+    assert!(
+        separator < first_stderr,
+        "the separator precedes the stderr it introduces"
+    );
+    assert!(
+        text.contains("kept\n"),
+        "stdout survives the merge: {:?}",
+        &text[..text.len().min(120)]
+    );
+    assert!(
+        out.len() > 20_500,
+        "every stderr byte is kept: {}",
+        out.len()
+    );
+}
+
 #[test]
 fn timeout_kills_and_plugin_survives() {
     let mut supervised = spawn();
