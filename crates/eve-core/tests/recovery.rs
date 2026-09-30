@@ -246,3 +246,129 @@ fn recovered_tail_is_ordered_before_first_post_repair_record() {
     assert_eq!(order, [Seen::Record(1), Seen::Tail(10), Seen::Record(2)]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A partial intent record "blocks automatic recovery AND subsequent
+/// opens" was cited to
+/// `interruption_between_intent_and_truncation_retries_with_full_evidence`,
+/// which proves the opposite: that fixture writes a *complete, aligned*
+/// 32-byte record and then requires `recover` to succeed and retry the
+/// repair. The case the sentence is actually about — a crash mid-write to
+/// the sidecar — had no fixture at all.
+///
+/// Every evidence fixture that did exist went through one call site,
+/// `LockedSessionWriter::create_or_recover`, while the doc names three:
+/// `reopen_file`, `recover`, and that facade. The 64 KiB cap the doc
+/// lists alongside magic, ordering, and alignment was untested
+/// outright. This walks all of them.
+///
+/// Two boundaries are as load-bearing as the refusals. An *aligned*
+/// sidecar must not block, or a legitimately interrupted repair would
+/// be unrecoverable without an operator; and the cap is `>`, not `>=`,
+/// so a sidecar of exactly the cap is structurally valid and only one
+/// byte more is refused.
+#[test]
+fn an_unaligned_or_oversized_recovery_sidecar_refuses_every_open_path() {
+    /// One aligned, structurally valid 32-byte intent record.
+    fn intent(retained: u64, original: u64) -> Vec<u8> {
+        let mut record = vec![0u8; 32];
+        record[..8].copy_from_slice(b"EVERCV01");
+        record[8..16].copy_from_slice(&retained.to_be_bytes());
+        record[16..24].copy_from_slice(&original.to_be_bytes());
+        record
+    }
+
+    let root = std::env::temp_dir().join(format!("eve09-sidecar-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("session");
+    let marker = root.join("session.recovery");
+    let mut journal = Journal::create_file(&path, SessionId::new("s").unwrap()).unwrap();
+    journal.append(&raw(1)).unwrap();
+    drop(journal);
+    let acknowledged = std::fs::read(&path).unwrap();
+    // The journal is left with a torn final frame, so a *correct* sidecar
+    // has real work to do. Alignment then becomes the only variable: the
+    // same torn journal, the same intent contents, refused or repaired
+    // purely on whether the sidecar is a whole number of records.
+    let mut torn = acknowledged.clone();
+    torn.extend_from_slice(b"\0\0\0\x05he");
+    std::fs::write(&path, &torn).unwrap();
+
+    // Every structural failure, walked through all three open paths the
+    // doc names, plus the segment facade, which validates evidence too.
+    let aligned = intent(acknowledged.len() as u64, torn.len() as u64);
+    let oversized = {
+        let mut bytes = Vec::with_capacity(64 * 1024 + 32);
+        while bytes.len() <= 64 * 1024 {
+            bytes.extend_from_slice(&intent(0, 0));
+        }
+        bytes.truncate(64 * 1024 + 1);
+        bytes
+    };
+    let cases: [(&str, Vec<u8>); 5] = [
+        ("half a record", aligned[..16].to_vec()),
+        (
+            "a record plus a fragment",
+            [aligned.clone(), vec![0u8; 5]].concat(),
+        ),
+        ("bad magic", {
+            let mut bad = aligned.clone();
+            bad[..8].copy_from_slice(b"BADMAGIC");
+            bad
+        }),
+        ("ordering reversed", intent(200, 100)),
+        ("over the 64 KiB cap", oversized),
+    ];
+    for (label, sidecar) in cases {
+        std::fs::write(&marker, &sidecar).unwrap();
+        assert!(
+            Journal::recover(&path).is_err(),
+            "{label}: recover must refuse rather than repair over it"
+        );
+        assert!(
+            Journal::reopen_file(&path).is_err(),
+            "{label}: a later plain open must refuse too, not ignore the evidence"
+        );
+        assert!(
+            eve_core::writer::LockedSessionWriter::create_or_recover(
+                &path,
+                SessionId::new("s").unwrap(),
+                eve_core::writer::WriteMode::Strict,
+            )
+            .is_err(),
+            "{label}: the locked facade refuses"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            torn,
+            "{label}: the torn tail is left exactly as found while evidence is \
+             unresolved — a repair here would destroy the crash's own artifact"
+        );
+    }
+
+    // The boundary: the identical sidecar, aligned, does not block. It
+    // is evidence of an interrupted repair, so recovery retries it —
+    // this is what makes the refusals above a judgement about alignment
+    // rather than about the journal being broken.
+    std::fs::write(&marker, &aligned).unwrap();
+    let (recovered, notice) = Journal::recover(&path).expect("an aligned record does not block");
+    assert!(notice.is_some(), "and it drives the retry");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        acknowledged,
+        "which restores the acknowledged prefix exactly"
+    );
+    drop(recovered);
+
+    // The cap is `>`, not `>=`: exactly 64 KiB is structurally valid.
+    let at_cap = intent(0, 0).repeat((64 * 1024) / 32);
+    assert_eq!(at_cap.len(), 64 * 1024);
+    std::fs::write(&marker, &at_cap).unwrap();
+    Journal::reopen_file(&path).expect("a sidecar of exactly the cap is valid");
+    std::fs::write(&marker, &[at_cap, vec![0u8; 1]].concat()).unwrap();
+    assert!(
+        Journal::reopen_file(&path).is_err(),
+        "one byte over the cap is refused"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -135,14 +135,38 @@ magic `EVERCV01`, retained bytes (u64 BE), original bytes (u64 BE), last
 complete sequence (u64 BE, 0 = header only). Only then is the journal
 truncated to the last complete frame boundary and the truncation fsynced. A
 partial (unaligned) intent record — a crash mid-write to the sidecar — blocks
-automatic recovery AND subsequent opens (`Corrupt`); an operator reconciles
-(`interruption_between_intent_and_truncation_retries_with_full_evidence`).
+automatic recovery AND subsequent opens (`Corrupt`); an operator reconciles.
+That sentence used to cite `interruption_between_intent_and_truncation_retries_with_full_evidence`,
+which proves the opposite case: it writes a *complete, aligned* record and
+requires `recover` to succeed and retry the repair. The aligned case is the one
+that must not block, or a legitimately interrupted repair would become
+unrecoverable without an operator. The unaligned case — the actual crash
+mid-write — had no fixture at all, and every evidence fixture that did exist
+went through one call site while this section names three.
+
 Sidecar evidence is validated structurally (magic, ordering, alignment, 64 KiB
 cap) at open time even on clean journals: `reopen_file`, `recover`, and the
 new-file `LockedSessionWriter::create_or_recover` branch refuse
 an invalid sidecar rather than ignore it
 (`facade_refuses_partial_or_invalid_recovery_evidence`,
-`facade_create_refuses_orphan_sidecar_and_syncs_namespace`). A non-empty orphan sidecar with no
+`facade_create_refuses_orphan_sidecar_and_syncs_namespace`,
+`an_unaligned_or_oversized_recovery_sidecar_refuses_every_open_path` — a half
+record, a record plus a fragment, wrong magic, reversed ordering, and a sidecar
+one byte over the cap, each refused through all three paths with the journal
+left exactly as found, because a repair over unresolved evidence would destroy
+the crash's own artifact).
+
+Two boundaries matter as much as the refusals. An aligned, valid record must
+*not* block, so that fixture uses one torn journal and varies only the sidecar's
+alignment — which makes the refusals a judgement about the evidence rather than
+about a broken journal. And the cap is `>`, not `>=`: exactly 64 KiB is
+structurally valid.
+
+Alignment is checked twice, at load and again against the sidecar's on-disk
+length before a new intent is appended. That redundancy is why a single-site
+regression is masked: removing either check alone changes nothing, and only
+removing both lets an unaligned sidecar through. The tests pin the property,
+not one line. A non-empty orphan sidecar with no
 journal refuses creation (no phantom tails); a missing sidecar is clean history.
 
 Repair evidence is never silently forgotten: the loaded sidecar history is
