@@ -76,3 +76,9 @@ no billed calls is a valid ledger, not an error.
   counters but does not synthesize ledger facts from them: its
   wire carries no model id or pricing version, so it cannot build
   a `CallUsage` — extending the poll wire is EVE-68 SDK scope.
+  A turn whose script reports counters *and* text is driven
+  through the whole loop, and the journal must hold the text while
+  holding zero `Usage` frames: the counters are already in hand at
+  `finish`, so fabricating a `CallUsage` there is the tempting
+  regression
+  (`driver_usage_counters_become_no_ledger_frames`).

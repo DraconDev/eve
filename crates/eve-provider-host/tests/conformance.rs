@@ -486,6 +486,107 @@ fn usage_frames_do_not_burn_idle_budget() {
 }
 
 #[test]
+fn driver_usage_counters_become_no_ledger_frames() {
+    // The ledger boundary says the driver "does not synthesize ledger
+    // facts" from plugin counters: it accumulates them, and stops
+    // there. `finish_and_usage_reported` proved the accumulation and
+    // `usage_frames_do_not_burn_idle_budget` proved the liveness, but
+    // both drove the driver directly, so neither could see what the
+    // *loop* writes. The tempting regression is to synthesize a
+    // `CallUsage` at `finish` and feed it upstream as
+    // `ProviderEvent::Usage` — the counters are already in hand, and
+    // the wire's missing model id is exactly the field a caller would
+    // paper over with a placeholder. That would fabricate a billed
+    // turn out of thin air.
+    //
+    // So: drive a scripted turn that reports real counters *and*
+    // real text through the whole loop, then read the journal. The
+    // text must be there (the fixture really ran) and no `Usage`
+    // frame may be (the driver invents nothing).
+    let plug_dir = scratch("usage-noledger-plug");
+    let script = vec![
+        r#"{"event":"usage","prompt":11,"completion":22,"total":33}"#.to_string(),
+        text_line("billed-ish"),
+        r#"{"event":"usage","prompt":1,"completion":2,"total":3}"#.to_string(),
+        r#"{"event":"finish","reason":"stop"}"#.to_string(),
+        r#"{"event":"run_end"}"#.to_string(),
+    ];
+    let (mut supervisor, registry, _plugin) = launch(&plug_dir, "p-noledger", &script, &[]);
+    let provider =
+        SubprocessProvider::new(&mut supervisor, &registry, "scripted-provider", config())
+            .expect("registered");
+    struct NullExecutor;
+    impl ToolExecutor for NullExecutor {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            panic!("no tools in this script, called {name}")
+        }
+    }
+    let session_root = scratch("usage-noledger-session");
+    let set_dir = session_root.join("run.segments");
+    std::fs::create_dir_all(&set_dir).unwrap();
+    let session = SessionId::new("s-provider-usage-noledger").unwrap();
+    let mut agent_loop = AgentLoop::open(
+        &set_dir,
+        session.clone(),
+        BranchId::new("b").unwrap(),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        ToolCatalog::build(&Registry::new(), vec![]).expect("empty catalog"),
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 4,
+            max_turn_bytes: 1 << 20,
+            admission: eve_core::segments::AdmissionConfig {
+                max_output_bytes: 1 << 16,
+            },
+        },
+        NullExecutor,
+        provider,
+    )
+    .expect("loop opens");
+    let report = agent_loop.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(eve_loop::RunOutcome::Completed));
+    assert_eq!(report.turns_completed, 1);
+    drop(agent_loop);
+    supervisor.shutdown_all();
+
+    let mut usage_frames = 0usize;
+    let mut saw_text = false;
+    eve_core::segments::replay_session_dir(&set_dir, &session, |item| {
+        let eve_core::journal::ReplayItem::Record(record) = item else {
+            return true;
+        };
+        match record.event().kind {
+            eve_core::EventKind::Usage => usage_frames += 1,
+            eve_core::EventKind::Message => {
+                saw_text = true;
+            }
+            _ => {}
+        }
+        true
+    })
+    .expect("replay works");
+    assert!(
+        saw_text,
+        "the scripted turn really ran: the journal must hold its text"
+    );
+    assert_eq!(
+        usage_frames, 0,
+        "driver counters must not become CallUsage frames: the poll wire carries no model id \
+         or pricing version, so the driver has no honest ledger fact to build"
+    );
+}
+
+#[test]
 fn second_turn_failure_reports_unknown() {
     // Per-turn outcome: a clean first turn must not mask a
     // second turn's transport death.
