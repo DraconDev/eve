@@ -178,6 +178,60 @@ fn login_models_logout_cycle() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A catalog fetch is not a session call: `eve models` journals
+/// nothing.
+///
+/// The ledger contract says "eve models catalog fetches are not
+/// session calls: they journal nothing", and nothing proved it. A
+/// catalog GET is a real provider request, so the tempting regression
+/// is to bill it — every one of the other `models` tests would still
+/// pass, because they only assert stdout and the cache file, and the
+/// ledger would quietly under-report a billed call forever after.
+///
+/// The fetch is made real first (ids printed, cache bytes exact), so
+/// a broken fixture cannot make this pass vacuously; then the session
+/// root must still hold zero segment files and report zero turns.
+#[test]
+fn models_catalog_fetch_leaves_the_usage_ledger_empty() {
+    let _guard = serial();
+    let dir = scratch();
+    let segments = dir.join("segments");
+    std::fs::create_dir_all(&segments).expect("mkdir");
+    let creds = dir.join("credentials.env");
+    let base = serve_models("ledger-key-abc");
+
+    let (ok, out, _) = run(
+        Command::new(eve()).args(["login", "mock", &base]),
+        Some("ledger-key-abc\n"),
+        &creds,
+    );
+    assert!(ok, "login: {out}");
+    let (ok, out, _) = run(Command::new(eve()).args(["models", "mock"]), None, &creds);
+    assert!(ok, "models: {out}");
+    // The fetch really happened before the ledger assertions.
+    assert!(out.contains("mock-a") && out.contains("mock-b"), "{out}");
+    let cached = std::fs::read_to_string(dir.join("catalog-mock.json")).expect("cache written");
+    assert_eq!(cached, "{\"ids\":[\"mock-a\",\"mock-b\"]}", "{cached}");
+
+    let journaled = std::fs::read_dir(&segments)
+        .expect("segments dir readable")
+        .count();
+    assert_eq!(
+        journaled, 0,
+        "a catalog fetch must write no session journal: {journaled} file(s)"
+    );
+    let output = Command::new(eve())
+        .arg("usage")
+        .arg(&dir)
+        .output()
+        .expect("usage runs");
+    assert!(output.status.success(), "exit 0: {output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("utf8");
+    assert!(stdout.contains("billed turns: 0"), "{stdout}");
+    assert!(stdout.contains("estimated cost: $0.000000"), "{stdout}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn login_refuses_empty_key_and_unknown_logout_fails() {
     let _guard = serial();

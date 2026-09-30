@@ -64,7 +64,12 @@ no billed calls is a valid ledger, not an error.
 ## Boundaries
 
 - `eve models` catalog fetches are not session calls: they journal
-  nothing.
+  nothing. A catalog GET is a real provider request, so the tempting
+  regression is to bill it — a fixture asserts the fetch really
+  happens (ids printed, cache bytes exact) and then requires the
+  session root to hold zero segment files and report zero billed
+  turns
+  (`models_catalog_fetch_leaves_the_usage_ledger_empty`).
 - Poll-based providers (scripted M1 queues, the subprocess
   provider-host driver) journal usage only if they yield
   `ProviderEvent::Usage`. The driver accumulates plugin-reported
