@@ -49,6 +49,17 @@ priority.
 - The command metadata markers shown by `/help` are discoverability, not
   an alternate enforcement path; existing approval policy remains
   authoritative.
+
+  Calling them discoverability is only coherent if every entry carries
+  them, and that was asserted for exactly one command while roughly
+  thirty are rendered. All of them are checked now
+  (`every_listed_command_carries_its_discoverability_markers`): every
+  listed command has a surface and trust marker, every marker block
+  closes so a description cannot swallow it, and `destructive` appears
+  on some commands and not others — which is what makes it a marker
+  rather than decoration. The listing is a single multi-line string, so
+  it is split before counting; a whole-string `contains` would pass on
+  the first command and say nothing about the rest.
 - Slash lines never submit turns and never journal text of their own.
 - `/compact` summaries cover history for context selection; they do
   not delete or replace journaled frames.

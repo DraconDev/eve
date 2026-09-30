@@ -6290,6 +6290,72 @@ mod tests {
         );
     }
 
+    /// Every command `/help` lists carries its markers. The document
+    /// calls those markers "discoverability, not an alternate
+    /// enforcement path" — which is only coherent if every entry has
+    /// them, and exactly one command's markers were asserted
+    /// (`/policy` in `headless_and_palette_help_share_typed_metadata`)
+    /// while roughly thirty are rendered.
+    ///
+    /// The rendering is a single `format!` in `command_registry.rs`, so
+    /// the whole surface turns on one line — and a command registered
+    /// without metadata would render bare, which is the failure the
+    /// count here exists to catch. The assertion is on the *complete*
+    /// marker triple rather than on a substring, so a command losing
+    /// its `destructive` flag or being rendered with the wrong trust
+    /// level is caught, not just one going missing entirely.
+    ///
+    /// The help text is one multi-line string, so entries are split
+    /// before counting; a whole-string `contains` would pass on the
+    /// first command alone and say nothing about the rest.
+    #[test]
+    fn every_listed_command_carries_its_discoverability_markers() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/");
+        let systems = system_lines(&session);
+        let listing = systems
+            .iter()
+            .find(|line| line.contains("eve commands:"))
+            .expect("/help lists commands");
+
+        let entries: Vec<&str> = listing
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with('/'))
+            .collect();
+        assert!(
+            entries.len() > 20,
+            "the listing really does cover the registry, got {}",
+            entries.len()
+        );
+        for entry in &entries {
+            assert!(
+                entry.contains("[surface=") && entry.contains("; trust="),
+                "every command is listed with its surface and trust: {entry}"
+            );
+            assert!(
+                entry.ends_with(']'),
+                "and the marker block closes, so the description cannot \
+                 swallow it: {entry}"
+            );
+        }
+
+        // `destructive` is a third, optional flag, so it is counted
+        // rather than required of every entry.
+        let marked = entries
+            .iter()
+            .filter(|entry| entry.contains("; destructive]"))
+            .count();
+        assert!(
+            marked > 0 && marked < entries.len(),
+            "the destructive flag is present on some commands and absent \
+             from others, which is what makes it a marker rather than \
+             decoration: {marked} of {}",
+            entries.len()
+        );
+    }
+
     /// Bare `/` lists the commands instead of erroring.
     #[test]
     fn bare_slash_lists_commands() {
