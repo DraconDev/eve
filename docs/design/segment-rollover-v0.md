@@ -180,6 +180,24 @@ records before the tear are still yielded, and recovery evidence is
 emitted as `RecoveredTail` without being rewritten. No lock, sidecar, or
 temp file appears in the directory afterwards.
 
+Records from another session fail loudly here rather than leaking across,
+and that has a fixture of its own
+(`replay_session_dir_withholds_a_foreign_record_before_failing_loudly`).
+The guarantee is not that the call fails — the check is deferred to the end
+of the segment, so the earlier records of that segment have already been
+yielded by the time it does. It is that the foreign record itself is never
+handed over: `foreign` is set before the visit is dispatched, and the visit
+is guarded by `!foreign`. Dispatch first and check second, and every one of
+the dozen callers would already have committed a stranger's event by the
+time the error arrived.
+
+The fixture makes that ordering the only thing under test. The foreign
+segment is *dense* rather than merely foreign — a real segment is lifted
+out of a second session's set and grafted over the host's tail, with the
+base sequence read from the writer instead of assumed — so the sequence
+check cannot fire first and mask what is being measured. Reading the set as
+either session refuses, from opposite ends.
+
 **What no fixture can show:** the flush and sync half. The kernel permits
 `fsync` on a read-only descriptor, so routing this path through the
 syncing reopen changes nothing observable and the assertion would be

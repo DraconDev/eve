@@ -1122,3 +1122,147 @@ fn replay_session_dir_never_writes_the_session_it_reads() {
         "but the reader never rewrites it"
     );
 }
+
+/// "Records from another session fail loudly instead of leaking across"
+/// had no fixture. The `ForeignSession` tests in this crate cover
+/// `Journal`, `Resync`, and `Spine`; the segment-level replay that the
+/// frontend, CLI, loop, eval, subagent, and queue all read through was
+/// untested, and it is the one whose visitor is handed decoded records
+/// from another session's bytes.
+///
+/// The subtle part is ordering. The check is deferred to the end of the
+/// segment, so the guarantee is not "the call fails" — it is that the
+/// foreign record is never handed to the visitor at all. `foreign` is
+/// set before the visit is dispatched, and the visit is guarded by
+/// `!foreign`. Visit first and check second, and every caller would
+/// already have committed a stranger's event by the time the error
+/// arrived.
+///
+/// The fixture makes the foreign segment *dense* rather than merely
+/// foreign, so the sequence check cannot fire first and mask what is
+/// being tested: a real segment three is lifted out of another
+/// session's set and dropped in as segment two.
+#[test]
+fn replay_session_dir_withholds_a_foreign_record_before_failing_loudly() {
+    /// `raw` above is fixed to this file's session; the donor set needs
+    /// envelopes belonging to the other one, at the same frame size so
+    /// the segment layout lands where the fixture expects it.
+    fn raw_for(id: &SessionId, seq: u64) -> Vec<u8> {
+        let event = EventEnvelope {
+            session: id.clone(),
+            branch: BranchId::new("b").unwrap(),
+            sequence: Sequence::new(seq).unwrap(),
+            parent: None,
+            kind: EventKind::Message,
+            call: None,
+            plugin: None,
+            schema: SchemaVersion::V0,
+            payload: vec![7; 40],
+        };
+        encode_envelope(&event).into_bytes()
+    }
+
+    let root = dir("foreign-replay");
+    let set_dir = root.join("set.segments");
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, config())
+            .unwrap();
+    for seq in 1..=3u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    // The segment to replace, and the sequence its first record must
+    // carry for the host's dense continuation to hold. Replacing the
+    // *last* segment means every earlier one is this session's, so the
+    // foreign record is reached rather than jumped over.
+    let (target_index, target_base) = writer
+        .summaries()
+        .last()
+        .and_then(|summary| {
+            summary
+                .base_sequence
+                .map(|base| (summary.index, base.get()))
+        })
+        .expect("the host set has at least one record");
+    drop(writer);
+
+    // Another session's set, written with the same frame sizes so a
+    // segment boundary lands on the same base sequence.
+    let other_session = SessionId::new("s-other").expect("a second session id");
+    let other_dir = root.join("other.segments");
+    let (mut other, _) = LockedSegmentWriter::create_or_recover(
+        &other_dir,
+        other_session.clone(),
+        WriteMode::Strict,
+        config(),
+    )
+    .unwrap();
+    for seq in 1..=target_base {
+        other
+            .append(&raw_for(&other_session, seq))
+            .expect("the donor set takes its own session's records");
+    }
+    let donor = other
+        .summaries()
+        .iter()
+        .find(|summary| summary.base_sequence.map(|base| base.get()) == Some(target_base))
+        .map(|summary| other_dir.join(format!("seg-{:06}.evej", summary.index)))
+        .expect("the donor has a segment starting exactly where the host needs one");
+    drop(other);
+
+    assert!(donor.is_file(), "the donor segment exists");
+    std::fs::copy(&donor, set_dir.join(format!("seg-{target_index:06}.evej")))
+        .expect("the foreign segment replaces the host's tail");
+    std::fs::remove_dir_all(&other_dir).expect("the donor set is gone");
+
+    // Replaying as the segment's own session must refuse.
+    let mut delivered: Vec<(SessionId, u64)> = Vec::new();
+    let err = eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            let event = record.event();
+            delivered.push((event.session.clone(), event.sequence.get()));
+        }
+        true
+    })
+    .expect_err("a foreign segment refuses");
+    assert!(
+        matches!(err, WriterError::Journal(JournalError::ForeignSession)),
+        "and it refuses as a foreign session: {err:?}"
+    );
+    assert_eq!(
+        delivered,
+        vec![(session(), 1), (session(), 2)],
+        "the foreign record is withheld, not delivered and then retracted"
+    );
+    assert!(
+        !delivered.iter().any(|(id, _)| *id == other_session),
+        "nothing from the other session reaches a caller at all"
+    );
+
+    // The other direction fails too, at the first segment this time: the
+    // set is genuinely two sessions, and neither reading is valid.
+    let mut delivered_other: Vec<u64> = Vec::new();
+    let err = eve_core::segments::replay_session_dir(&set_dir, &other_session.clone(), |item| {
+        if let ReplayItem::Record(record) = item {
+            delivered_other.push(record.event().sequence.get());
+        }
+        true
+    })
+    .expect_err("reading the set as the other session refuses");
+    assert!(
+        matches!(err, WriterError::Journal(JournalError::ForeignSession)),
+        "the refusal is symmetric: {err:?}"
+    );
+    assert!(
+        delivered_other.is_empty(),
+        "and the very first segment is already foreign, so nothing is handed over"
+    );
+
+    // Reading did not change a thing on the way to refusing.
+    assert!(
+        std::fs::metadata(set_dir.join("seg-000002.evej"))
+            .unwrap()
+            .len()
+            > 0,
+        "the foreign segment is still on disk, untouched"
+    );
+}
