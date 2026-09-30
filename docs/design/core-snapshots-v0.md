@@ -113,10 +113,26 @@ The resume state is the materialized view of the journal at `covered`,
 produced by the same deterministic scan an owner would run:
 
 - `covered`: the highest journal sequence folded in.
-- `calls`: every call id with a `CallAdmitted` intent at sequence ≤
-  `covered`, sorted by call id, with the intent's branch and the outcome:
-  the `CallSettled` discriminant when a terminal record for the call sits
-  at sequence ≤ `covered`, else `Unknown` (in-flight at the snapshot).
+- `calls`: every call id with a `CallAdmitted` intent in the reduced
+  frames, sorted by call id, with the intent's branch and the outcome.
+  An earlier revision said the outcome is the `CallSettled` discriminant
+  "when a terminal record for the call sits at sequence ≤ `covered`, else
+  `Unknown`". There is no such sequence comparison in the reducer:
+  terminals are collected from every frame it is given, and `covered` is
+  the highest sequence among them, so a terminal can never sit above
+  `covered`. The rule is **absence**, not a bound — a call with no
+  terminal in the reduced frames is `Unknown`, in flight at the snapshot.
+
+  That distinction matters because the reducer is handed frames rather
+  than a sequence number, so "at the snapshot" is decided entirely by
+  which frames it received. It is therefore measured
+  (`a_call_is_unknown_until_its_terminal_is_inside_the_reduced_prefix`): the
+  same call is `Unknown` from a prefix that stops before its settlement and
+  `Settled` once the settlement is included, and each of the three
+  discriminants is checked on a call that really has it — the lifecycle has a
+  settled call, a failed one, and an intent-only one, so a reducer that
+  flattened the outcome to a single value would pass an assertion on the
+  settled call alone.
 - `durability`: the session durability policy (strict/relaxed).
 
 Only consumers implementing the same versioned deterministic reducer are

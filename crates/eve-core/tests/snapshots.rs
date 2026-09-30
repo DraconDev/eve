@@ -4,7 +4,9 @@
 use eve_core::journal::ReplayItem;
 use eve_core::quota::{accounted_len, QuotaConfig, QuotaLedger};
 use eve_core::segments::{AdmissionConfig, CallOutcome, LockedSegmentWriter, SegmentConfig};
-use eve_core::snapshots::{reduce_resume_state, PublishOutcome, SnapshotConfig, SnapshotStore};
+use eve_core::snapshots::{
+    reduce_resume_state, CoreResumeState, PublishOutcome, SnapshotConfig, SnapshotStore,
+};
 use eve_core::writer::{WriteMode, WriterError};
 use eve_core::{
     BranchId, CallId, EventEnvelope, EventKind, PluginId, SchemaVersion, Sequence, SessionId,
@@ -1193,4 +1195,112 @@ fn a_snapshot_with_trailing_bytes_is_refused() {
         "the untouched snapshot loads again, so the rule is the tail and \\
          nothing else"
     );
+}
+
+/// "`calls`: ... the `CallSettled` discriminant when a terminal record
+/// for the call sits at sequence ≤ `covered`, else `Unknown` (in-flight
+/// at the snapshot)" describes a **sequence comparison**, and there is
+/// no such comparison in the reducer. Terminals are collected from every
+/// frame in the input and `covered` is the highest sequence among them,
+/// so a terminal can never sit above `covered` and the "else" arm is
+/// reached only by *absence*. The wording implies a bound the code does
+/// not enforce, which is the kind of claim that reads as covered when it
+/// is not.
+///
+/// What is real, and worth pinning, is the point-in-time property behind
+/// it: a snapshot reduced over a prefix must not know about a
+/// settlement that had not been journaled yet. The reducer is handed
+/// frames, not a sequence number, so "at the snapshot" is decided purely
+/// by which frames it was given — and that is observable, because the
+/// same call is `Unknown` from a prefix and `Settled` from the full set.
+///
+/// The two arms are what make it bite. A reducer that defaulted to
+/// `Settled` would report a call as finished at a point where it was
+/// still running, and a host would skip work that never happened. One
+/// that ignored terminals entirely would report a finished call as
+/// in-flight, and a host would re-run it. Both are the plausible
+/// single-line mistakes, and the fixture is built so each breaks exactly
+/// one of them.
+#[test]
+fn a_call_is_unknown_until_its_terminal_is_inside_the_reduced_prefix() {
+    let dir = root("point-in-time");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let all: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    // c-1 is admitted at 1, its output at 2, and it settles at 3.
+    let prefix = reduce_resume_state(all[..2].to_vec(), false).expect("the prefix reduces");
+    let full = reduce_resume_state(all, false).expect("the full set reduces");
+
+    assert_eq!(
+        prefix.covered.get(),
+        2,
+        "the prefix covers everything up to the call's output, not its settlement"
+    );
+    assert_eq!(
+        prefix.calls.len(),
+        1,
+        "and it knows about the one admitted call"
+    );
+    assert_eq!(prefix.calls[0].id, call("c-1"));
+    assert_eq!(
+        prefix.calls[0].outcome,
+        CallOutcome::Unknown,
+        "a call whose terminal is not in the reduced prefix is in flight, \\
+         not settled: the reducer is given frames, so anything it was not \\
+         handed it cannot know"
+    );
+
+    assert_eq!(
+        full.covered.get(),
+        7,
+        "the full set covers past the settlement"
+    );
+    let settled = full
+        .calls
+        .iter()
+        .find(|entry| entry.id == call("c-1"))
+        .expect("c-1 is present");
+    assert_eq!(
+        settled.outcome,
+        CallOutcome::Settled,
+        "and with its terminal in the prefix the same call reports settled"
+    );
+
+    // The discriminant is carried through, not flattened to one value. The
+    // lifecycle has a settled call, a failed one, and an intent-only one,
+    // so a reducer that reported `Settled` for everything would satisfy the
+    // c-1 assertion above by coincidence. `Failed` is what separates them.
+    let outcome_of = |state: &CoreResumeState, id: &str| {
+        state
+            .calls
+            .iter()
+            .find(|entry| entry.id == call(id))
+            .map(|entry| entry.outcome.clone())
+    };
+    assert_eq!(
+        outcome_of(&full, "c-2"),
+        Some(CallOutcome::Failed),
+        "a failed call keeps its own discriminant rather than being \
+         reported as settled or in flight"
+    );
+    assert_eq!(
+        outcome_of(&full, "c-3"),
+        Some(CallOutcome::Unknown),
+        "and a call that was only ever admitted is in flight at the snapshot"
+    );
+    assert_eq!(
+        outcome_of(&full, "c-1"),
+        Some(CallOutcome::Settled),
+        "while a call that settled inside the prefix is settled"
+    );
+
+    // The intent's branch is captured from the admission, not from
+    // whatever branch a later record happens to carry, and the calls are
+    // ordered by id rather than by arrival — both are part of the same
+    // "materialized view" claim and both are decided here rather than at
+    // publication.
+    assert_eq!(settled.branch, branch(), "the intent's branch is carried");
+    let ids: Vec<CallId> = full.calls.iter().map(|entry| entry.id.clone()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "calls are ordered by id, not by arrival");
 }
