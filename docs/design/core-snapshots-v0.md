@@ -132,8 +132,17 @@ caller replays the journal:
 
 1. File missing, unreadable, or larger than cap + header bound → None
    (oversize snapshots are skipped, never truncated into validity).
-2. Bad magic, `format != FORMAT_VERSION`, `reducer != REDUCER_VERSION`
-   → None (incompatible snapshots are ignored, never migrated).
+2. Bad magic, `format != SNAPSHOT_FORMAT_VERSION`,
+   `reducer != SNAPSHOT_REDUCER_VERSION` → None (incompatible snapshots are
+   ignored, never migrated). Both comparisons are exact equality, and the
+   direction that matters is the *newer* value: a snapshot written by a newer
+   build carries a layout this one does not know, so reading it is how a
+   resume state gets decoded under the wrong encoding. It is therefore
+   measured, on both words and in both directions
+   (`a_snapshot_from_another_version_falls_back_rather_than_being_read`) —
+   a bumped version is a file from the future, not a corrupt one, and the
+   existing fixture only scrambled the reducer byte into an obviously-wrong
+   value, which no accept-future loosening would have let through.
 3. Session or branch mismatch → None (a snapshot never crosses sessions).
 4. Payload length past the cap, trailing bytes, `covered` mismatch, or
    checksum failure → None (corrupted snapshots are discarded as caches;

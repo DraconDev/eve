@@ -1022,3 +1022,96 @@ fn a_sweep_credits_back_exactly_the_bytes_it_reclaimed() {
          bookkeeping fiction"
     );
 }
+
+/// "Bad magic, format != FORMAT_VERSION, reducer != REDUCER_VERSION ->
+/// None (never migrated)" is cited, but the citation only flips the
+/// *reducer* byte. The `format` field is a separate version word at a
+/// different offset and no test touches it, and neither word is checked
+/// against a *newer* value.
+///
+/// That direction is the one that matters. Both checks are exact
+/// equality, which is what makes "never migrated" true: a snapshot
+/// written by a newer Eve carries a layout this build does not know, and
+/// reading it anyway is how a resume state gets interpreted under the
+/// wrong encoding. The tempting loosening — `>` instead of `!=`, or
+/// "accept anything at or above the version I know" — would let exactly
+/// that file through, and it is invisible to every fixture that only
+/// scrambles a byte into an obviously-wrong value. A bumped version is
+/// not corruption; it is a file from the future, and the whole point of
+/// the rule is that it falls back to replay.
+///
+/// The file is left exactly as found in every case, so a refused version
+/// is a cache miss rather than damage.
+#[test]
+fn a_snapshot_from_another_version_falls_back_rather_than_being_read() {
+    let dir = root("versions");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(
+            &reduce_resume_state(refs, false).expect("reduces"),
+            &session(),
+            &branch(),
+            snap_config(),
+            &mut ledger,
+        )
+        .expect("the first publication succeeds");
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let good = std::fs::read(&path).expect("the published snapshot");
+
+    // magic(8) | format(4) | reducer(4) | ... — the two version words
+    // are the first two u32s after the magic.
+    const FORMAT: std::ops::Range<usize> = 8..12;
+    const REDUCER: std::ops::Range<usize> = 12..16;
+    let loads = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|l| l.is_some())
+    };
+    assert!(
+        loads().unwrap(),
+        "the published snapshot loads to begin with"
+    );
+
+    for (word, range) in [("format", FORMAT), ("reducer", REDUCER)] {
+        for (direction, value) in [("newer", 2u32), ("far newer", 0x00ff_ffff), ("older", 0u32)] {
+            let mut bytes = good.clone();
+            bytes[range.clone()].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(&path, &bytes).expect("the variant is written");
+            assert_eq!(
+                loads().unwrap(),
+                false,
+                "a {direction} {word} version is refused rather than read \\
+                 optimistically; it is a file from another build, not a \
+                 corrupt one"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "and the refused file is left exactly as found"
+            );
+        }
+    }
+
+    // The two words are checked independently: repairing one does not
+    // make a file loadable while the other still disagrees.
+    let mut bytes = good.clone();
+    bytes[FORMAT.clone()].copy_from_slice(&2u32.to_le_bytes());
+    bytes[REDUCER.clone()].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&path, &bytes).expect("a newer format with a current reducer");
+    assert_eq!(
+        loads().unwrap(),
+        false,
+        "a current reducer does not excuse a newer format"
+    );
+
+    // And the real one still loads, so none of this is the store being
+    // broken: the refusals are about the version words alone.
+    std::fs::write(&path, &good).expect("restored");
+    assert!(
+        loads().unwrap(),
+        "the untouched snapshot loads again, so the refusals above are \
+         about the version words and nothing else"
+    );
+}
