@@ -198,6 +198,21 @@ base sequence read from the writer instead of assumed — so the sequence
 check cannot fire first and mask what is being measured. Reading the set as
 either session refuses, from opposite ends.
 
+"An empty (not yet written) directory replays as empty history" names one
+case, and it is the one that works. The neighbouring case is not named and
+does not behave the same way: a directory that was never created is not
+empty, and the segment listing reads it before anything else, so the read
+fails. `SessionInfo` in `eve-frontend` maps a journal I/O error to
+`HostError::StorageUnavailable`, so asking for the high-water of a session
+that has not been written yet reports the storage as unavailable rather than
+the session as empty — and six other callers read sessions the same way.
+Both are pinned rather than left to whichever happens to be true today
+(`an_empty_segment_directory_replays_as_empty_history_and_a_missing_one_errors`):
+an existing directory with no segments, or with only a non-segment file, is
+empty history and never calls the visitor, while a directory that was never
+created is a visible I/O error. Callers rely on that split today, so
+changing it is a deliberate act with a test that says so.
+
 **What no fixture can show:** the flush and sync half. The kernel permits
 `fsync` on a read-only descriptor, so routing this path through the
 syncing reopen changes nothing observable and the assertion would be

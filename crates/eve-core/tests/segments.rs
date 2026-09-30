@@ -1266,3 +1266,65 @@ fn replay_session_dir_withholds_a_foreign_record_before_failing_loudly() {
         "the foreign segment is still on disk, untouched"
     );
 }
+
+/// "An empty (not yet written) directory replays as empty history" names
+/// one case, and it is the one that works. The neighbouring case is not
+/// named and does not behave the same way: a directory that was never
+/// created is not empty, and `list_segments` reads it before anything
+/// else, so the read fails.
+///
+/// That distinction is not academic. `SessionInfo` in `eve-frontend`
+/// maps a journal I/O error to `HostError::StorageUnavailable`, so
+/// asking a frontend for the high-water of a session that has not been
+/// written yet reports the storage as unavailable rather than the
+/// session as empty — and six other callers read sessions the same way.
+///
+/// So the two cases are pinned separately rather than left to whichever
+/// happens to be true today. The empty case is the documented promise
+/// and is asserted as one; the missing case is asserted as the visible
+/// error it is, because that is what every caller currently handles.
+/// Changing either is then a deliberate act with a test that says so.
+#[test]
+fn an_empty_segment_directory_replays_as_empty_history_and_a_missing_one_errors() {
+    // The documented case: the directory exists and holds no segments.
+    let empty_root = dir("empty-replay");
+    let empty_dir = empty_root.join("set.segments");
+    std::fs::create_dir_all(&empty_dir).expect("an existing, empty set directory");
+    let mut visits = 0usize;
+    let result = eve_core::segments::replay_session_dir(&empty_dir, &session(), |_item| {
+        visits += 1;
+        true
+    });
+    assert!(
+        result.is_ok(),
+        "an empty set replays as empty history, not an error: {result:?}"
+    );
+    assert_eq!(visits, 0, "and the visitor is never called");
+
+    // A directory that exists but has no session in it: a stray file is
+    // still not a segment, so this is the same empty history. That
+    // distinguishes "no history" from "no directory" without inventing
+    // a third case.
+    let stray_root = dir("stray-replay");
+    let stray_dir = stray_root.join("set.segments");
+    std::fs::create_dir_all(&stray_dir).expect("set directory");
+    std::fs::write(stray_dir.join("notes.txt"), b"not a segment").unwrap();
+    let mut visits = 0usize;
+    eve_core::segments::replay_session_dir(&stray_dir, &session(), |_item| {
+        visits += 1;
+        true
+    })
+    .expect("a set directory holding no segments is still empty history");
+    assert_eq!(visits, 0, "and still visits nothing");
+
+    // The unnamed case: never created at all.
+    let missing_dir = dir("missing-replay").join("set.segments");
+    assert!(!missing_dir.exists(), "the directory was never made");
+    let err = eve_core::segments::replay_session_dir(&missing_dir, &session(), |_item| true)
+        .expect_err("a missing set directory is a visible error");
+    assert!(
+        matches!(err, WriterError::Io(_)),
+        "and it is an I/O error, which every caller maps to storage-unavailable \
+         or equivalent rather than to empty history: {err:?}"
+    );
+}
