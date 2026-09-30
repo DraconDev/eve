@@ -41,7 +41,23 @@ mis-charge shows: every total stays plausible while a caller reading
 `usage().snapshots` to decide whether a publication fits reads the wrong
 number (`the_session_root_scan_charges_each_file_class_to_its_own_category`).
 
-Opening a session scans the whole root and classifies every file. Crash
+Opening a session scans the whole root and classifies every file. The scan
+**recurses** into subdirectories, and both of its edges are refusals rather
+than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
+
+- A **symlink anywhere in the root refuses the open** as a foreign file. A
+  symlink is a name whose bytes live somewhere the scan cannot see, so
+  classifying it would charge the session for content it does not own — and
+  a symlink named like a segment is the worst case, because the classifier
+  would charge it to `segments` as though it were real.
+- The walk **refuses past a fixed depth**, so a runaway directory tree is a
+  denial of service rather than a larger bill: the session cannot be opened
+  at all until the tree is tidied. The depth is private, so the fixture finds
+  the boundary by searching rather than copying the constant.
+
+A nested file is charged to its own class, which is the other half: the walk
+recursing is what makes the category list above a statement about the whole
+root rather than just its top level. Crash
 leftovers (`*.tmp`, orphan sidecars, empty trailing segments) are counted,
 never ignored: restart accounting equals pre-crash accounting plus any
 torn-tail truncation delta

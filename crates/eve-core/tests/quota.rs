@@ -519,3 +519,114 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
          counted or dropped"
     );
 }
+
+/// "Opening a session scans the whole root and classifies every file"
+/// reads like a flat scan over the listed categories, and neither of the
+/// two things the scan actually does to a tree is in the document: it
+/// recurses into subdirectories, it stops at a fixed depth, and it
+/// refuses the whole open on a symlink it finds anywhere.
+///
+/// The symlink refusal is the load-bearing one. A symlink in a session
+/// root is a file whose bytes live somewhere the scan cannot see, so
+/// classifying it would charge the session for content it does not own
+/// — and a symlink named like a segment would be the worst case, because
+/// the classifier would charge it to `segments` as though it were real.
+/// Refusing the open is the fail-closed answer, and it is a property of
+/// the *scan*, not of any single category, so the per-category fixtures
+/// could not have covered it.
+///
+/// The depth cap is the availability cliff beside it. A root nested
+/// deeper than the cap fails to open at all, which means a runaway
+/// directory tree is a denial of service rather than a larger bill. Both
+/// boundaries are asserted here: the last depth that scans, and the first
+/// that refuses.
+#[test]
+fn the_session_root_scan_refuses_what_it_cannot_account_for() {
+    let dir = root("walk");
+    std::fs::write(dir.join("seg-000001.evej"), &[1u8; 64]).expect("a segment");
+    let scan = || {
+        QuotaLedger::scan(
+            QuotaConfig {
+                budget_bytes: u64::MAX,
+            },
+            &dir,
+        )
+        .map(|ledger| ledger.usage())
+        .map_err(|error| format!("{error:?}"))
+    };
+    assert!(scan().is_ok(), "a flat root scans");
+
+    // A symlink is refused wherever it appears, and the name is chosen to
+    // be one the classifier would otherwise charge. A symlink that
+    // followed through would make this root look like it owned a segment.
+    // The target lives outside the root: a link pointing at a file inside
+    // it would leave an unrecognised name behind, and the refusal would no
+    // longer be attributable to the symlink.
+    let outside = std::env::temp_dir().join(format!("eve11-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&outside).expect("outside directory");
+    let target = outside.join("elsewhere.bin");
+    std::fs::write(&target, &[2u8; 64]).expect("the link target");
+    std::os::unix::fs::symlink(&target, dir.join("seg-000002.evej")).expect("symlink created");
+    let err = scan().expect_err("a symlink in the session root refuses the open");
+    assert!(
+        err.contains("foreign file in session root"),
+        "and it is refused as a foreign file, not silently charged: {err}"
+    );
+    std::fs::remove_file(dir.join("seg-000002.evej")).expect("symlink removed");
+    assert!(scan().is_ok(), "and removing it restores the scan");
+
+    // The depth cap. The walk refuses *past* the cap, so the deepest
+    // scannable directory is the cap itself.
+    let nest = |levels: usize| {
+        let nested = dir.join("deep");
+        let _ = std::fs::remove_dir_all(&nested);
+        let mut path = nested.clone();
+        for level in 0..levels {
+            path = path.join(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&path).expect("nested directories");
+        // A recognised class name: an unrecognised one would make every
+        // depth fail for the wrong reason and the search would never
+        // find a depth that scans.
+        std::fs::write(path.join("snap-000001.snap"), &[3u8; 32]).expect("a nested file");
+        nested
+    };
+
+    // The cap is private, so the boundary is found rather than assumed:
+    // walk up from a depth that is known to be too deep until the scan
+    // starts succeeding. A hardcoded number here would be a constant
+    // copied out of the source, which is exactly what this loop avoids.
+    let mut deepest = 64usize;
+    loop {
+        nest(deepest);
+        if scan().is_ok() {
+            break;
+        }
+        assert!(
+            deepest > 1,
+            "the walk refuses every depth down to 1, which is not a cap"
+        );
+        deepest -= 1;
+    }
+
+    // One level short of the cap scans, including a file inside it.
+    nest(deepest - 1);
+    let usage = scan().expect("a tree within the cap scans");
+    assert_eq!(
+        usage.snapshots,
+        accounted_len(32),
+        "and the nested file is charged to its own class, so the walk \
+         really recurses rather than skipping subdirectories"
+    );
+
+    // Past the cap, the open fails. The charge is not merely clamped:
+    // a session whose tree is too deep cannot be opened at all.
+    nest(deepest + 1);
+    let err = scan().expect_err("a tree past the cap refuses the open");
+    assert!(
+        err.contains("session root too deep"),
+        "and it refuses for the documented reason: {err}"
+    );
+    let _ = std::fs::remove_dir_all(dir.join("deep"));
+    let _ = std::fs::remove_dir_all(&outside);
+}
