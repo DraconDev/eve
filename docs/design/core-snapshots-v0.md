@@ -133,7 +133,26 @@ produced by the same deterministic scan an owner would run:
   settled call, a failed one, and an intent-only one, so a reducer that
   flattened the outcome to a single value would pass an assertion on the
   settled call alone.
-- `durability`: the session durability policy (strict/relaxed).
+- `durability`: a **caller-declared** policy (strict/relaxed), one byte.
+  This is the one field not folded out of the frames: `reduce_resume_state`
+  takes it as a parameter, and nothing derives it from the session it is
+  reducing. In-tree, `strict` is the only value ever produced — the reducer
+  is called only from tests, all of which pass `false`, and the sole
+  production caller (`eve-soak::scenario`) hand-builds its state with
+  `relaxed: false`. A session running relaxed and publishing through a
+  caller that passed `false` would produce a snapshot claiming `strict`, so
+  this field carries a caller's claim rather than a measured fact.
+
+  Both values round-trip through the file
+  (`the_durability_byte_round_trips_both_policies`), including the case that
+  matters most: a relaxed state republished over a strict one at the same
+  `covered` still reads back as relaxed rather than reverting to a default.
+  Losing the byte would make every snapshot in a relaxed session claim to be
+  strict — the opposite error, and the one a host would trust. The
+  decoder's tolerance of any non-zero byte rather than only `1` is **not**
+  asserted: the byte sits inside the payload, so damaging it trips the
+  checksum first, and reaching that branch needs a hand-recomputed
+  checksum.
 
 Only consumers implementing the same versioned deterministic reducer are
 promised equivalent reconstructed state. External effects,

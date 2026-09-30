@@ -1304,3 +1304,81 @@ fn a_call_is_unknown_until_its_terminal_is_inside_the_reduced_prefix() {
     sorted.sort();
     assert_eq!(ids, sorted, "calls are ordered by id, not by arrival");
 }
+
+/// "`durability`: the session durability policy (strict/relaxed)" is the
+/// one field in the payload that does not come from the journal. Every
+/// other value is folded out of frames; this one is a parameter the
+/// caller supplies, and nothing in the tree ever supplies the other
+/// value: the reducer is called only from tests, every one of which
+/// passes `false`, and the sole production caller
+/// (`eve-soak::scenario`) hand-builds its state with `relaxed: false`.
+///
+/// So the honest statement of the claim is that the field round-trips a
+/// caller-declared policy, and that `strict` is the only value in-tree
+/// today. Saying it is "the session durability policy" reads as though
+/// something derived it, and nothing does — a session running relaxed and
+/// publishing through a caller that passed `false` would produce a
+/// snapshot claiming `strict`.
+///
+/// The round-trip is pinned for both values, since the encoder writes one
+/// byte and losing it would mean every snapshot in a relaxed session
+/// claims to be strict — the opposite error, and the one a host would
+/// trust.
+///
+/// **What this does not pin:** the decoder's tolerance of any non-zero
+/// byte as relaxed, rather than only `1`. That rule is unreachable from
+/// outside: the byte is inside the payload, so damaging it trips the
+/// checksum first, and reaching the decoder's branch needs the checksum
+/// recomputed over an edited payload. Asserting it would either restate
+/// the source or depend on hand-computed offsets, so it is left alone.
+#[test]
+fn the_durability_byte_round_trips_both_policies() {
+    let dir = root("durability");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let reduced = reduce_resume_state(refs.clone(), false).expect("reduces");
+    let (store, mut ledger) = open_store(&dir);
+
+    // The flag is a parameter, not a reading of the journal: the same
+    // frames reduce to either policy depending only on the argument.
+    let loaded_relaxed = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|loaded| loaded.map(|state| state.relaxed))
+            .unwrap_or(None)
+    };
+    let strict = reduced.clone();
+    assert!(!strict.relaxed, "the fixture reduces to a strict state");
+    let relaxed = reduce_resume_state(refs.clone(), true).expect("reduces");
+    assert!(relaxed.relaxed, "and the same frames to a relaxed one");
+
+    for state in [&strict, &relaxed] {
+        store
+            .publish(state, &session(), &branch(), snap_config(), &mut ledger)
+            .expect("the publication succeeds");
+        let loaded = store
+            .load(&session(), &branch(), snap_config())
+            .expect("the load succeeds")
+            .expect("a state comes back");
+        assert_eq!(
+            loaded.relaxed, state.relaxed,
+            "the durability policy round-trips through the file unchanged"
+        );
+        assert_eq!(
+            loaded.covered, state.covered,
+            "and nothing else about the state moved with it"
+        );
+    }
+
+    // Both publishes wrote the same `covered`, so the relaxed state is
+    // the one left on disk — and it still reads back as relaxed rather
+    // than reverting to the default. That is the case a lost or
+    // hard-coded byte would break.
+    assert_eq!(
+        loaded_relaxed(),
+        Some(true),
+        "the relaxed state republished over the strict one is still relaxed \
+         on read, so the byte survived the overwrite rather than being \
+         left at a default"
+    );
+}
