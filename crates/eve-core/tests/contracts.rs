@@ -1,3 +1,4 @@
+use eve_core::envelope::DecodeError;
 use eve_core::{
     decode_envelope, encode_envelope, BranchId, CoreError, ErrorCategory, EventEnvelope, EventKind,
     SchemaVersion, Sequence, SessionId,
@@ -117,4 +118,91 @@ fn error_validation_is_private_and_machine_readable() {
     assert_eq!(e.category(), ErrorCategory::StorageFailure);
     assert_eq!(e.code(), "io_failure");
     assert_eq!(e.detail(), "disk full");
+}
+
+/// The compatibility matrix names a reader/record grid for the core
+/// journal schema, and the `accepts` predicate is unit-tested against
+/// it. The predicate is not the whole claim, though: a real record has
+/// to survive `parse_schema`, canonical-form checking, and the decode
+/// path before `accepts` is ever consulted — and every envelope fixture
+/// in the suite encodes `SchemaVersion::V0`, so the V1 and `1.x` rows
+/// had never been through the real decoder. A parser that dropped the
+/// minor, or one that accepted a non-canonical version string, would
+/// leave the unit matrix green and the wire behaviour wrong.
+///
+/// The grid below is the document's, driven end to end through
+/// `encode_envelope` and `decode_envelope`. The two rows that matter
+/// most are asymmetric and easy to generalise away: a V1 reader accepts
+/// the previous V0 record, and a V0 record does **not** accept V1. A
+/// "be liberal" rewrite — comparing majors with `>=` instead of
+/// equality plus one exception — would admit the second and silently
+/// claim compatibility that does not exist.
+#[test]
+fn the_core_schema_matrix_holds_through_the_real_decoder() {
+    let at = |major: u16, minor: u16| {
+        let mut envelope = event();
+        envelope.schema = SchemaVersion { major, minor };
+        let raw = encode_envelope(&envelope).into_bytes();
+        let decoded = decode_envelope(&raw);
+        (raw, decoded)
+    };
+
+    // Accepted, for the reader that actually exists. The shipped decoder
+    // is a V1 reader and nothing else, so these are the only rows of the
+    // matrix the wire can express: its own version, and the
+    // previous-version exception it makes for V0. The `1.y` reader rows
+    // belong to the `accepts` predicate, which is already unit-tested
+    // against the grid; asserting them here would test a reader that
+    // does not ship.
+    for record in [SchemaVersion::V0, SchemaVersion::V1] {
+        let (raw, decoded) = at(record.major, record.minor);
+        let decoded = decoded.unwrap_or_else(|error| {
+            panic!("the v1 reader must accept a {record} record: {error:?} (raw {raw:?})")
+        });
+        assert_eq!(
+            decoded.schema, record,
+            "and the accepted record keeps the version it was written with"
+        );
+    }
+
+    // Refused, by name: these are the rows where a liberal rewrite
+    // would do damage.
+    for record in [
+        SchemaVersion { major: 2, minor: 0 },
+        SchemaVersion { major: 1, minor: 1 },
+        SchemaVersion { major: 1, minor: 3 },
+        SchemaVersion { major: 0, minor: 2 },
+    ] {
+        let (_, decoded) = at(record.major, record.minor);
+        assert!(
+            matches!(decoded, Err(DecodeError::IncompatibleSchema(ref seen)) if *seen == record),
+            "a {record} record is refused by name, not partially decoded: {decoded:?}"
+        );
+    }
+
+    // The asymmetry the shipped wire *can* express is that V0 is a
+    // one-way door: the v1 reader takes a V0 record, and a V0 record is
+    // what every existing fixture on disk contains. The opposite
+    // direction — a V0 reader refusing V1 — has no shipped reader to
+    // exercise, so it stays with the predicate's unit matrix rather than
+    // being asserted against a reader that does not exist.
+
+    // The version string is parsed and canonicalised before any of the
+    // above: a non-canonical spelling must not slip through as a
+    // different version.
+    for spelling in ["1", "1.0.0", "01.0", "1.00", "v1.0", " 1.0"] {
+        let raw = encode_envelope(&event()).into_bytes().to_vec();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let patched = text.replace("\"0.1\"", &format!("\"{spelling}\""));
+        assert_ne!(
+            patched, text,
+            "the fixture really carries a schema field to patch"
+        );
+        let outcome = decode_envelope(patched.as_bytes());
+        assert!(
+            outcome.is_err(),
+            "a non-canonical schema spelling {spelling:?} is refused outright, \\
+             not normalised into a version that happens to be acceptable"
+        );
+    }
 }

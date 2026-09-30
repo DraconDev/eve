@@ -64,7 +64,21 @@ Each surface carries a version-parameterized fixture matrix, not a
 handful of one-off tests:
 
 - core: `(reader ∈ {V0, V1, 1.2-style}) × (record ∈ {V0, V1, other})`
-  → accept/refuse per the table.
+  → accept/refuse per the table. The `accepts` predicate is unit-tested
+  against the full grid, but the wire is only ever a **V1 reader**, so
+  the rows the shipped decoder can express are measured end to end through
+  `encode_envelope`/`decode_envelope` — its own version, the
+  previous-version V0 record, and refusals of a future major, a newer
+  minor, and a 0.2 record
+  (`the_core_schema_matrix_holds_through_the_real_decoder`). That
+  distinction matters because the predicate is not the whole claim: a
+  record has to survive `parse_schema` and canonical-form checking
+  before `accepts` is consulted at all, and a parser that dropped the
+  minor or accepted a non-canonical spelling such as `01.0` would leave
+  the unit matrix green and the wire wrong. Both are refused outright
+  rather than normalised into a version that happens to be acceptable.
+  The `1.y`-reader and V0-reader rows have no shipped reader to run
+  against and stay with the predicate's matrix.
 - plugin framing: handshake `protocol ∈ {"0.1.0", "1.0.0", "9.9.9"}`
   → accept/accept/refuse; unknown method → `unknown_method` error.
 - install manifest: `manifest_version ∈ {absent, 1, 2}` →
