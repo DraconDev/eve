@@ -45,6 +45,21 @@ business touching is left alone. Crash orphans (a
 `.tmp`, or two `.snap` files) stay charged until the next publication or
 owner cleanup — temporary space stays charged, never silently freed.
 
+The uncharging side of that is measured separately, because it is the side
+that can leak. A publication reserves the new snapshot's cost and then
+settles with whatever the sweep actually reclaimed, and that arithmetic has
+one correct answer: after a superseding publication the ledger's snapshot
+usage must equal the accounted cost of the single file left on disk
+(`a_sweep_credits_back_exactly_the_bytes_it_reclaimed`). Report too little and
+the session is charged for bytes it no longer holds, so budget drains with
+nothing being written; report too much and the budget stops being a bound.
+
+The sibling clause — that a sweep whose unlink *fails* leaves its bytes
+charged — is **not** asserted, having been tried. A read-only directory blocks
+the publication's own write as well, so the call fails before the sweep runs,
+and a real file that cannot be unlinked needs an immutable attribute this
+process cannot set.
+
 ## Encoding (hand-rolled, no new dependencies)
 
 All integers little-endian. Lengths are `u16` except where noted; ids are

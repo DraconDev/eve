@@ -953,3 +953,72 @@ fn publication_sweeps_every_snapshot_name_and_only_the_newest_survives() {
         "and the retained snapshot is the one the second publication wrote"
     );
 }
+
+/// "Crash orphans stay charged until the next publication or owner
+/// cleanup — temporary space stays charged, never silently freed" is
+/// half a claim as written. The charging half has a fixture; the
+/// *un*charging half does not, and it is the half that can leak.
+///
+/// A publication reserves the new snapshot's cost, then settles with
+/// whatever the sweep actually reclaimed. That arithmetic has one
+/// correct answer: after a superseding publication the ledger's snapshot
+/// usage must equal the accounted cost of the single file left on disk.
+/// Report too little and the session is charged for bytes it no longer
+/// holds, so budget drains without anything being written. Report too
+/// much and the budget stops being a bound at all. Neither shows up in
+/// a test that only checks the sweep deleted the right files.
+///
+/// **What this does not pin:** the sibling clause, that a sweep whose
+/// unlink *fails* leaves its bytes charged. It was tried and dropped. A
+/// read-only directory blocks the publication's own write as well, so
+/// the call fails before the sweep; and a real file that cannot be
+/// unlinked needs an immutable attribute, which this process cannot set.
+/// A directory wearing a snapshot name does block `remove_file`, but it
+/// was never charged in the first place, so it cannot demonstrate that
+/// charged bytes stayed charged. Asserting it would be a test that
+/// passes either way.
+#[test]
+fn a_sweep_credits_back_exactly_the_bytes_it_reclaimed() {
+    let dir = root("reclaim");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let (store, mut ledger) = open_store(&dir);
+    let snaps = dir.join("core.snapshots");
+
+    let early = reduce_resume_state(refs[..3].to_vec(), false).expect("a prefix reduces");
+    let late = reduce_resume_state(refs.clone(), false).expect("the full set reduces");
+    let charged = |ledger: &QuotaLedger| ledger.usage().snapshots;
+    let on_disk =
+        |name: &str| accounted_len(std::fs::metadata(snaps.join(name)).expect("present").len());
+
+    store
+        .publish(&early, &session(), &branch(), snap_config(), &mut ledger)
+        .expect("the first publication succeeds");
+    let first_name = format!("snap-{:06}.snap", early.covered.get());
+    assert_eq!(
+        charged(&ledger),
+        on_disk(&first_name),
+        "one snapshot on disk, one snapshot charged"
+    );
+
+    // The superseding publication reclaims the old file's cost exactly.
+    store
+        .publish(&late, &session(), &branch(), snap_config(), &mut ledger)
+        .expect("the second publication succeeds");
+    let second_name = format!("snap-{:06}.snap", late.covered.get());
+    assert_eq!(
+        charged(&ledger),
+        on_disk(&second_name),
+        "after a sweep the session is charged for the one surviving file, \
+         not for both and not for neither"
+    );
+    assert_ne!(
+        first_name, second_name,
+        "the fixture needs two publications at different covered sequences"
+    );
+    assert!(
+        !snaps.join(&first_name).exists(),
+        "and the superseded file really is gone, so the credit is not a \
+         bookkeeping fiction"
+    );
+}
