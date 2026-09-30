@@ -9945,6 +9945,93 @@ mod tests {
         );
     }
 
+    /// Round N+1 plans queue behind the same Ask seam as round 0.
+    ///
+    /// The approvals contract says "follow-up rounds never bypass
+    /// approval: plans assembled by round N+1 queue behind the same
+    /// Ask seam". Every other follow-up test puts its only plan in
+    /// round 0, so they all run through the same `submit` path — none
+    /// of them can tell whether the *chain* re-arms the seam at all.
+    /// The tempting regression is to treat a follow-up round's plan as
+    /// already settled because the line opened under Ask: a second
+    /// side effect would then run with no prompt, and one answer would
+    /// silently cover two calls.
+    ///
+    /// The second round therefore asks for a *different* tool. Granting
+    /// `tool/shell` records a session approval for that tool only, so
+    /// `tool/edit` is still unapproved and the chain must stop and ask
+    /// again. (A repeat of an already session-approved tool does not
+    /// re-prompt — that is the documented session-grant rule, not a
+    /// bypass — so asserting on it here would be asserting a
+    /// behaviour the code deliberately does not have.)
+    #[test]
+    fn a_followup_round_plan_asks_again_behind_the_seam() {
+        let dir = scratch();
+        let project = scratch();
+        let file = project.join("edit-me.txt");
+        std::fs::write(&file, "before").expect("fixture file");
+        let (base_url, bodies, server) = script_server(vec![
+            // Round 0: a `tool/shell` plan, which asks.
+            sse_tool_turn(
+                "first",
+                "call_1",
+                SHELL_TOOL,
+                "{\"command\":\"printf one\"}",
+            ),
+            // Round 1: a different tool, from inside the chain.
+            sse_tool_turn(
+                "second",
+                "call_2",
+                EDIT_TOOL,
+                &format!(
+                    "{{\"path\":{},\"old\":\"before\",\"new\":\"after\"}}",
+                    eve_provider::esc(&file.to_string_lossy())
+                ),
+            ),
+            sse_text_turn("both done"),
+        ]);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        session.project_dir = project.clone();
+        session.refresh_project_docs();
+        session.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut session, "run it");
+        assert!(
+            session.view.permission().is_some(),
+            "round 0 asks under the Ask default"
+        );
+        assert!(session.followup.is_some(), "the chain is open");
+        let mut noop = |_: &ChatView| {};
+        // Granting round 0 resumes the chain, which streams round 1.
+        session.handle_key(key('y'), &mut noop);
+        // Round 1's `tool/edit` was never session-approved, so the chain
+        // must stop and ask again rather than dispatch it silently.
+        assert!(
+            session.view.permission().is_some(),
+            "a plan assembled by round N+1 must queue behind the Ask seam too"
+        );
+        assert!(
+            session.followup.is_some(),
+            "the second approval pauses the chain in place"
+        );
+        // Answer it, and the chain finishes on a plain text turn.
+        session.handle_key(key('y'), &mut noop);
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(
+            bodies.len(),
+            3,
+            "three rounds: the line plus two follow-ups"
+        );
+        // Round 2 carries round 1's result, correlated to its own call:
+        // the second round really did assemble history.
+        assert!(
+            bodies[2].contains("\"tool_call_id\":\"call_2\""),
+            "round 2 carries round 1's result: {}",
+            bodies[2]
+        );
+        assert!(session.followup.is_none(), "the chain ends on text");
+    }
+
     /// `Esc` cancels the plan unsettled: the chain ends with no
     /// follow-up, and the line still bills its initial round.
     #[test]

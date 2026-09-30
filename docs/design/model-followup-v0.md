@@ -66,7 +66,18 @@ driver over the existing adapter, journal, and approval seams.
    the existing `TurnEvent::Retry` repaint contract.
 6. **Approvals.** Follow-up rounds never bypass approval: plans
    assembled by round N+1 queue behind the same Ask seam, and a
-   pending approval pauses the chain until answered.
+   pending approval pauses the chain until answered. The seam is the
+   same `process_next_model_call` path round 0 uses, so the guarantee
+   is structural rather than per-round bookkeeping — a follow-up plan
+   for a tool that is *not* yet approved this session stops the chain
+   and prompts again, even though the line opened under Ask
+   (`a_followup_round_plan_asks_again_behind_the_seam`: round 0
+   prompts for `tool/shell` and is granted, round 1 asks for
+   `tool/edit` and must prompt a second time). A tool already granted
+   for the session is admitted as `AllowedBySession` without
+   re-prompting — that is the documented session-grant rule, not a
+   bypass, so the claim is about the seam and not about re-asking for
+   a grant the operator already gave.
 
 ## Wire shapes (OpenAI)
 
