@@ -8,7 +8,7 @@ use eve_core::ids::PluginId;
 use eve_fs::{descriptors, manifest, MAX_LIST_ENTRIES, MAX_READ_BYTES, MAX_WRITE_BYTES, METHODS};
 use eve_plugin_api::approval::{ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
-use eve_supervise::{SuperviseConfig, Supervisor};
+use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -53,10 +53,33 @@ fn spawn(root: &Path) -> Supervisor {
 }
 
 fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u8>, i32> {
+    call_failure(supervised, method, params).map_err(|failure| failure.code)
+}
+
+/// The same call, keeping the whole error reply. A `path` is
+/// caller-controlled text that lands inside a frame message, and
+/// `Frame::validate` rejects a message over 1024 bytes or holding
+/// `"`, `\\`, or a byte outside 32..=126 — so this is what tells
+/// `-32010` apart from an uncorrelated `-32603`.
+fn call_failure(
+    supervised: &mut Supervisor,
+    method: &str,
+    params: &str,
+) -> Result<Vec<u8>, CallFailure> {
     supervised
         .call(&plugin(), method, params.as_bytes(), Duration::from_secs(5))
         .expect("transport works")
-        .map_err(|failure| failure.code)
+}
+
+/// Escapes a path for the hand-built JSON param object. A raw control
+/// byte is refused by the params parser as `-32602`, so a hostile
+/// path reaches the plugin only through its JSON escape forms.
+fn json_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn read_file(root: &Path, name: &str) -> Vec<u8> {
@@ -490,4 +513,112 @@ fn edit_refuses_oversize_inputs() {
         "refused edit writes nothing"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A `path` is caller-controlled text that the plugin pastes into its
+/// `-32010` message, and `Frame::validate` rejects a message over
+/// 1024 bytes or holding `"`, `\`, or a byte outside 32..=126.
+/// Nothing asserted that path was folded or capped, so all three
+/// hostile shapes answered an uncorrelated `-32603
+/// invalid_handler_output` and lost both the code and the path. Every
+/// earlier fixture used a short, tame name under a temp root.
+///
+/// The three shapes are distinct causes, so all three are pinned: a
+/// quote in one component, a backslash in one component, and a
+/// nested path over the message limit (legal — each component stays
+/// well under `NAME_MAX`, so the kernel accepts it and the reply is
+/// what breaks).
+#[test]
+fn a_hostile_fs_path_still_answers_not_found() {
+    /// The frame layer's own predicate, restated so this test fails
+    /// with the offending message rather than as a bare -32603.
+    fn encodes_as_a_token(message: &str) -> bool {
+        !message.is_empty()
+            && message.len() <= 1024
+            && message
+                .bytes()
+                .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    let root = workspace("hostile");
+    let mut supervised = spawn(&root);
+
+    let quote = root.join("qu\"ote");
+    let backslash = root.join("back\\slash");
+    let nested = root.join(vec!["d".repeat(200); 8].join("/"));
+    let newline = root.join("two\nlines");
+
+    let cases: [(&str, &Path, &str); 4] = [
+        ("quote", &quote, "qu'ote"),
+        ("backslash", &backslash, "back/slash"),
+        ("long", &nested, ""),
+        ("newline", &newline, ""),
+    ];
+    for (label, path, expect) in cases {
+        let failure = call_failure(
+            &mut supervised,
+            "fs/read",
+            &format!(r#"{{"path": "{}"}}"#, json_path(&path)),
+        )
+        .expect_err("a missing path fails");
+        assert_eq!(
+            failure.code, -32010,
+            "{label} answers not-found, not an uncorrelated -32603: {:?}",
+            failure.message
+        );
+        assert!(
+            failure.message.starts_with("not-found: "),
+            "{label} names the path: {:?}",
+            failure.message
+        );
+        assert!(
+            encodes_as_a_token(&failure.message),
+            "{label} reply encodes: {} bytes",
+            failure.message.len()
+        );
+        if !expect.is_empty() {
+            assert!(
+                failure.message.contains(expect),
+                "{label} folds the hostile byte: {:?}",
+                failure.message
+            );
+        }
+    }
+
+    // The cap is what keeps the long case answerable: the path is
+    // truncated, not the reply dropped.
+    let long = call_failure(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{}"}}"#, json_path(&nested)),
+    )
+    .expect_err("a missing path fails");
+    assert!(
+        long.message.len() < 500,
+        "an over-long path is capped into the message: {}",
+        long.message.len()
+    );
+
+    // A plain missing path is unchanged, and every hostile reply left
+    // the plugin registered and able to serve.
+    let plain = call_failure(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{}"}}"#, root.join("absent.txt").display()),
+    )
+    .expect_err("a missing path fails");
+    assert_eq!(plain.code, -32010);
+    assert!(
+        plain.message.ends_with("absent.txt"),
+        "a tame path survives verbatim: {:?}",
+        plain.message
+    );
+    std::fs::write(root.join("here.txt"), b"still serving").unwrap();
+    let out = call(
+        &mut supervised,
+        "fs/read",
+        &format!(r#"{{"path": "{}"}}"#, root.join("here.txt").display()),
+    )
+    .expect("the plugin still serves reads");
+    assert_eq!(out, b"still serving");
 }

@@ -31,8 +31,39 @@ fn err(code: i32, message: impl Into<String>) -> RpcError {
     }
 }
 
+/// Path characters carried in a `-32010` reply. The frame layer caps
+/// an error message at 1024 bytes, so an uncapped path breaks the
+/// reply on a long-but-legal nested path just as surely as a quote
+/// breaks it in one component.
+const NOT_FOUND_PATH_CHARS: usize = 400;
+
+/// Maps arbitrary text into the frame layer's token alphabet
+/// (printable ASCII, no `"`/`\`), the same fold `eve-git` and
+/// `eve-bash` apply to their diagnostics.
+fn token_clean(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => ' ',
+        })
+        .take(max_chars)
+        .collect()
+}
+
+/// Every `-32010` site carries a caller-supplied path, and
+/// `Frame::validate` rejects an error message holding `"`, `\`, or a
+/// byte outside 32..=126 — so an unfolded path made the plugin answer
+/// an uncorrelated `-32603` and lose the code and the path together.
+/// Folding and capping happen here so all seven call sites inherit
+/// it rather than each having to remember.
 fn not_found(what: impl Into<String>) -> RpcError {
-    err(-32010, format!("not-found: {}", what.into()))
+    let what = what.into();
+    err(
+        -32010,
+        format!("not-found: {}", token_clean(&what, NOT_FOUND_PATH_CHARS)),
+    )
 }
 
 fn outside_root() -> RpcError {

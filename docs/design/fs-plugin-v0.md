@@ -52,6 +52,19 @@ never required.
 | -32015 | `io`: OS failure (permission, full disk, ...) with message |
 | standard | `unknown_method`, malformed params, output cap (protocol) |
 
+Every `-32010` carries a caller-supplied path, and the frame layer
+rejects a message over 1024 bytes or holding `"`, `\`, or a byte
+outside 32..=126 — so the path is folded into that alphabet and
+capped at 400 characters before it is quoted
+(`a_hostile_fs_path_still_answers_not_found`). Without both, a
+directory named `qu"ote` and a legal 1600-byte nested path each
+answered an uncorrelated `-32603` instead of `-32010`, losing the
+code and the path together. A raw control byte never arrives: the
+params parser refuses it as `-32602`, so a newline reaches the plugin
+only as the `\n` escape, which decodes to the byte the frame cannot
+carry. The `-32015 io` reply needs neither fold nor cap — it carries
+a bare errno string, never a path.
+
 ## Approval shape
 
 Catalog descriptors: `fs/read`, `fs/list`, `fs/write`, `fs/edit`
