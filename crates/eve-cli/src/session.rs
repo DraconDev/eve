@@ -9078,6 +9078,93 @@ mod tests {
         );
     }
 
+    /// A quarantined goal ledger is never captured by a checkpoint,
+    /// and a restore never brings it back.
+    ///
+    /// The repair docs promise two things about the quarantined bytes:
+    /// they stay on disk (never deleted, still quota-accounted), and
+    /// they are "not part of any journal, so no checkpoint captures it
+    /// and no restore brings it back". The first half is asserted by
+    /// `a_corrupt_goal_ledger_opens_after_its_supported_repair`, which
+    /// checks the bytes were moved aside and kept. The second half had
+    /// no test at all — every checkpoint fixture used an *intact*
+    /// ledger.
+    ///
+    /// The regression this guards is the tempting one: a "completeness"
+    /// change that widens the snapshot walk from the journal
+    /// directories to all session state. That would capture the
+    /// quarantined directory, and a restore would resurrect the very
+    /// corrupt ledger the repair just removed — silently undoing the
+    /// operator's fix and re-breaking the next open.
+    #[test]
+    fn a_quarantined_goal_ledger_is_never_captured_by_a_checkpoint() {
+        let dir = scratch();
+        // A real ledger, with real bytes, so "nothing was captured"
+        // cannot pass merely because there was nothing to capture.
+        let mut first = session(&dir, None);
+        type_line(&mut first, "/goal open the doomed ledger");
+        type_line(&mut first, "/goal report 77 :: shipped :: next");
+        drop(first);
+
+        let quarantined = quarantine_goal_ledger(&dir).expect("the repair moves it aside");
+        assert!(
+            quarantined.join("seg-000001.evej").is_file(),
+            "the repair kept real segment bytes: {}",
+            quarantined.display()
+        );
+        assert!(
+            quarantined
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("goals.quarantined-")),
+            "and it is a quarantined directory, not the live ledger"
+        );
+
+        // A checkpoint written *after* the repair must not see it.
+        let captured = snapshot_journals(&dir).expect("snapshot reads");
+        assert!(
+            captured
+                .iter()
+                .all(|(key, _)| !key.contains("goals.quarantined-")),
+            "no checkpoint captures the quarantined ledger: {:?}",
+            captured.iter().map(|(key, _)| key).collect::<Vec<_>>()
+        );
+
+        // And a restore must not put it back where the ledger lives.
+        let mut after = session(&dir, None);
+        type_line(&mut after, "/checkpoint post-repair");
+        type_line(&mut after, "/restore post-repair");
+        type_line(&mut after, "/goal");
+        assert!(
+            quarantined.is_dir(),
+            "the bytes are still the operator's to read: {}",
+            quarantined.display()
+        );
+        // Opening a session legitimately creates a *fresh* empty goal
+        // journal, so "the repair held" is not the absence of a
+        // `goals/` directory -- it is that the live journal does not
+        // carry the quarantined bytes. A snapshot walk widened to the
+        // quarantined directory would restore them byte-for-byte.
+        let live = std::fs::read(dir.join("goals/seg-000001.evej")).unwrap_or_default();
+        let kept = std::fs::read(quarantined.join("seg-000001.evej")).expect("kept bytes");
+        assert!(
+            live != kept,
+            "a restore does not resurrect the repaired ledger: the live journal \
+             must not be the quarantined bytes ({} vs {} byte(s))",
+            live.len(),
+            kept.len()
+        );
+        assert!(
+            !kept.is_empty(),
+            "and the quarantined bytes are still intact for the operator to read"
+        );
+        let lines = system_lines(&after);
+        assert!(
+            lines.iter().any(|line| line.contains("no active goal")),
+            "the root still opens with no goal: {lines:?}"
+        );
+    }
+
     /// A checkpoint written before the goal journal joined the snapshot
     /// carries bare segment names. It rewinds the journal it names and
     /// leaves the goal journal alone, rather than wiping progress it never

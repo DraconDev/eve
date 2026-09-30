@@ -165,7 +165,18 @@ the quota walk, its bytes stay accounted against the session budget
 until the operator removes them. It is **not** part of any journal,
 so no checkpoint captures it and no restore brings it back: the
 repair moved it out of the ledger's life, and only the operator's
-own rename can put it back.
+own rename can put it back. The snapshot walk is pinned to the two
+journal directories and skips subdirectories, so the second half is
+asserted rather than assumed — a fixture quarantines a real ledger,
+writes a checkpoint across the repair, and restores it, requiring
+that the snapshot names no `goals.quarantined-*` entry and that the
+live journal is not the quarantined bytes
+(`a_quarantined_goal_ledger_is_never_captured_by_a_checkpoint`).
+Widening the walk to all session state would otherwise restore the
+very corrupt ledger the repair removed, silently re-breaking the
+next open. Note that a reopened session does create a *fresh* empty
+goal journal, so "the repair held" means the live journal is not the
+quarantined bytes, not that `goals/` is absent.
 
 ## Reading the ledger from a shell
 
