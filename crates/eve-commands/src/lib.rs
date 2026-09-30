@@ -457,3 +457,111 @@ fn asset_names_are_lowercase_ascii_alnum_or_dash_within_the_length_cap() {
     assert!(!valid_name(&"a".repeat(MAX_NAME_LEN + 1)));
     assert!(valid_name(&"a".repeat(MAX_NAME_LEN)));
 }
+
+/// The description cap is counted in **characters**, not bytes, and the
+/// cap is inclusive at 256 per line. Neither was asserted anywhere, and
+/// the character rule is the one an operator hits first: a description
+/// containing an em dash, an accent, or any other multi-byte text is
+/// longer in bytes than it is in characters, so a cap measured in bytes
+/// would refuse a description the document permits.
+///
+/// The three claims on this one branch are pinned together because they
+/// interact. A `> ` prefix opens each line, blank lines are skipped
+/// rather than ending the header, and consecutive description lines join
+/// with a newline rather than concatenating — so "each ≤ 256 chars"
+/// bounds a line, not the whole description. Two lines of 256 are a
+/// 512-character description, and that is legal; the fixture proves the
+/// cap is per line by using a line that would only pass if it were.
+///
+/// A `>` without the trailing space is not a description line, and it is
+/// not silently accepted either: it is body text before the separator,
+/// which the parser refuses. That is the case most likely to be
+/// "fixed" by accepting a bare `>`, so it is pinned.
+#[test]
+fn description_lines_are_capped_by_character_and_join_with_newlines() {
+    let parse = |text: &str| parse_asset("review", text, Path::new("review.md"));
+
+    // The cap is inclusive, and inclusive of the character count.
+    let at_cap = "a".repeat(MAX_DESC_CHARS);
+    let parsed = parse(&format!("# review\n> {at_cap}\n---\nbody\n")).expect("256 chars is legal");
+    assert_eq!(
+        parsed.description, at_cap,
+        "a description of exactly the cap survives whole"
+    );
+    let over_cap = "a".repeat(MAX_DESC_CHARS + 1);
+    assert!(
+        matches!(
+            parse(&format!("# review\n> {over_cap}\n---\nbody\n")),
+            Err(AssetError::BadDescription { .. })
+        ),
+        "one character over the cap is refused"
+    );
+
+    // Characters, not bytes: 256 multi-byte characters is well over 256
+    // bytes and is still legal, so a byte-counted cap would reject it.
+    // Three bytes per character, so 256 of them are 768 bytes — well
+    // past the cap measured in bytes, which is exactly the mistake a
+    // `len()`-based cap would make.
+    let multi_byte = "€".repeat(MAX_DESC_CHARS);
+    assert!(
+        multi_byte.len() > MAX_DESC_CHARS,
+        "the fixture is longer in bytes ({}) than the character cap, so a \
+         byte-counted rule would refuse it",
+        multi_byte.len()
+    );
+    let parsed = parse(&format!("# review\n> {multi_byte}\n---\nbody\n"))
+        .expect("a multi-byte description of 256 characters is legal");
+    assert_eq!(
+        parsed.description.chars().count(),
+        MAX_DESC_CHARS,
+        "and it is counted by character"
+    );
+
+    // The cap is per line, not per description: two full lines join.
+    let two_lines = parse(&format!("# review\n> {at_cap}\n> {at_cap}\n---\nbody\n"))
+        .expect("two capped lines are legal");
+    assert_eq!(
+        two_lines.description,
+        format!("{at_cap}\n{at_cap}"),
+        "consecutive description lines join with a newline rather than \
+         concatenating, and each is bounded independently"
+    );
+
+    // A line over the cap refuses even when the other is well under it.
+    assert!(
+        matches!(
+            parse(&format!("# review\n> short\n> {over_cap}\n---\nbody\n")),
+            Err(AssetError::BadDescription { .. })
+        ),
+        "one over-long line refuses the whole asset"
+    );
+
+    // The prefix is `>` plus a space, and it consumes exactly that
+    // space: `> no space` is a description line whose text is
+    // "no space", not a line rejected for its spacing.
+    let spaced = parse("# review\n> no space\n---\nbody\n")
+        .expect("a > line with its space is a description");
+    assert_eq!(
+        spaced.description, "no space",
+        "the prefix consumes the marker and the space, and nothing more"
+    );
+
+    // A bare `>` with no space is not a description line at all, and it
+    // is not silently skipped either: before the separator it is
+    // unexpected content, so the asset is refused.
+    assert!(
+        matches!(
+            parse("# review\n>\n---\nbody\n"),
+            Err(AssetError::MissingSeparator { .. })
+        ),
+        "a bare > is not a description line and is not accepted as one"
+    );
+
+    // And an asset with no description at all is legal, with an empty
+    // description rather than an error.
+    let none = parse("# review\n---\nbody\n").expect("a description is optional");
+    assert_eq!(
+        none.description, "",
+        "and defaults to empty, not to an error"
+    );
+}

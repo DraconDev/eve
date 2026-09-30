@@ -27,7 +27,17 @@ Look at {args} and report issues in priority order.
   `my_command.md` gets a silently malformed asset rather than a
   discovered one, and a file the scan skips is a file the operator
   believes is installed.
-- Optional `> description` lines (each ≤ 256 chars) follow.
+- Optional `> description` lines (each ≤ 256 **characters**, not bytes)
+  follow; consecutive lines join with a newline, and the cap bounds each
+  line rather than the whole description. The character count is the one
+  an operator meets first — a description with an accent or a currency
+  sign is longer in bytes than in characters, so a byte-counted cap
+  would refuse text this rule permits. It is measured
+  (`description_lines_are_capped_by_character_and_join_with_newlines`),
+  along with the two details that ride on the same branch: a bare `>`
+  with no space is not a description line and is refused rather than
+  skipped, and a `>` line consumes exactly its marker and the one space,
+  so `> no space` is a description whose text is `no space`.
 - A `---` separator ends the header; the remainder is the prompt body.
 - `{args}` in the body expands to the invocation's argument text
   (verbatim, no quoting or shell interpretation). Unknown `{...}`
