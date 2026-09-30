@@ -1382,3 +1382,81 @@ fn the_durability_byte_round_trips_both_policies() {
          left at a default"
     );
 }
+
+/// "Custom entries are invisible to the reducer" was cited, and the
+/// citation is the round-trip test — which asserts `covered == 7` over
+/// the whole lifecycle. That does not isolate anything: other frames
+/// reach 7 on their own, so a reducer that skipped custom entries when
+/// computing `covered` would produce exactly the same number and pass.
+///
+/// The two halves of "invisible" pull in opposite directions, and only
+/// one of them was actually claimed. Invisible to the *calls* map is
+/// true and obvious: a custom entry carries no call, so it adds no
+/// entry. Invisible to *coverage* would be a serious bug — `covered` is
+/// the resume point, so under-reporting it means the snapshot claims to
+/// cover less than it read, and whatever the host does next is
+/// computed against a sequence that is not the last one folded in.
+///
+/// The lifecycle puts a custom entry at sequence 4, immediately after
+/// c-1 settles at 3 and before anything else. So reducing the first
+/// four frames lands exactly on the custom: coverage must be 4, and the
+/// calls map must still hold only c-1.
+#[test]
+fn a_custom_entry_is_invisible_to_calls_but_still_advances_coverage() {
+    let dir = root("custom-coverage");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let all: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+
+    // The fixture is only meaningful if the cut lands on the custom.
+    let custom_at = all
+        .iter()
+        .position(|raw| {
+            eve_core::decode_envelope(raw)
+                .map(|event| event.sequence.get() == 4 && event.kind == EventKind::Custom)
+                .unwrap_or(false)
+        })
+        .expect("a custom entry sits at sequence 4");
+    assert_eq!(
+        custom_at, 3,
+        "the cut must be immediately after the custom, so the previous \\
+         frame is not itself the highest"
+    );
+
+    let through_custom = reduce_resume_state(all[..4].to_vec(), false).expect("reduces");
+    assert_eq!(
+        through_custom.covered.get(),
+        4,
+        "a custom entry advances coverage even though it contributes \\
+         nothing else: covered is the resume point, and under-reporting \\
+         it would leave the host working from a sequence the snapshot did \\
+         not actually fold in"
+    );
+    assert_eq!(
+        through_custom.calls.len(),
+        1,
+        "and it adds no call of its own"
+    );
+    assert_eq!(through_custom.calls[0].id, call("c-1"));
+    assert_eq!(
+        through_custom.calls[0].outcome,
+        CallOutcome::Settled,
+        "while the call settled at sequence 3, inside this prefix, is \\
+         unaffected by the custom entry that follows it"
+    );
+
+    // The same frames without the custom would cover less, which is what
+    // makes the assertion above about the custom rather than about the
+    // prefix length.
+    let without_custom = reduce_resume_state(all[..3].to_vec(), false).expect("reduces");
+    assert_eq!(
+        without_custom.covered.get(),
+        3,
+        "dropping the custom entry drops coverage with it, so the two cuts \
+         differ in exactly the way the reducer claims"
+    );
+    assert_eq!(
+        without_custom.calls.len(),
+        1,
+        "and the call set is identical either way"
+    );
+}

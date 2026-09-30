@@ -160,6 +160,22 @@ nondeterministic plugins, ephemeral live notifications, and raw custom
 entries are not replayed and not summarized: custom entries are invisible
 to the reducer and retained byte-exact in the journal.
 
+"Invisible" pulls in two directions and only one of them is benign. A
+custom entry is invisible to the *calls* map — it carries no call, so it
+adds none. It is **not** invisible to *coverage*: it advances `covered`
+like any other frame, because `covered` is the resume point and
+under-reporting it would leave the host working from a sequence the
+snapshot did not actually fold in. The round-trip fixture asserts
+`covered == 7` over a whole lifecycle, which does not isolate this,
+because other frames reach 7 on their own
+(`a_custom_entry_is_invisible_to_calls_but_still_advances_coverage`
+reduces a prefix that ends exactly on a custom entry at sequence 4 and
+requires coverage 4, and the same prefix without it requires 3, so the
+two cuts differ in precisely the way the reducer claims). Taking the
+maximum rather than the last sequence is not asserted: journal replay
+hands the reducer frames in order, so the two cannot be told apart from
+a realistic input.
+
 ## Compatibility and fallback (all defects → journal replay)
 
 Load validates in order and returns `Ok(None)` on the first defect; the
