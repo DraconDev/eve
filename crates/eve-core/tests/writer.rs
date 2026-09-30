@@ -429,3 +429,100 @@ fn flushed_record_cannot_fabricate_group_durable() {
     // because its fields are crate-private (E0603 on any attempt).
     let _ = std::any::type_name::<eve_core::writer::GroupReceipt>();
 }
+
+/// "Mode changes after reopen are refused (`ModeMismatch`)" was covered
+/// in one direction only, and only through the in-memory storage
+/// double. The direction nobody asserted is the dangerous one: a
+/// journal written `Relaxed` reopened as `Strict`.
+///
+/// That direction is the false-durability failure the rule exists to
+/// prevent. Relaxed history contains frames that were flushed and may
+/// be lost; re-reading it under a strict writer reports
+/// `Ack::Durable` for records no fsync ever covered, and the host
+/// reconciles uncertainty against a boundary that was never real. A
+/// check that only refuses a *loosening* request would permit exactly
+/// that and every existing fixture would pass, because they all go the
+/// other way.
+///
+/// The refusal is also required to be pure, and that is checked on a
+/// real file rather than the double: no bytes change, the lock is
+/// released, and the journal still opens under its true mode with its
+/// history and its next sequence intact. A check that failed *after*
+/// writing the requested mode back would pass the code comparison and
+/// destroy the boundary.
+#[test]
+fn a_relaxed_journal_refuses_reopen_as_strict_and_the_refusal_is_pure() {
+    let root = std::env::temp_dir().join(format!("eve09-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let relaxed = WriteMode::Relaxed(RelaxedLimits {
+        max_bytes: 1 << 20,
+        max_records: 16,
+    });
+
+    // Build a relaxed journal that is still missing a durable boundary:
+    // a flushed record with no commit, so the high-water is short.
+    let path = root.join("relaxed.evej");
+    let (mut writer, _) =
+        LockedSessionWriter::create_or_recover(&path, session(), relaxed).unwrap();
+    assert!(matches!(
+        writer.append(&raw(1)).unwrap(),
+        Ack::FlushedNotDurable(_)
+    ));
+    assert_eq!(writer.high_water(), None, "flushed is not durable");
+    drop(writer);
+    let before = std::fs::read(&path).unwrap();
+
+    // The direction under test: relaxed history, strict request.
+    let err = LockedSessionWriter::create_or_recover(&path, session(), WriteMode::Strict)
+        .expect_err("relaxed history cannot be reopened as strict");
+    assert!(
+        matches!(
+            err,
+            WriterError::ModeMismatch {
+                persisted: WriteMode::Relaxed(_),
+                requested: WriteMode::Strict,
+            }
+        ),
+        "the refusal names both modes: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "a refused mode change writes nothing: the persisted mode is not overwritten"
+    );
+
+    // The other direction, for contrast: it is the one already covered,
+    // and it must refuse for the same reason rather than by accident.
+    let strict_path = root.join("strict.evej");
+    let (writer, _) =
+        LockedSessionWriter::create_or_recover(&strict_path, session(), WriteMode::Strict).unwrap();
+    drop(writer);
+    assert!(
+        matches!(
+            LockedSessionWriter::create_or_recover(&strict_path, session(), relaxed),
+            Err(WriterError::ModeMismatch { .. })
+        ),
+        "strict history cannot be reopened as relaxed either"
+    );
+
+    // Purity, part two: the refusal released the lock and left the
+    // journal exactly as it was, so its true mode still opens it and
+    // the next sequence continues rather than restarting.
+    let (mut writer, _) = LockedSessionWriter::create_or_recover(&path, session(), relaxed)
+        .expect("the journal still opens under the mode it was written with");
+    assert_eq!(
+        writer.high_water().map(|s| s.get()),
+        Some(1),
+        "reopen syncs the physical prefix, so the record flushed before the \
+         refusal is durable now"
+    );
+    assert!(
+        matches!(writer.append(&raw(2)).unwrap(), Ack::FlushedNotDurable(_)),
+        "and relaxed semantics still apply: the thresholds, not every append"
+    );
+    assert_eq!(
+        writer.commit().unwrap().map(|s| s.get()),
+        Some(2),
+        "so the boundary moves only when the group commits"
+    );
+}

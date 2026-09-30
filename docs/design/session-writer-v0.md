@@ -88,9 +88,21 @@ truncated regions and unknown tags as typed errors (`UnsupportedMode`,
 (`literal_v1_fixture_and_v2_metadata_never_probe_frame_bytes`,
 `every_partial_v2_header_is_rejected_and_unknown_metadata_is_typed`,
 `corrupt_metadata_is_bounded_and_preserved`). Mode changes after reopen are
-refused (`ModeMismatch`)
-because switching durability semantics mid-history without an explicit
-operator decision would make acknowledgement meaning ambiguous.
+refused (`ModeMismatch`) in **both** directions, because switching
+durability semantics mid-history without an explicit operator decision
+would make acknowledgement meaning ambiguous.
+
+The tightening direction is the one that matters and the one that had no
+fixture. Re-reading relaxed history as strict does not misreport anything
+already written — reopen syncs the physical prefix either way — it changes
+every *later* receipt: a strict writer returns `Ack::Durable` per append
+and discards the persisted thresholds, so acknowledgements issued after the
+switch stop being comparable with the ones already handed to callers. A
+check refusing only a loosening request would permit that and pass every
+existing fixture, since they all go the other way. The refusal is also
+required to be pure — the bytes on disk are unchanged, the lock is
+released, and the journal still opens under its true mode
+(`a_relaxed_journal_refuses_reopen_as_strict_and_the_refusal_is_pure`).
 
 ## Torn-tail recovery
 
