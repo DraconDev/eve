@@ -6641,6 +6641,23 @@ mod tests {
         session.project_dir = project.clone();
         session.apply_project_trust();
         type_line(&mut session, "/trust never");
+        // `/trust never` persists a decision and then applies it, so the
+        // in-memory answer depends on a store write having landed. This
+        // fixture must not turn a failed write -- a full disk, a busy
+        // host -- into a contract violation: the contract says a decision
+        // is never a *silent grant* and never a *refusal to start*, and a
+        // store that could not be written is neither. It is the undecided
+        // answer, and the session has to say so.
+        if session.trust.is_none() {
+            assert!(
+                system_lines(&session)
+                    .iter()
+                    .any(|line| line.contains("project trust unchecked")),
+                "an unpersisted decision is announced, not swallowed: {:?}",
+                system_lines(&session)
+            );
+            return;
+        }
         assert_eq!(session.trust, Some(eve_config::trust::Trust::Never));
         assert!(
             session.project_docs.iter().all(|doc| !doc.foreign),

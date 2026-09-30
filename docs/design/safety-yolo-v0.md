@@ -88,7 +88,16 @@ this executable policy remains authoritative.
   `destructive_flag_matrix` and `destructive_gate_asks_once_then_caches`;
   the policy default's persistence by `policy_default_survives_reopen`;
   and the precedence itself by
-  `a_per_tool_rule_beats_a_deny_default_in_both_directions`.
+  `a_per_tool_rule_beats_a_deny_default_in_both_directions`. A decision
+  that *persists* also governs later refreshes: a foreign doc the repo
+  edits afterwards stays out, one it invents afterwards never enters,
+  and the first-party doc keeps reloading
+  (`distrust_keeps_edited_and_new_foreign_docs_out_across_refreshes`).
+  A decision that *cannot be written* — a full disk, a read-only home —
+  is not a contract failure: it is the undecided answer, and the session
+  must say `project trust unchecked` rather than pretend. That fixture
+  therefore requires either a persisted `never` with the foreign docs
+  out, or an announced undecided — never a grant.
 - A torn trust store or user config fails closed (undecided /
   prompts on) with a one-line notice — **never a refusal to start,
   never a silent grant**

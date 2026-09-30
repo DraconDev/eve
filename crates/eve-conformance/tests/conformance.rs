@@ -226,8 +226,20 @@ fn hang_call_times_out_bounded() {
 
 #[test]
 fn output_limit_kills_never_truncates() {
+    // The two ways this check can end are *the host killing for output*
+    // and *the call deadline firing*, and the check is a discrimination
+    // between them -- so the deadline has to be far enough away that the
+    // output limit is what actually happens. Under `quick()` (a 300ms call
+    // deadline) the 70 KiB reply and the deadline were racing, and on a
+    // loaded host the deadline won: the check failed with "call c-1 timed
+    // out after 300ms" instead of `CallOutputLimit`, which says nothing
+    // about output limits at all.
+    let roomy = RunnerConfig {
+        call_deadline: Duration::from_secs(5),
+        ..RunnerConfig::default()
+    };
     // The oversize double passes: the HOST kill is exercised.
-    let report = Suite::new(quick())
+    let report = Suite::new(roomy)
         .output_limit("tool/echo", "{}")
         .run(&broken("oversize", &[]));
     assert_eq!(
@@ -238,7 +250,7 @@ fn output_limit_kills_never_truncates() {
     );
     // A healthy echo plugin fails the same check: success bytes
     // were accepted, and the detail says why that is wrong.
-    let report = Suite::new(quick())
+    let report = Suite::new(roomy)
         .output_limit("tool/echo", "{}")
         .run(&good("echo"));
     let detail = only_failure(&report, "output-limit tool/echo");

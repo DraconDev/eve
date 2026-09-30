@@ -95,7 +95,15 @@ child unregistered); `call-timeout` (`CallTimeout` names id
 Tools: one check per `ToolCase` (`tool <method> ok/err`);
 `tool-cancel` for `CancelCase` (error code matches, child
 alive after); `output-limit` (oversize reply → killed with
-`CallOutputLimit`, never truncated).
+`CallOutputLimit`, never truncated). That last one is a
+*discrimination* between two causes — the host's output kill and the
+call deadline — so its deadline is set far enough away that the output
+limit is what actually happens. Run on a tight deadline the two race,
+and the check then reports a timeout, which says nothing about output
+limits: `output_limit_kills_never_truncates` gives the call a 5s
+deadline for exactly that reason, and a runner that truncated an
+oversize reply instead of killing the child is caught by it
+(`accepted`, not a pass).
 
 Providers: one check per `ProviderCase` (`provider poll`
 shape walk + terminal + cancel-ack).
