@@ -158,7 +158,16 @@ supported cure was quietly moved out of the way too.
 The repair holds both the turn journal's and the goal journal's
 kernel locks across the rename and refuses while either is held —
 renaming under a live `eve` would leave its writer holding a path
-that no longer exists. Both halves are asserted separately, because a
+that no longer exists. The refusal is for a lock that *stays* held:
+a lock recorded under this process's own pid is the inherited-fd
+signature (a sibling's `!` spawn inherits every open lock fd
+process-wide until it execs) and is waited out for a bounded five
+seconds, because failing the one supported cure on a lock that clears
+milliseconds later helps nobody
+(`the_goal_repair_waits_out_a_transient_inherited_lock`). A different
+pid is a genuinely live session and still refuses immediately, which
+is what keeps the refusal fail-closed. Both halves are asserted
+separately, because a
 live session holds the two locks together and its refusal alone cannot
 say which one stopped the rename: a live session
 (`the_goal_repair_refuses_while_a_session_holds_the_root`) and a goal

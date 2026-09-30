@@ -1060,24 +1060,44 @@ pub(crate) fn quarantine_goal_ledger(root: &Path) -> Result<PathBuf, String> {
     }
     let mut held = Vec::new();
     for journal in [root.join("segments"), goals.clone()] {
-        match SessionLock::acquire(eve_core::writer::LockedSessionWriter::lock_path(&journal)) {
-            Ok(lock) => held.push(lock),
-            Err(LockError::Held(owner)) => {
-                return Err(format!(
-                    "{} is locked{}; stop the session holding it before quarantining the ledger",
-                    journal.display(),
-                    owner
-                        .map(|owner| format!(" by pid {}", owner.pid))
-                        .unwrap_or_default()
-                ));
+        let path = eve_core::writer::LockedSessionWriter::lock_path(&journal);
+        // A sibling test's `!` spawn inherits every open lock fd
+        // process-wide until it execs, so a lock this process recorded can
+        // still be held by a child on its way out — the same signature
+        // `session()` already waits out on open. The repair had no retry
+        // at all, so failing on that transient turned a benign race into
+        // "the only supported cure does not work". Wait it out, but only
+        // for a lock carrying *our own* pid, which is that inherited-fd
+        // signature: a different pid is a genuinely live session and
+        // still refuses immediately.
+        let start = std::time::Instant::now();
+        let lock = loop {
+            match SessionLock::acquire(path.clone()) {
+                Err(LockError::Held(Some(owner)))
+                    if owner.pid == std::process::id()
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(LockError::Held(owner)) => {
+                    return Err(format!(
+                        "{} is locked{}; stop the session holding it before quarantining the ledger",
+                        journal.display(),
+                        owner
+                            .map(|owner| format!(" by pid {}", owner.pid))
+                            .unwrap_or_default()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot check the {} lock: {error}",
+                        journal.display()
+                    ))
+                }
+                Ok(lock) => break lock,
             }
-            Err(error) => {
-                return Err(format!(
-                    "cannot check the {} lock: {error}",
-                    journal.display()
-                ))
-            }
-        }
+        };
+        held.push(lock);
     }
     let target = quarantined_ledger_path(root);
     let moved = std::fs::rename(&goals, &target);
@@ -9528,6 +9548,67 @@ mod tests {
     /// goal ledger was the problem, while the actual corruption — the
     /// turn journal, which has no supported cure — quietly got swept
     /// aside too.
+    /// The repair waits out a transient inherited lock instead of
+    /// failing.
+    ///
+    /// This is the one supported cure for a root that cannot open, so it
+    /// must not give up on a lock that disappears milliseconds later. A
+    /// sibling test's `!` spawn inherits every open lock fd
+    /// process-wide until it execs, so a lock this process recorded can
+    /// still be held by a child on its way out — the same signature
+    /// `session()` already waits out on open. It had reddened the
+    /// goal-repair gate with `segments is locked by pid <our own pid>`.
+    ///
+    /// The retry is deliberately narrow: only a lock carrying *our own*
+    /// pid is waited out, because that is the inherited-fd signature. A
+    /// different pid is a genuinely live session and still refuses
+    /// immediately, which
+    /// `the_goal_repair_refuses_while_a_session_holds_the_root` and
+    /// `the_goal_repair_refuses_while_only_the_goal_journal_is_held`
+    /// keep honest.
+    #[test]
+    fn the_goal_repair_waits_out_a_transient_inherited_lock() {
+        use eve_core::lock::SessionLock;
+        let dir = scratch();
+        // A real ledger with real bytes, so the repair has something to
+        // move. Built directly rather than through a chat session: this
+        // test is about the lock the repair waits on, not about chat.
+        let mut ledger = eve_goals::GoalLedger::open(
+            &dir.join("goals"),
+            eve_core::SessionId::new("chat").expect("static session id"),
+            eve_core::BranchId::new("b").expect("static branch"),
+            eve_goals::JournalConfig::default(),
+        )
+        .expect("the ledger opens and takes its own lock");
+        ledger
+            .open_goal("transient lock fixture")
+            .expect("the goal journals");
+        drop(ledger);
+
+        // Hold the turn journal's lock under our own pid — the
+        // inherited-fd signature — and release it shortly afterwards,
+        // as an on-its-way-out child does.
+        let lock_path = eve_core::writer::LockedSessionWriter::lock_path(&dir.join("segments"));
+        let held = SessionLock::acquire(lock_path.clone()).expect("this process takes the lock");
+        let moved = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                drop(held);
+            });
+            quarantine_goal_ledger(&dir)
+                .expect("the repair waits out a lock that is about to clear")
+        });
+        assert!(
+            moved.join("seg-000001.evej").is_file(),
+            "and still moves the ledger aside: {}",
+            moved.display()
+        );
+        assert!(
+            !dir.join("goals").exists(),
+            "the repair did its one job once the lock cleared"
+        );
+    }
+
     #[test]
     fn the_goal_repair_never_repairs_a_corrupt_turn_journal() {
         let dir = scratch();
