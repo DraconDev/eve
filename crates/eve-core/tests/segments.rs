@@ -1,7 +1,7 @@
 //! Segment rollover keeps every acknowledged byte and replays incrementally.
 use eve_core::envelope::MAX_ENVELOPE_BYTES;
 use eve_core::journal::{Journal, JournalError, ReplayItem};
-use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig, MIN_SEGMENT_BYTES};
 use eve_core::writer::{Ack, RelaxedLimits, WriteMode, WriterError};
 use eve_core::{
     encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
@@ -879,5 +879,85 @@ fn a_frame_exactly_at_the_cap_is_decoded_and_one_byte_over_is_refused() {
         matches!(open(&set_dir), Err(ref error) if error.contains("Envelope")),
         "a frame exactly at the cap passes the length check and fails the decode: {:?}",
         open(&set_dir)
+    );
+}
+
+/// "floor 64: room for a header plus a minimal frame; creation rejects
+/// smaller values" was unasserted at both halves, and the justification
+/// turns out to be wrong. The floor is where the doc says, but 64 is not
+/// room for a header plus a minimal frame: the smallest envelope that can
+/// exist is already 95 bytes, and the quota's own per-segment header
+/// allowance is 256. The constant is a conservative floor, not a derived
+/// one, and a set configured at it degenerates to one frame per segment.
+///
+/// Both edges are pinned here, because nothing came near them: every
+/// existing fixture configures 300.
+#[test]
+fn the_segment_size_floor_is_sixty_four_and_is_below_one_frame() {
+    let creates = |max_segment_bytes: u64| -> Result<(), String> {
+        let set_dir = dir(&format!("floor-{max_segment_bytes}")).join("set.segments");
+        LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            SegmentConfig { max_segment_bytes },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+    };
+
+    // One below the floor is refused, and the refusal names the config
+    // rather than surfacing later as a failed append.
+    for below in [0u64, 1, MIN_SEGMENT_BYTES - 1] {
+        assert!(
+            matches!(creates(below), Err(ref error) if error.contains("max_segment_bytes too small")),
+            "{below} is below the floor of {MIN_SEGMENT_BYTES} and must refuse: {:?}",
+            creates(below)
+        );
+    }
+    // The floor itself is accepted, so the check is `<` and not `<=`.
+    for at_or_above in [MIN_SEGMENT_BYTES, MIN_SEGMENT_BYTES + 1] {
+        assert!(
+            creates(at_or_above).is_ok(),
+            "{at_or_above} is at or above the floor and must be accepted"
+        );
+    }
+
+    // The floor is smaller than a frame, which is the point the doc got
+    // wrong. A minimal envelope is already longer than the floor, so a
+    // set configured there seals after every append.
+    let minimal = raw(1);
+    assert!(
+        minimal.len() as u64 > MIN_SEGMENT_BYTES,
+        "a minimal envelope is {} bytes, over the {MIN_SEGMENT_BYTES}-byte floor",
+        minimal.len()
+    );
+    let set_dir = dir("floor-degenerate").join("set.segments");
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: MIN_SEGMENT_BYTES,
+        },
+    )
+    .unwrap();
+    for seq in 1..=3u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    assert_eq!(
+        writer.summaries().len(),
+        3,
+        "at the floor every frame is oversized, so each one seals its own segment"
+    );
+    // It is still lossless: the rule that admits an oversized first
+    // frame whole is what keeps a floor-sized set usable at all. The
+    // writer holds the set lock, so it has to go before the replay.
+    drop(writer);
+    let (seqs, _) = stream_set(&set_dir);
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3],
+        "a degenerate set still replays dense history"
     );
 }

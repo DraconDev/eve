@@ -74,10 +74,10 @@ read-only by convention: once sealed, only `reopen`/`replay` touches them.
 ## Rollover boundary rule
 
 Rollover is size-triggered and frame-atomic. The set is configured with
-`max_segment_bytes: u64` (floor 64: room for a header plus a minimal frame;
-creation rejects smaller values). Before an append that would
-make the active segment exceed `max_segment_bytes`, the writer seals the
-active segment (flush + `sync_all` + parent-dir sync, exactly the EVE-08
+`max_segment_bytes: u64` (floor 64; creation rejects smaller values, naming
+the config rather than surfacing later as a failed append). Before an append
+that would make the active segment exceed `max_segment_bytes`, the writer
+seals the active segment (flush + `sync_all` + parent-dir sync, exactly the EVE-08
 namespace rule) and creates the next index with `create_new` (header file-sync
 + parent-dir sync before exposure, the EVE-09 facade rule). The pending frame
 goes wholly into the new segment; frames are never split across segments
@@ -90,6 +90,18 @@ admitted whole into the current head
 (`oversized_first_frame_is_admitted_without_sealing_an_empty_head`).
 A refused append or rollover leaves no empty segment behind
 (`rejected_inputs_leave_no_empty_segments`).
+
+**The floor is not "a header plus a minimal frame."** An earlier revision
+said 64 was room for a header plus a minimal frame. It is not, and the
+number is a conservative floor rather than a derived one: the smallest
+envelope that can exist is 95 bytes, already past it, and the quota's own
+per-segment header allowance is 256. A set configured at 64 therefore
+degenerates to one frame per segment, and it is the oversized-first-frame
+rule above that keeps such a set usable at all. Both edges of the floor
+are measured, since every other fixture configures 300
+(`the_segment_size_floor_is_sixty_four_and_is_below_one_frame`): 0, 1, and
+63 refuse; 64 and 65 are accepted; and at the floor three minimal frames
+seal three segments and still replay dense.
 
 Sequences stay dense and session-wide across the boundary: the first sequence
 of segment N+1 is exactly one past the last sequence of segment N. The first
