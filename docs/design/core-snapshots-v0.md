@@ -17,7 +17,17 @@ session quota root so one ledger charges everything:
 ```
 
 `covered` is the journal sequence covered, inclusive. Files are sparse in
-`covered` (no density rule); load considers only the latest file. At most
+`covered` (no density rule); load considers only the latest file — the
+numerically highest stem, not the greatest name and not whichever entry the
+directory returns first. The store zero-pads to six digits, so `snap-000009`
+sorts before `snap-000010` as a string and after it as a number, and every
+real publication is padded: the difference is invisible until a name the
+store would never produce turns up. It is therefore measured
+(`the_loader_selects_the_highest_covered_snapshot_numerically`), with
+`covered` taken from what the selected file decodes to rather than from any
+path the store reports. Whether the comparison is strictly `>`, and how a
+malformed stem is ranked, are not observable through that seam and are
+deliberately not asserted. At most
 one `.snap` is retained after a successful publication; crash orphans (a
 `.tmp`, or two `.snap` files) stay charged until the next publication or
 owner cleanup — temporary space stays charged, never silently freed.

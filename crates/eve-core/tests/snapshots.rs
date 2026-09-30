@@ -747,3 +747,98 @@ fn the_snapshot_load_bound_is_exactly_the_payload_length() {
         "and the original snapshot still loads: the skip never damaged it"
     );
 }
+
+/// "Files are sparse in covered (no density rule); load considers only
+/// the latest file" is a selection rule, and it had no fixture. Every
+/// existing test here writes exactly one `snap-000007.snap`, so the
+/// whole of the loader's file-picking is untested.
+///
+/// What matters is that `latest` is a *numeric* maximum over the parsed
+/// stem, not a lexicographic one and not a filesystem-order one. Both
+/// failures are invisible at the width the store itself writes — names
+/// are zero-padded to six digits, so `snap-000009` sorts before
+/// `snap-000010` as a string and after it as a number, and every real
+/// publication is padded. The gap only opens for a name the store would
+/// never produce, which is exactly why it needs a fixture.
+///
+/// A second rule rides along: the file's internal `covered` must equal
+/// the number in its own name, so a fixture cannot copy one file under
+/// several names. Each decoy is re-encoded to agree with the name it
+/// carries, which also makes the decoys loadable — so a loader that
+/// picked one would return a real resume state with an obviously wrong
+/// `covered`, rather than quietly returning `None`.
+///
+/// **What this does not pin,** having been tried and dropped: whether the
+/// comparison is strictly `>`, and whether an unparseable stem is skipped
+/// or coerced. Neither is observable through this seam. Two files that
+/// both parse to the same covered sequence can only differ in content,
+/// and the winner's content is the same either way; and a coerced stem
+/// ranks below every real snapshot and above none, so a loader that
+/// selected one would fail to decode it and fall back to the same `None`
+/// a correct loader returns. Asserting either would be a test that passes
+/// either way.
+#[test]
+fn the_loader_selects_the_highest_covered_snapshot_numerically() {
+    let dir = root("latest-selection");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+
+    let snaps = dir.join("core.snapshots");
+    let good = std::fs::read(snaps.join("snap-000007.snap")).expect("the published snapshot");
+    let loaded_covered = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|loaded| loaded.map(|state| state.covered.get()))
+    };
+    // Re-encode the published snapshot so its internal `covered` agrees
+    // with a different filename. `covered` is the u64 after the session
+    // and branch ids, which the store writes as "s-snap" and "b".
+    let recode = |covered: u64| {
+        let mut bytes = good.clone();
+        bytes[27..35].copy_from_slice(&covered.to_le_bytes());
+        bytes
+    };
+
+    // A lower covered sequence loses, whatever order the directory hands
+    // the entries over in.
+    std::fs::write(snaps.join("snap-000003.snap"), recode(3)).unwrap();
+    assert_eq!(
+        loaded_covered().unwrap(),
+        Some(7),
+        "a lower covered sequence loses to a higher one sitting beside it"
+    );
+
+    // The decisive case. `snap-9.snap` sorts *after* `snap-000010.snap`
+    // as a string, so a loader comparing the stems lexicographically
+    // picks it; numerically 10 is larger than 9, so the correct loader
+    // picks the other one. Both files are valid and loadable, so the
+    // selection alone decides which `covered` comes back.
+    std::fs::remove_file(snaps.join("snap-000003.snap")).unwrap();
+    std::fs::remove_file(snaps.join("snap-000007.snap")).unwrap();
+    std::fs::write(snaps.join("snap-9.snap"), recode(9)).unwrap();
+    std::fs::write(snaps.join("snap-000010.snap"), recode(10)).unwrap();
+    assert_eq!(
+        loaded_covered().unwrap(),
+        Some(10),
+        "the stem is parsed as a number: 10 beats 9 even though the name \
+         sorts the other way"
+    );
+
+    // Names that are not snapshots are not candidates, so they cannot
+    // displace a real one. This is here to pin that a stray file beside
+    // the snapshots is inert — not to pin how a malformed stem is ranked,
+    // which is not observable through this seam.
+    std::fs::write(snaps.join("snap-0000ff.snap"), vec![0u8; 16]).unwrap();
+    std::fs::write(snaps.join("snap-latest.snap"), vec![0u8; 16]).unwrap();
+    std::fs::write(snaps.join("snap-000011.snap.tmp"), vec![0u8; 16]).unwrap();
+    assert_eq!(
+        loaded_covered().unwrap(),
+        Some(10),
+        "a stray file beside the snapshots does not displace the latest"
+    );
+}
