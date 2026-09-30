@@ -70,10 +70,23 @@ reservation:
    else the call fails closed with a typed oversize refusal and no output
    is journaled) and the terminal outcome record, then settle each class:
    ledger `settle` releases the reservation and charges rescanned actuals.
+   The edge between "settles" and "fails closed" is located by bisection,
+   not assumed: a test that only settles small payloads and only blows past
+   the bound by a wide margin would not notice the earmark arithmetic
+   moving underneath it. Every refusal must be a visible `RecordSize` — a
+   quota error would be a different claim, and silent truncation is the lie
+   this rule exists to prevent
+   (`output_past_its_reservation_bound_fails_closed`).
 2. On call failure (non-journal), journal the terminal failure record and
    settle normally; the output reservation is released unused.
 3. Settlement never exceeds the reservation: actuals were pre-authorized by
-   the gate, so settle cannot hit `storage_quota_exceeded`. If settle
+   the gate, so settle cannot hit `storage_quota_exceeded`. That is a
+   mechanism, not a promise: `settle` refreshes from disk truth and fails
+   only on a corrupt scan, never on the budget, because the reservation it
+   draws down was itself reserved against that budget. So a settlement at
+   the very top of its bound is measured to stay within the budget it was
+   admitted against, in a session admitted with room for exactly one call
+   (`output_past_its_reservation_bound_fails_closed`). If settle
    observes ledger corruption (foreign file, torn scan), it fails closed
    with the scan error and the reservation is released, never re-reserved
    silently.

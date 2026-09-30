@@ -862,3 +862,205 @@ fn a_refused_admission_leaves_no_reservation_behind() {
         "and must admit at some budgets, or it proves nothing: {admissions} admissions"
     );
 }
+
+/// "Output past the bound fails the call closed (truncation is a
+/// silent lie; refusal is visible)" and "settlement never exceeds the
+/// reservation" were asserted only at comfortable distances from the
+/// boundary. `admitted_call_settles_within_reservation` settles a
+/// 32-byte payload and `oversize_output_fails_closed_then_terminal_failure`
+/// blows past the bound by a wide margin, so nothing located the edge
+/// between the two: a change to the earmark arithmetic could move it
+/// and every test would still pass.
+///
+/// The edge is located by bisection rather than hardcoded, because the
+/// point is that a boundary *exists* and is closed on the far side —
+/// not that it sits at some particular byte. Each probe needs a fresh
+/// writer: `settle_output` advances the call state on success, so a
+/// single call can only answer one probe. Every refusal along the way
+/// is checked to be a visible `RecordSize` rather than a quota error
+/// or, worst, a silent truncation.
+#[test]
+fn output_past_its_reservation_bound_fails_closed() {
+    let dir = root("bound");
+    let intent = 8_192u64;
+    let config = AdmissionConfig {
+        max_output_bytes: 65_536,
+    };
+
+    let (mut low, mut high) = (0u64, 1u64 << 20);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if try_open(mid, &isolated(&dir, &format!("f{mid:012}"))).is_some() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let floor = high;
+
+    let mut calibration = open(&isolated(&dir, "cal"), 1 << 30, 1 << 20);
+    let before = calibration.quota_total();
+    calibration
+        .admit_call(call("c-cal"), branch(), intent, config)
+        .expect("an unlimited budget admits");
+    let per_call = calibration.quota_total() - before;
+    drop(calibration);
+
+    // Room for exactly one admission, so a settlement that drew more
+    // than it reserved would have to push the session past budget —
+    // which is the invariant the doc claims cannot happen.
+    let budget = floor + per_call;
+    let mut tag = 0usize;
+
+    /// One call, admitted and dispatched, with `payload` bytes of
+    /// output offered for settlement. Fresh state every time.
+    let mut probe = |tag: &mut usize, payload: usize| -> Result<u64, WriterError> {
+        *tag += 1;
+        let mut writer = open(&isolated(&dir, &format!("p{tag:04}")), budget, 1 << 20);
+        let token = writer
+            .admit_call(call("c-1"), branch(), intent, config)
+            .expect("the one admission that fits");
+        writer
+            .dispatch_intent(
+                &token,
+                &envelope(
+                    1,
+                    EventKind::CallAdmitted,
+                    Some(token.id().clone()),
+                    vec![1; 16],
+                ),
+            )
+            .expect("intent draws from its own earmark");
+        let settled = writer.settle_output(
+            &token,
+            &envelope(
+                2,
+                EventKind::Message,
+                Some(token.id().clone()),
+                vec![2; payload],
+            ),
+        );
+        // Whatever happened, settlement must not have taken the
+        // session past the budget it was admitted against.
+        assert!(
+            writer.quota_total() <= budget,
+            "settlement took the session to {} over a {budget} budget at {payload} bytes",
+            writer.quota_total()
+        );
+        match settled {
+            Ok(_) => {
+                writer
+                    .settle_terminal(&token, branch(), CallOutcome::Settled, b"ok")
+                    .expect("a settled output closes");
+                Ok(writer.quota_total())
+            }
+            Err(error) => Err(error),
+        }
+    };
+
+    // Bisect for the largest payload that settles. The refusal side is
+    // a `RecordSize`; a quota error here would contradict the doc.
+    let (mut fits, mut refuses) = (0usize, 1usize << 20);
+    while refuses - fits > 1 {
+        let mid = fits + (refuses - fits) / 2;
+        match probe(&mut tag, mid) {
+            Ok(_) => fits = mid,
+            Err(error) => {
+                assert!(
+                    matches!(error, WriterError::Journal(JournalError::RecordSize)),
+                    "a refusal at {mid} bytes was {error:?}, not a visible RecordSize"
+                );
+                refuses = mid;
+            }
+        }
+    }
+    assert!(
+        fits > 0,
+        "something settles; a bound of zero would be a different bug"
+    );
+
+    // The far side: one byte more is refused, and refused *visibly* —
+    // the output is not journaled, so the call is still awaiting a
+    // close rather than half-settled.
+    let mut writer = open(&isolated(&dir, "edge"), budget, 1 << 20);
+    let token = writer
+        .admit_call(call("c-1"), branch(), intent, config)
+        .expect("the one admission that fits");
+    writer
+        .dispatch_intent(
+            &token,
+            &envelope(
+                1,
+                EventKind::CallAdmitted,
+                Some(token.id().clone()),
+                vec![1; 16],
+            ),
+        )
+        .expect("intent draws from its own earmark");
+    let refused = writer
+        .settle_output(
+            &token,
+            &envelope(
+                2,
+                EventKind::Message,
+                Some(token.id().clone()),
+                vec![2; refuses],
+            ),
+        )
+        .expect_err("one byte past the bound is refused");
+    assert!(
+        matches!(refused, WriterError::Journal(JournalError::RecordSize)),
+        "the refusal is visible, not a quota error: {refused:?}"
+    );
+    // The call never advanced, so nothing was journaled for it: the
+    // output record is still the next sequence the set expects.
+    assert!(
+        writer
+            .settle_terminal(&token, branch(), CallOutcome::Settled, b"ok")
+            .is_err(),
+        "the refused output left the call unsettled, so terminal is refused too"
+    );
+    let kinds = replay_kinds(&mut writer);
+    assert_eq!(
+        kinds,
+        vec![(1, "admitted".to_string(), Some("c-1".to_string()))],
+        "only the intent record is durable: {kinds:?}"
+    );
+
+    // And the boundary itself is a real edge, not a cliff: the byte
+    // below it settles.
+    let mut writer = open(&isolated(&dir, "edge-ok"), budget, 1 << 20);
+    let token = writer
+        .admit_call(call("c-1"), branch(), intent, config)
+        .expect("the one admission that fits");
+    writer
+        .dispatch_intent(
+            &token,
+            &envelope(
+                1,
+                EventKind::CallAdmitted,
+                Some(token.id().clone()),
+                vec![1; 16],
+            ),
+        )
+        .expect("intent draws from its own earmark");
+    writer
+        .settle_output(
+            &token,
+            &envelope(
+                2,
+                EventKind::Message,
+                Some(token.id().clone()),
+                vec![2; fits],
+            ),
+        )
+        .expect("the last payload inside the bound settles");
+    writer
+        .settle_terminal(&token, branch(), CallOutcome::Settled, b"ok")
+        .expect("and closes");
+    assert!(
+        writer.quota_total() <= budget,
+        "a settlement at the bound stayed within budget: {}",
+        writer.quota_total()
+    );
+}
