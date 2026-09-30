@@ -39,7 +39,17 @@ priority.
   (EVE-67 scope) — and the notice says so.
 - `/diff` — view-vs-journal divergence over assistant text in
   order: counts plus the first divergent excerpts (bounded).
-  Converged after `/resume`; divergent after `/undo`.
+  Converged after `/resume`; divergent after `/undo`. Both counts are
+  named in the report, not just that a difference exists — a mismatch
+  with no numbers says something is wrong without saying whether one
+  line is missing or nine, which is the difference between a stale view
+  and a broken journal (`a_length_mismatch_reports_both_sides_counts`).
+
+  The excerpt bound and the two-report cap are **not** checked, having
+  been probed: reaching them needs two assistant lines of equal length
+  but different content, and every route through the CLI yields a
+  length mismatch instead, because `/undo` removes a whole exchange.
+  They are a code-level guarantee from here rather than a tested one.
 - `/undo` — reverts the view to before the last user line.
   View-only by design: the journal is append-only truth, so the
   notice names `/resume` (restore) and `/diff` (show the gap).

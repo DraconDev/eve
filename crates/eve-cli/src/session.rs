@@ -6356,6 +6356,69 @@ mod tests {
         );
     }
 
+    /// The document says `/diff` reports "counts plus the first
+    /// divergent excerpts". The counts were not asserted: the existing
+    /// round-trip fixture checks only that the output contains
+    /// "divergent" or "mismatch", so a report that named the mismatch
+    /// without saying how far apart the two were would pass.
+    ///
+    /// The counts are the part an operator acts on. A mismatch with no
+    /// numbers says something is wrong without saying whether one line is
+    /// missing or nine, which is the difference between a stale view and
+    /// a broken journal. Both sides are asserted, and asserted against
+    /// a session whose two are known to differ by exactly one turn.
+    ///
+    /// The per-side excerpt bound and the two-report cap are **not**
+    /// pinned, having been probed: reaching them needs two assistant
+    /// lines of equal length but different content, and every route
+    /// through the CLI produces a length mismatch instead, because
+    /// `/undo` removes a whole exchange. They are a code-level
+    /// guarantee from here, not a checked one.
+    #[test]
+    fn a_length_mismatch_reports_both_sides_counts() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // One journaled exchange.
+        type_line(&mut session, "hello");
+        // The view drops it, leaving the journal one turn ahead.
+        type_line(&mut session, "/undo");
+        type_line(&mut session, "/diff");
+
+        let systems = system_lines(&session);
+        let mismatch = systems
+            .iter()
+            .find(|line| line.contains("mismatch"))
+            .unwrap_or_else(|| panic!("a mismatch is reported: {systems:?}"));
+
+        // Both counts, in one line, so the report is actionable.
+        assert!(
+            mismatch.contains("view has 0 assistant line"),
+            "the mismatch names how many the view holds: {mismatch}"
+        );
+        assert!(
+            mismatch.contains("journal has 1 turn"),
+            "and how many the journal holds: {mismatch}"
+        );
+        assert!(
+            !systems
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "and a session that differs does not claim to match: {systems:?}"
+        );
+
+        // `/resume` restores the view from the journal, which is the
+        // documented way back to convergence — so the counts are
+        // recoverable rather than permanent.
+        type_line(&mut session, "/resume");
+        type_line(&mut session, "/diff");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("view matches journal")),
+            "and resuming closes the gap the counts described"
+        );
+    }
+
     /// Bare `/` lists the commands instead of erroring.
     #[test]
     fn bare_slash_lists_commands() {
