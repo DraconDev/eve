@@ -1,10 +1,10 @@
 //! Quota accounting counts crash leftovers and refuses before overshoot.
-use eve_core::journal::JournalError;
+use eve_core::journal::{JournalError, ReplayItem};
 use eve_core::quota::{accounted_len, CategoryUsage, QuotaConfig, QuotaLedger};
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::{WriteMode, WriterError};
 use eve_core::{
-    encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
+    encode_envelope, BranchId, CallId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
 };
 
 fn session() -> SessionId {
@@ -629,4 +629,144 @@ fn the_session_root_scan_refuses_what_it_cannot_account_for() {
     );
     let _ = std::fs::remove_dir_all(dir.join("deep"));
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// "One finite budget per session" leaves it ambiguous whether zero is a
+/// budget or a mistake, and the design document never says. It is a
+/// budget: `QuotaConfig`'s own documentation calls zero a legal
+/// read-only session, and the only fixture in the suite that passes
+/// `budget_bytes: 0` does so incidentally, in a test about orphan
+/// reconciliation.
+///
+/// The property that matters is the one the exhaustion section states for
+/// any session that ran out — "the budget is an admission rule, never a
+/// read rule, so an owner can always export what was written". At zero
+/// that promise is at its sharpest, because zero is not a budget a session
+/// *ran out of*; it is one it was opened with. A session that already has
+/// acknowledged history and is then reopened at zero must still open, and
+/// still answer every read, or shrinking a quota to nothing would destroy
+/// the ability to export the very data the owner wants out.
+///
+/// The other half is that zero is genuinely read-*only*: every admission
+/// is refused with the typed refusal rather than by accident, and the
+/// refusal leaves nothing behind.
+#[test]
+fn a_zero_budget_is_a_read_only_session_not_a_broken_one() {
+    let dir = root("zero");
+    let set_dir = dir.join("set.segments");
+    // Build real history under a normal budget.
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        seg_config(),
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    for seq in 1..=2u64 {
+        writer.append(&raw(seq)).expect("the session takes writes");
+    }
+    let acknowledged = writer.high_water().map(|sequence| sequence.get());
+    assert_eq!(acknowledged, Some(2), "two records are durable");
+    drop(writer);
+
+    // Reopen the same session at zero. The budget is admission-only, so
+    // this must succeed: refusing here would strand the history.
+    let (mut starved, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        seg_config(),
+        QuotaConfig { budget_bytes: 0 },
+    )
+    .expect("a session with history still opens at a zero budget");
+
+    // Every read still answers.
+    assert_eq!(
+        starved.high_water().map(|sequence| sequence.get()),
+        acknowledged,
+        "the durable high-water is still reported"
+    );
+    assert!(
+        !starved.summaries().is_empty(),
+        "and the segment index is still built"
+    );
+    let mut replayed = Vec::new();
+    starved
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                replayed.push(record.event().sequence.get());
+            }
+            true
+        })
+        .expect("replay works: a zero budget is an admission rule, never a read rule");
+    assert_eq!(
+        replayed,
+        vec![1, 2],
+        "and the whole history is still exportable at a budget of zero"
+    );
+
+    // And it really is read-only: every admission is refused, typed.
+    let before: Vec<String> = std::fs::read_dir(&set_dir)
+        .expect("readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let err = starved
+        .admit_call(
+            CallId::new("c-starved").expect("call id"),
+            BranchId::new("b").expect("branch id"),
+            128,
+            eve_core::segments::AdmissionConfig {
+                max_output_bytes: 64,
+            },
+        )
+        .expect_err("a zero budget refuses every admission");
+    assert!(
+        matches!(
+            err,
+            WriterError::QuotaExceeded {
+                requested: _,
+                available: 0
+            }
+        ),
+        "with the typed refusal naming zero available, not some other error: {err:?}"
+    );
+    let after: Vec<String> = std::fs::read_dir(&set_dir)
+        .expect("readable")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(after, before, "and the refusal leaves no file behind");
+
+    // Reads still work *after* the refusal, so the session is starved
+    // rather than poisoned.
+    let mut replayed_after = Vec::new();
+    starved
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                replayed_after.push(record.event().sequence.get());
+            }
+            true
+        })
+        .expect("replay still works after a refused admission");
+    assert_eq!(
+        replayed_after,
+        vec![1, 2],
+        "history is unchanged and still readable"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

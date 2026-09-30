@@ -10,7 +10,17 @@ history. No real session data is touched; tests use fixture roots only.
 
 One finite budget per session: `QuotaConfig { budget_bytes: u64 }` with a
 recommended default of 1 GiB (an engineering choice, not a measured target;
-see `eve-architecture.md`). The budget is explicit host configuration on every
+see `eve-architecture.md`). **Zero is a budget, not a mistake**: it is a
+read-only session in which every admission is refused and every read still
+answers. That matters most for a session that already has history — it is
+not a budget one *ran out of*, but one it was opened with, and a session
+that cannot be read at zero could not be exported after a quota was shrunk
+to nothing. The whole rule is measured
+(`a_zero_budget_is_a_read_only_session_not_a_broken_one`): two acknowledged
+records, reopened at zero, still open, still report their high-water and
+index, still replay in full, refuse every admission with the typed
+`QuotaExceeded`, and still replay afterwards — starved, not poisoned, and
+leaving no file behind. The budget is explicit host configuration on every
 open: only the durability mode persists in header metadata, so reopening with
 a different `QuotaConfig` enforces the new limit. A quota change is an
 explicit owner action, never automatic.
