@@ -78,8 +78,16 @@ fn main() {
             } else {
                 VERSION
             };
+            // A matching version is required to negotiate; whether any
+            // capability family is offered is a separate decision, so
+            // `no-caps` negotiates cleanly and then offers nothing.
+            let capabilities = if mode == "no-caps" {
+                "{}"
+            } else {
+                "{\"tools\":{},\"resources\":{},\"prompts\":{}}"
+            };
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"{version}\",\"capabilities\":{{\"tools\":{{}},\"resources\":{{}},\"prompts\":{{}}}},\"serverInfo\":{{\"name\":\"fixture-mcp\",\"version\":\"0.1.0\"}}}}}}"
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"{version}\",\"capabilities\":{capabilities},\"serverInfo\":{{\"name\":\"fixture-mcp\",\"version\":\"0.1.0\"}}}}}}"
             )
         } else if trimmed.contains("\"method\":\"tools/list\"") {
             "{\"jsonrpc\":\"2.0\",\"id\":ID,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo text\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"}},\"required\":[\"text\"]}},{\"name\":\"fail\",\"description\":\"always fails\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"slow\",\"description\":\"never answers\",\"inputSchema\":{\"type\":\"object\"}}]}}"

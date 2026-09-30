@@ -31,6 +31,18 @@ a silent hang, never a silent downgrade.
 - MCP: `initialize` negotiates the pinned version, then the server's
   `capabilities` decide which families may be called; unknown tools
   fail in `execute` without a round trip when the name is unmapped.
+  The matrix's "negotiate fails, no calls issued" is measured on the
+  consequence rather than the error
+  (`a_failed_or_capless_negotiation_issues_no_calls`): the refusal
+  itself was already tested, but nothing checked what the client could
+  do next. A client whose handshake failed still holds a live stdio pipe
+  to a real server, so what stops it is one flag — and that flag is only
+  correct if it is set *after* the version check. Set it a line early and
+  a version-mismatched server is treated as negotiated, which is the
+  silent downgrade this document rules out reached through a different
+  door. The same fixture pins the capabilities half: a server that
+  negotiates cleanly and offers nothing has every family refused, so
+  `capabilities` really decides rather than merely being recorded.
 - Frontend: `want` lists capability tags; unknown tags fail the
   hello. No defaulted kinds, no assumed versions.
 

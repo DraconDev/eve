@@ -766,3 +766,79 @@ fn http_refuses_non_http_urls() {
     assert!(McpClient::connect_http("h", "http://[::1]:80/", quick()).is_err());
     assert!(McpClient::connect_http("h", "http:///mcp", quick()).is_err());
 }
+
+/// The matrix says a version mismatch means "negotiate fails, no calls
+/// issued". The refusal is tested; the *consequence* is not.
+/// `stdio_rejects_wrong_version` stops at the error and never asks the
+/// client what it can do next, so nothing checked that a client left
+/// un-negotiated is inert.
+///
+/// That is the half worth pinning. A client whose handshake failed still
+/// holds a live stdio pipe to a real server, so every op has a transport
+/// it *could* use. What stops it is the `negotiated` flag, and the flag
+/// is only correct if it is set after the version check rather than
+/// before it. Set it one line too early and a client would treat a
+/// version-mismatched server as negotiated and issue calls against a
+/// protocol the two sides do not share — which is the silent downgrade
+/// the compatibility document rules out, reached through a different
+/// door.
+///
+/// The second assertion is the capabilities half of the same gate: a
+/// server that negotiates cleanly but offers no tools must refuse tool
+/// calls, so `capabilities` really does decide which families may be
+/// called rather than merely being recorded.
+#[test]
+fn a_failed_or_capless_negotiation_issues_no_calls() {
+    // A version-mismatched server. Negotiation fails...
+    let mut client = spawn_fixture("bad-version", None);
+    client
+        .negotiate()
+        .expect_err("the version mismatch is refused");
+    // ...and the client is inert afterwards. Every family refuses, and
+    // it refuses on the negotiation flag rather than on anything the
+    // server said.
+    for (label, outcome) in [
+        ("tools/list", client.list_tools().map(|_| ())),
+        ("resources/list", client.list_resources().map(|_| ())),
+        ("prompts/list", client.list_prompts().map(|_| ())),
+        ("tools/call", client.call_tool("any", "{}").map(|_| ())),
+        ("resources/read", client.read_resource("any").map(|_| ())),
+        ("prompts/get", client.get_prompt("any", "{}").map(|_| ())),
+    ] {
+        match outcome {
+            Err(McpError::Protocol(detail)) => assert!(
+                detail.contains("negotiate first"),
+                "{label} refuses because negotiation never completed: {detail}"
+            ),
+            other => panic!("{label} must be refused, got {other:?}"),
+        }
+    }
+    drop(client);
+
+    // A server that negotiates cleanly but offers no capabilities at
+    // all. Negotiation itself succeeds — the version matched — so the
+    // refusal has to come from the capabilities, not the flag.
+    let mut client = spawn_fixture("no-caps", None);
+    let caps = client
+        .negotiate()
+        .expect("a matching version negotiates even with no capabilities");
+    assert!(
+        !caps.tools && !caps.resources && !caps.prompts,
+        "the fixture really offers nothing: {caps:?}"
+    );
+    match client.list_tools() {
+        Err(McpError::Protocol(detail)) => assert!(
+            detail.contains("did not offer tools"),
+            "tools are refused because the server did not offer them: {detail}"
+        ),
+        other => panic!("tools/list must be refused, got {other:?}"),
+    }
+    assert!(
+        client.call_tool("any", "{}").is_err(),
+        "and so is tools/call: the family is not offered"
+    );
+    assert!(
+        client.list_resources().is_err() && client.list_prompts().is_err(),
+        "every un-offered family is refused the same way"
+    );
+}
