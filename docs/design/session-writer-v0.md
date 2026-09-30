@@ -17,7 +17,7 @@ inode before and after a release, the file outliving every writer, and the
 stale record surviving as evidence; the classic unlink-and-recreate fix is
 what that fixture exists to reject). Mutual exclusion is granted exclusively
 by the kernel (`flock`-style exclusive advisory lock via `try_lock_exclusive`):
-a second `acquire` fails with `LockHeld` while any descriptor is held, exactly
+a second `acquire` fails with `LockError::Held` while any descriptor is held, exactly
 like `O_EXCL` would — but without an unlink race. **"Any descriptor" means
 any**: the kernel lock attaches to the *open file description*, so a forked
 child that inherited the descriptor keeps the lock alive after the parent
@@ -36,15 +36,33 @@ grant or deny ownership. Specifically there is no stale takeover: a dead PID,
 a foreign boot identity, or an ancient heartbeat does NOT authorize removing
 or overriding a held lock, because a PID probe cannot distinguish a live
 holder from a recycled PID and /proc probing is unreliable under containers.
-Stale detection remains valuable for operator diagnostics: `LockHeld` carries
+Stale detection remains valuable for operator diagnostics: `LockError::Held` carries
 the on-disk record verbatim (typed `Held(Option<LockOwner>)`), so the host can
 see the likely previous owner. Crash recovery needs no theft: when the owner
 process dies, the kernel releases its descriptor and the next acquirer takes
 the SAME inode's lock, reading the stale record into `replaced_owner` as
 evidence (`process_exit_releases_lock_without_unlink_or_pid_guessing`).
-A corrupt or partial record refuses acquisition with `LockCorrupt`
-(the bytes are preserved byte-for-byte, never auto-deleted). The lock file and
-its parent directory entry are synced before any journal append is allowed.
+A corrupt or partial record refuses acquisition with `LockError::Corrupt`,
+and the bytes are preserved byte-for-byte, never auto-deleted. The
+variant names were wrong here for a while — this document said `LockHeld` and
+`LockCorrupt`, which are not types, while the same paragraph cited
+`Held(Option<LockOwner>)` correctly — and no test covered a corrupt record at
+all, so nothing would have caught it.
+
+The preservation is an ordering property, not a promise: `acquire` reads the
+owner record with `?` *before* it writes its own. Swallow that read error, or
+move the write ahead of it, and the evidence is silently replaced by a record
+for a process that never ran. All of it is measured
+(`a_corrupt_lock_record_refuses_acquisition_and_is_never_clobbered`; the four
+corrupt shapes each leave the file byte-identical). A short record, a well-sized record with the wrong magic, the magic at the
+wrong offset, and a 100 000-byte file are all refused, the last with only
+`RECORD_LEN + 1` bytes carried into the error, so a hostile lock file is never
+read whole. Two boundaries are as load-bearing: an *empty* lock file is a
+first acquisition rather than damage, and a well-formed 36-byte record is
+accepted with its previous owner kept as evidence, never as a takeover.
+
+The lock file and its parent directory entry are synced before any journal
+append is allowed.
 
 Holding the lock does not depend on wall-clock renewal; `renew(heartbeat)`
 updates the diagnostic field through the owned descriptor and fails closed
