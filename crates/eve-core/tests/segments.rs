@@ -1,4 +1,5 @@
 //! Segment rollover keeps every acknowledged byte and replays incrementally.
+use eve_core::envelope::MAX_ENVELOPE_BYTES;
 use eve_core::journal::{Journal, JournalError, ReplayItem};
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::{Ack, RelaxedLimits, WriteMode, WriterError};
@@ -100,7 +101,6 @@ fn oversized_first_frame_is_admitted_without_sealing_an_empty_head() {
     assert_eq!(bytes[1], raw(2));
 }
 
-#[test]
 /// A crash between `create_new` and the first frame leaves a header-only
 /// trailing segment. The contract says that segment is *not* deleted:
 /// open accepts it as the active head and the next append continues
@@ -216,6 +216,7 @@ fn an_empty_trailing_segment_is_kept_and_the_next_append_continues_in_it() {
     );
 }
 
+#[test]
 fn rollover_is_lossless_and_byte_exact_across_segments() {
     let root = dir("rollover");
     let set_dir = root.join("set.segments");
