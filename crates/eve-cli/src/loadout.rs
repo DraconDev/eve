@@ -844,6 +844,90 @@ mod tests {
         assert!(error.contains("plain file name"), "{error}");
     }
 
+    /// The "sibling binaries are absolute and executable" half of the
+    /// preflight list is enforced entirely by `is_executable`, and it
+    /// had no fixture. The existing
+    /// `sibling_binary_resolution_rejects_non_plain_names` covers the
+    /// *other* half — rejecting `../eve-fs` before any lookup happens —
+    /// so the executable bit itself was never asserted anywhere in the
+    /// workspace.
+    ///
+    /// That is a quiet failure mode rather than a loud one. If the
+    /// executable check were relaxed, a non-executable file sitting
+    /// beside the binary would pass preflight, the plugin would be
+    /// registered, and the failure would surface much later as a spawn
+    /// error from the supervisor — with nothing connecting it back to a
+    /// manifest that should never have been accepted.
+    ///
+    /// The gate has three distinct refusal reasons and each is pinned
+    /// separately, because they fail for different reasons and a later
+    /// `metadata.is_file()` check would mask a broken mode test.
+    #[test]
+    fn a_sibling_binary_must_be_a_file_with_the_executable_bit() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-loadout-exec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+
+        // Absent: a name that resolves to nothing is not a binary.
+        let missing = dir.join("not-here");
+        assert!(
+            !is_executable(&missing),
+            "a path that does not exist is never an executable sibling"
+        );
+
+        // Present but not a file. A directory beside the binary is the
+        // case that a file-only check has to catch, because metadata
+        // succeeds and the mode could plausibly look executable.
+        let as_dir = dir.join("a-directory");
+        std::fs::create_dir_all(&as_dir).expect("directory created");
+        assert!(
+            !is_executable(&as_dir),
+            "a directory is not an executable sibling, however its mode reads"
+        );
+
+        // Present, a regular file, but with no executable bit. This is
+        // the case the preflight list actually names.
+        let plain = dir.join("plain-file");
+        std::fs::write(&plain, b"#!/bin/sh\n").expect("file written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))
+                .expect("mode is set");
+            assert!(
+                !is_executable(&plain),
+                "a readable file with no executable bit is refused"
+            );
+
+            // And the same file becomes acceptable with the bit set, so
+            // the refusal above is about the mode and not about the
+            // file, the path, or the shebang.
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
+                .expect("mode is set");
+            assert!(
+                is_executable(&plain),
+                "the same file with the executable bit is accepted"
+            );
+
+            // A directory can carry the bit too, so the file check and
+            // the mode check are genuinely independent.
+            std::fs::set_permissions(&as_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("mode is set");
+            assert!(
+                !is_executable(&as_dir),
+                "an executable *directory* is still refused: the file check \
+                 is not redundant with the mode check"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn linked_library_crate_is_validated_without_subprocess_shape() {
         let loadout = load_default_loadout().expect("manifest parses");

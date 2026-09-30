@@ -43,6 +43,18 @@ bundle before spawning anything:
 - sibling binaries are absolute and executable, while git is resolved
   from `EVE_GIT_BINARY` or `PATH`.
 
+The executable half of that was enforced but never asserted. The preflight
+refuses a path-shaped name such as `../eve-fs` before any lookup, and that
+was covered; the executable bit itself was not, in any fixture anywhere. It
+is a quiet failure rather than a loud one — relax the check and a
+non-executable file beside the binary passes preflight, the plugin is
+registered, and the failure surfaces much later as a supervisor spawn error
+with nothing tying it back to the manifest that should never have been
+accepted. The two conditions are also independent rather than one check
+twice: a directory can carry the executable bit, and a file can lack it, so
+both are pinned separately
+(`a_sibling_binary_must_be_a_file_with_the_executable_bit`).
+
 Activation is transactional. A registry or supervisor failure removes
 already committed plugin IDs in reverse order and shuts down children.
 The active catalog is merged with the host shell/edit catalog and is
