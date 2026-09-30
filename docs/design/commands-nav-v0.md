@@ -34,8 +34,16 @@ nested dirs (one level: `<dir>/*.md`). Per file: oversize, bad name,
 stem/name mismatch, missing separator, empty body → typed
 `AssetError` naming the file and the reason.
 
-- Same name + byte-identical body in two dirs → deduped (first dir
+- Same name + identical **body** in two dirs → deduped (first dir
   wins, recorded as `shadowed_identical` — convergent, not an error).
+  The comparison is on the body alone, so a shadowed file may differ in
+  its description and the first directory's description is the one kept.
+  That description is not retained anywhere else, and `identical_shadows`
+  reports the pair as identical when the files were not — worth knowing
+  before relying on the report to tell you two files match
+  (`dedupe_compares_bodies_so_a_differing_description_is_shadowed_silently`,
+  which also pins that a *body* difference with matching descriptions is
+  still a collision naming both files).
 - Same name + different body → `Collision` naming both files; the
   index keeps the first and reports every collision. There is no
   merge and no precedence magic beyond first-dir-wins.

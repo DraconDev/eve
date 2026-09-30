@@ -238,3 +238,99 @@ fn missing_directory_is_fatal_but_malformed_files_are_not() {
         "an unreadable directory itself fails: {error}"
     );
 }
+
+/// The collision rule compares the **body** only, so two assets sharing
+/// a name and a body are deduped however their headers differ. The
+/// existing `identical_bodies_dedupe_first_dir_wins` writes the same
+/// text twice, so it never reaches this case, and `identical_shadows`
+/// is reported as identical even when it is not — a file carrying a
+/// different description is dropped and its description disappears with
+/// no record beyond a name the operator reads as a byte-for-byte copy.
+///
+/// That is a deliberate reading of the documented rule, so the
+/// behaviour is what is pinned here: the first directory wins whole,
+/// including its description, and a header difference is *not* a
+/// collision. The sharp part is that a differing description is the one
+/// difference that is invisible afterwards — nothing in the index or
+/// the report retains it, which is exactly why the fixture asserts the
+/// description that survives rather than only the dedupe.
+///
+/// A body difference remains a collision even when the descriptions
+/// match, so the two paths are checked against each other rather than
+/// one being inferred from the other.
+#[test]
+fn dedupe_compares_bodies_so_a_differing_description_is_shadowed_silently() {
+    let first_root = root("desc-shadow");
+    let a = first_root.join("a");
+    let b = first_root.join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    // Same name, same body, different description.
+    let first = write(
+        &a,
+        "review.md",
+        "# review\n> Review the working diff.\n---\nLook at {args}.\n",
+    );
+    let shadow = write(
+        &b,
+        "review.md",
+        "# review\n> A completely different description.\n---\nLook at {args}.\n",
+    );
+
+    let report = CommandIndex::discover(&[&a, &b]).expect("dirs read");
+    assert!(
+        report.collisions.is_empty(),
+        "a description difference is not a collision: the rule compares bodies"
+    );
+    assert_eq!(
+        report.identical_shadows,
+        vec![("review".to_string(), shadow)],
+        "and the shadowed file is still recorded, so the drop is not silent"
+    );
+    let kept = report.index.get("review").expect("review is indexed");
+    assert_eq!(kept.source, first, "the first directory wins the asset");
+    assert_eq!(
+        kept.description, "Review the working diff.",
+        "and it wins the description too — the second file's description is \
+         not retained anywhere, which is the case the equal-body fixture \
+         never reached"
+    );
+
+    // The same shape with a *body* difference is a collision, and both
+    // files are named, so the two rules stay distinguishable.
+    let other = root("desc-collision");
+    let a = other.join("a");
+    let b = other.join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let first = write(
+        &a,
+        "ship.md",
+        "# ship\n> Same description.\n---\nShip {args} now.\n",
+    );
+    let second = write(
+        &b,
+        "ship.md",
+        "# ship\n> Same description.\n---\nDeploy {args} later.\n",
+    );
+    let report = CommandIndex::discover(&[&a, &b]).expect("dirs read");
+    assert_eq!(
+        report.collisions.len(),
+        1,
+        "a body difference is a collision even with identical descriptions"
+    );
+    assert!(
+        report.identical_shadows.is_empty(),
+        "and it is never reported as a shadow"
+    );
+    let collision = &report.collisions[0];
+    assert_eq!(collision.name, "ship");
+    assert_eq!(collision.kept, first, "naming the file that was kept");
+    assert_eq!(collision.dropped, second, "and the file that was dropped");
+    assert_eq!(
+        report.index.get("ship").unwrap().source,
+        first,
+        "with no merge and no precedence beyond first-dir-wins"
+    );
+}
