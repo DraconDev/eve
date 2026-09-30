@@ -51,7 +51,16 @@ driver over the existing adapter, journal, and approval seams.
    (tool-call correlation ids and the per-round assistant turns) is
    in memory: it is not journaled and not rebuilt on open, so a
    crash, `/cancel`, or `/restore` between rounds ends the line
-   rather than resuming it. What is durable is billing: every round
+   rather than resuming it. **The negative is pinned, not just the
+   replay** (`a_reopened_session_does_not_resume_an_interrupted_chain`):
+   a chain paused on an unanswer approval is dropped without an answer
+   and the session reopened — no chain, no prompt comes back, and no
+   second provider round is requested, because the mock is scripted
+   with round 0 alone. That is the half a durability feature would
+   silently break: journaling the chain would bring back a paused
+   line with its prompt already settled, firing a side effect with
+   nobody at the keyboard, while every replay assertion still held.
+   What is durable is billing: every round
    already committed its text turn and its `CallUsage` before the
    next round started, so an interrupted line keeps the tokens it
    spent and never bills them twice. **Both halves are pinned across a

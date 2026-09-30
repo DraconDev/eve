@@ -10194,6 +10194,74 @@ mod tests {
         assert_eq!(count, 1, "/resume keeps it at one");
     }
 
+    /// A reopened session does not resume an interrupted chain.
+    ///
+    /// The durability claim has two halves and only one was ever
+    /// asserted. `an_interrupted_line_keeps_the_usage_it_already_spent`
+    /// proves billing survives, and the replay tests prove text
+    /// replays — but every one of them lets the chain finish or cancels
+    /// deliberately. Nothing pinned the *negative*: "the assembled
+    /// chain is in memory: it is not journaled and not rebuilt on open,
+    /// so a crash ... between rounds ends the line rather than resuming
+    /// it".
+    ///
+    /// The tempting regression is a durability feature: journal the
+    /// chain so a line survives a restart. Then a line paused on an
+    /// approval would come back with the prompt gone and a restored
+    /// session grant, and a side effect would fire with nobody at the
+    /// keyboard — silently, because the replay assertions still hold.
+    ///
+    /// So: pause a chain on a pending approval, drop the session
+    /// without answering (a crash), and reopen. No chain, no prompt,
+    /// and — the sharp edge — no second provider request, because the
+    /// server is scripted with round 0 alone.
+    #[test]
+    fn a_reopened_session_does_not_resume_an_interrupted_chain() {
+        let dir = scratch();
+        // One turn only: if the reopened session resumed the chain it
+        // would dial for a round this server never scripts.
+        let (base_url, bodies, server) = script_server(vec![sse_tool_turn_with_usage(
+            "on it",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+            11,
+            7,
+        )]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut live, "run it");
+        server.join().expect("server drains");
+        assert!(
+            live.view.permission().is_some(),
+            "the plan is waiting for its answer"
+        );
+        assert!(live.followup.is_some(), "the chain is open and paused");
+        // Crash: drop mid-chain without answering the prompt.
+        drop(live);
+
+        let reopened = session(&dir, None);
+        assert!(
+            reopened.followup.is_none(),
+            "the assembled chain is not rebuilt on open"
+        );
+        assert!(
+            reopened.view.permission().is_none(),
+            "no prompt comes back for a chain nobody is watching"
+        );
+        assert_eq!(
+            bodies.lock().expect("reads").len(),
+            1,
+            "the reopened session must not dial for the next round"
+        );
+        // The half that *is* durable still holds: round 0's spend.
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(billed.turns, 1, "billing survives; the chain does not");
+        assert_eq!(billed.total, 18, "round 0's tokens stay on the ledger");
+        drop(reopened);
+    }
+
     #[test]
     fn an_interrupted_line_keeps_the_usage_it_already_spent() {
         // Round 0 answers with a tool call, so the line opens a follow-up
