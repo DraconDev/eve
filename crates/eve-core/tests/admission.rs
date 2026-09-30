@@ -738,3 +738,127 @@ fn reconcile_quota_refusal_stays_quiet_and_in_memory() {
     assert_eq!(writer.unknown_calls(), vec![call("orphan")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `open` without the unwrap, for locating the least budget a segment
+/// set can be created at.
+fn try_open(budget: u64, set_dir: &std::path::Path) -> Option<LockedSegmentWriter> {
+    LockedSegmentWriter::create_or_recover_with_quota(
+        set_dir,
+        session(),
+        eve_core::writer::WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: budget,
+        },
+    )
+    .ok()
+    .map(|(writer, _)| writer)
+}
+
+/// A segment directory under its own parent. The quota root is the
+/// *parent* of the segment directory, so two segment sets sharing one
+/// parent share one budget and account for each other's bytes.
+fn isolated(root: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    let parent = root.join(tag);
+    std::fs::create_dir_all(&parent).unwrap();
+    parent.join("set.segments")
+}
+
+/// "Reserve all or refuse; partial reservations never escape the gate"
+/// and "the rejected call ... leaves no reservation behind" were never
+/// measured. `exhaustion_rejects_dispatch_before_any_effect` opens a
+/// budget that cannot admit *anything*, so every call is refused
+/// whatever the gate does with the ones it took: a gate that reserved
+/// intent, then failed on output, then returned without releasing would
+/// pass that test unchanged.
+///
+/// Only a budget admitting real calls first can show that a *refused*
+/// gate reserves zero, and only the right remaining room shows a
+/// *partial* leak. A leak needs room for one class but not all three —
+/// with no room the first reserve fails too, so a single saturated
+/// budget catches nothing, and with room for all three nothing is
+/// refused at all. The sweep walks the room down in sixteenths of an
+/// admission, sampling that band instead of hoping one budget lands in
+/// it, with a fresh isolated writer each time so nothing carries over.
+///
+/// The reservation and the creation floor are both measured, so no
+/// earmark or header constant is hardcoded here.
+#[test]
+fn a_refused_admission_leaves_no_reservation_behind() {
+    let dir = root("noleak");
+    // A worst-case intent frame, so one class is a real share of the
+    // reservation and the leak band is wide enough to sample.
+    let intent = 8_192u64;
+    let config = AdmissionConfig {
+        max_output_bytes: 128,
+    };
+
+    // The least budget a segment set can be created at: below it the
+    // refusal happens in creation and never reaches the gate.
+    let (mut low, mut high) = (0u64, 1u64 << 20);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if try_open(mid, &isolated(&dir, &format!("f{mid:012}"))).is_some() {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    let floor = high;
+    assert!(floor > 0, "creation has a cost: {floor}");
+
+    let mut calibration = open(&isolated(&dir, "cal"), 1 << 30, 1 << 20);
+    let before = calibration.quota_total();
+    calibration
+        .admit_call(call("c-cal"), branch(), intent, config)
+        .expect("an unlimited budget admits");
+    let per_call = calibration.quota_total() - before;
+    assert!(per_call > 0, "an admission reserves something: {per_call}");
+    drop(calibration);
+
+    let step = (per_call / 16).max(1);
+    let mut refusals = 0usize;
+    let mut admissions = 0usize;
+    // Two admissions of room down to none: the threshold is at one, so
+    // the sweep brackets it and then samples all the way below it,
+    // where the room fits some classes but not all three.
+    for k in 0..32u64 {
+        let room = per_call * 2 - k * step;
+        let mut writer = open(&isolated(&dir, &format!("s{k:02}")), floor + room, 1 << 20);
+        let held = writer.quota_total();
+        let free = writer.quota_available();
+        match writer.admit_call(call(&format!("c-{k}")), branch(), intent, config) {
+            Ok(_) => admissions += 1,
+            Err(error) => {
+                assert!(
+                    matches!(error, WriterError::QuotaExceeded { .. }),
+                    "k={k} at room {room} refused for another reason: {error}"
+                );
+                refusals += 1;
+                assert_eq!(
+                    writer.quota_total(),
+                    held,
+                    "k={k} at room {room}: the refused call reserved {} bytes of a \
+                     reservation it never received",
+                    writer.quota_total() as i64 - held as i64
+                );
+                assert_eq!(
+                    writer.quota_available(),
+                    free,
+                    "k={k} at room {room}: and left {} fewer bytes for the next caller",
+                    free as i64 - writer.quota_available() as i64
+                );
+            }
+        }
+    }
+    assert!(
+        refusals >= 8,
+        "the sweep must sample the band, not one point in it: {refusals} refusals"
+    );
+    assert!(
+        admissions >= 1,
+        "and must admit at some budgets, or it proves nothing: {admissions} admissions"
+    );
+}

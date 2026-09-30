@@ -46,7 +46,14 @@ No side-effecting dispatch runs without an admission:
 2. If `accounted_total + intent + output + terminal > budget`, reject with
    `storage_quota_exceeded` before dispatch. The rejected call never
    dispatches — no subprocess spawn, no plugin invocation, no journal
-   write — and leaves no reservation behind.
+   write — and leaves no reservation behind. That last half is a
+   measurement, not a reading of the code: a gate that took intent,
+   then failed on output, then returned without releasing would leak,
+   and a saturated budget cannot see it because with no room the first
+   reserve fails too. `a_refused_admission_leaves_no_reservation_behind`
+   sweeps the remaining room down in sixteenths of an admission with a
+   fresh writer each time, and every refusal must leave `quota_total`
+   and `quota_available` bit-for-bit unchanged.
 3. Read-only work (replay, summaries, high-water, export reads) bypasses
    the gate: a saturated session stays inspectable.
 
