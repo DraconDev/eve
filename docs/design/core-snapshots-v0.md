@@ -86,6 +86,19 @@ calls:      u32 count, then per call:
 durability: u8       (0 strict, 1 relaxed)
 ```
 
+The `u32` count must agree with the entries that follow, and that agreement
+is measured in both directions
+(`a_call_count_that_disagrees_with_its_entries_is_refused`): a count below
+the entry count and a count above it — including `u32::MAX` — are both
+refused, while the true count with a repaired checksum still loads.
+
+The agreement turns out to be defended in three independent places, and
+only the third is load-bearing enough for a fixture to catch. Reading past
+the end runs out of input; an empty id fails id validation; and surplus
+bytes left by a short count trip the no-trailing-bytes rule. Relaxing
+either of the first two changes nothing observable, so the fixture's value
+is precisely that it pins the rule which is *not* redundant.
+
 The checksum is a non-cryptographic integrity check (torn writes, bitrot):
 it detects accidental corruption with overwhelming probability and costs no
 dependency. It is not an adversary defense — the journal is authoritative,

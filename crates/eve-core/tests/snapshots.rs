@@ -1460,3 +1460,137 @@ fn a_custom_entry_is_invisible_to_calls_but_still_advances_coverage() {
         "and the call set is identical either way"
     );
 }
+
+/// The payload begins with a `u32` call count that must agree with the
+/// entries that follow, and nothing tests that agreement. Every existing
+/// fixture publishes a state the encoder and decoder produced together, so
+/// the count is never wrong by construction.
+///
+/// A wrong count is not a field-value defect like a flipped version word —
+/// it is a structural one, and the decoder defends it in two places at
+/// once: reading past the entries runs out of input, and a count that is
+/// too low leaves the surplus entries to be read as the trailing durability
+/// byte and then trips the no-trailing-bytes rule. Both directions are
+/// exercised, because a fixture that only shortened the count would pass
+/// against a decoder that trusted it in one direction.
+///
+/// Editing the count means editing the payload, and the payload is
+/// checksummed, so the fixture repairs the checksum. That repair is the
+/// part most likely to be quietly wrong, so it is **self-checked** against
+/// the untouched file first: if recomputing the checksum of a pristine file
+/// did not reproduce the file byte-for-byte, the helper is wrong and the
+/// test says so instead of quietly asserting nothing.
+#[test]
+fn a_call_count_that_disagrees_with_its_entries_is_refused() {
+    let dir = root("count");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).expect("reduces");
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .expect("the first publication succeeds");
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let good = std::fs::read(&path).expect("the published snapshot");
+    let loads = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|l| l.is_some())
+    };
+    assert!(
+        loads().unwrap(),
+        "the published snapshot loads to begin with"
+    );
+    assert_eq!(
+        state.calls.len(),
+        3,
+        "the fixture needs several entries, so a wrong count is meaningful"
+    );
+
+    // The count is the first u32 of the *payload*; the payload's length is
+    // a separate file-header field that precedes it. Layout:
+    // magic(8) | format(4) | reducer(4) | session | branch | covered(8)
+    //         | payload_len(8) | payload[count(4) ...] | checksum(8)
+    const COUNT: std::ops::Range<usize> = 43..47;
+    const PAYLOAD_LEN: std::ops::Range<usize> = 35..43;
+    let fnv1a64 = |bytes: &[u8]| {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    };
+    // Recompute the trailing checksum over the payload, which ends where
+    // the checksum begins.
+    let repair = |bytes: &mut Vec<u8>| {
+        let payload_len = u64::from_le_bytes(
+            bytes[PAYLOAD_LEN.clone()]
+                .try_into()
+                .expect("the payload length field is eight bytes"),
+        ) as usize;
+        let payload_end = bytes.len() - 8;
+        let start = payload_end - payload_len;
+        let sum = fnv1a64(&bytes[start..payload_end]);
+        bytes[payload_end..].copy_from_slice(&sum.to_le_bytes());
+    };
+
+    // Self-check: repairing an untouched file must be a no-op. Without
+    // this, a helper that computed the checksum over the wrong span would
+    // make every case below fail for the wrong reason — or, worse, pass.
+    let mut round_tripped = good.clone();
+    repair(&mut round_tripped);
+    assert_eq!(
+        round_tripped, good,
+        "the checksum helper reproduces a pristine file exactly; if it does \
+         not, the cases below would be testing the helper and not the count"
+    );
+    std::fs::write(&path, &round_tripped).expect("rewritten");
+    assert!(
+        loads().unwrap(),
+        "and the repaired file is still a snapshot the loader accepts"
+    );
+
+    // A count below the number of entries: the surplus is read as the
+    // durability byte and then trips the trailing-bytes rule.
+    for count in [0u32, 1, 2] {
+        let mut bytes = good.clone();
+        bytes[COUNT.clone()].copy_from_slice(&count.to_le_bytes());
+        repair(&mut bytes);
+        std::fs::write(&path, &bytes).expect("the variant is written");
+        assert_eq!(
+            loads().unwrap(),
+            false,
+            "a count of {count} against {} entries is refused rather than \
+             silently truncating the call list",
+            state.calls.len()
+        );
+    }
+
+    // A count above the number of entries: reading past the end runs out
+    // of input.
+    for count in [4u32, 0xffff_ffff] {
+        let mut bytes = good.clone();
+        bytes[COUNT.clone()].copy_from_slice(&count.to_le_bytes());
+        repair(&mut bytes);
+        std::fs::write(&path, &bytes).expect("the variant is written");
+        assert_eq!(
+            loads().unwrap(),
+            false,
+            "a count of {count} against {} entries is refused rather than \
+             reading past the payload",
+            state.calls.len()
+        );
+    }
+
+    // The real count, with the checksum repaired, still loads — so the
+    // refusals above are about the count and not about the repair.
+    let mut correct = good.clone();
+    repair(&mut correct);
+    std::fs::write(&path, &correct).expect("rewritten");
+    assert!(
+        loads().unwrap(),
+        "the true count with a repaired checksum loads, so the cases above \
+         are about the count and nothing else"
+    );
+}
