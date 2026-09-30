@@ -347,3 +347,113 @@ mod tests {
         ));
     }
 }
+
+/// The name rules — lowercase ASCII alphanumerics plus `-`, 1..=64
+/// characters, matching the file stem — are a separate gate from the
+/// stem cross-check, and no fixture reached them.
+/// `malformed_shapes_rejected` covers a missing title, a missing
+/// separator, an empty body, and a stem mismatch, but not one name
+/// validity case: not the length cap, not a case, not a character the
+/// alphabet does not contain.
+///
+/// That is an operator-facing rule with a boundary in it, and the
+/// boundary is where an off-by-one hides. `len() <= MAX_NAME_LEN` is
+/// inclusive, so a 64-character name is legal and a 65-character name is
+/// not; nothing said so anywhere. The character rule is the other half:
+/// an operator who writes `Review.md` or `my_command.md` gets a silently
+/// malformed asset rather than a discovered one, and a file the scan
+/// skips is a file the operator believes is installed.
+///
+/// Each rejected character class is pinned separately rather than as
+/// one "bad name" case, because a rule written as an allow-list and a
+/// rule written as a deny-list fail on different inputs: an allow-list
+/// rejects everything unlisted, a deny-list admits anything not
+/// forbidden. The positive cases pin the other end, so a mutation that
+/// rejects all hyphens or all digits is caught too.
+#[test]
+fn asset_names_are_lowercase_ascii_alnum_or_dash_within_the_length_cap() {
+    let parse = |name: &str| {
+        parse_asset(
+            name,
+            &format!("# {name}\n---\nbody text\n"),
+            Path::new("fixture.md"),
+        )
+    };
+
+    // The cap is inclusive at 64 and exclusive at 65.
+    let at_cap = "a".repeat(MAX_NAME_LEN);
+    assert!(
+        parse(&at_cap).is_ok(),
+        "a {MAX_NAME_LEN}-character name is exactly at the cap and is legal"
+    );
+    let over_cap = "a".repeat(MAX_NAME_LEN + 1);
+    assert!(
+        matches!(parse(&over_cap), Err(AssetError::BadName { .. })),
+        "one character over the cap is refused"
+    );
+
+    // The character class: letters, digits, and a single internal dash
+    // are what a name may contain.
+    for good in [
+        "a",
+        "review",
+        "review-the-diff",
+        "a1",
+        "1",
+        "0",
+        "a-b-c-d",
+        "----",
+    ] {
+        assert!(
+            parse(good).is_ok(),
+            "{good:?} is within the name rules and must be discovered"
+        );
+    }
+
+    // An empty name cannot reach a header at all, but the rule is
+    // stated as 1..=MAX_NAME_LEN, so it is pinned directly.
+    assert!(
+        !valid_name(""),
+        "an empty name is never valid, whatever the parser does with it"
+    );
+
+    // Each rejected character class, one at a time. Control characters
+    // are checked against the rule alone: a newline never reaches the
+    // name check, because the header parser rejects the line first, so
+    // asserting a particular error for it would be asserting a detail
+    // of header parsing rather than of the name rules.
+    for bad in [
+        "Review", // uppercase
+        "REVIEW",
+        "my_command",  // underscore
+        "my.command",  // dot
+        "my command",  // space
+        "my/command",  // slash
+        "my\\command", // backslash
+        "my:command",  // colon
+        "café",        // non-ASCII
+        "レビュー",    // non-ASCII script
+    ] {
+        assert!(
+            matches!(parse(bad), Err(AssetError::BadName { .. })),
+            "{bad:?} is outside the name rules and must be refused, not \
+             silently discovered under a mangled name"
+        );
+        assert!(!valid_name(bad), "{bad:?} must also fail the rule directly");
+    }
+    for control in ["tab\there", "new\nline", "bell\u{7}"] {
+        assert!(
+            !valid_name(control),
+            "{control:?} is outside the name rules even though the header \
+             parser rejects it before the name check is reached"
+        );
+    }
+
+    // And the rule itself, independent of any parse, so a parser change
+    // cannot quietly redefine what a name is.
+    assert!(valid_name("ok-name-1"));
+    assert!(!valid_name("Ok-Name-1"));
+    assert!(!valid_name("ok_name_1"));
+    assert!(!valid_name(&"a".repeat(MAX_NAME_LEN + 1)));
+    assert!(valid_name(&"a".repeat(MAX_NAME_LEN)));
+}

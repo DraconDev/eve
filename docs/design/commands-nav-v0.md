@@ -18,6 +18,15 @@ Look at {args} and report issues in priority order.
 
 - Line 1 must be `# <name>` where `<name>` matches the file stem and
   the command-name rules (lowercase ASCII alnum + `-`, 1..=64 chars).
+  Those name rules are a gate in their own right and are now measured
+  (`asset_names_are_lowercase_ascii_alnum_or_dash_within_the_length_cap`):
+  the length cap is **inclusive**, so a 64-character name is legal and 65
+  is not, and each rejected character class is pinned separately because
+  an allow-list and a deny-list fail on different inputs. This matters
+  more than it looks — an operator who writes `Review.md` or
+  `my_command.md` gets a silently malformed asset rather than a
+  discovered one, and a file the scan skips is a file the operator
+  believes is installed.
 - Optional `> description` lines (each ≤ 256 chars) follow.
 - A `---` separator ends the header; the remainder is the prompt body.
 - `{args}` in the body expands to the invocation's argument text
