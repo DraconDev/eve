@@ -17,7 +17,7 @@ a silent hang, never a silent downgrade.
 | Core minor revisions | 1.x | 1.y | same major, candidate minor ≤ reader minor | newer minor or other major refused |
 | Plugin protocol | `"0.1.0"` | `"1.0.0"` | handshake reply `"0.1.0"` or `"1.0.0"`; negotiated version recorded | `FrameError::VersionMismatch`, connection terminal |
 | Plugin manifest | absent `manifest_version` | `"manifest_version": 1` | absent (v0) or `1`, same shape | any other value refused explicitly |
-| Provider wire | implicit v0 (no version field) | same | exact struct match; unknown fields, duplicates, bad values fail | refused by the wire validator |
+| Provider wire | implicit v0 (no version field) | same | bad values fail: the strict parser rejects a non-integer, a truncated object, and trailing bytes | refused by the wire validator |
 | MCP | protocolVersion `2025-03-26` | same (external spec, pinned) | exact echo only | negotiate fails, no calls issued |
 | Frontend contract | — | `CONTRACT_VERSION = 1` | exact match; unknown capability tags fail the hello | `Version`/`Capability` refusal, no session |
 
@@ -64,7 +64,21 @@ Each surface carries a version-parameterized fixture matrix, not a
 handful of one-off tests:
 
 - core: `(reader ∈ {V0, V1, 1.2-style}) × (record ∈ {V0, V1, other})`
-  → accept/refuse per the table. The `accepts` predicate is unit-tested
+  → accept/refuse per the table. The provider-wire row above was also wrong in two of three counts, and is
+now corrected: the parser **retains** duplicate keys rather than refusing
+them, resolving a lookup to the last occurrence, and it retains unknown
+fields rather than rejecting them. Only "bad values fail" is true. A
+duplicate is therefore resolved *silently*, which sits badly beside this
+document's promise that anything outside the matrix is "refused fast with a
+named error — never a silent hang, never a silent downgrade"; the honest
+statement is that the provider wire has no version surface to negotiate and
+no duplicate-key rejection, so a shape validator must do its own checking
+(`duplicate_keys_and_unknown_fields_are_retained_not_refused`, which pins
+both the last-wins resolution and the fact that the pairs survive parse
+un-collapsed, so a first-wins lookup would disagree with itself depending on
+order).
+
+The `accepts` predicate is unit-tested
   against the full grid, but the wire is only ever a **V1 reader**, so
   the rows the shipped decoder can express are measured end to end through
   `encode_envelope`/`decode_envelope` — its own version, the

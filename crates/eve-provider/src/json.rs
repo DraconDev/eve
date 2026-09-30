@@ -443,6 +443,83 @@ pub fn esc(body: &str) -> String {
 mod tests {
     use super::{parse, parse_floats, JVal};
 
+    /// The compatibility matrix claims the provider wire refuses
+    /// "unknown fields, duplicates, bad values" under an exact struct
+    /// match. Two of those three are not what the parser does, and the
+    /// difference is not cosmetic: a duplicate key is resolved *silently*
+    /// to the last occurrence, and an unknown field is retained rather
+    /// than rejected. The document promises refusals "never a silent
+    /// hang, never a silent downgrade", so the behaviour is pinned here
+    /// and the document corrected to match it, rather than the parser
+    /// changed to match the document.
+    ///
+    /// Duplicates are not even deduplicated: both pairs survive in the
+    /// value and only *lookup* collapses them. That is observable, and it
+    /// is why reading the same key twice gives the same answer every
+    /// time. A first-wins lookup would disagree with itself depending on
+    /// order, which is the failure mode worth excluding.
+    #[test]
+    fn duplicate_keys_and_unknown_fields_are_retained_not_refused() {
+        let json = |text: &str| parse(text.as_bytes()).expect("the document parses");
+        let object = |text: &str| match json(text) {
+            JVal::Obj(pairs) => pairs,
+            other => panic!("expected an object, got {other:?}"),
+        };
+
+        // Duplicates survive as separate pairs...
+        let pairs = object("{\"a\":1,\"a\":2}");
+        assert_eq!(
+            pairs.len(),
+            2,
+            "a duplicate key is not collapsed at parse time: {pairs:?}"
+        );
+        // ...and lookup resolves to the last one, deterministically.
+        assert_eq!(
+            json("{\"a\":1,\"a\":2}").get("a"),
+            Some(&JVal::Int(2)),
+            "the last occurrence wins"
+        );
+        assert_eq!(
+            json("{\"a\":1,\"a\":2,\"a\":3}").get("a"),
+            Some(&JVal::Int(3)),
+            "and it is the last, not the first or the middle"
+        );
+        let repeated = json("{\"a\":1,\"a\":2}");
+        assert_eq!(
+            repeated.get("a"),
+            repeated.get("a"),
+            "a repeated lookup agrees with itself"
+        );
+
+        // The same holds inside a nested object, so a shape validator
+        // reading a nested response body gets no duplicate detection.
+        let nested = json("{\"o\":{\"k\":1,\"k\":2}}");
+        let inner = nested.get("o").expect("the nested object is present");
+        assert_eq!(
+            inner.get("k"),
+            Some(&JVal::Int(2)),
+            "nested duplicates resolve the same way"
+        );
+
+        // Unknown fields are retained rather than refused.
+        let unknown = object("{\"id\":\"x\",\"surprise\":1}");
+        assert_eq!(
+            unknown.len(),
+            2,
+            "an unknown field is kept, not rejected: {unknown:?}"
+        );
+        assert_eq!(
+            json("{\"id\":\"x\",\"surprise\":1}").get("id"),
+            Some(&JVal::Str("x".to_string())),
+            "and the known field beside it still reads back"
+        );
+
+        // Bad values are the half that does fail, so the distinction is
+        // real rather than the parser being uniformly permissive.
+        assert!(parse(b"{\"a\":1.5}").is_err(), "a non-integer is refused");
+        assert!(parse(b"{\"a\":").is_err(), "a truncated object is refused");
+    }
+
     #[test]
     fn strict_path_still_rejects_decimals() {
         // Protocol paths keep integer-only behavior: a decimal
