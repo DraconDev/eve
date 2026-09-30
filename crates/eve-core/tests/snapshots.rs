@@ -1115,3 +1115,82 @@ fn a_snapshot_from_another_version_falls_back_rather_than_being_read() {
          about the version words and nothing else"
     );
 }
+
+/// The validation list ends with "trailing bytes → None", and that rule
+/// has no fixture. The corruption test flips a payload byte and the
+/// rejection test truncates; neither appends, so a file with garbage
+/// after its checksum was never exercised.
+///
+/// The check is one line — `if !input.is_empty()` after the trailing
+/// checksum — and it is the only thing standing between a snapshot file
+/// and a *concatenated* one. Nothing else would notice: the extra bytes
+/// come after every field the decoder reads, and the checksum covers the
+/// payload, not the tail. So a crash that wrote a second record after a
+/// first, or a filesystem that appended slack, would load as a valid
+/// resume state, and a host would resume from a file that is not the
+/// file that was published.
+///
+/// The fixture appends rather than corrupts, because that is the shape
+/// the rule exists for, and it checks both directions: a byte is enough
+/// to refuse, and the same file without it loads. It also covers a
+/// *long* tail, which is what a double write would actually leave.
+#[test]
+fn a_snapshot_with_trailing_bytes_is_refused() {
+    let dir = root("trailing");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(
+            &reduce_resume_state(refs, false).expect("reduces"),
+            &session(),
+            &branch(),
+            snap_config(),
+            &mut ledger,
+        )
+        .expect("the first publication succeeds");
+    let path = dir.join("core.snapshots/snap-000007.snap");
+    let good = std::fs::read(&path).expect("the published snapshot");
+    let loads = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|l| l.is_some())
+    };
+    assert!(
+        loads().unwrap(),
+        "the published snapshot loads to begin with"
+    );
+
+    // A single trailing byte is enough. Nothing the decoder reads is
+    // affected, so only the explicit rule can catch this.
+    for (label, tail) in [
+        ("one byte", vec![0u8]),
+        ("a zero-length-looking word", vec![0u8; 4]),
+        ("a whole second record's worth", vec![0xa5; 4096]),
+    ] {
+        let mut bytes = good.clone();
+        bytes.extend_from_slice(&tail);
+        std::fs::write(&path, &bytes).expect("the extended file is written");
+        assert_eq!(
+            loads().unwrap(),
+            false,
+            "a file with {label} after its checksum is refused, not read as \\
+             a valid resume state: the extra bytes sit past every field the \\
+             decoder touches and past the checksum's coverage"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "and the refused file is left exactly as found, for owner inspection"
+        );
+    }
+
+    // The same file without the tail loads, so the refusals are about the
+    // trailing bytes and not about a store that has stopped working.
+    std::fs::write(&path, &good).expect("restored");
+    assert!(
+        loads().unwrap(),
+        "the untouched snapshot loads again, so the rule is the tail and \\
+         nothing else"
+    );
+}

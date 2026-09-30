@@ -145,7 +145,16 @@ caller replays the journal:
    value, which no accept-future loosening would have let through.
 3. Session or branch mismatch → None (a snapshot never crosses sessions).
 4. Payload length past the cap, trailing bytes, `covered` mismatch, or
-   checksum failure → None (corrupted snapshots are discarded as caches;
+   checksum failure → None. Trailing bytes carry their own rule and their
+   own fixture, because nothing else would notice them
+   (`a_snapshot_with_trailing_bytes_is_refused`): the extra bytes sit past
+   every field the decoder reads and past the checksum's coverage, so a
+   snapshot that had something *concatenated* onto it — a second write
+   after a first, a filesystem appending slack — would otherwise load as a
+   valid resume state. A single trailing byte is enough to refuse, and
+   there is no tolerance for a short one: a "padded writer" allowance of
+   even eight bytes is a regression, not a convenience. Corrupted
+   snapshots are discarded as caches;
    the file is left for owner inspection, not deleted, not repaired
    (`a_rejected_snapshot_is_left_exactly_as_it_was_found`: a corrupt, a
    truncated, and an oversize cache are each rejected *and left byte-for-
