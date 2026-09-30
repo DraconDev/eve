@@ -16,10 +16,31 @@ One segment set per session is a directory chosen by the host (e.g.
 `seg-000002.evej`, …). There is no manifest file: the dense numeric order IS
 the manifest, so there is no second source of truth to reconcile after a
 crash. Gaps in the numeric order refuse to open (missing history is a visible
-error, never a silent skip) (`gap_refuses_open`). Unknown files in the directory are ignored only
-if they do not match the `seg-*.evej` pattern; lock (`*.lock`) and recovery
-(`*.recovery`) sidecars live next to their segment, never inside another
-segment's bytes.
+error, never a silent skip) (`gap_refuses_open`). Lock (`*.lock`) and
+recovery (`*.recovery`) sidecars live next to their segment, never inside
+another segment's bytes.
+
+**A stray file is refused, not ignored.** An earlier revision of this
+document said unknown files were "ignored only if they do not match the
+`seg-*.evej` pattern". That was false, and the false part is the
+consequential part: nothing silently skips an unrecognised name, because
+the quota scan has to classify every byte in the session root before it
+can bound the budget. It knows six classes — `seg-*`+`.evej`,
+`*.recovery`, `*.lock`, `snap-*`, `*.tmp` (and session-state scratch),
+`*.cache` — and answers `Corrupt("foreign file in session root")` for
+anything else. So `README` dropped beside the segments refuses the open
+rather than being skipped.
+
+Matching the pattern and being accounted for are different questions, and
+the answer to each is measured
+(`stray_files_are_accounted_or_refused_never_ignored`): every accounted
+sidecar class leaves history untouched; `seg-abc.evej` is classified as a
+segment but rejected by the lister's digit rule, so it is accounted and
+never indexed; `README` and `notes.txt` refuse; a plain subdirectory is
+walked and costs nothing; and a *directory* named `seg-000009.evej` is
+recursed into before it is classified, so nothing accounts for it and the
+lister sees a gap where the file would have been. Matching the pattern is
+necessary but not sufficient to be seen.
 
 Each segment is a complete self-validating journal file in the EVE-08/EVE-09
 framing: magic `EVEJ`, u32 BE format version, u16 session header, optional v2

@@ -676,3 +676,124 @@ fn segments_disagreeing_on_writer_metadata_refuse_to_open() {
         "the intact set still replays completely, so the splice is the only fault"
     );
 }
+
+/// The doc said "unknown files in the directory are ignored only if
+/// they do not match the `seg-*.evej` pattern". That is false as
+/// written, and the false part is the consequential part: a stray file
+/// does not get ignored, it makes the session refuse to open.
+///
+/// The refusal comes from the quota scan, not the segment lister. The
+/// scan walks the session root and must classify every byte to bound
+/// the budget, so it knows exactly six name classes — `seg-*`+`.evej`,
+/// `*.recovery`, `*.lock`, `snap-*`, `*.tmp` (and session-state
+/// scratch), `*.cache` — and answers `Corrupt("foreign file in session
+/// root")` for anything else. `README` and `notes.txt` are in that
+/// anything-else bucket.
+///
+/// So "matches the pattern" and "is accounted for" are different
+/// questions, and the test pins all four answers rather than the one
+/// the doc guessed.
+#[test]
+fn stray_files_are_accounted_or_refused_never_ignored() {
+    /// A fresh two-plus-segment set, its replay, and the directory to
+    /// drop a stray into.
+    fn fresh(tag: &str) -> (std::path::PathBuf, Vec<u64>) {
+        let set_dir = dir(tag).join("set.segments");
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            config(),
+        )
+        .unwrap();
+        for seq in 1..=4u64 {
+            writer.append(&raw(seq)).unwrap();
+        }
+        drop(writer);
+        let (seqs, _) = stream_set(&set_dir);
+        (set_dir, seqs)
+    }
+
+    // 1. Every class the scan accounts for is invisible to history.
+    for (tag, name) in [
+        ("recovery", "seg-000001.eve.recovery"),
+        ("tmp", "scan-in-progress.tmp"),
+        ("snapshot", "snap-000001.evejs"),
+        ("cache", "replay.cache"),
+    ] {
+        let (set_dir, before) = fresh(&format!("stray-{tag}"));
+        std::fs::write(set_dir.join(name), b"sidecar").unwrap();
+        let (after, _) = stream_set(&set_dir);
+        assert_eq!(
+            after, before,
+            "{name} is accounted and leaves history alone"
+        );
+    }
+
+    // 2. A name the scan classes as a segment but the lister's digit
+    //    rule rejects is accounted yet never read as history. This is
+    //    the half of the doc's sentence that is true.
+    let (set_dir, before) = fresh("stray-nonumeric");
+    std::fs::write(set_dir.join("seg-abc.evej"), b"not a segment").unwrap();
+    let (after, _) = stream_set(&set_dir);
+    assert_eq!(
+        after, before,
+        "a non-numeric seg-* name is accounted but not indexed, so history is unchanged"
+    );
+
+    // 3. The false half: an unaccountable name is refused, not ignored.
+    //    Each case gets its own set, because the first refusal leaves a
+    //    directory nobody can open again.
+    for (tag, name) in [("readme", "README"), ("notes", "notes.txt")] {
+        let (set_dir, _) = fresh(&format!("stray-foreign-{tag}"));
+        std::fs::write(set_dir.join(name), b"stray").unwrap();
+        let opened = LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            config(),
+        );
+        assert!(
+            opened.is_err(),
+            "{name} was ignored; it must refuse instead"
+        );
+        assert!(
+            matches!(
+                opened.err(),
+                Some(WriterError::Journal(JournalError::Corrupt(
+                    "foreign file in session root"
+                )))
+            ),
+            "{name} refuses for the right reason"
+        );
+    }
+
+    // 4. Matching the pattern is necessary but not sufficient to be
+    //    seen: a *directory* named like a segment is recursed into
+    //    before it is ever classified, so nothing accounts for it and
+    //    the lister sees a gap where the file would have been.
+    let (set_dir, _) = fresh("stray-dir-segment");
+    std::fs::create_dir_all(set_dir.join("seg-000009.evej")).unwrap();
+    let opened =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, config());
+    assert!(
+        matches!(
+            opened.err(),
+            Some(WriterError::Journal(JournalError::Corrupt(
+                "segment gap refuses open"
+            )))
+        ),
+        "a directory wearing a segment name is a gap, not a stray to skip"
+    );
+
+    // A plain subdirectory is walked and found empty, so it costs
+    // nothing and breaks nothing — the tolerance is real, and stops
+    // at names, not at directories.
+    let (set_dir, before) = fresh("stray-subdir");
+    std::fs::create_dir_all(set_dir.join("nested")).unwrap();
+    let (after, _) = stream_set(&set_dir);
+    assert_eq!(
+        after, before,
+        "an empty subdirectory is walked, not refused"
+    );
+}
