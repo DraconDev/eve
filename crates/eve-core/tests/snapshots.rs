@@ -842,3 +842,114 @@ fn the_loader_selects_the_highest_covered_snapshot_numerically() {
         "a stray file beside the snapshots does not displace the latest"
     );
 }
+
+/// "At most one `.snap` is retained after a successful publication" is a
+/// retention claim, and it is observable in a way the previous snapshot
+/// fixture could not be: the directory itself. Publish twice and the
+/// second publication must leave exactly one snapshot, because the
+/// superseded one is swept.
+///
+/// The sweep and the loader do not use the same predicate, and that
+/// asymmetry is the substance here. `latest` parses each stem as a
+/// number and skips anything unparseable; `supersede` matches the name
+/// lexically and deletes every `snap-*.snap` except the one just
+/// written. So a file the loader would never consider is still swept
+/// away by the next publication. Both halves are pinned, because a
+/// sweep that quietly adopted the loader's stricter rule would start
+/// leaving files behind that the doc says cannot survive, and a sweep
+/// that widened past the name would delete a publication's own scratch
+/// or a file it has no business touching.
+///
+/// Publication scratch is the other half. A `.tmp` is not a `.snap`,
+/// so it survives a sweep — which is what makes it a chargeable crash
+/// orphan rather than something the next publication cleans up for free.
+#[test]
+fn publication_sweeps_every_snapshot_name_and_only_the_newest_survives() {
+    let dir = root("sweep");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let (store, mut ledger) = open_store(&dir);
+    let snaps = dir.join("core.snapshots");
+
+    // An earlier, smaller state, so the second publication covers more.
+    // `refs` is already `Vec<&[u8]>`, which is what the reducer takes.
+    let early = reduce_resume_state(refs[..3].to_vec(), false).expect("a prefix reduces");
+    let late = reduce_resume_state(refs, false).expect("the full set reduces");
+    assert!(
+        early.covered < late.covered,
+        "the two publications must differ, got {} and {}",
+        early.covered.get(),
+        late.covered.get()
+    );
+
+    store
+        .publish(&early, &session(), &branch(), snap_config(), &mut ledger)
+        .expect("the first publication succeeds");
+    let first = snaps.join(format!("snap-{:06}.snap", early.covered.get()));
+    assert!(first.is_file(), "the first snapshot is on disk");
+
+    // Files a later publication must deal with: a superseded snapshot
+    // with a lower covered, names the loader refuses to parse, and
+    // neighbours the sweep has no business touching.
+    let good = std::fs::read(&first).expect("the first snapshot's bytes");
+    let recode = |covered: u64| {
+        let mut bytes = good.clone();
+        bytes[27..35].copy_from_slice(&covered.to_le_bytes());
+        bytes
+    };
+    let stale = snaps.join("snap-000002.snap");
+    std::fs::write(&stale, recode(2)).expect("a stale snapshot");
+    std::fs::write(snaps.join("snap-9.snap"), recode(9)).expect("an unpadded name");
+    std::fs::write(snaps.join("snap-0000ff.snap"), vec![0u8; 8]).expect("an unparseable stem");
+    let scratch = snaps.join("snap-000099.snap.tmp");
+    std::fs::write(&scratch, vec![7u8; 4]).expect("publication scratch");
+    let bystander = snaps.join("notes.txt");
+    std::fs::write(&bystander, b"not a snapshot").expect("an unrelated file");
+
+    store
+        .publish(&late, &session(), &branch(), snap_config(), &mut ledger)
+        .expect("the second publication succeeds");
+
+    let surviving: Vec<String> = std::fs::read_dir(&snaps)
+        .expect("snapshot directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("snap-") && name.ends_with(".snap"))
+        .collect();
+    assert_eq!(
+        surviving,
+        vec![format!("snap-{:06}.snap", late.covered.get())],
+        "exactly one snapshot survives, and it is the one just written: \\
+         {surviving:?}"
+    );
+    // The sweep is lexical, so names the loader would refuse to parse are
+    // swept too. Asserting this is asserting the two predicates differ.
+    assert!(
+        !snaps.join("snap-9.snap").exists() && !snaps.join("snap-0000ff.snap").exists(),
+        "the sweep matches names, not parsed stems: {surviving:?}"
+    );
+    // Scratch and unrelated files are not snapshots and are left alone.
+    assert!(
+        scratch.is_file(),
+        "publication scratch survives the sweep, which is what keeps a crash \\
+         orphan chargeable rather than quietly reclaimed"
+    );
+    assert!(
+        bystander.is_file(),
+        "and a file the store has no business touching is left alone"
+    );
+    // The survivor is the newest, and it loads.
+    assert_eq!(
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|loaded| loaded.map(|state| state.covered.get()))
+            .unwrap(),
+        Some(late.covered.get()),
+        "and the retained snapshot is the one the second publication wrote"
+    );
+}

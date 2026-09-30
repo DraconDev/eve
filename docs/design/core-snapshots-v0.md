@@ -28,7 +28,20 @@ store would never produce turns up. It is therefore measured
 path the store reports. Whether the comparison is strictly `>`, and how a
 malformed stem is ranked, are not observable through that seam and are
 deliberately not asserted. At most
-one `.snap` is retained after a successful publication; crash orphans (a
+one `.snap` is retained after a successful publication, and that is measured
+through the directory rather than through any store report
+(`publication_sweeps_every_snapshot_name_and_only_the_newest_survives`).
+
+The sweep and the loader deliberately do not use the same predicate, and
+asserting that they differ is the point. `latest` parses each stem as a
+number and skips anything unparseable; the sweep matches the name lexically
+and removes every `snap-*.snap` except the one just written. A file the
+loader would never consider is therefore still swept away — so a sweep that
+quietly adopted the loader's stricter rule would begin leaving files behind
+that this document says cannot survive. The sweep is equally bounded: a
+`.tmp` is not a `.snap` and survives, which is what keeps a crash orphan
+chargeable rather than quietly reclaimed, and a file the store has no
+business touching is left alone. Crash orphans (a
 `.tmp`, or two `.snap` files) stay charged until the next publication or
 owner cleanup — temporary space stays charged, never silently freed.
 
