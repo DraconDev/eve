@@ -5,7 +5,7 @@
 
 use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_OUTPUT_BYTES, METHODS};
 use eve_core::ids::PluginId;
-use eve_supervise::{SuperviseConfig, Supervisor};
+use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,15 @@ fn spawn() -> Supervisor {
 }
 
 fn call(supervised: &mut Supervisor, params: &str) -> Result<Vec<u8>, i32> {
+    call_failure(supervised, params).map_err(|failure| failure.code)
+}
+
+/// The same call, keeping the whole error reply. The frame layer
+/// rejects a message holding `"`, `\`, or any byte outside 32..=126
+/// (`token` in `eve-plugin-api::framing`), so a handler that returned
+/// unsanitized text would not reach the caller as its own error at
+/// all — only the code tells you the difference.
+fn call_failure(supervised: &mut Supervisor, params: &str) -> Result<Vec<u8>, CallFailure> {
     supervised
         .call(
             &plugin(),
@@ -45,7 +54,6 @@ fn call(supervised: &mut Supervisor, params: &str) -> Result<Vec<u8>, i32> {
             Duration::from_secs(30),
         )
         .expect("transport works")
-        .map_err(|failure| failure.code)
 }
 
 fn workspace(name: &str) -> PathBuf {
@@ -137,6 +145,127 @@ fn stderr_merges_once_under_one_separator() {
         "every stderr byte is kept: {}",
         out.len()
     );
+}
+
+/// The nonzero-exit *message* was never asserted: `call` throws the
+/// message away and keeps only the code, so `nonzero_exit_reports_status`
+/// proved `-32020` arrived and nothing more. Yet the message is the
+/// half that can break the wire.
+///
+/// `head_line` sanitizes to the frame layer's token alphabet, and that
+/// is load-bearing, not cosmetic: `Frame::validate` rejects any error
+/// message holding `"`, `\`, or a byte outside 32..=126, and
+/// `eve-bash`'s `reply` then *discards the correlation* and falls back
+/// to an uncorrelated `-32603 invalid_handler_output`. A command whose
+/// output contained a quote would therefore have answered "invalid
+/// handler output" and lost its exit status entirely, with no test
+/// anywhere noticing.
+///
+/// The scripts are written to files rather than inlined, so the test
+/// states the exact hostile bytes the shell emits instead of
+/// double-escaping them through JSON.
+#[test]
+fn nonzero_exit_head_is_sanitized_for_the_frame_layer() {
+    /// The frame layer's own predicate, restated so this test fails
+    /// with the offending message rather than as a bare -32603.
+    fn encodes_as_a_token(message: &str) -> bool {
+        !message.is_empty()
+            && message.len() <= 1024
+            && message
+                .bytes()
+                .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    let root = workspace("head");
+    let script = root.join("hostile.sh");
+    // Prints a double quote, a backslash, an embedded tab, and two
+    // non-ASCII bytes, then a blank line, then exits 7.
+    std::fs::write(
+        &script,
+        "printf '%s\\n' 'q\"uote and back\\slash'\n\
+         printf '%b\\n' 'mid\\tdle'\n\
+         printf '%b\\n' 'caf\\303\\251'\n\
+         \n\
+         exit 7\n",
+    )
+    .expect("hostile script written");
+
+    let mut supervised = spawn();
+    let failed = call_failure(
+        &mut supervised,
+        &format!(r#"{{"command": "sh {}"}}"#, script.display()),
+    )
+    .expect_err("nonzero exit fails");
+    // The load-bearing assertion: an unsanitized head turns this into
+    // the uncorrelated -32603 fallback, not -32020.
+    assert_eq!(
+        failed.code, -32020,
+        "the exit status survived, so the head was sanitized: {:?}",
+        failed.message
+    );
+    assert!(
+        encodes_as_a_token(&failed.message),
+        "the reply encodes as a frame token: {:?}",
+        failed.message
+    );
+    assert!(
+        failed.message.starts_with("exit-status(7): "),
+        "the head is carried under the status: {:?}",
+        failed.message
+    );
+    assert!(
+        failed.message.contains("q'uote and back/slash"),
+        "a double quote becomes an apostrophe and a backslash a slash: {:?}",
+        failed.message
+    );
+    assert!(
+        failed.message.contains("mid dle"),
+        "an embedded tab becomes a space: {:?}",
+        failed.message
+    );
+    assert!(
+        failed.message.contains("caf ") && !failed.message.contains('é'),
+        "non-ASCII becomes a space, not a multi-byte frame: {:?}",
+        failed.message
+    );
+    // Blank lines are skipped and survivors joined, so the head is
+    // one line however many the command wrote.
+    assert!(
+        !failed.message.contains('\n'),
+        "no newline reaches the frame: {:?}",
+        failed.message
+    );
+
+    // A silent nonzero exit still says something.
+    let silent = call_failure(&mut supervised, r#"{"command": "exit 9"}"#)
+        .expect_err("silent nonzero exit fails");
+    assert_eq!(silent.code, -32020);
+    assert_eq!(silent.message, "exit-status(9): <empty>");
+
+    // The 896-char cap exists because the frame limit is 1024: an
+    // uncapped head would exceed it and downgrade to -32603.
+    let root = workspace("headlong");
+    let script = root.join("long.sh");
+    std::fs::write(&script, "printf 'L%.0s' $(seq 1 4000)\nexit 5\n").expect("long script written");
+    let long = call_failure(
+        &mut supervised,
+        &format!(r#"{{"command": "sh {}"}}"#, script.display()),
+    )
+    .expect_err("long nonzero exit fails");
+    assert_eq!(
+        long.code,
+        -32020,
+        "a 4000-byte head still encodes: {}",
+        long.message.len()
+    );
+    assert!(
+        encodes_as_a_token(&long.message),
+        "the capped head is a frame token: {}",
+        long.message.len()
+    );
+    // The plugin survives both.
+    let out = call(&mut supervised, r#"{"command": "echo alive"}"#).expect("alive");
+    assert_eq!(out, b"alive\n");
 }
 
 #[test]

@@ -83,7 +83,14 @@ documented intent rather than as a checked fact.
   carrying the first non-blank output lines sanitized to the
   frame layer's token alphabet (printable ASCII, no `"`/`\`),
   because error replies must encode as single-line frames
-  (`nonzero_exit_reports_status`). The call
+  (`nonzero_exit_reports_status` pins the code;
+  `nonzero_exit_head_is_sanitized_for_the_frame_layer` pins the
+  message). The sanitizing is load-bearing, not cosmetic: the frame
+  layer rejects an error message holding `"`, `\`, or a byte outside
+  32..=126, and this plugin's `reply` then drops the correlation and
+  falls back to an uncorrelated `-32603 invalid_handler_output`. The
+  head is also capped at 896 chars under that layer's 1024-byte
+  message limit; a longer head downgrades the same way. The call
   never blocks past `timeout_ms` plus a bounded reap.
 
 ## Errors
