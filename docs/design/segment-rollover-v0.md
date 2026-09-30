@@ -198,6 +198,19 @@ base sequence read from the writer instead of assumed — so the sequence
 check cannot fire first and mask what is being measured. Reading the set as
 either session refuses, from opposite ends.
 
+`replay_session_dir` also promises to take no session lock and keep no
+quota ledger, and the lock half is a concurrency claim that had no fixture —
+it is the one a reader actually depends on, because a reader that took the
+lock would block behind any live writer and six call sites could be stalled
+by a session being written to. The fixture inverts the usual direction:
+rather than proving the lock is exclusive, it holds the set lock from a
+separate writer handle and then reads. If the read path wanted that lock it
+would fail with `Lock(Held)`; the history comes back whole, and the live
+writer still appends densely afterwards, which it could not do if the reader
+had taken and released the lock. The no-ledger half is checked by comparing
+every file under the session root, the quota root included, before and after
+a read (`replay_session_dir_reads_while_a_writer_holds_the_set_lock`).
+
 The same early-stop rule holds for `replay_session_dir`, which is the
 entry point the frontend, CLI, loop, eval, subagent, and queue use, and it
 had no fixture at all — every other test of that function drove the visitor

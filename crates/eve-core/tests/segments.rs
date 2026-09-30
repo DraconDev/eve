@@ -1457,3 +1457,93 @@ fn replay_session_dir_stops_early_without_opening_later_segments() {
         "the rest of the segment drains without being delivered"
     );
 }
+
+/// `replay_session_dir` promises to take no session lock and keep no
+/// quota ledger. The no-ledger half follows from the read-only fixtures
+/// already here, but the no-lock half is a *concurrency* claim and was
+/// untested — and it is the one a reader actually depends on. A reader
+/// that took the lock would block behind any live writer, so the
+/// frontend, CLI, loop, eval, subagent, and queue could all be stalled
+/// by a session being written to.
+///
+/// The fixture holds the set lock from a separate writer handle and
+/// then reads. If the read path acquired the same lock it would fail
+/// with `Lock(Held)`; if it correctly ignores the lock, the history
+/// comes back whole. That inverts the usual direction: instead of
+/// proving the lock is exclusive, it proves a reader does not want it.
+///
+/// The second half is that a reader creates no quota state. A ledger
+/// writes, and the read-only proof last time covered the *files*; this
+/// covers the accounting, by checking the set directory and its parent
+/// are byte-for-byte unchanged by a read on a session with a real
+/// budget behind it.
+#[test]
+fn replay_session_dir_reads_while_a_writer_holds_the_set_lock() {
+    let root = dir("concurrent-replay");
+    let set_dir = root.join("set.segments");
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, config())
+            .unwrap();
+    for seq in 1..=3u64 {
+        writer.append(&raw(seq)).unwrap();
+    }
+    // `writer` still holds the session lock for `set_dir` and is alive
+    // for the whole read below. A reader that wanted the lock would be
+    // refused here.
+    let mut delivered = Vec::new();
+    eve_core::segments::replay_session_dir(&set_dir, &session(), |item| {
+        if let ReplayItem::Record(record) = item {
+            delivered.push(record.event().sequence.get());
+        }
+        true
+    })
+    .expect("a reader does not contend for the session lock");
+    assert_eq!(
+        delivered,
+        vec![1, 2, 3],
+        "and sees the whole acknowledged history while a writer is live"
+    );
+
+    // The writer is untouched by the read: it still owns the lock and
+    // still appends densely, which it could not do if the reader had
+    // taken and released it.
+    writer
+        .append(&raw(4))
+        .expect("the live writer still appends after a concurrent read");
+    assert_eq!(writer.summaries().len(), 4, "and its segment set advanced");
+
+    // A read creates no quota or accounting state. The quota root is the
+    // parent of the segment directory, so both are compared.
+    let before: Vec<(String, Vec<u8>)> = list_files(&root);
+    eve_core::segments::replay_session_dir(&set_dir, &session(), |_| true)
+        .expect("a second read succeeds");
+    assert_eq!(
+        list_files(&root),
+        before,
+        "a read leaves no ledger, temp, or lock file behind"
+    );
+}
+
+/// Every regular file under `dir`, as (relative name, bytes), sorted, so
+/// two points in time compare exactly.
+fn list_files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).expect("readable") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let name = path
+                    .strip_prefix(dir)
+                    .expect("under the root")
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((name, std::fs::read(&path).expect("readable")));
+            }
+        }
+    }
+    out.sort();
+    out
+}
