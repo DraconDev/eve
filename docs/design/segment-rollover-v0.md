@@ -112,6 +112,23 @@ per segment: `{ index, base_sequence: Option<Sequence>, count: u64,
 bytes: u64 }`. The builder scans each segment by reading its header plus
 per-frame u32 lengths only (bounded 1..=1_048_576 reads, exactly the journal
 framing walk), never `read_to_string` and never retaining whole envelopes.
+Both edges of that bound are measured
+(`a_frame_exactly_at_the_cap_is_decoded_and_one_byte_over_is_refused`): a
+frame declaring one byte over the cap is refused as `RecordSize` before
+anything is decoded, and a frame declaring exactly the cap is *read* and
+fails at the decode instead. That second half is the one worth having —
+every earlier fixture declared only 0 or one byte over, so a cap written
+`>=` rather than `>` would refuse a maximum-legal frame and pass anyway.
+Both fixtures write the bytes their length declares, because a buffer sized
+to the declared length *including* its 4-byte prefix leaves the reader four
+bytes short, and a short frame is a torn tail, which is repaired rather than
+refused.
+
+The bound is an error contract, not a memory-safety property: the length is
+checked before the buffer is sized, but a regression there returns the same
+`RecordSize` and is only visible as an allocator abort on a smaller host.
+The cap is enforced at two sites independently, so removing either one alone
+still refuses an oversize frame.
 An empty trailing segment contributes `base_sequence: None, count: 0`. The
 builder validates dense cross-segment sequences from the frame walk itself;
 it does not trust filenames for anything but order.

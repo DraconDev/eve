@@ -798,3 +798,86 @@ fn stray_files_are_accounted_or_refused_never_ignored() {
         "an empty subdirectory is walked, not refused"
     );
 }
+
+/// "The builder scans each segment by reading its header plus per-frame
+/// u32 lengths only (bounded 1..=1_048_576 reads)" was bounded only on
+/// one side. `journal.rs` checks a corrupt length against
+/// `MAX_ENVELOPE_BYTES`, but every existing fixture declares 0 or
+/// 1 048_577 — one byte *over* the cap — so the edge itself was never
+/// walked. A cap written `>=` instead of `>` would refuse a
+/// maximum-legal frame and every test would still pass.
+///
+/// Both sides of the edge are measured here, and each frame is written
+/// with the bytes its length declares. That matters: sizing the buffer
+/// to the declared length *including* the 4-byte prefix leaves the
+/// reader four bytes short, and a short frame is a torn tail, which is
+/// repaired rather than refused. A fixture built that way would report
+/// a clean open for the wrong reason.
+///
+/// **What this does not prove:** the check's position relative to the
+/// allocation. Moving `vec![0; length]` above the cap check yields the
+/// same `RecordSize`, because the allocation succeeds on a host with
+/// room and is never observable from outside otherwise — a regression
+/// there only shows up as an allocator abort on a smaller machine. The
+/// bound is therefore asserted as an error contract, not as a
+/// memory-safety property.
+#[test]
+fn a_frame_exactly_at_the_cap_is_decoded_and_one_byte_over_is_refused() {
+    /// A one-record set plus one hand-built frame appended after it, so
+    /// the walk reaches the corrupt length with the valid prefix
+    /// already behind it and exactly one frame to judge.
+    fn set_with_trailer(tag: &str, frame: Vec<u8>) -> std::path::PathBuf {
+        let set_dir = dir(tag).join("set.segments");
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+            &set_dir,
+            session(),
+            WriteMode::Strict,
+            config(),
+        )
+        .unwrap();
+        writer.append(&raw(1)).unwrap();
+        drop(writer);
+        let mut segment = std::fs::OpenOptions::new()
+            .append(true)
+            .open(set_dir.join("seg-000001.evej"))
+            .expect("the sealed segment is appendable on disk");
+        std::io::Write::write_all(&mut segment, &frame).expect("the frame lands on disk");
+        segment.sync_all().expect("the frame is durable");
+        set_dir
+    }
+
+    /// `declared` counts the payload only; see the note above.
+    fn frame_of(declared: usize) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(declared + 4);
+        frame.extend_from_slice(&(declared as u32).to_be_bytes());
+        frame.extend(std::iter::repeat_n(b'x', declared));
+        frame
+    }
+
+    let open = |set_dir: &std::path::Path| -> Result<(), String> {
+        LockedSegmentWriter::create_or_recover(set_dir, session(), WriteMode::Strict, config())
+            .map(|_| ())
+            .map_err(|error| format!("{error:?}"))
+    };
+
+    // One byte over: the length alone decides, and nothing is decoded.
+    let over_cap = MAX_ENVELOPE_BYTES + 1;
+    let set_dir = set_with_trailer("length-over-cap", frame_of(over_cap));
+    assert!(
+        matches!(open(&set_dir), Err(ref error) if error.contains("RecordSize")),
+        "a {over_cap}-byte frame over the {MAX_ENVELOPE_BYTES} cap is refused as RecordSize: {:?}",
+        open(&set_dir)
+    );
+
+    // Exactly at the cap is legal to declare, and must be *read*: the
+    // payload is not an envelope, so this one fails at the decode. That
+    // it fails there rather than on the length is what pins the cap as
+    // `>` and not `>=`.
+    let at_cap = MAX_ENVELOPE_BYTES;
+    let set_dir = set_with_trailer("length-at-cap", frame_of(at_cap));
+    assert!(
+        matches!(open(&set_dir), Err(ref error) if error.contains("Envelope")),
+        "a frame exactly at the cap passes the length check and fails the decode: {:?}",
+        open(&set_dir)
+    );
+}
