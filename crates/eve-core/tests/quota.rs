@@ -1,6 +1,6 @@
 //! Quota accounting counts crash leftovers and refuses before overshoot.
 use eve_core::journal::JournalError;
-use eve_core::quota::{accounted_len, QuotaConfig, QuotaLedger};
+use eve_core::quota::{accounted_len, CategoryUsage, QuotaConfig, QuotaLedger};
 use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
 use eve_core::writer::{WriteMode, WriterError};
 use eve_core::{
@@ -403,5 +403,119 @@ fn foreign_file_refuses_open() {
             WriterError::Journal(JournalError::Corrupt("foreign file in session root"))
         ),
         "unexpected error: {err}"
+    );
+}
+
+/// The session-root scan classifies every file into one of six named
+/// categories, and the classification table had no fixture at all: no test
+/// anywhere asserted a per-category total. Every existing quota test writes
+/// segments and a lock, so two categories went entirely unexercised and the
+/// rest were only ever seen in aggregate.
+///
+/// The table matters because the categories are reported separately. A
+/// classifier charging a recovery sidecar to `temp` instead of `recovery`
+/// would leave every total looking plausible while a caller reading
+/// `usage().snapshots` to decide whether a publication fits was reading the
+/// wrong number. Nothing about the aggregate would be wrong, so only
+/// per-category assertions catch it.
+///
+/// The classifier is an ordered chain and the *first* matching arm wins,
+/// which is not visible from the name alone. `snap-000009.tmp` matches both
+/// the `snap-` prefix and the `.tmp` suffix, and the `snap-` arm comes
+/// first — so snapshot scratch charges to **snapshots**, not `temp`. That is
+/// defensible (publication reserves against the snapshot category, and a
+/// scratch file is snapshot space) but it is an ordering fact, and
+/// reordering the arms would move a file between buckets with no other
+/// visible effect. Pinning each name to its bucket is what makes such a
+/// reorder loud.
+///
+/// Each class is asserted by name against a scan of an empty root, so no
+/// assertion can be satisfied by a neighbouring class's accounting.
+#[test]
+fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
+    let dir = root("categories");
+    let ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: u64::MAX,
+        },
+        &dir,
+    )
+    .unwrap();
+    // `CategoryUsage::total` is private, so the whole-root figure is
+    // reconstructed from the six public fields. Summing them is also the
+    // point: it makes any category that is charged twice, or not at all,
+    // visible against the per-file costs below.
+    let sum = |usage: CategoryUsage| {
+        usage.segments + usage.recovery + usage.locks + usage.snapshots + usage.temp + usage.caches
+    };
+    let usage = ledger.usage();
+    assert_eq!(sum(usage), 0, "an empty session root is charged nothing");
+
+    // One file per documented class, each of a distinct size so a
+    // mis-charged class cannot accidentally produce the right number.
+    let files: [(&str, &[u8]); 7] = [
+        ("seg-000001.evej", &[7u8; 11]),
+        ("session.evej.recovery", &[8u8; 23]),
+        ("session.evej.lock", &[9u8; 37]),
+        ("snap-000009.snap", &[10u8; 53]),
+        ("snap-000009.tmp", &[11u8; 71]),
+        (".session.cache.tmp.123.4", &[12u8; 97]),
+        // A `.tmp` that does *not* start with snap-. This is the only file
+        // that reaches the `.tmp` arm at all, and without it that arm is
+        // dead code as far as any test is concerned.
+        ("rollover.tmp", &[13u8; 113]),
+    ];
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).expect("fixture file written");
+    }
+
+    let rescanned = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: u64::MAX,
+        },
+        &dir,
+    )
+    .expect("the root still scans");
+    let after = rescanned.usage();
+    let cost = |len: u64| accounted_len(len);
+
+    assert_eq!(
+        after.segments,
+        usage.segments + cost(11),
+        "a segment charges to segments"
+    );
+    assert_eq!(
+        after.recovery,
+        usage.recovery + cost(23),
+        "a recovery sidecar charges to recovery, not to temp or segments"
+    );
+    assert_eq!(
+        after.locks,
+        usage.locks + cost(37),
+        "a lock file charges to locks, its own category"
+    );
+    assert_eq!(
+        after.snapshots,
+        usage.snapshots + cost(53) + cost(71),
+        "a published snapshot charges to snapshots — and so does snapshot \
+         scratch, because the classifier tests the snap- prefix before the \
+         .tmp suffix and the first matching arm wins"
+    );
+    assert_eq!(
+        after.temp,
+        usage.temp + cost(97) + cost(113),
+        "session-state scratch and a plain .tmp charge to temp, while a \
+         snap-*.tmp never reaches the .tmp arm at all"
+    );
+    assert_eq!(
+        after.caches, usage.caches,
+        "and nothing here is a cache: .cache is its own class, keyed on the \
+         suffix, and neither scratch kind is one"
+    );
+    assert_eq!(
+        sum(after),
+        sum(usage) + cost(11) + cost(23) + cost(37) + cost(53) + cost(71) + cost(97) + cost(113),
+        "the categories account for the whole root and nothing is double \
+         counted or dropped"
     );
 }

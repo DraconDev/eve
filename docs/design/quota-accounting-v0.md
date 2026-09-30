@@ -27,6 +27,20 @@ The accounted set is everything under the session root:
 - per-file metadata and allocation overhead (below);
 - outstanding reservations for admitted-but-unsettled work.
 
+The classifier is an **ordered** chain and the first matching arm wins, so
+two of these names are decided by ordering rather than by their suffix.
+`snap-000009.tmp` matches both the `snap-` prefix and the `.tmp` suffix,
+and the `snap-` arm comes first, so snapshot scratch charges to
+**snapshots**, not `temp`; only a `.tmp` that does not begin with `snap-`
+reaches the `temp` arm at all. That is defensible — publication reserves
+against the snapshot category, so its scratch is snapshot space — but it
+is invisible from the name, and reordering the arms would move files
+between buckets with no other visible effect. Each class is therefore
+pinned by name against a scan of an empty root, which is the only way a
+mis-charge shows: every total stays plausible while a caller reading
+`usage().snapshots` to decide whether a publication fits reads the wrong
+number (`the_session_root_scan_charges_each_file_class_to_its_own_category`).
+
 Opening a session scans the whole root and classifies every file. Crash
 leftovers (`*.tmp`, orphan sidecars, empty trailing segments) are counted,
 never ignored: restart accounting equals pre-crash accounting plus any
