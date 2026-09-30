@@ -9510,6 +9510,82 @@ mod tests {
 
     /// Nothing to repair is said plainly, and the exit is a failure so a
     /// script does not read a no-op as a fix.
+    /// The repair moves the goal ledger and nothing else: a corrupt
+    /// *turn* journal has no such path and still refuses the open.
+    ///
+    /// The repair docs say the command "never touches the turn
+    /// journal: a corrupt *turn* journal has no such path and still
+    /// refuses the open." That warning had no test. Every quarantine
+    /// fixture started from an intact turn journal, so nothing could
+    /// tell the repair apart from a broader "make this root open
+    /// again" operation.
+    ///
+    /// The regression this guards is exactly that: widening the
+    /// supported repair into a general one. The repair already
+    /// *acquires* the turn journal's lock, so a "while we are here"
+    /// change that also quarantined or rebuilt a damaged
+    /// `segments/` directory would leave the operator believing their
+    /// goal ledger was the problem, while the actual corruption — the
+    /// turn journal, which has no supported cure — quietly got swept
+    /// aside too.
+    #[test]
+    fn the_goal_repair_never_repairs_a_corrupt_turn_journal() {
+        let dir = scratch();
+        {
+            let mut first = session(&dir, None);
+            type_line(&mut first, "/goal open the goal ledger is not the problem");
+        }
+        let turn = dir.join("segments/seg-000001.evej");
+        let intact = std::fs::read(&turn).expect("a turn segment exists");
+        assert!(!intact.is_empty(), "the session really journaled a turn");
+        std::fs::write(&turn, b"not a journal frame").expect("corrupt turn fixture");
+
+        // The repair still does its one job...
+        let quarantined =
+            quarantine_goal_ledger(&dir).expect("the goal ledger still quarantines cleanly");
+        assert!(
+            quarantined.join("seg-000001.evej").is_file(),
+            "and the goal bytes moved aside: {}",
+            quarantined.display()
+        );
+        assert!(
+            !dir.join("goals/seg-000001.evej").is_file(),
+            "the goal ledger left the live path"
+        );
+        // ...and it left the turn journal exactly as corrupt as it found it.
+        assert_eq!(
+            std::fs::read(&turn).expect("the turn segment is still there"),
+            b"not a journal frame".to_vec(),
+            "the repair never rewrites the turn journal: it has no such path"
+        );
+        // So the root still refuses, because the real corruption stands.
+        let start = std::time::Instant::now();
+        let refused = loop {
+            match ChatSession::open(&dir, None) {
+                Ok(_) => panic!("a corrupt turn journal must still refuse the open"),
+                Err(error)
+                    if error.contains("lock held")
+                        && start.elapsed() < std::time::Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => break error,
+            }
+        };
+        // The refusal names the *loop* journal, and says nothing about
+        // a goal: the goal ledger was already quarantined, so a
+        // goal-flavoured message here would mean the repair had
+        // somehow reached past its one supported path.
+        assert!(
+            refused.contains("corrupt journal"),
+            "the turn journal is still corrupt: {refused}"
+        );
+        assert!(
+            !refused.contains("goal ledger"),
+            "and what blocks the open is the turn journal, not a goal: {refused}"
+        );
+    }
+
     #[test]
     fn the_goal_repair_refuses_a_root_with_no_ledger() {
         let dir = scratch();

@@ -143,7 +143,17 @@ session root (still quota-accounted, never deleted) so the operator
 can read them or rename the directory back once the journal is
 understood. Nothing is repaired automatically, no record is
 recovered, and the command never touches the turn journal: a corrupt
-*turn* journal has no such path and still refuses the open.
+*turn* journal has no such path and still refuses the open. That
+boundary is asserted rather than trusted
+(`the_goal_repair_never_repairs_a_corrupt_turn_journal`): a root
+whose `segments/` is deliberately corrupted still quarantines its
+goal ledger cleanly, leaves the damaged segment byte-for-byte as it
+found it, and then still refuses the open with a *loop* journal
+message and no mention of a goal. The repair already acquires the
+turn journal's lock, so a "while we are here" widening that also
+swept a damaged `segments/` aside would leave the operator believing
+their goal ledger was the problem while the corruption with no
+supported cure was quietly moved out of the way too.
 
 The repair holds both the turn journal's and the goal journal's
 kernel locks across the rename and refuses while either is held —
@@ -158,7 +168,13 @@ refuses a root with no ledger ("no goal ledger at …") and exits
 non-zero, so a script cannot read a no-op as a fix
 (`the_goal_repair_refuses_a_root_with_no_ledger`). Two repairs never
 collide: the name carries a nanosecond timestamp and the pid, and a
-name already taken gets a counter.
+name already taken gets a counter. Only the first half is reachable
+from a fixture — asking for a name, taking it, and asking again gets
+a *different* timestamp, so no test can drive the counter branch, and
+none claims to. Treat the counter as a defensive backstop for a
+same-nanosecond repeat rather than as tested behaviour; what is
+tested is the property it serves, that two repairs of one root move
+the ledger aside twice.
 
 Because the quarantined directory is ordinary session state for
 the quota walk, its bytes stay accounted against the session budget
