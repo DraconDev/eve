@@ -453,3 +453,90 @@ fn a_configured_helper_cannot_defeat_the_call_deadline() {
     );
     assert_eq!(code, -32021, "the deadline is the reported cause");
 }
+
+/// The `GIT_OPTIONAL_LOCKS=0` promise is only worth anything if a
+/// `git/status` call cannot refresh the repo's index, and that was
+/// asserted by nothing: the read-only snapshot checks HEAD, branch,
+/// remotes, and global config, none of which an index refresh moves.
+///
+/// Git refreshes by writing `.git/index.lock` and renaming it over
+/// `.git/index`, so a refresh *replaces* the index — a new inode —
+/// even when the refreshed bytes are identical. Watching the inode
+/// therefore catches the write without a sleep or a strace, and it
+/// stays correct on a filesystem with coarse timestamps, where an
+/// mtime comparison would miss a same-second rewrite.
+///
+/// The fixture proves itself first. The same repository, with the
+/// same staled stat cache, is run through a bare `git status` that
+/// must replace the index. If that control ever stops replacing it,
+/// this test fails loudly instead of passing vacuously.
+#[cfg(unix)]
+#[test]
+fn a_status_call_never_refreshes_the_index() {
+    use std::os::unix::fs::MetadataExt;
+
+    let git = git_binary();
+    let repo = init_repo(&git, "indexlock");
+    let index = repo.join(".git/index");
+
+    /// Rewrites `base.txt` and moves its mtime past the index's own,
+    /// which is the stat mismatch that makes git re-read the entry
+    /// and rewrite it when optional locks are permitted.
+    fn stale(repo: &Path, tag: &str) {
+        let path = repo.join("base.txt");
+        std::fs::write(&path, format!("base\nstale {tag}\n")).expect("fixture writes");
+        std::fs::File::open(&path)
+            .expect("fixture file opens")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .expect("fixture mtime moves past the index");
+    }
+
+    fn inode(path: &Path) -> u64 {
+        std::fs::metadata(path)
+            .expect("the index is readable")
+            .ino()
+    }
+
+    // Control: this fixture really can provoke a refresh.
+    stale(&repo, "control");
+    let before = inode(&index);
+    let bare = std::process::Command::new(&git)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--branch",
+        ])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("bare status runs");
+    assert!(bare.status.success(), "bare status succeeds");
+    assert_ne!(
+        inode(&index),
+        before,
+        "a bare git status did not replace the index, so this fixture can no \
+         longer provoke a refresh and the plugin assertion below is vacuous"
+    );
+
+    // The claim under test, over a freshly staled cache.
+    stale(&repo, "plugin");
+    let before = inode(&index);
+    let mut supervised = spawn(&git);
+    let out = status(&mut supervised, &repo);
+    assert!(
+        out.starts_with("branch=main "),
+        "the call still answers normally: {out:?}"
+    );
+    assert_eq!(
+        inode(&index),
+        before,
+        "git/status refreshed the index: the plugin dropped GIT_OPTIONAL_LOCKS=0"
+    );
+    assert!(
+        !repo.join(".git/index.lock").exists(),
+        "and it took no index lock on the way"
+    );
+}

@@ -19,6 +19,17 @@ Every spawn sets `GIT_OPTIONAL_LOCKS=0` (status never refreshes
 the index), `GIT_TERMINAL_PROMPT=0` (never prompts for
 credentials), and passes `--no-pager`. Stdin is `/dev/null`.
 
+The index half is the load-bearing one and is asserted
+(`a_status_call_never_refreshes_the_index`): git refreshes by
+renaming a lock file over `.git/index`, so a refresh replaces the
+index even when the bytes are identical, and that replacement is what
+the test watches for. The read-only snapshot in the other tests does
+not cover it — it checks `HEAD`, branch, remotes, and global config,
+none of which an index refresh moves. The test runs a bare
+`git status` over the same staled cache first and requires it to
+replace the index, so the fixture cannot quietly stop being able to
+provoke a refresh.
+
 ## Methods
 
 `git/status {repo} -> header + porcelain body`
