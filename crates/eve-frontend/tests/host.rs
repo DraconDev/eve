@@ -551,3 +551,75 @@ fn recovery_notices_are_visible_to_readers() {
     let second = runner.catch_up(&mut reducer).unwrap();
     assert!(second.recovery_notices.is_empty(), "notice is not replayed");
 }
+
+/// The tags themselves are pinned by `wire_tags_are_pinned`, and the
+/// refusal of an unknown tag is covered — but the *success* direction of
+/// `Capability::parse` was never asserted anywhere. Every existing
+/// fixture exercises only its failure case, or reads the literal back
+/// out of `wire_tag` without going through `parse`.
+///
+/// That leaves a silent mis-routing: swapping two arms of `parse` — so
+/// `"history"` yields `LiveEvents` — leaves the pinned literal test
+/// green, leaves the unknown-tag rejection green, and hands every caller
+/// the wrong capability. Since the host grants `want` verbatim rather
+/// than filtering it, nothing downstream would notice either.
+///
+/// The round-trip is therefore pinned for every capability, and the tags
+/// are checked to be distinct so two capabilities can never collapse onto
+/// one name. That is the whole enforcement story: the host's hello takes
+/// an already-parsed `Vec<Capability>`, so `parse` is the *only* place an
+/// unknown or mis-routed tag can be caught, and it is the only place the
+/// contract lives.
+#[test]
+fn every_capability_tag_parses_back_to_itself() {
+    let all = [
+        Capability::History,
+        Capability::LiveEvents,
+        Capability::SessionInfo,
+    ];
+    for capability in all {
+        let tag = capability.wire_tag();
+        assert_eq!(
+            Capability::parse(tag).expect("a pinned tag parses"),
+            capability,
+            "{tag} must parse back to {capability:?}, or a caller asking for one \\
+             capability is silently handed another"
+        );
+    }
+
+    // Distinct tags, or the round-trip above would still pass while two
+    // capabilities shared a name on the wire.
+    let mut tags: Vec<&str> = all.iter().map(|c| c.wire_tag()).collect();
+    let total = tags.len();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(
+        tags.len(),
+        total,
+        "every capability has its own wire tag: {tags:?}"
+    );
+
+    // The host grants exactly what was asked and filters nothing, which
+    // is why the round-trip above is the only place a tag is validated.
+    let dir = root("cap-round-trip");
+    let set_dir = dir.join("s.segments");
+    let mut w = writer(&set_dir);
+    journal_message(&mut w, 1, "m");
+    drop(w);
+    let (_, grant) = Session::handshake(
+        &set_dir,
+        session(),
+        &hello(
+            FrontendKind::Headless,
+            CONTRACT_VERSION,
+            vec![Capability::SessionInfo],
+        ),
+    )
+    .expect("a single-capability hello negotiates");
+    assert_eq!(
+        grant.granted,
+        vec![Capability::SessionInfo],
+        "the grant is the request verbatim: the host does no filtering of its own"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -46,6 +46,23 @@ a silent hang, never a silent downgrade.
 - Frontend: `want` lists capability tags; unknown tags fail the
   hello. No defaulted kinds, no assumed versions.
 
+  A caveat this row previously hid: the host's hello does not and
+  *cannot* perform that check. `want` is an already-parsed
+  `Vec<Capability>`, so an unknown tag is unrepresentable by the time
+  the handshake sees it, and the host grants `want` verbatim without
+  filtering. `Capability::parse` is the only place an unknown or
+  mis-routed tag is caught, and it has no production caller — every
+  construction site builds the hello in Rust. The refusal is real, but
+  it belongs to whoever builds the hello, not to the host.
+
+  That makes the round-trip the whole enforcement story, and it was
+  asserted only in its failure direction: the tag literals are pinned,
+  and an unknown tag is refused, but nothing checked that a known tag
+  parses back to the capability it names. Swapping two arms of `parse`
+  passes every other fixture in the crate while handing callers the
+  wrong capability (`every_capability_tag_parses_back_to_itself`, which
+  also requires the three tags to stay distinct).
+
 ## No silent hangs
 
 Every wait has a deadline: provider `poll_deadline` /
