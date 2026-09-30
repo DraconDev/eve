@@ -8,7 +8,7 @@
 
 use eve_core::ids::PluginId;
 use eve_git::{descriptors, manifest, METHODS};
-use eve_supervise::{SuperviseConfig, Supervisor};
+use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -66,6 +66,19 @@ fn spawn(git: &Path) -> Supervisor {
 }
 
 fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u8>, i32> {
+    call_failure(supervised, method, params).map_err(|failure| failure.code)
+}
+
+/// The same call, keeping the whole error reply. A repo path is
+/// caller-controlled text that ends up inside a frame message, and
+/// `Frame::validate` rejects a message holding `"`, `\`, or a byte
+/// outside 32..=126 — so a folded path is the difference between
+/// `-32010` and an uncorrelated `-32603`.
+fn call_failure(
+    supervised: &mut Supervisor,
+    method: &str,
+    params: &str,
+) -> Result<Vec<u8>, CallFailure> {
     supervised
         .call(
             &plugin(),
@@ -74,7 +87,18 @@ fn call(supervised: &mut Supervisor, method: &str, params: &str) -> Result<Vec<u
             Duration::from_secs(15),
         )
         .expect("transport works")
-        .map_err(|failure| failure.code)
+}
+
+/// Escapes a path for the hand-built JSON param object above. The
+/// wire form is the point: a raw control byte is rejected by the
+/// params parser as `raw control in string`, so a newline only ever
+/// arrives as the two-character `\n` escape and decodes to a real one.
+fn json_path(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// Runs a fixture git command with repo-local test identity baked
@@ -538,5 +562,114 @@ fn a_status_call_never_refreshes_the_index() {
     assert!(
         !repo.join(".git/index.lock").exists(),
         "and it took no index lock on the way"
+    );
+}
+
+/// A repo path is caller-controlled text that the plugin pastes into
+/// its `-32010` message, and `Frame::validate` rejects any message
+/// holding `"`, `\`, or a byte outside 32..=126. Nothing asserted that
+/// the path was cleaned, so a directory named `qu"ote` — or one with
+/// a newline in it, the exact case the doc names — made the plugin
+/// answer an uncorrelated `-32603 invalid_handler_output` and lose both
+/// the code and the path. `bounds_and_taxonomy` and
+/// `missing_repos_fail_without_spawning_mutation` both built their
+/// paths from `temp_dir`, which never carries those bytes.
+///
+/// The fixture proves the path is genuinely hostile by naming it that
+/// way, not by asserting on a message string: an unfolded path fails
+/// here at `-32603`, which is the regression.
+#[test]
+fn a_hostile_repo_path_still_answers_not_found() {
+    /// The frame layer's own predicate, restated so this test fails
+    /// with the offending message rather than as a bare -32603.
+    fn encodes_as_a_token(message: &str) -> bool {
+        !message.is_empty()
+            && message.len() <= 1024
+            && message
+                .bytes()
+                .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    let git = git_binary();
+    let root = workspace("hostile");
+    let mut supervised = spawn(&git);
+
+    // An existing directory that is not a repository, with a quote and
+    // a backslash in its name: the not-a-repo branch.
+    let quoted = root.join("qu\"ote\\dir");
+    std::fs::create_dir_all(&quoted).unwrap();
+    for method in ["git/status", "git/diff", "git/log"] {
+        let failure = call_failure(
+            &mut supervised,
+            method,
+            &format!(r#"{{"repo": "{}"}}"#, json_path(&quoted)),
+        )
+        .expect_err("a non-repo fails");
+        assert_eq!(
+            failure.code, -32010,
+            "{method} answers not-found, not an uncorrelated -32603: {:?}",
+            failure.message
+        );
+        assert!(
+            failure.message.starts_with("not-a-repo: "),
+            "{method} names the path: {:?}",
+            failure.message
+        );
+        assert!(
+            encodes_as_a_token(&failure.message),
+            "{method} reply encodes: {:?}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("qu'ote/dir"),
+            "{method} folds the quote to an apostrophe and the backslash to a slash: {:?}",
+            failure.message
+        );
+    }
+
+    // A newline in the name is the case the doc calls out by name: it
+    // is a legal directory name on this platform and always fatal to
+    // the frame. The missing-repo branch carries the same text.
+    let newline = root.join("two\nlines");
+    let failure = call_failure(
+        &mut supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}"}}"#, json_path(&newline)),
+    )
+    .expect_err("a missing repo fails");
+    assert_eq!(
+        failure.code, -32010,
+        "a newline in the path still answers not-found: {:?}",
+        failure.message
+    );
+    assert!(
+        failure.message.starts_with("repo missing: "),
+        "the missing-repo branch carries the path: {:?}",
+        failure.message
+    );
+    assert!(
+        encodes_as_a_token(&failure.message),
+        "reply encodes: {:?}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains('\n'),
+        "the newline became a space: {:?}",
+        failure.message
+    );
+
+    // An ordinary path still behaves, and the plugin survives both
+    // hostile replies without dropping its registration.
+    let repo = init_repo(&git, "hostile-ok");
+    let status = call(
+        &mut supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("an ordinary repo still answers");
+    assert!(
+        status.starts_with(b"branch=master ") || status.starts_with(b"branch=main "),
+        "the header is unchanged: {:?}",
+        String::from_utf8_lossy(&status[..status.len().min(60)])
     );
 }

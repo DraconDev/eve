@@ -389,7 +389,16 @@ fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<
             let stderr_text = String::from_utf8_lossy(&stderr).to_lowercase();
             if (code == 128 || code == 129 || code == -1) && stderr_text.contains("git repository")
             {
-                return Err(not_found(format!("not-a-repo: {}", repo.display())));
+                // The repo path is caller-controlled and lands in a frame
+                // message, which `Frame::validate` rejects on `"`, `\`, or
+                // any byte outside 32..=126. Unfolded, a directory named
+                // `qu"ote` made the plugin answer an uncorrelated
+                // `-32603` instead of `-32010`, so the path is cleaned
+                // like every other diagnostic here.
+                return Err(not_found(format!(
+                    "not-a-repo: {}",
+                    token_clean(&repo.display().to_string(), 400)
+                )));
             }
             let head = token_clean(&String::from_utf8_lossy(&stderr), 400);
             let code_text = status
@@ -531,7 +540,10 @@ fn check_repo(params: &Params) -> Result<std::path::PathBuf, RpcError> {
         return Err(malformed("repo must be absolute"));
     }
     if !path.is_dir() {
-        return Err(not_found(format!("repo missing: {repo}")));
+        return Err(not_found(format!(
+            "repo missing: {}",
+            token_clean(repo, 400)
+        )));
     }
     Ok(path.to_path_buf())
 }

@@ -71,7 +71,14 @@ provoke a refresh.
 
 Exit diagnostics reuse the `eve-bash` lesson: stderr heads are
 sanitized to the frame token alphabet, because raw newlines fail
-`Frame::validate` and surface as `-32603`.
+`Frame::validate` and surface as `-32603`. The caller-controlled repo
+path is sanitized on the same two `-32010` branches
+(`not-a-repo` after the spawn, `repo missing` before it), because a
+directory named `qu"ote` is legal and its name reached the message
+raw until `a_hostile_repo_path_still_answers_not_found` pinned it.
+A raw control byte never arrives — the params parser refuses it as
+`-32602 raw control in string` — so a newline reaches the plugin only
+as the `\n` escape, which decodes to the byte the frame cannot carry.
 
 ## What this is not
 
