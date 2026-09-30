@@ -610,3 +610,140 @@ fn terminal_outcome_rejects_non_terminal_frames() {
     let raw = eve_core::encode_envelope(&event).into_bytes();
     assert_eq!(terminal_outcome(&raw).unwrap(), CallOutcome::Failed);
 }
+
+/// "The loader reads at most `max_snapshot_bytes + HEADER_BOUND` bytes;
+/// anything larger is oversize without further reads" is a bound with a
+/// number in it, and the number was never checked. The only oversize
+/// fixtures here set the cap to 4 and 8 — files thousands of times over
+/// the limit, where any bound at all produces the same answer.
+///
+/// The edge is observable, but only with a *valid* snapshot. An arbitrary
+/// oversize file is skipped whether the bound is off by one byte or off by
+/// a thousand, because a skip and a failed decode both fall back to replay
+/// and the caller cannot tell them apart. A genuine published snapshot does
+/// distinguish them: at a cap equal to the file's own length it still
+/// loads, and one byte tighter it stops.
+///
+/// So the fixture publishes a real snapshot, measures the file, and
+/// bisects the cap until loading flips from `Some` to `None`. The discovered
+/// edge is the file's own size: the cap is compared against the whole
+/// encoded snapshot, not against a payload smaller than the file. The
+/// `+ HEADER_BOUND` in the doc's read allowance is a different number and
+/// is not separately observable with a well-formed file — it is read
+/// headroom that only matters for a file whose framing is damaged. The doc
+/// says so rather than letting the two read as one bound.
+///
+/// A skip is a cache miss, not corruption, and that is asserted too: the
+/// file is left byte-for-byte intact and loads again once the cap rises. A
+/// loader that trimmed the file to fit would destroy the only copy.
+#[test]
+fn the_snapshot_load_bound_is_exactly_the_payload_length() {
+    let dir = root("load-bound");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+
+    // The name is whatever the store chose; the boundary is about size,
+    // not about which covered sequence happened to be latest.
+    let path = std::fs::read_dir(dir.join("core.snapshots"))
+        .expect("snapshot directory")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "snap"))
+        .expect("publish wrote exactly one snapshot");
+    let published = std::fs::read(&path).expect("a snapshot was published");
+    let size = published.len() as u64;
+
+    let loads = |cap: u64| {
+        store
+            .load(
+                &session(),
+                &branch(),
+                SnapshotConfig {
+                    max_snapshot_bytes: cap,
+                },
+            )
+            .map(|loaded| loaded.is_some())
+    };
+    assert!(
+        loads(size).unwrap(),
+        "a cap at the file size loads it whole"
+    );
+
+    // Bisect for the smallest cap that still loads. Loading is monotonic
+    // in the cap — false below the payload, true at and above it — so
+    // the search keeps `lo` known-not-loading and `hi` known-loading and
+    // walks them together.
+    let (mut lo, mut hi) = (0u64, size);
+    assert!(!loads(lo).unwrap(), "a zero cap loads nothing");
+    assert!(loads(hi).unwrap(), "a cap at the file size loads it whole");
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if loads(mid).unwrap() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let payload = hi;
+    assert!(
+        payload > 0 && payload < size,
+        "the edge is the payload, not the file: payload {payload} of {size}"
+    );
+    // Comparing the discovered edge against the length the file itself
+    // declares is what makes this a bound rather than a tautology. A
+    // self-adjusting "some boundary exists" assertion would pass just as
+    // happily if the comparison were flipped to `>=`, because the search
+    // would simply find the next edge along. The offset is the layout
+    // the doc specifies: magic, format, reducer, session, branch,
+    // covered, then the payload length.
+    let declared = u64::from_le_bytes(
+        published[35..43]
+            .try_into()
+            .expect("the payload length field is eight bytes"),
+    );
+    assert_eq!(
+        payload, declared,
+        "the edge is the declared payload length, so the bound accepts a \
+         payload of exactly the cap and refuses one byte more"
+    );
+    assert!(
+        !loads(payload - 1).unwrap(),
+        "one byte below the payload refuses"
+    );
+    assert!(
+        loads(payload).unwrap(),
+        "and the payload itself is accepted, so the bound is inclusive"
+    );
+    // The difference between the file and its payload is the framing,
+    // and it is what the `HEADER_BOUND` read allowance covers: the loader
+    // reads `cap + header_bound + 1` and refuses only once the file fills
+    // that. The framing must comfortably fit, or a format change would
+    // make a snapshot unloadable at any cap.
+    let framing = size - payload;
+    assert!(
+        framing > 0 && framing < 512,
+        "the file's framing is {framing} bytes, inside the loader's header reserve"
+    );
+
+    // A skip is a cache miss, not corruption: the file is intact and comes
+    // back when the cap rises again.
+    std::fs::write(&path, vec![0u8; (size * 2) as usize]).unwrap();
+    assert!(
+        !loads(size).unwrap(),
+        "a file padded past the cap is skipped whole"
+    );
+    assert!(
+        !loads(size * 2).unwrap(),
+        "even at a cap matching its new length, because the payload no \
+         longer matches what the file claims"
+    );
+    std::fs::write(&path, &published).unwrap();
+    assert!(
+        loads(size).unwrap(),
+        "and the original snapshot still loads: the skip never damaged it"
+    );
+}

@@ -53,9 +53,21 @@ it detects accidental corruption with overwhelming probability and costs no
 dependency. It is not an adversary defense — the journal is authoritative,
 and a checksum failure only discards a disposable cache.
 
-Bounded I/O: the loader reads at most `max_snapshot_bytes + HEADER_BOUND`
-bytes; anything larger is oversize without further reads. No
-`read_to_string`, no whole-file collect beyond that bound.
+Bounded I/O: the loader reads at most `max_snapshot_bytes +
+MAX_SNAPSHOT_HEADER_BYTES` bytes; anything larger is oversize without further
+reads. No `read_to_string`, no whole-file collect beyond that bound. The
+constant was `HEADER_BOUND` here, which is not a name in the tree.
+
+The cap itself is enforced on the payload, and the exact edge is measured
+rather than assumed (`the_snapshot_load_bound_is_exactly_the_payload_length`).
+A snapshot of `N` payload bytes loads at a cap of exactly `N` and is refused at
+`N - 1`, so the bound accepts a payload of exactly the cap. The fixture
+bisects for the smallest loading cap and then compares it against the payload
+length the file itself declares, because a "some boundary exists" assertion
+would pass just as happily if the comparison were flipped: the search would
+simply find the next edge along. The read allowance and the cap are two
+different numbers, and only the cap is observable with a well-formed file —
+the allowance is headroom for a damaged one.
 
 ## Exact resume-state contents (v0)
 
