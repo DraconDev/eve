@@ -8,6 +8,22 @@ remote state: the plugin only ever runs `status`, `diff`, and
 `log` and never passes config-writing flags
 (`no_git_invocation_carries_a_config_flag_or_a_network_subcommand`).
 
+**What argv hygiene cannot reach: the repository's own config.** Git
+reads `.git/config` while running, so a repository can set
+`core.fsmonitor`, `core.pager`, `core.sshCommand` or `credential.helper`
+and have `status`, `diff` and `log` invoke them — none of which this
+plugin passes on the command line, and none of which it can prevent by
+refusing flags. A repository-configured monitor that outlives the direct
+child and holds the pipes is a real case rather than a hypothetical one.
+
+What bounds it is the call deadline, not the argv: the plugin reports
+`-32021` with the deadline as the stated cause rather than hanging or
+returning a partial result
+(`a_configured_helper_cannot_defeat_the_call_deadline`). So the honest
+posture is a bounded wait, not containment — a repository can still make
+these calls slow, and a caller that configures git on untrusted
+repositories should treat the timeout as the limit of what is promised.
+
 Both halves are pinned, and the second is observed rather than
 inspected. The operation surface is fixed by
 `manifest_matches_served_methods`; the flags are caught at the boundary
