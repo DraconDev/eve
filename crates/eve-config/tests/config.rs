@@ -157,7 +157,7 @@ fn unsafe_defaults_refused_with_actionable_errors() {
     let error = config.resolve().unwrap_err();
     assert!(error.to_string().contains("plugins.dir"), "{error}");
 
-    // Idle timeout past the clamp is refused.
+    // Idle timeout past the range is refused (there is no clamp).
     let mut config = base();
     config
         .set_session("provider.idle_timeout_ms", "999999999")
@@ -594,5 +594,75 @@ fn destructive_ask_defaults_on_and_validates() {
     assert!(
         error.to_string().contains("policy.destructive_ask"),
         "{error}"
+    );
+}
+
+/// Both provider timeouts are **ranged and refused**, never clamped.
+///
+/// `docs/design/config-secrets-v0.md` said `idle_timeout_ms` was
+/// "clamped to 300000 per the EVE-26 bound". Nothing clamps: an
+/// over-large value is `InvalidValue` and the layer does not load, so
+/// an operator who wrote a large idle timeout expecting a silently
+/// capped one gets a config that will not start.
+///
+/// The earlier fixture only proved that a huge value is refused; it
+/// never covered the accepted ends, never covered `connect_timeout_ms`
+/// on the same footing, and its own comment repeated the word
+/// "clamp". This pins both timeouts identically and the quota floor.
+#[test]
+fn both_timeouts_are_ranged_and_quota_has_an_inclusive_floor() {
+    for key in ["provider.connect_timeout_ms", "provider.idle_timeout_ms"] {
+        // Both ends of 1..=300000 are accepted.
+        for accepted in ["1", "300000"] {
+            let mut config = base();
+            config.set_session(key, accepted).expect("sets");
+            let effective = config.resolve().expect("an in-range timeout resolves");
+            let applied = if key.ends_with("connect_timeout_ms") {
+                effective.connect_timeout_ms
+            } else {
+                effective.idle_timeout_ms
+            };
+            assert_eq!(
+                applied,
+                accepted.parse::<u64>().expect("numeric"),
+                "{key} = {accepted} is accepted and applied verbatim"
+            );
+        }
+        // Outside the range it is refused, not clamped to the maximum.
+        for refused in ["0", "300001", "999999999"] {
+            let mut config = base();
+            config.set_session(key, refused).expect("sets");
+            let error = config
+                .resolve()
+                .expect_err("an out-of-range timeout does not load");
+            let rendered = error.to_string();
+            assert!(
+                rendered.contains(key) && rendered.contains("1..=300000"),
+                "{key} = {refused} names the key and its range: {rendered}"
+            );
+        }
+    }
+
+    // The quota floor is inclusive.
+    let mut config = base();
+    config
+        .set_session("session.quota_bytes", "1048576")
+        .expect("sets");
+    assert_eq!(
+        config.resolve().expect("at the floor resolves").quota_bytes,
+        1_048_576,
+        "the minimum quota is accepted"
+    );
+    let mut config = base();
+    config
+        .set_session("session.quota_bytes", "1048575")
+        .expect("sets");
+    assert!(
+        config
+            .resolve()
+            .expect_err("below the floor is refused")
+            .to_string()
+            .contains("1048576"),
+        "one byte under the floor names the bound"
     );
 }

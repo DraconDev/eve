@@ -64,8 +64,12 @@ never a real endpoint by accident), `provider.model` (default
 empty = unset), `provider.api_key_env` (default empty = unset),
 `provider.connect_timeout_ms` (default 10000, range
 `1..=300000`),
-`provider.idle_timeout_ms` (default 30000, clamped to 300000 per
-the EVE-26 bound), `plugins.allow` (default empty;
+`provider.idle_timeout_ms` (default 30000, **ranged `1..=300000` and
+refused outside that range, not clamped** — this doc previously said
+"clamped to 300000 per the EVE-26 bound", and nothing implemented a
+clamp; an over-large value is `InvalidValue` and the layer does not
+load, exactly as `connect_timeout_ms` behaves),
+`plugins.allow` (default empty;
 comma-separated plugin names), `plugins.dir` (default empty;
 absolute directory holding plugin binaries),
 `session.quota_bytes` (default 1073741824 = 1 GiB, minimum
@@ -76,8 +80,12 @@ Validation (`InvalidValue`, naming the key and the constraint):
 - `base_url` must start with `http://` (`https://`, empty host,
   IPv6 literals refused, mirroring `eve-provider`).
 - `model` must be non-empty before a provider can be resolved.
-- Timeouts must parse as `u64` milliseconds within range;
-  `quota_bytes` must parse as `u64` and be `>= 1048576`.
+- Timeouts must parse as `u64` milliseconds within `1..=300000` —
+  both ends inclusive, both bounds shared by
+  `connect_timeout_ms` and `idle_timeout_ms`, and neither value is
+  clamped; `quota_bytes` must parse as `u64` and be `>= 1048576`,
+  minimum inclusive. Pinned by
+  `both_timeouts_are_ranged_and_quota_has_an_inclusive_floor`.
 - `plugins.dir`, when set, must be absolute.
 - `api_key = <literal>` is not a setting at all: any key ending
   in `api_key`, `secret`, `token`, or `password` is `UnknownKey`
