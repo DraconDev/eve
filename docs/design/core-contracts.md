@@ -93,6 +93,14 @@ fields with read-only accessors: category, code (1–64 lowercase ASCII letters,
 digits or underscore), detail (0–1024 UTF-8 bytes). Invalid construction returns
 InvalidInput regardless of the attempted category. Core defines the refinement
 `storage_quota_exceeded` for capacity exhaustion. Display text is not policy input.
+Both bounds are **inclusive and category-independent**: a 64-byte code and a
+1024-byte detail are accepted, 65 and 1025 are `InvalidInput`, an empty detail is
+legal, and the same verdict holds for all eight categories
+(`error_field_bounds_are_inclusive_and_category_independent`). The previous
+fixture used one category only and never exercised `detail`'s bound at all, so a
+code cap of 63, a detail cap of 512, or validation that let some categories accept
+what others refused would all have passed it. `detail` is bounded in UTF-8
+**bytes**, not characters.
 
 `Outcome` tags: succeeded, failed, cancelled, outcome_unknown. Failed/cancelled
 operations may have partial effects and do not imply retry safety. OutcomeUnknown

@@ -169,6 +169,88 @@ impl std::error::Error for CoreError {}
 mod tests {
     use super::*;
 
+    /// Both field bounds are inclusive, and validation does not depend
+    /// on the category.
+    ///
+    /// `docs/design/core-contracts.md` specifies `code` as "1-64
+    /// lowercase ASCII letters, digits or underscore" and `detail` as
+    /// "0-1024 UTF-8 bytes", with "Invalid construction returns
+    /// InvalidInput regardless of the attempted category".
+    ///
+    /// `error_validation_is_private_and_machine_readable` covers empty
+    /// code, 65 characters, uppercase and a newline - but only ever
+    /// with `StorageFailure`, and never exercises `detail`'s bound at
+    /// all. So a cap of `<= 63` would pass it, so would a detail cap of
+    /// 512 or none, and so would validation that let some categories
+    /// accept what others refuse.
+    #[test]
+    fn error_field_bounds_are_inclusive_and_category_independent() {
+        let categories = [
+            ErrorCategory::InvalidInput,
+            ErrorCategory::CapacityExceeded,
+            ErrorCategory::StorageFailure,
+            ErrorCategory::Timeout,
+            ErrorCategory::Cancelled,
+            ErrorCategory::VersionMismatch,
+            ErrorCategory::PolicyDenied,
+            ErrorCategory::Internal,
+        ];
+
+        // Both ends of the code bound are inclusive, and the same
+        // verdict holds for every category.
+        let at_cap = "a".repeat(64);
+        let over_cap = "a".repeat(65);
+        let detail_at_cap = "d".repeat(MAX_ERROR_FIELD_LEN);
+        let detail_over_cap = "d".repeat(MAX_ERROR_FIELD_LEN + 1);
+        for category in categories {
+            // A 64-byte code is accepted; 65 is not.
+            assert!(
+                CoreError::new(category, at_cap.clone(), "ok").is_ok(),
+                "{category:?} accepts a 64-byte code"
+            );
+            assert_eq!(
+                CoreError::new(category, over_cap.clone(), "ok"),
+                Err(ErrorCategory::InvalidInput),
+                "{category:?} refuses 65"
+            );
+            // A 1024-byte detail is accepted; 1025 is not.
+            assert!(
+                CoreError::new(category, "c", detail_at_cap.clone()).is_ok(),
+                "{category:?} accepts a 1024-byte detail"
+            );
+            assert_eq!(
+                CoreError::new(category, "c", detail_over_cap.clone()),
+                Err(ErrorCategory::InvalidInput),
+                "{category:?} refuses 1025"
+            );
+            // An empty detail is explicitly legal (0-1024 bytes).
+            assert!(
+                CoreError::new(category, "c", "").is_ok(),
+                "{category:?} accepts an empty detail"
+            );
+            // A one-byte code is the lower end.
+            assert!(
+                CoreError::new(category, "a", "d").is_ok(),
+                "{category:?} accepts a one-byte code"
+            );
+            // The same invalid code is refused for every category, so
+            // validation is not category-dependent.
+            assert_eq!(
+                CoreError::new(category, "Bad Code", "ok"),
+                Err(ErrorCategory::InvalidInput),
+                "{category:?} refuses an uppercase code"
+            );
+        }
+
+        // `detail` counts UTF-8 bytes, not characters: four 2-byte
+        // characters are 8 bytes and fit where the same count as
+        // characters would not be assumed.
+        let multibyte = "\u{e9}".repeat(4);
+        assert_eq!(multibyte.len(), 8);
+        let e = CoreError::new(ErrorCategory::Internal, "c", multibyte).expect("fits");
+        assert_eq!(e.detail().len(), 8, "the detail is kept as bytes");
+    }
+
     #[test]
     fn tags_round_trip() {
         for category in [
