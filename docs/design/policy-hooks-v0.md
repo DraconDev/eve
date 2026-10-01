@@ -113,7 +113,11 @@ spawn or call.
   `HookExecutor` additionally projects `tool_completed`.
 - `turn(turn_no, outcome)`: advisory turn hooks in order;
   first `stop` wins (later hooks still run? NO — first stop
-  short-circuits like deny, documented); `continue` notes
+  short-circuits like deny, documented —
+  `the_first_turn_hook_to_stop_short_circuits_the_rest`, driven with a
+  stopper followed by a hook that would have spoken; a chain that ran
+  both would answer `Continue` carrying that note, so the two behaviours
+  cannot produce the same observation); `continue` notes
   accumulate in chain order. Hook failure → treated as
   `continue` without note + recorded. Returns
   `Steer::Continue(notes)` or `Steer::Stop`. A session-bound

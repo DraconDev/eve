@@ -1565,3 +1565,57 @@ fn cancelling_the_steering_provider_forwards_once_and_never_polls_inner_again() 
     );
     assert_eq!(cancels.get(), 1, "cancel is not re-forwarded on each poll");
 }
+
+/// The first turn hook to stop wins, and later hooks are not called.
+///
+/// The design note is unusually explicit here — "first `stop` wins
+/// (later hooks still run? NO — first stop short-circuits like deny,
+/// documented)". The parenthetical is a rhetorical question with a
+/// shouted answer, which usually marks a behaviour that was once
+/// ambiguous and needed settling.
+///
+/// Nothing settles it. The existing steering fixture stages exactly one
+/// turn hook, so "later hooks are not called" is vacuously true: with
+/// nothing after it, a short-circuit cannot be distinguished from a
+/// chain that runs everything and happens to agree.
+///
+/// The fixture is `[stop, note]`. Without the short-circuit the second
+/// hook runs, contributes a note, and the answer becomes `Continue`
+/// carrying it — a different *value*, not a different detail, so the two
+/// behaviours cannot produce the same observation. Order is what makes
+/// it bite: the stopper must come first, or the test would be about
+/// note accumulation instead.
+#[test]
+fn the_first_turn_hook_to_stop_short_circuits_the_rest() {
+    use eve_hooks::Steer;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(&mut supervisor, "h-stop-first", &["--turn=stop"]);
+    spawn(&mut supervisor, "h-note-after", &["--turn=note:too-late"]);
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-stop-first", "first", HookClass::Advisory);
+    stage_hook(&mut registry, "h-note-after", "second", HookClass::Advisory);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[
+            ("first".to_string(), HookClass::Advisory),
+            ("second".to_string(), HookClass::Advisory),
+        ],
+        config(),
+    )
+    .expect("chain builds");
+
+    let steer = chain.turn(1, "turn-end");
+    assert!(
+        matches!(steer, Steer::Stop),
+        "the first stop ends the turn whatever follows it: {steer:?}"
+    );
+    // A `Continue` here would carry the second hook's note, which is why
+    // the assertion is on the variant rather than on the absence of one
+    // particular note: absence alone would also be satisfied by a chain
+    // that ran both hooks and dropped every note.
+    assert!(
+        !format!("{steer:?}").contains("too-late"),
+        "and the skipped hook contributed nothing: {steer:?}"
+    );
+}
