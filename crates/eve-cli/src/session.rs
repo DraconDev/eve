@@ -5870,6 +5870,110 @@ mod tests {
         );
     }
 
+    /// The per-turn mention budget admits a turn that lands exactly on
+    /// it, and refuses one byte past it.
+    ///
+    /// The design note says a turn refuses "past 64 KiB total". Past is
+    /// the operative word: exactly 64 KiB is inside the budget. The
+    /// existing budget fixture only ever tests the far side — three
+    /// 40 KiB files, which truncate to 96 KiB and refuse comfortably.
+    /// A budget that refused at 48 KiB, or at 60 KiB, or at any point
+    /// short of the limit, would pass that fixture untouched.
+    ///
+    /// Nothing tested the admitted side, so the boundary was free to
+    /// drift in one direction only. Two files of exactly 32 KiB sum to
+    /// exactly 64 KiB, which is the only way to land on the number with
+    /// whole files: the per-file cap truncates anything larger, so the
+    /// achievable totals are multiples of it.
+    ///
+    /// The budget counts bytes *after* truncation, which is the half
+    /// worth stating. Ten oversized files contribute 10 x 32 KiB, not
+    /// their original size — the charge follows what is actually inlined
+    /// into the provider-bound text, not what was on disk. This test
+    /// pins that by using files that are exactly at the per-file cap, so
+    /// the two numbers cannot be confused.
+    #[test]
+    fn the_per_turn_mention_budget_admits_exactly_the_limit_and_refuses_past_it() {
+        use super::MAX_MENTION_FILE_BYTES;
+        use super::MAX_MENTION_TOTAL_BYTES;
+        assert_eq!(MAX_MENTION_TOTAL_BYTES, 2 * MAX_MENTION_FILE_BYTES);
+
+        let files = scratch();
+        let write = |name: &str, size: usize| {
+            let path = files.join(name);
+            std::fs::write(&path, "a".repeat(size)).expect("fixture writes");
+            path.display().to_string()
+        };
+        let at_cap = |index: usize| write(&format!("cap-{index}.txt"), MAX_MENTION_FILE_BYTES);
+
+        // A turn whose *kept* bytes land exactly on the budget, while its
+        // on-disk bytes do not: one file past the per-file cap (kept at
+        // exactly 32 KiB) plus one file exactly at it. Kept total is
+        // 65536; on-disk total is larger. The first draft of this test
+        // used only files *at* the cap, which made kept and on-disk
+        // identical — so charging the wrong one passed. That is the whole
+        // distinction this case exists to draw.
+        let mixed = scratch();
+        let oversized = write("mixed-0.txt", MAX_MENTION_FILE_BYTES + 4096);
+        let exact = write("mixed-1.txt", MAX_MENTION_FILE_BYTES);
+        let mut mixed_session = session(&mixed, None);
+        type_line(
+            &mut mixed_session,
+            &format!("compare @{oversized} and @{exact}"),
+        );
+        let mixed_banner = banner_text(&mixed_session);
+        assert!(
+            !mixed_banner.contains("mentions exceed"),
+            "the budget charges what is inlined, not what was on disk: a \
+             kept total of exactly {MAX_MENTION_TOTAL_BYTES} is admitted \
+             even when the files are larger — {mixed_banner}"
+        );
+        // The truncation marker lands in the inlined text, not the banner
+        // — the banner only ever carries refusals.
+        assert!(
+            assistant_lines(&mixed_session)
+                .iter()
+                .any(|text| text.contains("truncated at")),
+            "and the oversized file really was truncated, or this proves \
+             nothing about kept bytes: {:?}",
+            assistant_lines(&mixed_session)
+        );
+
+        // Two files land on the budget exactly, so the turn must be
+        // admitted and its content inlined.
+        let dir = scratch();
+        let mut admitted = session(&dir, None);
+        type_line(
+            &mut admitted,
+            &format!("compare @{} and @{}", at_cap(0), at_cap(1)),
+        );
+        let banner = banner_text(&admitted);
+        assert!(
+            !banner.contains("mentions exceed"),
+            "a turn of exactly {MAX_MENTION_TOTAL_BYTES} bytes is inside \
+             the budget and must be admitted: {banner}"
+        );
+        assert!(
+            !banner.contains("truncated at"),
+            "and neither file is past the per-file cap, so there is no \
+             truncation marker either: {banner}"
+        );
+        drop(admitted);
+
+        // A third file pushes it past, and that side is still refused.
+        let dir = scratch();
+        let mut refused = session(&dir, None);
+        type_line(
+            &mut refused,
+            &format!("compare @{} @{} and @{}", at_cap(0), at_cap(1), at_cap(2)),
+        );
+        let banner = banner_text(&refused);
+        assert!(
+            banner.contains("mentions exceed"),
+            "one file more is past the budget and must refuse: {banner}"
+        );
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,

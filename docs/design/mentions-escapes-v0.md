@@ -38,7 +38,18 @@ deliberately *opposite* policies:
 
 - Per file: truncate at 32 KiB with a `[…truncated at …]` marker;
   the turn still submits.
-- Per turn: refuse past 64 KiB total — never bill half-context.
+- Per turn: refuse **past** 64 KiB total — never bill half-context.
+  "Past" is load-bearing: a turn landing on exactly 64 KiB is inside the
+  budget and is admitted
+  (`the_per_turn_mention_budget_admits_exactly_the_limit_and_refuses_past_it`).
+  The existing budget fixture only reached the far side — three 40 KiB
+  files, 96 KiB kept — so a budget that refused at 48 KiB would have
+  passed it untouched.
+
+  The budget charges bytes *after* per-file truncation, not what was on
+  disk. Ten oversized files cost 10 × 32 KiB, the same as ten files
+  exactly at the cap. That is also the only thing the operator can
+  reconcile: the charge follows what enters the provider-bound text.
 
 Both halves are pinned together
 (`mention_budgets_refuse_the_turn_and_truncate_the_file`), because the
