@@ -747,3 +747,125 @@ fn descriptor_description_and_field_caps_hold_at_their_boundaries() {
         "one field over the cap is refused: {err:?}"
     );
 }
+
+/// Every parameter kind accepts its own values and rejects the rest.
+///
+/// The design note pins the table exactly: kinds are
+/// `string` / `integer` (`^-?\d+$`) / `number` / `boolean`, and "null
+/// and arrays never satisfy a typed field". Only `String` and `Integer`
+/// were ever constructed in this suite — `Number` and `Boolean` appeared
+/// nowhere — so half the table was never exercised, including the
+/// optional `-` in the integer rule, which is a semantic statement
+/// rather than a formatting detail: `-1` is a valid integer argument and
+/// must not be refused as malformed.
+///
+/// The refusal half matters as much as the acceptance half. A schema
+/// validator that let `null` or an array through for a typed field would
+/// be passing unchecked data to an executor, and the gate is the last
+/// place that sees it before dispatch — the same reasoning as the
+/// descriptor caps, on the request side rather than the manifest side.
+///
+/// Each case is driven through `ApprovalGate::check`, so the whole
+/// path — parse, schema, policy — is what is under test rather than the
+/// matcher alone.
+#[test]
+fn each_parameter_kind_accepts_its_own_values_and_nothing_else() {
+    let registry = registered("p-kinds", &["tool/kind"]);
+    let with_kind = |kind: ParamKind| {
+        ToolCatalog::build(
+            &registry,
+            vec![ToolDescriptor {
+                name: "tool/kind".to_string(),
+                description: "typed argument".to_string(),
+                params: ParamSchema {
+                    required: vec![field("v", kind)],
+                    optional: vec![],
+                },
+            }],
+        )
+        .expect("catalog builds")
+    };
+    let verdict = |kind: ParamKind, args: &str| {
+        let mut gate = ApprovalGate::new(with_kind(kind), ApprovalPolicy::new(PolicyRule::Allow));
+        gate.check("tool/kind", args.as_bytes()).is_ok()
+    };
+
+    // Integer, including the signed form the regex promises.
+    assert!(
+        verdict(ParamKind::Integer, r#"{"v": 10}"#),
+        "a positive integer satisfies an integer field"
+    );
+    assert!(
+        verdict(ParamKind::Integer, r#"{"v": -1}"#),
+        "a negative integer does too: the rule is ^-?\\d+$"
+    );
+    assert!(
+        verdict(ParamKind::Integer, r#"{"v": 0}"#),
+        "and zero, which is the case a naive is_empty check gets wrong"
+    );
+
+    // Number and Boolean: never constructed anywhere before this.
+    assert!(
+        verdict(ParamKind::Number, r#"{"v": 10}"#),
+        "a number satisfies a number field"
+    );
+    assert!(
+        verdict(ParamKind::Number, r#"{"v": 1.5}"#),
+        "and a fractional one"
+    );
+    assert!(
+        verdict(ParamKind::Boolean, r#"{"v": true}"#),
+        "true satisfies a boolean field"
+    );
+    assert!(
+        verdict(ParamKind::Boolean, r#"{"v": false}"#),
+        "and so does false, which must not read as absent"
+    );
+
+    // Cross-kind refusals: right value, wrong declared kind.
+    assert!(
+        !verdict(ParamKind::Integer, r#"{"v": 1.5}"#),
+        "1.5 is not an integer"
+    );
+    assert!(
+        !verdict(ParamKind::Integer, r#"{"v": "10"}"#),
+        "a quoted digit is not"
+    );
+    assert!(
+        !verdict(ParamKind::Number, r#"{"v": "1.5"}"#),
+        "a quoted number is not"
+    );
+    assert!(
+        !verdict(ParamKind::Boolean, r#"{"v": 1}"#),
+        "1 is not a boolean"
+    );
+    assert!(
+        !verdict(ParamKind::String, r#"{"v": 10}"#),
+        "10 is not a string"
+    );
+
+    // Null and arrays never satisfy a typed field, for any kind.
+    for kind in [
+        ParamKind::String,
+        ParamKind::Integer,
+        ParamKind::Number,
+        ParamKind::Boolean,
+    ] {
+        assert!(
+            !verdict(kind, r#"{"v": null}"#),
+            "{kind:?} must not accept null"
+        );
+        assert!(
+            !verdict(kind, r#"{"v": []}"#),
+            "{kind:?} must not accept an array"
+        );
+        assert!(
+            !verdict(kind, r#"{"v": {}}"#),
+            "{kind:?} must not accept an object"
+        );
+        assert!(
+            !verdict(kind, r#"{"v": ["x"]}"#),
+            "{kind:?} must not accept a populated array"
+        );
+    }
+}
