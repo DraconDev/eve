@@ -690,6 +690,82 @@ fn every_sse_server_request_gets_its_own_refusal_post() {
     client.shutdown();
 }
 
+/// An HTTP reply is capped in total at `MAX_MCP_LINE_BYTES + 65536`
+/// bytes, refused as `Protocol` ("reply past byte cap").
+///
+/// This is the bound that keeps the pending-refusal queue finite: the
+/// read loop turns each server->client request in the stream into one
+/// queued refusal line, so without a cap on the reply a server could
+/// grow host memory with request-shaped SSE events. `stdio` already
+/// had a per-line cap fixture (`stdio_oversize_line_is_protocol_death`);
+/// the HTTP total-reply cap had none, and no doc line either.
+///
+/// Each SSE event stays under the parser's own 64 KiB line cap, so it
+/// is the *total* that trips - the bound being pinned here.
+#[test]
+fn an_oversize_http_reply_is_refused_before_any_refusal_queue_grows() {
+    let padding = "x".repeat(30 * 1024);
+    let mut events = String::new();
+    for id in 0..12 {
+        events.push_str(&format!(
+            "data: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"sampling/createMessage\",\"params\":{{\"x\":\"{padding}\"}}}}\n\n"
+        ));
+    }
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}"
+    );
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(sse),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.call_tool("echo", "{}").unwrap_err();
+    assert!(
+        matches!(&error, McpError::Protocol(m) if m.contains("reply past byte cap")),
+        "an oversize reply is a Protocol cap refusal, not a timeout or transport death: {error}"
+    );
+}
+
+/// One SSE line past the parser's 64 KiB cap is also `Protocol`, with
+/// its own message. That line cap is the provider's `MAX_LINE_BYTES`,
+/// which is tighter than the 256 KiB stdio line cap the doc quotes, so
+/// the two refusals are distinguishable rather than both "too big".
+#[test]
+fn an_oversize_http_sse_line_is_protocol_rather_than_a_read_failure() {
+    let huge = "x".repeat(eve_provider::MAX_LINE_BYTES + 1024);
+    let event =
+        format!("data: {{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\",\"p\":\"{huge}\"}}\n\n");
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{event}"
+    );
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(sse),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let error = client.call_tool("echo", "{}").unwrap_err();
+    assert!(
+        matches!(&error, McpError::Protocol(m) if m.contains("SSE line exceeds")),
+        "one oversize SSE line is an SSE parse refusal: {error}"
+    );
+}
+
 /// A server offering no families: tool/resource/prompt ops fail
 /// client-side as `Protocol` without touching the transport (no
 /// third request reaches the server).
