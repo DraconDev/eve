@@ -30,7 +30,11 @@ entries disappear with no error anywhere.
 ## Capture path
 
 `stream_turn` sums `Chunk::Usage` across all attempts (failed
-attempts still consumed tokens: they bill too) and times the whole
+attempts still consumed tokens: they bill too —
+`a_failed_attempt_still_contributes_its_tokens_to_the_billed_turn`
+serves a first attempt that emits real usage and *then* stalls past the
+idle deadline, so the retry path runs with tokens already on the books,
+and asserts the ledger carries both attempts) and times the whole
 turn. The active frontend driver pushes one `ProviderEvent::Usage` per
 provider turn, between that turn's text chunk and its `TurnEnd`: the
 submitted line's own turn, plus one for every follow-up round its tool

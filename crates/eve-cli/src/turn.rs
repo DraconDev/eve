@@ -545,6 +545,95 @@ mod tests {
         body
     }
 
+    /// A failed attempt's tokens still bill, so usage sums across
+    /// attempts rather than reporting only the last one.
+    ///
+    /// The design note is explicit and counterintuitive: "stream_turn
+    /// sums Chunk::Usage across all attempts (failed attempts still
+    /// consumed tokens: they bill too)". The existing usage fixture
+    /// serves a single successful attempt, so it can only observe the
+    /// one-attempt case — where "summed across attempts" and "last
+    /// attempt wins" are the same number.
+    ///
+    /// The distinction is worth real money. A retry after an idle
+    /// timeout has already billed the tokens the provider generated
+    /// before the stream stalled; reporting only the successful attempt
+    /// under-reports spend on exactly the turns that cost the most. And
+    /// the failure is silent — a smaller number is not an obviously
+    /// wrong one, so nothing downstream can notice.
+    ///
+    /// The accumulator is declared outside the retry loop, which is what
+    /// makes this work; declaring it inside would pass the single-attempt
+    /// fixture untouched. The fixture therefore serves a first attempt
+    /// that emits real usage and *then* stalls past the idle deadline,
+    /// so the retry path runs with tokens already on the books.
+    #[test]
+    fn a_failed_attempt_still_contributes_its_tokens_to_the_billed_turn() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = serve_multi(2, Arc::clone(&hits), |n, stream| {
+            if n == 1 {
+                // Usage first, then stall: the provider has already
+                // billed these tokens when the stream dies.
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                stream.write_all(head.as_bytes()).expect("mock writes");
+                stream
+                    .write_all(
+                        sse_data(r#"{"usage":{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140}}"#)
+                            .as_bytes(),
+                    )
+                    .expect("mock writes usage");
+                stream.flush().expect("mock flushes");
+                std::thread::sleep(Duration::from_millis(400));
+                return;
+            }
+            // The usage chunk must precede [DONE]: an SSE client stops
+            // reading at the terminator, so a usage line appended after
+            // chat_body's [DONE] is never delivered. An earlier draft of
+            // this fixture put it there and reported 100 prompt tokens
+            // — the first attempt's alone — which looked like the
+            // accounting bug it was meant to catch.
+            let mut body =
+                sse_data(r#"{"choices":[{"delta":{"content":"recovered"},"finish_reason":null}]}"#);
+            body.push_str(&sse_data(&format!(
+                r#"{{"usage":{{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}}}"#
+            )));
+            body.push_str(&sse_data(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ));
+            body.push_str("data: [DONE]\n\n");
+            reply(stream, &body);
+        });
+        let config = eve_provider::ProviderConfig {
+            base_url: base,
+            api_key: "k".to_string(),
+            model: "mock".to_string(),
+            connect_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_millis(100),
+        };
+        let adapter = OpenAiAdapter::new(&config).expect("mock binds");
+        let outcome = stream_turn(&adapter, "mock", "hi", 1 << 20, &mut |_| {})
+            .expect("recovers after the stalled attempt");
+
+        assert_eq!(outcome.attempts, 2, "the turn really did retry");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // 100 + 7 prompt, 40 + 3 completion: the failed attempt's tokens
+        // are on the books alongside the successful one's.
+        assert_eq!(
+            outcome.usage.prompt_tokens, 107,
+            "a stalled attempt still consumed prompt tokens"
+        );
+        assert_eq!(
+            outcome.usage.completion_tokens, 43,
+            "and completion tokens: {:?}",
+            outcome.usage
+        );
+        assert_eq!(
+            outcome.usage.total_tokens, 150,
+            "so the billed total covers both attempts: {:?}",
+            outcome.usage
+        );
+    }
+
     fn chat_body(words: &[&str]) -> String {
         let mut body = String::new();
         for word in words {
