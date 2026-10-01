@@ -7,7 +7,7 @@
 //! deadline.
 
 use eve_core::ids::PluginId;
-use eve_git::{descriptors, manifest, METHODS};
+use eve_git::{descriptors, manifest, MAX_OUTPUT_BYTES, METHODS};
 use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -386,6 +386,97 @@ fn bounds_and_taxonomy() {
         .expect_err("unknown method fails")
         .code;
     assert_eq!(code, -32601);
+}
+
+/// The methods section caps **every** verb at
+/// `MAX_OUTPUT_BYTES = 32768` and says that past the cap the call
+/// "succeeds with the capped prefix plus a trailing marker" — for
+/// `log` it names the case outright, "a single huge subject can trip
+/// it".
+///
+/// `bounds_and_taxonomy` floods only `diff`, and it bounds the reply
+/// loosely (`len() < 65536`) against a marker string typed by hand.
+/// Nothing covers `status` or `log` at all, so dropping the cap from
+/// either verb — or letting a truncating cut land mid-entry — leaves
+/// that test green while the doc's promise quietly stops holding.
+#[test]
+fn every_verb_caps_its_output_at_max_output_bytes() {
+    let git = git_binary();
+    let repo = init_repo(&git, "caps");
+    // The cap is a documented number, not "some limit": the doc
+    // writes `MAX_OUTPUT_BYTES = 32768` and the marker repeats it,
+    // so moving the constant has to break these fixtures rather
+    // than silently change the contract they describe.
+    assert_eq!(
+        MAX_OUTPUT_BYTES, 32768,
+        "docs/design/git-plugin-v0.md: `MAX_OUTPUT_BYTES = 32768`"
+    );
+    let marker = format!("\n[eve-git: output truncated at {MAX_OUTPUT_BYTES} bytes]\n");
+
+    // --- status: enough untracked files to blow the cap ---------
+    for n in 0..4000 {
+        std::fs::write(repo.join(format!("u{n}.txt")), "x\n").unwrap();
+    }
+    let mut supervised = spawn(&git);
+    let body = call(
+        &mut supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("an oversize status is a truncated success, not a failure");
+    assert!(
+        body.ends_with(marker.as_bytes()),
+        "a capped status still carries the marker"
+    );
+    let prefix = &body[..body.len() - marker.len()];
+    assert!(
+        prefix.len() <= MAX_OUTPUT_BYTES,
+        "the capped prefix stays inside the cap: {} bytes",
+        prefix.len()
+    );
+    // The reply is a prefix of the rendered body, so the header is
+    // first and survives. The prefix also stops at a line boundary:
+    // with ~14 bytes per entry the cut lands mid-entry, and half a
+    // filename is not a porcelain entry a caller can parse.
+    assert!(
+        prefix.starts_with(b"branch="),
+        "the header is still the first line of a capped status"
+    );
+    assert!(
+        prefix.ends_with(b"\n"),
+        "the cap drops a partial entry, never half of one"
+    );
+    // ...and it is the *cap* that stopped it, not a small fixture:
+    // the prefix fills the budget to within one entry of its end.
+    assert!(
+        prefix.len() + 1024 >= MAX_OUTPUT_BYTES,
+        "the status fixture really is past the cap, not under it: {} bytes",
+        prefix.len()
+    );
+
+    // --- log: one commit whose subject alone is past the cap ----
+    let subject = "s".repeat(MAX_OUTPUT_BYTES + 1024);
+    fixture(&git, &repo, &["commit", "--allow-empty", "-m", &subject]);
+    let raw = fixture(&git, &repo, &["log", "--format=%H %s", "-n", "1"]);
+    assert!(
+        raw.len() > MAX_OUTPUT_BYTES,
+        "the subject alone passes the cap: {} bytes",
+        raw.len()
+    );
+    let log = call(
+        &mut supervised,
+        "git/log",
+        &format!(r#"{{"repo": "{}", "limit": 1}}"#, repo.display()),
+    )
+    .expect("an oversize log is a truncated success, not a failure");
+    // A single oversized subject has no interior newline to cut back
+    // to, so this is the doc's "capped prefix" in the strict sense:
+    // byte-for-byte the head of what git printed, then the marker. A
+    // cap that dropped, grew, cut from the wrong end, or emitted a
+    // marker at a different size all break this equality.
+    let mut expected = raw.as_bytes()[..MAX_OUTPUT_BYTES].to_vec();
+    expected.extend_from_slice(marker.as_bytes());
+    assert_eq!(log, expected, "log is the capped prefix plus the marker");
 }
 
 #[test]

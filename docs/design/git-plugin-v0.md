@@ -79,6 +79,14 @@ provoke a refresh.
 - Body capped at `MAX_OUTPUT_BYTES = 32768`; past the cap the
   call succeeds with the capped prefix plus a trailing
   `\n[eve-git: output truncated at 32768 bytes]\n` marker.
+  The prefix is a prefix of the rendered body, so the header line is
+  first and always survives, and the cut stops at a line boundary:
+  a capped status drops a whole porcelain entry rather than half a
+  filename. The delivered body is therefore at most the cap plus
+  the marker, never the cap alone
+  (`every_verb_caps_its_output_at_max_output_bytes`, which pins the
+  constant, floods `status` with untracked files, and checks the
+  capped prefix against it).
 
 `git/diff {repo, staged?, path?} -> unified diff`
 
@@ -91,7 +99,10 @@ provoke a refresh.
   The value is passed through verbatim, so git's own pathspec rules
   still apply; note these are not shell rules, since git's `*`
   matches across directories.
-- Same 32768-byte cap and truncation marker.
+- Same 32768-byte cap and truncation marker, and here "capped
+  prefix" is literal: one commit whose subject is longer than the
+  cap has no interior newline to cut back to, so the reply is
+  byte-for-byte the head of what git printed, then the marker.
 
 `git/log {repo, limit?} -> oneline list`
 
@@ -104,6 +115,9 @@ provoke a refresh.
   commit, `100` returns all 26 — the outside of the range is covered
   separately by `bounds_and_taxonomy`, and between them an
   off-by-one range or a default wired to the maximum cannot pass.
+  The cap on this verb is covered by
+  `every_verb_caps_its_output_at_max_output_bytes`, which trips it
+  with a single oversized subject as the doc describes.
 
 ## Errors
 
