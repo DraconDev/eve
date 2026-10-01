@@ -31,8 +31,25 @@ root marker — a degenerate config, still total). Given oldest-first
 `ContextEvent { sequence, branch, bytes, protected }` slices, core
 selects the view:
 
-- Walk from the most recent event backward, admitting while the byte
-  sum fits; the view is the admitted suffix in original order.
+- Walk from the most recent event backward, admitting each event whose
+  byte sum still fits. **What this does not do is stop at the first
+  event that does not fit**, so the admitted set is not always a
+  suffix: a single oversized newest event leaves a hole, and older small
+  events behind it are still admitted. Concretely, with a budget of 50
+  over `[10, 100]` the window keeps the 10-byte oldest event and drops
+  the 100-byte newest one — a prefix, not a suffix. *(This corrects an
+  earlier draft, which said the view "is the admitted suffix" and cited
+  `selects_most_recent_fitting_suffix`; that describes the common case
+  where the newest events fit, not this one.)*
+
+  The consequence is worth a decision rather than a footnote. The point
+  of a context window is that recent context wins, and the shape above
+  inverts that exactly when it matters most — a big recent tool output
+  followed by small older text drops the tool output and keeps the old
+  text. Whether the walk should stop at the first non-fitting event
+  (making the view a genuine newest-fitting suffix, and possibly empty)
+  or keep packing is a behaviour choice, not a wording fix, so it is
+  recorded here rather than changed.
 - `protected` entries (turn markers, compaction summaries, and the
   session root) are always admitted even when the budget is blown —
   protection is about navigability, not size: an oversized input is
