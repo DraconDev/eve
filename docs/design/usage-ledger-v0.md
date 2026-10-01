@@ -19,7 +19,18 @@ rate — about sixteen times over, with no error anywhere
 the table alphabetically is the obvious refactor to apply to it and does
 exactly that, so the ordering is pinned by test rather than by a comment.
 
-The patterns are literal substrings, so an id the table does not match —
+The registry overlay is keyed by **exact** model id (case-insensitively)
+and matches nothing else, so an overlay row for `gpt-4o` cannot reprice
+`gpt-4o-mini` the way a static row would
+(`the_registry_overlay_shadows_the_static_table_and_matches_exactly`).
+A corrupt or absent overlay parses to no rows and declines to price
+anything, leaving the static table to answer — a bad pricing file
+cannot zero out a ledger. Note that the overlay-versus-static *precedence*
+is applied by the caller's `round_cost_micro`, not inside the provider
+crate; these tests pin the two pricing functions and the matching rules,
+not that ordering.
+
+The static-table patterns are literal substrings, so an id the table does not match —
 `claude-3-5-sonnet-20241022` does not contain `claude-sonnet` — is
 unpriced and reports null rather than a guessed number.
 

@@ -116,3 +116,93 @@ fn an_unpriced_model_is_none_rather_than_zero() {
         "a priced model with no tokens is Some(0) — known, and zero"
     );
 }
+
+/// The registry overlay shadows the static table, and matches exactly.
+///
+/// `round_cost_micro` consults the overlay first and falls back to the
+/// static table only when the overlay has no row for the model. Nothing
+/// tested either half. It is the mechanism by which a registry pricing
+/// update actually reaches a ledger, so a precedence flip would be
+/// invisible: the number would still be produced, still be plausible, and
+/// simply be the old one — which is the failure mode a cost column is
+/// worst at.
+///
+/// The overlay also matches differently from the static table. Static
+/// rows match by *substring* in table order, so their order is load
+/// bearing; overlay rows match by *exact id*, case-insensitively. That
+/// asymmetry is deliberate — an overlay is a curated list, not a family
+/// guess — and it is what keeps an overlay row for `gpt-4o` from
+/// silently repricing every `gpt-4o-mini` call.
+#[test]
+fn the_registry_overlay_shadows_the_static_table_and_matches_exactly() {
+    use eve_provider::{overlay_price, parse_overlay, PricingOverlay};
+
+    let overlay = parse_overlay(
+        // `rates` is an object keyed by model id, each row carrying
+        // `prompt` and `completion` — not an array of rows. The first
+        // draft of this fixture used an array, which parses to no rows at
+        // all, and the resulting "overlay is empty" failure looks like a
+        // parsing bug rather than a wrong fixture.
+        br#"{"rates":{
+            "gpt-4o":{"prompt":100,"completion":200},
+            "custom-model":{"prompt":7,"completion":9}
+        }}"#,
+    );
+    assert!(!overlay.is_empty(), "the overlay parsed: {overlay:?}");
+    let usage = usage_million_each();
+
+    // A row for a model the static table also knows: the overlay wins,
+    // and it wins by a wide, unmistakable margin.
+    let overlaid = overlay_price("gpt-4o", &usage, &overlay).expect("overlay prices gpt-4o");
+    assert_eq!(
+        overlaid, 300,
+        "the overlay rate is used, not the static one"
+    );
+    let static_rate = cost_estimate_usd_micro("gpt-4o", &usage).expect("static also prices it");
+    assert_eq!(
+        static_rate, 12_500_000,
+        "and the static rate is what the overlay is shadowing"
+    );
+    assert!(
+        overlaid * 1000 < static_rate,
+        "the two are far enough apart that a precedence flip is visible"
+    );
+
+    // Case-insensitive, as the doc for the row promises.
+    assert_eq!(
+        overlay_price("GPT-4O", &usage, &overlay),
+        Some(300),
+        "overlay ids match case-insensitively"
+    );
+
+    // Exact, not substring: an overlay row for the family does not
+    // reprice the specific id beneath it.
+    assert_eq!(
+        overlay_price("gpt-4o-mini", &usage, &overlay),
+        None,
+        "an overlay row does not substring-match a longer model id"
+    );
+
+    // A model only the overlay knows.
+    assert_eq!(
+        overlay_price("custom-model", &usage, &overlay),
+        Some(16),
+        "and a model absent from the static table is priced by it alone"
+    );
+
+    // A corrupt or empty overlay falls back rather than zeroing the
+    // ledger: the caller then reaches the static table.
+    let corrupt = parse_overlay(b"this is not json");
+    assert!(corrupt.is_empty(), "garbage parses to no rows: {corrupt:?}");
+    assert_eq!(
+        overlay_price("gpt-4o", &usage, &corrupt),
+        None,
+        "so the overlay declines to price anything and the static table \
+         answers instead"
+    );
+    assert_eq!(
+        overlay_price("gpt-4o", &usage, &PricingOverlay::default()),
+        None,
+        "and an empty overlay behaves the same way"
+    );
+}
