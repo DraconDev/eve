@@ -898,3 +898,99 @@ fn a_missing_config_layer_is_empty_but_an_unreadable_one_is_an_error() {
             .expect("restore mode");
     }
 }
+
+/// Two variants carry no file path, and neither is a session-layer
+/// failure.
+///
+/// `docs/design/config-secrets-v0.md` says "Every variant carries the
+/// file path (except pure session-layer failures) and renders as
+/// `config <path>:<line>: <message>` or `config <path>: <message>`".
+/// Two variants do neither: `MissingCredential` renders `config:
+/// \`<key>\` references environment variable \`$<var>\` ...` and
+/// `PluginDisabled` renders `plugin \`<name>\` is suggested by ...` -
+/// no path, and not one of the two shapes named.
+///
+/// The parenthetical excuse does not cover them. `MissingCredential`
+/// is raised by `resolve()` from a **file**-layer config, not only from
+/// session overrides: a config file that simply omits
+/// `provider.api_key_env` produces it. `PluginDisabled` names a
+/// *project* layer in its own message. So the exception is these two
+/// variants, not "pure session-layer failures", and the render shape
+/// claim needs the same correction.
+#[test]
+fn only_two_config_errors_render_without_a_file_path_and_neither_is_session_only() {
+    let root = scratch("no-path");
+    let project = root.join("project");
+
+    // A project file that omits provider.api_key_env: the failure comes
+    // from a file layer, so it cannot be a session-layer failure.
+    write(&project, "provider.model = mock-chat\n");
+    let mut config = Config::default();
+    config.load(&project, LayerKind::Project).expect("loads");
+    let missing_credential = config
+        .resolve()
+        .expect_err("a file-layer config without api_key_env does not resolve");
+    assert!(
+        matches!(missing_credential, ConfigError::MissingCredential { .. }),
+        "expected MissingCredential, got {missing_credential:?}"
+    );
+    let rendered = missing_credential.to_string();
+    assert!(
+        !rendered.contains(&project.display().to_string()),
+        "MissingCredential names no path: {rendered}"
+    );
+    assert!(
+        !rendered.starts_with("config ")
+            && !rendered.contains(&format!("config {}:", project.display())),
+        "and it is neither `config <path>:<line>:` nor `config <path>:`: {rendered}"
+    );
+    assert!(
+        rendered.contains("provider.api_key_env"),
+        "it does name the key, which is what makes it actionable: {rendered}"
+    );
+
+    // With the key present, an unset *variable* is the same shape.
+    write(
+        &project,
+        "provider.model = mock-chat\nprovider.api_key_env = EVE_API_KEY\n",
+    );
+    let mut config = Config::default();
+    config.load(&project, LayerKind::Project).expect("loads");
+    let effective = config.resolve().expect("resolves with the key set");
+    let absent = |_: &str| None;
+    let unset = effective
+        .check_credentials(&absent)
+        .expect_err("an unset variable fails closed");
+    assert!(
+        matches!(unset, ConfigError::MissingCredential { .. }),
+        "{unset:?}"
+    );
+    let rendered = unset.to_string();
+    assert!(
+        !rendered.contains(&project.display().to_string()),
+        "still no path: {rendered}"
+    );
+    assert!(
+        rendered.contains("EVE_API_KEY"),
+        "and it names the variable: {rendered}"
+    );
+
+    // PluginDisabled is raised for a *project*-layer suggestion, so its
+    // own message contradicts the "session-layer only" excuse.
+    let disabled = config
+        .require_plugin("eve-evil")
+        .expect_err("an unallowlisted suggestion is refused");
+    assert!(
+        matches!(disabled, ConfigError::PluginDisabled { .. }),
+        "{disabled:?}"
+    );
+    let rendered = disabled.to_string();
+    assert!(
+        !rendered.contains(&project.display().to_string()),
+        "PluginDisabled names no path: {rendered}"
+    );
+    assert!(
+        rendered.contains("project/session layer"),
+        "and its message says so itself: {rendered}"
+    );
+}

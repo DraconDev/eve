@@ -183,7 +183,19 @@ execute:
 ## Errors
 
 `ConfigError::{Io, TooLarge, MalformedLine{line}, DuplicateKey{key,line}, UnknownKey{key,line,line_hint}, InvalidValue{key,reason}, MissingCredential{key,var}, UnsafePermissions{path,mode}, PluginDisabled{name}}`.
-Every variant carries the file path (except pure session-layer
-failures) and renders as `config <path>:<line>: <message>` or
-`config <path>: <message>`, so a malformed file is actionable
-without opening it in a second tool.
+Seven of the nine variants carry the file path and render as
+`config <path>:<line>: <message>` or `config <path>: <message>`, so a
+malformed file is actionable without opening it in a second tool.
+**The exception is two specific variants, not "pure session-layer
+failures"** — this doc previously said the latter, and it does not
+hold. `MissingCredential` renders `config: ` followed by the quoted key
+and variable, and `PluginDisabled` renders
+`plugin ` followed by the quoted plugin name and a note that it is
+"project/session layer"; neither carries a path.
+Neither is a session-layer failure either: `resolve()` raises
+`MissingCredential` for a **config file** that omits
+`provider.api_key_env`, and `PluginDisabled`'s own message says
+"project/session layer". Both still name the thing to act on — the
+config key, the variable, the plugin name — so the diagnostic is
+usable; only the path is absent
+(`only_two_config_errors_render_without_a_file_path_and_neither_is_session_only`).
