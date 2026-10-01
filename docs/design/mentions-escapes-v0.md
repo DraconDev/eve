@@ -65,8 +65,17 @@ Refusals (loud banner, turn aborted, nothing journaled): missing
 or unreadable paths (`missing_mention_refuses_loudly`), directories
 and NUL-bearing (binary) files
 (`directory_and_binary_mentions_refused`).
-No tilde expansion in v0; relative paths resolve against the
-process working directory.
+No tilde expansion in v0 (`a_mention_never_expands_a_tilde`); relative
+paths resolve against the process working directory.
+
+The tilde rule is a security property, not a parsing convenience. `~` is
+where credentials live — `~/.ssh/id_rsa`, `~/.aws/credentials`,
+`~/.netrc` — so an expansion added as a convenience would inline a private
+key into the provider-bound text and hand it to whatever provider is
+configured. A mention of `~/…` fails on the literal name, and the
+refusal reports that literal name rather than a rewritten path, so the
+half-expanded state (expand, fail, report the expanded path) is caught
+too.
 
 ## !command escapes
 

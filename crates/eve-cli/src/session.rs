@@ -5974,6 +5974,63 @@ mod tests {
         );
     }
 
+    /// `~` is not expanded: a mention of `~/…` fails on the literal name.
+    ///
+    /// The design note says "No tilde expansion in v0" without saying why
+    /// it matters, and nothing tested it. It matters more than most
+    /// parsing rules here: `~` is where credentials live. `~/.ssh/id_rsa`,
+    /// `~/.aws/credentials`, `~/.netrc` — a mention expansion added as a
+    /// convenience would inline a private key into the provider-bound text
+    /// and ship it to whatever provider is configured. "It is a path the
+    /// user typed" is a defence; "we never expand it" is the property.
+    ///
+    /// The assertion reads the refusal message rather than touching
+    /// `$HOME`, which is deliberate. Setting the environment in a test
+    /// would race every other test in the binary, and mutating the
+    /// process working directory to stage a literal `~` directory would
+    /// write into the repository. The refusal already echoes the token it
+    /// tried, so an implementation that expanded the tilde would report
+    /// the *expanded* path — which is the whole discriminator, obtained
+    /// without any of that.
+    ///
+    /// The claim is pinned in both directions that matter: the literal
+    /// name is what fails, and the message names it verbatim rather than
+    /// a rewritten path. A middle state — expand, fail, then report the
+    /// expanded name — is caught by the second assertion.
+    #[test]
+    fn a_mention_never_expands_a_tilde() {
+        for token in [
+            "~/.ssh/id_rsa",
+            "~/.aws/credentials",
+            "~",
+            "~/",
+            "~root/.bash_history",
+        ] {
+            let dir = scratch();
+            let mut session = session(&dir, None);
+            type_line(&mut session, &format!("read @{token}"));
+            let banner = banner_text(&session);
+            assert!(
+                banner.contains("cannot read file"),
+                "{token} must fail as an unreadable path, not be expanded \
+                 and inlined: {banner}"
+            );
+            assert!(
+                banner.contains(token),
+                "and the refusal names the literal token {token:?}, which an \
+                 expander would have rewritten: {banner}"
+            );
+            // Nothing reached the provider-bound text either way.
+            assert!(
+                !assistant_lines(&session)
+                    .iter()
+                    .any(|text| text.contains("<file")),
+                "{token} inlined no file at all: {:?}",
+                assistant_lines(&session)
+            );
+        }
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,
