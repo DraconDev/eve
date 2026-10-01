@@ -583,3 +583,207 @@ fn an_oversized_request_line_is_refused_and_a_normal_request_still_answers() {
         "and the connection did not stall behind the refused ones"
     );
 }
+
+/// A service that records the cursor it was asked for and answers with a
+/// fixed page, so the transport's watermark handling is observable.
+#[derive(Default, Clone)]
+struct Recorder {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+}
+
+impl eve_web::SessionService for Recorder {
+    fn list_sessions(&self) -> Result<Vec<eve_web::SessionSummary>, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn replay(
+        &self,
+        _session: &str,
+        after: Option<u64>,
+    ) -> Result<eve_web::ReplayPage, eve_web::ServiceError> {
+        self.seen.lock().expect("recorder lock").push(after);
+        // A real journal has history before the cursor. `None` replays
+        // from sequence 1 while `Some(0)` resumes just past zero, and a
+        // service that treats them alike would hide exactly the
+        // divergence this fixture exists to catch.
+        let from = match after {
+            None => 1,
+            Some(cursor) => cursor.saturating_add(1).max(1),
+        };
+        Ok(eve_web::ReplayPage {
+            events: (from..=from + 1)
+                .map(|sequence| eve_web::SessionEvent {
+                    sequence,
+                    kind: "message".to_string(),
+                    call: None,
+                    payload: format!("event-{sequence}"),
+                })
+                .collect(),
+            truncated: false,
+            high_water: Some(from + 1),
+        })
+    }
+    fn state(&self, _: &str) -> Result<eve_web::SessionState, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn submit(&self, _: &str, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn answer(&self, _: &str, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn submit_stream(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn cancel(&self, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn diff(&self, _: &str) -> Result<eve_web::DiffReport, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn checkpoints(&self, _: &str) -> Result<eve_web::CheckpointList, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn commands(&self, _: &str) -> Result<eve_web::CommandList, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn workers(&self, _: &str) -> Result<eve_web::WorkerReport, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn usage(&self, _: &str) -> Result<eve_web::UsageSummary, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+    fn answer_stream(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new("inert", "not used"))
+    }
+}
+
+/// "Browser state must converge after reload because the journal and
+/// session watermark remain authoritative" is the web projection's
+/// central claim and had no fixture: nothing drove `GET /api/v1/replay`
+/// and checked what the transport forwards.
+///
+/// The service records the cursor it is handed, which makes the watermark
+/// semantics observable rather than inferred. Three cases matter:
+///
+/// - **no cursor** is a reload. It must reach the service as `None`, so
+///   the service replays from the beginning. A transport that invented a
+///   cursor here would hand back a page that is missing history, which
+///   is exactly the divergence the rule forbids.
+/// - **a cursor** must arrive as `None` for `after=0` but as the number
+///   itself above zero, so `after=5` is not laundered into `None` — a
+///   silent full replay in place of the page the client asked for.
+/// - **a bad cursor** is refused with a 400 rather than laundered. The
+///   source comment says a client typo used to be turned into a full
+///   replay, which both hid the mistake and returned a page nobody asked
+///   for; the fix is a typed refusal, and that is exactly the kind of
+///   behaviour that silently un-fixes.
+///
+/// The page carries `high_water`, so the client can resume from where
+/// the journal actually ends rather than from what it happened to render.
+#[test]
+fn replay_forwards_the_cursor_and_the_watermark_so_a_reload_converges() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = seen.clone();
+    let workbench = eve_web::Workbench::new(Recorder { seen });
+    let (port, listener) = workbench.bind(0).expect("loopback binds");
+    std::thread::spawn(move || workbench.serve(listener));
+
+    let get = |query: &str| -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("workbench accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout sets");
+        let request = format!("GET /api/v1/events?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .expect("request writes");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("the server answers");
+        out
+    };
+
+    // A reload: no cursor reaches the service, so it replays from the
+    // beginning rather than from a cursor the transport made up.
+    let reloaded = get("session=chat");
+    assert!(
+        reloaded.starts_with("HTTP/1.1 200"),
+        "a cursorless reload is served: {reloaded:.60}"
+    );
+    assert!(
+        reloaded.contains("\"sequence\":1"),
+        "and it replays from the first sequence rather than a resumed point"
+    );
+    assert_eq!(
+        recorder
+            .lock()
+            .expect("recorder lock")
+            .first()
+            .copied()
+            .flatten(),
+        None,
+        "the service is handed no cursor at all, so it replays the whole \
+         journal rather than resuming from a point the transport invented"
+    );
+
+    // A real cursor arrives as that number, not as None.
+    let resumed = get("session=chat&after=5");
+    assert!(
+        resumed.contains("\"sequence\":6"),
+        "after=5 resumes just past the cursor, not from the beginning: {resumed:.80}"
+    );
+
+    // A bad cursor is refused rather than laundered into a full replay,
+    // which is the bug the source comment records.
+    for bad in ["after=abc", "after=-1", "after=1.5", "after="] {
+        let refused = get(&format!("session=chat&{bad}"));
+        assert!(
+            refused.starts_with("HTTP/1.1 400"),
+            "a bad cursor ({bad}) is refused with a status: {refused:.60}"
+        );
+        assert!(
+            !refused.contains("\"sequence\""),
+            "and never laundered into a replay page the client did not ask for"
+        );
+    }
+
+    // A missing session is refused for the same reason: the transport
+    // cannot invent which session to replay.
+    let missing = get("after=1");
+    assert!(
+        missing.starts_with("HTTP/1.1 400"),
+        "a replay with no session is refused: {missing:.60}"
+    );
+
+    // The watermark rides along, so a client resumes from where the
+    // journal ends rather than from what it happened to render.
+    assert!(
+        reloaded.contains("\"high_water\""),
+        "the page carries the authoritative high-water mark: {reloaded:.120}"
+    );
+    // The cursor above five arrived as that number, not as None, so a
+    // resume is a resume and not a disguised full replay.
+    assert_eq!(
+        recorder
+            .lock()
+            .expect("recorder lock")
+            .get(1)
+            .copied()
+            .flatten(),
+        Some(5),
+        "after=5 reaches the service as the number itself"
+    );
+}

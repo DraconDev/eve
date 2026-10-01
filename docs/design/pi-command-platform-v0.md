@@ -253,6 +253,18 @@ nothing is serving. Browser state must
 converge after reload because the journal and session watermark remain
 authoritative.
 
+Convergence is measured through the transport rather than assumed
+(`replay_forwards_the_cursor_and_the_watermark_so_a_reload_converges`):
+a service records the cursor it is handed. A cursorless reload must reach
+it as *no cursor at all*, so the journal replays from the beginning —
+a transport that fabricated one would return a page missing exactly the
+history a reload is asking for. A real cursor must arrive as that number,
+not as `None`, or a resume becomes a disguised full replay. And a bad
+cursor is refused with a 400 rather than laundered: the source records
+that this once happened, which both hid a client typo and returned a
+page nobody asked for. The page carries `high_water`, so a client
+resumes from where the journal ends rather than from what it rendered.
+
 A turn may be delivered as it happens: `POST /api/v1/prompt` with
 `Accept: text/event-stream` answers the same write as an event
 stream, and every other client still gets the bounded JSON receipt.
