@@ -103,7 +103,13 @@ journal semantics (EVE-12), not a supervision reflex.
 ## Shutdown owns the lifetime
 
 - `shutdown_plugin` is idempotent: unknown ids report `was_running:
-  false`. Otherwise it closes stdin, waits up to `shutdown_grace` for a
+  false`. **The rest of that record is a complete negative, not a
+  partial success** — `graceful: false`, `status: None`,
+  `killed: false`, and `reaped: false`, so `reaped` never claims a reap
+  that did not happen
+  (`shutting_down_an_unregistered_plugin_reports_nothing_happened`;
+  the other two fixtures below check `was_running` alone). Otherwise it
+  closes stdin, waits up to `shutdown_grace` for a
   clean exit (polled `try_wait`; production-only pacing, no test
   timing depends on it), then kills and reaps. The report states
   `graceful`, the exit status when known, whether kill was used, and

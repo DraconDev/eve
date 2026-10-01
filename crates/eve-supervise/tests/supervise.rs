@@ -578,3 +578,64 @@ fn a_burst_of_frames_pressures_the_child_and_never_the_host() {
     }
     supervised.shutdown_all();
 }
+
+/// Shutting down a plugin that is not running reports "nothing
+/// happened", in every field.
+///
+/// `docs/design/subprocess-supervision-v0.md` says `shutdown_plugin`
+/// is idempotent and that unknown ids report `was_running: false`,
+/// and that the report states `graceful`, the status when known,
+/// whether kill was used, and that the child was reaped. The existing
+/// fixtures check `was_running` alone (twice: after a crash, and again
+/// after a shutdown). The other four fields were asserted nowhere.
+///
+/// That matters because `reaped` is the field a caller would read to
+/// decide whether a zombie is outstanding. For an id that never ran,
+/// `reaped` must be **false** - nothing was reaped - and a "harmless"
+/// edit making it unconditionally true would report a reap that never
+/// happened. The whole report is the falsifiable claim.
+///
+/// No process is started and no deadline is involved: this is a
+/// registry lookup, so it holds regardless of host load.
+#[test]
+fn shutting_down_an_unregistered_plugin_reports_nothing_happened() {
+    let mut supervised = supervisor();
+    let unknown = pid("p-never-ran");
+
+    let report = supervised.shutdown_plugin(&unknown);
+    assert_eq!(
+        report.plugin, unknown,
+        "the report names the plugin it was asked about"
+    );
+    assert!(!report.was_running, "no child was registered for this id");
+    // The rest of the record is a complete negative, not a partial
+    // success. `reaped: false` is the load-bearing one.
+    assert!(
+        !report.graceful,
+        "nothing exited during a grace window that never began"
+    );
+    assert_eq!(report.status, None, "there is no exit status to report");
+    assert!(!report.killed, "nothing was killed");
+    assert!(
+        !report.reaped,
+        "nothing was reaped: reporting `reaped` here would claim a reap \
+         that never happened and hide an outstanding zombie"
+    );
+
+    // The registry is untouched, so the same answer comes back every
+    // time: this is what idempotent means here.
+    let again = supervised.shutdown_plugin(&unknown);
+    assert_eq!(
+        again, report,
+        "a repeated shutdown returns the identical negative report"
+    );
+    assert!(supervised.is_empty(), "and registers nothing");
+    assert!(!supervised.is_running(&unknown));
+
+    // `shutdown_all` over an empty registry yields no reports rather
+    // than synthesising one per unknown.
+    assert!(
+        supervised.shutdown_all().is_empty(),
+        "no children means no reports"
+    );
+}
