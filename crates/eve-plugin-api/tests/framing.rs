@@ -460,3 +460,100 @@ fn the_host_handshake_accepts_both_labels_and_no_others() {
     );
     assert!(!host.ready(), "a wrong id never completes the handshake");
 }
+
+/// Additive host capabilities are allowed "only when old plugins
+/// ignore them safely" (`docs/design/plugin-abi-stability-v0.md`).
+///
+/// Existing fixtures prove an unknown method answers `-32601` and an
+/// unknown notification is ignored, but each ends there. The load-
+/// bearing half of forward compatibility is what happens *after*:
+/// the v0 peer must still serve an old method, or "additive" is not
+/// additive. The handler is the witness — it must never run for a
+/// method or notification the peer does not declare.
+#[test]
+fn an_unknown_method_or_notification_leaves_the_peer_usable() {
+    let mut peer = PluginProtocol::default();
+    let (_, request) = HostHandshake::begin("h1").unwrap();
+    peer.receive(&request, &[], |_, _| unreachable!()).unwrap();
+
+    // `known` is everything this v0 peer implements.
+    let serves = |m: &str, _: &[u8]| Ok(m.as_bytes().to_vec());
+    let old = |id: &str| {
+        Frame::new(
+            FrameKind::Request,
+            Payload::Call {
+                id: id.into(),
+                method: "known".into(),
+                params: b"{}".to_vec(),
+            },
+        )
+        .unwrap()
+    };
+
+    // A method the peer does not know: correlated -32601, handler not
+    // invoked, and the connection stays open.
+    let future = Frame::new(
+        FrameKind::Request,
+        Payload::Call {
+            id: "c1".into(),
+            method: "eve/future".into(),
+            params: b"{}".to_vec(),
+        },
+    )
+    .unwrap();
+    let reply = peer
+        .receive(&future, &["known"], |_, _| {
+            panic!("unknown method ran the handler")
+        })
+        .unwrap()
+        .expect("unknown method still gets a correlated reply");
+    assert_eq!(
+        reply.payload,
+        Payload::Result {
+            id: "c1".into(),
+            outcome: Err(RpcError::unknown_method())
+        }
+    );
+
+    // An old method still works: the refusal did not close the peer.
+    assert_eq!(
+        peer.receive(&old("c2"), &["known"], serves)
+            .unwrap()
+            .expect("old method still answered")
+            .payload,
+        Payload::Result {
+            id: "c2".into(),
+            outcome: Ok(b"known".to_vec())
+        }
+    );
+
+    // A notification the peer does not know: ignored, no reply at all,
+    // handler not invoked.
+    let future_note = Frame::new(
+        FrameKind::Notification,
+        Payload::Event {
+            name: "eve/future".into(),
+            body: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        peer.receive(&future_note, &["known"], |_, _| {
+            panic!("unknown notification ran the handler")
+        }),
+        Ok(None),
+        "an unknown notification gets no reply at all"
+    );
+
+    // Still usable afterwards.
+    assert_eq!(
+        peer.receive(&old("c3"), &["known"], serves)
+            .unwrap()
+            .expect("old method still answered")
+            .payload,
+        Payload::Result {
+            id: "c3".into(),
+            outcome: Ok(b"known".to_vec())
+        }
+    );
+}

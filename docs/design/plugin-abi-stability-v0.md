@@ -33,8 +33,13 @@ frame construction so it can never become a response at all.
 - Additive host capabilities (new methods, new notifications) are
   allowed only when old plugins ignore them safely: unknown methods
   already answer `-32601`, unknown notifications are already ignored.
-  Anything that breaks those two rules is a new protocol version,
-  not a v0 change.
+  **"Ignore them safely" is the load-bearing half, and it is pinned by
+  `an_unknown_method_or_notification_leaves_the_peer_usable`**: an
+  unknown method gets a correlated `-32601` without invoking the
+  handler, an unknown notification gets no reply at all, and an
+  *old* method still works after each — the refusal must not close the
+  peer. Anything that breaks those two rules is a new protocol
+  version, not a v0 change.
 
 ## Versioning and migration
 
