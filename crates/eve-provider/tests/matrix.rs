@@ -336,6 +336,89 @@ fn anthropic_shape_chat_and_models() {
     );
 }
 
+/// `docs/design/provider-matrix-v0.md` specifies that an Anthropic
+/// `message_delta`'s `usage.input/output_tokens` maps to a `Usage`
+/// "with total 0, never recomputed", because Anthropic reports no
+/// total.
+///
+/// `anthropic_shape_chat_and_models` guards the mapped pair with
+/// `prompt_tokens == 3 && completion_tokens == 5` and never looks at
+/// `total_tokens`, so its guard is satisfied by 8 just as well as by
+/// 0. A well-meaning `total_tokens: prompt + completion` would have
+/// passed it - and `eve-cli`'s turn accounting sums `total_tokens` into
+/// every session total, so the regression would surface as inflated
+/// usage rather than as a failure.
+///
+/// The contrast matters more than the constant: the same 3/5 numbers
+/// on the OpenAI wire, where a total *is* reported, must come through
+/// as 8. Pinning one without the other would let "0" pass as a global
+/// plumbing failure instead of a per-dialect decision.
+#[test]
+fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = chunks
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .expect("the turn reports usage");
+    assert_eq!(usage.prompt_tokens, 3, "input_tokens maps to prompt");
+    assert_eq!(
+        usage.completion_tokens, 5,
+        "output_tokens maps to completion"
+    );
+    assert_eq!(
+        usage.total_tokens, 0,
+        "Anthropic reports no total, so it stays 0 rather than being summed to 8"
+    );
+
+    // Same numbers, a dialect that does report a total: the real
+    // total has to survive, so the zero above is a decision about
+    // Anthropic and not a field that is always dropped.
+    let openai_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(openai_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "openai", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = chunks
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .expect("the turn reports usage");
+    assert_eq!(usage.prompt_tokens, 3);
+    assert_eq!(usage.completion_tokens, 5);
+    assert_eq!(
+        usage.total_tokens, 8,
+        "a provider-reported total is carried through, not discarded"
+    );
+}
+
 #[test]
 fn gemini_shape_chat_and_models() {
     let sse = concat!(

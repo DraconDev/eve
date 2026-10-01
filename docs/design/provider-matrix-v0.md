@@ -58,8 +58,18 @@ loudly if the guess is wrong.
   `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
   `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
   `usage.input/output_tokens` → `Usage` with total 0, never
-  recomputed), `message_stop` ends the turn (cancel wins ties,
-  matching `[DONE]`).
+  recomputed (`anthropic_usage_total_stays_zero_and_is_never_recomputed`),
+  `message_stop` ends the turn (cancel wins ties, matching
+  `[DONE]`).
+
+  The zero is a per-dialect decision, not a field that is always
+  dropped: `input_tokens: 3, output_tokens: 5` yields total 0 on the
+  Anthropic wire and total 8 on the OpenAI wire carrying
+  `total_tokens: 8`, and both are asserted side by side. That
+  matters because turn accounting sums `total_tokens` into session
+  totals, so summing a dialect that reports no total would inflate
+  usage silently instead of failing. `Usage::total_tokens` is the
+  *provider-reported* total by contract, never a derived one.
 - Gemini: `data:` JSON (`candidates[0].content.parts[].text`;
   `finishReason`: `STOP`→`Stop`, `MAX_TOKENS`→`Length`, anything
   else → `Protocol`; `usageMetadata` maps directly). No
