@@ -32,6 +32,24 @@ so the file path itself is covered.
   call counts (`calls_unknown` excluded — it also journals a
   `CallSettled` frame, so the discriminant pins it).
 
+Two readers consume that same discriminant byte and they do not agree on
+the malformed case, which is worth stating rather than discovering. The
+snapshot loader (`eve_core::segments::terminal_outcome`) accepts only 0,
+1, and 2, and calls everything else — including a payload too short to
+carry a byte 1 — `Corrupt`, explicitly "never a guessed outcome". The
+eval reader is lenient: it takes `payload.get(1)` and substitutes the
+sentinel `0xff` when the byte is absent. `0xff` is not a real
+discriminant, so a corrupt terminal frame cannot masquerade as a settled,
+failed, or unknown call; it shows up in the report as a value no fixture
+can legitimately expect, which fails the comparison. That is fail-closed
+by way of a mismatch rather than by way of an error, and the sentinel is
+deliberate — a fixture is free to record a discriminant byte, and a
+refusal to decode would leave the expectation unreadable rather than
+merely unmet. The distinction is asserted on the core side, where the
+boundary is public (`terminal_outcome_rejects_non_terminal_frames`); the
+eval side is not separately pinned, because the sequence builder is
+private and reachable only through a full replay.
+
 Normalization is deliberate: exact text chunks hash per turn (order
 matters, whitespace matters), but journal paths, timestamps, and
 session ids never enter the expectation. What the model *did* must
