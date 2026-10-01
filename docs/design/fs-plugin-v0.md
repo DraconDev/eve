@@ -51,7 +51,12 @@ an ambiguous edit, and leaves a stray byte behind.
   Other platforms retain the conservative path-based implementation
   and must not be described as race-free.
 - Symlinks inside the root that resolve outside are refused, not
-  followed. Non-UTF8 names are refused.
+  followed. Non-UTF8 names are refused — **all-or-nothing, and as
+  `-32015` (`io`), not `-32014`.** One undecodable entry fails the
+  whole `fs/list` rather than being skipped, so a directory is
+  listable only while every name in it decodes; the refusal is
+  confined to listing and a sibling path still reads
+  (`a_non_utf8_entry_name_refuses_the_whole_listing`).
 - This is path scoping, **not a sandbox**: hardlink tricks and a
   hostile root owner remain out of scope. Never describe it as a
   sandbox or containment boundary.

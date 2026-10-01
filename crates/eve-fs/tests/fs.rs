@@ -720,3 +720,51 @@ fn an_empty_expected_is_malformed_and_overlapping_occurrences_conflict() {
         "and the file is untouched, with no stray byte left behind"
     );
 }
+
+/// Path scoping says "non-UTF8 names are refused"
+/// (`docs/design/fs-plugin-v0.md`). The doc does not say *how*, and
+/// the how is a real behaviour a caller has to plan for:
+///
+/// - the refusal is `-32015` (`io`), not the `-32014` wrong-file-type
+///   code the neighbouring rows of the doc's table use;
+/// - it is all-or-nothing. One undecodable entry fails the whole
+///   `fs/list` rather than being skipped, so a directory is listable
+///   only while every name in it is valid UTF-8;
+/// - it is confined to listing. A sibling path still reads, so the
+///   refusal is not a lockout of the root.
+#[test]
+#[cfg(unix)]
+fn a_non_utf8_entry_name_refuses_the_whole_listing() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = workspace("non-utf8-list");
+    std::fs::write(root.join("ok.txt"), b"fine").expect("legal sibling");
+    std::fs::write(root.join("bad.txt"), b"fine").expect("legal sibling");
+    let mut supervised = spawn(&root);
+    let listing = format!(r#"{{"path": "{}"}}"#, root.display());
+    // Baseline: every name is UTF-8, so the listing succeeds.
+    assert!(
+        call(&mut supervised, "fs/list", &listing).is_ok(),
+        "clean listing"
+    );
+
+    // One entry whose name is not valid UTF-8.
+    std::fs::write(
+        root.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name.txt")),
+        b"x",
+    )
+    .expect("non-utf8 entry");
+    assert_eq!(
+        call(&mut supervised, "fs/list", &listing).expect_err("non-utf8 name refused"),
+        -32015,
+        "refused as io, not as a wrong-file-type -32014"
+    );
+
+    // Confined to listing: a legal sibling still reads.
+    let read = format!(r#"{{"path": "{}"}}"#, root.join("ok.txt").display());
+    assert_eq!(
+        call(&mut supervised, "fs/read", &read).expect("sibling still reads"),
+        b"fine".to_vec(),
+        "the refusal is not a lockout of the root"
+    );
+}
