@@ -59,7 +59,17 @@ local HTTP transport.
 - A bare `/` resolves to `help`.
 - Exact names and aliases beat close-name suggestions.
 - Unknown names produce a stable `unknown session command ...` error;
-  argv uses its corresponding stable wording.
+  argv uses its corresponding stable wording — "unknown argv command".
+  Only the session sentence was pinned, so nothing stopped the two from
+  converging: a message naming the wrong surface tells a user reading an
+  argv error that it came from an interactive session. Both are pinned,
+  each alongside the other, because a shared assertion cannot tell
+  which drifted. The suggestion list is pinned in the same message —
+  argv carrying it at all is part of the claim, since a message with a
+  typo ranked by distance and one with three fixed names are different
+  behaviour. The refused token is quoted, so a name containing a quote
+  cannot forge the rest of the sentence
+  (`argv_unknown_names_use_the_argv_wording_and_carry_suggestions`).
 - A known command used on the wrong surface produces a stable
   `unavailable on argv|session` error and names the other surface.
   Both halves are checked, each in its own words — argv says "use it

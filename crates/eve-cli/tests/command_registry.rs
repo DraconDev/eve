@@ -195,3 +195,64 @@ fn the_first_token_selects_the_command_and_command_like_arguments_stay_arguments
     assert_eq!(bare.id, CommandId::Help);
     assert!(bare.args.is_empty(), "and takes no arguments");
 }
+
+/// "Unknown names produce a stable `unknown session command ...` error;
+/// argv uses its corresponding stable wording" — the session half is
+/// pinned, the argv half is not. Nothing asserted that argv says
+/// "unknown **argv** command" rather than reusing the session sentence,
+/// which is the mistake the word "corresponding" is there to prevent: a
+/// user reading an argv error and being told it came from an interactive
+/// session has been told the wrong surface.
+///
+/// The suggestion list is pinned in the same assertion, because the two
+/// halves are one message and the argv side of both was unasserted.
+/// The ranking itself is covered elsewhere; what matters here is that
+/// argv carries it at all, and in the distance order the shared helper
+/// produces rather than a fixed list.
+#[test]
+fn argv_unknown_names_use_the_argv_wording_and_carry_suggestions() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+
+    // The argv wording, exactly.
+    let unknown = registry
+        .resolve_argv(&["bogus".to_string()])
+        .expect_err("bogus is not a command");
+    assert_eq!(
+        unknown.to_string(),
+        "unknown argv command \"bogus\" (did you mean docs, goals, login)",
+        "argv names its own surface rather than reusing the session wording"
+    );
+
+    // And the session wording is genuinely different, so the two cannot
+    // have converged without one of these assertions failing.
+    let session = registry
+        .resolve_session("/bogus")
+        .expect_err("bogus is not a session command");
+    assert_eq!(
+        session.to_string(),
+        "unknown session command \"bogus\" (did you mean docs, goals, login)",
+        "the session surface keeps its own wording"
+    );
+
+    // A typo that has a close name is ranked by distance, on both
+    // surfaces, so the argv message carries a real suggestion rather
+    // than the first three names in the registry.
+    let typo = registry
+        .resolve_argv(&["modle".to_string()])
+        .expect_err("modle is a typo");
+    assert_eq!(
+        typo.to_string(),
+        "unknown argv command \"modle\" (did you mean model, models, goal)",
+        "argv carries the same distance-ranked suggestions as the session"
+    );
+
+    // The token is quoted verbatim, so a name containing a quote cannot
+    // forge the rest of the sentence.
+    let quoted = registry
+        .resolve_argv(&["a\"b".to_string()])
+        .expect_err("a\"b is not a command");
+    assert!(
+        quoted.to_string().contains("\"a\\\"b\""),
+        "the refused token is escaped inside the message: {quoted}"
+    );
+}
