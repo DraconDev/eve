@@ -1009,3 +1009,87 @@ fn the_unified_diff_is_bounded_and_frames_the_change() {
         "this renderer's marker counts lines, not bytes"
     );
 }
+
+/// `/undo` is documented as "reverts the view to before the last user
+/// line" — view-only, with the journal left as the append-only truth. The
+/// primitive behind it, `undo_last_exchange`, had no test of its own: the
+/// one end-to-end `/undo` fixture uses a *single* exchange, so the
+/// boundary that matters was never exercised.
+///
+/// That boundary is an index. `rposition` finds the last user line and
+/// `truncate` cuts there, so a wrong index is invisible with one exchange
+/// and visible with several: one line short and a dangling assistant
+/// reply survives with no question to answer it; one line long and an
+/// earlier exchange is destroyed with it. Both look like a working undo
+/// in a single-turn session, which is why the one-exchange fixture
+/// passed through all of this.
+///
+/// The view-only half is asserted too, and it is cheap: reverting changes
+/// the view's lines and nothing else, so the text is read back from the
+/// view rather than inferred from a diff report.
+#[test]
+fn undo_removes_only_the_last_exchange() {
+    use eve_web::view::ChatView;
+
+    let mut view = ChatView::new();
+    // Three exchanges, each a user line followed by an assistant reply.
+    for n in 1..=3 {
+        view.push_user(&format!("question-{n}"));
+        view.begin_assistant();
+        view.append_chunk(&format!("answer-{n}"));
+    }
+    assert_eq!(view.lines().len(), 6, "the fixture built three exchanges");
+
+    // Undo takes the last one and stops there.
+    assert!(
+        view.undo_last_exchange(),
+        "an undo with history reports work done"
+    );
+    assert_eq!(view.lines().len(), 4, "exactly one exchange is removed");
+    let texts: Vec<&str> = view.lines().iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["question-1", "answer-1", "question-2", "answer-2",],
+        "the last exchange is gone and every earlier one is intact, in order"
+    );
+
+    // A second undo takes the one before it, so the primitive really is
+    // "the last" rather than "whatever happened to be cut".
+    assert!(view.undo_last_exchange());
+    assert_eq!(
+        view.lines().len(),
+        2,
+        "a second undo removes the previous exchange, not nothing and not two"
+    );
+    assert_eq!(
+        view.lines()[0].text,
+        "question-1",
+        "the first exchange remains"
+    );
+
+    // Undoing past the beginning is refused rather than truncating to zero
+    // silently: the caller uses the return to explain, so a false here
+    // would claim work it did not do.
+    assert!(view.undo_last_exchange());
+    assert!(view.lines().is_empty(), "only the first exchange was left");
+    assert!(
+        !view.undo_last_exchange(),
+        "and with no user line left, undo reports there was nothing to do"
+    );
+    // A system line is not an exchange: it is not a user line, so it must
+    // not become the cut point. This is what the `rposition` on
+    // `Role::User` exists for, and a naive "cut at the last line" would
+    // delete a system banner instead of the exchange above it.
+    let mut view = ChatView::new();
+    view.push_system("a banner");
+    view.push_user("question");
+    view.begin_assistant();
+    view.append_chunk("answer");
+    assert!(view.undo_last_exchange());
+    assert_eq!(
+        view.lines().len(),
+        1,
+        "the banner survives; the cut is at the user line, not the last line"
+    );
+    assert_eq!(view.lines()[0].text, "a banner");
+}

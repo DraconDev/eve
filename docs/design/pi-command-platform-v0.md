@@ -142,6 +142,16 @@ the code remains the final syntax authority.
 | `compact` | navigation | session | — | — | approval | yes |
 | `diff` | navigation | session | — | — | builtin | no |
 | `undo` | navigation | session | — | — | builtin | yes |
+
+`undo` reverts the view to before the last **user** line, view-only, with the
+journal left as append-only truth. It is an index operation, so the one
+existing `/undo` fixture used a single exchange and could not see a
+misplaced cut: one line short and a dangling assistant reply survives with no
+question to answer it, one line long and an earlier exchange is destroyed
+with it, and both look like a working undo in a single-turn session. Three
+exchanges are used instead, and the cut point is required to be the last
+*user* line rather than the last line, so a system banner above the exchange
+survives (`undo_removes_only_the_last_exchange`).
 | `policy` | trust/policy | session | — | `[allow|ask|deny]` | approval | yes |
 | `trust` | trust/policy | session | — | `[always|never|forget]` | project | yes |
 | `docs` | coding | session | — | — | project | no |
