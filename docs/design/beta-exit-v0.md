@@ -47,12 +47,17 @@ changes what the gate gates on, which is a product decision.
 
 The report's shape is part of the same evidence, so every column and every
 verdict row is asserted present
-(`the_rendered_report_carries_every_column_the_gate_reads`). One column is
-vestigial and is recorded rather than blessed: `missing` is a public field,
-rendered into every report, and populated by nothing in the crate, so each
-run prints `missing: none`. Populating it or removing it is the same
-product decision as above, and the fixture fails the moment it starts
-carrying real omissions.
+(`the_rendered_report_carries_every_column_the_gate_reads`).
+
+One column is worth reading rather than skipping. `missing` carries
+`TreeSnapshot::missing` — the metric names with no platform source — so on
+a host without `/proc` a run reports `missing: tree, threads, fds, ...`
+instead of zeros that look like measurements. The soak itself runs on Linux,
+where `/proc` is present and the column therefore prints `none`; the field
+is not dead, it is simply empty on this platform. (An earlier note here
+claimed it was populated by nothing in the crate; that was wrong — the
+populator is `eve-observe`, not `eve-soak` — and it is corrected rather
+than left to mislead.)
 
 Each scenario already removes its scratch root
 (`EVE_SOAK_KEEP` unset), so an 8h loop cannot fill `/tmp`.
