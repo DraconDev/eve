@@ -55,6 +55,17 @@ responsiveness (`crash_reports_status_and_host_survives`,
   (`stderr_cap_bytes`, default 64 KiB) with a truncation flag, so a
   flooding child cannot grow the host. The tail rides along on fatal
   errors for diagnosis (`stderr_flood_stays_bounded_on_a_live_child`).
+  **Keeping the *last* N, and the flag's exact edge, were both
+  unasserted**: that fixture floods 1 MiB of a single repeated byte
+  into a 4 KiB ring, so a first-N ring produces identical output, and
+  it overrides the cap, so the 64 KiB default was never exercised.
+  `the_stderr_ring_keeps_the_tail_and_flags_truncation_only_when_bytes_are_dropped`
+  pins both using a counting payload, at the documented default: the
+  cap is inclusive (exactly 65536 bytes keeps everything and leaves
+  `truncated` false), one byte more sets the flag and drops from the
+  front, and four caps in still yield the newest 65536 bytes. A
+  first-N ring fails it while `stderr_flood_stays_bounded_on_a_live_child`
+  still passes — that is the gap it closes.
 - The frame channel holds at most 16 frames: a chatty child backs up on
   its own full pipe (natural backpressure), never on host memory.
 

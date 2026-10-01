@@ -155,6 +155,22 @@ fn main() {
             out.flush().expect("fixture flushes garbage");
             std::thread::park();
         }
+        // Write exactly N bytes to stderr, counting up so a host ring
+        // keeping the *tail* is distinguishable from one keeping the
+        // head. Then behave normally.
+        "stderr-exact" => {
+            let n: usize = std::env::args()
+                .nth(2)
+                .and_then(|a| a.parse().ok())
+                .expect("stderr-exact needs a byte count");
+            let payload: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            std::io::stderr()
+                .lock()
+                .write_all(&payload)
+                .expect("fixture writes stderr");
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            serve_calls(&mut input, &mut out, &mut protocol);
+        }
         // Flood stderr past any test cap, then behave: bounds are proven
         // on a live child, not inferred from a dead one.
         "stderr-flood" => {

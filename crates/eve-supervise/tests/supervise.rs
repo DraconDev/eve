@@ -433,3 +433,83 @@ fn alive(pid: &str) -> bool {
             .is_some_and(|tail| tail.trim_start().starts_with('Z')),
     }
 }
+
+/// The stderr ring is a **last-N-bytes** ring with a truncation flag
+/// that is inclusive at the cap.
+///
+/// `stderr_flood_stays_bounded_on_a_live_child` proves the tail stays
+/// bounded and that a flood sets the flag, but it floods 1 MiB of
+/// `'n'` into a 4 KiB ring. Uniform bytes make first-N and last-N
+/// literally indistinguishable, so the property the doc names - *last*
+/// N - was never actually asserted. It also never used the default
+/// cap: every fixture overrides it to 4096, so the documented 64 KiB
+/// default was untested.
+///
+/// Keeping the tail is what makes the ring useful for diagnosis. A
+/// child that floods and then fails writes its error last; a
+/// first-N ring would show the flood and drop the error.
+#[test]
+fn the_stderr_ring_keeps_the_tail_and_flags_truncation_only_when_bytes_are_dropped() {
+    let default_cap = SuperviseConfig::default().stderr_cap_bytes;
+    assert_eq!(
+        default_cap,
+        64 * 1024,
+        "the documented default cap is the one exercised here"
+    );
+    let bin = fixture();
+
+    // `counting(n)` is the payload the fixture writes: byte i is
+    // `i % 251`, so the offset of any retained byte is recoverable.
+    let counting = |n: usize| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() };
+    let tail_of = |supervised: &mut Supervisor, name: &str, n: usize| -> (Vec<u8>, bool) {
+        supervised
+            .spawn(pid(name), &bin, &args1("stderr-exact", &n.to_string()))
+            .expect("spawns");
+        let _ = supervised.call(&pid(name), "tool/echo", &[8], Duration::from_secs(2));
+        supervised.stderr_tail(&pid(name)).expect("tail")
+    };
+
+    // Exactly the cap: everything is kept and nothing was dropped, so
+    // the flag stays false. The cap is inclusive.
+    let mut supervised = Supervisor::new(SuperviseConfig::default());
+    let (tail, truncated) = tail_of(&mut supervised, "p-at-cap", default_cap);
+    assert_eq!(
+        tail.len(),
+        default_cap,
+        "a payload of exactly the cap is kept whole"
+    );
+    assert!(
+        !truncated,
+        "nothing was dropped, so the truncation flag must stay false"
+    );
+    assert_eq!(tail, counting(default_cap), "and it is the whole payload");
+    supervised.shutdown_all();
+
+    // One byte over: the ring drops from the front, so what survives
+    // is the *tail*, and the flag is set.
+    let mut supervised = Supervisor::new(SuperviseConfig::default());
+    let (tail, truncated) = tail_of(&mut supervised, "p-over-cap", default_cap + 1);
+    assert_eq!(tail.len(), default_cap, "the ring never exceeds its cap");
+    assert!(truncated, "one dropped byte sets the flag");
+    let expected = counting(default_cap + 1);
+    let expected_tail = &expected[1..];
+    assert_eq!(
+        tail, expected_tail,
+        "the ring keeps the last N bytes, not the first N"
+    );
+    assert_ne!(
+        tail,
+        &counting(default_cap)[..],
+        "which a first-N ring would have produced"
+    );
+    supervised.shutdown_all();
+
+    // Several caps' worth: still exactly the tail, still bounded.
+    let mut supervised = Supervisor::new(SuperviseConfig::default());
+    let (tail, truncated) = tail_of(&mut supervised, "p-far-over", 4 * default_cap);
+    assert_eq!(tail.len(), default_cap, "four caps in, one cap held");
+    assert!(truncated, "and the flag stays set");
+    let expected = counting(4 * default_cap);
+    assert_eq!(tail, &expected[3 * default_cap..], "the newest bytes win");
+    supervised.shutdown_all();
+}
