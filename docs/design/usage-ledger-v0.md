@@ -8,7 +8,21 @@ are labeled estimates, never quotes.
 
 `EventKind::Usage` frames carry [`CallUsage`][cu] JSON, one object
 per billed provider turn: schema `v`, model id, prompt/completion/total
-tokens, `cost_usd_micro` (number or null), turn wall `latency_ms`
+`cost_usd_micro` is null when no row prices the model, never `0` —
+zero is a priced call that happened to cost nothing, and the two must not
+be conflated (`an_unpriced_model_is_none_rather_than_zero`). Matching is
+by substring with the first table hit winning, which makes the order of
+the rate table load-bearing: `gpt-4o-mini` contains `gpt-4o`, so the
+specific row must come first or every mini call is billed at the family
+rate — about sixteen times over, with no error anywhere
+(`a_specific_model_id_outranks_the_family_prefix_it_contains`). Sorting
+the table alphabetically is the obvious refactor to apply to it and does
+exactly that, so the ordering is pinned by test rather than by a comment.
+
+The patterns are literal substrings, so an id the table does not match —
+`claude-3-5-sonnet-20241022` does not contain `claude-sonnet` — is
+unpriced and reports null rather than a guessed number.
+
 (including retry backoff), `attempts`, and the pricing table
 version behind the estimate. The loop journals the frame inside
 the turn's commit, so a crash before commit loses at most the
