@@ -1000,4 +1000,50 @@ mod tests {
         let error = registry.resolve_session("/modle").expect_err("unknown");
         assert!(error.to_string().contains("did you mean model"));
     }
+
+    /// The state model calls the palette catalog a "canonically ordered
+    /// projection of commands available in the current session". Every
+    /// other half of that claim is asserted somewhere — that argv-only
+    /// commands are absent, that each surface's commands are listed — but
+    /// the *order* was not, and the order is the part that matters here.
+    ///
+    /// The palette filters this list without reordering it, and `Up`/`Down`
+    /// walk the filtered rows by index. So the sort is what makes keyboard
+    /// navigation deterministic: without it the row under a given key press
+    /// depends on whatever order the spec map happened to iterate, and the
+    /// same session could present its commands differently between opens.
+    ///
+    /// Removing `sort_by_key` passes every existing fixture, which is why
+    /// this one states the ordering as a property rather than re-checking
+    /// membership: the assertion has to be able to fail on its own.
+    #[test]
+    fn the_session_catalog_is_in_canonical_order() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let names: Vec<&str> = registry
+            .session_specs()
+            .into_iter()
+            .map(|spec| spec.canonical)
+            .collect();
+        assert!(
+            names.len() > 5,
+            "the fixture lists a real set of session commands, got {names:?}"
+        );
+
+        // Sorted ascending by canonical name.
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            names, sorted,
+            "the session catalog is canonically ordered, because the \
+             palette walks these rows by index"
+        );
+
+        // And the argv-only exclusion still holds alongside it, so the
+        // two halves of the catalog claim are checked together rather
+        // than one standing in for the other.
+        assert!(
+            !names.contains(&"login") && !names.contains(&"plugin"),
+            "argv-only commands stay out of the session catalog: {names:?}"
+        );
+    }
 }

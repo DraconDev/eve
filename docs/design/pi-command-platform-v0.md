@@ -180,7 +180,14 @@ palette filtering while an operator must answer `y` or `n`.
 Palette state is deliberately small and deterministic:
 
 - **catalog:** an immutable, canonically ordered projection of commands
-  available in the current session; argv-only commands are absent;
+  available in the current session; argv-only commands are absent. The
+  ordering is load-bearing rather than cosmetic: the palette filters this
+  list without reordering it and `Up`/`Down` walk the filtered rows by
+  index, so without the canonical sort the row under a given key press
+  depends on spec-map iteration order and the same session could present
+  its commands differently between opens. Membership was asserted; the
+  order was not, so removing the sort passed every fixture
+  (`the_session_catalog_is_in_canonical_order`);
 - **open:** closed by default; opening clears query and selection. A
   closed palette ignores every key, so nothing accumulates in a query
   nobody can see — which is why the `open` check gates all of
