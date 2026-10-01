@@ -53,6 +53,18 @@ Report { passed, failed, results: Vec<CheckResult> }
 CheckResult { name, pass: bool, detail: String }
 ```
 
+A `runner_error` is a host-side fault and is reported as one: the run
+fails, and **no check is blamed** — the result list stays empty, the
+failed count stays zero, and the rendered output names no check at all
+(`a_runner_error_fails_the_run_without_attributing_failures_to_checks`).
+The distinction is the load-bearing part. A conformance verdict is
+something people act on: a plugin that fails here gets rewritten, a
+release gets held. So a bad path, or a supervisor that would not start,
+must never read as a plugin being broken, or the response lands on
+exactly the wrong target. It also has to *fail* rather than pass — a run
+that never started is exactly the empty-result-set shape a naive `ok()`
+would wave through.
+
 `RunnerConfig { handshake_deadline, call_deadline,
 shutdown_grace, stderr_cap }` — every wait is one of these;
 the suite carries no ambient timeout because each check is

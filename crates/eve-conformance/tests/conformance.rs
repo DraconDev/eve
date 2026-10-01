@@ -393,3 +393,78 @@ fn check_names_distinguish_a_tool_walk_from_a_cancel_walk_of_one_method() {
     });
     assert_eq!(provider.name(), "provider poll");
 }
+
+/// A runner error fails the run without blaming any check.
+///
+/// The design note draws the distinction deliberately: `runner_error` is
+/// a "bad target, not a plugin fault", and it "fails the run without
+/// blaming any check". The existing test asserts only that the error is
+/// present and mentions an absolute path. Every part of the *behaviour*
+/// around it was untested.
+///
+/// That behaviour is the whole point. A conformance runner's verdict is
+/// something people act on: a plugin that fails here gets rewritten, a
+/// release gets held. If a host-side fault — a bad path, a missing
+/// binary, a supervisor that could not start — were allowed to produce
+/// per-check failures, the environment would be reported as the plugin
+/// being broken, and the response would be aimed at exactly the wrong
+/// thing. A suite that cries wolf about plugins gets ignored, and then it
+/// catches nothing.
+///
+/// So the assertion is the whole contract, in four parts: no results, no
+/// failed count, the run does not pass, and the rendered output mentions
+/// no check at all. Any one of those alone would let the others drift —
+/// a report can hold results and still render cleanly, and can render
+/// `0 failed` while reporting success.
+#[test]
+fn a_runner_error_fails_the_run_without_attributing_failures_to_checks() {
+    let target = PluginTarget::new(PathBuf::from("relative/bin"), vec![]);
+    let report = Suite::new(quick()).protocol().run(&target);
+
+    // Premise: this really is the runner-error path, not a plugin fault.
+    let error = report
+        .runner_error
+        .clone()
+        .expect("a relative binary path is a runner error");
+    assert!(
+        error.contains("absolute"),
+        "and it names the actual problem: {error}"
+    );
+
+    // No check is blamed.
+    assert!(
+        report.results.is_empty(),
+        "no per-check results exist, because no check ever ran: {:?}",
+        report.results
+    );
+    assert_eq!(report.failed(), 0, "and no check is counted as failed");
+    assert_eq!(
+        report.passed(),
+        0,
+        "nor as passed — a runner error is not a check that happened to \
+         succeed"
+    );
+
+    // The run fails. This is the half that could plausibly be lost: an
+    // empty result set with no failures is exactly the shape `ok()` has
+    // to guard against, and `ok()` already requires a non-empty result
+    // set for the same reason.
+    assert!(
+        !report.ok(),
+        "a run that never started cannot be a passing conformance run"
+    );
+
+    // And the rendered output says what happened without naming a check.
+    let rendered = report.render(&target);
+    assert!(
+        rendered.starts_with("runner error:"),
+        "the report leads with the runner error: {rendered}"
+    );
+    for forbidden in ["PASS", "FAIL", "passed,", "handshake-ok", "unknown-method"] {
+        assert!(
+            !rendered.contains(forbidden),
+            "a runner error must not print check output ({forbidden:?} \
+             appears): {rendered}"
+        );
+    }
+}
