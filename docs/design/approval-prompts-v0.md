@@ -95,5 +95,17 @@ log is append-only truth.
   (`a_shell_call_larger_than_one_output_cap_is_still_admitted`, at the
   shipped defaults — the existing truncation fixture lowers the cap to
   64 bytes, so no fixture covered the default band).
-- Call ids are `shell-{n}` from a session counter — unique per
-  session, stable in the journal.
+- Host-dispatched call ids are `call-{n}`, not `shell-{n}`. *(This
+  corrects an earlier draft, which named a `shell-` prefix that exists
+  nowhere in the tree — a reader grepping the journal for it would find
+  nothing.)* The prefix was the smaller half of the error. Host ids share
+  **one namespace with provider-supplied ids**: the generator skips any
+  id the provider already holds, which is why the reserved set is a set
+  rather than a count. A provider is free to name its tool call
+  `call-1`, and a bare session counter would hand the same id to a
+  different call — one journal frame's outcome filed against another's
+  work. On reopen the counter is seeded past the journal's own maximum
+  call sequence, so ids stay unique for the life of the session and
+  stable in the journal. When a replay finds a torn tail the reserved set
+  cannot be trusted, and model tool calls stay paused rather than risk an
+  id collision.
