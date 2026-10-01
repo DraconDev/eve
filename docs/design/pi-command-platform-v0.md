@@ -161,7 +161,14 @@ Palette state is deliberately small and deterministic:
 
 - **catalog:** an immutable, canonically ordered projection of commands
   available in the current session; argv-only commands are absent;
-- **open:** closed by default; opening clears query and selection;
+- **open:** closed by default; opening clears query and selection. A
+  closed palette ignores every key, so nothing accumulates in a query
+  nobody can see — which is why the `open` check gates all of
+  `handle_key` rather than each arm. Escape clears without dispatching
+  and leaves nothing stale for the next open
+  (`a_closed_palette_swallows_keys_and_opening_clears_what_was_there`); the
+  two together mean a palette is either closed-and-inert or open-and-empty,
+  with no third state carrying text across.
 - **query:** ordinary UTF-8 text owned by the palette while open;
 - **selection:** a bounded index into the current filtered projection, or
   no selection when no row matches;

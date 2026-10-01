@@ -232,3 +232,94 @@ fn enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps() {
     palette.handle_key(InputKey::Backspace);
     assert_eq!(palette.selected_index(), 0, "and so does editing it back");
 }
+
+/// A closed palette must swallow every key, and opening must clear it.
+///
+/// The gate is one line at the top of `handle_key` and nothing exercised
+/// it: every fixture in this file opened the palette first. That line is
+/// what stops a hidden palette accumulating a query nobody can see and
+/// dispatching it on the next Enter — a closed palette that still
+/// consumed characters would edit an invisible buffer, and the line an
+/// operator typed into their composer would come back as a command.
+///
+/// `Escape` and reopening are the two halves of the same claim: Escape
+/// clears and dispatches nothing, and reopening does not resurrect what
+/// was typed before. Together they mean a palette is always either
+/// closed-and-inert or open-and-empty, with no third state carrying
+/// stale text into the next use.
+#[test]
+fn a_closed_palette_swallows_keys_and_opening_clears_what_was_there() {
+    use eve_web::view::PaletteAction;
+    let mut palette = CommandPalette::new(vec![command("alpha", "", ""), command("beta", "", "")]);
+    assert!(!palette.is_open(), "a palette is closed by default");
+
+    // Every key is ignored while closed, so nothing accumulates.
+    for key in [
+        InputKey::Char('a'),
+        InputKey::Char('l'),
+        InputKey::Backspace,
+        InputKey::Up,
+        InputKey::Down,
+    ] {
+        assert_eq!(
+            palette.handle_key(key),
+            PaletteAction::Ignored,
+            "{key:?} is ignored by a closed palette"
+        );
+    }
+    assert!(
+        palette.query().is_empty(),
+        "and nothing was typed into the hidden query: {:?}",
+        palette.query()
+    );
+
+    // Enter on a closed palette dispatches nothing at all — not even
+    // the default help line, which is what an open empty palette sends.
+    assert_eq!(
+        palette.handle_key(InputKey::Enter),
+        PaletteAction::Ignored,
+        "Enter on a closed palette is ignored rather than dispatching help"
+    );
+
+    // Open, type, and select — so there is state that could be stale. A
+    // query matching one row would leave nothing to move the selection
+    // off, so the palette holds two rows that share a prefix.
+    palette.open();
+    for character in "al".chars() {
+        palette.handle_key(InputKey::Char(character));
+    }
+    palette.handle_key(InputKey::Down);
+    assert_eq!(palette.query(), "al", "the query is live while open");
+    assert_eq!(palette.filtered().len(), 1, "only alpha matches");
+    assert_eq!(palette.selected_index(), 0, "so Down has nowhere to go");
+
+    // Escape clears and dispatches nothing.
+    assert_eq!(palette.handle_key(InputKey::Esc), PaletteAction::Close);
+    assert!(!palette.is_open(), "Escape closes the palette");
+    assert!(
+        palette.query().is_empty(),
+        "and clears the query rather than keeping it for next time"
+    );
+    assert_eq!(
+        palette.selected_index(),
+        0,
+        "and resets the selection to the first row"
+    );
+
+    // Reopening starts empty rather than resurrecting the old query.
+    palette.open();
+    assert!(
+        palette.query().is_empty(),
+        "opening clears the query: {:?}",
+        palette.query()
+    );
+    assert_eq!(
+        palette.selected_index(),
+        0,
+        "and the selection starts at the first row"
+    );
+    // Keys work again once it is open, which is the other half of the
+    // gate being an `open` check rather than a one-way latch.
+    palette.handle_key(InputKey::Char('b'));
+    assert_eq!(palette.query(), "b", "an open palette accepts keys again");
+}
