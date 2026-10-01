@@ -23,7 +23,15 @@ but `Stdio::inherit()`, which would expose the host's stream, fails it.
 
 - `command`: non-empty string, `<= 32768` bytes. Executed as
   `/bin/sh -c <command>` with stdin `/dev/null`, environment
-  inherited (documented, not scrubbed). The cap and the empty-command
+  inherited (documented, not scrubbed). The inheritance is
+  `a_command_inherits_the_plugin_environment_unscrubbed`: `PATH` and
+  `HOME` arrive verbatim and the command sees the whole host
+  environment rather than an allowlist. **Scope of that fixture:** it
+  pins inheritance, and an `env_clear()` mutation fails it. It does
+  *not* pin the absence of name-based scrubbing, because proving that
+  needs a planted secret-shaped variable and this suite does not set
+  one — a filter on `*_KEY`/`*_TOKEN`/`*_SECRET` names would still
+  pass. Stated here rather than left to look covered. The cap and the empty-command
   refusal are `-32013` and `-32602`
   (`malformed_and_bounds_map_to_taxonomy`, which also pins `-32011` for a
   relative or missing `workdir` and `-32601` for the unknown method).

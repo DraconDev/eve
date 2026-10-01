@@ -754,3 +754,96 @@ fn a_command_reads_stdin_as_end_of_file_never_the_protocol_stream() {
         "the plugin's own stdin is unaffected"
     );
 }
+
+/// The command runs with the environment "inherited (documented, not
+/// scrubbed)" (`docs/design/shell-plugin-v0.md`).
+///
+/// The word *documented* is doing real work in that sentence. Eve's
+/// credential handling keeps secrets in environment variables by
+/// design (`provider.api_key_env`), so a command that inherits the
+/// environment can see them. That is a stated risk, not an accident,
+/// and nothing asserted it: `Command::new(SHELL)` is called with no
+/// `env()` call at all, so inheritance is implicit and a future
+/// "harmless hardening" edit could add a filter without any test
+/// noticing.
+///
+/// No environment variable is set here. House style forbids mutating
+/// process env in tests, and mutating it is racy under the parallel
+/// test runner, so this pins inheritance against variables the host
+/// already has.
+///
+/// What that covers, verified by mutation: `env_clear()` fails it, so
+/// inheritance is held. What it does **not** cover: a scrubber that
+/// removes variables by *name*. That mutation also passes, because
+/// proving it would need a planted `*_KEY` variable and this suite may
+/// not set one. The doc says so rather than implying full coverage.
+#[test]
+fn a_command_inherits_the_plugin_environment_unscrubbed() {
+    let root = workspace("env-inherit");
+    let mut supervised = spawn();
+    let sh = |supervised: &mut Supervisor, command: &str| -> String {
+        String::from_utf8(
+            call(
+                supervised,
+                &format!(
+                    r#"{{"command": "{command}", "workdir": "{}"}}"#,
+                    root.display()
+                ),
+            )
+            .unwrap_or_else(|code| panic!("{command:?} exited {code}")),
+        )
+        .expect("output is UTF-8")
+        .trim()
+        .to_string()
+    };
+
+    // PATH reaches the command with its real value, not a sanitised
+    // one: the host's value survives the whole plugin -> shell hop.
+    let host_path = std::env::var("PATH").expect("the host has a PATH");
+    let seen_path = sh(&mut supervised, "printenv PATH");
+    assert_eq!(
+        seen_path, host_path,
+        "the command sees the inherited PATH verbatim"
+    );
+
+    // HOME likewise.
+    let host_home = std::env::var("HOME").expect("the host has a HOME");
+    assert_eq!(
+        sh(&mut supervised, "printenv HOME"),
+        host_home,
+        "HOME is inherited too"
+    );
+
+    // And the environment is not cleared or thinned: a full host
+    // environment is far larger than any deliberate allowlist.
+    let count: usize = sh(&mut supervised, "env | wc -l")
+        .parse()
+        .expect("wc -l prints a number");
+    assert!(
+        count >= 50,
+        "the whole environment is passed through, not an allowlist: {count} variables"
+    );
+    assert!(
+        count > host_path.split(':').count(),
+        "more than just PATH survived: {count} variables"
+    );
+
+    // A variable the host does not have is not fabricated, so this is
+    // inheritance rather than a canned environment.
+    assert_eq!(
+        call(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "printenv EVE_DEFINITELY_NOT_SET_{}", "workdir": "{}"}}"#,
+                std::process::id(),
+                root.display()
+            ),
+        ),
+        Err(-32020),
+        "an absent variable stays absent rather than being invented"
+    );
+
+    // The plugin keeps working, and the command cannot reach the
+    // plugin's own machinery through the environment.
+    assert_eq!(sh(&mut supervised, "echo alive"), "alive");
+}
