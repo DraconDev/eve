@@ -464,12 +464,26 @@ fn the_stderr_ring_keeps_the_tail_and_flags_truncation_only_when_bytes_are_dropp
     // `counting(n)` is the payload the fixture writes: byte i is
     // `i % 251`, so the offset of any retained byte is recoverable.
     let counting = |n: usize| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() };
+    // `stderr_tail` is a *snapshot*: the drain thread updates the ring
+    // asynchronously, so reading it the instant a correlated call
+    // returns can observe fewer bytes than the child has written. An
+    // earlier version of this fixture did exactly that and flaked once
+    // under host load with an empty tail. Wait for the expected length
+    // instead, bounded so a genuine failure still reports.
     let tail_of = |supervised: &mut Supervisor, name: &str, n: usize| -> (Vec<u8>, bool) {
         supervised
             .spawn(pid(name), &bin, &args1("stderr-exact", &n.to_string()))
             .expect("spawns");
         let _ = supervised.call(&pid(name), "tool/echo", &[8], Duration::from_secs(2));
-        supervised.stderr_tail(&pid(name)).expect("tail")
+        let want = n.min(default_cap);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (bytes, truncated) = supervised.stderr_tail(&pid(name)).expect("tail");
+            if bytes.len() == want || std::time::Instant::now() >= deadline {
+                return (bytes, truncated);
+            }
+            std::thread::yield_now();
+        }
     };
 
     // Exactly the cap: everything is kept and nothing was dropped, so

@@ -66,6 +66,14 @@ responsiveness (`crash_reports_status_and_host_survives`,
   front, and four caps in still yield the newest 65536 bytes. A
   first-N ring fails it while `stderr_flood_stays_bounded_on_a_live_child`
   still passes — that is the gap it closes.
+  **`stderr_tail` is a snapshot, not a barrier.** The drain thread
+  updates the ring asynchronously, so a caller can read it before
+  every byte the child wrote has landed — the fixture above waits for
+  the expected length precisely because of this, and an earlier
+  version that read the tail the instant a correlated call returned
+  flaked once under host load with an empty tail. A caller that needs
+  the complete tail must poll for it; one that reads once may see a
+  prefix.
 - The frame channel holds at most 16 frames: a chatty child backs up on
   its own full pipe (natural backpressure), never on host memory.
   **What is test-asserted is the backpressure, not the number 16.**
