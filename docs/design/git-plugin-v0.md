@@ -101,11 +101,21 @@ provoke a refresh.
 
 ## Errors
 
+`-32010` is one code for two conditions an operator has to tell apart,
+so the message distinguishes them: `repo missing: <path>` when the
+path is not a directory, refused **before any git runs**; and
+`not-a-repo: <path>` when the path exists but is not a repository,
+detected by spawning git and reading back exit 128/129 (or a signal)
+with "git repository" on stderr. Both paths are folded to the frame
+token alphabet and capped at 400 chars like every other diagnostic
+here (`not_found_distinguishes_a_missing_path_from_a_non_repository`,
+which also pins that the split is the same for all three verbs).
+
 | Code   | Meaning                                              |
 | ------ | ---------------------------------------------------- |
 | -32601 | unknown method                                       |
 | -32602 | malformed params (relative repo, bad limit, bad flag)|
-| -32010 | not-found (repo missing) / not-a-repo (no git dir)   |
+| -32010 | not-found, two distinguishable causes (see above)     |
 | -32013 | too-large (param over its bound)                     |
 | -32015 | io (spawn/kill/reap failure)                         |
 | -32020 | git-failed (`git failed(N): <token-safe head>`)      |

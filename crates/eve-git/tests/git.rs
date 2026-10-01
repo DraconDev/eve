@@ -850,3 +850,73 @@ fn git_log_honours_its_default_and_accepts_both_range_ends() {
         "the default 20 are the newest 20, in order"
     );
 }
+
+/// `-32010` covers two conditions the doc's single table row merges:
+/// a path that does not exist, and a path that exists but is not a
+/// repository.
+///
+/// `missing_repos_fail_without_spawning_mutation` proves both answer
+/// `-32010`, which is the contract callers branch on — but not that
+/// they are *distinguishable*. They are, and the messages differ:
+/// `repo missing:` is decided before any git runs (the path is not a
+/// directory), while `not-a-repo:` means git was spawned and its
+/// exit 128/129 plus "git repository" on stderr was read back. An
+/// operator debugging a wrong path needs to tell those apart, so the
+/// split is pinned here along with the method-independence.
+#[test]
+fn not_found_distinguishes_a_missing_path_from_a_non_repository() {
+    let git = git_binary();
+    let mut supervised = spawn(&git);
+
+    let missing = std::env::temp_dir().join(format!(
+        "eve-git-absent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert!(!missing.exists(), "fixture: this path must not exist");
+    // A directory that exists but is not a repository.
+    let plain = workspace("not-a-repo");
+    assert!(plain.is_dir(), "fixture: this path is a directory");
+
+    for method in ["git/status", "git/diff", "git/log"] {
+        let gone = call_failure(
+            &mut supervised,
+            method,
+            &format!(r#"{{"repo": "{}"}}"#, missing.display()),
+        )
+        .expect_err("missing path fails");
+        assert_eq!(gone.code, -32010, "{method}");
+        assert!(
+            gone.message.starts_with("repo missing:"),
+            "{method}: a path that is not a directory is refused before \
+             any git runs: {:?}",
+            gone.message
+        );
+
+        let not_repo = call_failure(
+            &mut supervised,
+            method,
+            &format!(r#"{{"repo": "{}"}}"#, plain.display()),
+        )
+        .expect_err("non-repo fails");
+        assert_eq!(not_repo.code, -32010, "{method}");
+        assert!(
+            not_repo.message.starts_with("not-a-repo:"),
+            "{method}: an existing non-repo is detected from git's own \
+             exit status, so it gets its own message: {:?}",
+            not_repo.message
+        );
+
+        // Same code, different causes, different text: the two are not
+        // interchangeable to whoever is reading the failure.
+        assert_ne!(
+            gone.message, not_repo.message,
+            "{method}: the two causes must stay distinguishable"
+        );
+    }
+    // Nothing was created on the way to either refusal.
+    assert!(!missing.exists(), "a refused call creates nothing");
+}
