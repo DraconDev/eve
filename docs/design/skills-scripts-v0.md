@@ -41,7 +41,13 @@ required at run time on Unix.
   by construction. Operators who run untrusted skills accept this.
 - Params arrive as UTF-8 JSON on stdin (at most 1 MiB).
 - Stdout (at most 1 MiB, matching the v0 frame cap) is the result
-  bytes; the first 4 KiB of stderr are kept for diagnostics.
+  bytes. Stderr is captured to `MAX_SCRIPT_STDERR_BYTES` (4 KiB) of
+  *bytes read*, plus one overshoot byte the drainer keeps so a
+  full pipe never blocks the child; it is then decoded
+  `from_utf8_lossy`, so the excerpt a caller sees is not bounded by
+  4 KiB of `String`: 4 KiB of invalid UTF-8 decodes to three bytes
+  per replacement character (12 KiB observed). Pinned by
+  `stderr_excerpt_is_a_lossy_decode_of_a_capped_byte_read`.
 - Exit 0 succeeds. Any other exit fails with the code and stderr
   excerpt attached. Past the deadline (default 30 s, cap 600 s) the
   child is killed and the call fails as a timeout. On Unix the script

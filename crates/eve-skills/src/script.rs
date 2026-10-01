@@ -600,4 +600,62 @@ mod tests {
         assert!(matches!(error, SkillError::Symlink { .. }), "{error}");
         let _ = std::fs::remove_dir_all(swapped.parent().unwrap().parent().unwrap());
     }
+
+    /// The stderr excerpt is a lossy *decode* of a capped byte read,
+    /// not a 4 KiB string. The drainer keeps one byte past the cap
+    /// so a full pipe never blocks the child, and `from_utf8_lossy`
+    /// spends three bytes per replacement character. Both facts are
+    /// asserted against real script output, because the tempting
+    /// (and wrong) claim is "stderr is capped at 4 KiB".
+    #[cfg(unix)]
+    #[test]
+    fn stderr_excerpt_is_a_lossy_decode_of_a_capped_byte_read() {
+        let cases: [(&str, &str, usize); 2] = [
+            // ASCII: the byte read stops at the cap, plus the one
+            // overshoot byte the drainer keeps.
+            ("ascii", "tr '\\0' 'x'", MAX_SCRIPT_STDERR_BYTES + 1),
+            // Invalid UTF-8: the same byte read, decoded 3 bytes per
+            // replacement character.
+            (
+                "lossy",
+                "tr '\\0' '\\377'",
+                (MAX_SCRIPT_STDERR_BYTES + 1) * 3,
+            ),
+        ];
+        for (label, filler, expected) in cases {
+            let dir = skill_dir(
+                &format!("stderr-{label}"),
+                ECHO_MD,
+                &[("tools/echo.md", ECHO_TOOL)],
+            );
+            executable(
+                &dir,
+                "echo.sh",
+                &format!("#!/bin/sh\nhead -c 20000 /dev/zero | {filler} >&2\nexit 3\n"),
+            );
+            let skill = parse_skill_dir(&dir).expect("parses");
+            let error = run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10))
+                .expect_err("script fails");
+            let stderr = match error {
+                SkillError::ScriptFailed { stderr, .. } => stderr,
+                other => panic!("wrong error: {other}"),
+            };
+            assert_eq!(
+                stderr.len(),
+                expected,
+                "{label}: {stderr:?} must be a {expected}-byte excerpt"
+            );
+            if label == "lossy" {
+                assert!(
+                    stderr.chars().all(|c| c == '\u{fffd}'),
+                    "every char is a replacement char"
+                );
+                assert!(
+                    stderr.len() > MAX_SCRIPT_STDERR_BYTES,
+                    "the excerpt exceeds the byte cap once decoded"
+                );
+            }
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+        }
+    }
 }
