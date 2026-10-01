@@ -171,7 +171,15 @@ No side-effecting admission happens without a prior reservation:
    `fail_call_validates_reason_before_releasing`).
 
 Outstanding reservations count toward the budget until settled or released,
-so concurrent admissions cannot overshoot through interleaving.
+so concurrent admissions cannot overshoot through interleaving. Settling
+re-reads disk truth, and it releases **only its own** reservation: another
+admission's live reservation keeps counting across the settle, so the
+bytes A frees do not silently become B's overshoot. A refusal carries the
+availability that was actually left, not the whole budget, and a refused
+admission is not remembered as one — it is admitted as soon as the budget
+frees (`an_outstanding_reservation_survives_another_admissions_settle`,
+which holds two live reservations and requires the third to be refused
+against 500 of 5000 before *and* after the first settles).
 
 ## Exhaustion behavior
 

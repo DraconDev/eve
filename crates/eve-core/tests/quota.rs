@@ -77,6 +77,101 @@ fn ledger_reserve_release_is_exact() {
     assert_eq!(ledger.available(), 5000);
 }
 
+/// The reservation protocol closes with: "Outstanding reservations
+/// count toward the budget until settled or released, so concurrent
+/// admissions cannot overshoot through interleaving."
+///
+/// That can only hold if settling one admission's reservation — which
+/// re-reads disk truth first — releases *only its own* and leaves
+/// every other live one counting. Nothing tests it. The writer
+/// serializes admissions, so every existing fixture settles with no
+/// other reservation outstanding, and the refactor that looks
+/// correct — `refresh` re-deriving `reserved` from disk, matching
+/// "reservations evaporate on crash" — would silently drop a live
+/// reservation and hand the freed bytes to the next admission, which
+/// is precisely the overshoot the sentence denies.
+///
+/// The refusals carry the reduced availability, so the reason an
+/// admission was turned away is legible rather than a bare code: the
+/// budget was 5000, the two live admissions held 4500 of it, and the
+/// third was refused against the 500 that was actually left.
+#[test]
+fn an_outstanding_reservation_survives_another_admissions_settle() {
+    let dir = root("interleave");
+    let config = QuotaConfig { budget_bytes: 5000 };
+    let mut ledger = QuotaLedger::scan(config, &dir).unwrap();
+
+    // Two admissions reserve and are both still running: 2000 + 2500.
+    ledger.reserve(2000).expect("A reserves 2000");
+    ledger.reserve(2500).expect("B reserves 2500");
+    assert_eq!(ledger.available(), 500, "both live reservations count");
+
+    // A third is refused, and refused *against what is actually
+    // left*, not against the whole budget.
+    let err = ledger.reserve(3000).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WriterError::QuotaExceeded {
+                requested: 3000,
+                available: 500
+            }
+        ),
+        "C is turned away against the remaining budget, not the whole one: {err}"
+    );
+    assert!(
+        ledger.total() <= config.budget_bytes,
+        "no interleaving ever took the ledger past its budget: {}",
+        ledger.total()
+    );
+
+    // A settles. Its I/O is on disk, so this re-reads the root — and
+    // B's reservation is still outstanding, so nothing comes free.
+    ledger.settle(2000).expect("A settles");
+    assert_eq!(ledger.available(), 2500, "A's settle freed only A's bytes");
+
+    // C is still refused after A finished: A settling is not a new
+    // budget, and B never gave up its 2500.
+    let err = ledger.reserve(3000).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WriterError::QuotaExceeded {
+                requested: 3000,
+                available: 2500
+            }
+        ),
+        "B's live reservation still holds the rest: {err}"
+    );
+
+    // B releases without I/O (a rejected or failed admission). C is
+    // then admitted — the cap is a budget, not a queue, and a refused
+    // admission is never remembered as one.
+    ledger.release(2500);
+    assert_eq!(ledger.available(), 5000, "the released bytes are all back");
+    ledger
+        .reserve(4000)
+        .expect("C is admitted once the budget frees");
+    assert_eq!(ledger.available(), 1000);
+    let err = ledger.reserve(1001).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WriterError::QuotaExceeded {
+                requested: 1001,
+                available: 1000
+            }
+        ),
+        "with C outstanding the budget really is gone: {err}"
+    );
+
+    // Everything is accounted out exactly: no leak, no shortfall.
+    ledger.release(4000);
+    ledger.settle(2000).expect("a repeated settle is harmless");
+    assert_eq!(ledger.available(), 5000, "every reserved byte comes back");
+    assert_eq!(ledger.total(), 0, "nothing is left reserved or counted");
+}
+
 #[test]
 fn restart_accounting_includes_crash_leftovers() {
     let dir = root("leftovers");
