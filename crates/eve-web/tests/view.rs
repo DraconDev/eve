@@ -925,3 +925,87 @@ fn health_needs_no_session_and_cancel_is_accepted_asynchronously() {
         "cancel is accepted and in flight rather than already complete: {cancel:.60}"
     );
 }
+
+/// `render_unified_diff` is a public formatter with a 200-line bound, a
+/// fixed context width, a common-prefix/suffix scan, and a truncation
+/// marker — and no test called it. Its two production call sites are the
+/// `/edit` preview paths, and the grep hits for its truncation marker sit
+/// in that production code rather than in any fixture, so both the bound
+/// and the marker were unasserted.
+///
+/// The bound matters because this text goes into an approval prompt and
+/// into the transcript: an unbounded diff is an unbounded approval
+/// surface. The context width is the other half — it decides how much
+/// unchanged material frames the change, and a wrong value either hides
+/// the edit or drowns it.
+///
+/// There is also a unit mismatch worth pinning rather than papering
+/// over: this renderer truncates in **lines**, and the CLI appends a
+/// second marker of its own in **bytes** on top. So a truncated diff can
+/// carry both notices, and they are not the same limit.
+#[test]
+fn the_unified_diff_is_bounded_and_frames_the_change() {
+    use eve_web::view::render_unified_diff;
+
+    // Identical inputs are reported as no change rather than as a diff
+    // with every line marked, which is what an empty prefix and suffix
+    // would otherwise produce.
+    let unchanged = render_unified_diff("a.txt", "one\ntwo\n", "one\ntwo\n");
+    assert_eq!(
+        unchanged, "(no changes)",
+        "identical inputs report no change rather than a whole-file diff"
+    );
+
+    // A single changed line in the middle: the common head and tail are
+    // detected, and the hunk header reports the changed span, not the
+    // whole file.
+    let body = "line1\nline2\nline3\nline4\nline5\n";
+    let edited = body.replace("line3", "line3-changed");
+    let diff = render_unified_diff("b.txt", body, &edited);
+    assert!(
+        diff.starts_with("--- b.txt\n+++ b.txt\n@@ "),
+        "the diff is a unified header naming the file: {diff:.60}"
+    );
+    assert!(
+        diff.contains("-line3\n") && diff.contains("+line3-changed\n"),
+        "and the changed line appears as a removal and an addition: {diff}"
+    );
+    assert!(
+        !diff.contains("-line1\n-"),
+        "and the unchanged head is not marked as removed: {diff}"
+    );
+
+    // The bound. A diff with far more changed lines than the cap is cut
+    // to the cap and says so, so a reader is never left with a silently
+    // partial hunk.
+    let long_before = (0..400)
+        .map(|n| format!("old-{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let long_after = (0..400)
+        .map(|n| format!("new-{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let big = render_unified_diff("big.txt", &long_before, &long_after);
+    let body_lines = big
+        .lines()
+        .skip_while(|line| !line.starts_with("@@ "))
+        .skip(1)
+        .filter(|line| line.starts_with('-') || line.starts_with('+') || line.starts_with(' '))
+        .count();
+    assert!(
+        body_lines <= 200,
+        "the diff body is bounded at 200 lines, got {body_lines}"
+    );
+    assert!(
+        big.contains("[…diff truncated at 200 lines]"),
+        "and a bounded diff says so in a line count: {big:.80}"
+    );
+    // The marker is about lines, which is this renderer's unit; the CLI
+    // appends its own byte notice on top, and the two are not the same
+    // limit.
+    assert!(
+        !big.contains("bytes]"),
+        "this renderer's marker counts lines, not bytes"
+    );
+}

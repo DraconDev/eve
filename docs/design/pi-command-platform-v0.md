@@ -147,6 +147,16 @@ the code remains the final syntax authority.
 | `docs` | coding | session | — | — | project | no |
 | `edit` | coding | session | — | `<path> :: <old> :: <new>` | approval | yes |
 
+`/edit` previews through `render_unified_diff`, the shared transport-neutral
+formatter, which carries the change into an approval prompt and then into the
+transcript — so an unbounded diff is an unbounded approval surface. It is
+therefore capped at 200 body lines with three lines of context either side,
+and a truncated diff says so rather than leaving a silently partial hunk
+(`the_unified_diff_is_bounded_and_frames_the_change`, which also pins the
+identical-input case and the common head/tail framing). Note the two
+truncation notices use different units: this renderer counts **lines**, and
+the CLI appends its own byte-count notice on top of the rendered text.
+
 `/help` renders this same metadata, grouped by category, including the
 argument hint, description, surface, trust marker, and destructive marker.
 The palette is a compact projection of the session-visible subset.
