@@ -972,3 +972,69 @@ fn session_task_error_beyond_event_bound_still_projects_completion() {
     );
     supervisor.shutdown_all();
 }
+
+/// Session event fields are *refused* past their bound, not clipped.
+///
+/// The design note says event fields are "bounded before a call or
+/// notification is attempted", which reads as truncation — and the
+/// neighbouring documented behaviour encourages that reading, because an
+/// over-long task *error* still projects the completion rather than
+/// dropping it. That is a real exception to a general rule, so the rule
+/// has to be pinned or a reader will assume clipping everywhere.
+///
+/// The code does not clip. `bounded_text` rejects any field longer than
+/// `MAX_SESSION_FIELD_BYTES`, and the whole event fails with it. A
+/// clipped label would be worse than useless here: the host would
+/// receive a frame naming a tool that does not exist under that name.
+///
+/// The boundary itself is the assertion worth making. Exactly at the
+/// bound the event encodes; one byte over it is refused. An off-by-one
+/// in that comparison is invisible from the error path alone, because a
+/// test that only checks "something too long is refused" passes whether
+/// the limit is 127 or 129.
+#[test]
+fn session_event_fields_are_refused_past_the_bound_not_clipped() {
+    use eve_hooks::wire::session_event;
+    use eve_hooks::{SessionEvent, MAX_SESSION_FIELD_BYTES};
+
+    // A fresh id per event: SessionId is not Copy, so capturing one
+    // would move it out of the closure on the first call.
+    let event = |tool: &str| SessionEvent::ToolCompleted {
+        session: SessionId::new("s").expect("a valid session id"),
+        tool: tool.to_string(),
+        ok: true,
+    };
+
+    // Exactly at the bound: encoded.
+    let at_bound = "t".repeat(MAX_SESSION_FIELD_BYTES);
+    let encoded = session_event(&event(&at_bound)).expect("a field exactly at the bound encodes");
+    let text = String::from_utf8(encoded).expect("ascii body");
+    assert!(
+        text.contains(&at_bound),
+        "the whole field is present, not a prefix of it"
+    );
+
+    // One byte over: refused outright. Not clipped, not delivered.
+    let over_bound = "t".repeat(MAX_SESSION_FIELD_BYTES + 1);
+    let err = session_event(&event(&over_bound)).expect_err("one byte over must be refused");
+    assert_eq!(
+        err, "session event field exceeds its bound",
+        "and the reason names the bound, so a host can tell this apart \
+         from a malformed frame"
+    );
+
+    // The refusal is about the tool field specifically: an empty field
+    // is refused too, which is the same guard rather than a length quirk.
+    let empty = session_event(&event("")).expect_err("an empty field is refused as well");
+    assert_eq!(
+        empty, err,
+        "the same guard covers empty and over-long fields"
+    );
+
+    // And an ordinary short name still encodes, so the bound is a limit
+    // and not a refusal of the event kind.
+    let normal = session_event(&event("echo")).expect("a normal tool name encodes");
+    assert!(String::from_utf8(normal)
+        .expect("ascii body")
+        .contains("\"tool_completed\""));
+}

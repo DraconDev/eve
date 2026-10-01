@@ -34,7 +34,19 @@ represented by its bounded byte count; the task report remains the
 host-owned result, and an error longer than the event's own bound still
 projects the completion rather than being dropped
 (`session_task_error_beyond_event_bound_still_projects_completion`). Event
-fields are bounded before a call or notification is attempted.
+fields are validated before a call or notification is attempted, and the
+distinction matters: a field over `MAX_SESSION_FIELD_BYTES` (128) is
+**refused, not clipped**. The whole event fails with
+`session event field exceeds its bound` and nothing is delivered
+(`session_event_fields_are_refused_past_the_bound_not_clipped`), exactly
+at the bound encoding and one byte over refusing.
+
+"Bounded" would be the wrong word — it reads as truncation, and the
+documented task-*error* exception above encourages that reading. It is
+the exception that makes the general rule worth stating. Clipping would
+also be the wrong behaviour here rather than merely a different one: the
+host would receive a frame naming a tool that does not exist under that
+name.
 
 For an advisory hook, the host calls `hook/session` and accepts the same
 optional `{\"note\":\"...\"}` reply shape used by post-tool hooks. A
