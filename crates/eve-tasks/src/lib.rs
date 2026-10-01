@@ -967,6 +967,99 @@ mod tests {
             "the diagnostic carries the true byte count: {error}"
         );
     }
+    /// A task label outside printable ASCII is refused, not mangled.
+    ///
+    /// `valid_label` admits only `0x20..=0x7e` and rejects quotes and
+    /// backslashes. The control-character half of that is covered — the
+    /// existing limits test refuses `"bad\nlabel"` — but the ASCII half
+    /// was not, even though a test named for labels is the obvious place
+    /// someone would look.
+    ///
+    /// The policy matters more than the predicate. This crate **refuses**
+    /// a label it cannot represent; `eve-hooks` silently blanks
+    /// non-ASCII to spaces in a hook note. Same class of input, opposite
+    /// answers, and the difference is not stylistic. Refusing means the
+    /// task never starts and the host sees an error naming the label.
+    /// Blanking means the task starts under a name nobody chose, and the
+    /// report later carries a label that matches no input — the quiet
+    /// failure this crate has been careful to avoid elsewhere.
+    ///
+    /// The byte bound is asserted in both directions as usual: a label
+    /// exactly at `max_label_bytes` is admitted. There is no byte/char
+    /// trap here — the accepted range is ASCII, so bytes and characters
+    /// are the same thing and the two checks cannot disagree.
+    ///
+    /// The observable consequence is asserted too: a refused label
+    /// leaves the active set untouched, because no worker was spawned.
+    /// Asserting only the error would let an implementation admit the
+    /// label, reject it afterwards, and still pass.
+    #[test]
+    fn a_label_outside_printable_ascii_is_refused_before_any_worker_starts() {
+        let mut tasks = manager();
+        let mut ok = |label: &str| tasks.submit(label, |_ctx| Ok(Vec::new()));
+
+        // Control characters: covered before, kept because the two rules
+        // fail for different reasons.
+        assert_eq!(ok("bad\nlabel"), Err(TaskError::InvalidLabel));
+
+        // Non-ASCII: refused, not blanked. This is the uncovered half.
+        for label in [
+            "caf\u{e9}",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "emoji \u{1f980}",
+            "na\u{ef}ve",
+        ] {
+            assert_eq!(
+                ok(label),
+                Err(TaskError::InvalidLabel),
+                "{label:?} is outside printable ASCII and must be refused, \
+                 not stored with substitutions"
+            );
+        }
+        assert_eq!(ok("\u{0000}"), Err(TaskError::InvalidLabel), "NUL too");
+        assert_eq!(ok(""), Err(TaskError::InvalidLabel), "and empty");
+        assert_eq!(
+            ok("\"quoted\""),
+            Err(TaskError::InvalidLabel),
+            "quotes are refused even though they are printable ASCII"
+        );
+        assert_eq!(
+            ok("back\\slash"),
+            Err(TaskError::InvalidLabel),
+            "as are backslashes"
+        );
+
+        // Nothing above started a worker, so the active set is empty and
+        // the manager is still usable.
+        assert!(
+            tasks.history().is_empty(),
+            "a refused label leaves no trace: {:?}",
+            tasks.history()
+        );
+
+        // The byte bound, in both directions. manager() allows 16.
+        let at_bound = "a".repeat(16);
+        let id = tasks
+            .submit(&at_bound, |_ctx| Ok(Vec::new()))
+            .expect("a label exactly at the bound is admitted");
+        assert!(id.as_str().starts_with("task-"));
+        assert_eq!(
+            tasks.submit(&"a".repeat(17), |_ctx| Ok(Vec::new())),
+            Err(TaskError::InvalidLabel),
+            "one byte over is refused"
+        );
+
+        // And an accepted label reaches the report byte-for-byte, so the
+        // refusal is a refusal and not a filter that rewrites.
+        let reports = tasks
+            .wait_for_all(Duration::from_secs(5))
+            .expect("complete");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].label, at_bound,
+            "the admitted label is reported exactly as given"
+        );
+    }
     /// Task ids are manager-generated and never reused.
     ///
     /// The design note says ids are `task-N` and "never reused by that

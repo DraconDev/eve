@@ -127,6 +127,14 @@ boundaries through `SessionRuntime`
 completion reports, label bytes, error bytes, and result bytes; each bound is
 also checked against an absolute manager cap, so a pathological host
 configuration is still bounded (`invalid_limits_and_labels_refuse_without_workers`).
+A task label outside printable ASCII is **refused**, not mangled: the
+accepted range is `0x20..=0x7e` excluding quotes and backslashes, and a
+non-ASCII label means the task never starts and the host sees an error
+naming it (`a_label_outside_printable_ascii_is_refused_before_any_worker_starts`).
+That is deliberately the opposite of the hook-note policy — `eve-hooks`
+blanks non-ASCII to spaces instead — and the difference is not stylistic.
+Refusing is loud and leaves no worker running; blanking starts the task
+under a name nobody chose and reports a label matching no input.
 All five caps are asserted at their boundary — each accepts exactly its
 cap and refuses one past it
 (`every_absolute_cap_accepts_its_own_value_and_refuses_one_past`). The
