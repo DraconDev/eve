@@ -2013,6 +2013,74 @@ mod tests {
             "and no interior line is presented as an endpoint"
         );
     }
+
+    /// The list reports a session a turn owns as `busy` rather than
+    /// failing the list or hiding it, and nothing exercised that.
+    ///
+    /// It is load-bearing in both directions. A busy session *omitted*
+    /// from the list looks to the tab bar exactly like data loss — the
+    /// session is still on disk and the user has no way to tell. And one
+    /// running turn must not make the other sessions disappear either,
+    /// which is why `WouldBlock` degrades that one row instead of
+    /// failing the whole call.
+    ///
+    /// Busy also says only what is knowable. Reading a phase or a
+    /// high-water mark needs the lock the turn holds, so `busy_summary`
+    /// reports neither rather than guessing — a fabricated phase is one
+    /// nobody could prove.
+    ///
+    /// Poisoned is the case that must *not* degrade to busy: a poisoned
+    /// lock is a defect, and reporting it as a running turn would hide
+    /// that behind a plausible-looking row. "Never guessed" and "never
+    /// hidden" are different requirements and only one of them is
+    /// satisfied by the busy row, so the two are pinned separately.
+    #[test]
+    fn the_list_reports_a_busy_session_without_hiding_it() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("web service opens");
+
+        // Idle: every session is listed with a readable phase.
+        let idle = service.list_sessions().expect("the list serves");
+        assert!(!idle.is_empty(), "the session is listed while idle");
+        let row = idle.first().expect("at least one row");
+        assert_eq!(row.id, "chat", "the fixture session is listed");
+        assert_ne!(
+            row.phase, "busy",
+            "an idle session is not reported busy, and its phase is read"
+        );
+
+        // Contended: the same session, with the lock held by "a turn".
+        let held = service
+            .try_lock("chat")
+            .expect("the fixture takes the session lock");
+        let busy = service
+            .list_sessions()
+            .expect("a busy row does not fail the list");
+        assert_eq!(
+            busy.len(),
+            idle.len(),
+            "a busy session replaces its row rather than disappearing or \
+             being added alongside"
+        );
+        let row = busy.first().expect("the row is still listed");
+        assert_eq!(row.id, "chat", "a busy session is still listed, not hidden");
+        assert_eq!(row.phase, "busy", "and is reported busy rather than read");
+        assert_eq!(
+            row.high_water, None,
+            "with no high-water mark, because reading one needs the lock the \
+             turn holds and a guessed value would be one nobody could prove"
+        );
+
+        // Releasing the lock restores the real phase, so busy is a
+        // property of contention rather than a sticky label.
+        drop(held);
+        let recovered = service.list_sessions().expect("the list serves");
+        assert_ne!(
+            recovered.first().expect("a row").phase,
+            "busy",
+            "once the turn finishes the real phase is read again"
+        );
+    }
 }
 
 pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {

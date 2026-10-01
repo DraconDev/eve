@@ -223,6 +223,16 @@ the existing approval policy remains authoritative.
 
 The web client is a projection, not a second dispatcher. The daemon owns
 one `ChatSession` per local session root and serializes commands onto it.
+The session list reads four fields per session *without* building the
+transcript and tool projections — the list route used to clone every line
+of every session on every poll to read an id and a status. A session a turn
+owns is reported as `busy` rather than read or hidden: omitted from the
+list it is indistinguishable from data loss, while failing the whole call
+would make one running turn erase every other session from the tab bar. Busy
+says only what is knowable, so it carries no high-water mark — reading one
+needs the lock the turn holds — and a poisoned lock is a defect that must
+not degrade into a plausible-looking busy row
+(`the_list_reports_a_busy_session_without_hiding_it`).
 The browser receives bounded JSON projections for session state, replay
 events, approvals, and tool status. Session state is bounded: the transcript
 is the *tail* of the view's lines, at most `MAX_TRANSCRIPT_LINES`, with a
