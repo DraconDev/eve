@@ -59,7 +59,12 @@ only. No sleeps; every wait is a supervisor deadline or a bounded
    use. Deep matrices (cancel, output-limit, broken fixtures) stay
    per-crate.
 4. **M1-D cancel durability + parity**
-   (`cancel_settles_durable_and_views_agree`): the session cancels
+   (`cancel_settles_durable_unknown` for the durable half,
+   `headless_and_web_agree` for the projection half — *this corrects an
+   earlier draft, which cited a single `cancel_settles_durable_and_views_agree`
+   that has never existed. The behaviour was covered; the citation was
+   stale, and `docs/design/reviews/eve30-review.md` already noted the
+   split without fixing the reference.*): the session cancels
    in-band on the command call; the outcome is `Cancelled`; after
    close and reopen the history is dense, high-water matches, and
    the cancelled call is settled (no phantom re-dispatch on a
