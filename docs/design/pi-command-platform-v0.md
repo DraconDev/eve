@@ -171,7 +171,21 @@ Palette state is deliberately small and deterministic:
 Filtering is case-insensitive. The first query token is matched against
 the command name, summary, and category. An exact command-name token wins
 before substring matching, so `/trust never` cannot drift to a row merely
-because another row mentions trust in its summary. If the user typed the
+because another row mentions trust in its summary.
+
+`filtered` had no caller in any fixture in the workspace, so all of this
+was unenforced; the query also reaches it only through `handle_key`,
+since it is not settable, and the fixture types it in rather than poking
+the field (`palette_filter_is_case_insensitive_and_an_exact_name_outranks_a_mention`).
+The precedence rule is the one with teeth — the failure is a row that merely
+*mentions* the word outranking the command actually named, and Enter then
+dispatches somewhere the operator did not ask for — so the decoy is built to
+lose on every axis but one: it shares the real command's `trust/policy`
+category *and* mentions trust in its summary, leaving the exact name as the
+only thing that can separate them. Case-insensitivity and the first-token rule
+are pinned alongside it, including that a no-match query selects nothing, so
+Enter cannot dispatch a guess and the stable unknown error still reaches the
+host resolver. If the user typed the
 same name as the selected row, Enter preserves the full typed tail;
 otherwise Enter canonicalizes the selected command name. A no-match query
 still reaches the host resolver so the operator gets the stable unknown
