@@ -84,7 +84,18 @@ cpu time and an fd count reads as rss, silently, in the numbers a soak gate
 reads. Both existing tree fixtures spawn real processes whose `comm` is an
 ordinary word, so the rule was never needed and never exercised; it is now
 driven from a synthetic `stat`
-(`a_stat_whose_comm_contains_a_paren_still_parses_the_fields_after_it`). The scan
+(`a_stat_whose_comm_contains_a_paren_still_parses_the_fields_after_it`).
+
+The CPU delta behind the idle figure has the same shape of gap. `cpu_delta`
+attributes only pids present in **both** snapshots, so a process that
+exits inside the window is not reported and one that starts inside it is
+not either — no zero sample, no error. Both omissions are quiet, and both
+make a busy run look idle, which is the number the gate reads. Neither was
+exercised: one fixture kills its child before scanning, and the idle-window
+fixture holds a `sleep` alive across both snapshots, so every pid appears
+in both and the two edge branches never run. Both are now driven from a
+synthetic proc tree where a child exits and another starts inside the
+window (`cpu_delta_attributes_only_pids_present_in_both_snapshots`). The scan
 **recurses** into subdirectories, and both of its edges are refusals rather
 than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
 

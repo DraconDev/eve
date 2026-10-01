@@ -383,3 +383,92 @@ fn a_stat_whose_comm_contains_a_paren_still_parses_the_fields_after_it() {
     assert_eq!(sample.name, comm, "and comm itself survives intact");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// `cpu_delta` attributes CPU across two snapshots, and both of its
+/// edge branches are unexercised: a pid present in `before` but gone by
+/// `after` (it exited), and one absent from `before` but present in
+/// `after` (it started).
+///
+/// That is the normal shape of a soak window, not a corner case. The
+/// existing fixtures make both invisible by construction: one kills its
+/// child *before* scanning, and the idle-window fixture holds a `sleep`
+/// alive across both snapshots, so every pid appears in both and the
+/// two edge branches never run.
+///
+/// The omissions are quiet rather than loud. A pid that exits simply
+/// does not appear in the delta, so a child that burned CPU and then
+/// finished is simply not attributed to anything; and a pid that started
+/// inside the window is dropped even if it is the one doing the work.
+/// Both leave the idle figure looking calmer than the run was, which is
+/// the number the beta-exit gate reads.
+#[test]
+fn cpu_delta_attributes_only_pids_present_in_both_snapshots() {
+    let root = scratch_root("cpu-delta");
+    let proc = root.join("proc");
+    std::fs::create_dir_all(&proc).expect("fake proc root");
+
+    // Three pids: one steady, one that exits inside the window, one that
+    // starts inside it.
+    // ppid is what puts a process inside the snapshot at all, so the two
+    // children are parented to the root. An earlier draft declared
+    // ppid=1 for every pid, which meant the subtree walk never saw them
+    // and the assertions held for a reason that had nothing to do with
+    // cpu_delta.
+    let stat = |pid: u32, ppid: u32, utime: u64, stime: u64| {
+        let entry = proc.join(pid.to_string());
+        std::fs::create_dir_all(&entry).expect("proc entry");
+        std::fs::write(entry.join("comm"), format!("p{pid}")).expect("comm");
+        std::fs::write(
+            entry.join("stat"),
+            format!(
+                "{} (p{}) S {} 1 1 0 0 0 0 0 0 {} {} 0 0 0 1 0 1 0 0 0 0\n",
+                pid, pid, ppid, utime, stime
+            ),
+        )
+        .expect("stat");
+    };
+    let mut tick = 0u64;
+    stat(100, 1, tick, tick);
+    tick += 10;
+    stat(200, 100, tick, tick);
+    tick += 10;
+    stat(300, 100, tick, tick);
+    // 300 will not exist in the `before` snapshot.
+    std::fs::remove_dir_all(proc.join("300")).expect("300 starts inside the window");
+
+    let before = snapshot_tree_with_proc(100, &proc);
+    // Inside the window: 200 exits, 300 starts.
+    std::fs::remove_dir_all(proc.join("200")).expect("200 exits inside the window");
+    let entry = proc.join("300");
+    std::fs::create_dir_all(&entry).expect("300 entry");
+    std::fs::write(entry.join("comm"), "p300").expect("comm");
+    stat(300, 100, 99, 99);
+    let after = snapshot_tree_with_proc(100, &proc);
+
+    let samples = cpu_delta(&before, &after);
+    let pids: Vec<u32> = samples.iter().map(|sample| sample.pid).collect();
+
+    assert_eq!(
+        pids,
+        vec![100],
+        "only the pid present in both snapshots is attributed: a pid that \
+         exited inside the window and one that started inside it are both \
+         dropped, silently, which is what makes a busy run look idle"
+    );
+    assert_eq!(samples[0].delta_ticks, 0, "the steady pid accrued nothing");
+
+    // The pids that vanished or appeared are simply absent — no zero
+    // sample, no error. That is the contract, and it is why the soak's
+    // idle figure cannot be read as "no process was busy".
+    assert!(
+        !pids.contains(&200),
+        "a pid that exited inside the window is not reported"
+    );
+    assert!(
+        !pids.contains(&300),
+        "a pid that started inside the window is not reported either, even \
+         though it is the one holding CPU"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
