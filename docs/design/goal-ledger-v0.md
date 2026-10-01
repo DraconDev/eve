@@ -145,6 +145,17 @@ eve goals quarantine [session-root]
 
 It renames `<root>/goals` aside to
 `<root>/goals.quarantined-<nanos>-<pid>` and prints the new path.
+Before that command runs, the corrupt ledger has a different and stricter
+posture, and the two states must not be confused. Every `goals` verb —
+`status`, `progress`, `cursor` — exits non-zero, prints **nothing on
+stdout**, and names both the unreadable file and the repair on stderr. It
+must never report *no active goal*: the ledger being unreadable says
+nothing about whether a goal exists, and telling an operator there is
+none would send them to create a goal that already exists
+(`a_corrupt_ledger_fails_closed_with_the_repair_named`). That sentence is
+only true *after* quarantine, where the directory has been renamed aside;
+before it, silence on stdout and a named repair are the honest answer.
+
 The next open succeeds with **no active goal**; the bytes stay in the
 session root (still quota-accounted, never deleted) so the operator
 can read them or rename the directory back once the journal is
