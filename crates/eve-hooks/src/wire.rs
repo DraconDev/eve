@@ -613,6 +613,94 @@ mod tests {
         }
     }
 
+    /// The post-tool and turn wire shapes, request and reply.
+    ///
+    /// The design note gives both halves exactly — `{"tool":s,"ok":u,
+    /// "output":"<base64>"}` with **`ok`: 1/0**, answered by exactly
+    /// `{"note"?:s}`; and `{"turn":u,"outcome":s}` answered by exactly
+    /// `{"steer":"continue"|"stop","note"?:s}`. Neither encoder had a
+    /// single assertion: `pre_tool_params` had a round-trip check and
+    /// these two had nothing, so a change to either would have been
+    /// caught by no test in the tree.
+    ///
+    /// `ok` as `1`/`0` rather than `true`/`false` is the sharp part. It
+    /// looks like a mistake someone would tidy up, and tidying it would
+    /// break every hook written against v0: the plugin parses the
+    /// number, gets a boolean, and either rejects the frame or silently
+    /// misreads it. Nothing in the protocol would complain — the wire
+    /// would still be valid JSON.
+    ///
+    /// The reply side is the other half. "Exactly" means the reply
+    /// parsers accept a known key set and refuse anything else, which is
+    /// what keeps a hook from smuggling fields past a host that dispatches
+    /// on what it understands. A permissive parser would accept a reply
+    /// carrying a `steer` where no `steer` belongs.
+    #[test]
+    fn post_tool_and_turn_wire_shapes_are_exact_on_both_sides() {
+        use super::{parse_post_reply, parse_turn_reply, post_tool_params, turn_params};
+
+        // Request: exact keys, ok as 1/0, output base64.
+        let sent = String::from_utf8(post_tool_params("fs_read", true, b"hi")).expect("ascii");
+        assert_eq!(
+            sent, r#"{"tool":"fs_read","ok":1,"output":"aGk="}"#,
+            "the request carries exactly these fields, with ok as the \
+             number 1 and the output base64-encoded"
+        );
+        let sent_fail = String::from_utf8(post_tool_params("fs_read", false, b"")).expect("ascii");
+        assert!(
+            sent_fail.contains(r#""ok":0"#),
+            "and failure is 0, not a quoted boolean: {sent_fail}"
+        );
+
+        // Reply: note is optional, and nothing else is admitted.
+        assert_eq!(parse_post_reply(b"{}").expect("empty reply"), None);
+        assert_eq!(
+            parse_post_reply(br#"{"note":"seen"}"#).expect("noted"),
+            Some("seen".to_string())
+        );
+        for extra in [
+            r#"{"note":"a","extra":1}"#,
+            r#"{"steer":"stop"}"#,
+            r#"{"ok":1}"#,
+        ] {
+            assert!(
+                parse_post_reply(extra.as_bytes()).is_err(),
+                "a post-tool reply carrying {extra} must be refused"
+            );
+        }
+
+        // Turn: exact request keys, and a reply that must say which way.
+        let turn = String::from_utf8(turn_params(3, "completed")).expect("ascii");
+        assert_eq!(
+            turn, r#"{"turn":3,"outcome":"completed"}"#,
+            "the turn request carries exactly turn and outcome"
+        );
+        assert!(
+            matches!(
+                parse_turn_reply(br#"{"steer":"continue"}"#).expect("continue"),
+                TurnReply::Continue { .. }
+            ),
+            "continue parses"
+        );
+        assert!(
+            matches!(
+                parse_turn_reply(br#"{"steer":"stop","note":"end"}"#).expect("stop"),
+                TurnReply::Stop { .. }
+            ),
+            "stop with a note parses"
+        );
+        for bad in [
+            r#"{"steer":"maybe"}"#,
+            r#"{}"#,
+            r#"{"steer":"stop","extra":1}"#,
+        ] {
+            assert!(
+                parse_turn_reply(bad.as_bytes()).is_err(),
+                "a turn reply of {bad} must be refused"
+            );
+        }
+    }
+
     /// A task completion frame carries a byte *count*, never the result.
     ///
     /// The design note says task results "are represented by bounded

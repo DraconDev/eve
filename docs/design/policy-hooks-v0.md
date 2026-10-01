@@ -56,6 +56,13 @@ spawn or call.
 - `hook/post_tool` with
   `{"tool":s,"ok":u,"output":"<base64>"}` (`ok`: 1/0) →
   exactly `{"note"?:s}`.
+  Both sides are pinned byte-for-byte, request and reply
+  (`post_tool_and_turn_wire_shapes_are_exact_on_both_sides`). `ok` is a
+  *number* `1`/`0`, not `true`/`false` — a shape that invites tidying
+  and that no protocol-level check would object to, while every v0 hook
+  parsing it would. The reply parsers accept a known key set and refuse
+  anything else, so a hook cannot smuggle a field past a host that
+  dispatches on what it understands.
 - `hook/turn` with `{"turn":u,"outcome":s}` →
   exactly `{"steer":"continue"|"stop","note"?:s}`.
 - `hook/observe` EVENT (no reply):
