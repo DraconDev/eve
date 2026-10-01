@@ -2081,6 +2081,103 @@ mod tests {
             "once the turn finishes the real phase is read again"
         );
     }
+
+    /// A `DiffReport` "carries at most the first two divergent pairs,
+    /// matching the CLI `/diff` report cap" — and that cap had no
+    /// fixture. Every existing diff test produces at most one divergence,
+    /// so the bound was never reached, let alone checked.
+    ///
+    /// It matters because the count is small enough to look like a
+    /// formality and the report is served as a bounded JSON projection.
+    /// Dropping `divergent.len() >= 2` would leave every assertion
+    /// passing while a badly-diverged session returned one pair per
+    /// mismatched line.
+    ///
+    /// Several divergences are built by adding assistant lines that exist
+    /// only in the view. The journal is replayed from disk and the view
+    /// is the live projection, so lines pushed straight onto the view are
+    /// exactly the divergence `/diff` exists to report, and four of them
+    /// sit well past a cap of two.
+    ///
+    /// The counts are the other half: `view_lines` and `journal_turns`
+    /// report the true totals rather than being clipped alongside the
+    /// pairs, so a client learns the scale of the divergence even when it
+    /// is not shown all of it.
+    #[test]
+    fn a_diff_reports_at_most_two_divergent_pairs() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("web service opens");
+
+        // One real turn, so the journal holds a message to align against.
+        service.submit("chat", "one").expect("the turn submits");
+        // Converged to begin with, checked before the view is disturbed.
+        assert!(
+            service
+                .diff("chat")
+                .expect("the report is served")
+                .divergent
+                .is_empty(),
+            "a converged session has no divergence to report"
+        );
+        {
+            let mut session = service.try_lock("chat").expect("the session is idle");
+            // Four assistant lines the journal never saw.
+            for n in 0..4 {
+                session.view.begin_assistant();
+                session.view.append_chunk(&format!("view-only-{n}"));
+            }
+        }
+        // The guard is released before the report is asked for: a session
+        // a turn owns answers `session-busy` rather than its diff.
+        let report = service.diff("chat").expect("the report is served");
+        assert_eq!(
+            report.divergent.len(),
+            2,
+            "the report carries at most the first two divergent pairs,              whatever the divergence: got {report:?}"
+        );
+        // The pairs are the *first* two, in index order, not an arbitrary
+        // two.
+        let indexes: Vec<u64> = report.divergent.iter().map(|pair| pair.index).collect();
+        println!(
+            "PROBE view={} journal={} indexes={:?} first_pair={:?}",
+            report.view_lines,
+            report.journal_turns,
+            indexes,
+            report.divergent.first()
+        );
+        // The turn's own reply sits at index 0 and matches, so the
+        // view-only lines diverge from index 1 onward.
+        assert_eq!(
+            indexes,
+            vec![1, 2],
+            "and they are the first two divergent indices, in order: \
+             {indexes:?}"
+        );
+        assert_eq!(
+            indexes[0] + 1,
+            indexes[1],
+            "consecutive, so the cap cut a run rather than sampling it"
+        );
+        let first = &report.divergent[0];
+        assert!(
+            first.view.contains("view-only-0") && first.journal.is_empty(),
+            "and the pair carries the view text against an empty journal \
+             side: {first:?}"
+        );
+
+        // The counts are not clipped alongside the pairs: the client
+        // learns the scale even when it is not shown all of it.
+        assert_eq!(
+            report.view_lines, 5,
+            "the view count is the true total (one reply plus four \
+             view-only lines), not the capped pair count"
+        );
+        assert_eq!(report.journal_turns, 1, "and the journal count likewise");
+        assert!(
+            report.view_lines > report.journal_turns,
+            "which is the divergence the two clipped pairs were reporting"
+        );
+    }
 }
 
 pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {

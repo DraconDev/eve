@@ -261,7 +261,15 @@ needs the lock the turn holds — and a poisoned lock is a defect that must
 not degrade into a plausible-looking busy row
 (`the_list_reports_a_busy_session_without_hiding_it`).
 The browser receives bounded JSON projections for session state, replay
-events, approvals, and tool status. Session state is bounded: the transcript
+events, approvals, and tool status. The `/diff` report is bounded too: it carries at most the first two
+divergent pairs, while `view_lines` and `journal_turns` keep the true totals
+so a client still learns the scale of a divergence it is not shown in full
+(`a_diff_reports_at_most_two_divergent_pairs` — the bound was unenforced
+before, because every existing fixture diverges at most once, which is
+inside any cap). The pairs are the *first* two in index order rather than a
+sample, so a run of divergence is cut short rather than thinned.
+
+Session state is bounded: the transcript
 is the *tail* of the view's lines, at most `MAX_TRANSCRIPT_LINES`, with a
 flag saying when it is a window, because the view grows without limit and the
 page used to clone and re-serialize all of it on every poll. Keeping the
