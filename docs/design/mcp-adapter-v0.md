@@ -73,6 +73,12 @@ host. Server notifications (no id) are counted and discarded
 under the line cap. There is no sampling bridge, no roots
 provider, no elicitation forwarder — such code does not exist
 in this crate.
+The refusal is escaped, because the method is server-supplied and the
+line goes to the wire verbatim: a quote, backslash, or control byte in
+a method name used to emit a line that was not JSON, so the peer read
+a corrupt frame instead of `-32601`. The "always" above holds for
+every method name, not only well-behaved ones
+(`a_hostile_method_name_still_yields_a_parseable_refusal`).
 
 ## Exactly-once: no replay of non-idempotent calls
 

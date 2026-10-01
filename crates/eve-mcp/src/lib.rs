@@ -672,8 +672,14 @@ pub fn refuse_line(id_json: &str, method: &str) -> String {
     if method == "ping" {
         format!("{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"result\":{{}}}}")
     } else {
+        // The method is server-supplied, so the whole message text is escaped
+        // exactly like the id: an unescaped quote or backslash would
+        // emit a line that is not JSON, and the peer would read a
+        // corrupt frame. `esc` returns the quotes too, so it is the
+        // entire JSON string body here.
         format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32601,\"message\":\"method not found: {method}\"}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":-32601,\"message\":{}}}}}",
+            esc(&format!("method not found: {method}"))
         )
     }
 }
@@ -695,6 +701,50 @@ mod tests {
             let answer = refuse_line("4", method);
             assert!(answer.contains("-32601"), "{method}: {answer}");
             assert!(!answer.contains("result"), "{method}: {answer}");
+        }
+    }
+
+    /// The refusal is emitted onto the wire verbatim by
+    /// `write_line`, and the method is server-supplied. Unescaped, any
+    /// quote, backslash, or control byte in a method name produced a
+    /// line that was not JSON — the peer read a corrupt frame instead
+    /// of the `-32601` this promises *always*.
+    #[test]
+    fn a_hostile_method_name_still_yields_a_parseable_refusal() {
+        use eve_provider::parse_json;
+        for method in [
+            "sampling/createMessage",
+            "roots/list",
+            "elicitation/create",
+            // Hostile shapes the server may legally put in a method.
+            "quote\"injection",
+            "back\\slash",
+            "tab\there",
+            "newline\nhere",
+            "control\u{0001}byte",
+            "\u{202e}rtl",
+        ] {
+            let line = refuse_line("4", method);
+            assert!(
+                line.contains("\"code\":-32601"),
+                "{method:?} still refused: {line}"
+            );
+            let parsed = parse_json(line.as_bytes())
+                .unwrap_or_else(|e| panic!("{method:?} must emit valid JSON: {e:?}\n{line}"));
+            assert_eq!(
+                parsed
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| c.as_f64()),
+                Some(-32601.0),
+                "{method:?} carries -32601: {line}"
+            );
+            // The id still correlates.
+            assert_eq!(
+                parsed.get("id").and_then(|i| i.as_f64()),
+                Some(4.0),
+                "{method:?} keeps the id: {line}"
+            );
         }
     }
 
