@@ -1473,3 +1473,95 @@ fn post_tool_hooks_observe_but_do_not_rewrite_the_executor_result() {
         "and the inner error is what the caller sees, not a replacement: {err:?}"
     );
 }
+
+/// `SteeringProvider::cancel` forwards to the inner provider and latches.
+///
+/// The design note says it "forwards to inner and latches drained", and
+/// nothing tested it: the hook test file never called `cancel` on the
+/// wrapper at all, and the scripted provider's own `cancel` is a no-op
+/// literal, so neither half could have been observed.
+///
+/// Both halves matter and they fail differently. Failing to *forward*
+/// means a supervisor cancel never reaches the provider actually making
+/// the call — the plugin keeps streaming against a decision the host
+/// believes it has already made. Failing to *latch* means the next poll
+/// resumes the inner provider, so a cancelled run keeps consuming tokens
+/// and emitting turns after the fact.
+///
+/// The latch is asserted by counting inner polls across the cancel, not
+/// merely by observing a `RunEnd`: the same observable result comes from
+/// a provider that returns `RunEnd` on its own, and only the count
+/// distinguishes "the wrapper stopped asking" from "the inner
+/// happened to stop".
+///
+/// An empty chain keeps this to the wrapper's own logic — no hook runs,
+/// so the steering latch and the forwarding are what is under test.
+#[test]
+fn cancelling_the_steering_provider_forwards_once_and_never_polls_inner_again() {
+    use eve_hooks::SteeringProvider;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // Shared counters: the wrapper owns the inner provider, so the
+    // observation point has to be reachable from outside it.
+    let polls = Rc::new(Cell::new(0u32));
+    let cancels = Rc::new(Cell::new(0u32));
+
+    #[derive(Debug)]
+    struct Counting {
+        polls: Rc<Cell<u32>>,
+        cancels: Rc<Cell<u32>>,
+    }
+    impl Provider for Counting {
+        fn poll(&mut self, _now_ms: u64) -> ProviderEvent {
+            self.polls.set(self.polls.get() + 1);
+            ProviderEvent::TextChunk(b"still talking".to_vec())
+        }
+        fn cancel(&mut self) {
+            self.cancels.set(self.cancels.get() + 1);
+        }
+    }
+
+    let mut supervisor = Supervisor::new(supervise_config());
+    let registry = Registry::new();
+    let chain = HookChain::build(&mut supervisor, &registry, &[], config()).expect("chain builds");
+    let inner = Counting {
+        polls: Rc::clone(&polls),
+        cancels: Rc::clone(&cancels),
+    };
+    let mut steering = SteeringProvider::new(chain, inner);
+
+    // One poll before cancel, so the counter is not trivially zero.
+    let _ = steering.poll(0);
+    assert_eq!(polls.get(), 1, "the inner provider is polled normally");
+
+    steering.cancel();
+    assert_eq!(
+        cancels.get(),
+        1,
+        "cancel is forwarded to the inner provider exactly once"
+    );
+
+    // Polling again must not reach the inner provider at all. The
+    // drain is a repeated `TurnEnd`, not a single `RunEnd`: the wrapper
+    // owes the loop a turn boundary and then owes it nothing else, so
+    // every later poll replays the boundary rather than resuming the
+    // stream. Asserting `RunEnd` here — as a first draft did — is
+    // asserting the wrong drain, and it also cannot distinguish "the
+    // wrapper latched" from "the inner provider stopped on its own",
+    // which is what the counter below exists to separate.
+    for round in 0..3 {
+        let event = steering.poll(1 + round);
+        assert!(
+            matches!(event, ProviderEvent::TurnEnd),
+            "a cancelled wrapper drains a turn boundary, repeatedly: {event:?}"
+        );
+    }
+    assert_eq!(
+        polls.get(),
+        1,
+        "and the inner provider is never polled again — the latch, not a \\
+         cooperative inner that happened to stop"
+    );
+    assert_eq!(cancels.get(), 1, "cancel is not re-forwarded on each poll");
+}

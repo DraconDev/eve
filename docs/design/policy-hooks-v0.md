@@ -137,7 +137,17 @@ spawn or call.
   polling the inner provider (stream ends; drained `TurnEnd`
   after). Inner `RunEnd` passes through (turn hooks do NOT
   run on a provider-ended run — the run is already over).
-  `cancel()` forwards to inner and latches drained.
+  `cancel()` forwards to inner and latches drained
+  (`cancelling_the_steering_provider_forwards_once_and_never_polls_inner_again`).
+  "Drained" means the wrapper owes the loop a turn boundary and then owes
+  it nothing else: every later poll replays that boundary rather than
+  resuming the stream, and the inner provider is never polled again.
+  Asserting the drain by counting inner polls is what separates "the
+  wrapper latched" from "the inner happened to stop" — the observable
+  result is identical, so the count is the only thing that can tell
+  them apart. Forwarding matters separately: without it a supervisor
+  cancel never reaches the provider actually making the call, and the
+  plugin keeps streaming against a decision the host believes it made.
 - `HookExecutor`: wraps `E: ToolExecutor`. `execute()` runs
   `chain.pre_tool`; on `Deny` returns `ToolError::Failed`
   WITHOUT touching inner; else runs inner, then
