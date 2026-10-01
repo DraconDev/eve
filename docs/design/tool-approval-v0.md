@@ -87,7 +87,15 @@ asked, never dispatched:
 
 `ApprovalPolicy { default, per_tool }`: each tool resolves to one
 rule, `Deny` > `Ask` > `Allow` by explicitness (per-tool beats
-default). The gate (`ApprovalGate`) resolves a schema-valid call:
+default). Read the parenthetical, not the three names: the **most
+explicit** rule wins whatever its value, so a per-tool `Allow` beside a
+default `Deny` resolves to `Allow`
+(`policy_resolution_is_by_explicitness_not_severity`). A blanket default
+is a posture and a per-tool rule is a decision about one tool;
+reversing them would make the blanket rule un-overridable, which is not
+a policy anyone writes on purpose. All nine default/per-tool pairs are
+asserted, because exactly three of them disagree with the naive
+severity reading. The gate (`ApprovalGate`) resolves a schema-valid call:
 
 - `Allow` → grant (`AllowedByPolicy`).
 - `Ask` → session already approved → grant (`AllowedBySession`);

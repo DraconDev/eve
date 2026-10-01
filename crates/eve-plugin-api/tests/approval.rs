@@ -1044,3 +1044,76 @@ fn audit_records_attribute_the_owning_plugin_and_never_a_bystander() {
 fn catalog_tool_plugin(catalog: &ToolCatalog, tool: &str) -> PluginId {
     catalog.get(tool).expect("a catalogued tool").plugin.clone()
 }
+
+/// The per-tool rule wins whatever its value: explicitness, not
+/// severity.
+///
+/// The design note writes the order as "`Deny` > `Ask` > `Allow` by
+/// explicitness (per-tool beats default)". The parenthetical is the
+/// whole rule, and it is easy to misread the three names as a severity
+/// ranking — under which the most restrictive rule should win whatever
+/// wrote it.
+///
+/// They differ on three of the nine combinations. A per-tool `Allow`
+/// beside a default `Deny` resolves to `Allow` here, even though `Deny`
+/// is the stricter of the two; under a severity reading it would
+/// resolve to `Deny`. Same for per-tool `Ask` beside a default `Allow`,
+/// and per-tool `Allow` beside a default `Ask`.
+///
+/// That direction is the one worth being certain about. A host setting
+/// `Deny` as its blanket rule is expressing a default posture, and a
+/// per-tool `Allow` is a specific decision about a specific tool.
+/// Reversing the pair would make the blanket rule un-overridable, which
+/// is not a policy anyone writes on purpose.
+///
+/// The full matrix is asserted rather than the two pairs the existing
+/// test covers, because "per-tool beats default" is one rule with nine
+/// cases and the interesting ones are the three that disagree with the
+/// naive reading.
+#[test]
+fn policy_resolution_is_by_explicitness_not_severity() {
+    use eve_plugin_api::approval::PolicyRule::{Allow, Ask, Deny};
+
+    let rules = [Allow, Ask, Deny];
+    let mut disagreements = 0;
+    for default in rules {
+        for per_tool in rules {
+            let policy = ApprovalPolicy::new(default);
+            let policy = match per_tool {
+                Allow => policy.with_rule("tool/read".to_string(), Allow),
+                Ask => policy.with_rule("tool/read".to_string(), Ask),
+                Deny => policy.with_rule("tool/read".to_string(), Deny),
+            };
+            let resolved = policy.rule_for("tool/read");
+            assert_eq!(
+                resolved, per_tool,
+                "per-tool {per_tool:?} beats default {default:?}, and \
+                 not the stricter of the two"
+            );
+
+            // A tool with no per-tool rule still takes the default.
+            assert_eq!(
+                policy.rule_for("tool/other"),
+                default,
+                "an unlisted tool takes the default {default:?}"
+            );
+
+            // Count the cells where a severity reading would disagree,
+            // so this test states what it is defending.
+            let stricter = match (default, per_tool) {
+                (Deny, _) => Deny,
+                (_, Deny) => Deny,
+                (Ask, _) | (_, Ask) => Ask,
+                _ => Allow,
+            };
+            if stricter != per_tool {
+                disagreements += 1;
+            }
+        }
+    }
+    assert_eq!(
+        disagreements, 3,
+        "exactly three of the nine cells disagree with a severity reading; \\
+         those are the ones this rule turns on"
+    );
+}
