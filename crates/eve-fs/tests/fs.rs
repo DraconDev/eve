@@ -622,3 +622,101 @@ fn a_hostile_fs_path_still_answers_not_found() {
     .expect("the plugin still serves reads");
     assert_eq!(out, b"still serving");
 }
+
+/// `fs/edit` refuses an empty `expected`, and counts overlapping
+/// occurrences as ambiguous.
+///
+/// Two refusal properties of the exact-edit primitive that nothing
+/// tested. The existing conflict fixture covers zero occurrences (stale)
+/// and two *disjoint* occurrences (ambiguous), which is the easy half of
+/// ambiguity.
+///
+/// **An empty `expected` is malformed, not a whole-file replace.** The
+/// design note says "Whole-file `expected` is allowed but never
+/// required", which reads two ways and is worth pinning: what is
+/// optional is the *size* of the anchor, not its presence. Supplying the
+/// file's entire text as `expected` is legal and replaces the file;
+/// omitting `expected`, or passing it empty, is a refusal.
+///
+/// That distinction is the difference between a deliberate whole-file
+/// edit and an accidental one. If empty `expected` meant "replace
+/// everything", then any caller that computed an anchor and came up empty
+/// — a stale read, a failed search, an uninitialised variable — would
+/// silently overwrite the whole file with the replacement. For a
+/// primitive whose entire purpose is *exact* editing, that is the worst
+/// available failure: it succeeds, and it destroys.
+///
+/// **Overlapping occurrences count.** The scan advances one byte past
+/// each hit, so `aa` occurs three times in `aaa` and the edit is
+/// ambiguous. Advancing by the needle length instead finds one occurrence
+/// at offset 0, accepts an ambiguous edit, and leaves a stray `a`
+/// behind — the kind of partial mutation an exact-edit primitive exists
+/// to prevent.
+#[test]
+fn an_empty_expected_is_malformed_and_overlapping_occurrences_conflict() {
+    let root = workspace("exactness");
+    let mut supervised = spawn(&root);
+    let path = root.join("f.txt").display().to_string();
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "one two one"}}"#),
+    )
+    .expect("write works");
+
+    // An empty anchor is malformed — not a whole-file replace, and not a
+    // conflict either. It never reaches the scan.
+    let code = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "", "replacement": "X"}}"#),
+    )
+    .expect_err("an empty expected is refused");
+    assert_eq!(
+        code, -32602,
+        "empty expected is malformed, not a conflict and not a write"
+    );
+    assert_eq!(
+        read_file(&root, "f.txt"),
+        b"one two one",
+        "and the file is untouched"
+    );
+
+    // The deliberate version of the same thing: the *whole file* as the
+    // anchor is allowed, and replaces everything.
+    let out = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "one two one", "replacement": "whole"}}"#),
+    )
+    .expect("a whole-file expected is a legal exact edit");
+    assert_eq!(out, b"replaced 1 occurrence", "exactly one match: {out:?}");
+    assert_eq!(
+        read_file(&root, "f.txt"),
+        b"whole",
+        "and the file is exactly the replacement"
+    );
+
+    // Overlapping occurrences are ambiguous. `aa` occurs three times in
+    // `aaa` when a match advances one byte, and two times when it
+    // advances two — either way more than one, so this must refuse.
+    let overlap = root.join("o.txt").display().to_string();
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{overlap}", "content": "aaa"}}"#),
+    )
+    .expect("write works");
+    let code = call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{overlap}", "expected": "aa", "replacement": "b"}}"#),
+    )
+    .expect_err("overlapping occurrences are ambiguous");
+    assert_eq!(code, -32012, "conflict, not a partial edit");
+    assert_eq!(
+        read_file(&root, "o.txt"),
+        b"aaa",
+        "and the file is untouched, with no stray byte left behind"
+    );
+}

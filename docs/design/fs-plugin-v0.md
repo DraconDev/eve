@@ -21,8 +21,24 @@ escapes are accepted per JSON).
 `fs/edit` is the exact-edit primitive: zero occurrences means the
 file changed underneath the caller (stale edit → conflict error, no
 write); more than one occurrence means ambiguous (no write — the
-caller must narrow `expected`). Whole-file `expected` is allowed but
-never required.
+caller must narrow `expected`).
+
+Whole-file `expected` is allowed but never required — and the wording is
+worth disambiguating, because it reads two ways
+(`an_empty_expected_is_malformed_and_overlapping_occurrences_conflict`).
+What is optional is the *size* of the anchor, not its presence: supplying
+the file's entire text as `expected` is a legal exact edit that replaces
+the file, while omitting `expected` or passing it empty is `malformed`
+and writes nothing. If empty meant "replace everything", a caller whose
+anchor came up empty — a stale read, a failed search, an uninitialised
+value — would silently overwrite the whole file and *succeed*, which for
+a primitive whose purpose is exact editing is the worst available
+outcome.
+
+Ambiguity counts **overlapping** occurrences too. The scan advances one
+byte past each hit, so `aa` occurs three times in `aaa` and the edit
+refuses; advancing by the needle length instead finds one match, accepts
+an ambiguous edit, and leaves a stray byte behind.
 
 ## Path scoping (not a sandbox)
 
