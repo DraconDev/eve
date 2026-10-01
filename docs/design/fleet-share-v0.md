@@ -15,16 +15,33 @@ provider, and an echo executor. The observer collects `SessionReport`s
 over an mpsc channel:
 
 - `Fleet::spawn(spec)` returns `(FleetHandle, FleetObserver)`.
-  The handle joins threads; the observer `poll()`s available reports
-  while running and `drain()`s at the end.
+  The handle joins threads; the observer's `poll()` drains every
+  report that has arrived and never blocks — there is no separate
+  `drain()`.
 - `SessionReport { session, turns_completed, calls_settled,
   calls_failed, calls_denied, outcome }` mirrors the loop's
   `RunReport` plus the session name — pixels never enter: fleet mode
   is headless by construction.
 - Bounds: `MAX_SESSIONS = 64` per fleet, per-session `max_turns` from
-  the spec, one provider script cloned per session. A session that
-  fails to open journals nothing and reports `OpenFailed` — one bad
-  session never wedges the observer.
+  the spec, one provider script cloned per session.
+  **A session that cannot start is reported, but through
+  `SessionReport.error` beside `opened: false` — not as an outcome
+  variant.** `outcome` carries only the loop's `RunOutcome`
+  (`Completed`, `Cancelled`, `TurnLimit`, `QuotaExhausted`), so an
+  open failure leaves it `None`. This doc previously named an
+  `OpenFailed` outcome that does not exist.
+  **The isolation guarantee is all-or-nothing, not per-session:**
+  `spawn` creates every `s-{i}` root up front and returns `Err` if any
+  root cannot be created, so a bad root means no fleet at all — the
+  per-session error path exists in `run_one` but is not reachable
+  through `spawn`. Pinned by
+  `spawn_refuses_a_blocked_root_rather_than_reporting_per_session`,
+  which also pins that the four-session happy path leaves every
+  session `opened` with no error. That test can only observe the
+  reachable half: because `spawn` refuses a bad root before any
+  thread starts, no test through the public API can reach the
+  per-session `opened: false` branch, so its shape rests on the
+  source rather than on a fixture.
 
 ## Signed catalogs (`eve-share`)
 
