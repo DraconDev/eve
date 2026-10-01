@@ -66,7 +66,16 @@ or unreadable paths (`missing_mention_refuses_loudly`), directories
 and NUL-bearing (binary) files
 (`directory_and_binary_mentions_refused`).
 No tilde expansion in v0 (`a_mention_never_expands_a_tilde`); relative
-paths resolve against the process working directory.
+paths resolve against the **process working directory**, not the session
+root (`a_relative_mention_resolves_against_the_working_directory`).
+
+The second is four words in the note and was unpinned, and it decides what
+enters the provider-bound text: a mention of `notes.txt` opens the file
+the user sees in their shell, not a same-named file sitting in the
+session's own directory. Session state lives in a per-session scratch
+directory, so the two bases are separable without staging a decoy or
+changing any global state — the fixture names a bare `Cargo.toml`, which
+exists in the working directory and in no session root.
 
 The tilde rule is a security property, not a parsing convenience. `~` is
 where credentials live — `~/.ssh/id_rsa`, `~/.aws/credentials`,

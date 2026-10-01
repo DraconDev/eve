@@ -6031,6 +6031,77 @@ mod tests {
         }
     }
 
+    /// A relative mention resolves against the process working
+    /// directory, not the session root.
+    ///
+    /// The design note says so in four words — "relative paths resolve
+    /// against the process working directory" — and nothing pinned which
+    /// of the two it meant. The two are not interchangeable, and the
+    /// difference decides what enters the provider-bound text: a mention
+    /// of `notes.txt` should open the file the user sees in their shell,
+    /// not a same-named file sitting in the session's own directory.
+    ///
+    /// Session state lives in a scratch directory per session, so the
+    /// two bases are separable without touching either. The working
+    /// directory is the package root, which holds a `Cargo.toml`; the
+    /// scratch session root holds nothing of the sort. Naming
+    /// `Cargo.toml` bare therefore resolves under one rule and refuses
+    /// under the other, and no fixture has to arrange a decoy.
+    ///
+    /// This deliberately does not change the process working directory.
+    /// That is global state shared with every other test running in this
+    /// binary, and the last two turns in this file have already been
+    /// about the cost of reaching for global state to prove something
+    /// that a local fixture can prove instead.
+    ///
+    /// The precondition is asserted rather than assumed: if the test ever
+    /// runs from somewhere else, the failure says exactly which
+    /// assumption broke instead of reporting a missing file.
+    #[test]
+    fn a_relative_mention_resolves_against_the_working_directory() {
+        let cwd = std::env::current_dir().expect("working directory");
+        assert_eq!(
+            cwd,
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            "this fixture relies on tests running from the package root"
+        );
+
+        let dir = scratch();
+        // The session root is deliberately empty of anything named
+        // Cargo.toml, so a resolution against it would fail.
+        assert!(
+            !dir.join("Cargo.toml").exists(),
+            "the scratch session root must not hold the name we mention"
+        );
+
+        let mut session = session(&dir, None);
+        type_line(&mut session, "read @Cargo.toml");
+
+        let banner = banner_text(&session);
+        assert!(
+            !banner.contains("cannot read file"),
+            "a bare relative name must resolve against the working \
+             directory: {banner}"
+        );
+        assert!(
+            !assistant_lines(&session)
+                .iter()
+                .any(|text| text.contains("cannot read file")),
+            "and it was inlined rather than refused: {:?}",
+            assistant_lines(&session)
+        );
+        // It really is the package manifest, not merely some file called
+        // Cargo.toml that happened to be found.
+        assert!(
+            assistant_lines(&session)
+                .iter()
+                .any(|text| text.contains("[package]") && text.contains("eve-cli")),
+            "the inlined content is the manifest from the working \
+             directory, not some other file of the same name: {:?}",
+            assistant_lines(&session)
+        );
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,
