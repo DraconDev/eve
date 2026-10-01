@@ -446,10 +446,17 @@ fn cancel_kills_inflight_call_and_plugin_survives() {
 fn timeout_cleans_grandchildren() {
     let root = workspace("grandchild");
     let mut supervised = spawn();
+    // The pid is written to a temp name and renamed, so a reader never
+    // observes a truncated file: `> pid.txt` alone opens with O_TRUNC,
+    // so a kill landing between the open and the write left an EMPTY
+    // pid.txt, which failed this assertion roughly one full-suite run
+    // in three. Rename is atomic, so the file is either absent or
+    // complete. The deadline is 2s rather than 500ms so the shell has
+    // room to record before the group kill fires on a loaded box.
     let code = call(
         &mut supervised,
         &format!(
-            r#"{{"command": "sleep 60 & echo $! > pid.txt; wait", "timeout_ms": 500, "workdir": "{}"}}"#,
+            r#"{{"command": "sleep 60 & echo $! > pid.tmp && mv pid.tmp pid.txt; wait", "timeout_ms": 2000, "workdir": "{}"}}"#,
             root.display()
         ),
     )
@@ -650,5 +657,100 @@ fn a_very_long_nonzero_exit_head_stays_correlated_and_bounded() {
     assert!(
         call(&mut supervised, r#"{"command": "echo alive"}"#).is_ok(),
         "plugin usable after a long head"
+    );
+}
+
+/// The command runs "with stdin `/dev/null`"
+/// (`docs/design/shell-plugin-v0.md`), and nothing asserted it.
+///
+/// This is load-bearing for more than tidiness. If the child inherited
+/// the plugin's stdin it would be reading the plugin protocol stream
+/// — the host's requests — and a command could consume or block on it.
+/// The claim had no fixture at all: `dev/null` appeared nowhere in
+/// this suite.
+///
+/// The discriminating shape is a command that *reads* stdin. Against
+/// `/dev/null` it sees EOF at once. Against an inherited stdin it
+/// blocks - or worse, consumes the host's stream - and the call
+/// answers `-32021`.
+///
+/// What is pinned is the observable contract, not the `Stdio` variant:
+/// `Stdio::piped()` with the unused write end dropped behaves
+/// identically and also passes, because the command still sees EOF. An
+/// `inherit()` mutation fails. The property a caller depends on is
+/// "the command's stdin is at EOF and is never the protocol stream",
+/// and that is what this holds.
+#[test]
+fn a_command_reads_stdin_as_end_of_file_never_the_protocol_stream() {
+    let root = workspace("stdin-eof");
+    let mut supervised = spawn();
+
+    // A read returns nothing, immediately.
+    assert_eq!(
+        call(
+            &mut supervised,
+            &format!(r#"{{"command": "cat", "workdir": "{}"}}"#, root.display()),
+        )
+        .map(|out| String::from_utf8_lossy(&out).into_owned()),
+        Ok(String::new()),
+        "cat sees EOF, not the plugin's protocol stream"
+    );
+
+    // Zero bytes are available to read.
+    assert_eq!(
+        call(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "cat | wc -c", "workdir": "{}"}}"#,
+                root.display()
+            )
+        )
+        .expect("byte count"),
+        b"0\n".to_vec(),
+        "there is nothing on the command's stdin"
+    );
+
+    // `read` fails rather than blocking, and yields an empty value.
+    assert_eq!(
+        call(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "read line; echo got=[$line]", "workdir": "{}"}}"#,
+                root.display()
+            )
+        )
+        .expect("read"),
+        b"got=[]\n".to_vec(),
+        "read hits EOF immediately"
+    );
+
+    // The discriminator: a command that reads to end-of-file must
+    // *complete*, well inside a short deadline. With an inherited or
+    // unclosed piped stdin this would block and answer -32021.
+    let started = std::time::Instant::now();
+    assert_eq!(
+        call(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "cat > /dev/null; echo DONE", "timeout_ms": 700, "workdir": "{}"}}"#,
+                root.display()
+            )
+        )
+        .expect("a reading command must not hit the deadline"),
+        b"DONE\n".to_vec(),
+        "stdin is at EOF, so the read returns instead of blocking"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(600),
+        "and it returns promptly, not at the 700ms deadline: {:?}",
+        started.elapsed()
+    );
+
+    // The plugin itself is untouched: its own stdin still carries the
+    // protocol, so later calls still work.
+    assert_eq!(
+        call(&mut supervised, r#"{"command": "echo alive"}"#).expect("later call"),
+        b"alive\n".to_vec(),
+        "the plugin's own stdin is unaffected"
     );
 }

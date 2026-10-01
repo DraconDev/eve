@@ -12,6 +12,15 @@ protocol conformance suite alongside the other first-party plugins
 
 `bash/run {command, timeout_ms?, workdir?} -> stdout bytes`
 
+The command's **stdin is at EOF**, never the plugin's protocol stream:
+pinned by `a_command_reads_stdin_as_end_of_file_never_the_protocol_stream`,
+which runs `cat`, `cat | wc -c`, and `read`, then a
+`cat > /dev/null; echo DONE` that must *complete* inside a 700 ms
+deadline rather than block to `-32021`. What the fixture holds is that
+observable contract, not the `Stdio` variant — a piped stdin whose
+unused write end is dropped looks identical from the command's side —
+but `Stdio::inherit()`, which would expose the host's stream, fails it.
+
 - `command`: non-empty string, `<= 32768` bytes. Executed as
   `/bin/sh -c <command>` with stdin `/dev/null`, environment
   inherited (documented, not scrubbed). The cap and the empty-command
