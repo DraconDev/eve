@@ -25,10 +25,25 @@ loudly if the guess is wrong.
 ## Request shaping notes
 
 - Anthropic: `system` role messages fold into the top-level
-  `system` string; `user`/`assistant` roles pass through
-  (`tool` maps to `user`); at least one non-system message is
-  required. `max_tokens` is the documented v0 constant
-  `ANTHROPIC_DEFAULT_MAX_TOKENS = 4096`.
+  `system` string; `user`/`assistant` roles pass through; at
+  least one non-system message is required. `max_tokens` is the
+  documented v0 constant `ANTHROPIC_DEFAULT_MAX_TOKENS = 4096`.
+  **Tool messages are not mapped to `user`.** An earlier draft
+  of this line said they were, and that was wrong:
+  `reject_tool_history` runs before the message loop and refuses
+  any message carrying a `Tool` role, a `tool_call_id`, or an
+  echoed call, so the `Tool` arm inside that loop is unreachable
+  and a tool result never becomes a user turn. Gemini shares the
+  guard and the same unreachable arm. Neither shape was asked by
+  any fixture before — `openai_misplaced_tool_history_errors_loudly`
+  only ever asks the OpenAI shape — so a guard that stopped
+  rejecting would have put tool output into the model as if the
+  user had typed it, silently
+  (`anthropic_tool_history_is_refused_not_mapped_to_user`). The
+  same fixture pins that a system-only request is refused: a
+  request with zero messages is the degenerate case and cannot
+  tell "at least one non-system message" apart from "at least
+  one message".
 - Gemini: roles map `user`→`user`, `assistant`→`model`;
   `system` messages become `system_instruction`. The model id is
   path-embedded and validated to `[A-Za-z0-9._-]` (≤128 chars)

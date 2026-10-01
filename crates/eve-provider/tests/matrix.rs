@@ -419,6 +419,91 @@ fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
     );
 }
 
+/// `docs/design/provider-matrix-v0.md` said that for Anthropic
+/// "`tool` maps to `user`". It does not. `reject_tool_history` runs
+/// before the message loop and refuses any message carrying a `Tool`
+/// role, a correlation id, or an echoed call, so the `Tool` arm inside
+/// that loop is unreachable and a tool result is never mapped to
+/// anything. A caller reading the old sentence would expect a tool
+/// result to ride along as a user turn; the code refuses it loudly
+/// instead.
+///
+/// `openai_misplaced_tool_history_errors_loudly` only ever asks the
+/// OpenAI shape, so nothing pinned this for Anthropic or Gemini. A
+/// `reject_tool_history` that quietly stopped rejecting would render a
+/// tool result as a user message - putting tool output into the model
+/// as if the user had typed it - and every fixture would still pass.
+///
+/// The same paragraph's "at least one non-system message is required"
+/// was only exercised with zero messages, which is the degenerate case:
+/// a system-only request is what actually distinguishes it.
+#[test]
+fn anthropic_tool_history_is_refused_not_mapped_to_user() {
+    let msg = |role: ChatRole, content: &str, tool_call_id: Option<&str>| ChatMessage {
+        role,
+        content: content.to_string(),
+        tool_call_id: tool_call_id.map(str::to_string),
+        tool_calls: Vec::new(),
+    };
+    let req = |messages: Vec<ChatMessage>| ChatRequest {
+        model: "m".to_string(),
+        messages,
+        tools: Vec::new(),
+    };
+    let why = |result: Result<String, ProviderError>| match result {
+        Ok(body) => panic!("expected a refusal, got a body: {body}"),
+        Err(ProviderError::Protocol(why)) => why,
+        Err(other) => panic!("expected a Protocol refusal, got {other:?}"),
+    };
+
+    let anthropic = shape_for_provider("anthropic");
+    let tool_result = req(vec![msg(ChatRole::Tool, "42", Some("call_1"))]);
+    let reason = why(anthropic.chat_body("m", &tool_result));
+    assert!(
+        reason.contains("tool history") && reason.contains("out of scope"),
+        "a tool result is refused as tool history, not mapped: {reason:?}"
+    );
+
+    // The refusal holds even when the tool turn would by itself have
+    // satisfied the non-system requirement, so a tool result can never
+    // quietly stand in for a user turn.
+    let mixed = req(vec![
+        msg(ChatRole::System, "be brief", None),
+        msg(ChatRole::Tool, "42", Some("call_1")),
+    ]);
+    assert!(
+        why(anthropic.chat_body("m", &mixed)).contains("tool history"),
+        "the tool guard runs before the non-system check"
+    );
+
+    // A bare `Tool` role is refused with no correlation id too, so the
+    // guard is not merely riding on `tool_call_id`.
+    let uncorrelated = req(vec![msg(ChatRole::Tool, "42", None)]);
+    assert!(why(anthropic.chat_body("m", &uncorrelated)).contains("tool history"));
+
+    // Gemini shares the guard and the same unreachable arm, and names
+    // itself in the refusal.
+    let reason = why(shape_for_provider("gemini").chat_body("m", &tool_result));
+    assert!(reason.contains("gemini tool history"), "got {reason:?}");
+
+    // A plain user turn still maps to "user", so what is refused above
+    // is tool history and not conversation.
+    let body = anthropic
+        .chat_body("m", &req(vec![msg(ChatRole::User, "hi", None)]))
+        .expect("a plain user turn is renderable");
+    assert!(body.contains("\"role\":\"user\""), "got {body}");
+
+    // "At least one non-system message": a request carrying only
+    // system messages is refused, which is the case zero messages
+    // cannot distinguish.
+    let system_only = req(vec![msg(ChatRole::System, "be brief", None)]);
+    let reason = why(anthropic.chat_body("m", &system_only));
+    assert!(
+        reason.contains("at least one"),
+        "a system-only request has no user/assistant turn: {reason:?}"
+    );
+}
+
 #[test]
 fn gemini_shape_chat_and_models() {
     let sse = concat!(
