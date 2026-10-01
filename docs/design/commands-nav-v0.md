@@ -63,7 +63,21 @@ Look at {args} and report issues in priority order.
 
 `CommandIndex::discover(dirs)` takes explicit operator-named
 directories only — no ambient search, no `$PATH`, no recursion into
-nested dirs (one level: `<dir>/*.md`). Per file: oversize, bad name,
+nested dirs (one level: `<dir>/*.md`).
+
+The one-level rule rests on two filters — the `.md` extension *and*
+`is_file()` — and neither was tested, because every existing fixture
+puts plain files directly in a scanned directory. Both are measured now
+(`discovery_is_one_level_of_markdown_files_and_skips_the_rest_silently`),
+as is the part an operator actually feels: a misplaced asset is skipped
+**silently**. A directory called `dirnamed.md`, a command nested one
+level down, and a stray `notes.txt` are all absent from the index *and*
+absent from `malformed`, so a command that fails to appear in the
+palette leaves no diagnostic behind. That silence is deliberate — the
+tempting alternative, reporting every skipped entry, would let an
+unrelated build directory beside the commands refuse the whole scan —
+and a malformed `.md` file is still reported, so "silent" applies to
+what is not an asset rather than to everything. Per file: oversize, bad name,
 stem/name mismatch, missing separator, empty body → typed
 `AssetError` naming the file and the reason.
 

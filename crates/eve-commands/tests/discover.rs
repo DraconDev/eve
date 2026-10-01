@@ -334,3 +334,83 @@ fn dedupe_compares_bodies_so_a_differing_description_is_shadowed_silently() {
         "with no merge and no precedence beyond first-dir-wins"
     );
 }
+
+/// "No recursion into nested dirs (one level: `<dir>/*.md`)" is
+/// enforced by two filters in `discover` — the `.md` extension *and*
+/// `is_file()` — and nothing tested either. Every existing fixture puts
+/// plain files directly in a scanned directory, so both filters could
+/// be dropped without a failure.
+///
+/// What the filters buy is worth stating because it is the part an
+/// operator feels. A misplaced asset is skipped **silently**: it is not
+/// discovered, and it is not reported as malformed either. A directory
+/// called `dirnamed.md` and a command nested one level down both vanish
+/// with `malformed` still empty, so a command that "does not appear in
+/// the palette" has left no diagnostic behind to explain why.
+///
+/// That silence is the assertion worth pinning. The tempting "fix" is
+/// to report every skipped entry, which would turn a stray `notes.txt`
+/// or a build directory into a scan failure — a directory of unrelated
+/// files beside the commands would refuse the whole loadout. The
+/// document's rule is that only `.md` regular files one level down are
+/// assets, and everything else is simply not an asset.
+#[test]
+fn discovery_is_one_level_of_markdown_files_and_skips_the_rest_silently() {
+    let root = root("nested");
+    let dir = root.join("cmds");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A real command at the top level.
+    write(&dir, "top.md", "# top\n---\ntop body\n");
+    // A command nested one level down: not an asset.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    write(&dir.join("sub"), "inner.md", "# inner\n---\ninner body\n");
+    // A directory wearing the extension: not an asset either, and the
+    // `is_file` half of the filter is what keeps it out.
+    std::fs::create_dir_all(dir.join("dirnamed.md")).unwrap();
+    write(&dir.join("dirnamed.md"), "x.md", "# x\n---\nx body\n");
+    // A non-markdown file, which is the ordinary case.
+    std::fs::write(dir.join("notes.txt"), b"# notes\n---\nnotes\n").unwrap();
+    // A dotfile that is not markdown.
+    std::fs::write(dir.join(".hidden"), b"junk").unwrap();
+
+    let report = CommandIndex::discover(&[&dir]).expect("dirs read");
+
+    // Only the one real command is an asset.
+    assert_eq!(
+        report.index.names(),
+        vec!["top"],
+        "discovery is one level of markdown files: {:?}",
+        report.index.names()
+    );
+
+    // And the skipped entries are silent — not discovered, and not
+    // reported as defects. A stray file or a nested command leaves no
+    // trace in the report, which is what keeps an unrelated directory
+    // beside the commands from refusing the scan.
+    assert!(
+        report.malformed.is_empty(),
+        "skipped entries are not defects: {:?}",
+        report.malformed
+    );
+    assert!(
+        report.identical_shadows.is_empty() && report.collisions.is_empty(),
+        "and a skipped entry takes no part in collision accounting"
+    );
+
+    // The distinction that keeps this from being vacuous: a real
+    // markdown file that is *malformed* is still reported, so "silent"
+    // applies to what is not an asset rather than to everything.
+    write(&dir, "broken.md", "# broken\nno separator here\n");
+    let report = CommandIndex::discover(&[&dir]).expect("dirs read");
+    assert_eq!(
+        report.index.names(),
+        vec!["top"],
+        "a malformed asset is still not indexed"
+    );
+    assert_eq!(
+        report.malformed.len(),
+        1,
+        "and it is reported rather than skipped: {:?}",
+        report.malformed
+    );
+}
