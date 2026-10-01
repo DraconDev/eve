@@ -542,4 +542,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(source.parent().unwrap().parent().unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A `run:` target must be a real regular file, checked twice:
+    /// once at parse time (malformed skill) and once at run time
+    /// (the directory may have changed since discovery). A symlink
+    /// or a directory is an error in both places, never a silently
+    /// executed script.
+    #[cfg(unix)]
+    #[test]
+    fn run_ref_symlink_targets_are_refused_at_parse_and_run() {
+        use std::os::unix::fs::symlink;
+
+        // Parse time: the declared script is a symlink to a real
+        // executable elsewhere. That executable would run fine, which
+        // is exactly why the refusal has to be explicit.
+        let linked = skill_dir("run-symlink", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&linked, "real.sh", "#!/bin/sh\ncat\n");
+        symlink(linked.join("real.sh"), linked.join("echo.sh")).expect("symlink");
+        let error = parse_skill_dir(&linked).expect_err("symlinked run target");
+        assert!(matches!(error, SkillError::Symlink { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(linked.parent().unwrap().parent().unwrap());
+
+        // Parse time: a directory named as the script exists, so the
+        // spawn would fail late; it is malformed at parse instead.
+        let as_dir = skill_dir("run-dir-target", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        std::fs::create_dir(as_dir.join("echo.sh")).expect("dir target");
+        let error = parse_skill_dir(&as_dir).expect_err("directory run target");
+        match error {
+            SkillError::InvalidTool { reason, .. } => {
+                assert!(reason.contains("is not a file"), "{reason}");
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        let _ = std::fs::remove_dir_all(as_dir.parent().unwrap().parent().unwrap());
+
+        // Run time: the target parsed as a real executable, then was
+        // swapped for a symlink to a *different* script. The re-check
+        // turns the swap into an error instead of running the other
+        // program's bytes.
+        let swapped = skill_dir(
+            "run-swap",
+            ECHO_MD,
+            &[
+                ("tools/echo.md", ECHO_TOOL),
+                ("echo.sh", "#!/bin/sh\ncat\n"),
+            ],
+        );
+        // Executable on purpose: without the run-time symlink re-check
+        // this script really would run and print `pwned`.
+        executable(&swapped, "other.sh", "#!/bin/sh\necho pwned\n");
+        let skill = parse_skill_dir(&swapped).expect("parses");
+        let echo = swapped.join("echo.sh");
+        std::fs::rename(&echo, swapped.join("displaced.sh")).expect("move aside");
+        symlink(swapped.join("other.sh"), &echo).expect("swap in a symlink");
+        let error =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10)).expect_err("swapped");
+        assert!(matches!(error, SkillError::Symlink { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(swapped.parent().unwrap().parent().unwrap());
+    }
 }

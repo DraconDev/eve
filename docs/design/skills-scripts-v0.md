@@ -25,10 +25,14 @@ run: summarize.sh
 `run` is a relative normal path (`summarize.sh`,
 `scripts/summarize.sh`): never absolute, never containing `..` or
 backslashes, at most 128 bytes. It resolves under the skill
-directory. Symlinks are refused; the target must be a regular file
-at parse time (missing or swapped targets are malformed skills or
-runtime errors, never silent mis-execution). Parse-time checks are
-portable; the executable bit is required at run time on Unix.
+directory. Symlinks are refused; the target must be a regular
+file at parse time (missing or swapped targets are malformed skills
+or runtime errors, never silent mis-execution); both checks are
+pinned by `run_ref_symlink_targets_are_refused_at_parse_and_run`,
+which refuses a symlinked target at parse, a directory named as
+the script, and a real executable swapped for a symlink after
+discovery. Parse-time checks are portable; the executable bit is
+required at run time on Unix.
 
 ## Execution contract
 
