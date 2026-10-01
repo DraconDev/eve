@@ -123,7 +123,12 @@ from an empty set.
   decision, detail }` with dense `seq` from 1. The log is the audit
   trail: the owner drains it into the session journal (EVE-19 loop);
   the gate itself persists nothing
-  (`audit_log_covers_every_path_with_provenance`).
+  (`audit_log_covers_every_path_with_provenance`). `plugin` is populated
+  unevenly, and the exceptions are the point: a call for a tool the
+  catalog does not know carries **no** plugin, because none contributed
+  it, and saying so is the honest answer where naming a bystander would
+  put a wrong owner in a durable log
+  (`audit_records_attribute_the_owning_plugin_and_never_a_bystander`).
 - `Approver::decide` receives tool, owning plugin, and the
   schema-validated args bytes. It answers approve/refuse/fail; it
   cannot grant beyond one tool, and `Deny`-ruled tools never reach it.

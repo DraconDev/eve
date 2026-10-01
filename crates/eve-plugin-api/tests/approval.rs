@@ -968,3 +968,79 @@ fn a_refused_call_leaves_no_memory_and_the_next_call_asks_again() {
         "an approval is remembered, so its absence above means something"
     );
 }
+
+/// An audit record names the owning plugin when it is known, and says so
+/// honestly when it is not.
+///
+/// The design note gives the record shape as `ApprovalRecord { seq,
+/// tool, plugin, decision, detail }`, and the existing provenance test —
+/// despite its name — checks `seq`, `tool`, `decision` and `detail`, and
+/// never `plugin`.
+///
+/// The field is not uniformly populated, and the exceptions are the
+/// point. A call for a tool the catalog does not know has no owning
+/// plugin, so the record carries none: that is precisely the case where
+/// "who ran this?" is unanswerable, and the audit trail should say so
+/// rather than name a bystander. Asserting a plugin is *always* present
+/// would be wrong; asserting it is *never* present would be wrong too.
+/// Both directions of that are worth pinning, because the plausible
+/// defect is filling the field in to make the shape uniform.
+///
+/// That defect is an integrity problem, not a cosmetic one. The audit is
+/// drained into the session journal, so a record attributing a decision
+/// to a plugin that does not own the tool would put a wrong owner in a
+/// durable log — and an owner is exactly what a reader consults the log
+/// for.
+#[test]
+fn audit_records_attribute_the_owning_plugin_and_never_a_bystander() {
+    // A known tool: the record names the plugin that contributed it.
+    let mut gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Allow));
+    gate.check("tool/read", br#"{"path": "a"}"#)
+        .expect("allowed");
+    let allowed = gate.log().last().expect("a record").clone();
+    let owner = catalog_tool_plugin(&catalog(), "tool/read");
+    assert_eq!(
+        allowed.plugin.as_ref(),
+        Some(&owner),
+        "a known tool's record names its owning plugin"
+    );
+
+    // An unknown tool: no catalog entry, so no owner. The absence is the
+    // honest answer.
+    let mut gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Allow));
+    gate.check("tool/nope", b"{}").expect_err("unknown tool");
+    let unknown = gate.log().last().expect("a record").clone();
+    assert_eq!(
+        unknown.tool, "tool/nope",
+        "the record still names the tool that was asked for"
+    );
+    assert!(
+        unknown.plugin.is_none(),
+        "and attributes it to nobody, because no plugin contributed it: {:?}",
+        unknown
+    );
+
+    // A schema rejection is different again: the tool *is* known and has
+    // an owner, so the refusal must still carry it. Attributing a
+    // rejection to nobody would hide which plugin's contract was
+    // violated.
+    let mut gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Allow));
+    gate.check("tool/read", br#"{}"#)
+        .expect_err("missing required field");
+    let rejected = gate.log().last().expect("a record").clone();
+    assert_eq!(
+        rejected.decision,
+        ApprovalDecision::SchemaRejected,
+        "a schema rejection is recorded as one"
+    );
+    assert_eq!(
+        rejected.plugin.as_ref(),
+        Some(&owner),
+        "and still names the plugin whose contract was violated: {rejected:?}"
+    );
+}
+
+/// The plugin that contributed a tool to a catalog.
+fn catalog_tool_plugin(catalog: &ToolCatalog, tool: &str) -> PluginId {
+    catalog.get(tool).expect("a catalogued tool").plugin.clone()
+}
