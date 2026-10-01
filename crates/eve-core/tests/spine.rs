@@ -599,3 +599,91 @@ fn foreign_tokens_and_sessions_are_rejected() {
     let (bulk, _) = spine_a.drain(&token_a).expect("a drains own");
     assert_eq!(bulk, vec![SpineEvent::Event(env("a", 1, 8))]);
 }
+
+/// Every dropped sequence falls inside some announced gap range.
+///
+/// The type's own doc says it: "Ranges never under-cover: every dropped
+/// sequence is inside some marker." The design note says the same, and
+/// neither has a test — nothing in this file asserted containment at
+/// all.
+///
+/// The asymmetry is the whole point. A range is allowed to be *wider*
+/// than the loss: over-coverage makes a consumer re-read sequences it
+/// already has, which it deduplicates on resync and which costs
+/// nothing. Under-coverage is the opposite — a sequence that was dropped
+/// and never announced. The consumer resyncs from the published range,
+/// finds nothing missing, and concludes the history is complete. The
+/// event is gone and nothing anywhere says so.
+///
+/// That failure is invisible by construction: a lagging subscriber's view
+/// looks self-consistent, the gap markers are well-formed, and the
+/// consumer is following the protocol exactly. The only way to catch it
+/// is to compare what was published against what was announced, which is
+/// what this does — by construction rather than by example, over a mix
+/// of message-count pressure, byte pressure, and oversized events, since
+/// each drops through a different path.
+#[test]
+fn every_dropped_sequence_is_inside_an_announced_gap() {
+    use eve_core::spine::SpineEvent;
+
+    // Three regimes, because the three drop paths fail differently: the
+    // ring filling by message count, the byte budget filling under small
+    // messages, and single events too big to ever fit.
+    for (label, max_messages, payload_len, publishes) in [
+        ("message pressure", 3usize, 4usize, 12usize),
+        ("byte pressure", 64, 40, 12),
+        ("oversized events", 64, 4096, 8),
+    ] {
+        let mut spine = Spine::new(session(label), tight_limits(max_messages, 128));
+        let subscriber = spine.subscribe(sub(max_messages, 4096)).expect("subscribe");
+        let published: Vec<u64> = (1..=publishes as u64).collect();
+        for sequence in &published {
+            let _ = spine.publish(&env(label, *sequence, payload_len));
+        }
+
+        let (events, _) = spine.drain(&subscriber).expect("drain");
+
+        let mut delivered: Vec<u64> = Vec::new();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for event in &events {
+            match event {
+                SpineEvent::Event(envelope) => delivered.push(envelope.sequence.get()),
+                SpineEvent::Lagged {
+                    first_dropped,
+                    last_dropped,
+                    ..
+                } => ranges.push((*first_dropped, *last_dropped)),
+                SpineEvent::Closed => {}
+            }
+        }
+
+        // What the subscriber never saw. This is the set that must not
+        // contain a silent loss.
+        let missing: Vec<u64> = published
+            .iter()
+            .copied()
+            .filter(|sequence| !delivered.contains(sequence))
+            .collect();
+
+        for sequence in &missing {
+            assert!(
+                ranges
+                    .iter()
+                    .any(|(first, last)| sequence >= first && sequence <= last),
+                "{label}: sequence {sequence} was dropped and no gap marker \
+                 covers it — the subscriber would resync from the announced \
+                 ranges and never learn it is missing. delivered={delivered:?} \
+                 ranges={ranges:?}"
+            );
+        }
+
+        // And the ranges are ordered and non-overlapping, which is what
+        // lets a consumer walk them as a resync plan rather than a set.
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].0,
+                "{label}: gap ranges stay ordered and disjoint: {ranges:?}"
+            );
+        }
+    }
+}

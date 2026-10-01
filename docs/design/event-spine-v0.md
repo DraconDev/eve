@@ -27,6 +27,21 @@ state. Durable-state reconstruction reads the journal, not the live bus.
    channel is never delivered nor copied; it is announced as dropped
    (`byte_cap_bounds_ring_and_oversize_events_are_marked_dropped`,
    `mixed_fitting_and_oversized_events_keep_exact_ordered_markers`).
+
+   The asymmetry is load-bearing and is asserted as containment, not as
+   an example: every sequence that was published but not delivered falls
+   inside some announced range, checked across message-count pressure,
+   byte pressure, and oversized events, since each drops through a
+   different path (`every_dropped_sequence_is_inside_an_announced_gap`).
+   Over-coverage is harmless — a consumer re-reads sequences it already
+   has and deduplicates them on resync. **Under-coverage is not**: a
+   dropped sequence that no marker announces is simply gone, the
+   consumer resyncs from the announced ranges and concludes the history
+   is complete. That failure is invisible by construction, since a
+   lagging subscriber's view is self-consistent and its markers are
+   well-formed — the protocol is being followed exactly and still
+   losing an event. Ranges are also asserted ordered and disjoint, so a
+   consumer can walk them as a resync plan.
    Rejection shares the same combined event-plus-marker record cap: if
    the ring is full of events, evict the oldest to create a marker slot;
    otherwise expand an existing marker conservatively
