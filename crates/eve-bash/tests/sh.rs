@@ -3,7 +3,7 @@
 //! user data. Every wait is a supervisor-side deadline; the only
 //! local loop is a `yield_now` reap watch with a hard bound.
 
-use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_OUTPUT_BYTES, METHODS};
+use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, METHODS};
 use eve_core::ids::PluginId;
 use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
 use std::path::PathBuf;
@@ -508,6 +508,68 @@ fn malformed_and_bounds_map_to_taxonomy() {
         .expect_err("unknown method fails")
         .code;
     assert_eq!(code, -32601);
+}
+
+/// The error table in `docs/design/shell-plugin-v0.md` reads `-32013 |
+/// too-large (command over \`MAX_COMMAND_BYTES\`)` — *over*, not *at or
+/// over**.
+///
+/// `malformed_and_bounds_map_to_taxonomy` only ever offers a command of
+/// `32 * 1024 + 1`, typed as a literal rather than the constant, so the
+/// accepted side of the bound is untested. Changing the guard to `>=`
+/// would still pass that fixture while refusing a command of exactly
+/// the cap — a real command, refused with a "too large" message that
+/// does not describe anything the caller did wrong.
+///
+/// The contrast is what makes the acceptance mean something: one byte
+/// more is still refused, so the at-cap case is not passing because the
+/// check vanished.
+#[test]
+fn a_command_of_exactly_the_cap_runs_and_one_byte_over_is_too_large() {
+    let mut supervised = spawn();
+
+    // The parameter table states the cap numerically — "`command`:
+    // non-empty string, `<= 32768` bytes" — so the constant is a
+    // documented value, not just "some limit". The boundary checks
+    // below are written against the constant and so follow it wherever
+    // it moves; without this, halving it would refuse commands the
+    // guide says are legal and every fixture here would still pass.
+    assert_eq!(
+        MAX_COMMAND_BYTES, 32768,
+        "docs/design/shell-plugin-v0.md states `<= 32768` bytes"
+    );
+
+    // `exit 0` plus a comment padded to exactly the cap: a real
+    // command that exits cleanly, so acceptance means it ran rather
+    // than merely escaping the size check.
+    let prefix = "exit 0 #";
+    let at_cap = format!("{prefix}{}", "x".repeat(MAX_COMMAND_BYTES - prefix.len()));
+    assert_eq!(
+        at_cap.len(),
+        MAX_COMMAND_BYTES,
+        "the fixture is exactly at the cap"
+    );
+    call(&mut supervised, &format!(r#"{{"command": "{at_cap}"}}"#))
+        .expect("a command of exactly MAX_COMMAND_BYTES is not too large");
+
+    // One byte more is the documented refusal, with the documented code.
+    let over_cap = format!("{at_cap}x");
+    let code = call(&mut supervised, &format!(r#"{{"command": "{over_cap}"}}"#))
+        .expect_err("one byte over the cap is refused");
+    assert_eq!(code, -32013, "too-large for a command over the cap");
+
+    // The refusal names the bound, so it is actionable rather than a
+    // bare code: an operator who is being refused can see which limit
+    // they hit without reading the source.
+    let failure = call_failure(&mut supervised, &format!(r#"{{"command": "{over_cap}"}}"#))
+        .expect_err("one byte over the cap is refused");
+    let text = failure.message.as_str();
+    assert!(
+        text.contains(&MAX_COMMAND_BYTES.to_string()),
+        "the too-large message names the bound it hit: {text:?}"
+    );
+
+    supervised.shutdown_all();
 }
 
 #[test]

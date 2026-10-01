@@ -134,7 +134,18 @@ documented intent rather than as a checked fact.
 | -32020 | nonzero exit (`exit-status(N): <head>`)               |
 | -32021 | timeout (group killed, no output returned)           |
 
-`-32021` returns **nothing** the command printed before the kill, not a
+The `-32013` guard is `command.len() > MAX_COMMAND_BYTES`, so *over* is
+literal: a command of exactly 32768 bytes is legal and runs, and only
+32769 is refused. The old fixture only ever offered `32 * 1024 + 1`
+as a literal, so the accepted side was untested and a `<` turned into
+`<=` would have passed it while refusing a real command; the value was
+unpinned too, so halving the cap would have made this table wrong with
+every fixture still green
+(`a_command_of_exactly_the_cap_runs_and_one_byte_over_is_too_large`, which
+also checks the refusal names the bound). The refusal message carries
+the limit, so an operator who is turned away can see which one.
+
+-32021` returns **nothing** the command printed before the kill, not a
 prefix of it (`a_timed_out_call_returns_no_output_even_after_printing_some`).
 The existing timeout fixture runs `sleep 30`, which prints nothing, so
 it proves the deadline fires but cannot tell "output discarded" from
