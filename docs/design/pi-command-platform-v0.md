@@ -84,6 +84,18 @@ local HTTP transport.
 - The first whitespace-delimited token selects the command. The remaining
   tail is preserved for legacy leaf parsing, including argument values
   that happen to resemble another command.
+
+  That "including" clause is the whole rule and had no fixture: every
+  existing case passed ordinary arguments like `check openai`, which
+  resolve identically under either reading. The failure it rules out is
+  specific — a resolver that scanned the line for a command name would
+  turn `/policy /login` into a request to *run* `/login`, so a user
+  writing a path, a query, or any literal command name as an argument
+  would have it silently executed instead
+  (`the_first_token_selects_the_command_and_command_like_arguments_stay_arguments`).
+  The slash is part of the argument and is not stripped, an absolute
+  path survives whole, and the tail still splits on whitespace —
+  preserved, not treated as one blob.
 - The registry's trust and destructive markers are discoverability
   metadata. They never replace the executable `ApprovalPolicy` or
   `ToolExecutor` checks.

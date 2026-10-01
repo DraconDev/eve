@@ -133,3 +133,65 @@ fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
         })
     );
 }
+
+/// "The first whitespace-delimited token selects the command. The
+/// remaining tail is preserved for legacy leaf parsing, including
+/// argument values that happen to resemble another command" — the
+/// "including" clause is the whole point and had no fixture. Every
+/// existing case passes ordinary arguments like `check openai`, which
+/// would resolve identically under either reading.
+///
+/// The failure it rules out is specific: a resolver that looked for a
+/// command name anywhere in the line would treat `/policy /login` as a
+/// request to run `/login` with `/policy` as an argument. A user
+/// writing a literal command name as an argument — a path, a query, a
+/// quoted fragment — would silently have it executed instead.
+#[test]
+fn the_first_token_selects_the_command_and_command_like_arguments_stay_arguments() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+
+    // An argument that is itself a real, available command name. It
+    // stays an argument.
+    let invocation = registry
+        .resolve_session("/policy /login")
+        .expect("policy takes an argument");
+    assert_eq!(invocation.id, CommandId::Policy, "the first token wins");
+    assert_eq!(
+        invocation.args,
+        vec!["/login"],
+        "a command name in the tail stays a verbatim argument"
+    );
+
+    // Both forms of it, so the rule is not specific to one command.
+    let diff = registry
+        .resolve_session("/diff /policy")
+        .expect("diff takes an argument");
+    assert_eq!(diff.id, CommandId::Diff);
+    assert_eq!(diff.args, vec!["/policy"]);
+
+    // The slash is part of the argument, not stripped: the leaf parser
+    // is handed the tail verbatim, and a path beginning with a slash is
+    // exactly the kind of value that must survive untouched.
+    let session = registry
+        .resolve_session("/policy /tmp/session-root")
+        .expect("policy takes an argument");
+    assert_eq!(
+        session.args,
+        vec!["/tmp/session-root"],
+        "an absolute path argument is preserved whole"
+    );
+
+    // And ordinary arguments still split on whitespace, which is the
+    // other half of "the remaining tail is preserved" — preserved, not
+    // treated as one blob.
+    let many = registry
+        .resolve_session("/policy allow deny always")
+        .expect("policy takes arguments");
+    assert_eq!(many.args, vec!["allow", "deny", "always"]);
+
+    // A bare `/` still resolves to help, which is the degenerate case
+    // of "the first token selects the command" with no token at all.
+    let bare = registry.resolve_session("/").expect("bare slash is help");
+    assert_eq!(bare.id, CommandId::Help);
+    assert!(bare.args.is_empty(), "and takes no arguments");
+}
