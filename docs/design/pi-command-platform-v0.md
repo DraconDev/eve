@@ -229,6 +229,18 @@ canonical journal through `eve-frontend`; it never synthesizes a second
 event log. The local HTTP listener binds only to `127.0.0.1`, caps
 request bodies, and returns explicit JSON errors.
 
+The caps are measured per-source, not just asserted, because they fail in
+two different shapes and a fixture that expects only one misses the other
+(`an_oversized_request_line_is_refused_and_a_normal_request_still_answers`).
+An unbounded *read* — a peer still streaming a huge request line — is
+refused by resetting the connection rather than drained, because the
+server is single-threaded and one peer reading to EOF would occupy the
+only worker while every other local client waits. A header block past the
+32-line cap, or a body past 64 KiB by declared length, arrives complete
+and is answered with a status instead. The ordinary request still answers
+on the same listener, so the caps bound hostile input without breaking
+normal use.
+
 The bind address is asserted rather than assumed
 (`the_workbench_listener_binds_loopback_only`): it reads `local_addr` off
 the listener the workbench returned, so it observes the socket that will

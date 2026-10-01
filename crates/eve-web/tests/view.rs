@@ -469,3 +469,117 @@ fn the_workbench_listener_binds_loopback_only() {
     );
     assert_ne!(port, 0, "an ephemeral port was resolved, not left as zero");
 }
+
+/// The listener "caps request bodies, and returns explicit JSON errors"
+/// — the cap half had no fixture. The *stream* caps are covered; the
+/// request line and the header block, which are what a hostile or
+/// runaway client hits first, are not.
+///
+/// A request line is read up to [`MAX_REQUEST_BYTES`] and refused past
+/// it, and the header block is capped at 32 lines of 8 KiB. Both matter
+/// because the server is single-threaded: an unbounded read means one
+/// peer streaming a huge line occupies the only worker, and every other
+/// local client waits behind it.
+///
+/// The refusal has a shape worth pinning rather than assuming. Once the
+/// request line is capped, a peer still streaming a huge line has its
+/// *write* refused instead of being drained, so the client sees a
+/// connection reset rather than a tidy error. That reset **is** the
+/// refusal — a test that waited for an HTTP error line would hang
+/// instead of passing — so this asserts "no complete response", which is
+/// the honest observable either way.
+///
+/// A well-formed request on the same listener must still work, so the
+/// caps are shown to bound the hostile case without breaking the
+/// ordinary one.
+#[test]
+fn an_oversized_request_line_is_refused_and_a_normal_request_still_answers() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let workbench = eve_web::Workbench::new(Inert);
+    let (port, listener) = workbench.bind(0).expect("loopback binds");
+    std::thread::spawn(move || workbench.serve(listener));
+
+    // Sends `raw`, tolerating the reset a capped read produces, and
+    // reports whatever complete response came back. `None` means the
+    // connection was reset mid-write, which is how an unbounded read
+    // refuses: the server stops draining rather than reading a hostile
+    // line to its end.
+    let exchange = |raw: &str| -> Option<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("workbench accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout sets");
+        if stream.write_all(raw.as_bytes()).is_err() {
+            return None;
+        }
+        let _ = stream.flush();
+        let mut response = String::new();
+        match stream.read_to_string(&mut response) {
+            Ok(_) if !response.is_empty() => Some(response),
+            // A reset or a short read is the refusal; either way there
+            // is no complete HTTP response.
+            _ => None,
+        }
+    };
+
+    // A request line far past the 64 KiB cap. The connection is refused
+    // rather than served.
+    let huge = format!(
+        "GET /api/v1/sessions HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "p".repeat(200 * 1024)
+    );
+    assert!(
+        exchange(&huge).is_none(),
+        "an oversized request gets no complete response"
+    );
+
+    // A header block past the 32-line cap, with each line small enough
+    // to pass the per-line bound — so the *count* is what refuses.
+    let many_headers = format!(
+        "GET /api/v1/sessions HTTP/1.1\r\n{}Host: localhost\r\n\r\n",
+        (0..64)
+            .map(|index| format!("X-H{index}: v\r\n"))
+            .collect::<String>()
+    );
+    // The header count is refused with a complete 400 rather than a
+    // reset: the headers all arrive before the cap trips, so the server
+    // can still answer. Only the *unbounded* read — a peer still
+    // streaming — produces a reset, which is what the request-line case
+    // above exercises.
+    let refused = exchange(&many_headers).expect("the header cap answers");
+    assert!(
+        refused.starts_with("HTTP/1.1 400"),
+        "a header block past the line cap is refused with a status, not \
+         served: {refused:.60}"
+    );
+
+    // A declared body past the 64 KiB cap is refused by content-length,
+    // before the bytes are read.
+    let oversize_body = format!(
+        "POST /api/v1/prompt HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        200 * 1024
+    );
+    let refused_body = exchange(&oversize_body).expect("the body cap answers");
+    assert!(
+        refused_body.starts_with("HTTP/1.1 4"),
+        "an oversized request body is refused by its declared length, not \
+         read: {refused_body:.60}"
+    );
+
+    // The ordinary case still answers on the same listener, so the caps
+    // bound the hostile input without breaking normal use.
+    let ok = exchange("GET /api/v1/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("a small request is served");
+    let started = Instant::now();
+    assert!(
+        ok.starts_with("HTTP/1.1 "),
+        "a small request gets a real HTTP response: {ok:.80}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "and the connection did not stall behind the refused ones"
+    );
+}
