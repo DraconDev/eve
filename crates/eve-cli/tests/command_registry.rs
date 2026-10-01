@@ -49,6 +49,65 @@ fn help_exposes_argument_surface_trust_and_destructive_markers() {
 }
 
 #[test]
+/// The matrix says a wrong-surface command "produces a stable
+/// `unavailable on argv|session` error and names the other surface" —
+/// symmetric wording, and neither side had a fixture. The existing ones
+/// cover a session typo and an argv wrong-surface command; nothing ran
+/// an argv-only command through a *session*, which is the one case that
+/// shows the session side produces its own half of the wording rather
+/// than reusing argv's.
+///
+/// Both halves are checked here, each naming the surface to use
+/// instead, and the wording is checked exactly because it is built from
+/// a surface field at runtime — the literal appears nowhere in the
+/// source, so nothing else pins it.
+#[test]
+fn a_wrong_surface_command_names_the_other_surface_on_both_sides() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+
+    // argv given a session-only command.
+    let on_argv = registry
+        .resolve_argv(&["policy".into()])
+        .expect_err("policy is session-only");
+    assert_eq!(
+        on_argv.to_string(),
+        "command /policy is unavailable on argv: use it from an interactive session",
+        "argv names the other surface and how to get there"
+    );
+
+    // The same mismatch seen from the other side, which the argv
+    // fixture cannot reach: a session given an argv-only command.
+    let on_session = registry
+        .resolve_session("/version")
+        .expect_err("version is argv-only");
+    assert_eq!(
+        on_session.to_string(),
+        "command /version is unavailable on session: run it as an eve subcommand",
+        "the session side names argv in its own words rather than reusing \
+         the argv message"
+    );
+
+    // Neither message suggests close names: a wrong surface is not a
+    // typo, and offering `/model` for `/version` would be noise.
+    for error in [&on_argv, &on_session] {
+        assert!(
+            !error.to_string().contains("did you mean"),
+            "a wrong-surface command is not a near miss: {error}"
+        );
+    }
+
+    // And a genuine typo on the session side still suggests, so the
+    // unavailable wording has not swallowed that path.
+    let typo = registry
+        .resolve_session("/modle")
+        .expect_err("a typo is unknown");
+    assert!(
+        typo.to_string().contains("did you mean model"),
+        "a typo still suggests: {typo}"
+    );
+}
+
+#[test]
 fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
     let unknown = registry

@@ -62,6 +62,16 @@ local HTTP transport.
   argv uses its corresponding stable wording.
 - A known command used on the wrong surface produces a stable
   `unavailable on argv|session` error and names the other surface.
+  Both halves are checked, each in its own words — argv says "use it
+  from an interactive session", a session says "run it as an eve
+  subcommand" — because only the argv half had a fixture and the
+  notation reads as if one test covered both. The wording is built from
+  a surface field at runtime, so the literal appears nowhere in the
+  source and nothing else pins it; a regression that had a session
+  refusal name argv would be silently correct in shape and wrong in
+  fact (`a_wrong_surface_command_names_the_other_surface_on_both_sides`).
+  A wrong-surface command offers no close-name suggestions — it is not a
+  typo — while a genuine typo still does.
 - Close-name suggestions are distance-ranked, then lexical, capped at
   three, and therefore deterministic. All three halves are measured
   (`suggestions_are_distance_ranked_capped_at_three_and_deterministic`);
