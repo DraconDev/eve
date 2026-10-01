@@ -109,3 +109,126 @@ fn palette_filter_is_case_insensitive_and_an_exact_name_outranks_a_mention() {
         "and nothing is selected, so Enter cannot dispatch a guess"
     );
 }
+
+/// Enter's three branches are the palette's contract with the resolver,
+/// and none of them had a fixture — the only palette coverage filtered
+/// rows.
+///
+/// The branch that matters is *which* line reaches `ChatSession`. The
+/// typed name matching the selected row preserves the whole tail;
+/// anything else canonicalizes to the selected name. Collapsing either
+/// one into the other is silent and wrong in opposite directions: always
+/// preserving sends `/pol` to the resolver, which then reports an
+/// unknown command for something the operator had actually highlighted;
+/// always canonicalizing silently drops the arguments the operator
+/// typed, so `/policy always` runs `/policy` with no argument.
+///
+/// The no-match branch is what keeps the stable unknown error reachable:
+/// with no row selected the typed line is passed through untouched
+/// rather than being replaced by a default, so the host resolver — not
+/// the palette — decides it is unknown.
+///
+/// Wrapping is checked with a two-row projection and four presses: a
+/// clamping implementation stops on the last row and selects `beta`,
+/// while wrapping returns to `alpha`. Two rows rather than three so the
+/// count of presses distinguishes the two implementations exactly.
+#[test]
+fn enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps() {
+    use eve_web::view::PaletteAction;
+    let cmd = |name: &str| command(name, "", "");
+    let build = || CommandPalette::new(vec![cmd("alpha"), cmd("beta"), command("policy", "", "")]);
+
+    let opened = |query: &str| {
+        let mut palette = build();
+        palette.open();
+        for character in query.chars() {
+            palette.handle_key(InputKey::Char(character));
+        }
+        palette
+    };
+
+    // The typed name is the selected name: the whole tail survives.
+    let mut palette = opened("policy ask");
+    assert_eq!(
+        palette.selected().map(|c| c.name.clone()),
+        Some("policy".to_string())
+    );
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/policy ask",
+            "an exact name keeps every argument the operator typed"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+
+    // The typed name is only a prefix of the selection: canonicalize.
+    let mut palette = opened("pol");
+    assert_eq!(
+        palette.selected().map(|c| c.name.clone()),
+        Some("policy".to_string())
+    );
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/policy",
+            "a partial name is canonicalized to the selection rather than \\
+             sent to the resolver as an unknown command"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+
+    // No match: the typed line reaches the resolver untouched.
+    let mut palette = opened("zzzz");
+    assert!(
+        palette.selected().is_none(),
+        "nothing matches, so nothing is selected"
+    );
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/zzzz",
+            "a no-match query still dispatches, so the host resolver \\
+             produces the stable unknown error instead of silence"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+
+    // An empty palette is the degenerate case and lists help.
+    let mut palette = opened("");
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/help", "an empty query is help"),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+
+    // Wrapping: two rows, four presses. Clamping would land on `beta`.
+    let mut palette = opened("a");
+    assert_eq!(palette.filtered().len(), 2, "the query narrows to two rows");
+    for _ in 0..4 {
+        palette.handle_key(InputKey::Down);
+    }
+    assert_eq!(
+        palette.selected().map(|c| c.name.clone()),
+        Some("alpha".to_string()),
+        "Down wraps rather than sticking on the last row"
+    );
+    for _ in 0..1 {
+        palette.handle_key(InputKey::Up);
+    }
+    assert_eq!(
+        palette.selected().map(|c| c.name.clone()),
+        Some("beta".to_string()),
+        "and Up wraps the other way"
+    );
+
+    // Editing the query resets the selection to the first row, so a
+    // narrowed projection never keeps a selection that points past it.
+    let mut palette = opened("a");
+    palette.handle_key(InputKey::Down);
+    assert_eq!(palette.selected_index(), 1, "the selection moved down");
+    palette.handle_key(InputKey::Char('l'));
+    assert_eq!(
+        palette.selected_index(),
+        0,
+        "typing resets the selection to the first row"
+    );
+    palette.handle_key(InputKey::Backspace);
+    assert_eq!(palette.selected_index(), 0, "and so does editing it back");
+}

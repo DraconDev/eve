@@ -191,6 +191,17 @@ otherwise Enter canonicalizes the selected command name. A no-match query
 still reaches the host resolver so the operator gets the stable unknown
 error instead of silent non-execution.
 
+Which line reaches the resolver is the palette's whole contract, and none of
+it had a fixture (`enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps`).
+The two branches are wrong in opposite directions, which is why both are
+pinned: always preserving sends `/pol` to the resolver, which reports an
+unknown command for the row the operator had actually highlighted; always
+canonicalizing silently drops the arguments, so `/policy always` runs
+`/policy` with no argument. The no-match branch is what keeps the stable
+unknown error reachable at all. Wrapping is checked with a two-row
+projection and four presses, because clamping would stop on the last row
+and wrapping returns to the first.
+
 - `Up` and `Down` wrap within the filtered rows and never index past the
   current projection.
 - `Enter` dispatches one line and closes the palette.
