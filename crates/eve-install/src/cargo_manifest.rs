@@ -590,6 +590,50 @@ mod tests {
 
     const FILE_PROJECT: &str = "[package]\nname = \"demo-plug\"\nversion = \"0.2.0\"\n\n[package.metadata.eve]\nentry = \"run.sh\"\nfiles = [\"run.sh\", \"README.md\"]\n";
 
+    /// A `Cargo.toml` with no `[package.metadata.eve]` is only
+    /// hand-maintained when an `eve-plugin.json` is already beside it.
+    /// With nothing to derive from and nothing present, the call
+    /// refuses rather than inventing a plugin identity — the doc used
+    /// to say the missing section alone meant "used as-is".
+    #[test]
+    fn missing_metadata_section_is_only_used_as_is_when_a_manifest_exists() {
+        const PLAIN: &str = "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n";
+
+        // No metadata section and no manifest: refused, nothing derived.
+        let bare = project("no-meta", PLAIN, &[]);
+        match materialize_cargo_manifest(&bare) {
+            Err(InstallError::Manifest { reason, .. }) => {
+                assert!(
+                    reason.contains("no [package.metadata.eve]"),
+                    "names the missing section: {reason}"
+                );
+            }
+            other => panic!("a missing section with no manifest must refuse: {other:?}"),
+        }
+        assert!(
+            !bare.join(MANIFEST_NAME).exists(),
+            "a refused derivation writes nothing"
+        );
+
+        // Same `Cargo.toml`, but an operator hand-wrote the manifest:
+        // used as-is, and left byte-identical.
+        let hand = project("no-meta-manifest", PLAIN, &[]);
+        let manifest = hand.join(MANIFEST_NAME);
+        let authored = "{\"schema\":0,\"name\":\"operator\"}";
+        std::fs::write(&manifest, authored).expect("hand-written");
+        assert_eq!(
+            materialize_cargo_manifest(&hand).expect("used as-is"),
+            manifest
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest).expect("readable"),
+            authored,
+            "a hand-written manifest is never overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&bare);
+        let _ = std::fs::remove_dir_all(&hand);
+    }
+
     #[test]
     fn file_flow_hashes_listed_files() {
         let dir = project(

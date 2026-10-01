@@ -29,8 +29,14 @@ Derivation (`eve-install::materialize_cargo_manifest`):
 - Missing manifest → derive and write beside `Cargo.toml`.
 - `Cargo.toml` newer than the manifest → the derivation is stale,
   regenerate (version bumps flow into `update`).
-- Manifest newer, or no metadata section at all →
-  hand-maintained; used as-is, never overwritten.
+- Manifest newer → hand-maintained; used as-is, never overwritten.
+- **No `[package.metadata.eve]` section is not automatically
+  hand-maintained.** It is only used as-is when an `eve-plugin.json`
+  already sits beside `Cargo.toml`; with nothing to derive from and
+  no manifest present, the call fails
+  (`Cargo.toml has no [package.metadata.eve]`) rather than inventing
+  an identity. Pinned by
+  `missing_metadata_section_is_only_used_as_is_when_a_manifest_exists`.
 
 ## Store CLI
 
