@@ -55,6 +55,16 @@ matters, whitespace matters), but journal paths, timestamps, and
 session ids never enter the expectation. What the model *did* must
 match; where it ran must not.
 
+Whitespace is the half that needs saying out loud, because a tolerant
+harness would plausibly trim its input and nobody would notice for a
+long time. The text hash covers the bytes verbatim: a single trailing
+space diverges the expectation at that chunk, and the divergence is
+reported against the text hash rather than some later element
+(`whitespace_in_assistant_text_diverges_the_expectation`). That fixture
+replays the recorded expectation against its own script first, so a
+`Match` there proves the expectation is reachable — without it, a fixture
+that could never match would satisfy the assertion for the wrong reason.
+
 ## Verdicts (`EvalReport`)
 
 `run_fixture` replays the script through a fresh `AgentLoop` (own

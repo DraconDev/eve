@@ -241,3 +241,88 @@ fn corrupt_fixtures_fail_closed() {
         Err(EvalError::TooManyFixtures { .. })
     ));
 }
+
+/// "Exact text chunks hash per turn (order matters, whitespace
+/// matters)." Whitespace is the half nothing pins.
+///
+/// The existing divergence test swaps a whole script, so it would fail
+/// for a dozen reasons at once — a dropped admission, a missing turn —
+/// and cannot tell you whether the text itself was compared. An eval
+/// whose text hash normalised whitespace, or trimmed its input, would
+/// pass that test unchanged while quietly accepting a model that emits
+/// `working on it` where it used to emit `working on it `.
+///
+/// This isolates it: one expectation recorded from the healthy script,
+/// replayed first against itself (so a Match here proves the
+/// expectation is reachable, and the test is not passing for a trivial
+/// reason) and then against a script differing in a single trailing
+/// space. The only thing that changed is one byte of assistant text.
+#[test]
+fn whitespace_in_assistant_text_diverges_the_expectation() {
+    let dir = scratch("whitespace");
+    let healthy_expect = record(
+        &dir.join("rec"),
+        "scripted-openai",
+        "gpt-x",
+        &echo_tool(),
+        &script_a(),
+    )
+    .expect("record")
+    .expect;
+
+    // Sanity: the healthy script matches its own recorded expectation.
+    // Without this, a fixture that can never match would satisfy every
+    // assertion below for the wrong reason.
+    let healthy = Fixture {
+        provider: "scripted-openai".to_string(),
+        model: "gpt-x".to_string(),
+        catalog_tools: echo_tool(),
+        script: script_a(),
+        expect: healthy_expect.clone(),
+    };
+    match run_fixture(&dir.join("replay-healthy"), &healthy) {
+        EvalVerdict::Match => {}
+        other => panic!("the recorded expectation must match its own script: {other:?}"),
+    }
+
+    // One trailing space on the first text chunk, nothing else.
+    use eve_eval::ScriptEvent::*;
+    let trailing = vec![
+        Text(b"working on it ".to_vec()),
+        ToolCall {
+            id: "call-1".to_string(),
+            name: "echo".to_string(),
+            args: b"{}".to_vec(),
+        },
+        TurnEnd,
+        Text(b"done".to_vec()),
+        RunEnd,
+    ];
+    let whitespace = Fixture {
+        provider: "scripted-openai".to_string(),
+        model: "gpt-x".to_string(),
+        catalog_tools: echo_tool(),
+        script: trailing,
+        expect: healthy_expect,
+    };
+    match run_fixture(&dir.join("replay-space"), &whitespace) {
+        EvalVerdict::Mismatch {
+            at,
+            expected,
+            observed,
+        } => {
+            assert_eq!(at, 0, "the first text chunk is the first divergence");
+            assert!(
+                expected.contains("TextHash"),
+                "the divergence is the text hash, not some later element: \
+                 expected {expected}"
+            );
+            assert_ne!(
+                expected, observed,
+                "and the two hashes are distinct: a trimmed or normalised \
+                 hash would make them equal"
+            );
+        }
+        other => panic!("a trailing space must diverge the expectation, got {other:?}"),
+    }
+}
