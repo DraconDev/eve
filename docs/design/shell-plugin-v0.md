@@ -35,7 +35,14 @@ but `Stdio::inherit()`, which would expose the host's stream, fails it.
   refusal are `-32013` and `-32602`
   (`malformed_and_bounds_map_to_taxonomy`, which also pins `-32011` for a
   relative or missing `workdir` and `-32601` for the unknown method).
-- `timeout_ms`: integer `1..=300000`, default `30000`. Past the
+- `timeout_ms`: integer `1..=300000`, default `30000`. The range is
+  pinned behaviourally by
+  `bash_timeout_ms_honours_both_ends_of_its_range_and_its_default`
+  (`2..=300000` and `1..=299999` both fail it, and both ends are
+  accepted rather than refused). **The default is pinned as a
+  constant only**: wiring an omitted `timeout_ms` to the maximum still
+  passes, because telling 30 s from 300 s behaviourally means waiting
+  30 s. Past the
   deadline the whole process group is `SIGKILL`ed and the call
   fails `timeout` (`timeout_kills_and_plugin_survives`).
 - `workdir`: optional absolute path to an existing directory; the

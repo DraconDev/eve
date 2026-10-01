@@ -847,3 +847,94 @@ fn a_command_inherits_the_plugin_environment_unscrubbed() {
     // plugin's own machinery through the environment.
     assert_eq!(sh(&mut supervised, "echo alive"), "alive");
 }
+
+/// `timeout_ms` is "integer `1..=300000`, default `30000`"
+/// (`docs/design/shell-plugin-v0.md`), and only the rejecting side was
+/// covered.
+///
+/// `malformed_and_bounds_map_to_taxonomy` checks `0` and `300001`. So an
+/// off-by-one range - `2..=300000` or `1..=299999` - passes every
+/// existing test, as does a default wired to the maximum, which would
+/// hand a runaway command five minutes instead of thirty seconds.
+///
+/// The lower bound is asserted as "accepted, not refused" rather than
+/// "completes": a 1 ms deadline may or may not finish a real command,
+/// and the acceptance is the contract, the timing is not.
+///
+/// Scope, verified rather than assumed: the *range* is held by
+/// behaviour - `2..=300000` and `1..=299999` both fail this. The
+/// *default* is not: wiring `None` to `MAX_TIMEOUT_MS` still passes,
+/// because telling a 30 s default from a 300 s one behaviourally means
+/// waiting 30 s. The default is pinned as a constant only, which is
+/// what the doc quotes anyway.
+#[test]
+fn bash_timeout_ms_honours_both_ends_of_its_range_and_its_default() {
+    // The advertised values, which the doc quotes verbatim.
+    assert_eq!(eve_bash::DEFAULT_TIMEOUT_MS, 30_000, "documented default");
+    assert_eq!(eve_bash::MAX_TIMEOUT_MS, 300_000, "documented maximum");
+
+    let root = workspace("timeout-bounds");
+    let mut supervised = spawn();
+    let run =
+        |supervised: &mut Supervisor, params: &str| call(supervised, params).map_err(|code| code);
+
+    // The upper bound is accepted, and a quick command completes well
+    // inside it rather than being refused.
+    assert_eq!(
+        run(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "echo hi", "timeout_ms": 300000, "workdir": "{}"}}"#,
+                root.display()
+            ),
+        ),
+        Ok(b"hi\n".to_vec()),
+        "the upper bound of the range is accepted"
+    );
+
+    // The lower bound is accepted too: it may time out on a real
+    // command, but it must never be refused as malformed.
+    let lower = run(
+        &mut supervised,
+        &format!(
+            r#"{{"command": "echo hi", "timeout_ms": 1, "workdir": "{}"}}"#,
+            root.display()
+        ),
+    );
+    assert_ne!(
+        lower.as_ref().err().copied(),
+        Some(-32602),
+        "timeout_ms 1 is inside the range and must be accepted: {lower:?}"
+    );
+
+    // Outside the range it is malformed, not a timeout - the plugin
+    // must not appear to accept a deadline it will not honour.
+    for outside in ["0", "300001", "999999999", "-1"] {
+        assert_eq!(
+            run(
+                &mut supervised,
+                &format!(
+                    r#"{{"command": "echo hi", "timeout_ms": {outside}, "workdir": "{}"}}"#,
+                    root.display()
+                ),
+            ),
+            Err(-32602),
+            "timeout_ms {outside} is outside the range"
+        );
+    }
+
+    // Omitting it uses the default rather than an unbounded wait. A
+    // quick command still completes, which is what distinguishes a
+    // sane default from "no deadline at all".
+    assert_eq!(
+        run(
+            &mut supervised,
+            &format!(
+                r#"{{"command": "echo hi", "workdir": "{}"}}"#,
+                root.display()
+            ),
+        ),
+        Ok(b"hi\n".to_vec()),
+        "an omitted timeout_ms falls back to the default"
+    );
+}
