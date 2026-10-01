@@ -32,7 +32,17 @@ loudly if the guess is wrong.
 - Gemini: roles map `user`→`user`, `assistant`→`model`;
   `system` messages become `system_instruction`. The model id is
   path-embedded and validated to `[A-Za-z0-9._-]` (≤128 chars)
-  so it can never escape the path.
+  so it can never escape the path
+  (`gemini_model_id_is_validated_to_the_documented_charset_and_cap`).
+  Both ends of that cap are inclusive and the whole class is
+  measured: 128 bytes is accepted, 129 is a `Protocol` refusal, an
+  empty id is refused, and every character outside the class is
+  refused — not just `/` and `.`. The class is a *character* filter,
+  not a traversal filter: `.` is in it, so `..` is a legal id. What
+  makes that safe is the suffix, not the class — the interpolated
+  segment is `..:streamGenerateContent?alt=sse`, never a bare `..`,
+  so it cannot name the parent directory. Reading "can never escape
+  the path" as "dots are rejected" is wrong about the first half.
 - v0 text-turn scope: advertising tools to Anthropic/Gemini is a
   loud `Protocol` error, never a silent drop. Anthropic
   `input_json` deltas and Gemini `functionCall` parts are

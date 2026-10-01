@@ -435,6 +435,141 @@ fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
     assert!(shape_for_provider("gemini").chat_body("m", &empty).is_err());
 }
 
+/// The Gemini model id is the only caller-supplied text interpolated
+/// into a request path, and
+/// `docs/design/provider-matrix-v0.md` states it is "validated to
+/// `[A-Za-z0-9._-]` (≤128 chars) so it can never escape the path".
+///
+/// The only fixture was `chat_path("", "../escape")` next to one
+/// accepted id, so neither end of the 128 cap was measured, an empty
+/// id was never offered, and the charset was probed with exactly one
+/// character. A cap of 64 or 256, an accepted empty id, or a class
+/// widened to admit a space, a percent or a non-ASCII letter would all
+/// have passed that fixture while changing the path the request goes
+/// to.
+#[test]
+fn gemini_model_id_is_validated_to_the_documented_charset_and_cap() {
+    let shape = shape_for_provider("gemini");
+
+    // Both ends of the cap are inclusive. The cap counts bytes, and an
+    // accepted id is pure ASCII, so bytes and characters coincide here
+    // rather than by accident.
+    let at_cap = "m".repeat(128);
+    let over_cap = "m".repeat(129);
+    assert_eq!(
+        shape.chat_path("", &at_cap),
+        Ok(format!(
+            "/v1beta/models/{at_cap}:streamGenerateContent?alt=sse"
+        )),
+        "128 bytes is inside the documented cap"
+    );
+    assert!(
+        matches!(
+            shape.chat_path("", &over_cap),
+            Err(ProviderError::Protocol(_))
+        ),
+        "129 bytes is one over the documented cap"
+    );
+
+    // An empty id is refused; otherwise it would interpolate as
+    // `models/:streamGenerateContent` and address a nameless model.
+    assert!(
+        matches!(shape.chat_path("", ""), Err(ProviderError::Protocol(_))),
+        "an empty model id is refused"
+    );
+
+    // Every character outside the documented class is refused, not just
+    // `/` and `.`. Each of these would change the path, the query or
+    // the authority if it reached the format string. (`..` is absent
+    // on purpose: `.` is in the class, and the next assertion covers
+    // it.)
+    for bad in [
+        "/",
+        "\\",
+        "?",
+        "#",
+        "%",
+        "&",
+        "+",
+        " ",
+        "@",
+        ":",
+        "=",
+        "~",
+        "|",
+        "*",
+        "^",
+        "\t",
+        "\n",
+        "é",
+        "模型",
+        "a/b",
+        "a\\b",
+        "a?b",
+        "a#b",
+        "a%2Fb",
+        "a%00b",
+        "a b",
+        "a+b",
+        "a@b",
+        "a:b",
+        "../..",
+        "m/../other",
+        "a/..",
+    ] {
+        assert!(
+            matches!(shape.chat_path("", bad), Err(ProviderError::Protocol(_))),
+            "{bad:?} is outside [A-Za-z0-9._-] and must be refused"
+        );
+    }
+
+    // The whole documented class is accepted, every character of it,
+    // and it lands in the path verbatim - which is only safe because
+    // nothing outside the class reaches this point.
+    let good = "Az09.-_az09.-_";
+    assert_eq!(
+        shape.chat_path("", good),
+        Ok(format!(
+            "/v1beta/models/{good}:streamGenerateContent?alt=sse"
+        ))
+    );
+
+    // `.` is in the class, so `..` is a legal id - the class is not a
+    // traversal filter. What makes it harmless is the suffix: the
+    // interpolated segment is `..:streamGenerateContent`, never a bare
+    // `..`, so it cannot name the parent directory. A reader who takes
+    // "validated so it can never escape the path" to mean "dots are
+    // rejected" is wrong about the first half of it, so both halves
+    // are pinned here.
+    for dots in [".", "..", "..."] {
+        let path = shape
+            .chat_path("", dots)
+            .expect("dots are inside the documented class");
+        // The real path segment is the last `/`-delimited piece, with
+        // the `:streamGenerateContent?alt=sse` suffix still attached.
+        let segment = path
+            .split('/')
+            .next_back()
+            .expect("the path has a last segment");
+        assert_eq!(segment, format!("{dots}:streamGenerateContent?alt=sse"));
+        assert_ne!(
+            segment, "..",
+            "a segment that is exactly `..` would traverse to the parent"
+        );
+        assert_ne!(
+            segment, ".",
+            "a segment that is exactly `.` would be the same dir"
+        );
+    }
+
+    // The caller's prefix is still honoured, so a validated id lands
+    // under the configured base and nowhere else.
+    assert_eq!(
+        shape.chat_path("/proxy", "m"),
+        Ok("/proxy/v1beta/models/m:streamGenerateContent?alt=sse".to_string())
+    );
+}
+
 /// `https://` loopback with the checked-in test root: the vendored
 /// TLS stack handshakes, verifies the IP SAN, and streams SSE over
 /// the encrypted socket. The key/cert are test-only fixtures.
