@@ -845,3 +845,99 @@ fn a_read_window_is_bounded_and_reports_which_bound_it_broke() {
         "default offset 0 and default limit cover a small file"
     );
 }
+
+/// `fs/list` is "newline-joined entry names (sorted, no `.`/`..`)",
+/// "≤ 1024 entries; names only, never recursive".
+///
+/// `list_overflow_stops_at_the_cap` covers the outside only — 1025
+/// files is `-32013`. Nothing covered the accepted edge, the ordering,
+/// or the recursion guarantee, and all three are load-bearing: a host
+/// diffing two listings needs a stable order, and "names only" is what
+/// stops a deep tree from turning one call into an unbounded walk.
+#[test]
+fn a_listing_is_sorted_inclusive_of_the_cap_and_never_recursive() {
+    // The cap is inclusive: exactly MAX_LIST_ENTRIES entries list.
+    let root = workspace("list-cap-edge");
+    for n in 0..MAX_LIST_ENTRIES {
+        std::fs::write(root.join(format!("f{n:05}")), b"x").expect("fixture");
+    }
+    let mut supervised = spawn(&root);
+    let listing = call(
+        &mut supervised,
+        "fs/list",
+        &format!(r#"{{"path": "{}"}}"#, root.display()),
+    )
+    .expect("a listing of exactly the cap is accepted");
+    let listing = String::from_utf8(listing).expect("UTF-8");
+    let names: Vec<&str> = listing.lines().collect();
+    assert_eq!(
+        names.len(),
+        MAX_LIST_ENTRIES,
+        "the cap is inclusive, not exclusive"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Ordering and non-recursion, on a tree with depth and dot names.
+    let root = workspace("list-shape");
+    std::fs::create_dir_all(root.join("sub/deeper")).expect("fixture");
+    std::fs::write(root.join("top.txt"), b"x").expect("fixture");
+    std::fs::write(root.join("zebra.txt"), b"x").expect("fixture");
+    std::fs::write(root.join("sub/inner.txt"), b"x").expect("fixture");
+    std::fs::write(root.join("sub/deeper/deepest.txt"), b"x").expect("fixture");
+    let mut supervised = spawn(&root);
+
+    let names: Vec<String> = String::from_utf8(
+        call(
+            &mut supervised,
+            "fs/list",
+            &format!(r#"{{"path": "{}"}}"#, root.display()),
+        )
+        .expect("list works"),
+    )
+    .expect("UTF-8")
+    .lines()
+    .map(str::to_string)
+    .collect();
+
+    // Sorted, so two listings of the same directory compare equal.
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "entries come back sorted: {names:?}");
+
+    // Never recursive: the subdirectory is a *name*, and nothing from
+    // inside it appears.
+    assert!(names.contains(&"sub".to_string()), "sub is listed by name");
+    assert!(
+        names.contains(&"top.txt".to_string()),
+        "siblings are listed"
+    );
+    for leaked in ["inner.txt", "deeper", "deepest.txt"] {
+        assert!(
+            !names.contains(&leaked.to_string()),
+            "{leaked} must not leak from a subdirectory: {names:?}"
+        );
+    }
+    // Listing the subdirectory is a separate call and still one level.
+    let sub: Vec<String> = String::from_utf8(
+        call(
+            &mut supervised,
+            "fs/list",
+            &format!(r#"{{"path": "{}"}}"#, root.join("sub").display()),
+        )
+        .expect("sub list works"),
+    )
+    .expect("UTF-8")
+    .lines()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(
+        sub,
+        vec!["deeper".to_string(), "inner.txt".to_string()],
+        "one level down is still one level"
+    );
+    assert!(
+        !sub.iter().any(|n| n == "deepest.txt"),
+        "and does not recurse again"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

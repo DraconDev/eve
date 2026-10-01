@@ -14,9 +14,18 @@ escapes are accepted per JSON).
 | Method | Params | Effect | Bounds |
 | --- | --- | --- | --- |
 | `fs/read` | `path`, `offset?` (int, default 0), `limit?` (int, default 32768) | Returns the byte range as output | `limit ≤ 32768` (inclusive); `offset` in `0..=len`; output under the 64 KiB call cap |
-| `fs/list` | `path` | Returns newline-joined entry names (sorted, no `.`/`..`) | ≤ 1024 entries; names only, never recursive |
+| `fs/list` | `path` | Returns newline-joined entry names (sorted, no `.`/`..`) | ≤ 1024 entries, cap inclusive; names only, never recursive |
 | `fs/write` | `path`, `content` | Creates or replaces the whole file | `content ≤ 65536` bytes; parent must exist; never creates parent dirs |
 | `fs/edit` | `path`, `expected`, `replacement` | Replaces the single occurrence of `expected` | `expected` non-empty, exactly one occurrence or conflict; atomic via temp+rename |
+
+`fs/list`'s three edges are pinned by
+`a_listing_is_sorted_inclusive_of_the_cap_and_never_recursive`:
+exactly 1024 entries lists (the cap is inclusive, so 1025 is
+`-32013`), entries come back sorted so two listings of one directory
+compare equal, and a subdirectory appears only as a *name* — nothing
+from inside it appears, and listing the subdirectory is a separate call
+that is still one level deep. `list_overflow_stops_at_the_cap` covers
+the rejecting side only.
 
 The read window's three edges are drawn deliberately and are pinned by
 `a_read_window_is_bounded_and_reports_which_bound_it_broke`: a
