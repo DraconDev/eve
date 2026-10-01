@@ -138,6 +138,76 @@ mod tests {
         ));
     }
 
+    /// The accepted byte window is exactly 0x20..=0x7e, and strings
+    /// are taken verbatim.
+    ///
+    /// `docs/design/core-contracts.md` specifies "printable ASCII
+    /// (0x20-0x7e) excluding quote and backslash ... spaces are
+    /// allowed, no normalization ... is performed". The existing
+    /// fixtures reject 0x09 and a non-ASCII byte, which sit well
+    /// outside the window, so nothing pinned either *end* of it: an
+    /// implementation using 0x21..=0x7e (dropping the space) or
+    /// 0x20..=0x7d (dropping `~`) would pass every current test.
+    ///
+    /// No normalization is the other half, and it is what makes a
+    /// space significant rather than cosmetic: `"a"` and `" a "` are
+    /// different ids, so trimming one into the other would be an
+    /// identity collision.
+    #[test]
+    fn id_bytes_span_exactly_0x20_to_0x7e_and_are_never_normalised() {
+        // Both ends of the window are inclusive.
+        for (raw, accepted, what) in [
+            (" ", true, "0x20 space is inside the window"),
+            ("~", true, "0x7e tilde is inside the window"),
+            ("\u{1f}", false, "0x1f is one below the window"),
+            ("\u{7f}", false, "0x7f DEL is one above the window"),
+        ] {
+            let id = PluginId::new(raw);
+            assert_eq!(id.is_ok(), accepted, "{what}: {raw:?} -> {:?}", id.err());
+        }
+
+        // Every other printable ASCII byte is accepted, so the window
+        // is the range and not a short allowlist.
+        for b in 0x20u8..=0x7e {
+            let raw = format!("a{}b", b as char);
+            if b == b'"' || b == b'\\' {
+                assert!(
+                    PluginId::new(raw.clone()).is_err(),
+                    "0x{b:02x} is excluded and must be refused"
+                );
+            } else {
+                assert!(
+                    PluginId::new(raw).is_ok(),
+                    "0x{b:02x} is inside the printable range"
+                );
+            }
+        }
+
+        // Spaces are allowed and *significant*: no trimming, so ids
+        // that differ only by whitespace stay distinct.
+        let plain = PluginId::new("a").expect("plain");
+        let padded = PluginId::new(" a ").expect("spaces are allowed");
+        assert_ne!(
+            plain, padded,
+            "a leading/trailing space is part of the id, not trimmed"
+        );
+        let inner = PluginId::new("a b").expect("inner space");
+        assert_ne!(plain, inner, "an inner space is significant too");
+        assert_eq!(
+            padded.as_str(),
+            " a ",
+            "and the value is exposed verbatim, not normalised"
+        );
+
+        // Interior whitespace of every allowed kind survives, while
+        // the tab that would separate words on paper is still out.
+        assert!(PluginId::new("a b c").is_ok(), "inner spaces survive");
+        assert!(
+            matches!(PluginId::new("a\tb"), Err(IdError::InvalidByte(0x09))),
+            "a tab is not printable ASCII and stays refused"
+        );
+    }
+
     #[test]
     fn different_id_types_do_not_unify() {
         // Distinct newtype wrappers keep identities non-interchangeable even

@@ -9,7 +9,13 @@ No external dependencies, provider-specific types or frontend-library types.
 `SessionId`, `BranchId`, `CallId`, `PluginId` are distinct private-string newtypes.
 Construction via `new` validates 1–128 bytes, printable ASCII (0x20–0x7e) excluding
 quote and backslash. Equality/order/hash use the exact string; spaces are allowed,
-no normalization or globally unique generation is performed. `as_str`/Display
+no normalization or globally unique generation is performed.
+The byte window is **inclusive at both ends**, 0x20 and 0x7e included, and no
+trimming happens: `"a"` and `" a "` are different ids, so a space is significant
+rather than cosmetic (`id_bytes_span_exactly_0x20_to_0x7e_and_are_never_normalised`).
+The earlier fixtures rejected 0x09 and a non-ASCII byte — both well outside the
+window — so nothing had pinned either *end* of it: a range of 0x21..=0x7e or
+0x20..=0x7d would have passed them. `as_str`/Display
 expose the value, not a JSON token. Session IDs scope journals; branches are within
 a session; calls name invocations; plugin IDs name registered instances. The host
 must enforce uniqueness and referential integrity. These IDs are NOT safe paths.
