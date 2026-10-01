@@ -230,3 +230,59 @@ fn every_gated_verdict_is_named_in_the_declaration() {
         );
     }
 }
+
+/// The rendered report *is* the gate evidence — the operator reads it,
+/// not the code — so its shape is part of the contract. Every column
+/// the report declares is asserted present, because a column silently
+/// dropped from the template would leave the evidence shorter without
+/// anything failing.
+///
+/// One column is vestigial, and this is where that is recorded rather
+/// than papered over: `missing` is a public field, rendered into the
+/// report, and populated by nothing in the crate. Every run therefore
+/// prints it empty. That is asserted as the *current* state rather than
+/// papered over as a feature — the fix is a product decision (populate
+/// it, or remove the column), and a test that quietly blessed an
+/// always-empty column would make the decision harder to see later.
+#[test]
+fn the_rendered_report_carries_every_column_the_gate_reads() {
+    let good = all_good();
+    let rendered = good.render();
+
+    for column in [
+        "declared thresholds",
+        "measurements:",
+        "storage:",
+        "first_rejection:",
+        "missing:",
+    ] {
+        assert!(
+            rendered.contains(column),
+            "the report carries its {column:?} column: {rendered:.400}"
+        );
+    }
+
+    // Verdicts are rendered as rows, so a reader can see which checks ran
+    // rather than being told only that the run passed.
+    for (name, _) in &good.verdicts {
+        assert!(
+            rendered.contains(name),
+            "the report renders the {name:?} verdict row: {rendered:.600}"
+        );
+    }
+
+    // The one column nothing populates. This assertion is written to fail
+    // if the field ever starts carrying real content, so the moment
+    // someone populates it the report and this fixture disagree in the
+    // open rather than in review.
+    assert!(
+        good.missing.is_empty(),
+        "nothing populates `missing` today, so it renders empty: {:?}; \\
+         when it starts carrying real omissions this fixture should say so",
+        good.missing
+    );
+    assert!(
+        rendered.contains("missing: none"),
+        "and the rendered report shows it as empty: {rendered:.500}"
+    );
+}

@@ -43,7 +43,18 @@ criteria. The six declared flags are pinned, and so is the requirement
 that the report name every verdict it evaluated
 (`every_gated_verdict_is_named_in_the_declaration`). The four undeclared
 rows are recorded rather than fixed here: making them declared thresholds
-changes what the gate gates on, which is a product decision. Each scenario already removes its scratch root
+changes what the gate gates on, which is a product decision.
+
+The report's shape is part of the same evidence, so every column and every
+verdict row is asserted present
+(`the_rendered_report_carries_every_column_the_gate_reads`). One column is
+vestigial and is recorded rather than blessed: `missing` is a public field,
+rendered into every report, and populated by nothing in the crate, so each
+run prints `missing: none`. Populating it or removing it is the same
+product decision as above, and the fixture fails the moment it starts
+carrying real omissions.
+
+Each scenario already removes its scratch root
 (`EVE_SOAK_KEEP` unset), so an 8h loop cannot fill `/tmp`.
 
 `dist/soak-8h.sh` builds the runner plus the `fixture-good`
