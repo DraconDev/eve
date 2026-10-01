@@ -81,6 +81,17 @@ what is not an asset rather than to everything. Per file: oversize, bad name,
 stem/name mismatch, missing separator, empty body → typed
 `AssetError` naming the file and the reason.
 
+The size cap is inclusive and had no fixture at all — `TooLarge` appeared
+only in the display mapping, so a cap that is never approached is not
+a cap. An asset of exactly 64 KiB is discovered; one byte more is
+refused, and the refusal names the file, because an oversize asset is a
+mistake by a person and "too large" with no path is not actionable
+(`an_asset_is_legal_at_exactly_the_cap_and_refused_one_byte_over`). The
+check lives in `discover` rather than in `parse_asset`, because the size
+is known only once the file has been read — so a direct parse accepts
+arbitrarily large text, which is the one thing to know before reading
+this rule as a parser guarantee.
+
 - Same name + identical **body** in two dirs → deduped (first dir
   wins, recorded as `shadowed_identical` — convergent, not an error).
   The comparison is on the body alone, so a shadowed file may differ in

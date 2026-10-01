@@ -2,7 +2,7 @@
 //! assets, resolution. No subprocesses, no plugin imports anywhere in
 //! this file — assets are data, and the no-execution test proves it.
 
-use eve_commands::{AssetError, CommandIndex, ResolveError};
+use eve_commands::{AssetError, CommandIndex, ResolveError, MAX_ASSET_BYTES};
 use std::path::{Path, PathBuf};
 
 fn root(name: &str) -> PathBuf {
@@ -413,4 +413,91 @@ fn discovery_is_one_level_of_markdown_files_and_skips_the_rest_silently() {
         "and it is reported rather than skipped: {:?}",
         report.malformed
     );
+}
+
+/// "≤ 64 KiB" is a boundary, and no fixture ever produced an oversize
+/// asset — `TooLarge` appeared only in the display mapping. A cap that
+/// is never approached is not a cap, and the off-by-one is the whole
+/// question: the check is `bytes.len() > MAX_ASSET_BYTES`, so a file
+/// of *exactly* 64 KiB is a legal asset and one byte more is not.
+///
+/// The boundary is checked in `discover`, not in `parse_asset`, which is
+/// why a direct parse accepts arbitrarily large text. That placement is
+/// deliberate — the size is known only once the file has been read — so
+/// the fixture goes through discovery, which is the path that carries
+/// the rule.
+///
+/// The second half is that the refusal *names the file*. An oversize
+/// asset is a configuration mistake by a person, and "too large" with
+/// no path is not something anyone can act on; the report has to say
+/// which file to shrink or delete.
+#[test]
+fn an_asset_is_legal_at_exactly_the_cap_and_refused_one_byte_over() {
+    /// A well-formed asset padded to exactly `total` bytes.
+    fn asset_of(total: usize) -> Vec<u8> {
+        let head = "# big\n---\n";
+        assert!(total > head.len(), "the fixture is larger than its header");
+        let mut bytes = head.as_bytes().to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', total - head.len()));
+        bytes
+    }
+
+    let scan = |total: usize| {
+        let root =
+            std::env::temp_dir().join(format!("eve-cmd-size-{total}-{}", std::process::id()));
+        let dir = root.join("cmds");
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        std::fs::write(dir.join("big.md"), asset_of(total)).expect("asset written");
+        let report = CommandIndex::discover(&[&dir]).expect("dirs read");
+        let indexed = report.index.names().len();
+        let oversize: Vec<&AssetError> = report
+            .malformed
+            .iter()
+            .filter(|error| matches!(error, AssetError::TooLarge { .. }))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        (indexed, oversize.len(), report.malformed.len())
+    };
+
+    let cap = MAX_ASSET_BYTES as usize;
+    // The cap is inclusive: an asset of exactly the limit is discovered.
+    for at_or_under in [cap - 1, cap] {
+        let (indexed, oversize, malformed) = scan(at_or_under);
+        assert_eq!(indexed, 1, "a {at_or_under}-byte asset is within the cap");
+        assert!(
+            oversize == 0 && malformed == 0,
+            "and is not reported as a defect at {at_or_under} bytes"
+        );
+    }
+
+    // One byte over is refused, and it is refused *as oversize* rather
+    // than being parsed and failing for some other reason.
+    let (indexed, oversize, malformed) = scan(cap + 1);
+    assert_eq!(indexed, 0, "an oversize asset is not indexed");
+    assert_eq!(
+        oversize, 1,
+        "and is reported exactly once as oversize: {oversize:?}"
+    );
+    assert_eq!(malformed, 1, "with no other defect alongside it");
+
+    // The refusal names the file, so the report is actionable.
+    let root = std::env::temp_dir().join(format!("eve-cmd-size-named-{}", std::process::id()));
+    let dir = root.join("cmds");
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    std::fs::write(dir.join("huge.md"), asset_of(cap + 1)).expect("asset written");
+    let report = CommandIndex::discover(&[&dir]).expect("dirs read");
+    match &report.malformed[0] {
+        AssetError::TooLarge { file } => assert_eq!(
+            file.file_name().and_then(|n| n.to_str()),
+            Some("huge.md"),
+            "the refusal names the offending file"
+        ),
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+    assert!(
+        report.malformed[0].to_string().contains("huge.md"),
+        "and the rendered message names it too: {}",
+        report.malformed[0]
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
