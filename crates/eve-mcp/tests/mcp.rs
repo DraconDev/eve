@@ -626,6 +626,70 @@ fn http_sse_stream_refuses_server_requests() {
     client.shutdown();
 }
 
+/// The refusal is "best-effort, on a fresh POST each, never retried on
+/// failure" (`docs/design/mcp-adapter-v0.md`).
+///
+/// `http_sse_stream_refuses_server_requests` scripts a single
+/// server->client request, so it proves the one-refusal case only.
+/// This scripts three in one SSE stream and pins that each gets its
+/// own POST, in arrival order, each correlated to its own id - a
+/// client that answered one and dropped the rest would still satisfy
+/// a single-request fixture.
+#[test]
+fn every_sse_server_request_gets_its_own_refusal_post() {
+    let probe = |id: &str, method: &str| {
+        format!("data: {{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",\"method\":\"{method}\"}}\n\n")
+    };
+    let answer = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"multi\"}]}}";
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{}{}{}data: {answer}\n\n",
+        probe("srv-1", "sampling/createMessage"),
+        probe("srv-2", "roots/list"),
+        probe("srv-3", "elicitation/create"),
+    );
+    let ok = |id: &str| {
+        json_ok(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",\"result\":{{}}}}"
+        ))
+    };
+    // initialize, initialized-note, the SSE call, then one refusal
+    // POST per server request.
+    let (url, log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::Once(sse),
+            HttpReply::Once(ok("srv-1")),
+            HttpReply::Once(ok("srv-2")),
+            HttpReply::Once(ok("srv-3")),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    assert_eq!(client.call_tool("echo", "{}").expect("call"), b"multi");
+
+    let seen: Vec<String> = log.try_iter().collect();
+    for (id, method) in [
+        ("srv-1", "sampling/createMessage"),
+        ("srv-2", "roots/list"),
+        ("srv-3", "elicitation/create"),
+    ] {
+        let hits: Vec<&String> = seen.iter().filter(|l| l.contains(id)).collect();
+        assert_eq!(hits.len(), 1, "{id} refused exactly once: {seen:?}");
+        let refusal = hits[0];
+        assert!(refusal.contains("-32601"), "{id}: {refusal}");
+        // The refusal names the method it refused, so an operator can
+        // tell three refusals apart rather than seeing three identical
+        // -32601 lines.
+        assert!(refusal.contains(method), "{id} names {method}: {refusal}");
+    }
+    client.shutdown();
+}
+
 /// A server offering no families: tool/resource/prompt ops fail
 /// client-side as `Protocol` without touching the transport (no
 /// third request reaches the server).

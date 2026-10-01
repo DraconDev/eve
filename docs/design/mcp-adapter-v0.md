@@ -96,7 +96,13 @@ records every `tools/call` the server *receives*: the timeout branch
 (`stdio_timeout_settles_unknown_and_never_replays`) and the death
 branch (`a_server_dying_mid_call_is_never_retried_or_reconnected`,
 where the server reads the call, records it, and dies without
-answering — the case where a client is most tempted to recover). *What
+answering — the case where a client is most tempted to recover).
+Refusals follow the same fresh-POST-each rule and are not covered by
+that single-request fixture: `every_sse_server_request_gets_its_own_refusal_post`
+puts three server→client requests in one SSE stream and pins one
+correlated `-32601` POST per request, naming its own method, in
+arrival order. Answering only the first is the regression that
+matters here — a peer left waiting on the other two can stall. *What
 the receipt cannot see:* a retry aimed at an already-dead pipe, because
 it never reaches a server to be counted. It does guard the dangerous
 direction — a client that respawned the server and re-sent would append
