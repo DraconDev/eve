@@ -93,6 +93,24 @@ eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n>\n<summary>
 
 - `first..=last` is the covered sequence range (contiguous,
   session-wide); `bytes` is the covered byte total being summarized.
+
+  **That contiguity does not hold today**, and it is the same defect as
+  the selection walk above, seen from the provenance side. The
+  compaction walk takes every journal sequence *not* included in the
+  view, and writes `first`/`last` as the minimum and maximum of that
+  set. When the selection admits a hole, the candidates are not
+  contiguous and the header describes a range the summary never
+  covered. Concretely, over `[1:5, 2:100, 3:5, 4:100]` with a 50-byte
+  budget the view keeps `[1, 3]`, the candidates are `[2, 4]`, and the
+  header claims `first=2 last=4` — covering sequence 3, which was in
+  the view and was never summarized.
+
+  That matters because the "no summary already covers the dropped
+  prefix" check reads this range. A sequence the header claims but never
+  summarized would be treated as already covered, so its facts could be
+  dropped without ever passing through a summary. Fixing the selection
+  walk fixes this with it; recording it here so the two are not read as
+  independent.
 - The summary body is host-produced text, bounded like any admission
   (`max_output_bytes`); oversize summaries fail closed — the hook
   error path, not a truncated provenance claim.
