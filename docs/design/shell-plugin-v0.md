@@ -89,9 +89,14 @@ documented intent rather than as a checked fact.
   layer rejects an error message holding `"`, `\`, or a byte outside
   32..=126, and this plugin's `reply` then drops the correlation and
   falls back to an uncorrelated `-32603 invalid_handler_output`. The
-  head is also capped at 896 chars under that layer's 1024-byte
-  message limit; a longer head downgrades the same way. The call
-  never blocks past `timeout_ms` plus a bounded reap.
+  head is also capped at 896 chars, and **a longer head does *not*
+  downgrade** — this doc previously said it would. `head_line` runs
+  every byte through `token_clean(.., 896)`, which caps the length
+  *and* rewrites the alphabet, so the reply never reaches that
+  layer's 1024-byte limit in the first place: a 20,000-char head
+  still answers correlated `-32020` with a 912-byte message
+  (`a_very_long_nonzero_exit_head_stays_correlated_and_bounded`). The
+  call never blocks past `timeout_ms` plus a bounded reap.
 
 ## Errors
 

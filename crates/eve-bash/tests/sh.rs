@@ -588,3 +588,67 @@ fn a_timed_out_call_returns_no_output_even_after_printing_some() {
     .expect("alive after the kill");
     assert_eq!(out, b"after\n", "no residue from the killed call");
 }
+
+/// A very long first non-blank output line stays **correlated**.
+///
+/// The doc used to say "the head is capped at 896 chars ... a longer
+/// head downgrades the same way" - i.e. that an over-long head loses
+/// its correlation and falls back to an uncorrelated `-32603`. It does
+/// not: `head_line` runs every byte through `token_clean(.., 896)`,
+/// which caps the length *and* maps the alphabet, so the reply never
+/// reaches the frame layer's 1024-byte limit that would cause the
+/// downgrade. Measured against a 20,000-char head: correlated
+/// `-32020`, message 912 bytes.
+#[test]
+fn a_very_long_nonzero_exit_head_stays_correlated_and_bounded() {
+    /// The frame layer's own predicate: failing it is exactly what an
+    /// uncorrelated `-32603` fallback would mean.
+    fn encodes_as_a_token(message: &str) -> bool {
+        !message.is_empty()
+            && message.len() <= 1024
+            && message
+                .bytes()
+                .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\')
+    }
+
+    let root = workspace("long-head");
+    let script = root.join("long.sh");
+    // One long non-blank line that is also hostile (quotes and a
+    // backslash), so this pins length capping *and* alphabet
+    // sanitizing together. An all-'x' line would still pass with the
+    // sanitizer removed, because 'x' is already a legal token byte.
+    let body = r#"q\"uote and back\slash "#;
+    let long_line = body.repeat(1000);
+    let mut script_body = String::from("#!/bin/sh\nprintf '%s\\n' '");
+    script_body.push_str(&long_line.replace('\\', "\\\\").replace('\'', "'\\''"));
+    script_body.push_str("'\nexit 9\n");
+    std::fs::write(&script, script_body).expect("script written");
+
+    let mut supervised = spawn();
+    let failed = call_failure(
+        &mut supervised,
+        &format!(r#"{{"command": "sh {}"}}"#, script.display()),
+    )
+    .expect_err("nonzero exit fails");
+
+    // Correlated, not the uncorrelated -32603 fallback.
+    assert_eq!(
+        failed.code, -32020,
+        "a long head stays correlated: {}",
+        failed.message
+    );
+    assert!(
+        encodes_as_a_token(&failed.message),
+        "the capped head still encodes as a single-line frame token: {} bytes",
+        failed.message.len()
+    );
+    // The head itself is capped at 896; the remainder is the
+    // `exit-status(9): ` prefix, so the message stays under 1024.
+    let head = failed.message.trim_start_matches("exit-status(9): ").len();
+    assert!(head <= 896, "the head is capped at 896 chars, got {head}");
+    // The plugin survives and still serves the next call.
+    assert!(
+        call(&mut supervised, r#"{"command": "echo alive"}"#).is_ok(),
+        "plugin usable after a long head"
+    );
+}
