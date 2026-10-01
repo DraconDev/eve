@@ -102,7 +102,15 @@ hooks receive the same body as a
 non-blocking `hook/observe` notification (`observers_never_block`). Permission hooks remain limited to
 pre-tool admission and are not invoked for lifecycle facts: a lifecycle
 fact cannot safely be made into an authorization decision after the effect
-has happened.
+has happened. The restriction is total — a permission hook is called
+once, for admission, and receives no post-tool, turn, or observe traffic
+(`permission_hooks_are_invoked_only_at_pre_tool_admission`). This holds
+by construction at every dispatch point, but structure is not a test: the
+filter is a class comparison, and one that drifted to the wrong class
+would quietly start feeding lifecycle facts to a policy plugin whose
+answer cannot mean anything. The failure would be subtle — a late
+invocation reads as a policy decision the host then ignores, or worse,
+acts on.
 
 The chain may be bound to a session with `HookChain::for_session`. The
 existing `HookExecutor` and `SteeringProvider` then project tool and turn

@@ -1304,3 +1304,81 @@ fn a_failing_permission_hook_denies_fail_closed() {
         supervisor.shutdown_all();
     }
 }
+
+/// Permission hooks are called at pre-tool admission and nowhere else.
+///
+/// The design note states the rule and the reason together: permission
+/// hooks "are not invoked for lifecycle facts: a lifecycle fact cannot
+/// safely be made into an authorization decision after the effect has
+/// happened". Nothing pinned it.
+///
+/// It holds structurally — five dispatch points filter to `Advisory`
+/// before they build a call, and the observe path filters to `Observer`
+/// — but structure is not a test. A filter that drifted to `!= Observer`,
+/// or a new dispatch point that forgot the guard, would start feeding
+/// lifecycle facts to a gate whose answer cannot mean anything, and the
+/// damage is subtle: the hook is a policy plugin, so a late invocation
+/// reads as a policy decision that the host then ignores, or worse,
+/// acts on.
+///
+/// The assertion is the whole shape at once: one permission hook, every
+/// dispatch path exercised, exactly one call recorded — the pre-tool one
+/// — and nothing observed. Counting is the point. Asserting only that
+/// post-tool did not call it would leave a second lifecycle path open
+/// while still reading as "permission hooks see nothing but admission".
+#[test]
+fn permission_hooks_are_invoked_only_at_pre_tool_admission() {
+    let dir = scratch("perm-scope");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    // One hook that would answer happily at every point, so a stray
+    // invocation is visible as a count rather than as a silent timeout.
+    spawn(
+        &mut supervisor,
+        "h-perm",
+        &["--pre=allow", "--post=ok", "--turn=continue"],
+    );
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-perm", "gate", HookClass::Permission);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("gate".to_string(), HookClass::Permission)],
+        config(),
+    )
+    .expect("chain builds");
+
+    // Admission: this one must happen.
+    let decision = chain.pre_tool("fs_read", b"{}");
+    assert!(
+        matches!(decision, eve_hooks::PreDecision::Allow { .. }),
+        "a permission hook does get asked for admission: {decision:?}"
+    );
+
+    // Every lifecycle path, none of which may reach it.
+    chain.post_tool("fs_read", true, b"out");
+    chain.turn(1, "turn-end");
+
+    let errors = chain.errors().to_vec();
+    // The chain borrows the supervisor, so it goes before any probe.
+    drop(chain);
+
+    assert!(
+        errors.is_empty(),
+        "nothing was even attempted against it: {errors:?}"
+    );
+    let calls = hook_calls(&mut supervisor, &pid("h-perm"));
+    assert_eq!(
+        calls,
+        (1, 0, 0),
+        "exactly one call — the pre-tool admission — with post and turn \
+         both at zero: {calls:?}"
+    );
+    assert_eq!(
+        hook_observed(&mut supervisor, &pid("h-perm")),
+        0,
+        "and it is not an observer either, so it receives no lifecycle \
+         notification"
+    );
+    supervisor.shutdown_all();
+}
