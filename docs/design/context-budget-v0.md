@@ -59,6 +59,21 @@ selects the view:
   fitting suffix is `selects_most_recent_fitting_suffix`, and a zero
   budget admits only protected entries
   (`zero_budget_admits_only_protected`)).
+
+  Whatever selection policy is chosen, the reported counts must partition
+  the input: every event is included or dropped, never both and never
+  neither, across a spread of budgets
+  (`every_event_is_either_included_or_dropped_and_never_both`,
+  `the_partition_holds_across_a_spread_of_budgets`). This is the
+  "degrades rather than lying about coverage" claim stated as
+  arithmetic, and it is deliberately independent of which events are
+  picked. An event counted on both sides inflates a host's totals; one
+  counted on neither understates what was discarded — and since
+  `dropped_events > 0` is the *only* signal that compaction is due, an
+  undercount is a silent failure to summarize. The protected case is
+  the sharp one: a protected entry is admitted even when the budget is
+  blown, so its bytes sit inside the budget while its size exceeds it,
+  and counting it as dropped would put one event on both sides.
 - The result is `ContextWindow { included, dropped }` where `dropped`
   counts events (and bytes) excluded from the view. `dropped > 0` is
   the exact signal that compaction is due — never a guess, never a
