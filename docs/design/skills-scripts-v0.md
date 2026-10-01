@@ -56,8 +56,13 @@ required at run time on Unix.
   deliberately creates a new session can still escape, so this is not
   a sandbox.
 - Descendants that outlive the child holding its pipes open cannot
-  hang the caller: pipes drain with a short reap grace, and the
-  result is then marked truncated with partial output.
+  hang the caller: pipes drain with a short reap grace (5 s), and the
+  result is then marked truncated. The drainer posts a pipe's bytes
+  only at EOF, so **truncation is per pipe and all-or-nothing**: a
+  pipe that reaches EOF keeps its bytes, and the pipe held open past
+  the grace contributes *nothing*, not a prefix. A script whose
+  descendant holds stdout open yields an empty result, not a partial
+  one. Pinned by `orphaned_descendant_marks_truncated_and_drops_its_pipe`.
 
 ## CLI
 

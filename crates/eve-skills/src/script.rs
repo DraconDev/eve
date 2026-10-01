@@ -658,4 +658,46 @@ mod tests {
             let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
         }
     }
+
+    /// Truncation is per pipe and all-or-nothing. The drainer posts a
+    /// pipe's bytes only once that pipe reaches EOF, so a descendant
+    /// holding one pipe open past the reap grace makes the call
+    /// return `truncated` with that pipe's bytes *dropped*, not
+    /// prefixed. The tempting (and wrong) reading is "partial output".
+    #[cfg(unix)]
+    #[test]
+    fn orphaned_descendant_marks_truncated_and_drops_its_pipe() {
+        // The scripts below are children of the caller's own group and
+        // their `sleep` outlives the direct child by design; they are
+        // short-lived and confined to the runner's process group, so
+        // they cannot disturb the suite.
+        // `y` * 100 on stdout, then a descendant that keeps one pipe
+        // open past the grace, then exit 0.
+        const HELD_STDOUT: &str =
+            "#!/bin/sh\nhead -c 100 /dev/zero | tr '\\0' 'y'\nsleep 30 2>/dev/null &\nexit 0\n";
+        const HELD_STDERR: &str = "#!/bin/sh\nhead -c 100 /dev/zero | tr '\\0' 'y'\necho boom >&2\nsleep 30 >/dev/null &\nexit 0\n";
+
+        let dir = skill_dir("orphan-stdout", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", HELD_STDOUT);
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let result = run_skill_tool(&skill, "echo", "{}", Duration::from_secs(20)).expect("runs");
+        assert!(result.truncated, "a held pipe marks the result truncated");
+        assert_eq!(
+            result.output.len(),
+            0,
+            "the held-open stdout pipe contributes nothing, not a prefix"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+
+        // The mirror case: stdout reached EOF and keeps its bytes even
+        // though the *stderr* pipe was the one that timed out.
+        let dir = skill_dir("orphan-stderr", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", HELD_STDERR);
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let result = run_skill_tool(&skill, "echo", "{}", Duration::from_secs(20)).expect("runs");
+        assert!(result.truncated, "a held pipe marks the result truncated");
+        assert_eq!(result.output.len(), 100, "the closed pipe keeps its bytes");
+        assert_eq!(result.stderr, "", "the held-open pipe contributes nothing");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
 }
