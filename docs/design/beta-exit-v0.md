@@ -21,7 +21,16 @@ New `src/bin/soak.rs`: `soak <seconds>` alternates
 `BASELINE`/`MULTI_SLOW` until the wall-clock deadline, printing
 each iteration's rendered report. Any iteration failing
 `passed()` exits nonzero immediately — a breach is signal, never
-averaged away. Each scenario already removes its scratch root
+averaged away.
+
+"Never averaged away" is a claim about the predicate, and it had no
+fixture: `eve-soak` carried no tests at all. `passed()` must require
+*every* declared threshold, so one green verdict cannot carry a red one
+— a soak reporting PASS over a run whose acknowledged prefix did not
+reopen, or whose quota never refused, is the averaging this forbids
+(`one_breached_threshold_fails_the_whole_report`, which moves one
+measurement at a time so a failure names the threshold breached rather
+than "some threshold"). Each scenario already removes its scratch root
 (`EVE_SOAK_KEEP` unset), so an 8h loop cannot fill `/tmp`.
 
 `dist/soak-8h.sh` builds the runner plus the `fixture-good`

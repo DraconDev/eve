@@ -1,0 +1,150 @@
+//! The soak gate: a breach is signal, never averaged away.
+//!
+//! `eve-soak` carried no tests at all, and the predicate below decides
+//! whether the beta-exit soak reports SOAK PASS. Getting it wrong is the
+//! quiet version of the failure the design forbids: a run that keeps
+//! going and reports the average.
+use eve_soak::report::ScenarioReport;
+use eve_soak::thresholds::Thresholds;
+
+/// A scenario whose every declared threshold is comfortably met, so a
+/// fixture can move exactly one measurement and nothing else.
+fn all_good() -> ScenarioReport {
+    ScenarioReport::evaluate(
+        "baseline",
+        Thresholds::DECLARED,
+        /* accepted */ 1_000,
+        /* rejected */ 3,
+        /* saturation_rejections */ 1,
+        /* rss_growth_pct */ 1.0,
+        /* idle_cpu_pct */ 0.5,
+        /* fd_growth */ 0,
+        /* storage_total */ 4_096,
+        /* quota_budget */ 65_536,
+        /* within_budget */ true,
+        /* state_survived */ true,
+        /* high_water */ 42,
+        /* snapshot_failed_safely */ true,
+        /* snapshot_skipped_bytes */ 0,
+        /* snapshot_published */ true,
+        /* snapshot_bytes */ 512,
+        /* observer_converged */ true,
+        /* clean_shutdown */ true,
+        "segments=4".to_string(),
+        Some("quota: refused at 65_536".to_string()),
+        vec![],
+    )
+}
+
+/// A single breached threshold must fail the whole report, however many
+/// others pass.
+///
+/// The doc's words are "a breach is signal, never averaged away", and
+/// that is a claim about `all` versus `any` over the verdict rows. One
+/// green verdict must not be able to carry a red one — a soak that
+/// reported PASS over a run whose state did not survive would be exactly
+/// the averaging the design rules out.
+///
+/// Each case moves one measurement and leaves the rest green, so a
+/// failure names the threshold that was breached rather than "some
+/// threshold". The happy path is asserted first, because a predicate
+/// that always returns false would satisfy the breach cases on its own.
+#[test]
+fn one_breached_threshold_fails_the_whole_report() {
+    let good = all_good();
+    assert!(good.passed(), "a clean run passes: {}", good.render());
+
+    // rss_growth_pct above the declared maximum.
+    let rss_breach = ScenarioReport::evaluate(
+        "baseline",
+        Thresholds::DECLARED,
+        1_000,
+        3,
+        1,
+        /* rss_growth_pct */ f64::from(Thresholds::DECLARED.max_rss_growth_pct) + 1.0,
+        0.5,
+        0,
+        4_096,
+        65_536,
+        true,
+        true,
+        42,
+        true,
+        0,
+        true,
+        512,
+        true,
+        true,
+        "segments=4".to_string(),
+        None,
+        vec![],
+    );
+    assert!(
+        !rss_breach.passed(),
+        "rss growth over the declared maximum fails the report even though \
+         every other threshold is met: {}",
+        rss_breach.render()
+    );
+
+    // The acknowledged prefix failing to reopen is the most consequential
+    // breach there is, and it is gated by its own threshold flag.
+    let state_breach = ScenarioReport::evaluate(
+        "baseline",
+        Thresholds::DECLARED,
+        1_000,
+        3,
+        1,
+        /* idle_cpu_pct */ 0.5,
+        0.5,
+        0,
+        4_096,
+        65_536,
+        true,
+        /* state_survived */ false,
+        42,
+        true,
+        0,
+        true,
+        512,
+        true,
+        true,
+        "segments=4".to_string(),
+        None,
+        vec![],
+    );
+    assert!(
+        !state_breach.passed(),
+        "an unrecovered prefix fails the report on its own"
+    );
+
+    // Quota saturation that never rejected is the silent-history breach.
+    let saturation_breach = ScenarioReport::evaluate(
+        "baseline",
+        Thresholds::DECLARED,
+        1_000,
+        /* rejected */ 3,
+        /* saturation_rejections */ 0,
+        /* idle_cpu_pct */ 0.5,
+        0.5,
+        0,
+        4_096,
+        65_536,
+        true,
+        true,
+        42,
+        true,
+        0,
+        true,
+        512,
+        true,
+        true,
+        "segments=4".to_string(),
+        None,
+        vec![],
+    );
+    assert!(
+        !saturation_breach.passed(),
+        "quota that never refused fails the report: never delete history is \
+         a declared threshold, not a nicety"
+    );
+}
