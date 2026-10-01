@@ -472,3 +472,101 @@ fn cpu_delta_attributes_only_pids_present_in_both_snapshots() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A missing metric is reported "by name, never fabricated as zero".
+/// The all-missing case is covered — an empty proc dir, where every
+/// metric is absent. The *partial* case is not, and it is the harder
+/// one: a process that is genuinely in the tree, with a readable `stat`
+/// and an unreadable `fd` directory.
+///
+/// That shape is not exotic. It is what a process that exits between the
+/// directory listing and the `fd` read looks like, and it is what an
+/// unreadable `/proc/<pid>/fd` looks like. The two paths in the code
+/// differ: an unreadable `fd` records the absence per process and keeps
+/// the rest of the sample, while an unreadable `stat` drops the process
+/// entirely. So the report can contain a row with `fds=` while other
+/// rows carry numbers, and only the `missing` line distinguishes "we
+/// could not count this" from "this process used no descriptors".
+///
+/// The fixture is a synthetic proc entry with a `stat` and no `fd`
+/// directory, which is exactly the case the per-process branch exists
+/// for.
+#[test]
+fn a_process_whose_fd_dir_is_unreadable_is_reported_not_counted_zero() {
+    let root = scratch_root("partial-missing");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+    // No `fd` directory: count_fds returns None for this process alone.
+    std::fs::write(entry.join("comm"), "partial").expect("comm");
+    // Built from the indices the parser reads rather than counted by
+    // hand: state(0) ppid(1) ... utime(11) stime(12) ... num_threads(17)
+    // ... rss(21). An earlier draft wrote the fields positionally and
+    // mis-placed the thread count, which is exactly the class of mistake
+    // the paren fixture exists to prevent.
+    let mut fields = vec![0u64; 22];
+    fields[1] = 1; // ppid
+    fields[11] = 3; // utime
+    fields[12] = 4; // stime
+    fields[17] = 5; // num_threads
+    fields[21] = 1024; // rss pages
+    let after_comm: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match index {
+            // state and the tty/pgrp slots the parser skips over.
+            0 => "S".to_string(),
+            _ => value.to_string(),
+        })
+        .collect();
+    std::fs::write(
+        entry.join("stat"),
+        format!("{} (partial) {}\n", pid, after_comm.join(" ")),
+    )
+    .expect("stat");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    let sample = snapshot
+        .processes
+        .iter()
+        .find(|process| process.pid == pid)
+        .expect("the process is still sampled: its stat read fine");
+
+    // Present, with the rest of the metrics resolved.
+    assert_eq!(
+        sample.threads,
+        Some(5),
+        "threads resolved, so this is a partial absence and not an empty tree"
+    );
+    assert!(sample.rss_bytes.is_some(), "and rss resolved too");
+    assert!(
+        sample.fds.is_none(),
+        "while fds is absent rather than counted as zero"
+    );
+
+    // The absence is named, exactly once, and only for what was missing.
+    assert_eq!(
+        snapshot.missing,
+        vec!["fds"],
+        "only the unreadable metric is named: {:?}",
+        snapshot.missing
+    );
+    let text = render_tree(&snapshot);
+    assert!(
+        text.contains("missing: fds"),
+        "and the rendered report names it: {text}"
+    );
+    assert!(
+        !text.contains("missing: tree"),
+        "without degrading into the all-missing shape: {text}"
+    );
+    // The row itself shows an absent value, which is why the missing
+    // line has to be there for the row to mean anything.
+    assert!(
+        text.contains("fds=") && !text.contains("fds=0"),
+        "the row shows no count rather than a fabricated zero: {text}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}

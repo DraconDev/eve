@@ -95,7 +95,22 @@ exercised: one fixture kills its child before scanning, and the idle-window
 fixture holds a `sleep` alive across both snapshots, so every pid appears
 in both and the two edge branches never run. Both are now driven from a
 synthetic proc tree where a child exits and another starts inside the
-window (`cpu_delta_attributes_only_pids_present_in_both_snapshots`). The scan
+window (`cpu_delta_attributes_only_pids_present_in_both_snapshots`).
+
+"Never fabricated as zero" has a harder half than the empty-tree case the
+fixtures cover. A process that is genuinely in the tree with a readable
+`stat` and an unreadable `fd` directory — what a process that exits between
+the listing and the `fd` read looks like — records the absence per process
+and keeps the rest of the sample. The report can therefore carry a row with
+no fd count while other rows carry numbers, and only the `missing` line
+distinguishes "we could not count this" from "this process used no
+descriptors". The all-missing fixture cannot reach that shape; it is now
+driven directly (`a_process_whose_fd_dir_is_unreadable_is_reported_not_counted_zero`).
+
+A note on the fds count itself: it includes the descriptor the reader holds
+open while walking `/proc/<pid>/fd`, so every process is biased by one. That
+is harmless for the soak gate, which compares two snapshots and cancels a
+constant offset in the delta, and it is left alone deliberately. The scan
 **recurses** into subdirectories, and both of its edges are refusals rather
 than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
 
