@@ -51,7 +51,15 @@ mis-charge shows: every total stays plausible while a caller reading
 `usage().snapshots` to decide whether a publication fits reads the wrong
 number (`the_session_root_scan_charges_each_file_class_to_its_own_category`).
 
-Opening a session scans the whole root and classifies every file. The scan
+Opening a session scans the whole root and classifies every file. Two
+independent walks do that classification — the quota ledger's own scan and
+the observe crate's `snapshot_storage` — and the soak gate reports the
+observe number while the gate charges the ledger. Their agreement was
+enforced only by a `debug_assert_eq!` inside `snapshot_storage`, which is
+compiled out of a release build, so the build a soak actually runs in
+checked nothing. They are now compared category by category on a real
+session layout, because a total can match while two categories swap
+(`the_observe_walk_and_the_quota_ledger_agree_category_by_category`). The scan
 **recurses** into subdirectories, and both of its edges are refusals rather
 than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
 

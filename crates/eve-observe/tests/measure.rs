@@ -169,3 +169,94 @@ fn session_storage_refuses_foreign_files() {
     assert!(error.contains("foreign"), "refusal names the cause");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The observe crate and the quota ledger account for the same session
+/// root with two independent implementations: `snapshot_storage` walks
+/// the tree and attributes each file to a category itself, while
+/// `QuotaLedger::scan` does its own scan. The soak gate reports the
+/// observe number, so if the two ever disagree the report and the
+/// budget being charged are different numbers.
+///
+/// Nothing compared them. The only cross-check is a
+/// `debug_assert_eq!(bytes, usage)` inside `snapshot_storage`, which
+/// is compiled out of a release build — precisely the build a soak
+/// runs in. So the agreement this relies on was checked in debug and
+/// assumed in the gate.
+///
+/// The fixture is the existing deterministic session layout, and the
+/// assertion is per category rather than on a total: a total can match
+/// while two categories swap, and the per-category numbers are what the
+/// report prints.
+#[test]
+fn the_observe_walk_and_the_quota_ledger_agree_category_by_category() {
+    let root = scratch_root("ledger-agreement");
+    // The same deterministic layout the attribution fixture uses.
+    std::fs::write(root.join("seg-0001.evej"), vec![0u8; 100]).expect("segment");
+    std::fs::write(root.join("writer.lock"), b"lock").expect("lock");
+    std::fs::write(root.join("a.tmp"), b"scratch-a").expect("scratch a");
+    std::fs::write(root.join("b.tmp"), b"scratch-b").expect("scratch b");
+
+    let snapshot = snapshot_storage(&root, 1 << 30, 0).expect("observe scan succeeds");
+    let ledger = eve_core::quota::QuotaLedger::scan(
+        eve_core::quota::QuotaConfig {
+            budget_bytes: 1 << 30,
+        },
+        &root,
+    )
+    .expect("ledger scan succeeds");
+    let usage = ledger.usage();
+
+    // Bytes, not file counts: the two walks expose both, but only the
+    // accounted byte totals are what the ledger charges and what the
+    // report prints. Comparing counts to bytes would pass for the wrong
+    // reason on a coincidentally-equal fixture.
+    assert_eq!(
+        snapshot.bytes.segments, usage.segments,
+        "segments agree between the two accounting walks"
+    );
+    assert_eq!(
+        snapshot.bytes.recovery, usage.recovery,
+        "recovery evidence agrees"
+    );
+    assert_eq!(
+        snapshot.bytes.locks, usage.locks,
+        "locks agree between the two accounting walks"
+    );
+    assert_eq!(snapshot.bytes.snapshots, usage.snapshots, "snapshots agree");
+    assert_eq!(
+        snapshot.bytes.temp, usage.temp,
+        "temp agrees: the soak reports the observe walk, and the gate \
+         charges the ledger"
+    );
+    assert_eq!(snapshot.bytes.caches, usage.caches, "caches agree");
+
+    // A whole-tree agreement is implied by the parts, but stating it
+    // catches a category that exists on one side only.
+    let observed: u64 = [
+        snapshot.bytes.segments,
+        snapshot.bytes.recovery,
+        snapshot.bytes.locks,
+        snapshot.bytes.snapshots,
+        snapshot.bytes.temp,
+        snapshot.bytes.caches,
+    ]
+    .into_iter()
+    .sum();
+    let charged: u64 = [
+        usage.segments,
+        usage.recovery,
+        usage.locks,
+        usage.snapshots,
+        usage.temp,
+        usage.caches,
+    ]
+    .into_iter()
+    .sum();
+    assert_eq!(
+        observed, charged,
+        "the observe total matches the ledger total, so no category is \\
+         counted by one walk and missed by the other"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
