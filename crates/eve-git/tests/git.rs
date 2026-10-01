@@ -920,3 +920,81 @@ fn not_found_distinguishes_a_missing_path_from_a_non_repository() {
     // Nothing was created on the way to either refusal.
     assert!(!missing.exists(), "a refused call creates nothing");
 }
+
+/// `path` is "one literal pathspec (no globbing performed by the
+/// plugin)" (`docs/design/git-plugin-v0.md`).
+///
+/// The load-bearing half is that the plugin emits `--` before the
+/// path, so a caller-controlled value that looks like an option is
+/// inert: `--stat` must not switch git into stat format and
+/// `--cached` must not switch it to the staged diff. No fixture
+/// covered a `-`-leading path.
+///
+/// The second half is that "no globbing" describes *the plugin*, not
+/// git: `*.txt` is passed through verbatim, so git's own pathspec
+/// matching still applies. That is the distinction the doc's wording
+/// exists to preserve, and it is easy to break by having the plugin
+/// pre-filter.
+#[test]
+fn a_diff_path_is_literal_and_cannot_become_a_git_option() {
+    let git = git_binary();
+    let repo = init_repo(&git, "path-is-literal");
+    std::fs::write(repo.join("normal.txt"), b"one\n").expect("fixture");
+    fixture(&git, &repo, &["add", "normal.txt"]);
+    fixture(&git, &repo, &["commit", "-m", "base"]);
+    // An unstaged edit: the diff is non-empty without a pathspec.
+    std::fs::write(repo.join("normal.txt"), b"two\n").expect("fixture");
+    // A staged edit, so `--cached` would visibly change the answer.
+    std::fs::write(repo.join("staged.txt"), b"s\n").expect("fixture");
+    fixture(&git, &repo, &["add", "staged.txt"]);
+
+    let mut supervised = spawn(&git);
+    let mut diff = |path: Option<&str>| -> String {
+        let params = match path {
+            Some(p) => format!(r#"{{"repo": "{}", "path": "{}"}}"#, repo.display(), p),
+            None => format!(r#"{{"repo": "{}"}}"#, repo.display()),
+        };
+        String::from_utf8(call(&mut supervised, "git/diff", &params).expect("diff works"))
+            .expect("diff is UTF-8")
+    };
+
+    let unstaged = diff(None);
+    assert!(
+        unstaged.contains("normal.txt"),
+        "the unstaged edit shows without a pathspec: {unstaged:?}"
+    );
+
+    // Option-shaped paths are treated as pathspecs, i.e. they match
+    // nothing here and the diff comes back empty. If `--` were not
+    // emitted, git would read these as options and each would change
+    // the output instead.
+    for looks_like_an_option in ["--stat", "--cached", "-p", "--name-only"] {
+        assert_eq!(
+            diff(Some(looks_like_an_option)),
+            "",
+            "{looks_like_an_option:?} must be an inert pathspec, not an option"
+        );
+    }
+
+    // A real path still works, and a glob is the plugin's to pass
+    // through untouched - git, not the plugin, expands it.
+    assert!(
+        diff(Some("normal.txt")).contains("normal.txt"),
+        "a literal path selects its file"
+    );
+    // A glob reaches git untouched, so git's own pathspec rules apply -
+    // and they are not shell rules: git's `*` matches across
+    // directories, which a shell glob would not. That difference is
+    // why "no globbing performed by the plugin" is load-bearing rather
+    // than a promise that globbing never happens.
+    std::fs::create_dir_all(repo.join("sub")).expect("fixture");
+    std::fs::write(repo.join("sub/nested.txt"), b"nested\n").expect("fixture");
+    fixture(&git, &repo, &["add", "sub/nested.txt"]);
+    fixture(&git, &repo, &["commit", "-m", "nested"]);
+    std::fs::write(repo.join("sub/nested.txt"), b"edited\n").expect("fixture");
+    let globbed = diff(Some("*.txt"));
+    assert!(
+        globbed.contains("sub/nested.txt"),
+        "git's `*` crosses directories; a shell glob would not: {globbed:?}"
+    );
+}

@@ -84,7 +84,13 @@ provoke a refresh.
 
 - Runs `git diff --no-color --no-ext-diff [--cached] [-- path]`.
   `staged` defaults false; `path`, when given, is one literal
-  pathspec (no globbing performed by the plugin).
+  pathspec. The plugin emits `--` before it, so a caller-supplied
+  value that looks like an option is inert — `--stat` or `--cached`
+  passed as `path` selects nothing rather than switching git's output
+  mode (`a_diff_path_is_literal_and_cannot_become_a_git_option`).
+  The value is passed through verbatim, so git's own pathspec rules
+  still apply; note these are not shell rules, since git's `*`
+  matches across directories.
 - Same 32768-byte cap and truncation marker.
 
 `git/log {repo, limit?} -> oneline list`
