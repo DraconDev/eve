@@ -43,6 +43,30 @@ is billed for a call that never ran
 `read_only_refuses_mutating_loadout_tools_before_dispatch`,
 `model_sandbox_refusal_is_visible_without_an_approval_record`).
 
+The `workspace` mount is enforced inside the namespace script, and it
+fails closed: the read-only remount is written
+`mount -o remount,bind,ro … || fail "workspace read-only remount
+failed"`, and `fail` prints `EVE_SANDBOX: …` and exits **125** before
+the command runs at all. A chroot that never reached its setup check
+exits 125 the same way.
+
+125 alone is ambiguous — it is also git's "cannot exec" code, and a
+user command may legitimately exit 125 — so the setup failure is
+disambiguated by a handshake rather than the status alone. The script
+creates a marker inside the jail and the host checks it afterwards
+(`sandbox_started`); `fail` exits without creating it, so *marker absent
+plus 125* means the sandbox never came up, while *marker present plus
+125* means the user's own command chose that code.
+
+**This path has no automated coverage.** Exercising it needs namespace
+privileges a test host may not have, so a gate built on it would be
+environment-dependent and flaky — worse than no gate. The `workspace`
+tests that do exist (`sandbox_workspace_confines_edits`,
+`sandbox_workspace_edit_links_refuse_end_to_end`) cover the *host edit
+resolver*, which is the `/edit` path, not the shell's mount. The mount,
+the remount, and the 125 handshake are verified by construction and by
+reading, and that is the honest state of it.
+
 `workspace` is enforceable for the host shell, not a claim of
 subprocess isolation. The active loadout's `bash/run` child retains
 ambient user authority even in this mode; use an external container
