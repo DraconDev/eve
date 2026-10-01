@@ -1156,3 +1156,81 @@ fn hook_note_text_is_sanitised_to_ascii_graphics() {
         "and the length bound still applies to them"
     );
 }
+
+/// Session event fields and hook notes disagree about non-ASCII, and
+/// the disagreement is deliberate enough to pin.
+///
+/// The crate has two bounding paths. `head`, used for hook notes and
+/// deny reasons, keeps a character only when it is ASCII graphic or a
+/// literal space, so `héllo wörld` arrives as `h llo w rld`
+/// (`hook_note_text_is_sanitised_to_ascii_graphics`). `bounded_text`,
+/// used for session event fields, rejects only *control* characters and
+/// hands the rest to `esc`, which passes non-ASCII through verbatim.
+///
+/// Both are defensible in isolation. They are not interchangeable, and
+/// nothing said so. A future tidy-up that "unified" them — routing
+/// session fields through `head`, or having `esc` sanitise — would
+/// quietly start replacing accented tool names with spaces in lifecycle
+/// frames, which is exactly the kind of change that looks like a
+/// refactor and behaves like data loss.
+///
+/// The second half is subtler. `esc` has working branches for tab,
+/// newline, and carriage return, but `bounded_text` refuses any control
+/// character before `esc` sees it. So for session events those escape
+/// branches are unreachable: a tab in a tool name fails the whole event
+/// rather than being escaped into `"a\tb"`. That is the safer of the two
+/// choices — a refusal is visible, an escaped control character is
+/// something a downstream parser has to agree about — and it is worth
+/// having a test that says so before anyone "helpfully" reorders the
+/// checks.
+#[test]
+fn session_event_fields_keep_non_ascii_but_refuse_control_characters() {
+    use eve_hooks::wire::session_event;
+    use eve_hooks::SessionEvent;
+
+    let event = |tool: &str| SessionEvent::ToolCompleted {
+        session: SessionId::new("s").expect("a valid session id"),
+        tool: tool.to_string(),
+        ok: true,
+    };
+
+    // Non-ASCII survives intact, unlike the same text in a hook note.
+    let accented = "héllo wörld";
+    let body = String::from_utf8(session_event(&event(accented)).expect("accents encode"))
+        .expect("utf-8 body");
+    assert!(
+        body.contains(accented),
+        "a session field keeps its accents verbatim, where a hook note \
+         would blank them: {body}"
+    );
+
+    // And so does text outside the Basic Latin range, which `head` would
+    // reduce to spaces.
+    let cjk = "日本語";
+    let body_cjk =
+        String::from_utf8(session_event(&event(cjk)).expect("CJK encodes")).expect("utf-8 body");
+    assert!(
+        body_cjk.contains(cjk),
+        "and text with no ASCII graphic characters at all survives: {body_cjk}"
+    );
+
+    // Control characters are refused outright rather than escaped, even
+    // though esc() knows how to escape them.
+    let err = session_event(&event("a\tb")).expect_err("a tab in a field is refused");
+    assert_eq!(
+        err, "session event field exceeds its bound",
+        "and it is refused as a bound failure, before escaping: {err}"
+    );
+    let err_nl = session_event(&event("a\nb")).expect_err("a newline in a field is refused");
+    assert_eq!(err_nl, err, "the same guard covers newlines");
+
+    // Quoting is the escape path that IS reachable, and it is exact: a
+    // quote in a tool name must not terminate the JSON string early.
+    let quoted =
+        String::from_utf8(session_event(&event("say \"hi\"")).expect("a quoted field encodes"))
+            .expect("utf-8 body");
+    assert!(
+        quoted.contains(r#""tool":"say \"hi\"""#),
+        "a quote is escaped, so the field cannot break out of its string: {quoted}"
+    );
+}

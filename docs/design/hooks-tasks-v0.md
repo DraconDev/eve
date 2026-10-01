@@ -53,7 +53,21 @@ optional `{\"note\":\"...\"}` reply shape used by post-tool hooks. Hook
 text is sanitised before it is stored, and the filter is broader than it
 may look: a character survives only if it is ASCII graphic or a literal
 space, so **every accented letter, CJK character, and emoji is replaced
-by a space**. A hook replying `héllo wörld` leaves the host holding
+by a space**. Session event fields deliberately do *not* do this: they
+reject control characters only and encode non-ASCII verbatim, so a
+lifecycle frame keeps an accented or CJK tool name intact
+(`session_event_fields_keep_non_ascii_but_refuse_control_characters`).
+The two paths are not interchangeable and the difference is intentional:
+routing session fields through the note sanitiser would replace tool
+names with spaces in lifecycle frames, which looks like a refactor and
+behaves like data loss.
+
+Control characters in a session field are refused outright rather than
+escaped, even though the JSON encoder knows how to escape them. A
+refusal is visible; an escaped control character is something every
+downstream parser has to agree about. Quoting is the escape path that
+is reachable, and it is exact — a quote in a tool name cannot terminate
+its string early. A hook replying `héllo wörld` leaves the host holding
 `h llo w rld`, and a note written entirely in a non-English language
 arrives as a run of spaces. Nothing errors and the length is still
 right — the content is simply gone. Control characters are sanitised for
