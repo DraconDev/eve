@@ -13,10 +13,19 @@ escapes are accepted per JSON).
 
 | Method | Params | Effect | Bounds |
 | --- | --- | --- | --- |
-| `fs/read` | `path`, `offset?` (int, default 0), `limit?` (int, default 32768) | Returns the byte range as output | `limit ≤ 32768`; `offset` within file; output under the 64 KiB call cap |
+| `fs/read` | `path`, `offset?` (int, default 0), `limit?` (int, default 32768) | Returns the byte range as output | `limit ≤ 32768` (inclusive); `offset` in `0..=len`; output under the 64 KiB call cap |
 | `fs/list` | `path` | Returns newline-joined entry names (sorted, no `.`/`..`) | ≤ 1024 entries; names only, never recursive |
 | `fs/write` | `path`, `content` | Creates or replaces the whole file | `content ≤ 65536` bytes; parent must exist; never creates parent dirs |
 | `fs/edit` | `path`, `expected`, `replacement` | Replaces the single occurrence of `expected` | `expected` non-empty, exactly one occurrence or conflict; atomic via temp+rename |
+
+The read window's three edges are drawn deliberately and are pinned by
+`a_read_window_is_bounded_and_reports_which_bound_it_broke`: a
+**negative** `offset`/`limit` is `-32602` malformed, not `-32013`
+too-large, so "you asked for something impossible" stays distinct from
+"this exceeds a bound"; `offset` in `0..=len` is legal and `offset ==
+len` reads an empty window rather than failing; and `limit ==
+32768` is accepted, the cap being inclusive. `limit: 0` is likewise
+legal and reads nothing.
 
 `fs/edit` is the exact-edit primitive: zero occurrences means the
 file changed underneath the caller (stale edit → conflict error, no

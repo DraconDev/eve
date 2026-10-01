@@ -768,3 +768,80 @@ fn a_non_utf8_entry_name_refuses_the_whole_listing() {
         "the refusal is not a lockout of the root"
     );
 }
+
+/// `fs/read`'s `offset?`/`limit?` bounds, as the code actually draws
+/// them.
+///
+/// `docs/design/fs-plugin-v0.md` says only "`limit ≤ 32768`; `offset`
+/// within file", which leaves three things unstated and none of them
+/// covered: a **negative** offset or limit is malformed (`-32602`),
+/// not too-large; **`offset == len` is legal** and yields an empty
+/// read, so "within file" means up to and including the end; and the
+/// cap is **inclusive**, `limit == MAX_READ_BYTES` reads fine.
+///
+/// `limits_and_failures_map_to_taxonomy` proves only the outside:
+/// `MAX_READ_BYTES + 1` and an offset past the end are `-32013`.
+#[test]
+fn a_read_window_is_bounded_and_reports_which_bound_it_broke() {
+    let root = workspace("read-window");
+    std::fs::write(root.join("abc.txt"), b"abc").expect("fixture");
+    let mut supervised = spawn(&root);
+    let path = root.join("abc.txt").display().to_string();
+    let mut read = |params: &str| call(&mut supervised, "fs/read", params);
+    let at = |extra: &str| {
+        if extra.is_empty() {
+            format!(r#"{{"path": "{path}"}}"#)
+        } else {
+            format!(r#"{{"path": "{path}", {extra}}}"#)
+        }
+    };
+
+    // A negative window is malformed params, a *different* code from the
+    // too-large that an over-cap limit gets. A caller distinguishing
+    // "you asked for something impossible" from "your file is too
+    // big" needs these to stay apart.
+    for bad in [
+        r#""offset": -1"#,
+        r#""limit": -1"#,
+        r#""offset": -1, "limit": -1"#,
+    ] {
+        assert_eq!(
+            read(&at(bad)).expect_err("a negative window is refused"),
+            -32602,
+            "{bad} is malformed, not too-large"
+        );
+    }
+
+    // `offset == len` is inside the file: it reads the empty tail
+    // rather than failing. "within file" means inclusive of the end.
+    assert_eq!(
+        read(&at(r#""offset": 3"#)).expect("offset at EOF is legal"),
+        Vec::<u8>::new(),
+        "an offset exactly at the end reads an empty window"
+    );
+    // One past it is not.
+    assert_eq!(
+        read(&at(r#""offset": 4"#)).expect_err("offset past the end fails"),
+        -32013,
+        "one byte past the end is too-large"
+    );
+
+    // The cap is inclusive at the top and accepts a zero-length window
+    // at the bottom.
+    assert!(
+        read(&at(&format!(r#""limit": {MAX_READ_BYTES}"#))).is_ok(),
+        "limit exactly at the cap is accepted"
+    );
+    assert_eq!(
+        read(&at(r#""limit": 0"#)).expect("a zero-length window is legal"),
+        Vec::<u8>::new(),
+        "limit 0 reads nothing rather than failing"
+    );
+
+    // Omitting both uses the documented defaults.
+    assert_eq!(
+        read(&at("")).expect("a bare read works"),
+        b"abc".to_vec(),
+        "default offset 0 and default limit cover a small file"
+    );
+}
