@@ -65,6 +65,14 @@ asked, never dispatched:
   policy is consulted at all — a malformed call is never approved, never
   asked, and never reaches an approver
   (`schema_rejects_before_policy_is_consulted`).
+
+  "Bounded" is worth reading precisely: the reader bounds **nesting**
+  (32 levels, in both arrays and objects) and bounds nothing else. It
+  places no cap on total input size — a very wide flat document parses
+  fine. The byte bound lives one layer up, in the frame decoder's
+  1 MiB `MAX_FRAME_BYTES`, which is enforced on both encode and decode
+  and boundary-tested there. A caller reaching this reader by some route
+  that bypasses framing inherits a depth guard and no size guard.
 - Required fields present with matching kinds; optional fields, when
   present, match; **unknown fields rejected** (strict: catches agent
   hallucinations at the gate, documented as v0 strictness).
