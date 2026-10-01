@@ -59,7 +59,21 @@ enforced only by a `debug_assert_eq!` inside `snapshot_storage`, which is
 compiled out of a release build, so the build a soak actually runs in
 checked nothing. They are now compared category by category on a real
 session layout, because a total can match while two categories swap
-(`the_observe_walk_and_the_quota_ledger_agree_category_by_category`). The scan
+(`the_observe_walk_and_the_quota_ledger_agree_category_by_category`).
+
+The reports those numbers reach are redacted, with one gap recorded here
+rather than assumed closed. The session root renders as `<session>` and
+the storage report carries counts only, so no path appears. Process names
+are documented as "basename of the executable (never a full path)", but
+`read_name` copies `/proc/<pid>/comm` through verbatim — no basename step,
+no truncation. `comm` is the kernel's 16-byte task name rather than a
+path, so this is a narrow exposure rather than a leak of session
+contents; still, a process that execs with a path-shaped `argv[0]` has
+everything up to the cap carried into the report that a beta exit rests
+on. The behaviour is pinned as it is
+(`a_process_name_from_proc_is_carried_through_without_path_filtering`), so
+adding the promised basename step surfaces as a failing fixture rather
+than as a silent improvement. The scan
 **recurses** into subdirectories, and both of its edges are refusals rather
 than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
 

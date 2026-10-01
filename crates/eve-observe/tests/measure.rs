@@ -260,3 +260,74 @@ fn the_observe_walk_and_the_quota_ledger_agree_category_by_category() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// `ProcessSample::name` is documented as "Basename of the executable
+/// (never a full path)", and the module promises reports carry
+/// "processes by basename". Nothing enforces either: `read_name` copies
+/// `/proc/<pid>/comm` through verbatim, with no path stripping and no
+/// truncation.
+///
+/// `comm` is the kernel's 16-byte task name, not a path — but it is set
+/// from `argv[0]`, and a process may exec with an `argv[0]` that looks
+/// like a path. Everything up to the kernel's cap would then be rendered
+/// into the report, and the report is gate evidence that gets attached to
+/// a beta-exit decision.
+///
+/// The fixture drives a synthetic proc tree rather than spawning
+/// anything, so the case is exact rather than dependent on whatever the
+/// host kernel happens to put in `comm`. It pins what the report
+/// actually emits today; if a basename step is added later this
+/// assertion is where it will be noticed.
+#[test]
+fn a_process_name_from_proc_is_carried_through_without_path_filtering() {
+    let root = scratch_root("proc-name");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+
+    // A `/proc/<pid>/stat` whose comm is path-shaped, and a matching
+    // `comm` file. The kernel allows both to hold an `argv[0]`-derived
+    // string; only the length is capped.
+    let comm = "/secret/path/bin";
+    std::fs::write(entry.join("comm"), comm).expect("comm");
+    std::fs::write(
+        entry.join("stat"),
+        format!(
+            "{} ({}fake) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n",
+            pid, pid
+        ),
+    )
+    .expect("stat");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    let sample = snapshot
+        .processes
+        .iter()
+        .find(|process| process.pid == pid)
+        .expect("the sampled process is present");
+
+    // What the code does today: the field is whatever `comm` held, with
+    // no basename step. Recorded so the gap is visible rather than
+    // implied by a struct comment.
+    assert_eq!(
+        sample.name, comm,
+        "the name is `/proc/<pid>/comm` verbatim; nothing reduces it to a \
+         basename, so a path-shaped argv[0] survives into the report"
+    );
+
+    // And the report prints it, which is the part that matters: this is
+    // the text attached to a gate decision.
+    let text = render_tree(&snapshot);
+    assert!(
+        text.contains(comm),
+        "the rendered report carries the comm value: {text}"
+    );
+    assert!(
+        !text.contains("<session>"),
+        "the storage report redacts the session root, but process names are \
+         redacted only by whatever the kernel happened to put in comm"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
