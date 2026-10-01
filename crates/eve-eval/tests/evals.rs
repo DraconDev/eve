@@ -62,6 +62,63 @@ fn script_b() -> Vec<eve_eval::ScriptEvent> {
 }
 
 #[test]
+fn a_harness_failure_is_reported_as_harness_and_never_as_a_model_verdict() {
+    // `eve eval run` is documented as reporting three per-fixture
+    // verdicts - MATCH / MISMATCH / HARNESS - and every fixture so far
+    // has produced only the first two. HARNESS is the one that must
+    // never be confused with the others: it means the replay itself
+    // could not run, so the model is not implicated at all. Mapping
+    // that onto Mismatch would blame a healthy model for a harness
+    // bug, and because every other fixture replays green, a suite
+    // whose one bad image produced a model verdict would still look
+    // like an ordinary single-fixture regression.
+    let dir = scratch("harness-verdict");
+    let fixture = record(&dir, "scripted-openai", "gpt-x", &echo_tool(), &script_a())
+        .expect("records a healthy fixture");
+
+    // The contrast that gives the verdict its meaning: replayed
+    // against a fresh real directory, the same fixture matches.
+    let replay_dir = scratch("harness-verdict-replay");
+    assert!(matches!(
+        run_fixture(&replay_dir, &fixture),
+        EvalVerdict::Match
+    ));
+    let _ = std::fs::remove_dir_all(&replay_dir);
+
+    // A fixture whose catalog cannot even be staged is a harness
+    // problem, not a model one: the replay fails before the model is
+    // asked to reproduce anything. `session_catalog` stages each name,
+    // so an unusable one is refused before a session is opened.
+    let mut unstaggable = fixture.clone();
+    unstaggable.catalog_tools = vec![String::new()];
+    let harness_dir = scratch("harness-verdict-unstaggable");
+    let verdict = run_fixture(&harness_dir, &unstaggable);
+    match &verdict {
+        EvalVerdict::Harness(detail) => {
+            assert!(
+                !detail.is_empty(),
+                "a harness verdict says what went wrong, so it is actionable"
+            );
+        }
+        other => panic!("a replay that cannot start is a harness verdict, got {other:?}"),
+    }
+    // And it is specifically not a mismatch, which would be a claim
+    // about the model, nor a match, which would be a claim that the
+    // model reproduced the recording. Neither is supportable here.
+    assert!(
+        !matches!(verdict, EvalVerdict::Mismatch { .. }),
+        "an unrunnable replay says nothing about the model, so it must \
+         not be reported as a mismatch: {verdict:?}"
+    );
+    assert!(
+        !matches!(verdict, EvalVerdict::Match),
+        "and it certainly did not reproduce the recording: {verdict:?}"
+    );
+    let _ = std::fs::remove_dir_all(&harness_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn healthy_pairs_pass_after_file_round_trip() {
     let dir = scratch("healthy");
     let fixtures = [
