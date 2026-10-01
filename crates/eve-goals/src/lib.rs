@@ -740,6 +740,97 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The advisory checkpoint reference is shape-only, and the shape is
+    /// 1..=64 bytes of `[A-Za-z0-9._+-]`.
+    ///
+    /// The design note makes two claims here and the first is the
+    /// interesting one: "the ledger checks only the name shape, **never
+    /// the snapshot's existence**. Checkpoint truth lives with the
+    /// checkpoint store." A progress record may name a checkpoint before
+    /// that checkpoint exists, so a validator that insisted on existence
+    /// would refuse legitimate records — and the signature enforces the
+    /// rule structurally: it takes a `&str` and has no path to check
+    /// against.
+    ///
+    /// "There is one rule for both sides" matters just as much.
+    /// `eve-cli` delegates its `/checkpoint` argument to this same
+    /// function, so a name the CLI accepts and a name the ledger accepts
+    /// are the same name by construction rather than by two
+    /// implementations agreeing. The class and the bound are therefore
+    /// pinned here at both ends, since that is the whole shared surface.
+    ///
+    /// The boundary is the assertion worth making: exactly 64 bytes is
+    /// admissible and 65 is not. An off-by-one in either direction is
+    /// invisible to any test that only tries obviously-valid names.
+    #[test]
+    fn a_checkpoint_ref_is_shape_only_and_bounded_at_sixty_four_bytes() {
+        use super::{valid_checkpoint_ref, MAX_GOAL_ID_SUFFIX_BYTES};
+        assert_eq!(MAX_GOAL_ID_SUFFIX_BYTES, 64, "the documented bound");
+
+        // Every documented class member is admissible, including the
+        // ones most likely to be rejected by an over-tight filter.
+        for name in [
+            "a",
+            "Z",
+            "0",
+            "9",
+            "with.dot",
+            "with_underscore",
+            "with-dash",
+            "with+plus",
+            "A1._-+",
+            "2026-10-01T00-00-00_abc",
+        ] {
+            assert!(
+                valid_checkpoint_ref(name),
+                "{name:?} is inside the documented class"
+            );
+        }
+
+        // Anything outside it is refused — whitespace and separators
+        // especially, since a reference becomes a path somewhere.
+        for name in [
+            "",
+            " leading",
+            "trailing ",
+            "with space",
+            "with/slash",
+            "with:colon",
+            "with\ttab",
+            "with\nnewline",
+            "with*star",
+            "with?query",
+            "with#hash",
+            "unicode-e\u{e9}",
+            "emoji-\u{1f980}",
+        ] {
+            assert!(
+                !valid_checkpoint_ref(name),
+                "{name:?} is outside the class and must be refused"
+            );
+        }
+
+        // The bound, both sides of it.
+        assert!(
+            valid_checkpoint_ref(&"a".repeat(MAX_GOAL_ID_SUFFIX_BYTES)),
+            "exactly the bound is admissible"
+        );
+        assert!(
+            !valid_checkpoint_ref(&"a".repeat(MAX_GOAL_ID_SUFFIX_BYTES + 1)),
+            "one byte over is not"
+        );
+
+        // The advisory half, stated as behaviour: a well-formed name for
+        // a checkpoint that exists nowhere is still valid. The validator
+        // has no path and does no I/O, so existence is not its question.
+        assert!(
+            valid_checkpoint_ref("no-such-checkpoint-9f3c"),
+            "an advisory reference is valid on shape alone, before the \
+             checkpoint it names exists"
+        );
+    }
+
     use super::*;
     use std::fs;
     use std::path::PathBuf;

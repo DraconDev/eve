@@ -30,7 +30,14 @@ active. Terminal records are final: reporting against a terminal
 goal fails without journaling.
 
 Progress records may name a checkpoint. The name is advisory: the
-ledger checks only the name shape, never the snapshot's existence.
+ledger checks only the name shape, never the snapshot's existence
+(`a_checkpoint_ref_is_shape_only_and_bounded_at_sixty_four_bytes`).
+That is structural as much as behavioural: the validator takes a `&str`
+and has no path to check against, so existence is not a question it can
+ask. The shape itself is pinned at both ends — 1..=64 bytes of
+`[A-Za-z0-9._+-]`, exactly 64 admissible and 65 not — because that shared
+surface is the whole reason `eve-cli` can delegate rather than keep a
+second copy that drifts.
 Checkpoint truth lives with the checkpoint store. There is one rule
 for both sides — `eve_goals::valid_storable_name`, 1..=64 bytes of
 `[A-Za-z0-9._+-]` — and `eve-cli`'s `/checkpoint` delegates to it, so
