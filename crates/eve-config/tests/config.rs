@@ -666,3 +666,92 @@ fn both_timeouts_are_ranged_and_quota_has_an_inclusive_floor() {
         "one byte under the floor names the bound"
     );
 }
+
+/// Two things the doc asserted loosely, pinned against what the code
+/// actually does.
+///
+/// **1. The file cap is inclusive.** `MAX_CONFIG_BYTES = 32768`;
+/// `missing_file_is_empty_layer_oversize_refused` proves 32769 is
+/// `TooLarge`, so nothing covered a file of *exactly* the cap, which
+/// is the value an operator is most likely to hit.
+///
+/// **2. Temp-dir fixtures do not pass with default umasks.** The doc
+/// said they do. They do not: every fixture in this file has to
+/// `chmod 0600` explicitly, because a file written under the common
+/// `umask 022` lands at 0644 and the load is refused with
+/// `UnsafePermissions` before the content is ever read. A contributor
+/// who trusted the doc would write a fixture, see a permissions
+/// failure on a file they believed was fine, and have no way to guess
+/// why.
+#[test]
+fn config_cap_is_inclusive_and_fixtures_need_explicit_0600() {
+    let root = scratch("cap-and-perms");
+    let mut config = Config::default();
+
+    // A file of exactly the cap loads, once its mode is safe.
+    let at_cap = root.join("at-cap");
+    let mut text = String::from("# pad\n");
+    while (text.len() as u64) < MAX_CONFIG_BYTES {
+        text.push('#');
+    }
+    text.push('\n');
+    text.truncate(MAX_CONFIG_BYTES as usize);
+    write(&at_cap, &text);
+    assert_eq!(
+        std::fs::metadata(&at_cap).expect("written").len(),
+        MAX_CONFIG_BYTES,
+        "fixture is exactly at the cap"
+    );
+    config
+        .load(&at_cap, LayerKind::User)
+        .expect("a file of exactly the cap is accepted");
+
+    // One byte more is still refused.
+    let over = root.join("over-cap");
+    let mut text = String::from("# pad\n");
+    while (text.len() as u64) <= MAX_CONFIG_BYTES {
+        text.push('#');
+    }
+    text.push('\n');
+    text.truncate(MAX_CONFIG_BYTES as usize + 1);
+    write(&over, &text);
+    assert!(
+        matches!(
+            config.load(&over, LayerKind::User),
+            Err(ConfigError::TooLarge { .. })
+        ),
+        "one byte over the cap is refused"
+    );
+
+    // The mode requirement, on a small and entirely valid file: a
+    // default-umask file is refused, and the content is never the
+    // reason.
+    let permissive = root.join("permissive");
+    std::fs::write(&permissive, "provider.model = mock-chat\n").expect("write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&permissive)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            let mut config = Config::default();
+            assert!(
+                matches!(
+                    config.load(&permissive, LayerKind::User),
+                    Err(ConfigError::UnsafePermissions { .. })
+                ),
+                "a default-umask file (mode {mode:o}) is refused"
+            );
+        }
+        // The same bytes at 0600 load.
+        std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        let mut config = Config::default();
+        config
+            .load(&permissive, LayerKind::User)
+            .expect("the same file at 0600 is accepted");
+    }
+}

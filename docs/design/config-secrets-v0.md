@@ -124,8 +124,16 @@ is group/other-readable or writable is refused with
 `UnsafePermissions` (octal mode in the message) before parsing
 (`group_readable_config_refused_before_parsing` — refused *before*
 parsing, so a permissive file never gets to influence a value).
-Secrets-adjacent settings deserve no weaker posture, and temp-dir
-test fixtures pass with default umasks.
+Secrets-adjacent settings deserve no weaker posture. **Test
+fixtures do not pass with default umasks** — this doc previously said
+they did, and they do not: under the common `umask 022` a written file
+lands at `0644` and the load is refused with `UnsafePermissions`
+before its content is ever read, so every fixture has to `chmod 0600`
+explicitly. Pinned alongside the inclusive file cap by
+`config_cap_is_inclusive_and_fixtures_need_explicit_0600`, which also
+covers `MAX_CONFIG_BYTES = 32768` being accepted at exactly its value
+— `missing_file_is_empty_layer_oversize_refused` proves only the byte
+over.
 
 ## No automatic execution of repo-suggested plugins
 
