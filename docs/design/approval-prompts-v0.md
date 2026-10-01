@@ -63,6 +63,21 @@ log is append-only truth.
 - Args are exactly `{"command": "…"}` (hand-rolled codec: the CLI
   ships no JSON dependency, and the gate schema-validates before
   the executor decodes). Anything else fails closed.
+
+  That last sentence is the *gate's* guarantee, not the codec's, and the
+  distinction is worth keeping. `decode_command` is a substring matcher:
+  it looks for `"command":"` anywhere in the payload rather than
+  anchoring at the first key, and it checks that the character after the
+  decoded value is `}` without checking that nothing follows that brace.
+  So `{"x":1,"command":"echo hi"}` and even
+  `{"command":"echo hi"} trailing` both decode, to `echo hi`
+  (`shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours`).
+  A wrong shape — a missing key, a space after the colon, an
+  unterminated string — is refused, and the gate rejects those before
+  the codec runs, so the normal path is unaffected. But the codec is
+  laxer than the sentence above implies, and a later refactor that has
+  to preserve this should be inheriting a decision rather than an
+  accident.
 - The executor stashes rendered output for display; the echoed
   `$ command` line excerpts at 512 chars so a long typed line never
   inflates the call's charge. **What actually bounds one call is the

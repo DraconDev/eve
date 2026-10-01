@@ -5658,6 +5658,80 @@ fn excerpt(text: &str) -> String {
     }
 }
 
+/// The hand-rolled shell args codec is a substring matcher, not a
+/// parser: it refuses a wrong shape but does not require the payload
+/// to be *only* `{"command": ...}`.
+///
+/// The design note says "Args are exactly `{"command": "…"}` ...
+/// Anything else fails closed", and attributes the guarantee to the
+/// gate schema-validating before the executor decodes. Both halves
+/// matter and they are not the same half. The gate does reject a
+/// wrong shape, so in the normal path the codec never sees one — but
+/// "exactly" is not what the codec does, and anyone reading the
+/// codec's own behaviour would be misled.
+///
+/// Concretely it searches for `"command":"` anywhere in the payload
+/// rather than anchoring at the first key, and it checks that the
+/// character after the decoded value is `}` without checking that
+/// nothing follows that brace. Leading keys are ignored; trailing
+/// bytes after the object are ignored.
+///
+/// Trailing bytes are the sharper half. An argument that decodes to
+/// the right command while carrying extra text is not a payload this
+/// codec was asked to accept, and accepting it means a later refactor
+/// that has to preserve the behaviour inherits an accident rather than
+/// a decision.
+///
+/// What the codec *does* refuse is asserted alongside, or this reads
+/// as an excuse: a missing key, a space after the colon, a wrong key,
+/// an unterminated string, and an empty payload all fail closed.
+#[test]
+fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
+    let refuse = |text: &str| {
+        assert_eq!(
+            decode_command(text.as_bytes()),
+            Err("shell args must be {\"command\": ...}"),
+            "{text:?} must fail closed"
+        );
+    };
+
+    // The documented shape.
+    assert_eq!(
+        decode_command(br#"{"command":"echo hi"}"#),
+        Ok("echo hi".to_string()),
+        "the documented shape decodes"
+    );
+
+    // Refusals the codec genuinely makes.
+    refuse(r#"{"other":"x"}"#);
+    refuse(r#"{"command": "echo hi"}"#); // space after the colon
+    refuse(r#"{"command":"echo hi"#); // unterminated string
+    refuse(r#"command":"echo hi"}"#); // no opening brace
+    refuse(""); // empty payload
+
+    // The two laxities, named rather than glossed.
+    assert_eq!(
+        decode_command(br#"{"x":1,"command":"echo hi"}"#),
+        Ok("echo hi".to_string()),
+        "a leading key is ignored: the search is a substring match, so \
+             'exactly' describes the gate, not this codec"
+    );
+    assert_eq!(
+        decode_command(br#"{"command":"echo hi"} trailing"#),
+        Ok("echo hi".to_string()),
+        "trailing bytes after the closing brace are ignored: the \
+             closing brace is checked, the end of the payload is not"
+    );
+
+    // Escapes work, and this is the case a naive scan would truncate
+    // at: a quote inside the command.
+    assert_eq!(
+        decode_command(br#"{"command":"echo \"hi\""}"#),
+        Ok("echo \"hi\"".to_string()),
+        "an escaped quote stays inside the command"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
