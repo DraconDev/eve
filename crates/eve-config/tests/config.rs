@@ -811,3 +811,90 @@ fn the_default_base_url_is_loopback_on_a_reserved_port() {
         "an unconfigured session never lands on the example port"
     );
 }
+
+/// A missing config file is an empty layer; anything else that cannot
+/// be read is an `Io` error.
+///
+/// `docs/design/config-secrets-v0.md` draws that line in a parenthesis
+/// — "explicit paths that fail to read for other reasons are `Io`
+/// errors" — and the empty half was covered by
+/// `missing_file_is_empty_layer_oversize_refused` while the `Io` half
+/// was not covered at all: `ConfigError::Io` appeared nowhere in this
+/// crate's four test files.
+///
+/// The distinction is the point. A missing optional file is normal and
+/// must stay silent, while an unreadable one means the operator's
+/// settings are not being applied - a typo, a wrong path, or a file
+/// they locked down. Collapsing the two would let Eve start with the
+/// user's configuration silently ignored.
+#[test]
+fn a_missing_config_layer_is_empty_but_an_unreadable_one_is_an_error() {
+    let root = scratch("read-errors");
+
+    // Missing is not an error: that layer is simply empty.
+    let mut config = Config::default();
+    config
+        .load(&root.join("not-here"), LayerKind::User)
+        .expect("a missing file is an empty layer, not a failure");
+    // And the layer really is empty: the values are exactly the
+    // built-in defaults, unchanged by a load that found nothing.
+    // (`provider.model` defaults to the empty string, "unset".)
+    let pristine = Config::default();
+    for key in [
+        "provider.model",
+        "provider.base_url",
+        "provider.api_key_env",
+        "plugins.allow",
+        "session.quota_bytes",
+    ] {
+        assert_eq!(
+            config.get(key).map(|(v, _)| v),
+            pristine.get(key).map(|(v, _)| v),
+            "{key} is untouched by a missing layer"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Present but unreadable: `Io`, naming the path.
+        let locked = root.join("locked");
+        std::fs::write(&locked, "provider.model = m\n").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let mut config = Config::default();
+        let error = config
+            .load(&locked, LayerKind::User)
+            .expect_err("an unreadable file must not be silently empty");
+        match &error {
+            ConfigError::Io { path, .. } => {
+                assert_eq!(path, &locked, "the error names the path that failed");
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+        // The rendered form is actionable, as the doc's error section
+        // requires for every variant.
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&locked.display().to_string()),
+            "and names it in the message: {rendered}"
+        );
+
+        // A directory in the config path also fails to read, so it is
+        // an `Io` error rather than an empty layer.
+        let as_dir = root.join("a-directory");
+        std::fs::create_dir_all(&as_dir).expect("mkdir");
+        let mut config = Config::default();
+        assert!(
+            matches!(
+                config.load(&as_dir, LayerKind::User),
+                Err(ConfigError::Io { .. })
+            ),
+            "a directory is unreadable as a file, not an empty layer"
+        );
+
+        // Restore the mode so the scratch dir can be cleaned up.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600))
+            .expect("restore mode");
+    }
+}

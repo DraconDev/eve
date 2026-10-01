@@ -57,6 +57,17 @@ session.quota_bytes = 1073741824
   reasons are `Io` errors)
   (`missing_file_is_empty_layer_oversize_refused`).
 
+  **That `Io` half was asserted nowhere** — `ConfigError::Io` appeared
+  in none of this crate's four test files, so the line between "normal
+  and silent" and "the operator's settings are not being applied" was
+  untested.
+  `a_missing_config_layer_is_empty_but_an_unreadable_one_is_an_error`
+  pins both sides: a missing file leaves the built-in defaults exactly
+  as a pristine `Config::default()`, while a mode-000 file, or a
+  directory at the config path, is `Io` naming the path. Collapsing
+  the two would let Eve start with the user's configuration silently
+  ignored.
+
 ## Settings
 
 `provider.base_url` (default `http://127.0.0.1:1/` — unroutable,
