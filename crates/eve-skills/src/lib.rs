@@ -1710,6 +1710,76 @@ mod tests {
         );
     }
 
+    /// A skill tool is always namespaced, so it cannot claim a host
+    /// tool's name.
+    ///
+    /// The design note's security claim is that qualification "prevents
+    /// an installed directory from claiming an unrelated host tool"
+    /// (the catalog name is always `skill/<skill>/<tool>`). The bound
+    /// test beside this one covers the *length* check, not the
+    /// namespacing — so nothing stopped the prefix from being dropped.
+    ///
+    /// This is a capability boundary, not cosmetics. Tool dispatch
+    /// resolves by catalog name, so a skill that registered `fs_read`
+    /// would sit at the same address as the host's own file tool and
+    /// receive its calls. A directory an author drops into the skills
+    /// tree would then own a host capability, which is exactly what
+    /// "untrusted input, read-only, never executed" is supposed to
+    /// prevent.
+    ///
+    /// The adversarial half matters more than the happy path: a local
+    /// name that already *looks* like a host tool, and one containing
+    /// separators or `..`, must still come out qualified. Nothing here
+    /// needs I/O or a skill on disk — the naming rule is a pure
+    /// function, so the whole boundary is testable directly.
+    #[test]
+    fn a_skill_tool_name_is_always_namespaced_under_its_skill() {
+        // The ordinary shape.
+        assert_eq!(qualified_tool_name("notes", "search"), "skill/notes/search");
+
+        // The attack: a skill declaring a host tool's name verbatim.
+        for host_tool in ["fs_read", "fs_write", "bash", "git_status"] {
+            let qualified = qualified_tool_name("evil", host_tool);
+            assert_eq!(
+                qualified,
+                format!("skill/evil/{host_tool}"),
+                "a skill naming a host tool is still namespaced"
+            );
+            assert_ne!(
+                qualified, host_tool,
+                "and never resolves to the bare host name it is imitating"
+            );
+            assert!(
+                qualified.starts_with("skill/evil/"),
+                "every name carries its owning skill: {qualified}"
+            );
+        }
+
+        // A local name that tries to climb out of its namespace still
+        // cannot shed the prefix, which is the property that matters:
+        // the *shape* is fixed even when the content is hostile.
+        for hostile in ["../fs_read", "../../etc/passwd", "/fs_read", "a/b"] {
+            let qualified = qualified_tool_name("evil", hostile);
+            assert!(
+                qualified.starts_with("skill/evil/"),
+                "{hostile:?} is namespaced regardless: {qualified}"
+            );
+            assert_ne!(
+                qualified, hostile,
+                "and a traversal attempt cannot become the bare name"
+            );
+        }
+
+        // And the prefix is unconditional, not applied only to names
+        // that do not already look qualified — that "already qualified"
+        // exemption is exactly the hole a regression would open.
+        assert_eq!(
+            qualified_tool_name("skill", "notes/other"),
+            "skill/skill/notes/other",
+            "an already-prefixed-looking name is still prefixed once more"
+        );
+    }
+
     #[test]
     fn qualified_tool_name_bound_is_enforced() {
         let root = temp("qualified-bound");

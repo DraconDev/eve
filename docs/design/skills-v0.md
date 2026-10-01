@@ -46,7 +46,17 @@ optional-params: draft:boolean
 Tool names are local to the skill. The catalog name is always
 `skill/<skill-name>/<tool-name>`, which prevents an installed directory from
 claiming an unrelated host tool (`qualified_tool_name_bound_is_enforced`
-covers the bound itself). Tool descriptions and the four scalar
+covers the bound itself; `a_skill_tool_name_is_always_namespaced_under_its_skill`
+covers the namespacing, which the bound test does not).
+
+The prefix is **unconditional**, and that is the security property. Tool
+dispatch resolves by catalog name, so a skill registering `fs_read` would
+sit at the same address as the host's own file tool and receive its
+calls — a directory dropped into the skills tree would own a host
+capability, which is exactly what treating skills as untrusted read-only
+input is meant to prevent. A local name that already looks like a host
+tool, or one carrying `../`, still comes out prefixed: the shape is fixed
+even when the content is hostile. Tool descriptions and the four scalar
 parameter kinds (`string`, `integer`, `number`, `boolean`) map directly to
 Eve's existing `ToolDescriptor`/`ParamSchema` contract.
 
