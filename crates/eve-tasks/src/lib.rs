@@ -780,6 +780,108 @@ mod tests {
             Err(TaskError::InvalidLabel)
         );
     }
+    /// Task ids are manager-generated and never reused.
+    ///
+    /// The design note says ids are `task-N` and "never reused by that
+    /// manager". Nothing asserted it, and the existing history test
+    /// submits exactly one task — so the property was never under any
+    /// pressure.
+    ///
+    /// It matters because an id is the only thing tying a completion
+    /// report back to the work that produced it. Recycle one and a late
+    /// report can be filed against the wrong task, with no error anywhere:
+    /// the ids all exist, they are all well-formed, and the history is
+    /// simply wrong. `poll_completed` is documented as deterministic *by
+    /// task id*, so a reused id makes that determinism a lie too.
+    ///
+    /// The generator is a monotonic counter, which makes the property
+    /// easy to lose by accident. Deriving an id from the size of the
+    /// active set — or from a freed slot — is a perfectly
+    /// reasonable-looking implementation that reuses ids the moment a
+    /// task completes and leaves the set. So the fixture cycles through
+    /// more tasks than the active and report bounds can hold, forcing
+    /// completions, drains, and history eviction between submissions.
+    /// That is the state in which a recycling implementation first
+    /// collides.
+    #[test]
+    fn task_ids_are_never_reused_across_completions_and_eviction() {
+        // Deliberately tiny bounds: tasks must complete, drain, and age
+        // out of history while later tasks are still being submitted.
+        let limits = TaskLimits {
+            max_active: 2,
+            max_reports: 2,
+            ..TaskLimits::default()
+        };
+        let mut tasks = TaskManager::new("session-ids", limits).expect("manager builds");
+
+        let mut ids: Vec<TaskId> = Vec::new();
+        for round in 0..6 {
+            // Two at a time so the active set genuinely empties between
+            // rounds, and both drain so history ages out.
+            for _ in 0..2 {
+                let id = tasks
+                    .submit(&format!("round-{round}"), |_ctx| Ok(b"done".to_vec()))
+                    .expect("admit");
+                ids.push(id);
+            }
+            let reports = tasks
+                .wait_for_all(Duration::from_secs(5))
+                .expect("complete");
+            assert_eq!(
+                reports.len(),
+                2,
+                "both tasks in the round reported: {reports:?}"
+            );
+            let drained = tasks.poll_completed();
+            assert!(
+                drained.is_empty(),
+                "a completion is reported once and then never again: {drained:?}"
+            );
+        }
+
+        assert_eq!(ids.len(), 12, "twelve tasks were submitted");
+
+        // Distinct, and strictly increasing: a manager that recycles a
+        // freed slot fails the second check first, which is the clearer
+        // diagnostic of the two.
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            ids.len(),
+            "every id is distinct across completions and history eviction: {ids:?}"
+        );
+        // Monotonicity is checked on the numeric suffix, not on `TaskId`
+        // ordering. `TaskId` compares as a string, and "task-9" sorts
+        // *after* "task-10" — the first draft of this assertion compared
+        // them directly and failed on exactly that, which says something
+        // worth keeping: sorting ids lexicographically does not put them
+        // in submission order past nine tasks.
+        let ordinal = |id: &TaskId| -> u64 {
+            id.as_str()
+                .strip_prefix("task-")
+                .expect("documented shape")
+                .parse::<u64>()
+                .expect("numeric suffix")
+        };
+        for pair in ids.windows(2) {
+            assert!(
+                ordinal(&pair[1]) > ordinal(&pair[0]),
+                "ids increase monotonically, never reissued: {} then {} in {ids:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // And they are the documented shape, so a caller parsing them is
+        // not relying on an accident of formatting.
+        assert!(
+            ids[0].as_str().starts_with("task-"),
+            "ids are manager-generated in the documented shape: {}",
+            ids[0].as_str()
+        );
+    }
     /// Every documented bound is also checked against an absolute manager
     /// cap, and each cap accepts its own value.
     ///

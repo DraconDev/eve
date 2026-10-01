@@ -139,7 +139,19 @@ zero bound retains empty results only and reports `OutputLimit`, which is
 a supported configuration rather than a gap.
 A full active set refuses a new submission before spawning a thread
 (`active_bound_is_checked_before_spawn`). Task ids are
-manager-generated (`task-N`) and never reused by that manager.
+manager-generated (`task-N`) and never reused by that manager
+(`task_ids_are_never_reused_across_completions_and_eviction`). The id
+is the only thing tying a completion report back to the work that
+produced it, so reuse would file late reports against the wrong task
+with no error anywhere — every id well-formed, the history simply
+wrong. The fixture cycles more tasks than the active and report bounds
+can hold, forcing completions, drains, and history eviction between
+submissions, because that is the state in which a recycled id first
+collides.
+
+Note for callers: `TaskId` orders as a string, so `task-9` sorts after
+`task-10`. Anything that needs submission order must read the numeric
+suffix; the monotonicity assertion does exactly that.
 
 A worker receives a cooperative `TaskContext`; it can observe cancellation or
 return `Cancelled` at a checkpoint. Cancellation is a request, not a claim
