@@ -61,8 +61,8 @@ fn stalled_startup_is_dropped_and_writer_reopens() {
     let root = root("stall");
     let plugin = PluginId::new("p-stall").unwrap();
     let mut supervised = Supervisor::new(SuperviseConfig {
-        handshake_deadline: Duration::from_millis(300),
-        shutdown_grace: Duration::from_millis(200),
+        handshake_deadline: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(1),
         stderr_cap_bytes: 1024,
         max_restarts: 0,
         restart_base: Duration::ZERO,

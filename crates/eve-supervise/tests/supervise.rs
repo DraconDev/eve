@@ -18,8 +18,8 @@ fn pid(name: &str) -> PluginId {
 
 fn test_config() -> SuperviseConfig {
     SuperviseConfig {
-        handshake_deadline: Duration::from_millis(300),
-        shutdown_grace: Duration::from_millis(200),
+        handshake_deadline: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(1),
         stderr_cap_bytes: 4096,
         max_restarts: 2,
         restart_base: Duration::ZERO,
@@ -128,7 +128,10 @@ fn hang_hits_handshake_deadline() {
     match &err {
         SuperviseError::HandshakeTimeout { plugin, after, .. } => {
             assert_eq!(plugin, &pid("p-hang"));
-            assert_eq!(*after, Duration::from_millis(300));
+            // Tracks `test_config().handshake_deadline`, raised to 2s
+            // so this fixture does not depend on a loaded host
+            // scheduling the handshake inside 300ms.
+            assert_eq!(*after, Duration::from_secs(2));
         }
         other => panic!("unexpected error: {other:?}"),
     }

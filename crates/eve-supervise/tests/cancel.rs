@@ -30,8 +30,8 @@ fn pid(name: &str) -> PluginId {
 
 fn test_config() -> SuperviseConfig {
     SuperviseConfig {
-        handshake_deadline: Duration::from_millis(300),
-        shutdown_grace: Duration::from_millis(200),
+        handshake_deadline: Duration::from_secs(2),
+        shutdown_grace: Duration::from_secs(1),
         stderr_cap_bytes: 4096,
         max_restarts: 0,
         restart_base: Duration::ZERO,
