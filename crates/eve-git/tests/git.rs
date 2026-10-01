@@ -998,3 +998,81 @@ fn a_diff_path_is_literal_and_cannot_become_a_git_option() {
         "git's `*` crosses directories; a shell glob would not: {globbed:?}"
     );
 }
+
+/// `timeout_ms` is an optional integer with a default of 30000 and a
+/// range of `1..=300000`.
+///
+/// The doc stated neither: its `-32602` row listed only "relative
+/// repo, bad limit, bad flag", so an out-of-range deadline was an
+/// undocumented refusal. Only one fixture passed `timeout_ms` at all,
+/// and it used `1000` - squarely inside the range - so neither end of
+/// the range was covered.
+///
+/// The lower bound needs care: a 1 ms deadline may or may not finish
+/// `git status`, so the assertion is that `1` is *accepted* (never
+/// `-32602`) rather than that it times out. An off-by-one range such
+/// as `2..=300000` would refuse it.
+#[test]
+fn git_timeout_ms_honours_its_range_and_default() {
+    let git = git_binary();
+    let repo = init_repo(&git, "timeout-bounds");
+    let mut supervised = spawn(&git);
+
+    // The advertised default, which callers rely on when they omit the
+    // parameter entirely.
+    assert_eq!(eve_git::DEFAULT_TIMEOUT_MS, 30_000, "advertised default");
+    assert_eq!(eve_git::MAX_TIMEOUT_MS, 300_000, "advertised maximum");
+
+    // Outside the range: refused as malformed params, not as a
+    // transport or timeout failure.
+    for out_of_range in ["0", "-1", "300001", "999999999999"] {
+        assert_eq!(
+            call(
+                &mut supervised,
+                "git/status",
+                &format!(
+                    r#"{{"repo": "{}", "timeout_ms": {out_of_range}}}"#,
+                    repo.display()
+                ),
+            )
+            .expect_err("out-of-range timeout is refused"),
+            -32602,
+            "timeout_ms {out_of_range} is malformed"
+        );
+    }
+
+    // Both ends of the range are accepted. The upper bound completes.
+    assert!(
+        call(
+            &mut supervised,
+            "git/status",
+            &format!(r#"{{"repo": "{}", "timeout_ms": 300000}}"#, repo.display()),
+        )
+        .is_ok(),
+        "the upper bound of the range is accepted"
+    );
+
+    // The lower bound is accepted too: it may time out on a real
+    // command, but it must never be refused as malformed.
+    let lower = call(
+        &mut supervised,
+        "git/status",
+        &format!(r#"{{"repo": "{}", "timeout_ms": 1}}"#, repo.display()),
+    );
+    assert_ne!(
+        lower.as_ref().err().map(|c| *c),
+        Some(-32602),
+        "timeout_ms 1 is inside the range and must be accepted: {lower:?}"
+    );
+
+    // Omitting it uses the default and completes.
+    assert!(
+        call(
+            &mut supervised,
+            "git/status",
+            &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+        )
+        .is_ok(),
+        "an omitted timeout_ms falls back to the default"
+    );
+}

@@ -120,12 +120,22 @@ which also pins that the split is the same for all three verbs).
 | Code   | Meaning                                              |
 | ------ | ---------------------------------------------------- |
 | -32601 | unknown method                                       |
-| -32602 | malformed params (relative repo, bad limit, bad flag)|
+| -32602 | malformed params (relative repo, bad limit, bad flag, `timeout_ms` out of range) |
 | -32010 | not-found, two distinguishable causes (see above)     |
 | -32013 | too-large (param over its bound)                     |
 | -32015 | io (spawn/kill/reap failure)                         |
 | -32020 | git-failed (`git failed(N): <token-safe head>`)      |
 | -32021 | timeout (child killed, bounded reap)                 |
+
+All three verbs take an optional integer `timeout_ms`, default
+`30000`, range `1..=300000`. Outside the range it is refused as
+`-32602` malformed params — a bad deadline is never reported as a
+timeout, and never reaches git. `1` is inside the range and is
+accepted even though a real command may then exceed it, which is why
+the lower-bound assertion is that `1` is *not* refused rather than
+that it times out
+(`git_timeout_ms_honours_its_range_and_default`). Past the deadline
+the child is killed and the call answers `-32021`.
 
 Exit diagnostics reuse the `eve-bash` lesson: stderr heads are
 sanitized to the frame token alphabet, because raw newlines fail
