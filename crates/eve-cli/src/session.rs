@@ -11173,4 +11173,93 @@ mod tests {
         );
         assert!(capped.contains("[truncated:"), "marked: {capped:?}");
     }
+
+    /// Three *full* files do not fit the total budget.
+    ///
+    /// `docs/design/project-docs-v0.md` said "48 KiB total
+    /// (`DOC_TOTAL_MAX`) - three full files fit exactly". That is
+    /// arithmetic over content only: the joined prefix also carries
+    /// the `<project-docs>` wrapper, a `<doc name="...">` tag per
+    /// file, and the closing tags, so three docs at exactly
+    /// `DOC_FILE_MAX` overrun the budget and hard-truncate.
+    ///
+    /// Measured: three 16 KiB docs produce a 49191-byte prefix
+    /// against a 49152-byte budget - 39 bytes over - so the last
+    /// document is cut and the total marker is appended. An operator
+    /// with three large docs therefore loses content, which the doc
+    /// said would not happen.
+    #[test]
+    fn three_full_project_docs_overflow_the_total_budget() {
+        const TOTAL_MARKER: &str = "[... project docs truncated to 48 KiB]";
+        let dir = scratch();
+        let project = scratch();
+
+        // Three docs, each exactly at the per-file cap and not over
+        // it, so no per-file truncation marker is appended.
+        for name in ["AGENTS.md", "CLAUDE.md", "EVE.md"] {
+            std::fs::write(
+                project.join(name),
+                vec![b'x'; eve_config::discover::DOC_FILE_MAX],
+            )
+            .expect("writes");
+        }
+        let mut s = session(&dir, None);
+        s.project_dir = project.to_path_buf();
+        s.refresh_project_docs();
+        let prefix = s.docs_prefix();
+
+        // 3 * DOC_FILE_MAX of content, plus the fencing, exceeds the
+        // total budget - so "three full files fit exactly" is false.
+        assert_eq!(
+            eve_config::discover::DOC_TOTAL_MAX,
+            3 * eve_config::discover::DOC_FILE_MAX,
+            "the constants are what the doc's arithmetic assumes"
+        );
+        assert!(
+            prefix.len() > PROJECT_DOC_TOTAL_MAX,
+            "three full docs overrun the total budget: {} vs {PROJECT_DOC_TOTAL_MAX}",
+            prefix.len()
+        );
+        assert!(
+            prefix.ends_with(TOTAL_MARKER),
+            "the total marker names the cut: {:?}",
+            prefix
+                .chars()
+                .rev()
+                .take(60)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>()
+        );
+
+        // Small docs still fit whole, and are not marked. A separate
+        // session root: one root holds one kernel lock.
+        drop(s);
+        let dir = scratch();
+        let project = scratch();
+        for name in ["AGENTS.md", "CLAUDE.md", "EVE.md"] {
+            std::fs::write(project.join(name), b"short\n").expect("writes");
+        }
+        let mut s = session(&dir, None);
+        s.project_dir = project.to_path_buf();
+        s.refresh_project_docs();
+        let prefix = s.docs_prefix();
+        assert!(
+            prefix.len() <= PROJECT_DOC_TOTAL_MAX,
+            "three small docs fit: {}",
+            prefix.len()
+        );
+        assert!(
+            !prefix.contains(TOTAL_MARKER),
+            "and carry no total marker: {prefix:?}"
+        );
+        // All three are present and fenced, in the documented order.
+        for name in ["AGENTS.md", "CLAUDE.md", "EVE.md"] {
+            assert!(
+                prefix.contains(&format!("<doc name=\"{name}\">")),
+                "{name} is present: {prefix:?}"
+            );
+        }
+    }
 }

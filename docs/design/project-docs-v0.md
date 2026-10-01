@@ -24,11 +24,21 @@ is first-party content.
   turn (and the echo fallback, which quotes its context verbatim).
 - Budgets: 16 KiB per file (`DOC_FILE_MAX`) with a
   `[... truncated to 16 KiB]` marker; 48 KiB total
-  (`DOC_TOTAL_MAX`) — three full files fit exactly, and the
-  joined prefix hard-truncates past it with its own marker
-  (`project_docs_budgets_and_absence`, which also covers absence as
-  an explicit "project docs: none" rather than an error). Loading into
-  a provider-bound turn is `project_docs_load_into_context`.
+  (`DOC_TOTAL_MAX`). **Three full files do *not* fit exactly** — this
+  doc previously said they did. That was arithmetic over content
+  alone: the joined prefix also carries the `<project-docs>` wrapper,
+  one `<doc name="...">` tag per file, and the closing tags. Three
+  docs at exactly `DOC_FILE_MAX` produce a 49191-byte prefix against
+  the 49152-byte budget, so the last document is cut and
+  `[... project docs truncated to 48 KiB]` is appended. The total cap
+  is enforced in the session layer, not by
+  `discover_project_docs`, which caps per file only.
+  `three_full_project_docs_overflow_the_total_budget` pins the
+  overflow, the marker, and that three small docs still fit whole and
+  unmarked; `project_docs_budgets_and_absence` covers the per-file
+  marker and absence as an explicit "project docs: none" rather than
+  an error. Loading into a provider-bound turn is
+  `project_docs_load_into_context`.
 - Directories, symlinks, unreadable files, and NUL-containing
   (binary) files skip silently: docs are ambient context, so a
   weird file must never block chat the way a bad `@mention`
