@@ -941,3 +941,137 @@ fn a_listing_is_sorted_inclusive_of_the_cap_and_never_recursive() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `fs/write` and `fs/edit` share one byte cap, and `fs/edit`
+/// enforces it three separate times.
+///
+/// The doc's `fs/edit` row says only "`expected` non-empty, exactly
+/// one occurrence or conflict; atomic via temp+rename" — it names no
+/// size bound at all. Three distinct conditions answer `-32013`:
+///
+/// - `replacement` over the cap;
+/// - **the file being edited** over the cap, so a large file cannot be
+///   touched even by a one-byte edit — and that limit is
+///   `MAX_WRITE_BYTES`, not `fs/read`'s smaller window;
+/// - the **edited result** over the cap, so a legal unique edit that
+///   grows the file past the cap is refused.
+///
+/// `limits_and_failures_map_to_taxonomy` proved only that
+/// `content` over the cap is refused. These are the other edges, and
+/// the accepted ones too: exactly the cap writes, and empty content
+/// is a legal zero-byte write.
+#[test]
+fn write_and_edit_enforce_one_cap_at_three_separate_points() {
+    let root = workspace("write-edit-cap");
+    let mut supervised = spawn(&root);
+    let path = |name: &str| root.join(name).display().to_string();
+
+    // `fs/write`: the cap is inclusive, and empty content is legal.
+    let at_cap = "x".repeat(MAX_WRITE_BYTES);
+    assert!(
+        call(
+            &mut supervised,
+            "fs/write",
+            &format!(r#"{{"path": "{}", "content": "{at_cap}"}}"#, path("at.txt")),
+        )
+        .is_ok(),
+        "content exactly at the cap is accepted"
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("at.txt"))
+            .expect("written")
+            .len(),
+        MAX_WRITE_BYTES as u64,
+        "and the whole cap is written"
+    );
+    assert!(
+        call(
+            &mut supervised,
+            "fs/write",
+            &format!(r#"{{"path": "{}", "content": ""}}"#, path("empty.txt")),
+        )
+        .is_ok(),
+        "empty content is a legal zero-byte write"
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("empty.txt"))
+            .expect("written")
+            .len(),
+        0,
+        "and it produces an empty file, not an error"
+    );
+
+    // `fs/edit`, point 1: the replacement itself is capped. This one
+    // is *dominated* defence-in-depth - a replacement past the cap
+    // makes the result past the cap, so the result check below would
+    // refuse it anyway. Removing the replacement cap changes no
+    // observable behaviour, so this assertion documents the fact
+    // rather than catching a regression; points 2 and 3 are the ones
+    // that discriminate.
+    std::fs::write(root.join("small.txt"), b"hello world").expect("fixture");
+    assert_eq!(
+        call(
+            &mut supervised,
+            "fs/edit",
+            &format!(
+                r#"{{"path": "{}", "expected": "hello", "replacement": "{}"}}"#,
+                path("small.txt"),
+                "y".repeat(MAX_WRITE_BYTES + 1)
+            ),
+        )
+        .expect_err("an oversize replacement is refused"),
+        -32013,
+        "replacement over the cap"
+    );
+
+    // Point 2: the file being edited is capped too, so a large file is
+    // unreachable regardless of how small the edit is.
+    let big = format!("{}END", "a".repeat(MAX_WRITE_BYTES));
+    std::fs::write(root.join("big.txt"), &big).expect("fixture");
+    assert_eq!(
+        call(
+            &mut supervised,
+            "fs/edit",
+            &format!(
+                r#"{{"path": "{}", "expected": "END", "replacement": "X"}}"#,
+                path("big.txt")
+            ),
+        )
+        .expect_err("an oversize input file is refused"),
+        -32013,
+        "a one-byte edit into an oversize file is still refused"
+    );
+
+    // Point 3: a unique, legal edit whose *result* exceeds the cap.
+    // The needle must be unique or ambiguity fires first as -32012.
+    let mut body = String::from("UNIQ");
+    body.push_str(&"z".repeat(MAX_WRITE_BYTES - 4));
+    std::fs::write(root.join("grow.txt"), &body).expect("fixture");
+    assert_eq!(
+        call(
+            &mut supervised,
+            "fs/edit",
+            &format!(
+                r#"{{"path": "{}", "expected": "UNIQ", "replacement": "{}"}}"#,
+                path("grow.txt"),
+                "H".repeat(MAX_WRITE_BYTES)
+            ),
+        )
+        .expect_err("an oversize result is refused"),
+        -32013,
+        "a unique edit that grows past the cap is refused"
+    );
+    // The same file is editable when the edit shrinks it.
+    assert!(
+        call(
+            &mut supervised,
+            "fs/edit",
+            &format!(
+                r#"{{"path": "{}", "expected": "UNIQ", "replacement": "S"}}"#,
+                path("grow.txt")
+            ),
+        )
+        .is_ok(),
+        "a shrinking edit into the same file is fine"
+    );
+}

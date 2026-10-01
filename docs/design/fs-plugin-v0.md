@@ -16,7 +16,25 @@ escapes are accepted per JSON).
 | `fs/read` | `path`, `offset?` (int, default 0), `limit?` (int, default 32768) | Returns the byte range as output | `limit ≤ 32768` (inclusive); `offset` in `0..=len`; output under the 64 KiB call cap |
 | `fs/list` | `path` | Returns newline-joined entry names (sorted, no `.`/`..`) | ≤ 1024 entries, cap inclusive; names only, never recursive |
 | `fs/write` | `path`, `content` | Creates or replaces the whole file | `content ≤ 65536` bytes; parent must exist; never creates parent dirs |
-| `fs/edit` | `path`, `expected`, `replacement` | Replaces the single occurrence of `expected` | `expected` non-empty, exactly one occurrence or conflict; atomic via temp+rename |
+| `fs/edit` | `path`, `expected`, `replacement` | Replaces the single occurrence of `expected` | `expected` non-empty, exactly one occurrence or conflict; edited file and result both `≤ 65536` bytes; atomic via temp+rename |
+
+`fs/write` and `fs/edit` share one byte cap, `MAX_WRITE_BYTES =
+65536`, and it is **inclusive**: exactly 65536 bytes writes, empty
+content is a legal zero-byte write, and one more is `-32013`. `fs/edit`
+enforces that cap at three separate points, only two of which are
+separately observable:
+
+- the **edited result** over the cap is refused, so a unique, legal
+  edit that grows the file past it does not succeed;
+- the **file being edited** over the cap is refused, so a large file
+  cannot be touched even by a one-byte edit — and that limit is
+  `MAX_WRITE_BYTES`, not `fs/read`'s smaller window;
+- the **replacement** over the cap is checked too, but it is dominated
+  defence-in-depth: a replacement past the cap necessarily makes the
+  result past the cap, so that check can never be the one that fires.
+
+The first two, the inclusive write edge, and the empty-write case are
+pinned by `write_and_edit_enforce_one_cap_at_three_separate_points`.
 
 `fs/list`'s three edges are pinned by
 `a_listing_is_sorted_inclusive_of_the_cap_and_never_recursive`:
