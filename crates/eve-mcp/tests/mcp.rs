@@ -6,6 +6,7 @@
 use eve_core::ids::PluginId;
 use eve_mcp::{
     contribution, descriptor, mapped_name, McpClient, McpConfig, McpError, McpTool, ServerCaps,
+    MAX_RESULT_BYTES,
 };
 use eve_plugin_api::approval::{ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog};
 use eve_plugin_api::registry::{Disposable, Registry};
@@ -764,6 +765,96 @@ fn an_oversize_http_sse_line_is_protocol_rather_than_a_read_failure() {
         matches!(&error, McpError::Protocol(m) if m.contains("SSE line exceeds")),
         "one oversize SSE line is an SSE parse refusal: {error}"
     );
+}
+
+/// The transports section caps "per call result" at
+/// `MAX_RESULT_BYTES = 65536` and then says "past either cap the
+/// transport dies loudly". That second half is only true of the
+/// *line* cap: an oversize result is a `Protocol` refusal naming the
+/// limit, the connection stays in sync, and the next call on it is
+/// answered normally — a result too big to pass is a bad result, not
+/// a dead transport.
+///
+/// No fixture drove this cap. The other two byte-cap fixtures
+/// (`an_oversize_http_reply_is_refused_before_any_refusal_queue_grows`,
+/// `an_oversize_http_sse_line_is_protocol_rather_than_a_read_failure`)
+/// trip the 320 KiB reply total and the 64 KiB SSE line, both far
+/// above the result cap, so turning the `>` into a `>=`, raising the
+/// constant, or quietly truncating the text block would all have
+/// shipped green.
+///
+/// Ordering matters here: the reply cap is checked on the wire, the
+/// result cap after the reply is parsed, so a 64 KiB result is a
+/// result-cap case and not a reply-cap case. The at-cap call is
+/// therefore part of the same fixture - it is what proves the check
+/// did not simply vanish along with the `<`.
+#[test]
+fn an_oversize_call_result_is_refused_and_the_session_survives() {
+    // A documented number, not "some limit": the doc writes
+    // `MAX_RESULT_BYTES = 65536`, so moving the constant has to break
+    // this fixture rather than quietly change the contract.
+    assert_eq!(
+        MAX_RESULT_BYTES, 65_536,
+        "docs/design/mcp-adapter-v0.md: `MAX_RESULT_BYTES = 65536`"
+    );
+    let result = |id: u32, text: &str| {
+        json_ok(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"
+        ))
+    };
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            // Exactly the cap: accepted, and delivered whole.
+            HttpReply::Once(result(2, &"x".repeat(MAX_RESULT_BYTES))),
+            // One byte over: refused, and the refusal names the bound.
+            HttpReply::Once(result(3, &"x".repeat(MAX_RESULT_BYTES + 1))),
+            // The connection is still usable afterwards.
+            HttpReply::Once(result(4, "still-here")),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+
+    let at_cap = client
+        .call_tool("echo", "{}")
+        .expect("a result of exactly MAX_RESULT_BYTES is not too large");
+    assert_eq!(
+        at_cap.len(),
+        MAX_RESULT_BYTES,
+        "the at-cap result arrives whole, not truncated"
+    );
+
+    let error = client.call_tool("echo", "{}").unwrap_err();
+    match &error {
+        McpError::Protocol(message) => {
+            assert!(
+                message.contains(&format!("limit is {MAX_RESULT_BYTES}")),
+                "the refusal names the limit it hit: {message}"
+            );
+            assert!(
+                message.contains(&(MAX_RESULT_BYTES + 1).to_string()),
+                "the refusal names the size it got: {message}"
+            );
+        }
+        other => panic!("an oversize result is a Protocol refusal, not {other:?}"),
+    }
+
+    // Not a poisoned transport: the refusal consumed exactly one
+    // reply, so the next call is answered. This is the sentence in
+    // the doc that was wrong, and the contrast with
+    // `stdio_garbage_is_protocol_death` (which *is* poisoned) is the
+    // whole difference between the two caps.
+    assert_eq!(
+        client.call_tool("echo", "{}").expect("session survives"),
+        b"still-here"
+    );
+    client.shutdown();
 }
 
 /// A server offering no families: tool/resource/prompt ops fail

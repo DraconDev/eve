@@ -27,7 +27,18 @@ provider/loop authority are refused by construction.
 Messages are newline-delimited JSON-RPC 2.0 on stdio.
 `MAX_MCP_LINE_BYTES = 256 * 1024` per inbound line;
 `MAX_RESULT_BYTES = 65536` per call result (call-output budget
-parity). Past either cap the transport dies loudly.
+parity). The two caps fail differently, and the difference is
+observable: past the **line** cap the transport dies, and the client
+is poisoned for every later op, because the bytes can no longer be
+framed (`stdio_oversize_line_is_protocol_death`); past the **result**
+cap only that one call is refused, as `Protocol` naming the actual
+size and the limit, and the next call on the same connection is
+answered normally — a result too big to pass is a bad result, not a
+dead session
+(`an_oversize_call_result_is_refused_and_the_session_survives`,
+which also pins the accepted side: a result of exactly
+`MAX_RESULT_BYTES` is delivered whole, and the refusal is never a
+silent truncation).
 **HTTP adds a whole-reply cap** of `MAX_MCP_LINE_BYTES + 65536`
 bytes, refused as `Protocol` "reply past byte cap". That total is the
 bound that keeps the pending-refusal queue finite — the read loop
