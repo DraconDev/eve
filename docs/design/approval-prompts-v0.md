@@ -47,7 +47,19 @@ log is append-only truth.
   answer per prompt; a second `decide` — or any prompt the UI
   never showed — fails closed. Session peeks (`rule_for`,
   `session_approvals`) record nothing; only the dispatched
-  `check` writes the audit row.
+  `check` writes the audit row
+  (`session_peeks_record_nothing_while_check_writes_exactly_one_row`).
+  A peek that wrote a row would put a fabricated decision in an
+  approval audit, and an audit containing decisions nobody made cannot
+  answer the only question anyone asks of it — *did the user approve
+  this?* A UI is exactly where a peek gets added, to show "this will
+  prompt" before the user acts.
+
+  Each dispatched `check` writes exactly one row, and the two dispatches
+  of a session-riding tool write different decisions: `AllowedByAsk`
+  then `AllowedBySession`. Both are decisions, so both are owed a row —
+  a session ride that recorded nothing would leave the dispatch that
+  actually let the call through with no trace at all.
 - Args are exactly `{"command": "…"}` (hand-rolled codec: the CLI
   ships no JSON dependency, and the gate schema-validates before
   the executor decodes). Anything else fails closed.

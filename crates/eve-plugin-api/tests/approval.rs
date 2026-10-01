@@ -538,3 +538,123 @@ fn audit_log_covers_every_path_with_provenance() {
         ]
     );
 }
+
+/// A session peek records nothing; only the dispatched `check` writes the
+/// audit row.
+///
+/// The design note says it plainly: "Session peeks (`rule_for`,
+/// `session_approvals`) record nothing; only the dispatched `check`
+/// writes the audit row." `rule_for` is documented in the code as "the
+/// rule one `check` would apply, without recording anything" — and in
+/// this file it appeared exactly once, in a comment. The behaviour was
+/// never exercised.
+///
+/// This is an audit-integrity property, not a tidiness one. The log is
+/// the record of what a person was asked and what they decided. A peek
+/// that wrote a row would put an entry there for a decision nobody made,
+/// and an approval audit containing fabricated decisions is worse than no
+/// audit at all — it cannot be used to answer "did the user approve
+/// this?", which is the only question anyone asks of it.
+///
+/// A UI is exactly where a peek is added, because a panel wants to show
+/// "this tool will prompt" before the user acts. So the fixture peeks
+/// first, dispatches second, and peeks again afterwards, covering both
+/// sides of the decision: a peek must not create a row, and a peek after
+/// a real decision must not create another one.
+#[test]
+fn session_peeks_record_nothing_while_check_writes_exactly_one_row() {
+    let consulted = Rc::new(RefCell::new(Vec::new()));
+    let mut gate = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Deny).with_rule("tool/read".to_string(), PolicyRule::Ask),
+    );
+    gate.set_approver(Box::new(Scripted::allow(&consulted)));
+
+    // Peeking, repeatedly, on tools with different rules. None of this is
+    // a decision, so none of it may be recorded.
+    assert_eq!(
+        gate.rule_for("tool/read"),
+        PolicyRule::Ask,
+        "the peek reports the rule one check would apply"
+    );
+    assert_eq!(gate.rule_for("tool/write"), PolicyRule::Deny);
+    assert_eq!(gate.rule_for("tool/read"), PolicyRule::Ask);
+    assert!(
+        gate.log().is_empty(),
+        "peeking writes no audit row: {:?}",
+        gate.log()
+    );
+    assert!(
+        gate.session_approvals().is_empty(),
+        "and admits nothing into the session: {:?}",
+        gate.session_approvals()
+    );
+    assert!(
+        consulted.borrow().is_empty(),
+        "nor consults the approver — a peek is not a question: {:?}",
+        consulted.borrow()
+    );
+
+    // The one real decision.
+    gate.check("tool/read", br#"{"path": "a"}"#)
+        .expect("asked and allowed");
+    let after = gate.log().len();
+    assert_eq!(
+        after,
+        1,
+        "the dispatched check writes exactly one audit row: {:?}",
+        gate.log()
+    );
+    assert_eq!(gate.session_approvals(), vec!["tool/read".to_string()]);
+    assert_eq!(
+        consulted.borrow().as_slice(),
+        &["tool/read".to_string()],
+        "and the approver was asked exactly once"
+    );
+
+    // Peeking after a decision must still record nothing: the answer is
+    // already in the log, and a second row would double-count it.
+    assert_eq!(gate.rule_for("tool/read"), PolicyRule::Ask);
+    assert_eq!(
+        gate.log().len(),
+        after,
+        "a peek after a decision adds no second row: {:?}",
+        gate.log()
+    );
+    assert_eq!(
+        gate.session_approvals(),
+        vec!["tool/read".to_string()],
+        "and does not re-admit"
+    );
+    assert_eq!(
+        consulted.borrow().as_slice(),
+        &["tool/read".to_string()],
+        "nor re-consult the approver"
+    );
+
+    // The second dispatch rides the session approval. That is a decision
+    // too — a different one, `AllowedBySession` rather than
+    // `AllowedByAsk` — so it owes the audit trail exactly one row of its
+    // own. A first draft of this fixture stopped after the asked
+    // decision and a mutation that skipped the session-ride row passed
+    // it, which is the same silent-hole shape the peeks are about.
+    gate.check("tool/read", br#"{"path": "b"}"#)
+        .expect("session remembers");
+    assert_eq!(
+        gate.log().len(),
+        after + 1,
+        "the session ride writes one row of its own, not none and not two: \
+         {:?}",
+        gate.log()
+    );
+    let decisions: Vec<&ApprovalDecision> =
+        gate.log().iter().map(|record| &record.decision).collect();
+    assert_eq!(
+        decisions,
+        vec![
+            &ApprovalDecision::AllowedByAsk,
+            &ApprovalDecision::AllowedBySession
+        ],
+        "and the two rows record different decisions, in order: {decisions:?}"
+    );
+}
