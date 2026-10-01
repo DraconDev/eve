@@ -783,3 +783,70 @@ fn no_git_invocation_carries_a_config_flag_or_a_network_subcommand() {
         );
     }
 }
+
+/// `git/log` honours "`limit` default 20, range `1..=100`".
+///
+/// `bounds_and_taxonomy` proves the *outside* of the range (0 and 101
+/// are `-32602`), and `clean_repo_status_diff_log` passes `limit: 5`
+/// explicitly on a one-commit repo. Nothing proved the accepted side:
+/// an off-by-one range such as `2..=100` or `1..=99` would pass every
+/// existing test, and a default wired to the maximum would return all
+/// commits instead of 20.
+///
+/// The fixture has 26 commits, so "default" and "no limit at all" are
+/// distinguishable rather than both meaning "everything".
+#[test]
+fn git_log_honours_its_default_and_accepts_both_range_ends() {
+    let git = git_binary();
+    let repo = init_repo(&git, "log-limits");
+    // init_repo leaves one base commit; add 25 more for 26 total.
+    for n in 0..25 {
+        fixture(
+            &git,
+            &repo,
+            &["commit", "--allow-empty", "-m", &format!("c{n}")],
+        );
+    }
+    let mut supervised = spawn(&git);
+
+    let mut lines = |params: &str| -> Vec<String> {
+        String::from_utf8(call(&mut supervised, "git/log", params).expect("log works"))
+            .expect("log is UTF-8")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let repo_arg = format!(r#"{{"repo": "{}"}}"#, repo.display());
+
+    // Omitting `limit` caps at 20, not at every commit in the repo.
+    let defaulted = lines(&repo_arg);
+    assert_eq!(
+        defaulted.len(),
+        20,
+        "the default is 20 on a 26-commit repo, got {}",
+        defaulted.len()
+    );
+
+    // The lower bound is accepted and means exactly one commit.
+    let one = lines(&format!(r#"{{"repo": "{}", "limit": 1}}"#, repo.display()));
+    assert_eq!(one.len(), 1, "limit 1 is accepted: {one:?}");
+
+    // The upper bound is accepted; here it exceeds the commit count, so
+    // every commit comes back rather than an error.
+    let all = lines(&format!(
+        r#"{{"repo": "{}", "limit": 100}}"#,
+        repo.display()
+    ));
+    assert_eq!(
+        all.len(),
+        26,
+        "limit 100 is accepted and returns all 26: {all:?}"
+    );
+
+    // The default is a prefix of the full listing, not a different order.
+    assert_eq!(
+        defaulted,
+        all[..20],
+        "the default 20 are the newest 20, in order"
+    );
+}

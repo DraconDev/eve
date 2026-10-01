@@ -91,7 +91,13 @@ provoke a refresh.
 
 - Runs `git log --format=%H %s -n <limit>`, `limit` default 20,
   range `1..=100`. One `OID subject` line per commit; same cap
-  and marker (a single huge subject can trip it).
+  and marker (a single huge subject can trip it). Both ends of the
+  range and the default are pinned by
+  `git_log_honours_its_default_and_accepts_both_range_ends` on a
+  26-commit repo: omitting `limit` returns 20, `1` returns one
+  commit, `100` returns all 26 — the outside of the range is covered
+  separately by `bounds_and_taxonomy`, and between them an
+  off-by-one range or a default wired to the maximum cannot pass.
 
 ## Errors
 
