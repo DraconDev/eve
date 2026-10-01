@@ -4,7 +4,10 @@
 //! mutation (credential lookups use injected fixtures).
 #![allow(clippy::unwrap_used)]
 
-use eve_config::{parse_layer, Config, ConfigError, EffectiveConfig, LayerKind, MAX_CONFIG_BYTES};
+use eve_config::{
+    parse_layer, Config, ConfigError, EffectiveConfig, LayerKind, DEFAULT_BASE_URL,
+    MAX_CONFIG_BYTES,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -754,4 +757,57 @@ fn config_cap_is_inclusive_and_fixtures_need_explicit_0600() {
             .load(&permissive, LayerKind::User)
             .expect("the same file at 0600 is accepted");
     }
+}
+
+/// The default `provider.base_url` is unroutable "by accident", and
+/// that is asserted nowhere.
+///
+/// `docs/design/config-secrets-v0.md` documents the default as
+/// `http://127.0.0.1:1/` — "unroutable, never a real endpoint by
+/// accident" — and `DEFAULT_BASE_URL` is public but no fixture pins
+/// it. That matters because the doc's *own example block* above shows
+/// `provider.base_url = http://127.0.0.1:8080/v1`. Aligning the
+/// default with the example is a natural-looking edit that would point
+/// every unconfigured session at whatever listens on 8080, turning a
+/// fail-closed default into a silent local connection.
+///
+/// The property is the shape of the URL, not one literal: loopback,
+/// and a reserved port that no real endpoint answers on.
+#[test]
+fn the_default_base_url_is_loopback_on_a_reserved_port() {
+    // Loopback host, and the port is the reserved one.
+    assert_eq!(DEFAULT_BASE_URL, "http://127.0.0.1:1/");
+    assert!(
+        DEFAULT_BASE_URL.starts_with("http://127.0.0.1:"),
+        "the default is loopback, not a routable host"
+    );
+    let port = DEFAULT_BASE_URL
+        .trim_start_matches("http://127.0.0.1:")
+        .trim_end_matches('/');
+    assert_eq!(port, "1", "port 1 is reserved and answers nothing");
+    // Explicitly not the doc's own example endpoint.
+    assert_ne!(
+        DEFAULT_BASE_URL, "http://127.0.0.1:8080/v1",
+        "the default is deliberately not the example endpoint"
+    );
+
+    // The default layer carries it.
+    let config = Config::default();
+    assert_eq!(
+        config.get("provider.base_url").map(|(v, _)| v),
+        Some(DEFAULT_BASE_URL),
+        "the built-in layer ships the unroutable default"
+    );
+
+    // And a session that never sets a base_url resolves to it, rather
+    // than to an empty string or a real-looking endpoint.
+    let effective = base().resolve().expect("resolves with only a model set");
+    assert_eq!(
+        effective.base_url, DEFAULT_BASE_URL,
+        "an unconfigured session inherits the unroutable default"
+    );
+    assert!(
+        !effective.base_url.contains("8080"),
+        "an unconfigured session never lands on the example port"
+    );
 }

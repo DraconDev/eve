@@ -60,7 +60,13 @@ session.quota_bytes = 1073741824
 ## Settings
 
 `provider.base_url` (default `http://127.0.0.1:1/` — unroutable,
-never a real endpoint by accident), `provider.model` (default
+never a real endpoint by accident; loopback on the reserved port 1,
+pinned by `the_default_base_url_is_loopback_on_a_reserved_port`).
+**The default is deliberately not the endpoint in this doc's own
+example block above** (`http://127.0.0.1:8080/v1`): aligning them
+would point every unconfigured session at whatever answers on 8080,
+turning a fail-closed default into a silent local connection).
+`provider.model` (default
 empty = unset), `provider.api_key_env` (default empty = unset),
 `provider.connect_timeout_ms` (default 10000, range
 `1..=300000`),
