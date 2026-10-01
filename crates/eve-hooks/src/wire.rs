@@ -613,6 +613,108 @@ mod tests {
         }
     }
 
+    /// A task completion frame carries a byte *count*, never the result.
+    ///
+    /// The design note says task results "are represented by bounded
+    /// `bytes` metadata, not copied into a hook frame". Today that is
+    /// structural — `SessionEvent::TaskCompleted` has no result field
+    /// to copy — which is exactly why it needs a test. The plausible
+    /// future change is not a leak; it is a feature: giving hooks the
+    /// first few hundred bytes of output because that would be useful
+    /// for progress reporting. That change would hand every hook in the
+    /// chain a slice of task output, and nothing else would notice.
+    ///
+    /// Asserting the frame's exact key set is what holds the line. A
+    /// narrower check — that the byte count is right, or that no
+    /// `output` key appears — passes against an addition named `result`,
+    /// `preview`, or `snippet`. Naming every key that *is* allowed means
+    /// any new one has to be a deliberate edit to this test.
+    ///
+    /// The count itself is also worth pinning as a number rather than a
+    /// quoted string: `bytes:4` and `bytes:"4"` both "look" right in a
+    /// diff, and only one of them is the shape a parser expects.
+    #[test]
+    fn a_task_completion_frame_carries_a_count_and_no_result_payload() {
+        use crate::{SessionEvent, SessionId};
+        let sid = || SessionId::new("s").expect("a valid session id");
+        let body = String::from_utf8(
+            session_event(&SessionEvent::TaskCompleted {
+                session: sid(),
+                task: eve_tasks::TaskId::new("task-1").expect("a task id"),
+                label: "build".to_string(),
+                status: eve_tasks::TaskStatus::Succeeded,
+                output_bytes: 4,
+                error: None,
+            })
+            .expect("frame builds"),
+        )
+        .expect("ascii body");
+
+        // The count is present, unquoted, and equal to what the caller
+        // declared.
+        assert!(
+            body.contains("\"bytes\":4"),
+            "the frame carries the byte count as a number: {body}"
+        );
+
+        // The exact key set, so an added field cannot slip through.
+        let keys: Vec<&str> = body
+            .match_indices("\":")
+            .filter_map(|(index, _)| {
+                let start = body[..index].rfind(',').map(|c| c + 1).unwrap_or(1);
+                Some(
+                    body[start..index]
+                        .trim_start_matches('{')
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches('"'),
+                )
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["event", "session", "task", "label", "status", "bytes"],
+            "the frame carries exactly these keys and no result payload: {body}"
+        );
+
+        // Spelled out as well, because a key-set comparison reports a
+        // missing/extra pair without saying which side is which.
+        for forbidden in ["output", "result", "payload", "preview", "snippet", "text"] {
+            assert!(
+                !body.contains(&format!("\"{forbidden}\"")),
+                "a result payload key {forbidden:?} must not appear: {body}"
+            );
+        }
+
+        // The optional error is the one field that legitimately carries
+        // host text, and it is bounded separately from the rest.
+        let with_error = String::from_utf8(
+            session_event(&SessionEvent::TaskCompleted {
+                session: sid(),
+                task: eve_tasks::TaskId::new("task-2").expect("a task id"),
+                label: "build".to_string(),
+                status: eve_tasks::TaskStatus::Failed,
+                output_bytes: 0,
+                error: Some("boom".to_string()),
+            })
+            .expect("frame builds"),
+        )
+        .expect("ascii body");
+        assert!(
+            with_error.contains("\"error\":\"boom\""),
+            "a failure carries its diagnostic head: {with_error}"
+        );
+        assert!(
+            with_error.contains("\"bytes\":0"),
+            "and still reports a byte count, zero included: {with_error}"
+        );
+        assert!(
+            !with_error.contains("\"output\"") && !with_error.contains("\"result\""),
+            "the error is a diagnostic, not the result: {with_error}"
+        );
+    }
+
     /// The six v0 event names, exactly as spelled on the wire.
     ///
     /// The design note lists them as a closed set — `session_started`,

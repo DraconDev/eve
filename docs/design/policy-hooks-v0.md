@@ -74,7 +74,15 @@ spawn or call.
   allowlist — it returns whatever it was given — so this test is the
   only thing holding the set closed;
   task results are represented by bounded `bytes` metadata, not
-  copied into a hook frame.
+  copied into a hook frame. The frame's exact key set is asserted, so a
+  future payload field cannot appear by accident
+  (`a_task_completion_frame_carries_a_count_and_no_result_payload`).
+  This is worth pinning because the likely change is not a leak but a
+  feature — giving hooks a few hundred bytes of output "for progress
+  reporting" — which would hand every hook in the chain a slice of task
+  output with nothing else objecting. The optional `error` is the one
+  field that legitimately carries host text, and it is bounded
+  separately.
 - `hook/session` call for advisory lifecycle hooks: the same
   session body and the existing optional `{"note":s}` reply shape;
   failures are fail-open. Permission hooks are never invoked for
