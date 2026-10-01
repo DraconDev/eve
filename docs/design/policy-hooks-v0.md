@@ -64,7 +64,15 @@ spawn or call.
   use the same notification method with a flat body containing
   `{"event":s,"session":s,...}`. The v0 event names are
   `session_started`, `turn_started`, `tool_completed`,
-  `turn_completed`, `task_completed`, and `session_finished`;
+  `turn_completed`, `task_completed`, and `session_finished`.
+  The enumeration is the contract, and every name is asserted exactly as
+  spelled, encoder to parser, with the name leading the frame
+  (`the_six_v0_session_event_names_are_exactly_as_documented`). These
+  cross to plugins written against a frozen v0 protocol, so a rename is
+  an ABI break that surfaces as a hook silently no longer firing rather
+  than as an error. `parse_session_event_name` deliberately has no
+  allowlist — it returns whatever it was given — so this test is the
+  only thing holding the set closed;
   task results are represented by bounded `bytes` metadata, not
   copied into a hook frame.
 - `hook/session` call for advisory lifecycle hooks: the same

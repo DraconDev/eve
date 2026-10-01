@@ -613,6 +613,94 @@ mod tests {
         }
     }
 
+    /// The six v0 event names, exactly as spelled on the wire.
+    ///
+    /// The design note lists them as a closed set — `session_started`,
+    /// `turn_started`, `tool_completed`, `turn_completed`,
+    /// `task_completed`, `session_finished` — and that enumeration *is*
+    /// the contract. These names cross the process boundary to plugins
+    /// that were written against a frozen v0 protocol, so a rename is an
+    /// ABI break: the host would emit a name no third-party hook
+    /// dispatches on, and the failure shows up as a hook that silently
+    /// stops firing rather than as an error.
+    ///
+    /// Only one of the six was asserted. The shape test beside this one
+    /// checks `task_completed` and the refusal path; the other five were
+    /// visible only indirectly, through `hook_events` in the integration
+    /// suite, which needs a live subprocess and a real hook binary. The
+    /// mapping itself is a pure function, so the whole ABI surface is
+    /// assertable here with no process anywhere.
+    ///
+    /// The round trip matters as much as the literals: the encoder emits
+    /// the name and `parse_session_event_name` reads it back, so a
+    /// change to one side of that pair cannot pass while the other
+    /// disagrees. There is deliberately no allowlist in the parser — it
+    /// returns whatever it was given — so this test is the only thing
+    /// holding the enumeration closed.
+    #[test]
+    fn the_six_v0_session_event_names_are_exactly_as_documented() {
+        use crate::{SessionEvent, SessionId};
+        let sid = || SessionId::new("s").expect("a valid session id");
+        let event = |variant: SessionEvent| {
+            let body = session_event(&variant).expect("frame builds");
+            let name = parse_session_event_name(&body).expect("the name round-trips out");
+            let text = String::from_utf8(body).expect("ascii body");
+            // The name must be the first field, so a reader can dispatch
+            // on it before parsing anything else.
+            assert!(
+                text.starts_with(&format!("{{\"event\":\"{name}\"")),
+                "the event name leads the frame: {text}"
+            );
+            name
+        };
+
+        assert_eq!(
+            event(SessionEvent::Started { session: sid() }),
+            "session_started"
+        );
+        assert_eq!(
+            event(SessionEvent::TurnStarted {
+                session: sid(),
+                turn: 1
+            }),
+            "turn_started"
+        );
+        assert_eq!(
+            event(SessionEvent::ToolCompleted {
+                session: sid(),
+                tool: "t".to_string(),
+                ok: true,
+            }),
+            "tool_completed"
+        );
+        assert_eq!(
+            event(SessionEvent::TurnCompleted {
+                session: sid(),
+                turn: 1,
+                outcome: "done".to_string(),
+            }),
+            "turn_completed"
+        );
+        assert_eq!(
+            event(SessionEvent::TaskCompleted {
+                session: sid(),
+                task: eve_tasks::TaskId::new("task-1").expect("a task id"),
+                label: "job".to_string(),
+                status: eve_tasks::TaskStatus::Succeeded,
+                output_bytes: 4,
+                error: None,
+            }),
+            "task_completed"
+        );
+        assert_eq!(
+            event(SessionEvent::Finished {
+                session: sid(),
+                outcome: "done".to_string(),
+            }),
+            "session_finished"
+        );
+    }
+
     #[test]
     fn session_event_shapes_and_event_names() {
         let session = eve_core::ids::SessionId::new("s-1").unwrap();
