@@ -391,3 +391,72 @@ fn public_fields_cannot_bypass_encoder_validation() {
     )
     .is_ok());
 }
+
+/// The host offers v0 and accepts either label
+/// (`docs/design/plugin-abi-stability-v0.md`).
+///
+/// The existing sweep proves `decode_frame` rejects unknown labels and
+/// that v0/v1 both decode, but the *host's* acceptance path had no
+/// coverage: `HostHandshake::accept` matches on `id` only, so nothing
+/// pinned which labels reach `ready()`.
+///
+/// The refusal happens at frame construction, which is where the
+/// label is validated — that is the load-bearing half: a label outside
+/// {v0, v1} must never become a handshake response at all.
+#[test]
+fn the_host_handshake_accepts_both_labels_and_no_others() {
+    // The host offers v0.
+    let (_host, request) = HostHandshake::begin("h1").unwrap();
+    match &request.payload {
+        Payload::Handshake { protocol, .. } => assert_eq!(protocol, PROTOCOL_VERSION),
+        other => panic!("expected a handshake request, got {other:?}"),
+    }
+    assert_eq!(PROTOCOL_VERSION, PROTOCOL_V0, "the host offers v0");
+
+    // It accepts either label as a reply.
+    for label in [PROTOCOL_V0, PROTOCOL_V1] {
+        let (mut host, _) = HostHandshake::begin("h1").unwrap();
+        let reply = Frame::new(
+            FrameKind::HandshakeResponse,
+            Payload::Handshake {
+                id: "h1".into(),
+                protocol: label.into(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label} must construct: {e:?}"));
+        assert_eq!(host.accept(&reply), Ok(()), "{label} accepted");
+        assert!(host.ready(), "{label} completes the handshake");
+    }
+
+    // Anything else is refused before it can be a response at all.
+    for label in ["9.9.9", "", "garbage", "+0.1.0", "0.1"] {
+        assert_eq!(
+            Frame::new(
+                FrameKind::HandshakeResponse,
+                Payload::Handshake {
+                    id: "h1".into(),
+                    protocol: label.into(),
+                },
+            ),
+            Err(FrameError::VersionMismatch(label.into())),
+            "{label:?} must not become a handshake response"
+        );
+    }
+
+    // A valid label with the wrong id is still refused: label is not
+    // what identifies the reply.
+    let (mut host, _) = HostHandshake::begin("h1").unwrap();
+    let wrong_id = Frame::new(
+        FrameKind::HandshakeResponse,
+        Payload::Handshake {
+            id: "other".into(),
+            protocol: PROTOCOL_V0.into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.accept(&wrong_id),
+        Err(FrameError::InvalidValue("handshake_response"))
+    );
+    assert!(!host.ready(), "a wrong id never completes the handshake");
+}

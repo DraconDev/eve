@@ -7,7 +7,11 @@ Protocol v0 (wire label `"0.1.0"`, normatively specified in
 `crates/eve-plugin-api`) is **frozen** as Eve's stable plugin ABI.
 Protocol v1 (`"1.0.0"`) is the same framing declared stable (see
 `docs/design/compat-matrix-v0.md`); the host offers v0 and accepts
-either label.
+either label. The host's acceptance path is pinned by
+`the_host_handshake_accepts_both_labels_and_no_others`: the
+handshake request advertises `PROTOCOL_VERSION` (v0), both labels
+complete the handshake, and a label outside `{v0, v1}` is refused at
+frame construction so it can never become a response at all.
 
 ## What "frozen" means
 
