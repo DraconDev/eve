@@ -252,7 +252,14 @@ Two rules the reads are built around:
   `<root>/goals` is unreadable, and names the repair; with `--json` the
   same failure is `{"error":"goal-ledger-unreadable","message":…,"repair":"eve goals quarantine <session-root>"}`
   on stderr, where `repair` is the command itself rather than a
-  sentence, so a script can print or run it. Usage errors exit 2.
+  sentence, so a script can print or run it. Usage errors exit 2 —
+  and obey the same discipline: a mistyped verb, an unknown flag, a
+  missing verb or a surplus argument all print **nothing on stdout** and
+  put `usage: eve goals` on stderr
+  (`a_mistyped_goals_line_is_a_usage_error`). Uniform silence on stdout
+  across both failure classes is the part worth relying on: stdout
+  carries data and nothing else, so a caller can parse it without first
+  checking which kind of failure occurred.
 - **Reading a root with no ledger creates nothing.** A verb that stopped
   only after the journal existed would materialise a ledger as a side
   effect of looking at one, and the next read would look like there had
