@@ -108,7 +108,17 @@ default). The gate (`ApprovalGate`) resolves a schema-valid call:
 
 - The gate instance **is** the session scope: approvals live in the
   gate, die with it. A new session builds a new gate; approvals never
-  cross sessions. Deny needs no memory (policy answers every time).
+  cross sessions. Deny needs no memory (policy answers every time) —
+and a *refusal* leaves no memory either
+(`a_refused_call_leaves_no_memory_and_the_next_call_asks_again`).
+`session_approved` is the set of tools whose approver said yes, and
+membership makes the gate skip the approver entirely, so a tool that got
+a no must not appear in it. Recording refusals would look like a
+sensible optimisation — the user clearly does not want that tool again —
+and the effect would be to convert one decision into a standing policy
+the user never set. The test asserts the approver is consulted twice, so
+the second question is proven to have been asked rather than inferred
+from an empty set.
 - Every `check` appends one `ApprovalRecord { seq, tool, plugin,
   decision, detail }` with dense `seq` from 1. The log is the audit
   trail: the owner drains it into the session journal (EVE-19 loop);

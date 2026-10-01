@@ -869,3 +869,102 @@ fn each_parameter_kind_accepts_its_own_values_and_nothing_else() {
         );
     }
 }
+
+/// A refusal leaves no memory: the next call asks again.
+///
+/// The design note says "Deny needs no memory (policy answers every
+/// time)". Nothing asserted it, and the assertion that matters is the
+/// negative one.
+///
+/// `session_approved` is not a cache of results — it is the set of tools
+/// whose approver said yes, and membership makes the gate *skip* the
+/// approver entirely. So a tool that got a no must not appear in it. A
+/// plausible-looking optimisation would record refusals too, on the
+/// reasoning that the user clearly does not want that tool again — and
+/// the effect would be to stop asking, turning a decision the user made
+/// once into a standing policy they never set.
+///
+/// Both forms of "no" are covered because they take different paths.
+/// A policy `Deny` never reaches an approver at all, so it can only be
+/// wrong by the policy layer recording something. A user denial does
+/// reach one, and comes back `Ok(false)` — that is where a
+/// remember-the-answer refactor would land.
+#[test]
+fn a_refused_call_leaves_no_memory_and_the_next_call_asks_again() {
+    let consulted = Rc::new(RefCell::new(Vec::new()));
+
+    // A user denial: the approver is consulted and says no.
+    let mut gate = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Deny).with_rule("tool/read".to_string(), PolicyRule::Ask),
+    );
+    gate.set_approver(Box::new(Scripted {
+        answers: vec![Ok(false)],
+        consulted: Rc::clone(&consulted),
+        always: false,
+    }));
+
+    assert!(
+        gate.check("tool/read", br#"{"path": "a"}"#).is_err(),
+        "a user denial refuses the call"
+    );
+    assert!(
+        gate.session_approvals().is_empty(),
+        "and records no session approval: {:?}",
+        gate.session_approvals()
+    );
+
+    // The decisive one: the tool was asked about once, so asking again
+    // proves nothing was remembered. With the answer list exhausted the
+    // approver denies again, so both calls fail for the same reason and
+    // the only thing that distinguishes them is the consultation count.
+    assert!(
+        gate.check("tool/read", br#"{"path": "b"}"#).is_err(),
+        "the second call is refused again"
+    );
+    assert_eq!(
+        consulted.borrow().len(),
+        2,
+        "and the approver was asked twice — a remembered refusal would \\
+         have suppressed the second question, silently converting one \\
+         decision into a policy: {:?}",
+        consulted.borrow()
+    );
+
+    // A policy Deny takes the other path: no approver is consulted, and
+    // nothing is recorded either.
+    let consulted_policy = Rc::new(RefCell::new(Vec::new()));
+    let mut deny_gate = ApprovalGate::new(catalog(), ApprovalPolicy::new(PolicyRule::Deny));
+    deny_gate.set_approver(Box::new(Scripted::allow_always(&consulted_policy)));
+    assert!(
+        deny_gate.check("tool/write", br#"{"path": "w"}"#).is_err(),
+        "a policy-denied tool never runs"
+    );
+    assert!(
+        consulted_policy.borrow().is_empty(),
+        "and never consults the approver: {:?}",
+        consulted_policy.borrow()
+    );
+    assert!(
+        deny_gate.session_approvals().is_empty(),
+        "nor records a session approval: {:?}",
+        deny_gate.session_approvals()
+    );
+
+    // The contrast that gives the set its meaning: an *allow* does land
+    // there, which is what makes the two assertions above meaningful.
+    let consulted_yes = Rc::new(RefCell::new(Vec::new()));
+    let mut yes_gate = ApprovalGate::new(
+        catalog(),
+        ApprovalPolicy::new(PolicyRule::Deny).with_rule("tool/read".to_string(), PolicyRule::Ask),
+    );
+    yes_gate.set_approver(Box::new(Scripted::allow_always(&consulted_yes)));
+    yes_gate
+        .check("tool/read", br#"{"path": "a"}"#)
+        .expect("approved");
+    assert_eq!(
+        yes_gate.session_approvals(),
+        vec!["tool/read".to_string()],
+        "an approval is remembered, so its absence above means something"
+    );
+}
