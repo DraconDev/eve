@@ -80,8 +80,10 @@ spawn or call.
   deny (or first hook failure) short-circuits — later hooks
   are NOT called — and the call is refused. Advisory pre
   hooks run in order after all permissions allow; notes
-  accumulate in chain order. Returns `PreVerdict::Allow(notes)`
-  or `Deny(reason)`.
+  accumulate in chain order. Returns `PreDecision::Allow(notes)`
+  or `Deny(reason)`. *(This corrects an earlier draft, which said
+  `PreVerdict` — that is the wire-side parsed reply shape in
+  `wire.rs`, not the type `HookChain::pre_tool` hands back.)*
 - `post_tool(tool, ok, output)`: advisory hooks in order
   (fail-open each); then observers are notified (never
   waited). Notes accumulate in chain order. A session-bound
