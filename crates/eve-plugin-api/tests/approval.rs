@@ -658,3 +658,92 @@ fn session_peeks_record_nothing_while_check_writes_exactly_one_row() {
         "and the two rows record different decisions, in order: {decisions:?}"
     );
 }
+
+/// The descriptor byte and field caps hold at their exact boundaries.
+///
+/// The design note gives two concrete numbers — a description of 1–1024
+/// bytes and at most 32 fields — and neither was asserted anywhere:
+/// `MAX_DESCRIPTION_BYTES` and `MAX_SCHEMA_FIELDS` had zero references
+/// in the test suite, and the existing catalog test only covers the
+/// *empty* description and a duplicate field.
+///
+/// Both caps exist to bound what a plugin can put in a manifest, which
+/// is untrusted input. A missing upper bound is therefore not a
+/// performance note; it removes the ceiling entirely.
+///
+/// The boundary is the only thing worth testing here. A fixture that
+/// passes `"does tool/read"` checks nothing — it is three orders of
+/// magnitude under the cap. What matters is that 1024 bytes is accepted
+/// and 1025 is not, and that the 32nd field fits while the 33rd does
+/// not, because an off-by-one in either comparison is invisible to every
+/// obviously-valid case.
+///
+/// The field cap counts *required plus optional together*, not each
+/// bucket alone, so the fixture splits the count across both to make that
+/// explicit: 16 required and 16 optional is the last accepted shape,
+/// and adding one more optional field breaks it.
+#[test]
+fn descriptor_description_and_field_caps_hold_at_their_boundaries() {
+    use eve_plugin_api::approval::{MAX_DESCRIPTION_BYTES, MAX_SCHEMA_FIELDS};
+
+    let registry = registered("p-caps", &["tool/cap"]);
+    // Distinct names per bucket: reusing f0..f15 in both would trip the
+    // duplicate-name rule before the field cap was ever consulted, which
+    // is the fixture reporting a different defect than the one under
+    // test.
+    let req_field = |n: usize| field(&format!("req{n}"), ParamKind::String);
+    let opt_field = |n: usize| field(&format!("opt{n}"), ParamKind::String);
+    let build = |required: Vec<ParamField>, optional: Vec<ParamField>, desc: String| {
+        ToolCatalog::build(
+            &registry,
+            vec![ToolDescriptor {
+                name: "tool/cap".to_string(),
+                description: desc,
+                params: ParamSchema { required, optional },
+            }],
+        )
+    };
+
+    // Description: the lower bound is exercised by the shape of this
+    // test (a real description), so both ends of 1..=1024 are pinned.
+    assert!(
+        build(vec![], vec![], "d".to_string()).is_ok(),
+        "a one-byte description is inside the rule"
+    );
+    assert!(
+        build(vec![], vec![], "d".repeat(MAX_DESCRIPTION_BYTES)).is_ok(),
+        "exactly {MAX_DESCRIPTION_BYTES} bytes is the last accepted length"
+    );
+    let err = build(vec![], vec![], "d".repeat(MAX_DESCRIPTION_BYTES + 1)).unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidDescriptor { .. }),
+        "one byte over is refused: {err:?}"
+    );
+    assert!(
+        build(vec![], vec![], String::new()).is_err(),
+        "and the empty end is refused too, so the rule is 1..=1024"
+    );
+
+    // Fields: 16 + 16 is the cap, counted across both buckets.
+    let half = MAX_SCHEMA_FIELDS / 2;
+    assert_eq!(half * 2, MAX_SCHEMA_FIELDS, "the split is even");
+    assert!(
+        build(
+            (0..half).map(req_field).collect(),
+            (0..half).map(opt_field).collect(),
+            "ok".to_string(),
+        )
+        .is_ok(),
+        "exactly {MAX_SCHEMA_FIELDS} fields across both buckets is accepted"
+    );
+    let err = build(
+        (0..half).map(req_field).collect(),
+        (0..half + 1).map(opt_field).collect(),
+        "ok".to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidDescriptor { .. }),
+        "one field over the cap is refused: {err:?}"
+    );
+}

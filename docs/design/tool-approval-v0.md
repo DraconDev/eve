@@ -24,7 +24,14 @@ in host-provided `ToolDescriptor`s:
 - `name` (registry name rule: 1–128 printable ASCII minus
   quote/backslash), `description` (1–1024 bytes, human text),
   `params`: required + optional typed fields (string/integer/number/
-  boolean), at most 32 fields, no duplicate names. Field names follow
+  boolean), at most 32 fields, no duplicate names. Both caps are
+  asserted at their exact boundaries — 1024 description bytes accepted
+  and 1025 refused, 32 fields accepted and 33 refused, with the field
+  count taken across required *and* optional together rather than per
+  bucket (`descriptor_description_and_field_caps_hold_at_their_boundaries`).
+  These bound what a plugin can put in a manifest, which is untrusted
+  input; the earlier coverage reached neither constant, and an obviously
+  valid fixture is three orders of magnitude under the cap. Field names follow
   the same registry name rule as tool names.
 - `ToolCatalog::build(registry, descriptors)` validates both
   directions: every descriptor names a **committed tool** (unknown →
