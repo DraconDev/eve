@@ -171,3 +171,65 @@ fn python_template_passes_from_clean_dir() {
         "python",
     );
 }
+
+/// Every directory in `templates/` is one of the gated templates.
+///
+/// This crate exists to be the automated gate for starter templates —
+/// each staged template is copied to a clean directory, built offline
+/// where a build exists, and run through the applicable conformance
+/// suite. But the three tests name their template directly:
+/// `plugin-rust`, `plugin-typescript`, `plugin-python`. Nothing reads
+/// the directory listing, so the gate covers whatever someone remembered
+/// to write down rather than whatever actually ships.
+///
+/// That gap has an awkward shape. Adding a fourth template is not a
+/// failure — the new directory is simply never copied, never built, and
+/// never conformance-checked, and the suite stays green. The failure
+/// only surfaces later, in someone else's plugin, when a template the
+/// project advertises turns out to have never worked.
+///
+/// So this asserts the two sets are equal: the documented, gated templates
+/// and the directories present on disk. A new template fails here until
+/// it is wired into a test, which is the point — a template is not
+/// shipped until it has been verified, rather than being verified only if
+/// someone noticed to ask.
+#[test]
+fn every_template_directory_is_a_gated_template() {
+    let root = templates_root();
+    let mut present: Vec<String> = std::fs::read_dir(&root)
+        .expect("templates root is readable")
+        .map(|entry| entry.expect("template entry").path())
+        .filter(|path| path.is_dir())
+        .map(|path| {
+            path.file_name()
+                .expect("template dir is named")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    present.sort();
+
+    let gated: Vec<String> = ["plugin-python", "plugin-rust", "plugin-typescript"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+
+    assert_eq!(
+        present,
+        gated,
+        "the templates on disk are exactly the gated ones: an ungated \\
+         directory ships unverified, which is the failure this gate exists \\
+         to prevent (root: {})",
+        root.display()
+    );
+
+    // Each gated name is a real directory, so the comparison above cannot
+    // pass on both sides being empty.
+    for name in &gated {
+        assert!(
+            root.join(name).is_dir(),
+            "{name} is gated and must exist under {}",
+            root.display()
+        );
+    }
+}

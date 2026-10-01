@@ -154,6 +154,16 @@ the existing protocol, sequenced so each phase is usable alone:
 Proposed as roadmap rows EVE-77+ (never backlog edits, per backlog
 rules). Each unit is independently shippable and gated.
 
+The staged template set is gated as a *set*, not as a list someone
+remembers. Each named template is copied to a clean directory, built
+offline, and run through the applicable conformance suite, and the
+directories present on disk are asserted to be exactly the gated ones
+(`every_template_directory_is_a_gated_template`). Without that last
+check, adding a fourth template is not a failure: the new directory is
+never copied, never built, and never conformance-checked, and the suite
+stays green — the gate would cover whatever was written down rather than
+whatever ships.
+
 - **Unit 1 — ABI freeze + SDK core (Rust).**
   Surfaces: `crates/eve-plugin-api` (freeze v0, stability policy doc),
   new `crates/eve-plugin-sdk` (handler-trait SDK hiding the wire),
