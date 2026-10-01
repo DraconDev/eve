@@ -323,3 +323,149 @@ fn a_closed_palette_swallows_keys_and_opening_clears_what_was_there() {
     palette.handle_key(InputKey::Char('b'));
     assert_eq!(palette.query(), "b", "an open palette accepts keys again");
 }
+
+/// A service that refuses everything, so the fixture never starts a turn.
+/// Only the listener matters here.
+struct Inert;
+
+impl eve_web::SessionService for Inert {
+    fn list_sessions(&self) -> Result<Vec<eve_web::SessionSummary>, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn replay(
+        &self,
+        _: &str,
+        _: Option<u64>,
+    ) -> Result<eve_web::ReplayPage, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn state(&self, _: &str) -> Result<eve_web::SessionState, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn submit(&self, _: &str, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn answer(&self, _: &str, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn submit_stream(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn cancel(&self, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn diff(&self, _: &str) -> Result<eve_web::DiffReport, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn checkpoints(&self, _: &str) -> Result<eve_web::CheckpointList, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn commands(&self, _: &str) -> Result<eve_web::CommandList, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn workers(&self, _: &str) -> Result<eve_web::WorkerReport, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn usage(&self, _: &str) -> Result<eve_web::UsageSummary, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+    fn answer_stream(
+        &self,
+        _: &str,
+        _: &str,
+        _: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Err(eve_web::ServiceError::new(
+            "inert",
+            "the fixture serves nothing",
+        ))
+    }
+}
+
+/// The workbench "binds only to `127.0.0.1`" is a security claim with no
+/// fixture. Nothing asserted the address, so a listener bound to
+/// `0.0.0.0` — which would expose every local session root and the
+/// daemon's whole command surface to the network — would look identical to
+/// loopback from inside the process.
+///
+/// The check reads `local_addr` off the listener the workbench itself
+/// returned, so it observes the socket that will actually serve rather than
+/// a constant in the source. Port 0 asks the OS for a free port, so this
+/// needs no coordination and no second process, and the listener is
+/// dropped with the fixture without ever being served.
+///
+/// The reported port matters as much as the address: the caller is handed
+/// a port and keeps the listener, so a workbench that bound loopback but
+/// reported some other address would point a browser at a socket the
+/// daemon is not listening on.
+#[test]
+fn the_workbench_listener_binds_loopback_only() {
+    let workbench = eve_web::Workbench::new(Inert);
+    let (port, listener) = workbench.bind(0).expect("loopback binds an ephemeral port");
+    let address = listener.local_addr().expect("the listener has an address");
+
+    assert_eq!(
+        address.ip().to_string(),
+        "127.0.0.1",
+        "the workbench binds loopback, so no other host on the network can \\
+         reach a session root or its command surface"
+    );
+    assert!(
+        address.ip().is_loopback(),
+        "and the address is genuinely a loopback address, not a string that \\
+         merely looks like one"
+    );
+    assert_ne!(
+        address.ip().to_string(),
+        "0.0.0.0",
+        "an unspecified bind would accept connections on every interface"
+    );
+    assert_eq!(
+        address.port(),
+        port,
+        "and the port reported to the caller is the one actually bound, so a \\
+         browser is pointed at the socket serving this workbench"
+    );
+    assert_ne!(port, 0, "an ephemeral port was resolved, not left as zero");
+}

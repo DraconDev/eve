@@ -192,11 +192,7 @@ category *and* mentions trust in its summary, leaving the exact name as the
 only thing that can separate them. Case-insensitivity and the first-token rule
 are pinned alongside it, including that a no-match query selects nothing, so
 Enter cannot dispatch a guess and the stable unknown error still reaches the
-host resolver. If the user typed the
-same name as the selected row, Enter preserves the full typed tail;
-otherwise Enter canonicalizes the selected command name. A no-match query
-still reaches the host resolver so the operator gets the stable unknown
-error instead of silent non-execution.
+host resolver.
 
 Which line reaches the resolver is the palette's whole contract, and none of
 it had a fixture (`enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps`).
@@ -231,7 +227,17 @@ The browser receives bounded JSON projections for session state, replay
 events, approvals, and tool status. `GET /api/v1/events` reads the
 canonical journal through `eve-frontend`; it never synthesizes a second
 event log. The local HTTP listener binds only to `127.0.0.1`, caps
-request bodies, and returns explicit JSON errors. Browser state must
+request bodies, and returns explicit JSON errors.
+
+The bind address is asserted rather than assumed
+(`the_workbench_listener_binds_loopback_only`): it reads `local_addr` off
+the listener the workbench returned, so it observes the socket that will
+actually serve instead of trusting a constant. Binding `0.0.0.0` would
+expose every local session root and the daemon's whole command surface to
+the network, and from inside the process that is invisible. The port the
+workbench reports is checked against the one bound, since the caller
+keeps the listener and a mismatch would point a browser at a socket
+nothing is serving. Browser state must
 converge after reload because the journal and session watermark remain
 authoritative.
 
