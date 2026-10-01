@@ -131,8 +131,13 @@ mod tests {
     fn schema_version_compatibility_matrix() {
         // (reader, record, accepted): the v0/v1 matrix from
         // `docs/design/compat-matrix-v0.md`, plus the same-major
-        // minor rule. v0 keeps its exact-match behavior; v1 reads
-        // the previous version.
+        // minor rule. v1 reads the previous version.
+        //
+        // This comment used to say "v0 keeps its exact-match
+        // behaviour", which is not true: v0 follows the ordinary rule
+        // and accepts a lower minor of its own major. The rule is
+        // stated in
+        // `schema_acceptance_is_same_major_and_not_newer_with_one_v0_exception`.
         let matrix = [
             (SchemaVersion::V0, SchemaVersion::V0, true),
             (SchemaVersion::V0, SchemaVersion::V1, false),
@@ -171,6 +176,86 @@ mod tests {
                 "reader {reader} vs record {record}"
             );
         }
+    }
+
+    /// `accepts` is **same-major-and-not-newer**, not exact equality.
+    ///
+    /// `docs/design/core-contracts.md` said "`accepts` requires exact
+    /// equality", and it does not: a reader accepts any record of its
+    /// own major at a minor at or below its own, and V1 additionally
+    /// accepts V0 under the previous-version rule. So `1.2` accepts
+    /// `1.1`, and `V1` accepts `V0` - neither is an exact match.
+    ///
+    /// The matrix in `schema_version_compatibility_matrix` above
+    /// already exercises these pairs, but it states them as literals
+    /// rather than as the rule, so an implementation that special-cased
+    /// the listed pairs would pass it. This states the rule: sweep each
+    /// reader across the minors, and pin the one exception.
+    #[test]
+    fn schema_acceptance_is_same_major_and_not_newer_with_one_v0_exception() {
+        let v = |major: u16, minor: u16| SchemaVersion { major, minor };
+
+        // The general rule, swept rather than enumerated: within a
+        // major, a record at or below the reader's minor is accepted.
+        for reader_minor in 0..4u16 {
+            let reader = v(1, reader_minor);
+            for record_minor in 0..5u16 {
+                let record = v(1, record_minor);
+                assert_eq!(
+                    reader.accepts(record),
+                    record_minor <= reader_minor,
+                    "reader 1.{reader_minor} vs record 1.{record_minor}"
+                );
+            }
+        }
+
+        // A different major is always refused, in both directions.
+        for reader_minor in 0..3u16 {
+            for record_minor in 0..3u16 {
+                assert!(
+                    !v(2, reader_minor).accepts(v(3, record_minor)),
+                    "a newer major is never accepted"
+                );
+                assert!(
+                    !v(3, reader_minor).accepts(v(2, record_minor)),
+                    "an older major is refused without the exception"
+                );
+            }
+        }
+
+        // V0 has no special exact-match behaviour either: it follows
+        // the same rule, so it accepts a *lower* minor of its own
+        // major (0.0 <= 0.1) and refuses a higher one. An earlier
+        // draft of this test asserted the opposite, and the existing
+        // matrix's comment calls v0 "exact-match"; neither holds.
+        assert!(SchemaVersion::V0.accepts(SchemaVersion::V0));
+        assert!(
+            SchemaVersion::V0.accepts(v(0, 0)),
+            "V0 accepts 0.0 by the ordinary same-major rule"
+        );
+        assert!(
+            !SchemaVersion::V0.accepts(v(0, 2)),
+            "V0 refuses 0.2: a newer minor of its own major"
+        );
+
+        // The single exception: a V1 reader accepts a V0 record.
+        assert!(
+            SchemaVersion::V1.accepts(SchemaVersion::V0),
+            "V1 reads V0 under the previous-version rule"
+        );
+        assert!(
+            !SchemaVersion::V0.accepts(SchemaVersion::V1),
+            "and it does not run the other way"
+        );
+
+        // So the two are not interchangeable, which is what makes
+        // "exact equality" the wrong description: at least one accepted
+        // pair is a strict subset of the equal ones.
+        assert_ne!(
+            SchemaVersion::V0.accepts(SchemaVersion::V1),
+            SchemaVersion::V1.accepts(SchemaVersion::V0),
+            "acceptance is directional, not a symmetric equality test"
+        );
     }
 
     #[test]

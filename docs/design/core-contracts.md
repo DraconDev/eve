@@ -28,9 +28,16 @@ parent. Existence of parent and branch ancestry are future journal checks.
 ## Version policy
 
 `SchemaVersion` is a pair of u16 values displayed as `major.minor`; V0 is `0.1`.
-`accepts` requires **exact equality**. Newer/older minor or major revisions require
-an explicit compatible reader/migration; unknown versions never silently replay
-incomplete state. Parsing requires canonical unsigned decimal components (no plus
+**`accepts` is not exact equality** — this doc previously said it was, and it is
+not. The rule is: a reader accepts a record of its **own major** whose minor is
+**at or below its own**, plus one exception, V1 accepts V0 under the
+previous-version rule. So `1.2` accepts `1.1`, `V0` accepts `0.0`, and `V1`
+accepts `V0`; acceptance is directional, since `V0` refuses `V1`. There is no
+reader with exact-match behaviour. A newer minor or any other major is refused,
+so unknown versions never silently replay incomplete state; a lower minor of
+the same major is a compatible record, not an unknown one
+(`schema_acceptance_is_same_major_and_not_newer_with_one_v0_exception`, which
+states the rule as a sweep rather than as listed pairs). Parsing requires canonical unsigned decimal components (no plus
 signs, leading zeros, empty components, or overflow). Versions are distinct from
 plugin protocol handshake versions. Optional unknown metadata under the SAME
 schema can be skipped; changing semantics requires a schema revision.
