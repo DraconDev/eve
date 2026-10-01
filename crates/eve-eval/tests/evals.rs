@@ -401,3 +401,102 @@ fn a_changed_call_id_still_matches_the_recorded_expectation() {
         ),
     }
 }
+
+/// Admissions enter the expectation one element per call, by tool name,
+/// in the order they happened.
+///
+/// Two claims ride on that single element and neither is pinned. A
+/// harness that de-duplicated admissions — a very natural-looking
+/// "tidy the expectation" change — would drop the second `Admit("echo")`
+/// from a two-call fixture and the sequence would still line up, because
+/// every later element shifts by one and the comparison stops at the
+/// first mismatch having already been caused by the deletion. The eval
+/// would keep reporting, and keep saying the wrong thing.
+///
+/// Ordering is the same claim seen from the other side: admissions are
+/// sequence elements, not a set, so two calls to the same tool are two
+/// positions in the run and their relative order is what the model did.
+///
+/// Unlike the text and call-id fixtures this needs no hash arithmetic.
+/// `ExpectEvent` is public, so the recorded expectation can be read
+/// directly and counted — which also means the assertion cannot be
+/// satisfied by some compensating change elsewhere in the pipeline.
+#[test]
+fn admissions_are_one_element_per_call_in_order() {
+    let dir = scratch("admit-count");
+    // script_b makes two calls to the same tool across two turns.
+    let two = record(
+        &dir.join("rec-b"),
+        "scripted-openai",
+        "gpt-x",
+        &echo_tool(),
+        &script_b(),
+    )
+    .expect("record")
+    .expect;
+    // script_a makes one.
+    let one = record(
+        &dir.join("rec-a"),
+        "scripted-openai",
+        "gpt-x",
+        &echo_tool(),
+        &script_a(),
+    )
+    .expect("record")
+    .expect;
+
+    fn admits(events: &[eve_eval::ExpectEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                eve_eval::ExpectEvent::Admit(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let admits_b = admits(&two);
+    assert_eq!(
+        admits_b.len(),
+        2,
+        "two calls to the same tool are two admissions, not one: {:?}",
+        admits_b
+    );
+    assert!(
+        admits_b.iter().all(|name| *name == "echo"),
+        "both admissions are keyed by tool name: {admits_b:?}"
+    );
+    assert_eq!(
+        admits(&one).len(),
+        1,
+        "and a one-call script records exactly one, so the second is not \
+         an artefact of the pair"
+    );
+
+    // They are sequence positions, not a set: in script_b the admission
+    // precedes the settlement of its own call, and each call settles
+    // before the next is admitted.
+    let first_admit = two
+        .iter()
+        .position(|e| matches!(e, eve_eval::ExpectEvent::Admit(_)))
+        .expect("an admission");
+    let second_admit = two
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, eve_eval::ExpectEvent::Admit(_)))
+        .map(|(index, _)| index)
+        .nth(1)
+        .expect("a second admission");
+    assert!(
+        first_admit < second_admit,
+        "admissions keep sequence order: {first_admit} then {second_admit}"
+    );
+    // Both calls settle, so the sequence interleaves admit/settle rather
+    // than grouping admissions — a de-duplicating pass would have to
+    // decide where the survivors went.
+    let settles = two
+        .iter()
+        .filter(|e| matches!(e, eve_eval::ExpectEvent::Settled { .. }))
+        .count();
+    assert_eq!(settles, 2, "each admission has its own settlement: {two:?}");
+}

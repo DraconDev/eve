@@ -25,7 +25,12 @@ so the file path itself is covered.
   id/name/args, turn ends, run end) — the *input* the model once
   produced, recorded verbatim.
 - `expect`: the normalized event sequence the loop must emit:
-  tool-call admissions by `name` (`Admit`), assistant text and
+  tool-call admissions by `name` (`Admit`), one element per call, in
+  sequence order and never de-duplicated
+  (`admissions_are_one_element_per_call_in_order` — a two-call fixture
+  records two admissions and two settlements, so a "tidy the sequence"
+  pass that collapsed repeats would be caught rather than shipped),
+  assistant text and
   tool-output hashes (FNV-1a-64, call ids normalized by first
   appearance), settlement discriminant bytes, turn markers,
   terminal `RunOutcome` tag, and the settled / failed / denied
