@@ -104,6 +104,24 @@ documented intent rather than as a checked fact.
 | -32015 | io (spawn/kill/reap failure)                         |
 | -32020 | nonzero exit (`exit-status(N): <head>`)               |
 | -32021 | timeout (group killed, no output returned)           |
+
+`-32021` returns **nothing** the command printed before the kill, not a
+prefix of it (`a_timed_out_call_returns_no_output_even_after_printing_some`).
+The existing timeout fixture runs `sleep 30`, which prints nothing, so
+it proves the deadline fires but cannot tell "output discarded" from
+"there was none".
+
+This is the one clause worth defending hardest, because returning the
+partial output is the tempting change: it looks like progress, and a
+host that renders it has no way to know the command was cut off
+mid-write. A truncated compile error, a half-written file, or a partial
+test run would all read as a finished answer. Discarding costs a
+re-run, which is cheap; returning costs a wrong conclusion, which is
+not.
+
+Saturation is the deliberate opposite: a command that floods output and
+is killed reports *saturation* with a capped body, so a host can refuse
+it explicitly rather than infer it.
 | -32022 | cancelled (supervisor `eve/cancel`, group killed)      |
 
 ## What this is not

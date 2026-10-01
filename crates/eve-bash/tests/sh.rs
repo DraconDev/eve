@@ -534,3 +534,57 @@ fn shared_conformance_suite() {
         .run(&target);
     assert_eq!(report.failed(), 0, "{}", report.render(&target));
 }
+
+/// A timed-out call returns no output, even when the command had
+/// produced some before it hung.
+///
+/// The taxonomy says `-32021` is "timeout (group killed, **no output
+/// returned**)". The existing timeout fixture runs `sleep 30`, which
+/// produces nothing — so it proves the deadline fires and the plugin
+/// survives, and cannot tell "output was discarded" from "there was
+/// none". The property under test was never in reach.
+///
+/// That distinction is the whole point of the clause. A killed build is
+/// the case where partial output is most tempting to return: it looks
+/// like progress, it looks like a result, and a host that renders it has
+/// no way to know the command was cut off mid-write. Returning it would
+/// let a truncated compile error, a partial file write, or half a test
+/// run read as a finished answer. Discarding it costs the caller a
+/// re-run, which is cheap; returning it costs a wrong conclusion, which
+/// is not.
+///
+/// Saturation is the deliberate exception and is already covered
+/// elsewhere: a command that floods output and is killed reports
+/// *saturation* with a capped body rather than a timeout, so a host can
+/// refuse it explicitly. This fixture deliberately stays under that cap
+/// so it exercises the plain-timeout path.
+#[test]
+fn a_timed_out_call_returns_no_output_even_after_printing_some() {
+    let mut supervised = spawn();
+    // Print, then hang: output exists at the moment of the kill.
+    let failure = call_failure(
+        &mut supervised,
+        r#"{"command": "printf partial-then-hang; sleep 30", "timeout_ms": 500}"#,
+    )
+    .expect_err("the command hangs and is killed at the deadline");
+
+    assert_eq!(
+        failure.code, -32021,
+        "a plain timeout is the timeout code, not saturation: {:?}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("partial-then-hang"),
+        "and none of the pre-kill output is returned: {:?}",
+        failure.message
+    );
+
+    // The plugin is still usable, and the discarded output did not
+    // leak into the next call either.
+    let out = call(
+        &mut supervised,
+        r#"{"command": "echo after", "timeout_ms": 5000}"#,
+    )
+    .expect("alive after the kill");
+    assert_eq!(out, b"after\n", "no residue from the killed call");
+}
