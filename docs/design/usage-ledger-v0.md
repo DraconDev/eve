@@ -25,10 +25,17 @@ and matches nothing else, so an overlay row for `gpt-4o` cannot reprice
 (`the_registry_overlay_shadows_the_static_table_and_matches_exactly`).
 A corrupt or absent overlay parses to no rows and declines to price
 anything, leaving the static table to answer — a bad pricing file
-cannot zero out a ledger. Note that the overlay-versus-static *precedence*
-is applied by the caller's `round_cost_micro`, not inside the provider
-crate; these tests pin the two pricing functions and the matching rules,
-not that ordering.
+cannot zero out a ledger.
+
+The overlay-versus-static **precedence** is the caller's choice —
+`round_cost_micro` — and it is pinned separately, by staging a real
+`pricing-<provider>.json` beside a fake credentials file
+(`the_registry_overlay_shadows_the_static_table_when_pricing_a_round`).
+Both directions are asserted: a model both cover prices from the overlay
+and journals the overlay version, while a model only the static table
+covers falls through to it rather than costing nothing. The second is
+the quieter failure — a zero cost is still a number, and nobody audits
+for numbers that are suspiciously round.
 
 The static-table patterns are literal substrings, so an id the table does not match —
 `claude-3-5-sonnet-20241022` does not contain `claude-sonnet` — is

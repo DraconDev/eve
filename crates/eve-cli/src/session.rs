@@ -6879,6 +6879,83 @@ mod tests {
         );
     }
 
+    /// The registry overlay shadows the static table.
+    ///
+    /// This is the seam that makes a registry pricing update actually
+    /// reach a ledger, and it had no coverage. The provider crate's
+    /// pricing functions are tested; the *choice between them* is a few
+    /// lines in `round_cost_micro`, and a flip there would be invisible
+    /// in every other test — the number would still be produced, still
+    /// look plausible, and simply be the stale built-in row.
+    ///
+    /// Staging it means writing a real `pricing-<provider>.json` beside
+    /// a fake credentials file, which is why this sat untested: the path
+    /// comes from the environment. The `ENV_SERIAL` guard is the
+    /// established pattern in this module for exactly that reason, so the
+    /// test follows it rather than inventing a second mechanism.
+    ///
+    /// Both halves matter and they fail in opposite directions. A
+    /// precedence flip makes a registry price update invisible; losing
+    /// the fallback makes a *missing* row price at zero instead of
+    /// falling through to the static table. The second is the quieter
+    /// one: a zero cost is a number, and nobody audits for numbers that
+    /// are suspiciously round.
+    #[test]
+    fn the_registry_overlay_shadows_the_static_table_when_pricing_a_round() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("pricing-mock.json"),
+            // `rates` is an object keyed by model id, each row carrying
+            // `prompt` and `completion` micro-USD per million tokens.
+            r#"{"rates":{"gpt-4o":{"prompt":100,"completion":200}}}"#,
+        )
+        .expect("pricing overlay writes");
+        let usage = eve_provider::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+        };
+
+        // A model the overlay covers AND the static table covers: the
+        // overlay must win.
+        let (cost, version) = round_cost_micro("mock", "gpt-4o", &usage);
+        assert_eq!(
+            cost,
+            Some(300),
+            "the overlay rate shadows the static table row"
+        );
+        assert_eq!(
+            version,
+            eve_provider::PRICING_OVERLAY_VERSION,
+            "and the journaled version says where the number came from"
+        );
+
+        // A model only the static table covers: the overlay is consulted
+        // first and declines, and the static table answers. This is the
+        // half that keeps a partial overlay from zeroing the ledger.
+        let (fallback, version) = round_cost_micro("mock", "gpt-4o-mini", &usage);
+        assert_eq!(
+            fallback,
+            Some(750_000),
+            "an id the overlay does not cover falls through to the static \
+             table rather than costing nothing"
+        );
+        assert_eq!(
+            version,
+            eve_provider::PRICING_VERSION,
+            "and reports the static pricing version"
+        );
+
+        // A model neither covers: unpriced, which is null and not zero.
+        let (unpriced, _) = round_cost_micro("mock", "some-unlisted-model", &usage);
+        assert_eq!(unpriced, None, "an unpriced model is null, not a free call");
+    }
+
     /// `/model <id>` switches with no cached catalog (marked
     /// unverified); `/model` then reports the new current model.
     #[test]
