@@ -1291,6 +1291,84 @@ mod tests {
         assert_eq!(policy.delay_for_attempt(5), Duration::ZERO);
     }
 
+    /// The cap is applied *last*, so it wins at attempt 0 whenever
+    /// `restart_max` is below `base`.
+    ///
+    /// The doc states the policy as "`base * 2^attempt` capped at
+    /// `restart_max`", which reads as though attempt 0 always waits
+    /// `base`. It does not. With `base = 1s, restart_max = 100ms`,
+    /// every attempt waits 100 ms — the first retry is already capped.
+    /// An inverted config is exactly what a misconfigured
+    /// `SuperviseConfig` produces, so the arithmetic someone would do
+    /// by hand from the doc does not match the code.
+    ///
+    /// Also pinned: the overflow edges. `Duration::checked_mul`
+    /// saturating to `Duration::MAX` before the cap, and the
+    /// `attempt >= 32` clamp that avoids shifting a `u32` past its
+    /// width. Both still end at the cap.
+    #[test]
+    fn the_backoff_cap_beats_the_base_even_at_attempt_zero() {
+        // Inverted: the cap is below the base.
+        let inverted = BackoffPolicy::new(Duration::from_secs(1), Duration::from_millis(100));
+        for attempt in [0, 1, 2, 5] {
+            assert_eq!(
+                inverted.delay_for_attempt(attempt),
+                Duration::from_millis(100),
+                "with max below base every attempt is already capped, including {attempt}"
+            );
+        }
+
+        // Equal: flat.
+        let flat = BackoffPolicy::new(Duration::from_millis(100), Duration::from_millis(100));
+        for attempt in [0, 1, 5] {
+            assert_eq!(
+                flat.delay_for_attempt(attempt),
+                Duration::from_millis(100),
+                "with max equal to base the delay never grows ({attempt})"
+            );
+        }
+
+        // Overflow on the multiply still lands on the cap, not a wrap.
+        let saturating = BackoffPolicy::new(Duration::MAX, Duration::from_secs(1));
+        for attempt in [0, 1, 5, 31, 32] {
+            assert_eq!(
+                saturating.delay_for_attempt(attempt),
+                Duration::from_secs(1),
+                "a saturating multiply is capped like any other ({attempt})"
+            );
+        }
+
+        // The attempt>=32 clamp: attempts around the shift boundary
+        // are capped rather than wrapping or panicking.
+        let shifted = BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(3600));
+        for attempt in [30, 31, 32, 33, u32::MAX] {
+            assert_eq!(
+                shifted.delay_for_attempt(attempt),
+                Duration::from_secs(3600),
+                "the shift boundary is capped, not wrapped ({attempt})"
+            );
+        }
+
+        // And the documented shape still holds when max is above base:
+        // the cap is only reached once doubling passes it.
+        let normal = BackoffPolicy::new(Duration::from_millis(50), Duration::from_millis(120));
+        assert_eq!(
+            normal.delay_for_attempt(0),
+            Duration::from_millis(50),
+            "attempt 0 is base"
+        );
+        assert_eq!(
+            normal.delay_for_attempt(1),
+            Duration::from_millis(100),
+            "attempt 1 doubles"
+        );
+        assert_eq!(
+            normal.delay_for_attempt(2),
+            Duration::from_millis(120),
+            "attempt 2 is capped"
+        );
+    }
+
     #[test]
     fn backoff_never_wraps_on_huge_attempts() {
         let policy = BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(3600));

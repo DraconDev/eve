@@ -83,10 +83,19 @@ responsiveness (`crash_reports_status_and_host_survives`,
 ## Restarts are bounded
 
 `spawn_supervised` retries spawn-plus-handshake at most `max_restarts`
-times with `base * 2^attempt` capped at `restart_max` between attempts
-(pure `BackoffPolicy`, unit-tested without sleeping:
+times, waiting `min(base * 2^attempt, restart_max)` between attempts.
+**The cap is applied last, so it wins even at attempt 0 whenever
+`restart_max` is below `base`** — this doc previously wrote the policy
+as "`base * 2^attempt` capped at `restart_max`", which reads as though
+attempt 0 always waits `base`. With `base = 1s, restart_max = 100ms`
+every attempt waits 100 ms, first retry included, so the arithmetic a
+reader would do by hand does not match the code. The overflow edges
+saturate the same way: a `Duration::checked_mul` that would wrap and
+the `attempt >= 32` shift guard both end at the cap
+(`the_backoff_cap_beats_the_base_even_at_attempt_zero`).
+The policy is pure and unit-tested without sleeping:
 `backoff_doubles_and_caps`, `backoff_zero_base_stays_zero`, and
-`backoff_never_wraps_on_huge_attempts`). Exhaustion
+`backoff_never_wraps_on_huge_attempts`. Exhaustion
 returns `RestartBudgetExhausted` with the attempt count and the last
 error (`restart_budget_exhausts_deterministically`). Calls never auto-restart: redelivery is a caller decision with
 journal semantics (EVE-12), not a supervision reflex.
