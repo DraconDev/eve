@@ -48,7 +48,11 @@ trust lives in a local `TrustSet` of public keys, never a registry.
   over the body — only after the signature passes do lifetime shape,
   expiry (`now >= expires`, 300s issued-skew allowed), and entry
   decode run. Any tamper in the signed bytes reports `BadSignature`,
-  never a content error over untrusted bytes. A verified envelope yields
+  never a content error over untrusted bytes: `no_content_error_precedes_the_signature`
+  tampers the entry count, the entry length, `issued`, and `expires`
+  so each would fail a content check (over-cap count, over-cap entry,
+  expired, not-yet-valid) and asserts all four report
+  `BadSignature` instead. A verified envelope yields
   `Vec<(ToolDescriptor, PluginId)>`; the caller merges through the
   normal `ToolCatalog::build` path, so imported descriptors face the
   same validation as local ones. Same name + identical descriptor

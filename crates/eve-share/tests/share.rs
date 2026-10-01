@@ -1,6 +1,8 @@
 //! Signed-catalog fixtures: verify-then-merge, every refusal pinned.
 
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use std::ops::Range;
+
 use eve_share::{
     export, hex, key_id, merge, verify, OperatorKey, ShareEntry, ShareError, TrustSet,
 };
@@ -162,4 +164,46 @@ fn share_key_round_trips_through_pkcs8() {
         OperatorKey::from_pkcs8(b"nope"),
         Err(ShareError::Crypto(_))
     ));
+}
+
+/// The doc's ordering claim: authentication precedes interpretation,
+/// so any tamper in the signed body reports `BadSignature` — never a
+/// content error computed over bytes nobody has authenticated yet.
+///
+/// Each field below is patched to a value that would trip a *content*
+/// check if that check ran first, so a regression that reorders
+/// content checks ahead of the signature fails here.
+///
+/// Offsets follow the envelope layout: magic(8) version(2) keyid(8)
+/// issued(8) expires(8) count(4) entry-len(4) entry...
+#[test]
+fn no_content_error_precedes_the_signature() {
+    let key = operator();
+    let trust = TrustSet::new(vec![key.public()]);
+    let bytes = export(&[entry("alpha", "plug-a")], &key, 1_000, 2_000).expect("export");
+    const ISSUED: Range<usize> = 18..26;
+    const EXPIRES: Range<usize> = 26..34;
+    const COUNT: Range<usize> = 34..38;
+    const ENTRY_LEN: Range<usize> = 38..42;
+    let u16le = |v: u32| v.to_le_bytes().to_vec();
+    let u64le = |v: u64| v.to_le_bytes().to_vec();
+
+    for (what, range, patch, would_be) in [
+        // Over the 256-entry cap.
+        ("entry count", COUNT, u16le(9_999), "TooManyEntries"),
+        // Over the 4 KiB per-entry cap.
+        ("entry length", ENTRY_LEN, u16le(999_999), "OversizeEntry"),
+        // Long past `now`, so an expiry check would fire.
+        ("expires", EXPIRES, u64le(500), "Expired"),
+        // Far in the future, so the issued-skew check would fire.
+        ("issued", ISSUED, u64le(5_000_000), "NotYetValid"),
+    ] {
+        let mut tampered = bytes.clone();
+        tampered[range].copy_from_slice(&patch);
+        assert_eq!(
+            verify(&tampered, &trust, 1_500),
+            Err(ShareError::BadSignature),
+            "tampered {what} must report BadSignature, not {would_be}"
+        );
+    }
 }
