@@ -5791,6 +5791,85 @@ mod tests {
         }
     }
 
+    /// A mention token stops at closing punctuation, loses trailing
+    /// punctuation, and keeps every dot in between.
+    ///
+    /// The design note says a token is "read to whitespace or closing
+    /// punctuation, trailing `.`, `!` and kin stripped". Nothing tested
+    /// either half. The existing fixture mentions a bare absolute path
+    /// with no punctuation around it, so it would pass under a matcher
+    /// that stripped *every* dot, under one that stripped none, and under
+    /// one that ignored the terminator set entirely.
+    ///
+    /// The two halves pull against each other, which is why testing one
+    /// without the other proves nothing. `.` is deliberately absent from
+    /// the terminator set and stripped only from the tail, so a sentence
+    /// ending `@notes.txt.` resolves to `notes.txt` while a path called
+    /// `my.file.txt` survives whole. Get that backwards in either
+    /// direction and mentions break in the most ordinary way possible:
+    /// every dotted filename, or every sentence.
+    ///
+    /// This matters beyond tidiness. A mention inlines file content into
+    /// the provider-bound text, so the matcher decides what the model
+    /// sees. A token that resolves to the wrong name silently inlines
+    /// the wrong file, or nothing at all while the view reports an
+    /// inclusion the user never got.
+    ///
+    /// A token that is nothing but punctuation yields nothing and is not
+    /// a mention, so `@...` stays literal rather than becoming a mention
+    /// with an empty path.
+    #[test]
+    fn mention_tokens_stop_at_punctuation_without_eating_dots_inside_a_path() {
+        let tokens = |line: &str| mention_tokens(line);
+
+        // Internal dots are part of the name.
+        assert_eq!(
+            tokens("@my.file.txt"),
+            vec!["my.file.txt"],
+            "a dotted filename keeps every dot"
+        );
+        assert_eq!(tokens("@a.b.c.d"), vec!["a.b.c.d"], "and so do four");
+
+        // Trailing punctuation is stripped, repeatedly, which is what
+        // makes a sentence-ending mention resolve.
+        assert_eq!(tokens("see @notes.txt."), vec!["notes.txt"]);
+        assert_eq!(tokens("@notes.txt!"), vec!["notes.txt"]);
+        assert_eq!(tokens("@notes.txt?"), vec!["notes.txt"]);
+        assert_eq!(
+            tokens("@notes.txt..."),
+            vec!["notes.txt"],
+            "and all of them"
+        );
+
+        // Closing punctuation terminates the token rather than joining it.
+        assert_eq!(tokens("@a.txt, then stop"), vec!["a.txt"]);
+        assert_eq!(tokens("@a.txt)"), vec!["a.txt"]);
+        assert_eq!(tokens("@a.txt]"), vec!["a.txt"]);
+        assert_eq!(tokens("@a.txt}"), vec!["a.txt"]);
+        assert_eq!(
+            tokens("@a.txt @b.txt"),
+            vec!["a.txt", "b.txt"],
+            "two mentions in one line"
+        );
+
+        // Nothing but punctuation is not a mention.
+        assert_eq!(tokens("@..."), Vec::<String>::new());
+        assert_eq!(tokens("@!!!"), Vec::<String>::new());
+        assert_eq!(
+            tokens("mail user@host now"),
+            Vec::<String>::new(),
+            "mid-word `@` stays literal"
+        );
+
+        // An absolute path with its own punctuation-heavy tail still
+        // resolves to the name the user meant.
+        assert_eq!(
+            tokens("@/tmp/dir.with.dots/file.name.txt."),
+            vec!["/tmp/dir.with.dots/file.name.txt"],
+            "only the final punctuation goes; the rest is the path"
+        );
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,

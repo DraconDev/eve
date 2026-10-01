@@ -10,6 +10,22 @@ prove them.
 to whitespace or closing punctuation, trailing `.`, `!` and kin
 stripped). Mid-word `@` stays literal — `user@host` never matches.
 
+The two halves of that rule pull against each other, and both are
+asserted together (`mention_tokens_stop_at_punctuation_without_eating_dots_inside_a_path`).
+`.` is deliberately *absent* from the terminator set and stripped only
+from the tail, so a sentence ending `@notes.txt.` resolves to
+`notes.txt` while `my.file.txt` survives whole. Break it either way and
+mentions fail in the most ordinary way there is: normalising dots away
+turns `my.file.txt` into `myfiletxt`, and letting a dot terminate it
+truncates the name to `my`. Neither is caught by mentioning a bare path
+with no punctuation around it, which is what the inlining fixture does.
+
+This is a prompt-integrity boundary as much as a parsing one: a mention
+inlines file content into the provider-bound text, so the matcher decides
+what the model sees. A token resolving to the wrong name silently inlines
+the wrong file, or nothing while the view reports an inclusion the user
+never received.
+
 Each mention appends a fenced `<file path="…">…</file>` block to
 the provider-bound text; the user's own words stay verbatim up
 front, and the view names every inclusion (`included @path (N
