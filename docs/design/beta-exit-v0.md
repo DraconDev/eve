@@ -30,7 +30,20 @@ fixture: `eve-soak` carried no tests at all. `passed()` must require
 reopen, or whose quota never refused, is the averaging this forbids
 (`one_breached_threshold_fails_the_whole_report`, which moves one
 measurement at a time so a failure names the threshold breached rather
-than "some threshold"). Each scenario already removes its scratch root
+than "some threshold").
+
+**The declaration and the gate are not the same list.** The block printed
+before each run names six threshold flags, while the gate evaluates ten
+verdict rows. Four decide whether a run passes without appearing there at
+all: the snapshot failure-safety and publication checks, observer
+convergence, and clean shutdown. A soak report is the evidence a beta exit
+rests on, so a gate that silently includes conditions its own declaration
+does not mention is a report that cannot be checked against its stated
+criteria. The six declared flags are pinned, and so is the requirement
+that the report name every verdict it evaluated
+(`every_gated_verdict_is_named_in_the_declaration`). The four undeclared
+rows are recorded rather than fixed here: making them declared thresholds
+changes what the gate gates on, which is a product decision. Each scenario already removes its scratch root
 (`EVE_SOAK_KEEP` unset), so an 8h loop cannot fill `/tmp`.
 
 `dist/soak-8h.sh` builds the runner plus the `fixture-good`

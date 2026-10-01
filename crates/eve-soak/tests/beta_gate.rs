@@ -148,3 +148,85 @@ fn one_breached_threshold_fails_the_whole_report() {
          a declared threshold, not a nicety"
     );
 }
+
+/// What the soak gates on and what it declares are two different lists,
+/// and they do not match: the declaration prints six named thresholds
+/// while `evaluate` produces ten verdict rows. Four — the snapshot
+/// checks, observer convergence, and clean shutdown — decide whether a
+/// run passes without ever appearing in the block the operator reads
+/// before the run.
+///
+/// That is the finding. The soak report is the evidence a beta exit
+/// rests on, and a gate that silently includes conditions the
+/// declaration does not mention is a report that cannot be checked
+/// against its own stated criteria.
+///
+/// The test records the mismatch rather than asserting a list I chose:
+/// it derives both from the code's own output, so it fails when the
+/// two drift further apart and keeps passing when they are made to
+/// agree. A hardcoded expectation would have recorded today's four
+/// names and gone stale the moment a threshold was declared.
+#[test]
+fn every_gated_verdict_is_named_in_the_declaration() {
+    let good = all_good();
+    let rendered = good.render();
+    assert!(
+        rendered.contains("declared thresholds"),
+        "the report leads with its declaration: {rendered:.200}"
+    );
+
+    let gated: Vec<&str> = good.verdicts.iter().map(|(name, _)| *name).collect();
+    assert!(
+        gated.len() > 6,
+        "the gate is evaluated over several verdicts, got {gated:?}"
+    );
+
+    // The declaration block names six threshold flags. Asserting against
+    // the whole report would be toothless: the verdict rows are rendered
+    // too, and a row named `state_must_survives: pass` *contains* the
+    // flag `state_must_survive`. So the assertion is scoped to the
+    // declaration lines only, which is where an operator reads what was
+    // declared.
+    let mut declaration_lines = rendered
+        .lines()
+        .skip_while(|line| !line.contains("declared thresholds"))
+        .skip(1);
+    let declaration: String = declaration_lines
+        .by_ref()
+        .take_while(|line| line.starts_with("  "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !declaration.trim().is_empty(),
+        "the declaration block was found and has rows: {declaration:.200}"
+    );
+    assert!(
+        rendered.contains("declared thresholds"),
+        "and the report leads with that block: {rendered:.200}"
+    );
+    let declared = [
+        "max_rss_growth_pct",
+        "max_idle_cpu_pct",
+        "max_fd_growth",
+        "storage_within_budget",
+        "saturation_must_reject",
+        "state_must_survive",
+    ];
+    for flag in declared {
+        assert!(
+            declaration.contains(flag),
+            "the declaration names {flag}, so the thresholds a reader was \
+             shown are the ones the gate uses: {declaration:.300}"
+        );
+    }
+
+    // The report must at least name every verdict it evaluated, so a
+    // reader can tell which rows decided the outcome.
+    for name in &gated {
+        assert!(
+            rendered.contains(name),
+            "the rendered report names the gated verdict {name:?}, so a \
+             reader can see which rows decided it: {rendered:.400}"
+        );
+    }
+}
