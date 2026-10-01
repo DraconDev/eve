@@ -780,4 +780,130 @@ mod tests {
             Err(TaskError::InvalidLabel)
         );
     }
+    /// Every documented bound is also checked against an absolute manager
+    /// cap, and each cap accepts its own value.
+    ///
+    /// The design note makes the two-level claim: `TaskLimits` bounds five
+    /// things and "each bound is also checked against an absolute manager
+    /// cap, so a pathological host configuration is still bounded". Three
+    /// of the ten validation checks were asserted. The four remaining caps —
+    /// `max_active`, `max_reports`, `max_label_bytes`, `max_error_bytes` —
+    /// were not, so a cap that quietly stopped being enforced would leave a
+    /// host free to configure unbounded retention while the documentation
+    /// promised it could not.
+    ///
+    /// The boundary is the assertion worth making, in both directions. Each
+    /// cap is accepted exactly at its value and refused one past it. The
+    /// second half is not busywork: the default limits sit *exactly* on the
+    /// label and output caps, so an off-by-one in either comparison — `>`
+    /// becoming `>=` — would reject the crate's own default configuration.
+    /// That is why `default()` is validated first, and it is the cheapest
+    /// canary in the file.
+    #[test]
+    fn every_absolute_cap_accepts_its_own_value_and_refuses_one_past() {
+        // Defaults sit on the label and output caps, so they must validate.
+        TaskLimits::default()
+            .validate()
+            .expect("the default limits must validate");
+
+        let base = TaskLimits::default();
+
+        // One case per cap: a setter, the cap, and the error a breach must
+        // produce. A macro rather than an array of closures, because each
+        // closure would have its own type.
+        macro_rules! cap_case {
+            ($field:ident, $cap:expr, $msg:expr) => {{
+                let at = TaskLimits {
+                    $field: $cap,
+                    ..base.clone()
+                };
+                at.validate().unwrap_or_else(|err| {
+                    panic!(
+                        "{} must accept exactly {}: {err:?}",
+                        stringify!($field),
+                        $cap
+                    )
+                });
+
+                let over = TaskLimits {
+                    $field: $cap + 1,
+                    ..base.clone()
+                };
+                assert_eq!(
+                    over.validate().expect_err(&format!(
+                        "{} must refuse {} (one past the cap)",
+                        stringify!($field),
+                        $cap + 1
+                    )),
+                    TaskError::InvalidLimits($msg),
+                    "{} reports the wrong reason past its cap",
+                    stringify!($field)
+                );
+            }};
+        }
+
+        cap_case!(
+            max_active,
+            MAX_ACTIVE_TASKS,
+            "max_active exceeds the absolute cap"
+        );
+        cap_case!(
+            max_reports,
+            MAX_RETAINED_REPORTS,
+            "max_reports exceeds the absolute cap"
+        );
+        cap_case!(
+            max_label_bytes,
+            MAX_LABEL_BYTES,
+            "max_label_bytes exceeds the absolute cap"
+        );
+        cap_case!(
+            max_error_bytes,
+            MAX_ERROR_BYTES,
+            "max_error_bytes exceeds the absolute cap"
+        );
+        cap_case!(
+            max_output_bytes,
+            MAX_OUTPUT_BYTES,
+            "max_output_bytes exceeds the absolute cap"
+        );
+
+        // The zero checks are the other half of "still bounded": a zero bound
+        // that stopped being refused would be the same unbounded host,
+        // reached by a different route. max_output_bytes is deliberately
+        // exempt — a zero bound there retains only empty results and reports
+        // `OutputLimit`, which is a supported configuration, not a gap.
+        for zeroed in [
+            TaskLimits {
+                max_active: 0,
+                ..base.clone()
+            },
+            TaskLimits {
+                max_reports: 0,
+                ..base.clone()
+            },
+            TaskLimits {
+                max_label_bytes: 0,
+                ..base.clone()
+            },
+            TaskLimits {
+                max_error_bytes: 0,
+                ..base.clone()
+            },
+        ] {
+            assert!(
+                matches!(zeroed.validate(), Err(TaskError::InvalidLimits(_))),
+                "a zero bound must be refused: {zeroed:?}"
+            );
+        }
+        assert!(
+            TaskLimits {
+                max_output_bytes: 0,
+                ..base.clone()
+            }
+            .validate()
+            .is_ok(),
+            "a zero output bound is supported: it retains empty results only"
+        );
+    }
 }

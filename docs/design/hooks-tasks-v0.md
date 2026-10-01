@@ -127,6 +127,16 @@ boundaries through `SessionRuntime`
 completion reports, label bytes, error bytes, and result bytes; each bound is
 also checked against an absolute manager cap, so a pathological host
 configuration is still bounded (`invalid_limits_and_labels_refuse_without_workers`).
+All five caps are asserted at their boundary — each accepts exactly its
+cap and refuses one past it
+(`every_absolute_cap_accepts_its_own_value_and_refuses_one_past`). The
+boundary is the point: the default limits sit *exactly* on the label and
+output caps, so an off-by-one in either comparison would reject the
+crate's own default configuration. That is the cheapest canary here, and
+it is why `TaskLimits::default()` is validated before anything else.
+`max_output_bytes` is deliberately the one field with no zero check: a
+zero bound retains empty results only and reports `OutputLimit`, which is
+a supported configuration rather than a gap.
 A full active set refuses a new submission before spawning a thread
 (`active_bound_is_checked_before_spawn`). Task ids are
 manager-generated (`task-N`) and never reused by that manager.
