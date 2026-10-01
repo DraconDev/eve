@@ -49,7 +49,20 @@ host would receive a frame naming a tool that does not exist under that
 name.
 
 For an advisory hook, the host calls `hook/session` and accepts the same
-optional `{\"note\":\"...\"}` reply shape used by post-tool hooks. A
+optional `{\"note\":\"...\"}` reply shape used by post-tool hooks. Hook
+text is sanitised before it is stored, and the filter is broader than it
+may look: a character survives only if it is ASCII graphic or a literal
+space, so **every accented letter, CJK character, and emoji is replaced
+by a space**. A hook replying `héllo wörld` leaves the host holding
+`h llo w rld`, and a note written entirely in a non-English language
+arrives as a run of spaces. Nothing errors and the length is still
+right — the content is simply gone. Control characters are sanitised for
+the same reason a tab would otherwise split a field
+(`hook_note_text_is_sanitised_to_ascii_graphics`).
+
+Truncation to `MAX_HOOK_TEXT_CHARS` (300) happens after that, so the
+char budget and the byte budget agree here: the output is pure ASCII by
+construction. A
 transport, plugin, timeout, or malformed reply is fail-open and enters the
 bounded hook error log (`session_advisory_failures_are_fail_open`, and
 `advisory_fail_open_and_notes` for the post-tool shape it shares). Observer

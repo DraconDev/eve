@@ -1038,3 +1038,121 @@ fn session_event_fields_are_refused_past_the_bound_not_clipped() {
         .expect("ascii body")
         .contains("\"tool_completed\""));
 }
+
+/// Hook-supplied text is sanitised to ASCII graphics; non-ASCII becomes
+/// a space, silently.
+///
+/// `head` keeps a character when it is ASCII graphic or a literal space,
+/// and otherwise pushes a single space. That is the right instinct for
+/// control characters — a tab or newline in a line-oriented protocol is a
+/// real hazard — but `is_ascii_graphic` is far broader than "control".
+/// Every accented letter, every CJK character, every emoji is replaced.
+///
+/// The cost is invisible unless you look. A hook replying "héllo wörld"
+/// leaves the host holding "h llo w rld", and a note written entirely in
+/// a non-English language arrives as a run of spaces. Nothing errors, the
+/// length is still right, and the note is still attached to the right
+/// hook: the content is simply gone.
+///
+/// I went looking for this as a byte-versus-char mismatch in the
+/// `MAX_HOOK_TEXT_CHARS` comparison, and was wrong — the output is pure
+/// ASCII by construction, so bytes and chars agree on it and the
+/// documented char budget is accurate. The filter upstream of the
+/// comparison is the actual behaviour, and it is the part nothing
+/// documented.
+///
+/// The assertion that bites is the sanitisation itself: letting non-ASCII
+/// through leaves the accents in the note and fails this test. That is a
+/// behaviour change worth making deliberately rather than by accident,
+/// because it widens what a plugin can put on the wire.
+#[test]
+fn hook_note_text_is_sanitised_to_ascii_graphics() {
+    use eve_hooks::MAX_HOOK_TEXT_CHARS;
+
+    let dir = scratch("ascii-sanitise");
+    let _ = dir;
+    let mut supervisor = Supervisor::new(supervise_config());
+    spawn(
+        &mut supervisor,
+        "h-accents",
+        &["--post=note:h\u{e9}llo w\u{f6}rld"],
+    );
+    let mut registry = Registry::new();
+    stage_hook(&mut registry, "h-accents", "accents", HookClass::Advisory);
+    let mut chain = HookChain::build(
+        &mut supervisor,
+        &registry,
+        &[("accents".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+
+    let notes = chain.post_tool("fs_read", true, b"out");
+    let text = notes
+        .iter()
+        .find(|note| note.hook == "accents")
+        .expect("the hook replied with a note")
+        .note
+        .clone();
+
+    assert_eq!(
+        text, "h llo w rld",
+        "the accented characters are replaced by spaces, not escaped and \
+         not preserved"
+    );
+    assert!(
+        text.is_ascii(),
+        "and what reaches the host is pure ASCII: {text:?}"
+    );
+
+    // Control characters are sanitised too, which is the case the filter
+    // exists for — a tab would otherwise split the note across fields.
+    let mut supervisor_tab = Supervisor::new(supervise_config());
+    spawn(&mut supervisor_tab, "h-tab", &["--post=note:a\tb"]);
+    let mut registry_tab = Registry::new();
+    stage_hook(&mut registry_tab, "h-tab", "tabbed", HookClass::Advisory);
+    let mut chain_tab = HookChain::build(
+        &mut supervisor_tab,
+        &registry_tab,
+        &[("tabbed".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    let tab_notes = chain_tab.post_tool("fs_read", true, b"out");
+    let tab_text = tab_notes
+        .iter()
+        .find(|note| note.hook == "tabbed")
+        .expect("the tab hook replied with a note")
+        .note
+        .clone();
+    assert_eq!(
+        tab_text, "a b",
+        "and the tab becomes a space rather than splitting the field"
+    );
+
+    // ASCII graphic text passes through untouched, so the filter is a
+    // filter and not a mangler.
+    let mut supervisor_ok = Supervisor::new(supervise_config());
+    spawn(&mut supervisor_ok, "h-plain", &["--post=note:fs_read ok"]);
+    let mut registry_ok = Registry::new();
+    stage_hook(&mut registry_ok, "h-plain", "plain", HookClass::Advisory);
+    let mut chain_ok = HookChain::build(
+        &mut supervisor_ok,
+        &registry_ok,
+        &[("plain".to_string(), HookClass::Advisory)],
+        config(),
+    )
+    .expect("chain builds");
+    let ok_notes = chain_ok.post_tool("fs_read", true, b"out");
+    let ok_text = ok_notes
+        .iter()
+        .find(|note| note.hook == "plain")
+        .expect("the plain hook replied with a note")
+        .note
+        .clone();
+    assert_eq!(ok_text, "fs_read ok", "ASCII graphics survive intact");
+    assert!(
+        ok_text.len() <= MAX_HOOK_TEXT_CHARS,
+        "and the length bound still applies to them"
+    );
+}
