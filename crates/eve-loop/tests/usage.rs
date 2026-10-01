@@ -349,3 +349,84 @@ fn codec_refuses_garbage_and_drift() {
     // Schema version constant matches the encoded tag.
     assert!(encoded.starts_with(&format!("{{\"v\":{USAGE_SCHEMA_VERSION}")));
 }
+
+/// A run that ends at `RunEnd` without an explicit `TurnEnd` still
+/// commits its usage and text.
+///
+/// Every usage fixture in this file ends each turn with an explicit
+/// `ProviderEvent::TurnEnd`. That means the implicit flush at `RunEnd` —
+/// `if turn_dirty { self.end_turn(..) }` — was never exercised for
+/// journaling, and it is the path a real streaming run takes: a provider
+/// that ends the stream at `RunEnd` rather than closing each turn
+/// explicitly is ordinary, not exotic.
+///
+/// The consequence of losing it is silent and expensive. Text chunks and
+/// usage frames are appended to the writer's buffer as they arrive;
+/// durability comes from `writer.commit()` inside `end_turn`. With no
+/// `TurnEnd` and no implicit flush, the loop returns with a completed
+/// report while the frames it appended are still uncommitted — so the run
+/// reports what it did and the journal does not contain it. Billing
+/// entries vanish with no error anywhere.
+///
+/// This is also the other half of the atomicity claim. "A crash before
+/// commit loses at most the in-flight turn" holds because usage and text
+/// commit together in `end_turn`; this asserts that the commit actually
+/// happens for a turn whose boundary arrived as `RunEnd`.
+#[test]
+fn a_run_ending_at_run_end_commits_its_usage_without_an_explicit_turn_end() {
+    let dir = root("runend-flush");
+    let set_dir = dir.join("set");
+    let mut agent_loop = AgentLoop::open(
+        &set_dir,
+        session(),
+        branch(),
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 26,
+        },
+        ToolCatalog::default(),
+        ApprovalPolicy::new(PolicyRule::Allow),
+        LoopConfig {
+            max_turns: 8,
+            max_turn_bytes: 1 << 20,
+            admission: AdmissionConfig {
+                max_output_bytes: 1024,
+            },
+        },
+        NullExecutor,
+        QueuedProvider {
+            // Text and usage, then straight to RunEnd: no TurnEnd at all.
+            events: VecDeque::from([
+                ProviderEvent::TextChunk(b"streamed".to_vec()),
+                ProviderEvent::Usage(billed("gpt-4o-mini", 11, 4, Some(3))),
+                ProviderEvent::RunEnd,
+            ]),
+        },
+    )
+    .expect("loop opens");
+    let report = agent_loop.run(1).expect("run completes");
+    drop(agent_loop);
+
+    assert_eq!(
+        report.turns_completed, 1,
+        "the turn completed, so it is billable work rather than an \
+         abandoned tail"
+    );
+
+    // The live report and the journal must agree. A flush regression
+    // shows up here and nowhere else: the report is built from the
+    // provider events regardless of what reached the writer.
+    let durable = usage_frames(&set_dir);
+    assert_eq!(
+        durable.len(),
+        1,
+        "and the usage frame is durable, not still sitting in the \\
+         uncommitted buffer: {durable:?}"
+    );
+    assert_eq!(
+        durable[0].prompt_tokens, 11,
+        "with the tokens the report claimed: {durable:?}"
+    );
+}

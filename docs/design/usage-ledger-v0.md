@@ -14,6 +14,17 @@ version behind the estimate. The loop journals the frame inside
 the turn's commit, so a crash before commit loses at most the
 in-flight turn — usage is never journaled without its text.
 
+Text and usage are appended to the writer's buffer as they arrive and
+made durable together by the `commit()` inside `end_turn`; neither
+reaches the journal without the other. That holds for a turn whose
+boundary arrives as an explicit `TurnEnd` *and* for one that ends at
+`RunEnd` without it, which is what an ordinary streaming provider does
+(`a_run_ending_at_run_end_commits_its_usage_without_an_explicit_turn_end`).
+Every other usage fixture closes each turn explicitly, so the implicit
+`RunEnd` flush was untested — and losing it is silent: the run reports
+the turn it billed while the frames stay uncommitted, so billing
+entries disappear with no error anywhere.
+
 [cu]: ../../../crates/eve-loop/src/lib.rs
 
 ## Capture path
