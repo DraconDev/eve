@@ -37,6 +37,18 @@ so the file path itself is covered.
   call counts (`calls_unknown` excluded — it also journals a
   `CallSettled` frame, so the discriminant pins it).
 
+A gate denial is the one thing that reaches the expectation *only* as a
+count. A script calling a tool outside `catalog_tools` is refused, and
+the refusal journals no admission, no settlement, and no output, so it
+pins `Counts.denied` and nothing else — which is what keeps a fixture
+able to name a tool the model must not reach without also describing a
+settlement it never had
+(`a_gate_denied_call_journals_nothing_and_pins_only_the_denied_count`).
+The buckets are asserted separately for a reason: a denial folded into
+`settled` would read as ordinary success in every fixture that only
+checks "this run failed". `turns` counts turn markers, not settlements,
+so a denied call still ends its turn.
+
 Two readers consume that same discriminant byte and they do not agree on
 the malformed case, which is worth stating rather than discovering. The
 snapshot loader (`eve_core::segments::terminal_outcome`) accepts only 0,

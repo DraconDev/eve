@@ -500,3 +500,107 @@ fn admissions_are_one_element_per_call_in_order() {
         .count();
     assert_eq!(settles, 2, "each admission has its own settlement: {two:?}");
 }
+
+/// A gate denial journals nothing; it pins only `Counts.denied`.
+///
+/// The `Fixture` contract says it outright — "script calls naming other
+/// tools are gate-denied (denials journal nothing, so they pin only
+/// `Counts.denied`)" — and nothing pinned it. The property matters
+/// because it is what makes a denial *cheap to assert*: the expectation
+/// stays short, so a fixture can name a tool the model must not reach
+/// without describing a whole settlement it never had.
+///
+/// "Journals nothing" is the load-bearing half, and it is the half that
+/// fails quietly. A denial that journaled an admission — one plausible
+/// refactor away, since the policy check and the admission are adjacent
+/// — would add an `Admit` element, shift every later element, and the
+/// eval would still report a mismatch, still at an index, still with
+/// believable values on both sides. It would be reporting the wrong
+/// reason for the wrong run.
+///
+/// The three count buckets are asserted separately for the same reason.
+/// A denial counted as a settlement would make `settled: 1` read as
+/// ordinary success, and a fixture asserting only "it failed" would be
+/// satisfied.
+#[test]
+fn a_gate_denied_call_journals_nothing_and_pins_only_the_denied_count() {
+    let dir = scratch("denied");
+    use eve_eval::ScriptEvent::*;
+    let denied_script = vec![
+        Text(b"working on it".to_vec()),
+        // "rm" is not in the catalog below, so this call is gate-denied.
+        ToolCall {
+            id: "call-1".to_string(),
+            name: "rm".to_string(),
+            args: b"{}".to_vec(),
+        },
+        TurnEnd,
+        Text(b"done".to_vec()),
+        RunEnd,
+    ];
+    let fixture = record(
+        &dir.join("rec"),
+        "scripted-openai",
+        "gpt-x",
+        &echo_tool(),
+        &denied_script,
+    )
+    .expect("record");
+
+    let events = fixture.expect;
+
+    // It journals nothing: no admission for the denied tool, no
+    // settlement, no tool output. Only the text chunks and turn markers
+    // remain, because those are what the model actually did.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, eve_eval::ExpectEvent::Admit(name) if name == "rm")),
+        "a denied call must not journal an admission: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, eve_eval::ExpectEvent::Settled { .. })),
+        "and must not journal a settlement: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, eve_eval::ExpectEvent::Output { .. })),
+        "nor any tool output, because the tool never ran: {events:?}"
+    );
+    // The text the model did emit is still there, so the denial did not
+    // swallow the turn.
+    let texts = events
+        .iter()
+        .filter(|event| matches!(event, eve_eval::ExpectEvent::TextHash(_)))
+        .count();
+    assert_eq!(texts, 2, "both text chunks survive the denial: {events:?}");
+
+    // And the three buckets stay separate.
+    let counts = events
+        .iter()
+        .find_map(|event| match event {
+            eve_eval::ExpectEvent::Counts {
+                turns,
+                settled,
+                failed,
+                denied,
+            } => Some((*turns, *settled, *failed, *denied)),
+            _ => None,
+        })
+        .expect("a terminal counts element");
+    let (turns, settled, failed, denied) = counts;
+    assert_eq!(denied, 1, "the denial is counted exactly once: {events:?}");
+    assert_eq!(settled, 0, "and is not counted as a settlement: {events:?}");
+    assert_eq!(failed, 0, "nor as a failure: {events:?}");
+    // Two, not one: the denied call still ends a turn and the run ends
+    // another, so the count tracks Turn markers rather than turns that
+    // produced a settlement. An earlier draft asserted one here and was
+    // wrong — the denial does not swallow the turn boundary.
+    assert_eq!(
+        turns, 2,
+        "turns track turn markers, not settlements: {events:?}"
+    );
+}
