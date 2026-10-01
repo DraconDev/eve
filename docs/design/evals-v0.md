@@ -55,6 +55,21 @@ matters, whitespace matters), but journal paths, timestamps, and
 session ids never enter the expectation. What the model *did* must
 match; where it ran must not.
 
+Call ids are normalized to their first-appearance ordinal, so a recorded
+fixture survives the model naming its calls differently — `call-1` today,
+a provider-minted `toolu_…` tomorrow, for identical behaviour
+(`a_changed_call_id_still_matches_the_recorded_expectation`). This is the
+one asymmetry worth defending hardest, because the failure is silent in
+the worst direction: a harness that let the raw id through would not
+start reporting wrong verdicts, it would start rotting every stored
+fixture on an unrelated provider upgrade, and a gate that cries wolf
+gets switched off rather than fixed.
+
+That test and the whitespace one above are deliberate mirrors — one
+asserts the eval is sensitive to what the model said, the other that it
+is insensitive to what it called its calls. A harness that normalized
+everything, or nothing, would satisfy either on its own.
+
 Whitespace is the half that needs saying out loud, because a tolerant
 harness would plausibly trim its input and nobody would notice for a
 long time. The text hash covers the bytes verbatim: a single trailing

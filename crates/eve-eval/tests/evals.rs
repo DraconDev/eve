@@ -326,3 +326,78 @@ fn whitespace_in_assistant_text_diverges_the_expectation() {
         other => panic!("a trailing space must diverge the expectation, got {other:?}"),
     }
 }
+
+/// "Call ids normalized by first appearance" — the other half of the
+/// normalization sentence, and the half a provider change would break.
+///
+/// A recorded expectation has to survive the model naming its calls
+/// differently. Call ids are arbitrary: `call-1` today, `call_abc` or a
+/// UUID after a provider upgrade, for the same behaviour. If the raw id
+/// reached the expectation, every stored fixture would rot on an
+/// unrelated provider change and the gate would stop being trusted —
+/// which is worse than it being absent, because a gate that cries wolf
+/// gets switched off.
+///
+/// This is the deliberate mirror of
+/// `whitespace_in_assistant_text_diverges_the_expectation`: that one
+/// asserts the eval is *sensitive* to what the model said, this one
+/// asserts it is *insensitive* to what it called its calls. Both halves
+/// of "what the model did must match; where it ran must not" have to be
+/// pinned, because a harness that normalized everything — or nothing —
+/// would satisfy either test on its own.
+#[test]
+fn a_changed_call_id_still_matches_the_recorded_expectation() {
+    let dir = scratch("call-id");
+    let healthy_expect = record(
+        &dir.join("rec"),
+        "scripted-openai",
+        "gpt-x",
+        &echo_tool(),
+        &script_a(),
+    )
+    .expect("record")
+    .expect;
+
+    let healthy = Fixture {
+        provider: "scripted-openai".to_string(),
+        model: "gpt-x".to_string(),
+        catalog_tools: echo_tool(),
+        script: script_a(),
+        expect: healthy_expect.clone(),
+    };
+    // Sanity: reachable, so a Mismatch below is about the id and nothing
+    // else.
+    match run_fixture(&dir.join("replay-healthy"), &healthy) {
+        EvalVerdict::Match => {}
+        other => panic!("the recorded expectation must match its own script: {other:?}"),
+    }
+
+    // Identical behaviour, arbitrary call name.
+    use eve_eval::ScriptEvent::*;
+    let renamed = vec![
+        Text(b"working on it".to_vec()),
+        ToolCall {
+            id: "toolu_01HZY8QK7Rm2nV".to_string(),
+            name: "echo".to_string(),
+            args: b"{}".to_vec(),
+        },
+        TurnEnd,
+        Text(b"done".to_vec()),
+        RunEnd,
+    ];
+    let fixture = Fixture {
+        provider: "scripted-openai".to_string(),
+        model: "gpt-x".to_string(),
+        catalog_tools: echo_tool(),
+        script: renamed,
+        expect: healthy_expect,
+    };
+    match run_fixture(&dir.join("replay-renamed"), &fixture) {
+        EvalVerdict::Match => {}
+        other => panic!(
+            "a renamed call must not break a recorded fixture — the id is \
+             normalized by first appearance, so only its ordinal is \
+             compared: {other:?}"
+        ),
+    }
+}
