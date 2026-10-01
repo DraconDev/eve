@@ -1234,3 +1234,73 @@ fn session_event_fields_keep_non_ascii_but_refuse_control_characters() {
         "a quote is escaped, so the field cannot break out of its string: {quoted}"
     );
 }
+
+/// A permission hook that fails denies the call.
+///
+/// The crate splits its failure posture by class: advisory hooks fail
+/// open and advisory permission is unaffected, while a *permission* hook
+/// that cannot answer denies. Only the advisory half is asserted
+/// anywhere.
+///
+/// The existing permission test looks like it covers this and does not.
+/// `permission_order_and_short_circuit` stages a crashing permission hook
+/// and then proves the opposite — an earlier hook denies, and the test
+/// asserts the crasher was *never called*. That is a good test of
+/// short-circuiting, and it leaves the crash path entirely unexercised.
+/// A chain containing only a failing permission hook is the case nobody
+/// had written down.
+///
+/// The consequence of getting this backwards is the worst in the crate.
+/// Fail-open here does not mean a lost advisory note; it means a
+/// permission hook that crashed, hung, or answered with garbage lets
+/// every tool call through unchecked. The safety claim is precisely
+/// that an unanswered question is treated as "no".
+///
+/// All three failure shapes are driven, because they fail differently:
+/// a death is a transport error, garbage is a parse error, and they meet
+/// at the same decision but not by the same path.
+#[test]
+fn a_failing_permission_hook_denies_fail_closed() {
+    for mode in ["die", "garbage"] {
+        let dir = scratch(&format!("pre-failclosed-{mode}"));
+        let _ = dir;
+        let mut supervisor = Supervisor::new(supervise_config());
+        spawn(&mut supervisor, "h-prefail", &[&format!("--pre={mode}")]);
+        let mut registry = Registry::new();
+        stage_hook(&mut registry, "h-prefail", "gate", HookClass::Permission);
+        let mut chain = HookChain::build(
+            &mut supervisor,
+            &registry,
+            &[("gate".to_string(), HookClass::Permission)],
+            config(),
+        )
+        .expect("chain builds");
+
+        match chain.pre_tool("fs_read", b"{}") {
+            eve_hooks::PreDecision::Deny { reason } => {
+                assert!(
+                    reason.contains("gate") && reason.contains("failed closed"),
+                    "a failing permission hook ({mode}) must deny naming \
+                     the hook and the posture, got: {reason}"
+                );
+            }
+            other => panic!(
+                "a permission hook that {mode} must deny rather than \
+                 waving the call through: {other:?}"
+            ),
+        }
+
+        // The failure is recorded with provenance, so the denial is
+        // explainable after the fact rather than a silent block.
+        assert!(
+            chain
+                .errors()
+                .iter()
+                .any(|error| error.hook == "gate" && error.point == HookPoint::PreTool),
+            "the failure is logged against the hook that failed: {:?}",
+            chain.errors()
+        );
+        drop(chain);
+        supervisor.shutdown_all();
+    }
+}

@@ -79,7 +79,25 @@ char budget and the byte budget agree here: the output is pure ASCII by
 construction. A
 transport, plugin, timeout, or malformed reply is fail-open and enters the
 bounded hook error log (`session_advisory_failures_are_fail_open`, and
-`advisory_fail_open_and_notes` for the post-tool shape it shares). Observer
+`advisory_fail_open_and_notes` for the post-tool shape it shares).
+
+The posture splits by class, and both halves are pinned. **Permission
+hooks fail closed**: a hook that dies, hangs, or answers with an
+unparseable reply denies the call, naming the hook and the posture
+(`a_failing_permission_hook_denies_fail_closed`). Transport failure and
+malformed reply are driven separately, because they are separate
+branches that meet at the same decision. An unanswered question is
+treated as "no" — fail-open here would not cost a lost advisory note, it
+would let a crashed permission hook wave every tool call through
+unchecked, which is the worst outcome this crate has. The failure is
+recorded against the hook, so a block stays explainable after the fact
+rather than becoming a silent deny.
+
+Note that the permission short-circuit test does not cover this.
+`permission_order_and_short_circuit` stages a crashing hook and asserts
+it was *never called*, because an earlier hook denies first — which is
+what it is for. The crash path needs a chain containing only the failing
+hook. Observer
 hooks receive the same body as a
 non-blocking `hook/observe` notification (`observers_never_block`). Permission hooks remain limited to
 pre-tool admission and are not invoked for lifecycle facts: a lifecycle
