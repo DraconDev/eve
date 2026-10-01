@@ -243,7 +243,15 @@ that still claims to be current, so the fixture asserts the boundary against
 the view itself rather than against a count of what it pushed
 (`the_transcript_window_keeps_the_tail_and_says_so`). `GET /api/v1/events` reads the
 canonical journal through `eve-frontend`; it never synthesizes a second
-event log. The local HTTP listener binds only to `127.0.0.1`, caps
+event log. Two route contracts are pinned that a sweep of the route table
+showed nothing was requesting
+(`health_needs_no_session_and_cancel_is_accepted_asynchronously`):
+`/api/v1/health` is the only route that answers without touching session
+state, so it is what a supervisor's liveness probe depends on — and it is
+also the route a refactor is most likely to drop or shadow, because nothing
+called it. `POST /api/v1/cancel` answers **202**, not 200: the cancellation is
+accepted and in flight, and the stream settles later, so a 200 would tell a
+client the turn was already over. The local HTTP listener binds only to `127.0.0.1`, caps
 request bodies, and returns explicit JSON errors.
 
 The caps are measured per-source, not just asserted, because they fail in

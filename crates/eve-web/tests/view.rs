@@ -787,3 +787,141 @@ fn replay_forwards_the_cursor_and_the_watermark_so_a_reload_converges() {
         "after=5 reaches the service as the number itself"
     );
 }
+
+/// Like [`Inert`], but accepts a cancellation so the `202` path is
+/// reachable: a service that refused would answer `500` and the status
+/// under test would never be produced.
+struct Cancellable(Inert);
+
+impl eve_web::SessionService for Cancellable {
+    fn cancel(&self, _: &str) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        Ok(eve_web::CommandReceipt {
+            accepted: true,
+            message: "cancelling".to_string(),
+            high_water: None,
+        })
+    }
+    fn list_sessions(&self) -> Result<Vec<eve_web::SessionSummary>, eve_web::ServiceError> {
+        self.0.list_sessions()
+    }
+    fn replay(
+        &self,
+        session: &str,
+        after: Option<u64>,
+    ) -> Result<eve_web::ReplayPage, eve_web::ServiceError> {
+        self.0.replay(session, after)
+    }
+    fn state(&self, session: &str) -> Result<eve_web::SessionState, eve_web::ServiceError> {
+        self.0.state(session)
+    }
+    fn submit(
+        &self,
+        session: &str,
+        text: &str,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        self.0.submit(session, text)
+    }
+    fn answer(
+        &self,
+        session: &str,
+        text: &str,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        self.0.answer(session, text)
+    }
+    fn submit_stream(
+        &self,
+        session: &str,
+        text: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        self.0.submit_stream(session, text, emit)
+    }
+    fn diff(&self, session: &str) -> Result<eve_web::DiffReport, eve_web::ServiceError> {
+        self.0.diff(session)
+    }
+    fn checkpoints(&self, session: &str) -> Result<eve_web::CheckpointList, eve_web::ServiceError> {
+        self.0.checkpoints(session)
+    }
+    fn commands(&self, session: &str) -> Result<eve_web::CommandList, eve_web::ServiceError> {
+        self.0.commands(session)
+    }
+    fn workers(&self, session: &str) -> Result<eve_web::WorkerReport, eve_web::ServiceError> {
+        self.0.workers(session)
+    }
+    fn usage(&self, session: &str) -> Result<eve_web::UsageSummary, eve_web::ServiceError> {
+        self.0.usage(session)
+    }
+    fn answer_stream(
+        &self,
+        session: &str,
+        text: &str,
+        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
+    ) -> Result<eve_web::CommandReceipt, eve_web::ServiceError> {
+        self.0.answer_stream(session, text, emit)
+    }
+}
+
+/// `GET /api/v1/health` is the only route that answers without touching
+/// session state, so it is the one a supervisor's liveness probe depends
+/// on — and a sweep of the route table found eight routes no test ever
+/// called, of which this was one.
+///
+/// `POST /api/v1/cancel` answers **202**, not 200. That is the signal that
+/// the cancellation was accepted and is in flight rather than already
+/// complete: cancelling is asynchronous and the stream settles later. A
+/// 200 would tell a client the turn was already over.
+///
+/// The routes are driven over a real socket because the dispatcher is
+/// private to the crate. The health case is checked with a service that
+/// refuses everything else, so a passing probe proves the route answered
+/// rather than some other arm matching.
+#[test]
+fn health_needs_no_session_and_cancel_is_accepted_asynchronously() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let workbench = eve_web::Workbench::new(Cancellable(Inert));
+    let (port, listener) = workbench.bind(0).expect("loopback binds");
+    std::thread::spawn(move || workbench.serve(listener));
+
+    let ask = |request: &str| -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("workbench accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout sets");
+        stream.write_all(request.as_bytes()).expect("writes");
+        let mut out = String::new();
+        stream.read_to_string(&mut out).expect("the server answers");
+        out
+    };
+
+    // A liveness probe has a socket and nothing else. The service refuses
+    // every other route, so a 200 here can only come from the health arm.
+    let health = ask("GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(
+        health.starts_with("HTTP/1.1 200"),
+        "the health route answers a probe that carries no session: {health:.60}"
+    );
+    assert!(
+        health.contains("\"ok\":true"),
+        "and says so in its body: {health:.80}"
+    );
+
+    // It is a specific route, not a wildcard.
+    let unknown = ask("GET /api/v1/nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(
+        !unknown.contains("\"ok\":true"),
+        "an unknown path does not answer as health: {unknown:.60}"
+    );
+
+    // Cancelling is accepted and in flight, not already complete. 202 is
+    // the whole difference between "accepted" and "done".
+    let cancel = ask(
+        "POST /api/v1/cancel?session=chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(
+        cancel.starts_with("HTTP/1.1 202"),
+        "cancel is accepted and in flight rather than already complete: {cancel:.60}"
+    );
+}
