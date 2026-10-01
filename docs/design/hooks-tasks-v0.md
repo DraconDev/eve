@@ -159,7 +159,16 @@ that an arbitrary closure was preempted
 (`cancellation_is_reported_after_worker_returns`). Panics are caught and
 become a bounded failed report, and a result over the output bound is
 reported as `OutputLimit` and never retained
-(`failure_panic_and_output_limit_are_typed_and_bounded`).
+(`failure_panic_and_output_limit_are_typed_and_bounded`). "Never retained"
+means nothing at all — not even a truncated prefix
+(`an_oversized_result_is_reported_and_never_retained`). A prefix is the
+worst of the three options: it is not what the task produced, but it is
+shaped exactly like a result, so a host that renders it cannot tell it is
+incomplete. The bound is asserted in both directions, because a rule that
+dropped anything non-empty would satisfy "never retained" perfectly and
+be useless, and the overshoot in the fixture is a megabyte because the
+property claimed is that retained memory does not scale with what the
+closure returned.
 `poll_completed` is
 non-blocking and deterministic by task id; `wait_for_all` uses a caller
 provided deadline. Pending completion reports are never silently evicted;

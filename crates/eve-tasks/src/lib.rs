@@ -877,6 +877,96 @@ mod tests {
             tasks.dropped_reports()
         );
     }
+    /// An oversized result is reported as `OutputLimit` and retained not
+    /// at all — and a result exactly at the bound is kept whole.
+    ///
+    /// The design note says a result over the output bound "is reported
+    /// as `OutputLimit` and never retained". The status half was
+    /// asserted. The retention half was not: nothing checked that
+    /// `report.output` is empty, so an implementation that kept a
+    /// truncated prefix would have passed every existing test while
+    /// reading as partial success.
+    ///
+    /// That is the failure worth naming. A retained prefix is worse than
+    /// either honest option — it is not the result the task produced, but
+    /// it is shaped exactly like one, so a host that renders it has no
+    /// way to tell it is incomplete.
+    ///
+    /// The bound is asserted in both directions. A result exactly at the
+    /// limit is retained whole, because a rule that dropped anything
+    /// non-empty would satisfy "never retained" perfectly and be useless.
+    /// And the overshoot is made enormous rather than marginal: the
+    /// property being claimed is that retained memory does not scale
+    /// with what the closure returned, and a nine-byte overrun cannot
+    /// demonstrate that.
+    #[test]
+    fn an_oversized_result_is_reported_and_never_retained() {
+        let limits = TaskLimits {
+            max_active: 4,
+            max_reports: 4,
+            max_label_bytes: 16,
+            max_error_bytes: 64,
+            max_output_bytes: 8,
+        };
+        let mut tasks = TaskManager::new("session-output", limits).expect("manager builds");
+
+        // Exactly at the bound: kept whole.
+        tasks.submit("at", |_ctx| Ok(vec![b'a'; 8])).expect("admit");
+        // One over: reported, retained not at all.
+        tasks
+            .submit("over", |_ctx| Ok(vec![b'b'; 9]))
+            .expect("admit");
+        // Vastly over: still nothing retained, so retained memory does
+        // not scale with what the closure handed back.
+        tasks
+            .submit("huge", |_ctx| Ok(vec![b'c'; 1024 * 1024]))
+            .expect("admit");
+
+        let reports = tasks
+            .wait_for_all(Duration::from_secs(5))
+            .expect("complete");
+        assert_eq!(reports.len(), 3);
+
+        let at = reports.iter().find(|r| r.label == "at").expect("at");
+        assert_eq!(
+            at.status,
+            TaskStatus::Succeeded,
+            "a result exactly at the bound is ordinary success"
+        );
+        assert_eq!(
+            at.output,
+            vec![b'a'; 8],
+            "and it is retained whole: a rule that dropped anything \
+             non-empty would satisfy never-retained perfectly and be useless"
+        );
+
+        for label in ["over", "huge"] {
+            let report = reports
+                .iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("{label} reports"));
+            assert_eq!(
+                report.status,
+                TaskStatus::OutputLimit,
+                "{label} is over the bound and says so"
+            );
+            assert!(
+                report.output.is_empty(),
+                "{label} retains nothing at all — not even a truncated \
+                 prefix, which would read as a partial result: {:?}",
+                report.output
+            );
+        }
+
+        // The diagnostic names the real size, so the host can tell how
+        // far over the limit was rather than only that it was over.
+        let huge = reports.iter().find(|r| r.label == "huge").expect("huge");
+        let error = huge.error.as_deref().expect("a diagnostic");
+        assert!(
+            error.contains("1048576") && error.contains("limit is 8"),
+            "the diagnostic carries the true byte count: {error}"
+        );
+    }
     /// Task ids are manager-generated and never reused.
     ///
     /// The design note says ids are `task-N` and "never reused by that
