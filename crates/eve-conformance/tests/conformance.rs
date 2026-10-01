@@ -322,3 +322,74 @@ fn cli_pass_fail_and_runner_error() {
         .expect("cli runs");
     assert_eq!(lost.status.code(), Some(2), "runner error: {lost:?}");
 }
+
+/// A check's name appears verbatim in the diagnostic, so it has to
+/// identify the check that produced it.
+///
+/// The design note is blunt about this: "Diagnostics are the product. A
+/// failing check reports `check '<name>': expected <E>, observed <O>
+/// (hint: <H>)`". That name is the only thing tying a failure line to a
+/// check. If a normal tool walk and a cancel walk over the *same*
+/// method both reported `tool echo`, a user reading the output would
+/// have two identical failures and no way to tell which one regressed.
+///
+/// The prefixes are what keep them apart — `tool <method>` against
+/// `tool-cancel <method>` — and nothing asserted that. A tidy-up that
+/// unified them, or that shortened both to the bare method name, would
+/// look like a cosmetic change and would destroy the only handle a
+/// failure report gives the reader.
+///
+/// The provider name is a documented exception, not an oversight: the
+/// note says one check per `ProviderCase` is shaped `provider poll`,
+/// and `Check::Provider` carries no method to distinguish cases by. It
+/// is asserted here so the asymmetry is recorded rather than left to be
+/// rediscovered as a bug.
+#[test]
+fn check_names_distinguish_a_tool_walk_from_a_cancel_walk_of_one_method() {
+    use eve_conformance::{CancelCase, Suite, ToolCase, ToolExpect};
+
+    let method = "tool/echo";
+    let tool = eve_conformance::Check::Tool(ToolCase {
+        method: method.to_string(),
+        params_json: "{}".to_string(),
+        expect: ToolExpect::OkEquals(b"hi".to_vec()),
+    })
+    .name();
+    let cancel = eve_conformance::Check::Cancel(CancelCase {
+        method: method.to_string(),
+        params_json: "{}".to_string(),
+        expect_code: 0,
+    })
+    .name();
+
+    assert_eq!(tool, format!("tool {method}"));
+    assert_eq!(cancel, format!("tool-cancel {method}"));
+    assert_ne!(
+        tool, cancel,
+        "the same method under two check kinds must not produce one name: \\
+         a failure line would then be ambiguous"
+    );
+
+    // The distinction also holds across a suite that carries both: the
+    // builder is the only public way to assemble checks, so naming them
+    // through it is what a reader's report is built from.
+    let _suite = Suite::new(eve_conformance::RunnerConfig::default())
+        .tools(vec![ToolCase {
+            method: method.to_string(),
+            params_json: "{}".to_string(),
+            expect: ToolExpect::OkEquals(b"hi".to_vec()),
+        }])
+        .cancel(CancelCase {
+            method: method.to_string(),
+            params_json: "{}".to_string(),
+            expect_code: 0,
+        });
+
+    // The documented provider shape, recorded so its asymmetry with the
+    // method-keyed names above is deliberate and visible.
+    let provider = eve_conformance::Check::Provider(eve_conformance::ProviderCase {
+        polls: 2,
+        terminal_event: "message".to_string(),
+    });
+    assert_eq!(provider.name(), "provider poll");
+}

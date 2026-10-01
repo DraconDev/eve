@@ -108,6 +108,22 @@ oversize reply instead of killing the child is caught by it
 Providers: one check per `ProviderCase` (`provider poll`
 shape walk + terminal + cancel-ack).
 
+Check names are the reader's only handle on a failure line, so they
+distinguish *which kind* of check failed, not just what it called.
+`tool <method>` and `tool-cancel <method>` stay distinct for the same
+method on purpose
+(`check_names_distinguish_a_tool_walk_from_a_cancel_walk_of_one_method`):
+unifying those prefixes reads as cosmetic and would leave two identical
+failure lines with no way to tell which one regressed.
+
+Provider checks are the documented exception rather than an oversight.
+Every `ProviderCase` reports as `provider poll`, so two provider cases
+in one suite produce two identically named entries. `Check::Provider`
+carries no method to key on, so the ambiguity is inherent to its shape
+today; it is recorded here so the next reader does not rediscover it as a
+bug. One entry per case still means the `Report` holds both results —
+only their names collide.
+
 ## Fixtures
 
 `fixture-good` (argv, no env, no sleeps): `echo` mode
