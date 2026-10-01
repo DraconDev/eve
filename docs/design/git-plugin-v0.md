@@ -5,7 +5,27 @@ inspection through the production plugin protocol. Three methods
 — `git/status`, `git/diff`, `git/log` — all bounded, all
 structured, none capable of changing identity, branches, or
 remote state: the plugin only ever runs `status`, `diff`, and
-`log` and never passes config-writing flags.
+`log` and never passes config-writing flags
+(`no_git_invocation_carries_a_config_flag_or_a_network_subcommand`).
+
+Both halves are pinned, and the second is observed rather than
+inspected. The operation surface is fixed by
+`manifest_matches_served_methods`; the flags are caught at the boundary
+by pointing the plugin at a stand-in git that records its own argv and
+reading back every invocation. A wrapper, an environment variable, or a
+helper that prepends a flag would all be caught there and none would be
+caught by reading the call sites.
+
+Config-writing flags (`-c`, `--global`, `--system`) are the ones that
+matter. Any of them lets an invocation rewrite the user's git
+configuration — an alias, a credential helper, a `core.pager` that runs
+something — and that change is persistent, outlives the process, and
+applies to every later git command the user runs. It is also the natural
+first thing to add to a plugin that wants to look up a default branch or
+a pager setting, so it is the change most likely to arrive by accident.
+Network subcommands (`fetch`, `pull`, `push`, `clone`) are checked in
+the same pass: all of them reach a remote, and this project ships no
+network distribution of any kind.
 
 ## Invocation
 

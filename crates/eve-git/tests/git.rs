@@ -673,3 +673,113 @@ fn a_hostile_repo_path_still_answers_not_found() {
         String::from_utf8_lossy(&status[..status.len().min(60)])
     );
 }
+
+/// No git invocation ever carries a config-writing flag or a network
+/// subcommand.
+///
+/// The design note says the plugin "only ever runs `status`, `diff`, and
+/// `log` and never passes config-writing flags". The first half is
+/// pinned — `manifest_matches_served_methods` fixes the operation surface
+/// to three names. The second half was not pinned at all, and it is the
+/// half that does the work.
+///
+/// A config-writing flag is `-c key=value`, `--global`, or `--system`.
+/// Any of them lets an invocation rewrite the user's git configuration:
+/// an alias, a credential helper, a `core.pager` that runs something.
+/// That is persistent, it outlives the process, and it applies to every
+/// later git command the user runs — a far worse outcome than a bad
+/// status line. It is also the natural first thing to add to a plugin
+/// that wants to look up a default branch or a pager setting, so it is
+/// the change most likely to arrive by accident.
+///
+/// The plugin takes the git binary as an argv, so this is observable
+/// rather than merely inspectable: point it at a script that appends
+/// its own argv to a file, call all three operations, and read back
+/// every invocation. That watches the actual boundary rather than the
+/// source that produces it — a wrapper, an env var, or a helper that
+/// prepends a flag would all be caught here and none would be caught by
+/// reading the call sites.
+///
+/// Network subcommands are checked in the same pass for the same reason:
+/// `fetch`, `pull`, `push`, and `clone` all reach a remote, and this
+/// project ships no network distribution of any kind.
+#[test]
+fn no_git_invocation_carries_a_config_flag_or_a_network_subcommand() {
+    // A stand-in git that records how it was called.
+    let dir = workspace("argv");
+    let log = dir.join("argv.log");
+    let fake = dir.join("git");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nprintf 'branch main\\n'\n",
+            log.display()
+        ),
+    )
+    .expect("fake git writes");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("fake git is executable");
+    }
+
+    let mut supervised = spawn(&fake);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let path = repo.display().to_string();
+    for (method, params) in [
+        ("git/status", format!(r#"{{"repo": "{path}"}}"#)),
+        ("git/diff", format!(r#"{{"repo": "{path}"}}"#)),
+        ("git/log", format!(r#"{{"repo": "{path}", "limit": 5}}"#)),
+    ] {
+        call(&mut supervised, method, &params)
+            .unwrap_or_else(|code| panic!("{method} runs against the stand-in: {code}"));
+    }
+    drop(supervised);
+
+    let recorded = std::fs::read_to_string(&log).expect("the stand-in recorded its argv");
+    let invocations: Vec<&str> = recorded.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(
+        invocations.len(),
+        METHODS.len(),
+        "every operation reached the binary exactly once: {invocations:?}"
+    );
+
+    for invocation in &invocations {
+        for forbidden in [
+            "-c",
+            "--config",
+            "--global",
+            "--system",
+            "--exec-path",
+            "--git-dir",
+        ] {
+            assert!(
+                !invocation.contains(&format!(" {forbidden} "))
+                    && !invocation.starts_with(&format!("{forbidden} ")),
+                "a config-writing flag reached git: {forbidden:?} in {invocation:?}"
+            );
+        }
+        for remote in ["fetch", "pull", "push", "clone", "remote"] {
+            assert!(
+                !invocation.split_whitespace().any(|word| word == remote),
+                "a network or remote subcommand reached git: {remote:?} in {invocation:?}"
+            );
+        }
+    }
+
+    // And the subcommands are the three read-only ones the note names,
+    // observed at the boundary rather than asserted from a constant. The
+    // subcommand is the first non-flag token — `--no-pager status ...`
+    // leads with a flag, which a first-token check gets wrong.
+    for invocation in &invocations {
+        let subcommand = invocation
+            .split_whitespace()
+            .find(|word| !word.starts_with('-'))
+            .unwrap_or_default();
+        assert!(
+            matches!(subcommand, "status" | "diff" | "log"),
+            "only read-only subcommands are run, saw {subcommand:?} in {invocation:?}"
+        );
+    }
+}
