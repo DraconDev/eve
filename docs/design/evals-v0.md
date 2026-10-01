@@ -111,8 +111,23 @@ scratch root, echo executor, `Allow` policy — same bones as
   remaining bytes) fail closed too — a corrupt eval is a failed
   eval, never a skipped one.
 
-`run_suite` aggregates per-fixture verdicts into `EvalReport`,
-whose `passed()` is asserted directly by the test gate.
+`run_suite` aggregates per-fixture verdicts into `EvalReport`, whose
+`passed()` is asserted directly by the test gate — but read `passed()`
+as "did every fixture that ran match", not "is the corpus healthy". It
+is `results.iter().all(..)`, and on an empty report that is `true`, so a
+suite of zero fixtures is green over zero coverage
+(`an_empty_suite_reports_green_so_callers_must_check_non_emptiness`).
+This is the sharpest form of the failure the crate exists to prevent: a
+*corrupt* fixture is refused, never skipped, but an *absent* suite is
+not corrupt and sails through. A caller that filters the corpus down to
+nothing — a tag matching no fixture, a directory that failed to
+enumerate — gets a passing gate and no signal that it covered nothing.
+
+So every caller owes a non-emptiness check before trusting the boolean.
+The committed-corpus gate pays that debt explicitly, and the fixture
+pins the hazard rather than the wish: it asserts the vacuous pass holds
+today, so that changing `passed()` to refuse empty reports fails loudly
+and drags the documentation along with it instead of leaving it stale.
 
 ## Regression proof
 

@@ -604,3 +604,74 @@ fn a_gate_denied_call_journals_nothing_and_pins_only_the_denied_count() {
         "turns track turn markers, not settlements: {events:?}"
     );
 }
+
+/// `EvalReport::passed()` is vacuously true when nothing ran.
+///
+/// The docs call this the boolean the test gate asserts on, which reads
+/// as a trustworthy answer to "did the corpus pass". It is not. It is
+/// `results.iter().all(...)`, and `[].iter().all(..)` is `true`, so
+/// `run_suite` over an empty fixture list returns a green report having
+/// executed nothing.
+///
+/// That is the sharpest form of the failure this crate is built to
+/// prevent. A corrupt fixture is a failed eval, and the crate refuses to
+/// skip — but an empty *suite* is not corrupt, it is absent, and it
+/// passes. A caller that filters the corpus down to nothing (a tag that
+/// matches no fixture, a directory that failed to enumerate, a
+/// `--filter` typo) gets a green gate over zero coverage, and nothing
+/// in the output distinguishes it from a clean run.
+///
+/// This pins the hazard rather than the wish. Asserting `passed()` is
+/// false for an empty report would fail against the code as written, and
+/// the fix is a behaviour change nobody asked for. Asserting it is true
+/// documents the constraint every caller inherits: the non-emptiness
+/// check in `committed_corpus_replays_green` is load-bearing, not
+/// decoration, and any future caller inherits that duty.
+///
+/// It also fails loudly if someone does fix `passed()` to refuse empty
+/// reports — which is the right outcome, because the doc would then need
+/// updating rather than drifting.
+#[test]
+fn an_empty_suite_reports_green_so_callers_must_check_non_emptiness() {
+    let report = run_suite(&scratch("empty-suite"), &[]).expect("an empty suite is not an error");
+    assert_eq!(
+        report.results.len(),
+        0,
+        "nothing ran, so nothing is reported: {:?}",
+        report.results
+    );
+    assert!(
+        report.passed(),
+        "and yet the report is green — this is the hazard, not an \
+         endorsement. Callers must assert the suite was non-empty \
+         before trusting passed()."
+    );
+
+    // The contrast that makes it non-obvious: one fixture failing is
+    // caught, so the green above is not a general failure to notice
+    // problems. It is specifically the empty case.
+    let failing = Fixture {
+        provider: "scripted-openai".to_string(),
+        model: "gpt-x".to_string(),
+        catalog_tools: echo_tool(),
+        script: script_b(),
+        // Expectation from a different script, so the verdict diverges.
+        expect: record(
+            &scratch("empty-suite-src"),
+            "scripted-openai",
+            "gpt-x",
+            &echo_tool(),
+            &script_a(),
+        )
+        .expect("record")
+        .expect,
+    };
+    let one = run_suite(&scratch("empty-suite-one"), &[failing]).expect("suite runs");
+    assert_eq!(one.results.len(), 1);
+    assert!(
+        !one.passed(),
+        "a single diverging fixture is caught, so the vacuous pass is \
+         specific to running nothing at all: {:?}",
+        one.results
+    );
+}
