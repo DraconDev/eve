@@ -224,7 +224,14 @@ the existing approval policy remains authoritative.
 The web client is a projection, not a second dispatcher. The daemon owns
 one `ChatSession` per local session root and serializes commands onto it.
 The browser receives bounded JSON projections for session state, replay
-events, approvals, and tool status. `GET /api/v1/events` reads the
+events, approvals, and tool status. Session state is bounded: the transcript
+is the *tail* of the view's lines, at most `MAX_TRANSCRIPT_LINES`, with a
+flag saying when it is a window, because the view grows without limit and the
+page used to clone and re-serialize all of it on every poll. Keeping the
+oldest lines and dropping the newest would leave a client looking at a window
+that still claims to be current, so the fixture asserts the boundary against
+the view itself rather than against a count of what it pushed
+(`the_transcript_window_keeps_the_tail_and_says_so`). `GET /api/v1/events` reads the
 canonical journal through `eve-frontend`; it never synthesizes a second
 event log. The local HTTP listener binds only to `127.0.0.1`, caps
 request bodies, and returns explicit JSON errors.

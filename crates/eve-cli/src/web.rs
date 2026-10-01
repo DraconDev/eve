@@ -1907,6 +1907,112 @@ mod tests {
         assert_eq!(summary.cost_usd_micro, None);
         assert_eq!(summary.unpriced_turns, 1);
     }
+
+    /// `transcript` is "the tail of the view's lines, at most
+    /// [`MAX_TRANSCRIPT_LINES`] entries", with `transcript_truncated`
+    /// saying whether it is a window. The windowing had no fixture:
+    /// nothing drove a long session through the service and counted what
+    /// came back.
+    ///
+    /// The bound is what keeps a long session finite. The view grows
+    /// without limit — every streamed token appends — and the page used
+    /// to clone and re-serialize all of it on every poll, so both the
+    /// response size and the daemon's per-request work grew with the
+    /// session. The *tail* is the half that is easy to get wrong the
+    /// other way: keeping the oldest lines and dropping the newest would
+    /// leave a client looking at a window that still claims to be
+    /// current.
+    ///
+    /// The lines go straight onto the view rather than through
+    /// `submit`. The windowing is index arithmetic over `view.lines()`,
+    /// and driving it with real turns cost six and a half minutes for
+    /// the same assertions — a fixture that slow stops being run, which
+    /// makes it worse than none.
+    ///
+    /// The boundary is read out of the view rather than predicted from
+    /// a count of what the fixture believes it pushed. A fresh session
+    /// already carries a status header, and a draft that computed the
+    /// boundary arithmetically produced three wrong numbers in a row
+    /// before it was fixed.
+    #[test]
+    fn the_transcript_window_keeps_the_tail_and_says_so() {
+        let dir = root();
+        let service = CliWebService::open(&dir, None).expect("web service opens");
+        let mut session = service
+            .try_lock("chat")
+            .expect("the session opens and is idle");
+
+        // A session short enough to fit is served whole, and is not a
+        // window: `truncated` reports lines dropped, not lines present.
+        for line in 0..4 {
+            session.view.push_user(&format!("seed-{line}"));
+        }
+        let seeded = session.view.lines().len();
+        let short = CliWebService::state_locked("chat", &session);
+        assert_eq!(
+            short.transcript.len(),
+            seeded,
+            "a short session is served whole, header lines included"
+        );
+        assert!(
+            !short.transcript_truncated,
+            "and is not reported as a window: nothing was dropped"
+        );
+
+        // Grow past the cap. The served transcript is exactly the window
+        // however long the view grew, and the client is told it is a
+        // window so it knows older lines live in the journal route.
+        for line in 0..(eve_web::MAX_TRANSCRIPT_LINES + 25) {
+            session.view.push_user(&format!("flood-{line}"));
+        }
+        let view_len = session.view.lines().len();
+        assert!(
+            view_len > eve_web::MAX_TRANSCRIPT_LINES,
+            "the fixture overflows the window"
+        );
+        let boundary = session.view.lines()[view_len - eve_web::MAX_TRANSCRIPT_LINES]
+            .text
+            .clone();
+        let newest = session.view.lines()[view_len - 1].text.clone();
+
+        let windowed = CliWebService::state_locked("chat", &session);
+        assert_eq!(
+            windowed.transcript.len(),
+            eve_web::MAX_TRANSCRIPT_LINES,
+            "the served transcript is exactly the window, however long the \
+             session grew"
+        );
+        assert!(
+            windowed.transcript_truncated,
+            "and the client is told it is a window rather than the whole \
+             history"
+        );
+        assert_eq!(
+            windowed
+                .transcript
+                .first()
+                .expect("the window is not empty")
+                .text,
+            boundary,
+            "the window starts exactly where the dropped prefix ends"
+        );
+        assert_eq!(
+            windowed
+                .transcript
+                .last()
+                .expect("the window is not empty")
+                .text,
+            newest,
+            "and ends at the newest line, so the window is a tail"
+        );
+        assert!(
+            !windowed
+                .transcript
+                .iter()
+                .any(|line| line.text == view_len.to_string()),
+            "and no interior line is presented as an endpoint"
+        );
+    }
 }
 
 pub fn run(root: &Path, live: Option<LiveProvider>, port: u16) -> ! {
