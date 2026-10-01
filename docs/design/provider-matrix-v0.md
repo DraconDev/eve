@@ -117,9 +117,24 @@ endpoints override with an explicit `http(s)://` URL.
 - Test proof: `crates/eve-provider/tests/data/loopback-cert.pem`
   (self-signed end-entity, `CA:FALSE`, SAN `IP:127.0.0.1` +
   `DNS:localhost`) with its key; the `https_loopback` test
-  streams SSE over the encrypted socket trusting only that
-  root, and `https_against_plain_mock` proves a plaintext peer
-  fails closed as `Transport`.
+  streams SSE over the encrypted socket, and
+  `https_against_plain_mock` proves a plaintext peer fails
+  closed as `Transport`.
+  `CA:FALSE` is load-bearing rather than decorative: a fixture
+  regenerated as `CA:TRUE` no longer verifies as its own
+  end-entity and the handshake fails. Only the *other* SAN was
+  unasserted — every TLS fixture ran against `127.0.0.1`, so
+  `DNS:localhost` was never shown to the verifier and a cert
+  regenerated without it passed every test; nothing asked
+  whether a wrong name is refused either, so a build that had
+  stopped verifying entirely would have looked identical
+  (`the_test_root_verifies_localhost_and_127_0_0_1_and_nothing_else`:
+  one trusted root, `127.0.0.1` and `localhost` both served,
+  `127.0.0.2` refused as `Transport`).
+  "Trusting only that root" is not quite right either:
+  `tls_roots` loads the Mozilla bundle *and* the extras, so a
+  loopback peer is trusted because no public root signs it, not
+  because the public roots were excluded from the store.
 
 ## v0 limits (unchanged or new)
 

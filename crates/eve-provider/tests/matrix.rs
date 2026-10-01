@@ -738,6 +738,62 @@ fn gemini_model_id_is_validated_to_the_documented_charset_and_cap() {
     );
 }
 
+/// `docs/design/provider-matrix-v0.md` describes the checked-in test
+/// root as carrying "SAN `IP:127.0.0.1` + `DNS:localhost`", and the TLS
+/// bullet claims "hostname/IP verification enforced".
+///
+/// Both halves were unasserted. Every TLS fixture ran against
+/// `127.0.0.1`, which is the one name in that list the IP path already
+/// needed, so `DNS:localhost` was never presented to the verifier once -
+/// a fixture regenerated without it would still pass every test. And
+/// nothing ever asked whether a *wrong* name is refused, so a build
+/// that stopped verifying would look identical: the success cases do
+/// not distinguish "verified the right name" from "accepted any name".
+///
+/// One trusted root, three peers: the two names the cert claims, and
+/// one loopback address it does not. `127.0.0.2` is loopback and
+/// bindable, so it needs no second fixture - and because the two
+/// success cases run first on the same root in the same test, its
+/// refusal cannot be an unknown-authority failure wearing the wrong
+/// cause: the root demonstrably loaded, so only the name is left to
+/// reject.
+#[test]
+fn the_test_root_verifies_localhost_and_127_0_0_1_and_nothing_else() {
+    std::env::set_var("EVE_TLS_EXTRA_ROOTS", cert_path());
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"secure\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+    // The documented IP SAN.
+    let (base_url, _rx) = serve_tls_on("127.0.0.1", sse_response(sse).to_vec());
+    let adapter = OpenAiAdapter::new(&ProviderConfig::new(&base_url, API_KEY, "mock-model"))
+        .expect("https binds");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    assert_eq!(text_of(&chunks), "secure", "the IP SAN covers 127.0.0.1");
+
+    // The documented DNS SAN - the half no fixture ever exercised.
+    let (base_url, _rx) = serve_tls_on("localhost", sse_response(sse).to_vec());
+    let adapter = OpenAiAdapter::new(&ProviderConfig::new(&base_url, API_KEY, "mock-model"))
+        .expect("https binds");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::Stop),
+        "the cert carries DNS:localhost, so the resolver name verifies"
+    );
+    assert_eq!(text_of(&chunks), "secure");
+
+    // Everything else in 127.0.0.0/8 is outside the SAN, and must be
+    // refused closed as `Transport` rather than served.
+    let (base_url, _rx) = serve_tls_on("127.0.0.2", sse_response(sse).to_vec());
+    let adapter =
+        OpenAiAdapter::new(&ProviderConfig::new(&base_url, API_KEY, API_KEY)).expect("https binds");
+    let (_, outcome) = collect(&adapter, &request());
+    assert!(
+        matches!(outcome, Err(ProviderError::Transport(_))),
+        "a loopback address outside the SAN is refused, got {outcome:?}"
+    );
+}
+
 /// `https://` loopback with the checked-in test root: the vendored
 /// TLS stack handshakes, verifies the IP SAN, and streams SSE over
 /// the encrypted socket. The key/cert are test-only fixtures.
@@ -783,6 +839,13 @@ fn https_against_plain_mock_fails_transport() {
 /// the checked-in loopback cert. Reads one HTTP request head, then
 /// serves canned bytes over the encrypted socket.
 fn serve_tls(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
+    serve_tls_on("127.0.0.1", response)
+}
+
+/// As `serve_tls`, but bound to (and advertised as) `host`, so a test
+/// can drive the peer under a name the checked-in cert does or does
+/// not cover.
+fn serve_tls_on(host: &str, response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
     let cert_pem = std::fs::read(cert_path()).expect("test cert");
     let key_pem = std::fs::read(key_path()).expect("test key");
     let certs: Vec<rustls::pki_types::CertificateDer> =
@@ -796,7 +859,7 @@ fn serve_tls(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .expect("server config");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+    let listener = TcpListener::bind((host, 0)).expect("mock binds loopback");
     let port = listener.local_addr().expect("mock has addr").port();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -822,7 +885,7 @@ fn serve_tls(response: Vec<u8>) -> (String, mpsc::Receiver<String>) {
             }
         }
     });
-    (format!("https://127.0.0.1:{port}"), rx)
+    (format!("https://{host}:{port}"), rx)
 }
 
 /// Follow-up history renders byte-for-byte: the assistant turn
