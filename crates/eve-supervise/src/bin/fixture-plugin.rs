@@ -73,6 +73,29 @@ fn main() {
             let mut protocol = serve_handshake(&mut input, &mut out);
             serve_calls(&mut input, &mut out, &mut protocol);
         }
+        // Emit N notification frames immediately after the handshake,
+        // before reading any call. This overfills the host's frame
+        // channel, so the host must apply backpressure to the child
+        // rather than buffering or dropping frames.
+        "burst-notify" => {
+            let n: usize = std::env::args()
+                .nth(2)
+                .and_then(|a| a.parse().ok())
+                .expect("burst-notify needs a frame count");
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            for i in 0..n {
+                let frame = eve_plugin_api::Frame::new(
+                    eve_plugin_api::FrameKind::Notification,
+                    eve_plugin_api::Payload::Event {
+                        name: format!("burst/{i}"),
+                        body: vec![b'x'; 8],
+                    },
+                )
+                .expect("fixture builds a notification");
+                write_frame(&mut out, &frame);
+            }
+            serve_calls(&mut input, &mut out, &mut protocol);
+        }
         // A plugin that reports a *failure* for the first call and stays
         // alive to answer the next one. A refused tool call is an ordinary
         // outcome, not the end of the plugin's lifetime, and only a

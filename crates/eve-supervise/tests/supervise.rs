@@ -513,3 +513,68 @@ fn the_stderr_ring_keeps_the_tail_and_flags_truncation_only_when_bytes_are_dropp
     assert_eq!(tail, &expected[3 * default_cap..], "the newest bytes win");
     supervised.shutdown_all();
 }
+
+/// A chatty child backs up on its own full pipe, never on host memory
+/// (`docs/design/subprocess-supervision-v0.md`).
+///
+/// The frame channel is a `sync_channel(PUMP_CHANNEL_BOUND)` and the
+/// pump uses a **blocking** `send`, so a child that outruns the host
+/// is throttled at its own stdout pipe and every frame it writes is
+/// eventually delivered. Nothing asserted that.
+///
+/// The alternative implementation - `try_send`, dropping frames when
+/// the channel is full - is not merely slower: it drops the child's
+/// *response* frame, so the correlated call never arrives and the call
+/// times out. That is data loss, not backpressure, and it is what this
+/// test distinguishes. A burst well past the documented bound of 16
+/// frames is the case that separates them.
+#[test]
+fn a_burst_of_frames_pressures_the_child_and_never_the_host() {
+    let bin = fixture();
+
+    // 8 frames fits inside the 16-frame bound, so it is the control:
+    // both implementations pass, which is why a small burst cannot
+    // tell them apart.
+    // 64 and 512 are past the bound. With blocking sends they all
+    // arrive; with drop-on-full the response is lost.
+    for frames in [8usize, 64, 512] {
+        let mut supervised = supervisor();
+        supervised
+            .spawn(
+                pid("p-burst"),
+                &bin,
+                &args1("burst-notify", &frames.to_string()),
+            )
+            .expect("the burst fixture spawns");
+        // The host reads nothing while the burst lands; the pump must
+        // block rather than buffer, and the child's pipe must fill.
+        let reply = supervised
+            .call(&pid("p-burst"), "tool/echo", &[7], Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("{frames} frames: transport failed: {error}"));
+        assert_eq!(
+            reply,
+            Ok(vec![7]),
+            "{frames} frames: the call still completes, so no frame was dropped"
+        );
+        supervised.shutdown_all();
+    }
+
+    // And the child is still usable afterwards - backpressure is not
+    // a one-way ratchet that degrades the connection.
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-burst"), &bin, &args1("burst-notify", "256"))
+        .expect("spawns");
+    for round in 0..3u8 {
+        let reply = supervised
+            .call(
+                &pid("p-burst"),
+                "tool/echo",
+                &[round],
+                Duration::from_secs(5),
+            )
+            .expect("a pressured child still answers");
+        assert_eq!(reply, Ok(vec![round]), "round {round} answered");
+    }
+    supervised.shutdown_all();
+}

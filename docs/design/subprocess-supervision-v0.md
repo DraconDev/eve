@@ -68,6 +68,17 @@ responsiveness (`crash_reports_status_and_host_survives`,
   still passes — that is the gap it closes.
 - The frame channel holds at most 16 frames: a chatty child backs up on
   its own full pipe (natural backpressure), never on host memory.
+  **What is test-asserted is the backpressure, not the number 16.**
+  `a_burst_of_frames_pressures_the_child_and_never_the_host` has a
+  child emit 8, 64, and 512 notification frames while the host reads
+  nothing, then calls: every call completes. The alternative
+  implementation — `try_send`, dropping frames when the channel is
+  full — passes at 8 and **times out at 64 and 512**, because the
+  dropped frame is the child's *response*, so this is data loss rather
+  than backpressure. The bound itself is structural: `pump_stdout`
+  takes a `SyncSender`, so replacing the bounded channel with an
+  unbounded one does not compile. Reducing the bound to 1 still passes,
+  which is why the doc's 16 is documentation rather than a fixture.
 
 ## Restarts are bounded
 
