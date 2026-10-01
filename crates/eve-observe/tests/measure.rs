@@ -331,3 +331,55 @@ fn a_process_name_from_proc_is_carried_through_without_path_filtering() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// `parse_stat` splits a `/proc/<pid>/stat` around the **last** `)`
+/// because "comm may contain spaces/parens". That branch is the whole
+/// reason the parser is not a naive `split_whitespace`, and nothing
+/// exercised it: both tree fixtures spawn real processes whose comm is
+/// an ordinary word, so the last-paren rule was never needed.
+///
+/// It matters because `/proc/<pid>/stat` puts comm in parentheses, and a
+/// process whose `argv[0]` contains `)` puts one inside it. Split at the
+/// wrong paren and every field after comm shifts by one, so a thread
+/// count reads as cpu time and an fd count reads as rss — silently, in
+/// the numbers a soak gate reads.
+///
+/// The fixture writes a synthetic `stat` with a paren-bearing comm
+/// rather than trying to spawn such a process, so the case is exact.
+#[test]
+fn a_stat_whose_comm_contains_a_paren_still_parses_the_fields_after_it() {
+    let root = scratch_root("stat-paren");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+
+    // comm containing both a space and a closing paren, as the parser
+    // comment describes. Then the normal field layout after it.
+    let comm = "we)ird (name";
+    // pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt
+    // majflt cmajflt utime stime -> fields[11]=utime, [17]=num_threads
+    let stat = format!(
+        "{} ({}) S 1 1 1 0 0 0 0 0 0 11 22 0 0 0 20 0 7 0 4242 0 0\n",
+        pid, comm
+    );
+    std::fs::write(entry.join("stat"), &stat).expect("stat written");
+    std::fs::write(entry.join("comm"), comm).expect("comm written");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    let sample = snapshot
+        .processes
+        .iter()
+        .find(|process| process.pid == pid)
+        .expect("the process is sampled despite the paren");
+
+    // Fields after comm must land where the layout says they do.
+    assert_eq!(
+        sample.threads,
+        Some(7),
+        "num_threads is read from its own field, not shifted by the paren"
+    );
+    assert_eq!(sample.ppid, 1, "the parent pid is read from its own field");
+    assert_eq!(sample.name, comm, "and comm itself survives intact");
+    std::fs::remove_dir_all(&root).ok();
+}

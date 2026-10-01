@@ -73,7 +73,18 @@ everything up to the cap carried into the report that a beta exit rests
 on. The behaviour is pinned as it is
 (`a_process_name_from_proc_is_carried_through_without_path_filtering`), so
 adding the promised basename step surfaces as a failing fixture rather
-than as a silent improvement. The scan
+than as a silent improvement.
+
+The process metrics behind those rows come from `/proc/<pid>/stat`, whose
+`comm` field is parenthesised and may itself contain spaces or parens — the
+kernel sets it from `argv[0]`, and nothing prevents a `)` inside. The parser
+splits around the **last** paren for that reason, and every field after
+`comm` shifts by one if it splits at the wrong one: a thread count reads as
+cpu time and an fd count reads as rss, silently, in the numbers a soak gate
+reads. Both existing tree fixtures spawn real processes whose `comm` is an
+ordinary word, so the rule was never needed and never exercised; it is now
+driven from a synthetic `stat`
+(`a_stat_whose_comm_contains_a_paren_still_parses_the_fields_after_it`). The scan
 **recurses** into subdirectories, and both of its edges are refusals rather
 than clamps (`the_session_root_scan_refuses_what_it_cannot_account_for`):
 
