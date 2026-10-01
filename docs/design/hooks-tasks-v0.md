@@ -164,7 +164,21 @@ reported as `OutputLimit` and never retained
 non-blocking and deterministic by task id; `wait_for_all` uses a caller
 provided deadline. Pending completion reports are never silently evicted;
 only already-returned historical reports age out, and that count is bounded
-(`completion_is_reported_once_and_retained_in_history`).
+(`completion_is_reported_once_and_retained_in_history`). The distinction is
+between losing work and losing a *copy*, and it is now asserted under
+pressure rather than only in the easy case
+(`pending_reports_are_never_evicted_while_history_churns`): every report
+is delivered exactly once, and the accounting partitions — retained plus
+dropped equals submitted, so an eviction that went uncounted shows up as a
+gap in the sum rather than as a plausible-looking count.
+
+That fixture runs at the minimum legal ratio, `max_reports` equal to
+`max_active`, which is where the invariant is tightest. `record` leans on
+it: a task leaves the active set before its report is queued, so pending
+can hold at most `max_active` reports and never reaches `max_reports`.
+That ratio check in `TaskLimits::validate` — not the `debug_assert`
+alongside it — is what makes a pending eviction unreachable rather than
+merely unlikely.
 
 `SessionRuntime` owns the manager, projects each drained report exactly once
 to `task_completed`, and refuses `finish` while active work remains. This

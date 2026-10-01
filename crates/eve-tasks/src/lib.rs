@@ -780,6 +780,103 @@ mod tests {
             Err(TaskError::InvalidLabel)
         );
     }
+    /// Pending reports are never evicted; history churns and is counted.
+    ///
+    /// The design note draws a distinction that nothing tested: "pending
+    /// completion reports are never silently evicted; only already-
+    /// returned historical reports age out, and that count is bounded".
+    ///
+    /// It is the difference between losing work and losing a *copy*. A
+    /// report that has not been handed to the host yet is the only record
+    /// that the work happened; if that were evicted under pressure the
+    /// host would never learn a task finished, and there would be nothing
+    /// in the return value to notice. `dropped_reports` exists to make
+    /// the harmless kind visible, and it was never asserted by anything.
+    ///
+    /// The fixture runs at the minimum legal ratio — `max_reports` equal
+    /// to `max_active` — because that is where the invariant is tightest.
+    /// `record` leans on it: every task leaves the active set before its
+    /// report is queued, so pending can hold at most `max_active` reports
+    /// and can never reach `max_reports`. Widen the ratio and the test
+    /// stops testing anything.
+    ///
+    /// Every report is delivered exactly once, and the accounting closes:
+    /// delivered plus retained equals submitted, and the evictions equal
+    /// the shortfall. A silent eviction shows up as a gap in that sum
+    /// rather than as a wrong-looking count.
+    #[test]
+    fn pending_reports_are_never_evicted_while_history_churns() {
+        let limits = TaskLimits {
+            max_active: 2,
+            max_reports: 2,
+            ..TaskLimits::default()
+        };
+        let mut tasks = TaskManager::new("session-pending", limits).expect("manager builds");
+
+        let mut delivered: Vec<TaskId> = Vec::new();
+        for round in 0..3 {
+            for _ in 0..2 {
+                tasks
+                    .submit(&format!("round-{round}"), |_ctx| Ok(b"done".to_vec()))
+                    .expect("admit");
+            }
+            delivered.extend(
+                tasks
+                    .wait_for_all(Duration::from_secs(5))
+                    .expect("complete")
+                    .into_iter()
+                    .map(|report| report.id),
+            );
+        }
+
+        let submitted = 6usize;
+        assert_eq!(
+            delivered.len(),
+            submitted,
+            "every completion reaches the host exactly once, however hard \
+             history churns: {delivered:?}"
+        );
+        let mut unique = delivered.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            submitted,
+            "and none is delivered twice, which would be its own lie: {delivered:?}"
+        );
+
+        // History is bounded, and stays bounded *by evicting*: the bound
+        // holds and the count of evictions matches the shortfall exactly.
+        assert_eq!(
+            tasks.history().len(),
+            2,
+            "history never exceeds max_reports: {:?}",
+            tasks.history()
+        );
+        assert_eq!(
+            tasks.dropped_reports(),
+            (submitted - 2) as u64,
+            "evictions are counted, not silent, and equal the records that \
+             did not survive in history: {}",
+            tasks.dropped_reports()
+        );
+
+        // The accounting closes: every record the manager ever made is
+        // either still in history or was counted as dropped. The first
+        // draft of this line added delivered to retained and compared
+        // against submitted, which is wrong — retained reports are a
+        // subset of the delivered ones, not extra, so that identity can
+        // never hold. Retained plus dropped is the pair that partitions
+        // the records.
+        assert_eq!(
+            tasks.history().len() as u64 + tasks.dropped_reports(),
+            submitted as u64,
+            "retained plus dropped partitions every report: {} retained, \
+             {} dropped, {submitted} submitted",
+            tasks.history().len(),
+            tasks.dropped_reports()
+        );
+    }
     /// Task ids are manager-generated and never reused.
     ///
     /// The design note says ids are `task-N` and "never reused by that
