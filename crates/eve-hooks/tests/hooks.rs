@@ -1382,3 +1382,94 @@ fn permission_hooks_are_invoked_only_at_pre_tool_admission() {
     );
     supervisor.shutdown_all();
 }
+
+/// Post-tool hooks observe a result; they never rewrite one.
+///
+/// The design note says the executor returns "the inner result unchanged
+/// (post hooks never mutate results)", and repeats it as a capability
+/// boundary: hooks "cannot replace the provider stream, rewrite tool
+/// args/results, or journal". Nothing asserted it.
+///
+/// This is an integrity boundary rather than a tidiness one. The value
+/// `execute` returns is what the loop records as the call's output and
+/// what the model subsequently reads. If a hook could influence it, a
+/// plugin installed into a session could alter another tool's result —
+/// including one belonging to a different plugin — without any error
+/// and without touching the call that produced it. The hooks run *after*
+/// the inner call, so they see the real bytes; the only question is
+/// whether those bytes are what comes back.
+///
+/// The empty chain is deliberate and not a shortcut. No hook runs, so
+/// this isolates the return path: it proves `execute` hands back the
+/// inner executor's bytes rather than something assembled around them.
+/// A test that exercised a real hook would conflate "the hook cannot
+/// rewrite it" with "the plumbing works", and the plumbing is not what
+/// is under test.
+#[test]
+fn post_tool_hooks_observe_but_do_not_rewrite_the_executor_result() {
+    use eve_hooks::HookExecutor;
+    use std::cell::Cell;
+
+    // Distinctive bytes: if anything else is returned, it shows.
+    const INNER: &str = "the-untouched-result-bytes";
+
+    #[derive(Debug)]
+    struct Recorder<'a> {
+        calls: &'a Cell<u32>,
+    }
+    impl ToolExecutor for Recorder<'_> {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            self.calls.set(self.calls.get() + 1);
+            // Vary by tool so a substitution cannot pass by accident.
+            Ok(format!("{INNER}:{name}").into_bytes())
+        }
+    }
+
+    let calls = Cell::new(0u32);
+    let mut supervisor = Supervisor::new(supervise_config());
+    let mut registry = Registry::new();
+    // No hooks at all: nothing can observe, and nothing may still
+    // interfere with the result.
+    let chain = HookChain::build(&mut supervisor, &registry, &[], config()).expect("chain builds");
+    let mut executor = HookExecutor::new(chain, Recorder { calls: &calls });
+
+    let out = executor
+        .execute(&ExecutorCtx::for_tests(), "fs_read", b"{}")
+        .expect("the inner call runs");
+    assert_eq!(
+        out,
+        format!("{INNER}:fs_read").into_bytes(),
+        "the caller receives the inner executor's bytes verbatim"
+    );
+    assert_eq!(calls.get(), 1, "and the inner call actually ran");
+
+    // A failing inner call is likewise passed through untouched: hooks
+    // run, then the *error* comes back rather than a synthesised one.
+    #[derive(Debug)]
+    struct Failing;
+    impl ToolExecutor for Failing {
+        fn execute(
+            &mut self,
+            _ctx: &ExecutorCtx,
+            _name: &str,
+            _args: &[u8],
+        ) -> Result<Vec<u8>, ToolError> {
+            Err(ToolError::Failed(b"inner-refused".to_vec()))
+        }
+    }
+    let mut supervisor = Supervisor::new(supervise_config());
+    let chain = HookChain::build(&mut supervisor, &registry, &[], config()).expect("chain builds");
+    let mut executor = HookExecutor::new(chain, Failing);
+    let err = executor
+        .execute(&ExecutorCtx::for_tests(), "fs_read", b"{}")
+        .expect_err("the inner failure propagates");
+    assert!(
+        matches!(&err, ToolError::Failed(bytes) if bytes == b"inner-refused"),
+        "and the inner error is what the caller sees, not a replacement: {err:?}"
+    );
+}

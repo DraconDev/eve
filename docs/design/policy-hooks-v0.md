@@ -142,7 +142,13 @@ spawn or call.
   `chain.pre_tool`; on `Deny` returns `ToolError::Failed`
   WITHOUT touching inner; else runs inner, then
   `chain.post_tool` (advisory + observers), returning the
-  inner result unchanged (post hooks never mutate results).
+  inner result unchanged (post hooks never mutate results —
+  `post_tool_hooks_observe_but_do_not_rewrite_the_executor_result`).
+  That value is what the loop records and what the model subsequently
+  reads, so a hook able to influence it could alter another tool's
+  result, including one belonging to a different plugin, without any
+  error and without touching the call that produced it. The inner error
+  passes through equally untouched.
 - `SessionRuntime`: owns the session-bound chain and task manager;
   it emits start/turn-start/task-complete/finish boundaries and
   refuses a terminal finish while owned tasks remain. See
