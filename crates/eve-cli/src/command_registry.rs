@@ -936,6 +936,65 @@ mod tests {
     }
 
     #[test]
+    /// "Close-name suggestions are distance-ranked, then lexical,
+    /// capped at three, and therefore deterministic" is three separate
+    /// rules, and only the first was tested — that a suggestion
+    /// *appears*. The ranking and the cap are what make the list usable:
+    /// a suggestion list that showed the alphabetically first three
+    /// candidates would be noise, and one that showed every candidate
+    /// would bury the good ones.
+    ///
+    /// The ranking is checked on a token whose candidates sit at
+    /// different distances, so a name-sorted list is distinguishable
+    /// from a distance-sorted one. The cap is checked by requiring
+    /// exactly three back for a token with more candidates within reach
+    /// than that.
+    #[test]
+    fn suggestions_are_distance_ranked_capped_at_three_and_deterministic() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+
+        // Distance first: "model" is one edit away and "models" two, so a
+        // list sorted by name alone would put "models" ahead of "model".
+        let suggestions = registry.suggestions("mode");
+        assert_eq!(
+            suggestions,
+            vec!["model", "models", "docs"],
+            "candidates are ordered by distance, not by name"
+        );
+
+        // Capped at three, even though more commands sit within reach.
+        assert_eq!(
+            suggestions.len(),
+            3,
+            "the list is capped regardless of how many candidates qualify"
+        );
+
+        // An exact token is distance zero and therefore leads, which is
+        // the same ordering that makes exact names beat close names
+        // everywhere else in resolution.
+        assert_eq!(
+            registry.suggestions("model").first(),
+            Some(&"model".to_string()),
+            "an exact match ranks first"
+        );
+
+        // Deterministic: the same token yields the same list every time,
+        // which is what lets a caller present it without sorting.
+        assert_eq!(
+            registry.suggestions("mode"),
+            registry.suggestions("mode"),
+            "the ranking is deterministic"
+        );
+
+        // A token with nothing in reach yields nothing rather than
+        // falling back to the whole registry.
+        assert!(
+            registry.suggestions("zzzzzzzz").is_empty(),
+            "a token far from every command suggests nothing"
+        );
+    }
+
+    #[test]
     fn unknown_command_suggests_close_names() {
         let registry = CommandRegistry::builtins().expect("builtins build");
         let error = registry.resolve_session("/modle").expect_err("unknown");

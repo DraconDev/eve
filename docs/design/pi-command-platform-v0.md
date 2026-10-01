@@ -63,7 +63,14 @@ local HTTP transport.
 - A known command used on the wrong surface produces a stable
   `unavailable on argv|session` error and names the other surface.
 - Close-name suggestions are distance-ranked, then lexical, capped at
-  three, and therefore deterministic.
+  three, and therefore deterministic. All three halves are measured
+  (`suggestions_are_distance_ranked_capped_at_three_and_deterministic`);
+  only the first had a fixture, and it checked merely that a suggestion
+  *appears*. The ranking is what makes the list usable — alphabetically
+  first candidates would be noise — and the cap is what stops a distant
+  token burying the good ones. An exact token is distance zero and
+  therefore leads, the same ordering that makes exact names beat close
+  names everywhere else in resolution.
 - The first whitespace-delimited token selects the command. The remaining
   tail is preserved for legacy leaf parsing, including argument values
   that happen to resemble another command.
