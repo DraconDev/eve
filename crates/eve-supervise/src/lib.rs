@@ -1306,6 +1306,88 @@ mod tests {
     /// saturating to `Duration::MAX` before the cap, and the
     /// `attempt >= 32` clamp that avoids shifting a `u32` past its
     /// width. Both still end at the cap.
+    /// `stderr_tail` is a snapshot of a ring a drain thread fills
+    /// asynchronously, so the doc tells callers to poll it for the
+    /// complete tail. Polling is only sound if two properties hold,
+    /// and neither was asserted:
+    ///
+    /// - the snapshot's **length never shrinks**, so a poller waiting
+    ///   for N bytes cannot be overtaken by the value moving away;
+    /// - the **truncation flag is sticky**, so a poller that catches an
+    ///   in-between snapshot does not miss the fact that bytes were
+    ///   dropped and then read `truncated: false` afterwards.
+    ///
+    /// Both follow from `push` only ever extending and draining from
+    /// the front, and both are what a caller writing a poll loop
+    /// depends on. Pure and deterministic - no child, no deadline.
+    #[test]
+    fn the_stderr_ring_only_grows_and_its_truncation_flag_is_sticky() {
+        const CAP: usize = 64;
+        let counting = |n: usize| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() };
+
+        // Growth is monotonic: every snapshot is at least as long as
+        // the one before it, however many chunks land.
+        let mut ring = StderrTail::default();
+        let mut lengths = vec![ring.bytes.len()];
+        for n in [1usize, 7, 20, 63, 64] {
+            ring.push(&counting(n), CAP);
+            lengths.push(ring.bytes.len());
+            assert!(
+                ring.bytes.len() <= CAP,
+                "the ring never exceeds its cap: {} > {CAP}",
+                ring.bytes.len()
+            );
+        }
+        assert!(
+            lengths.windows(2).all(|w| w[1] >= w[0]),
+            "lengths must never shrink: {lengths:?}"
+        );
+        assert_eq!(ring.bytes.len(), CAP, "it reached exactly the cap");
+
+        // Over the cap it holds steady rather than shrinking, and the
+        // flag latches on.
+        ring.push(&counting(10), CAP);
+        assert_eq!(ring.bytes.len(), CAP, "still exactly the cap");
+        assert!(ring.truncated, "crossing the cap sets the flag");
+        let capped_at = ring.bytes.clone();
+        // Later chunks that would fit entirely change nothing about the
+        // flag, and the length still does not move.
+        for _ in 0..5 {
+            ring.push(&counting(3), CAP);
+            assert_eq!(ring.bytes.len(), CAP, "length is pinned at the cap");
+            assert!(ring.truncated, "the flag is sticky, never cleared");
+        }
+        // A push that cannot overflow must not clear the flag either.
+        // Without this, recomputing `truncated` on every push would go
+        // unnoticed here, because each chunk above re-overflows the cap
+        // and would set the flag true again anyway.
+        ring.push(&[], CAP);
+        assert!(
+            ring.truncated,
+            "an empty push neither overflows nor clears the flag"
+        );
+
+        // The newest bytes are what is retained, so the content did
+        // move even though the length did not.
+        assert_ne!(ring.bytes, capped_at, "content still advances");
+        assert_eq!(
+            ring.bytes.last(),
+            counting(3).last(),
+            "and it is the newest bytes that survive"
+        );
+
+        // A ring that never crossed the cap reports no truncation.
+        let mut clean = StderrTail::default();
+        for n in [1usize, 5, 10] {
+            clean.push(&counting(n), CAP);
+        }
+        assert_eq!(clean.bytes.len(), 16, "3+5+8 bytes accumulated");
+        assert!(
+            !clean.truncated,
+            "a ring under its cap never claims truncation"
+        );
+    }
+
     #[test]
     fn the_backoff_cap_beats_the_base_even_at_attempt_zero() {
         // Inverted: the cap is below the base.

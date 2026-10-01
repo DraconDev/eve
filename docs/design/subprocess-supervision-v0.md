@@ -73,7 +73,14 @@ responsiveness (`crash_reports_status_and_host_survives`,
   version that read the tail the instant a correlated call returned
   flaked once under host load with an empty tail. A caller that needs
   the complete tail must poll for it; one that reads once may see a
-  prefix.
+  prefix. Polling is only sound because of two properties of the ring,
+  both asserted by
+  `the_stderr_ring_only_grows_and_its_truncation_flag_is_sticky`: a
+  snapshot's **length never shrinks**, so a poller waiting for N bytes
+  cannot be overtaken, and the **truncation flag is sticky**, so an
+  in-between snapshot never leaves a caller believing nothing was
+  dropped. Both are pure ring arithmetic, unit-tested with no child
+  and no deadline.
 - The frame channel holds at most 16 frames: a chatty child backs up on
   its own full pipe (natural backpressure), never on host memory.
   **What is test-asserted is the backpressure, not the number 16.**
