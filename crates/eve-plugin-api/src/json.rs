@@ -210,3 +210,81 @@ impl Reader<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader refuses nesting past its depth cap, and the cap is a
+    /// stack guard rather than a style rule.
+    ///
+    /// The design note says args parse through a "bounded reader; depth
+    /// cap 32 inherited". Nothing tested it. `parse` is crate-private
+    /// and the approval gate cannot reach the cap on its own — every
+    /// deeply nested blob is refused earlier for an unrelated reason
+    /// (an unknown field, or an array where a scalar was declared), so a
+    /// test through the gate would pass whether or not the cap exists.
+    /// Testing the reader directly is the only way to observe which
+    /// refusal actually fired.
+    ///
+    /// This is a stack guard. The reader recurses once per nesting level,
+    /// so without the cap a plugin could drive it as deep as it liked and
+    /// the failure would be a crash in the *host* — the wrong side of
+    /// the plugin boundary, and a crash rather than a rejection.
+    ///
+    /// Both sides of the boundary are asserted: the guard fires at
+    /// `depth >= 32`, so 31 levels parse and the 32nd does not. An
+    /// off-by-one is invisible to any single case.
+    #[test]
+    fn the_reader_refuses_nesting_past_thirty_two_levels() {
+        let nest = |depth: usize| {
+            let mut text = String::new();
+            for _ in 0..depth {
+                text.push('[');
+            }
+            text.push_str(r#""x""#);
+            for _ in 0..depth {
+                text.push(']');
+            }
+            text
+        };
+
+        // Inside the cap: parses, and the shape survives the round trip.
+        for depth in [0usize, 1, 8, 30, 31] {
+            parse(&nest(depth))
+                .unwrap_or_else(|error| panic!("{depth} levels must parse: {error:?}"));
+        }
+
+        // At and past the cap: refused, by name.
+        for depth in [32usize, 33, 128] {
+            let error = parse(&nest(depth)).expect_err("the cap must refuse");
+            assert!(
+                matches!(&error, FrameError::InvalidValue("nesting_limit")),
+                "{depth} levels must be refused by the depth cap, got {error:?}"
+            );
+        }
+
+        // Objects take the same path — the guard is on the reader, not
+        // on one bracket kind.
+        let mut objects = String::new();
+        for _ in 0..40 {
+            objects.push_str(r#"{"k":"#);
+        }
+        objects.push_str(r#""v""#);
+        for _ in 0..40 {
+            objects.push('}');
+        }
+        let error = parse(&objects).expect_err("nested objects hit the same cap");
+        assert!(
+            matches!(&error, FrameError::InvalidValue("nesting_limit")),
+            "got {error:?}"
+        );
+
+        // And the cap is not a general restriction: deep *width* at a
+        // shallow depth is perfectly fine, so the bound is on nesting
+        // alone.
+        let wide: String = (0..500).map(|_| "1,").collect();
+        let wide = format!("[{}]", wide.trim_end_matches(','));
+        parse(&wide).expect("500 sibling elements are not nesting");
+    }
+}

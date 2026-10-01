@@ -60,7 +60,8 @@ malformed call is rejected as malformed — never approved, never
 asked, never dispatched:
 
 - Args must parse as a top-level JSON object (dependency-free,
-  bounded reader; depth cap 32 inherited), and validation runs before
+  bounded reader; depth cap 32 inherited —
+  `the_reader_refuses_nesting_past_thirty_two_levels`), and validation runs before
   policy is consulted at all — a malformed call is never approved, never
   asked, and never reaches an approver
   (`schema_rejects_before_policy_is_consulted`).
