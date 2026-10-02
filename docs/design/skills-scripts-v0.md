@@ -50,7 +50,15 @@ required at run time on Unix.
   `stderr_excerpt_is_a_lossy_decode_of_a_capped_byte_read`.
 - Exit 0 succeeds. Any other exit fails with the code and stderr
   excerpt attached. Past the deadline (default 30 s, cap 600 s) the
-  child is killed and the call fails as a timeout. On Unix the script
+  child is killed and the call fails as a timeout. The deadline is
+  mandatory and bounded on both ends: a zero duration is refused
+  rather than read as "no deadline", and so is anything past 600 s,
+  both **before** the spawn — so an untrusted script is never run
+  unwatched, and both refusals name the `1..=600s` range
+  (`a_script_never_runs_without_a_bounded_deadline`, which pins both
+  documented numbers, requires the refusals to leave no trace on disk,
+  and runs a script under the documented maximum so the accepted side
+  is covered too). On Unix the script
   runs in its own process group and timeout cleanup kills that ordinary
   descendant group before reaping the direct child; a descendant that
   deliberately creates a new session can still escape, so this is not

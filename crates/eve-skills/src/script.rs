@@ -467,6 +467,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
+    /// The execution contract says the deadline is "default 30 s, cap
+    /// 600 s", and the non-goals restate it as "the deadline always
+    /// applies". Neither half was checked. The only timeout fixture
+    /// drives a 2 s deadline against `sleep 30`, which proves the kill
+    /// works and says nothing about the bounds; and `Duration::ZERO` —
+    /// the natural reading of "no deadline given" — is precisely the
+    /// case a refactor would let through, running an untrusted script
+    /// with no watchdog at all.
+    ///
+    /// The refusals are checked for their side effect, not just their
+    /// error: the script writes a marker file, and neither refused
+    /// call may leave one behind, because the guard has to run before
+    /// the spawn rather than after it. The documented maximum is
+    /// asserted on the accepted side too, since a `>=` in the guard
+    /// would refuse a deadline the doc allows and nothing else here
+    /// would notice.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_never_runs_without_a_bounded_deadline() {
+        // The doc's numbers, pinned: moving the default or the cap
+        // would change the contract these fixtures describe.
+        assert_eq!(
+            DEFAULT_SCRIPT_TIMEOUT_SECS, 30,
+            "docs/design/skills-scripts-v0.md: `default 30 s`"
+        );
+        assert_eq!(
+            MAX_SCRIPT_TIMEOUT_SECS, 600,
+            "docs/design/skills-scripts-v0.md: `cap 600 s`"
+        );
+
+        let dir = skill_dir("run-deadline", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        let marker = dir.parent().unwrap().join("ran.txt");
+        executable(
+            &dir,
+            "echo.sh",
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\nprintf ran > '{}'\n",
+                marker.display()
+            ),
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+
+        // No deadline at all.
+        let error = run_skill_tool(&skill, "echo", "{}", Duration::ZERO)
+            .expect_err("a zero deadline is refused, never taken as 'no deadline'");
+        assert!(
+            matches!(&error, SkillError::InvalidTool { reason, .. }
+                if reason.contains(&format!("1..={MAX_SCRIPT_TIMEOUT_SECS}"))),
+            "the refusal names the range it enforces: {error}"
+        );
+        // One second over the cap.
+        let error = run_skill_tool(
+            &skill,
+            "echo",
+            "{}",
+            Duration::from_secs(MAX_SCRIPT_TIMEOUT_SECS + 1),
+        )
+        .expect_err("a deadline past the cap is refused");
+        assert!(
+            matches!(&error, SkillError::InvalidTool { reason, .. }
+                if reason.contains(&format!("1..={MAX_SCRIPT_TIMEOUT_SECS}"))),
+            "the over-cap refusal names the same range: {error}"
+        );
+        assert!(
+            !marker.exists(),
+            "a refused deadline never spawns the script, so it leaves nothing behind"
+        );
+
+        // The accepted side: the documented maximum is a legal
+        // deadline, and the script runs under it.
+        let result = run_skill_tool(
+            &skill,
+            "echo",
+            "{}",
+            Duration::from_secs(MAX_SCRIPT_TIMEOUT_SECS),
+        )
+        .expect("the documented maximum deadline is legal");
+        assert_eq!(result.exit_code, 0);
+        assert!(
+            marker.exists(),
+            "the script really ran under the cap, so the refusals above were not vacuous"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn script_oversize_output_is_refused() {
