@@ -1393,3 +1393,74 @@ fn the_status_line_is_dense_and_puts_hints_last() {
         "and no leading space from a separator that had nothing before it"
     );
 }
+
+/// The library half of the palette rule, and the keyboard priority that
+/// sits beside it.
+///
+/// "Typing `/` in an ordinary composer opens the palette. A pending tool
+/// approval owns the keyboard first, so `/` and other keys cannot leak
+/// into palette filtering while an operator must answer `y` or `n`." The
+/// rule is implemented twice — here and in the terminal session — and
+/// until this turn only the terminal copy had a fixture, so this half of
+/// the document had no evidence at all behind it.
+///
+/// The priority half is the one worth pinning, and it is not implied by
+/// the trigger: with a permission pending, a keystroke must go to *neither*
+/// the palette nor the composer. Both would be wrong — the palette would
+/// filter the command the operator is being asked to approve, and the
+/// composer would build a line nobody is going to submit.
+#[test]
+fn a_slash_opens_the_palette_only_when_no_approval_owns_the_keyboard() {
+    use eve_web::view::{InputKey, SessionView};
+
+    let mut view = SessionView::new();
+    assert!(!view.palette_is_open(), "the palette starts closed");
+
+    // An empty composer: the slash opens the palette and is not text.
+    view.handle_key(InputKey::Char('/'));
+    assert!(
+        view.palette_is_open(),
+        "an empty composer opens the palette on a slash"
+    );
+    assert_eq!(view.input(), "", "and the slash is not also composer text");
+
+    // A pending approval owns the keyboard first.
+    view.close_palette();
+    view.show_permission("tool/shell", "run ls");
+    assert!(
+        view.permission().is_some(),
+        "an approval is pending, so the operator must answer y or n"
+    );
+    view.handle_key(InputKey::Char('/'));
+    assert!(
+        !view.palette_is_open(),
+        "a slash cannot open the palette while an approval is pending: it \\
+         would filter the command being approved"
+    );
+    assert_eq!(
+        view.input(),
+        "",
+        "and it does not reach the composer either: nobody can submit a line \\
+         until the approval is answered"
+    );
+
+    // Every other key is equally inert while the approval is pending.
+    for key in [InputKey::Char('a'), InputKey::Enter, InputKey::Up] {
+        view.handle_key(key);
+        assert!(
+            !view.palette_is_open() && view.input().is_empty(),
+            "no key reaches the palette or the composer while an approval \\
+             is pending"
+        );
+    }
+
+    // Once the approval is cleared the trigger applies again, so the
+    // palette is a consequence of an empty composer and nothing else.
+    view.clear_permission();
+    view.handle_key(InputKey::Char('/'));
+    assert!(
+        view.palette_is_open(),
+        "clearing the approval hands the keyboard back, and the trigger \\
+         applies again"
+    );
+}

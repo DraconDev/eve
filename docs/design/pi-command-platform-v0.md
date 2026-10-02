@@ -188,7 +188,17 @@ changed or deleted.
 
 A pending tool approval owns the keyboard first, so `/` and other keys
 cannot leak into palette filtering while an operator must answer `y` or
-`n`.
+`n`. **The two copies of the rule disagreed on this half, and the library
+one did not implement it at all.** `eve_web`'s `SessionView::handle_key`
+checked the palette and the composer and nothing else, so a slash typed
+while an approval was pending opened the palette and started filtering the
+command being approved. The shipped terminal never showed it — the session
+layer consumes the key first — so this was a trap in public API rather
+than a live defect; the library now swallows keys while an approval is
+pending, which is the view's share of the rule (what `y` and `n` mean
+stays the session's business)
+(`a_slash_opens_the_palette_only_when_no_approval_owns_the_keyboard`,
+which also pins the trigger itself on this side).
 
 Palette state is deliberately small and deterministic:
 

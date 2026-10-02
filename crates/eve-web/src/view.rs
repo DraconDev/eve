@@ -369,6 +369,15 @@ impl SessionView {
         self.cursor = (self.cursor + 1).min(self.input.chars().count());
     }
     pub fn handle_key(&mut self, key: InputKey) -> bool {
+        // A pending approval owns the keyboard first, the same rule the
+        // terminal session applies before it reaches this view. Without
+        // it a slash typed while an operator must answer `y` or `n` opens
+        // the palette and starts filtering the command being approved.
+        // The meaning of `y`/`n` is the session's business; swallowing
+        // the key is this view's.
+        if self.permission.is_some() {
+            return false;
+        }
         if self.palette.is_open() {
             let _ = self.palette.handle_key(key);
             return false;
