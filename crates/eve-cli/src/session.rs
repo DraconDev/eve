@@ -8586,6 +8586,73 @@ mod tests {
         );
     }
 
+    /// An *infinite* emitter is truncated at the cap, and the wall clock
+    /// is not what stops it.
+    ///
+    /// `shell_output_truncates_at_cap` runs `seq 1 100` under a 64-byte
+    /// cap: about 300 bytes, so the reader loop always leaves because the
+    /// pipe reached EOF, never because it crossed the cap. The doc's
+    /// stronger claim — "an infinite emitter cannot OOM the active
+    /// projection (readers stop past the cap and drop the pipe)" — was
+    /// therefore untested, and it is the one that matters: the reader
+    /// loop is `while kept.len() <= cap`, so a `yes` that never ends is
+    /// what actually exercises the exit. If that condition were wrong,
+    /// this fixture would not fail on the missing marker, it would take
+    /// the full ten-second wall timeout and report `[timed out ...]`
+    /// instead — a timeout verdict silently standing in for a working
+    /// bound.
+    ///
+    /// The payload is checked exactly, not with `contains`, because the
+    /// reader reads in 8192-byte chunks and may hold more than the cap
+    /// before the loop condition is re-read: the *rendered* projection is
+    /// what has to be exactly 64 bytes plus the marker.
+    #[test]
+    fn an_infinite_emitter_is_truncated_at_the_cap_and_never_times_out() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.shell_limits.borrow_mut().cap = 64;
+        type_line(&mut session, "!yes");
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        let text = assistant
+            .iter()
+            .find(|text| text.contains("$ yes"))
+            .copied()
+            .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"));
+
+        assert!(
+            !text.contains("timed out"),
+            "the cap stopped the reader, not the wall clock: {text:?}"
+        );
+        let head = "$ yes\n";
+        assert!(
+            text.starts_with(head),
+            "the command is echoed first: {text:?}"
+        );
+        let payload = &text[head.len()..];
+        let marker = "[\u{2026}truncated at 64 bytes]";
+        let cut = payload
+            .find(marker)
+            .unwrap_or_else(|| panic!("the truncation marker is present: {payload:?}"));
+        assert_eq!(
+            &payload[..64],
+            "y\n".repeat(32),
+            "exactly 64 bytes of output precede the marker, whatever the \
+             reader happened to buffer"
+        );
+        assert_eq!(
+            &payload[64..cut],
+            "\n",
+            "and only the separator newline sits between payload and marker"
+        );
+    }
+
     /// The admission bound really is "both capped streams plus slack",
     /// and a real shell call fits inside it.
     ///
