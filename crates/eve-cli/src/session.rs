@@ -10183,6 +10183,86 @@ mod tests {
     /// doc's arithmetic is "both capped streams plus slack", and a literal
     /// copy of the slack is a second number that can drift from the first
     /// without anything noticing.
+    /// An edit that drifts between preview and grant is refused, with the
+    /// cause — and nothing is written.
+    ///
+    /// The doc says "a TOCTOU drift between preview and dispatch fails the
+    /// call with the cause in the settle frame", and no fixture produced a
+    /// drift. `edit_bad_anchors_refuse_before_journal` covers a bad anchor
+    /// *before* anything is proposed; `edit_ask_prompts_with_diff` covers
+    /// the clean grant. Nothing changed the file in between, so the re-read
+    /// on the granted path was never the thing under test.
+    ///
+    /// The hazard is not hypothetical. `apply_edit` applies with
+    /// `replacen(&edit.old, &edit.new, 1)`, which edits the **first**
+    /// match — so a file that drifted into carrying the anchor twice would
+    /// be silently edited at the wrong occurrence, and the diff the
+    /// operator approved would no longer describe the file. The
+    /// exactly-once check is what prevents that, so the fixture drifts
+    /// into ambiguity on purpose and requires both halves: the call fails
+    /// with the cause visible, and the drifted content is untouched.
+    ///
+    /// One related mutation is deliberately *not* chased here: changing
+    /// `replacen(.., 1)` to `replace(..)` cannot be observed through this
+    /// path, because the ambiguity refusal happens first. It is unreachable
+    /// rather than unasserted, which is a different thing and worth not
+    /// dressing up.
+    #[test]
+    fn an_edit_drifted_between_preview_and_grant_is_refused_with_its_cause() {
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("drift.txt");
+        std::fs::write(&file, "keep\nanchor\nkeep\n").expect("fixture writes");
+
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: anchor :: replaced", file.display()),
+        );
+        let prompt = session
+            .view
+            .permission()
+            .expect("the edit is waiting on approval");
+        assert_eq!(prompt.tool, "tool/edit");
+        assert!(
+            prompt.detail.contains("-anchor") && prompt.detail.contains("+replaced"),
+            "so the preview really rendered the diff the operator saw: {:?}",
+            prompt.detail
+        );
+
+        // Drift: the file changes under the pending approval so the anchor
+        // is now ambiguous. `plause` is what the operator was shown.
+        let drifted = "keep\nanchor\nanchor\nkeep\n";
+        std::fs::write(&file, drifted).expect("drift writes");
+
+        type_line(&mut session, "y");
+
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            drifted,
+            "the drifted file is untouched: a silent first-match edit would \
+             have replaced the wrong occurrence"
+        );
+        let systems: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::System)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            systems
+                .iter()
+                .any(|text| text.contains("tool/edit") && text.contains("failed")),
+            "the failure is visible with the tool that failed: {systems:?}"
+        );
+        assert!(
+            !session.view.permission().is_some(),
+            "and the prompt is gone, not re-armed"
+        );
+    }
+
     #[test]
     fn a_wide_multibyte_edit_is_admitted_capped_and_annotated() {
         let dir = scratch();

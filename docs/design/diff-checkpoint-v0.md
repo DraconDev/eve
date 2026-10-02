@@ -16,6 +16,24 @@ dispatches as a real `tool/edit` call through the same gate as
 `tool/shell`: the grant journals the full diff (capped at
 8 KiB) as the call output; a TOCTOU drift between preview and
 dispatch fails the call with the cause in the settle frame.
+
+The drift half needed its own fixture, and the hazard is not
+hypothetical: the granted call applies with `replacen(old, new, 1)`,
+which edits the **first** match, so a file that drifted into carrying
+the anchor twice would be silently edited at the wrong occurrence and
+the diff the operator approved would no longer describe the file. The
+re-read's exactly-once check is what prevents it
+(`an_edit_drifted_between_preview_and_grant_is_refused_with_its_cause`
+— the preview really rendered the diff that was shown, the file then
+drifts into ambiguity, the grant fails with the tool named, the prompt
+is not re-armed, and the drifted content is byte-identical afterwards).
+The existing fixtures bracket this without covering it:
+`edit_bad_anchors_refuse_before_journal` covers a bad anchor *before*
+anything is proposed, and `edit_ask_prompts_with_diff` covers the clean
+grant. What the new fixture proves about the *cause* is that it is
+visible and names the tool; the settle frame itself is journaled by the
+executor path, which the refusal message defers to rather than repeating
+in the view.
 Denied edits journal the approval record like any denial.
 
 **The 8 KiB cap is a byte cap, so the cut is taken on a character
