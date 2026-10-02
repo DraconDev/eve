@@ -46,6 +46,23 @@ fn run(dir: &std::path::Path, creds: &std::path::Path, args: &[&str]) -> std::pr
         .expect("eve runs")
 }
 
+/// The same child, same isolated credentials, some other subcommand.
+/// `run` hardcodes `exec`, and the claim below is about what the exec
+/// session is worth to the *rest* of the CLI.
+fn run_other(
+    dir: &std::path::Path,
+    creds: &std::path::Path,
+    args: &[&str],
+) -> std::process::Output {
+    let exe = env!("CARGO_BIN_EXE_eve");
+    Command::new(exe)
+        .args(args)
+        .current_dir(dir)
+        .env("EVE_CREDENTIALS_FILE", creds)
+        .output()
+        .expect("eve runs")
+}
+
 #[test]
 fn exec_roots_are_unique_per_test() {
     // Pins the fixture invariant the kernel lock depends on: two roots
@@ -166,6 +183,99 @@ fn a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess() {
             "--sandbox {level} is a legal level and the turn runs"
         );
     }
+}
+
+/// An exec turn journals like its interactive twin, so `eve usage` and
+/// `/resume` can see it.
+///
+/// The doc claimed this with nothing behind it. It is the load-bearing
+/// claim of the exec surface: a headless turn that answered on stdout
+/// and then threw its journal away would still exit 0 and still print
+/// the right words, while every downstream surface — usage accounting,
+/// `/resume`, the durable record — saw an empty session.
+///
+/// The byte-for-byte comparison of an exec journal against a typed one
+/// lives next door in the session tests
+/// (`an_exec_turn_journals_exactly_like_an_interactive_one`); this one
+/// drives the real binary, because the CLI half of the claim is about
+/// which directory each subcommand reads. Three distinct regressions
+/// hide behind "exit 0", so each gets its own assertion: the journal
+/// must live where `eve usage` reads it; the session must be listed,
+/// because the session list is what `/resume` names; and the turn's
+/// facts must be in the ledger, because a turn that journaled a bare
+/// string would satisfy both of the above. The control matters as much
+/// as the positives: usage refuses a root with no journal at all, so
+/// the exit 0 below is evidence of the journal rather than of usage
+/// being permissive — and if usage ever became permissive, this control
+/// is what fails.
+#[test]
+fn an_exec_turn_is_visible_to_usage_and_resume() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+    let out = run(&dir, &creds, &[root.to_str().unwrap(), "--", "hello"]);
+    assert!(out.status.success(), "the exec turn ran");
+
+    // `eve usage` takes the session root, which is what exec wrote, and
+    // the echo fallback bills nothing — so the zeros are expected, and
+    // what is pinned is that usage can open the root at all.
+    let usage = run_other(&dir, &creds, &["usage", root.to_str().unwrap()]);
+    assert!(
+        usage.status.success(),
+        "usage opens the exec session root: {}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&usage.stdout).contains("billed turns: 0"),
+        "the echo fallback bills nothing, so usage reports zeros: {:?}",
+        String::from_utf8_lossy(&usage.stdout)
+    );
+
+    // The control: a root with no journal is refused, not reported as
+    // an empty session.
+    let usage = run_other(&dir, &creds, &["usage", dir.to_str().unwrap()]);
+    assert!(
+        !usage.status.success(),
+        "usage is not permissive about a root with no journal"
+    );
+
+    // One session, and it is the exec one — this is the set `/resume`
+    // draws from.
+    let segments = root.join("segments");
+    let listed = run_other(&dir, &creds, &["list", segments.to_str().unwrap()]);
+    let listed = String::from_utf8(listed.stdout).expect("list output is text");
+    assert_eq!(
+        listed.trim(),
+        "chat",
+        "the exec session is listable: {listed:?}"
+    );
+
+    // The turn itself is in the ledger as a first-class turn: a user
+    // fact, the answer as a provider message, and the turn marker. The
+    // echo fallback bills nothing and dispatches no tool plan, so three
+    // facts and no call pair is the expected shape — a bare string
+    // answer would show up as a different count.
+    let replay = run_other(
+        &dir,
+        &creds,
+        &["replay", segments.to_str().unwrap(), "chat"],
+    );
+    let facts = String::from_utf8(replay.stdout).expect("replay output is text");
+    assert!(
+        facts.contains("high-water=3 events=3"),
+        "one exec turn journals three facts: {facts}"
+    );
+    assert_eq!(
+        facts
+            .lines()
+            .filter(|line| line.contains(" message "))
+            .count(),
+        1,
+        "the answer is one provider message: {facts}"
+    );
+    assert!(
+        !facts.contains("call-admitted") && !facts.contains("call-settled"),
+        "and the echo fallback dispatched no tool plan: {facts}"
+    );
 }
 
 #[test]

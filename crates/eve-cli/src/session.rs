@@ -6205,6 +6205,73 @@ mod tests {
         );
     }
 
+    /// The journal facts one session root holds, in replay order: the fact
+    /// kind plus its decoded payload. Payloads are included because two
+    /// journals can agree on every kind and still differ in what they say.
+    fn journal_facts(dir: &Path) -> Vec<(String, String)> {
+        use eve_frontend::headless::HeadlessRunner;
+        let segments = dir.join("segments");
+        let session = eve_core::SessionId::new("chat").expect("static session id");
+        let runner = HeadlessRunner::open(segments.as_path(), session, "eve-cli")
+            .expect("headless reader opens the journal");
+        let replay = runner.replay(None).expect("journal replays");
+        replay
+            .events
+            .iter()
+            .map(|event| {
+                let payload = String::from_utf8_lossy(&event.payload).to_string();
+                (event.kind.to_string(), payload)
+            })
+            .collect()
+    }
+
+    /// An exec turn journals exactly like its interactive twin, which is
+    /// what lets `/resume` and `eve usage` see exec turns at all.
+    ///
+    /// The doc claimed this with nothing behind it, and it is the
+    /// load-bearing claim of the headless surface: a turn that answered on
+    /// stdout and journaled something else — or nothing — would still exit 0
+    /// and still print the right words, while `/resume` would come up empty.
+    ///
+    /// Rather than assert the shape of the exec journal alone (which would
+    /// just pin whatever it happens to be today), this compares the two
+    /// journals against each other: the same prompt typed at the prompt and
+    /// the same prompt sent through `exec_turn`, byte for byte. Any drift
+    /// between the two paths — a skipped turn marker, a different fact
+    /// kind, an answer recorded as something other than a provider message
+    /// — shows up as a difference instead of as a plausible-looking list.
+    #[test]
+    fn an_exec_turn_journals_exactly_like_an_interactive_one() {
+        let exec_dir = scratch();
+        let mut exec = session(&exec_dir, None);
+        let answer = exec.exec_turn("hello").expect("the headless turn answers");
+        drop(exec);
+
+        let typed_dir = scratch();
+        let mut typed = session(&typed_dir, None);
+        type_line(&mut typed, "hello");
+        drop(typed);
+
+        assert_eq!(
+            journal_facts(&exec_dir),
+            journal_facts(&typed_dir),
+            "an exec turn and a typed turn leave the same journal behind"
+        );
+        // The control for the control: an empty session is not what both
+        // sides produced, so the comparison above is not two empty lists
+        // agreeing.
+        let facts = journal_facts(&exec_dir);
+        assert!(
+            facts.len() >= 3,
+            "one turn is a user fact, an answer message and a turn marker: {facts:?}"
+        );
+        assert!(
+            facts.iter().any(|(kind, _)| kind == "message"),
+            "the answer is a provider message, not a bare string: {facts:?}"
+        );
+        assert!(!answer.is_empty(), "and the turn really ran: {answer:?}");
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,

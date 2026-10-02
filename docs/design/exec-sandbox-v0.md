@@ -39,10 +39,19 @@ prints on stdout, and the exit code says what happened.
   privileges.
 
 A single bare token is always the prompt; naming a root needs a
-prompt too. The turn journals exactly like its interactive twin,
-so `eve usage` and `/resume` see exec turns. Without a logged-in
-provider the echo fallback answers (exit 0) — CI over real models
-needs `eve login` first.
+prompt too. The turn journals exactly like its interactive twin — the
+same three facts (user, provider message, `eve/loop-turn-v0` turn
+marker), byte for byte, not merely something that reads plausibly
+(`an_exec_turn_journals_exactly_like_an_interactive_one`, which compares
+the two journals against each other rather than pinning today's shape).
+So `eve usage` and `/resume` see exec turns: usage opens the exec
+session root unchanged, and the session is listed and replayable from
+the same ledger (`an_exec_turn_is_visible_to_usage_and_resume`). The
+echo fallback bills nothing, so usage reports zeros for an exec-only
+session — what is pinned is that it can read the root at all, since a
+root with no journal is refused outright. Without a logged-in provider
+the echo fallback answers (exit 0) — CI over real models needs
+`eve login` first.
 
 ## Sandbox ladder
 
