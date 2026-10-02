@@ -118,7 +118,7 @@ the code remains the final syntax authority.
 
 | ID / command | Category | Surface | Aliases | Argument hint | Trust | May mutate/destroy |
 |---|---|---|---|---|---|---|
-| `chat` | session | both | — | `[session-root]` | builtin | no |
+| `chat` | session | argv | — | `[session-root]` | builtin | no |
 | `exec` | session | both | — | `[session-root]` | builtin | no |
 | `usage` | session | argv | — | `[session-root]` | builtin | no |
 | `replay` | session | argv | — | `<segments-dir> <session-id>` | builtin | no |
@@ -133,6 +133,26 @@ the code remains the final syntax authority.
 | `models` | provider | argv | — | `<provider> [--refresh]` | builtin | no |
 | `model` | provider | session | — | `[id]` | builtin | no |
 | `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
+
+**The surface column was wrong for `chat`, and the table still omits
+built-ins.** It listed `chat` as resolving on both surfaces; the registry
+marks it argv-only — "retired TUI compatibility command" — so a chat typed
+inside a session has nothing to run. More importantly the *direction* that
+costs an operator a command was silent: both resolvers filter on the
+surface, so marking `/resume` or `/exec` session-only would remove them
+from the shell with no existing test turning red, while the reverse
+(everything marked session-only) would fail loudly in the in-session
+fixtures. All three buckets are now pinned from the registry —
+`exec`, `fanout`, `help` and `resume` on both; seventeen argv-only; the
+rest session-only
+(`the_surface_column_splits_the_way_the_registry_says`; the buckets are
+read from the registry rather than the rendered listing, because the
+listing groups and wraps text and a rendering change should not break a
+claim about which commands exist where). Six built-ins the registry
+carries still have no row here: `eval`, `goals`, `queue`, `web` and
+`worker`, plus `chat` itself being a shell-only remnant — recorded rather
+than papered over, because enumerating them is a table edit this
+fixture does not need.
 
 The trust column is equally load-bearing and was pinned the same way:
 the listing fixture checked only that every entry carries a `trust=`

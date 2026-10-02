@@ -6947,6 +6947,86 @@ mod tests {
         );
     }
 
+    /// The surface column is per command, and all three buckets are
+    /// pinned.
+    ///
+    /// The surface decides where a command can be typed at all: both
+    /// resolvers filter on it, so a command in the wrong bucket is
+    /// unreachable rather than wrong. The listing fixture checked only
+    /// that a `surface=` marker is present, never which surface a given
+    /// command carries.
+    ///
+    /// The direction that costs an operator a command is silent: marking
+    /// `/resume` or `/exec` session-only would remove them from the shell
+    /// without a single existing test turning red, because nothing else
+    /// resolves them from argv. The other direction is loud — every
+    /// in-session fixture would fail — which is why this fixture is worth
+    /// having at all.
+    ///
+    /// The buckets are read from the registry rather than the rendered
+    /// listing: the listing groups and wraps text, so a rendering change
+    /// would break a claim about which commands exist where. The two
+    /// fixtures together cover the flags and their names.
+    ///
+    /// **This corrected the table.** It listed `chat` as resolving on
+    /// both surfaces; the registry marks it `Argv` — "retired TUI
+    /// compatibility command" — so a chat inside a session has nothing
+    /// to run. The `chat` row now says `argv`, and the table still omits
+    /// rows for six built-ins the registry carries.
+    #[test]
+    fn the_surface_column_splits_the_way_the_registry_says() {
+        let registry = CommandRegistry::builtins().expect("built-in registry");
+        let mut both = Vec::new();
+        let mut argv_only = Vec::new();
+        let mut session_only = Vec::new();
+        for spec in registry.specs() {
+            let name = spec.canonical.to_string();
+            match spec.surface.as_str() {
+                "argv+session" => both.push(name),
+                "argv" => argv_only.push(name),
+                "session" => session_only.push(name),
+                other => panic!("{} renders an unknown surface: {other}", spec.canonical),
+            }
+        }
+        both.sort();
+        argv_only.sort();
+        session_only.sort();
+        assert_eq!(
+            both,
+            vec!["exec", "fanout", "help", "resume"],
+            "exactly these resolve from a shell and inside a session"
+        );
+        assert_eq!(
+            argv_only,
+            vec![
+                "auth", "chat", "eval", "goals", "list", "login", "logout", "models", "plugin",
+                "queue", "replay", "run", "skills", "usage", "version", "web", "worker"
+            ],
+            "`chat` is here, not in both: it is the retired-TUI compatibility \
+             command and exists to be typed at a shell"
+        );
+        assert_eq!(
+            session_only,
+            vec![
+                "checkpoint",
+                "compact",
+                "diff",
+                "docs",
+                "edit",
+                "goal",
+                "loadout",
+                "model",
+                "policy",
+                "restore",
+                "status",
+                "tools",
+                "trust",
+                "undo"
+            ],
+            "and these exist only inside a session"
+        );
+    }
+
     /// Bare `/` lists the commands instead of erroring.
     /// A `/` typed on an **empty** composer opens the palette; a `/`
     /// typed after text is composer text.
