@@ -5506,6 +5506,9 @@ fn render_shell_output(
     cap: usize,
 ) -> String {
     let mut excerpt: String = command.chars().take(SHELL_COMMAND_EXCERPT).collect();
+    // Byte lengths compare correctly here even though the take is by
+    // character: when nothing was cut the excerpt equals the command in
+    // both units, and when it was cut the byte length is shorter too.
     if command.len() > excerpt.len() {
         excerpt.push_str("[…command truncated]");
     }
@@ -8749,6 +8752,166 @@ mod tests {
             "the timed-out child is still in the process table (state {state:?}): \
              a zombie here means the kill path never reaped it"
         );
+    }
+
+    /// The echoed `$ command` line is excerpted at
+    /// `SHELL_COMMAND_EXCERPT` characters, the notice appears only on a
+    /// real cut, and the excerpt's worst-case byte cost is exactly the
+    /// slack it exists to protect.
+    ///
+    /// The doc states the bound as "512 chars" and then relies on it: the
+    /// excerpt is what keeps the echoed line inside the admission
+    /// bound's `PERMISSION_DETAIL_MAX` slack. Nothing pinned any of that —
+    /// the constant had no reference outside its own definition and use.
+    ///
+    /// The arithmetic is tighter than it looks and is asserted here: a
+    /// four-byte character is the worst case, so the excerpt's byte cost
+    /// is `SHELL_COMMAND_EXCERPT * 4`, and that equals
+    /// `PERMISSION_DETAIL_MAX` to the byte. Raising the excerpt by a
+    /// single character would put the echoed line past the slack the
+    /// permission detail is budgeted for, and nothing else would say so.
+    ///
+    /// The multi-byte cases are here because the budget is a *character*
+    /// budget, and it is tempting to assume the marker comparison beside
+    /// it is one too. It is not, and that is fine: `command.len() >
+    /// excerpt.len()` compares bytes, and bytes agree with "was anything
+    /// cut" in both directions — equal when the take kept everything,
+    /// shorter when it did not. Rewriting that line to count characters
+    /// passes this fixture unchanged, which is the point of writing the
+    /// case down rather than assuming it.
+    #[test]
+    fn the_echoed_command_excerpt_is_bounded_in_characters_and_marks_only_a_real_cut() {
+        use super::{PERMISSION_DETAIL_MAX, SHELL_COMMAND_EXCERPT};
+        // The number the doc states.
+        assert_eq!(
+            SHELL_COMMAND_EXCERPT, 512,
+            "docs/design/mentions-escapes-v0.md: the echoed `$ command` line \
+             is excerpted at 512 chars"
+        );
+        // The worst case is a four-byte character, and it exactly fills
+        // the slack the permission detail is budgeted for.
+        assert_eq!(
+            SHELL_COMMAND_EXCERPT * 4,
+            PERMISSION_DETAIL_MAX,
+            "the excerpt's worst-case byte cost must stay inside the slack"
+        );
+        let marker = "[\u{2026}command truncated]";
+
+        let echoed = |command: String| -> String {
+            let dir = scratch();
+            let mut session = session(&dir, None);
+            // A command that cannot fail, so the only thing under test is
+            // how the host echoes it back.
+            type_line(&mut session, &format!("!echo ran {command}"));
+            type_line(&mut session, "y");
+            let assistant: Vec<&str> = session
+                .view
+                .lines()
+                .iter()
+                .filter(|line| line.role == Role::Assistant)
+                .map(|line| line.text.as_str())
+                .collect();
+            assistant
+                .iter()
+                .find(|text| text.starts_with("$ echo ran "))
+                .copied()
+                .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"))
+                .to_string()
+        };
+
+        // The fixture prefix is part of the command, so the payload is
+        // sized to make the whole command land on the boundary.
+        const PREFIX: &str = "echo ran ";
+        let payload = |chars: usize| -> String { "a".repeat(chars) };
+        let sized = |extra: usize| -> String {
+            let _ = PREFIX;
+            payload(SHELL_COMMAND_EXCERPT + extra - PREFIX.chars().count())
+        };
+
+        // --- the accepted side, in both character widths ------------
+        let at_cap = sized(0);
+        assert_eq!(
+            PREFIX.chars().count() + at_cap.chars().count(),
+            SHELL_COMMAND_EXCERPT,
+            "the fixture premise: the whole command, prefix included, is \
+             exactly at the cap"
+        );
+        let text = echoed(at_cap.clone());
+        assert!(
+            !text.contains(marker),
+            "a command of exactly SHELL_COMMAND_EXCERPT chars is echoed whole, \
+             so nothing is announced as cut: {text:?}"
+        );
+        assert!(
+            text.contains(&at_cap),
+            "and the whole command is really there"
+        );
+
+        // One character, two bytes: the take is by character, so nothing
+        // was cut and nothing is announced, whatever the byte length.
+        let accented = "\u{e9}".to_string();
+        assert_eq!(accented.chars().count(), 1);
+        assert_eq!(accented.len(), 2, "and two bytes on disk");
+        let text = echoed(accented.clone());
+        assert!(
+            !text.contains(marker),
+            "an uncut command is never announced as cut: {text:?}"
+        );
+        assert!(
+            text.contains(&accented),
+            "and the whole character is echoed: {text:?}"
+        );
+
+        // Four-byte characters filling the char budget: the echoed line
+        // is measured in bytes and has to stay inside the slack. The
+        // ASCII prefix keeps it a little under 2048, which is the point
+        // of the bound asserted above — 512 four-byte characters would
+        // be exactly the slack and no more.
+        let wide = "\u{1f600}".repeat(SHELL_COMMAND_EXCERPT - PREFIX.chars().count());
+        assert_eq!(
+            wide.chars().count() + PREFIX.chars().count(),
+            SHELL_COMMAND_EXCERPT
+        );
+        let command_bytes = PREFIX.len() + wide.len();
+        assert!(
+            command_bytes <= PERMISSION_DETAIL_MAX,
+            "a four-byte-character command at the char cap echoes \
+             {command_bytes} bytes, inside the {PERMISSION_DETAIL_MAX}-byte slack"
+        );
+        let text = echoed(wide);
+        assert!(
+            !text.contains(marker),
+            "the worst-case command fits the budget exactly: {text:?}"
+        );
+
+        // --- the refused side: a real cut is announced ---------------
+        let over = sized(1);
+        assert_eq!(
+            PREFIX.chars().count() + over.chars().count(),
+            SHELL_COMMAND_EXCERPT + 1
+        );
+        let over_head = sized(0);
+        let text = echoed(over.clone());
+        assert!(
+            text.contains(marker),
+            "one character past the cap is announced: {text:?}"
+        );
+        // Scoped to the echoed line: the shell also *printed* the command,
+        // so the full text appears further down whatever the host did.
+        let echo_line = text
+            .lines()
+            .next()
+            .unwrap_or_else(|| panic!("the echo is the first line: {text:?}"));
+        assert!(
+            echo_line.contains(over_head.as_str()),
+            "and the kept part is the head: the same command one character \
+             shorter, with the notice after it: {echo_line:?}"
+        );
+        assert!(
+            !echo_line.contains(over.as_str()),
+            "the character past the cap is not echoed: {echo_line:?}"
+        );
+        assert_eq!(over_head, at_cap, "the head is the at-cap command");
     }
 
     /// The admission bound really is "both capped streams plus slack",

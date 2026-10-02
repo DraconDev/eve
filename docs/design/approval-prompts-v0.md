@@ -80,7 +80,23 @@ log is append-only truth.
   accident.
 - The executor stashes rendered output for display; the echoed
   `$ command` line excerpts at 512 chars so a long typed line never
-  inflates the call's charge. **What actually bounds one call is the
+  inflates the call's charge. That bound is now pinned at both ends — a
+  512-character command is echoed whole with no notice, 513 is cut to
+  the head with the notice after it, and the uncut cases hold for
+  one- and four-byte characters alike, because the budget is a
+  *character* budget
+  (`the_echoed_command_excerpt_is_bounded_in_characters_and_marks_only_a_real_cut`).
+  **The bound is tighter than it looks and the coupling is explicit:** a
+  four-byte character is the worst case, so the excerpt's byte cost is
+  `512 * 4 = 2048`, which is exactly the `PERMISSION_DETAIL_MAX` slack in
+  the admission arithmetic below. Raising the excerpt by one character
+  would push the echoed line past the slack, and that fixture is now the
+  thing that says so. The notice comparison beside the take uses byte
+  lengths while the take is by character, and that is *correct* rather
+  than accidental: the two agree in both directions, so "was anything cut"
+  does not depend on the unit. Rewriting it to count characters changes
+  nothing, which the same fixture records.
+  **What actually bounds one call is the
   executor cap**, not the admission constant: a shell call admits with
   `max_output_bytes = 2 * SHELL_OUTPUT_MAX + 2048`, and the executor
   truncates at `SHELL_OUTPUT_MAX` *before* the charge, so the charged
