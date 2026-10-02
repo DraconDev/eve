@@ -121,7 +121,16 @@ notice per entry, in disposal order, so tests observe the order.
   Headless callers see `Null`, not an empty row list that could be
   mistaken for "no contributions" (`mode_behavior`; the same rule is
   pinned from a frontend's own side in
-  `ui_contribution_projection_conformance`).
+  `ui_contribution_projection_conformance`). That holds **even when
+  nothing is committed**, which is the case the sentence is about and the
+  one the existing fixture did not reach — it rendered headless from a
+  registry holding two contributions, where `Null` and an empty list are
+  obviously different. A projection that returned `Rows(vec![])` for an
+  empty headless view passed the whole suite
+  (`headless_absence_survives_an_empty_registry`, which also records the
+  asymmetry instead of hiding it: headless is absence unconditionally,
+  while RPC projects rows and an empty registry there is honestly an
+  empty row list).
 - Rendering never fails: rows are projections of already-validated
   state, so `render` returns no `Result`.
 
@@ -130,5 +139,10 @@ notice per entry, in disposal order, so tests observe the order.
 `UI_SCHEMA_VERSION: u32 = 1`, echoed in every `UiRow` set via
 `ModeView::version()`. A future version bumps the constant, keeps
 v1 tags frozen, and negotiates — same rule as `CONTRACT_VERSION`.
-The schema test pins every wire tag byte-for-byte, including the
-three UI kind tags and the `Null` marker.
+The schema test pins every wire tag byte-for-byte: the three UI kind
+tags and the two frontend-kind tags. **It does not pin a `Null` marker,
+because there is no such byte** — `ModeView::Null` is a projection
+variant, not a serialised tag, and what the suite pins is that headless
+projects it. An earlier draft of this line claimed the marker was pinned
+byte-for-byte, which described a wire form that does not exist and would
+have made a reader hunt for a byte that was never there.

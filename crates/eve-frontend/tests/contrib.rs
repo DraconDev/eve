@@ -559,3 +559,63 @@ fn registration_bounds_are_inclusive_and_follow_the_exported_limits() {
         "the at-cap name is removable, so it really was committed"
     );
 }
+
+/// Headless is explicit absence — and it stays that way when there is
+/// nothing to be absent about.
+///
+/// `mode_behavior` renders headless from a registry holding two
+/// contributions, which is the case where `Null` and an empty row list
+/// are obviously different. The empty registry is the case the doc names
+/// — "not an empty row list that could be mistaken for 'no
+/// contributions'" — and nothing covered it: a projection that returned
+/// `Rows(vec![])` for an empty headless view would pass the existing
+/// fixture untouched, and that is precisely the silent skip the
+/// projection exists to prevent.
+///
+/// The asymmetry is asserted rather than hidden. Headless projects
+/// absence unconditionally, so an empty registry still yields `Null`;
+/// RPC projects rows, and with nothing committed that is honestly an
+/// empty row list. A caller that treats an empty list as success is
+/// misreading RPC, not being misled by headless — and the version is
+/// reported either way, so no caller sees an unversioned view.
+#[test]
+fn headless_absence_survives_an_empty_registry() {
+    let empty = registry_with(&[]);
+    // Nothing is committed, so both modes have the same input.
+    assert!(empty.is_empty(), "the fixture really is empty");
+
+    let headless = empty.render(FrontendKind::Headless);
+    assert_eq!(
+        headless,
+        ModeView::Null,
+        "an empty registry still projects explicit absence, never an empty \\
+         row list a caller could read as success"
+    );
+    assert_eq!(
+        headless.version(),
+        UI_SCHEMA_VERSION,
+        "absence is versioned like rows are"
+    );
+
+    let rpc = empty.render(FrontendKind::Rpc);
+    assert_eq!(
+        rpc,
+        ModeView::Rows(Vec::new()),
+        "and RPC honestly projects the empty row list it was given"
+    );
+    assert_eq!(rpc.version(), UI_SCHEMA_VERSION);
+
+    // The contrast that makes the first assertion mean something: with a
+    // contribution committed, the two modes still differ, and neither
+    // one is an empty row list in headless.
+    let mut registry = registry_with(&["plug"]);
+    let id = plugin("plug");
+    registry
+        .register(id, "only", UiKind::Panel, spec("T", "b"))
+        .expect("registers");
+    assert_eq!(registry.render(FrontendKind::Headless), ModeView::Null);
+    let ModeView::Rows(rows) = registry.render(FrontendKind::Rpc) else {
+        panic!("RPC always projects rows");
+    };
+    assert_eq!(rows.len(), 1, "RPC shows what headless says is absent");
+}
