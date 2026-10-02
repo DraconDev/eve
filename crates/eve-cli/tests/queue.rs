@@ -392,3 +392,94 @@ fn a_malformed_queue_file_refuses_before_anything_runs() {
         "a refused queue journals nothing, not even a directory"
     );
 }
+
+/// Both halves of the session-command refusal, and the whitespace in
+/// between them.
+///
+/// The doc says a queue item whose task "is a *session command* (a
+/// leading `/` or `!`)" is refused, because `exec_turn` forks on those
+/// "and an item would run `/fanout` or a shell escape in the queue's own
+/// session". The fixture behind that claim drives **only** the `/` half:
+/// one item with task `/fanout 1 hi`. Nothing has ever put a `!` task in
+/// a queue file, so half the rule and the whole `trim_start` in it were
+/// unasserted — and the arms are two adjacent disjuncts, which is exactly
+/// the shape a refactor drops one of.
+///
+/// What each half is worth differs, and the fixture says so rather than
+/// implying the `!` arm is a fork hazard too. `exec_turn` forks only on
+/// `/`; a `!` task would be submitted as ordinary turn text. So the `/`
+/// arm is the dangerous one and the `!` arm keeps a shell-escape-shaped
+/// string out of that session's turn stream entirely. Both are refusals
+/// with the same message, and both are pinned here.
+///
+/// `trim_start` makes each arm *stricter* than the fork it defends: a
+/// task of `"  /fanout 1 hi"` is refused even though `exec_turn` would
+/// have submitted it as text. That is deliberate belt, not the load-
+/// bearing part, and the fixture records it as an accepted refusal rather
+/// than as a security claim.
+#[test]
+fn a_bang_or_padded_command_shaped_task_fails_without_aborting_the_queue() {
+    let dir = scratch("bang-command");
+    let root = dir.join("sess");
+    let file = queue_file(
+        &dir,
+        "work.queue",
+        &[
+            ("ok-one", "a normal task"),
+            ("escape", "!echo pwned"),
+            ("padded", "  /fanout 1 hi"),
+            ("spaced-bang", "  !echo pwned"),
+            ("ok-two", "another task"),
+        ],
+    );
+    let output = run_queue(&dir, &root, &file);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "three refused items exit 1 (a run with a failure), not 0 — and \
+         not 2, which is the code for a file the queue itself refused"
+    );
+    let journal = projection(&root, "work");
+    let state = |id: &str| {
+        journal
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == id)
+            .unwrap_or_else(|| panic!("{id} projected"))
+            .state
+    };
+    assert_eq!(state("ok-one"), ItemState::Completed);
+    assert_eq!(state("ok-two"), ItemState::Completed);
+    // Note what a *tab* cannot do here: the queue file is tab-separated,
+    // so a tab inside a task is a parse refusal of the whole file (exit 2,
+    // nothing run) rather than an item failure. The whitespace this rule
+    // can see is therefore spaces, which is what the two padded items use.
+    for id in ["escape", "padded", "spaced-bang"] {
+        assert_eq!(state(id), ItemState::Failed, "{id} is refused");
+        let item = journal
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == id)
+            .expect("item projected");
+        assert!(
+            item.last_reason.contains("not a session command"),
+            "{id} names the rule it broke: {}",
+            item.last_reason
+        );
+    }
+
+    // The refusal is per item: the run kept going past all three, so a
+    // queue with one hostile entry still does the work it was asked to
+    // do. A blanket refusal would be the other failure mode, and it is
+    // the one a "refuse the whole file" fix would introduce.
+    assert!(
+        journal
+            .items
+            .iter()
+            .filter(|item| item.state == ItemState::Completed)
+            .count()
+            >= 2,
+        "the queue is not abandoned: {:?}",
+        journal.items
+    );
+}

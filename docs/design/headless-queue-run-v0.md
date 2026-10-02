@@ -166,7 +166,17 @@ Two shapes are refused before a turn:
 
 - a task that is a *session command* (a leading `/` or `!`), because
   `exec_turn` forks on those and an item would run `/fanout` or a shell
-  escape in the queue's own session;
+  escape in the queue's own session. Both halves are pinned now, and the
+  whitespace with them
+  (`a_bang_or_padded_command_shaped_task_fails_without_aborting_the_queue`).
+  Two precisions the sentence above glosses: `exec_turn` forks **only** on
+  `/`, so the `/` arm is the dangerous one and the `!` arm keeps a
+  shell-escape-shaped string out of that session's turn stream rather than
+  preventing a fork; and the rule trims leading whitespace first, so
+  `"  /fanout 1 hi"` is refused too — stricter than the fork it defends,
+  which is deliberate belt. A *tab* cannot appear in a task at all: the
+  queue file is tab-separated, so a tab there is a refusal of the whole
+  file (exit 2, nothing run), not an item failure.
 - a turn that needs an approval. Headless has no approver, so a pending
   `Ask` fails the item (`exec_turn` already refuses it) instead of
   hanging a run nobody is watching. Under the default `allow` policy a
@@ -241,8 +251,9 @@ Two shapes are refused before a turn:
   (`a_killed_run_is_continued_not_restarted`), a queue file edited
   between runs is refused (`an_edited_queue_file_is_refused`), a
   session-command item fails without taking the queue down
-  (`a_session_command_item_fails_without_aborting_the_queue`), and a
-  malformed file refuses before anything runs
+  (`a_session_command_item_fails_without_aborting_the_queue`, which
+  drove only the `/` half — a `!` task had never been in a queue file at
+  all), and a malformed file refuses before anything runs
   (`a_malformed_queue_file_refuses_before_anything_runs`).
 - `crates/eve-cli/src/queue.rs` — argv parsing that fails closed before
   any filesystem work, and the per-item turn host.
