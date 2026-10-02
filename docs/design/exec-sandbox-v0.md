@@ -12,7 +12,17 @@ prints on stdout, and the exit code says what happened.
   unknown slashes (`exec_unknown_slash_exits_one`), mention refusals,
   sandbox denials, provider failures, or a stuck Ask approval (no
   keyboard exists to answer it, so pending approval fails the run
-  instead of hanging CI). A failed call does not poison the next turn
+  instead of hanging CI). The approval case had no fixture at all: the
+  exec runs above use the echo fallback, which dispatches no tool plans
+  and so can never raise an approval. A CI run that hit one would
+  otherwise block on a keyboard that is not there, so the refusal is
+  driven through a mock provider instead, and it is asserted in shape
+  rather than by text alone — the error names both ways out
+  (`/policy allow`, `--sandbox read-only`) **and the pending approval is
+  still there afterwards**, because it was paused rather than consumed.
+  Clearing the pending tool to make the run return would satisfy the
+  message check and silently discard the approval
+  (`a_headless_turn_with_an_approval_pending_fails_instead_of_waiting`). A failed call does not poison the next turn
   (`exec_turn_rejects_a_failed_call_before_a_later_success`).
 - Exit 2: CLI usage (no prompt, unknown flag, bad sandbox name)
   (`exec_without_prompt_exits_two`); each test gets its own session

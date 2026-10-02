@@ -6826,6 +6826,60 @@ mod tests {
         );
     }
 
+    /// A headless turn with an approval pending **fails**; it does not
+    /// wait for a keyboard that does not exist.
+    ///
+    /// The exec exit-code table lists "a stuck Ask approval (no keyboard
+    /// exists to answer it, so pending approval fails the run instead of
+    /// hanging CI)" among the exit-1 causes, and no fixture drove it —
+    /// the exec fixtures run against the echo fallback, which dispatches no
+    /// tool plans and so can never raise an approval at all. The exec
+    /// harness would need a mock provider bolted onto a fixture whose
+    /// whole design is that it has none; this one borrows the existing
+    /// mock instead and calls `exec_turn` directly.
+    ///
+    /// The hazard is a hang, so the fixture asserts the shape of the
+    /// refusal rather than merely its text: the error names the two ways
+    /// out (`--policy allow`, `--sandbox read-only`), and **the pending
+    /// approval survives** — it is paused, not consumed, so a later
+    /// interactive answer still finds it. A "fix" that cleared the
+    /// pending tool to make the run return would pass the message check
+    /// and silently drop the approval, which is the opposite of safe.
+    #[test]
+    fn a_headless_turn_with_an_approval_pending_fails_instead_of_waiting() {
+        let dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        // The default Ask policy: this is the case the table names.
+        live.apply_policy_rule(PolicyRule::Ask);
+        let mut draw = |_: &ChatView| {};
+        let error = live.exec_turn("do the thing").expect_err(
+            "a pending approval fails a headless turn rather than waiting for a keyboard",
+        );
+        assert!(
+            error.contains("approval required"),
+            "and it says what happened: {error}"
+        );
+        assert!(
+            error.contains("/policy allow") && error.contains("--sandbox read-only"),
+            "naming both ways out of it: {error}"
+        );
+        assert!(
+            live.pending_tool.is_some(),
+            "and the approval is still pending: it was paused, not consumed, so \
+             an interactive answer can still find it"
+        );
+        drop(draw);
+        server.join().expect("server drains");
+    }
+
     /// The destructive set is exactly the seven commands the table marks,
     /// and `/edit` is one of them.
     ///
