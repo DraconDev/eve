@@ -5432,6 +5432,34 @@ fn shell_command(
     Ok(spawn)
 }
 
+/// Decides whether a finished `workspace` sandbox failed to come up
+/// or ran the user's command, which shares exit 125 with the failure.
+///
+/// `started` is the host-side start marker: the script writes it before
+/// its first mount, so its absence means the namespace never existed —
+/// a verdict that deliberately ignores the exit code, because a script
+/// that died before it could stamp anything has no meaningful code to
+/// report. With the marker present, 125 means *setup failed* only when
+/// the script also stamped `EVE_SANDBOX:` on stderr; a bare 125 is the
+/// user's own command, and so is a non-125 code carrying the stamp.
+fn workspace_sandbox_verdict(
+    started: bool,
+    code: Option<i32>,
+    stderr: &[u8],
+) -> Result<(), String> {
+    if !started {
+        return Err("EVE_SANDBOX: namespace setup did not start".to_string());
+    }
+    if code == Some(125)
+        && stderr
+            .windows(b"EVE_SANDBOX:".len())
+            .any(|win| win == b"EVE_SANDBOX:")
+    {
+        return Err(String::from_utf8_lossy(stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 fn run_shell(
     command: &str,
     timeout: std::time::Duration,
@@ -5489,8 +5517,14 @@ fn run_shell(
     if let Some(path) = marker {
         let _ = std::fs::remove_file(path);
     }
-    if workdir.is_some() && !sandbox_started {
-        return Err("EVE_SANDBOX: namespace setup did not start".to_string());
+    if workdir.is_some() {
+        // A child killed at the timeout has no code of its own; the
+        // forced 128 below stands in for it, and neither is 125.
+        workspace_sandbox_verdict(
+            sandbox_started,
+            status.and_then(|exit| exit.code()),
+            &stderr,
+        )?;
     }
     let output = std::process::Output {
         status: status.unwrap_or_else(|| {
@@ -5498,16 +5532,8 @@ fn run_shell(
             std::process::ExitStatus::from_raw(128 << 8)
         }),
         stdout,
-        stderr: stderr.clone(),
+        stderr,
     };
-    if workdir.is_some()
-        && output.status.code() == Some(125)
-        && stderr
-            .windows(b"EVE_SANDBOX:".len())
-            .any(|window| window == b"EVE_SANDBOX:")
-    {
-        return Err(String::from_utf8_lossy(&stderr).trim().to_string());
-    }
     Ok(render_shell_output(
         command, &output, timed_out, timeout, cap,
     ))
@@ -6121,6 +6147,61 @@ mod tests {
             "the inlined content is the manifest from the working \
              directory, not some other file of the same name: {:?}",
             assistant_lines(&session)
+        );
+    }
+
+    /// 125 is shared: git uses it for "cannot exec", and a user's own
+    /// command may return it, so a setup failure cannot be read off the
+    /// status alone.
+    ///
+    /// The handshake is two independent facts, and the design doc used to
+    /// describe them as one — a marker "created inside the jail" that the
+    /// host then checks, which is not what happens. The start marker is
+    /// written before the first mount, so it survives every `fail`; the
+    /// in-jail ready marker is checked by the script itself, never by the
+    /// host. The status-independent fact is the start marker's absence
+    /// ("did not start", whatever the code), and the status-dependent one
+    /// is the `EVE_SANDBOX:` stamp that pairs with 125.
+    ///
+    /// Both halves bite in opposite directions, so both are pinned: drop
+    /// the stamp check and a failed remount becomes an ordinary 125 that
+    /// the operator reads as their own command; trust the status alone and
+    /// a namespace that never came up is reported as a completed run.
+    #[test]
+    fn a_sandbox_setup_failure_is_not_a_command_that_chose_125() {
+        let stamp = b"EVE_SANDBOX: workspace read-only remount failed\n";
+
+        // Setup failure: marker written, 125, script stamped the reason.
+        assert_eq!(
+            workspace_sandbox_verdict(true, Some(125), stamp),
+            Err("EVE_SANDBOX: workspace read-only remount failed".to_string()),
+            "a stamped 125 is a setup failure, and the operator gets the reason"
+        );
+
+        // The user's own 125: no stamp, so it stays ordinary output.
+        assert_eq!(
+            workspace_sandbox_verdict(true, Some(125), b"sh: fatal\n"),
+            Ok(()),
+            "an unstamped 125 is the command's own exit code"
+        );
+
+        // No marker at all: the namespace never came up, and the exit
+        // code cannot rescue it — not even a zero.
+        for code in [Some(125), Some(0)] {
+            assert_eq!(
+                workspace_sandbox_verdict(false, code, b""),
+                Err("EVE_SANDBOX: namespace setup did not start".to_string()),
+                "an absent start marker is a setup failure whatever the code is: {code:?}"
+            );
+        }
+
+        // A stamp on some other code is a command talking, not the
+        // script: `off` and `read-only` never stamp, and a user command
+        // is free to print the same prefix.
+        assert_eq!(
+            workspace_sandbox_verdict(true, Some(7), stamp),
+            Ok(()),
+            "the stamp only means setup failure alongside 125"
         );
     }
 

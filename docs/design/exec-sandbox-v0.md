@@ -71,21 +71,33 @@ the command runs at all. A chroot that never reached its setup check
 exits 125 the same way.
 
 125 alone is ambiguous — it is also git's "cannot exec" code, and a
-user command may legitimately exit 125 — so the setup failure is
-disambiguated by a handshake rather than the status alone. The script
-creates a marker inside the jail and the host checks it afterwards
-(`sandbox_started`); `fail` exits without creating it, so *marker absent
-plus 125* means the sandbox never came up, while *marker present plus
-125* means the user's own command chose that code.
+user command may legitimately exit 125 — so a setup failure is
+disambiguated by a handshake rather than by the status. The two markers
+are not interchangeable, and this paragraph previously read as if they
+were: the script writes its **start** marker before the first mount, so
+every `fail` from a mount step still leaves it behind, and the host
+reads *that* one (`workspace_sandbox_verdict`'s `started`) to report
+`namespace setup did not start` — a verdict that ignores the exit code
+entirely, because a script that died before it could stamp anything has
+no meaningful code to report. The **ready** marker is the one created
+inside the jail by the chroot, and the script checks it itself before
+exiting 125; the host never reads it. What the host pairs with 125 is
+the `EVE_SANDBOX:` stamp on stderr: marker present + 125 + stamp is a
+setup failure, marker present + 125 with no stamp is the user's own
+command choosing that code, and any other code is a command talking
+(`a_sandbox_setup_failure_is_not_a_command_that_chose_125`, which pins
+all four combinations and fails if either half of the handshake is
+dropped).
 
-**This path has no automated coverage.** Exercising it needs namespace
-privileges a test host may not have, so a gate built on it would be
-environment-dependent and flaky — worse than no gate. The `workspace`
-tests that do exist (`sandbox_workspace_confines_edits`,
+**The mount itself has no hermetic coverage.** Exercising it needs
+namespace privileges a test host may not have, so a gate built on it
+would be environment-dependent and flaky — worse than no gate. The 125
+handshake above *is* pinned without any privilege, and the
+`workspace` tests that do exist (`sandbox_workspace_confines_edits`,
 `sandbox_workspace_edit_links_refuse_end_to_end`) cover the *host edit
 resolver*, which is the `/edit` path, not the shell's mount. The mount,
-the remount, and the 125 handshake are verified by construction and by
-reading, and that is the honest state of it.
+the remount and the namespace's own come-up stay verified by
+construction and by reading, and that is the honest state of them.
 
 `workspace` is enforceable for the host shell, not a claim of
 subprocess isolation. The active loadout's `bash/run` child retains
