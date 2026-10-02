@@ -1080,6 +1080,77 @@ mod tests {
         assert_eq!(decoded, brief);
     }
 
+    /// An oversize brief is `TooLarge`, and it is decided before the
+    /// header is read.
+    ///
+    /// `Brief::decode` guards `bytes.len() > MAX_FRAME_BYTES` — the
+    /// protocol's own frame cap, so a brief can never outgrow the frame
+    /// it travels in — and returns `BriefError::TooLarge { bytes }`. That
+    /// variant was **unasserted anywhere in the repository**: the only
+    /// mentions of it were its definition, its construction and its
+    /// `Display`. The brief fixtures all use short frames, so the size
+    /// gate had no fixture at all, and the accepted side (a frame of
+    /// exactly the cap) none either.
+    ///
+    /// The ordering is the part worth pinning. A brief is untrusted bytes
+    /// from another process, and the refusal has to happen before the
+    /// header scan: if the size check moved below the newline search, an
+    /// oversize frame with no newline would be reported `Malformed`
+    /// after a full scan of attacker-sized input, and the caller would
+    /// lose the distinction between "too big" and "corrupt" — which is
+    /// the only reason the two variants exist. The fixture below feeds a
+    /// frame that is oversize *and* unparseable, so the error names
+    /// which check fired.
+    #[test]
+    fn an_oversized_brief_is_too_large_not_malformed() {
+        assert_eq!(
+            MAX_FRAME_BYTES,
+            1 << 20,
+            "a brief shares the protocol frame cap, so it cannot outgrow its frame"
+        );
+
+        // The accepted side: exactly the cap is not a size refusal. It is
+        // `Malformed` here because the body does not match the announced
+        // lengths, and *that* is the point — the size gate let it through.
+        let at_cap = vec![b'x'; MAX_FRAME_BYTES as usize];
+        assert!(
+            !matches!(Brief::decode(&at_cap), Err(BriefError::TooLarge { .. })),
+            "a frame of exactly MAX_FRAME_BYTES is inside the cap"
+        );
+
+        // The refused side, oversize *and* carrying no newline: the size
+        // check has to fire first, or this would be reported as a corrupt
+        // header after scanning the whole frame.
+        let oversize = vec![b'x'; MAX_FRAME_BYTES as usize + 1];
+        assert_eq!(
+            Brief::decode(&oversize),
+            Err(BriefError::TooLarge {
+                bytes: MAX_FRAME_BYTES as usize + 1
+            }),
+            "one byte over the cap is a size refusal, decided before the header"
+        );
+
+        // A well-formed header past the cap is refused the same way: the
+        // gate is on the frame, not on the shape of the text in it.
+        let mut announced = b"0 0\n".to_vec();
+        announced.resize(MAX_FRAME_BYTES as usize + 1, b'x');
+        assert!(
+            matches!(Brief::decode(&announced), Err(BriefError::TooLarge { .. })),
+            "a decodable header does not buy an oversize frame an exemption"
+        );
+
+        // The error carries the size, so a caller can report what it
+        // refused rather than only that it refused.
+        match Brief::decode(&oversize) {
+            Err(BriefError::TooLarge { bytes }) => assert_eq!(
+                bytes,
+                MAX_FRAME_BYTES as usize + 1,
+                "the refusal reports the size it saw"
+            ),
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_brief_that_understates_its_bytes_is_refused() {
         let mut bytes = b"16 4\nfour".to_vec();

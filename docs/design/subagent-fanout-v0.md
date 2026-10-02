@@ -78,8 +78,18 @@ Any program that completes the `eve_plugin_api` handshake and answers one
 `subagent/run` call with a bounded reply. The brief is
 `context_len task_len\n<context><task>`: two decimal lengths and then
 exactly those bytes, so a task whose own text looks like a header cannot
-re-parse as a different brief. The shipped worker is `eve worker
---session-root <dir> --session <id>`, which:
+re-parse as a different brief. A brief is additionally capped at the
+protocol's own frame size (`MAX_FRAME_BYTES`, 1 MiB), so it can never
+outgrow the frame it travels in, and **that refusal is decided before the
+header is read** — an oversize frame is `TooLarge` carrying its size, not
+`Malformed` after a scan of untrusted bytes. The distinction is the only
+reason the two variants exist, and it had no fixture at all:
+`BriefError::TooLarge` was named nowhere but its own definition,
+construction, and `Display`
+(`an_oversized_brief_is_too_large_not_malformed`, which also pins the
+accepted side — a frame of exactly the cap is not a size refusal, and a
+decodable header buys an oversize frame no exemption). The shipped worker
+is `eve worker --session-root <dir> --session <id>`, which:
 
 - refuses a session root that is not named for the identity the parent
   assigned, because the parent's journaled promise and the worker's own
