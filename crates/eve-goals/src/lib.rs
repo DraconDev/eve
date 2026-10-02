@@ -1110,6 +1110,146 @@ mod tests {
         assert!(matches!(error, GoalError::Corrupt(_)));
     }
 
+    /// Appends a well-formed `progress` record naming `goal_id`, exactly
+    /// as `report` would write it, straight through the segment writer.
+    fn append_progress_for(goals_dir: &Path, goal_id: &str, percent: u8) {
+        let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+            goals_dir,
+            SessionId::new("session-1").unwrap(),
+            WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: u64::MAX,
+            },
+        )
+        .unwrap();
+        let parent = writer.high_water();
+        let sequence = parent.unwrap().next().unwrap();
+        let mut payload = GOAL_SCHEMA.as_bytes().to_vec();
+        payload.extend_from_slice(
+            format!(
+                "\nv=1 kind=progress goal={} percent={percent} current={} next={}",
+                hex(goal_id.as_bytes()),
+                hex(b"current"),
+                hex(b"next")
+            )
+            .as_bytes(),
+        );
+        let event = EventEnvelope {
+            session: SessionId::new("session-1").unwrap(),
+            branch: BranchId::new("main").unwrap(),
+            sequence,
+            parent,
+            kind: EventKind::Custom,
+            call: None,
+            plugin: Some(PluginId::new(PLUGIN_ID).unwrap()),
+            schema: SchemaVersion::V0,
+            payload,
+        };
+        writer.append(encode_envelope(&event).as_bytes()).unwrap();
+        writer.commit().unwrap();
+    }
+
+    /// A well-formed `progress` record naming a *different* goal is
+    /// corruption, not history.
+    ///
+    /// The contract says `report` "validates the active goal" and that
+    /// terminal records are final, and `apply` enforces it on replay:
+    /// `if active.goal != goal { return Err(Corrupt("progress names the
+    /// wrong goal")) }`. Nothing exercised that arm. The two corrupt
+    /// fixtures forge a bogus `kind` and a wrong *plugin* — neither
+    /// produces a record that is otherwise perfectly valid and merely
+    /// names the wrong goal, which is the shape a truncated write or a
+    /// hostile hand-edit takes.
+    ///
+    /// Without the guard the replay is silent and destructive: a
+    /// `progress` for another goal lands on the live one and overwrites
+    /// its percent, current and next with someone else's facts — no
+    /// error, and the ledger now claims a goal is 90% done when its own
+    /// record says otherwise.
+    ///
+    /// Two ways of naming the wrong goal are checked, and the second is
+    /// the sharper one. A guard written as an *ordering* comparison
+    /// ("refuse only when the named goal sorts first") passes a fixture
+    /// that only forges a lower-numbered goal, so the second case names a
+    /// well-formed goal that sorts *after* the active one and was never
+    /// opened at all.
+    #[test]
+    fn a_progress_record_naming_another_goal_fails_replay() {
+        let reopen = |dir: &Path| {
+            GoalLedger::open(
+                &dir.join("goals"),
+                SessionId::new("session-1").unwrap(),
+                BranchId::new("main").unwrap(),
+                JournalConfig::default(),
+            )
+        };
+
+        // --- the terminal case: the previous goal is named -----------
+        let dir = temp("wrong-goal-progress");
+        let previous;
+        {
+            let mut goals = ledger(&dir);
+            previous = goals
+                .open_goal("first objective")
+                .unwrap()
+                .as_str()
+                .to_string();
+            goals.complete().unwrap();
+            // A second goal is now active, so a progress naming the first
+            // is exactly the "terminal records are final" case.
+            goals.open_goal("second objective").unwrap();
+        }
+        append_progress_for(&dir.join("goals"), &previous, 90);
+        let error = reopen(&dir).expect_err("progress naming a completed goal is corruption");
+        assert!(
+            matches!(error, GoalError::Corrupt(_)),
+            "and it is corruption, not a refusal a caller can ignore: {error:?}"
+        );
+
+        // --- the sharper case: a well-formed id that was never opened,
+        // and that sorts after the active one.
+        let dir = temp("unopened-goal-progress");
+        {
+            let mut goals = ledger(&dir);
+            goals.open_goal("live objective").unwrap();
+        }
+        let never_opened = format!("{GOAL_ID_PREFIX}9");
+        assert!(
+            never_opened.as_str() > GOAL_ID_PREFIX.trim_end_matches('9'),
+            "the forged id sorts after the minted one, so an ordering \
+             comparison would let it through: {never_opened}"
+        );
+        append_progress_for(&dir.join("goals"), &never_opened, 90);
+        assert!(
+            matches!(reopen(&dir), Err(GoalError::Corrupt(_))),
+            "progress for a goal that was never opened is corruption too"
+        );
+
+        // --- the contrast, so the fixture cannot pass by refusing every
+        // replayed progress: the identical record naming the *active*
+        // goal opens cleanly and is applied.
+        let dir = temp("right-goal-progress");
+        let active;
+        {
+            let mut goals = ledger(&dir);
+            active = goals
+                .open_goal("only objective")
+                .unwrap()
+                .as_str()
+                .to_string();
+        }
+        append_progress_for(&dir.join("goals"), &active, 90);
+        let reopened = reopen(&dir).expect("progress for the active goal replays");
+        assert_eq!(
+            reopened.active().expect("still active").percent,
+            90,
+            "and it is applied to the goal it names"
+        );
+    }
+
     #[test]
     fn foreign_plugin_records_are_ignored() {
         let dir = temp("foreign");

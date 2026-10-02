@@ -66,6 +66,20 @@ replay with a typed error rather than being silently skipped
 (`corrupt_body_fails_replay`), while another plugin's records in the
 same journal are ignored (`foreign_plugin_records_are_ignored`).
 
+A record that is *well formed* but names the wrong goal is the same
+kind of corruption, and it was the one shape no fixture produced: the
+two above forge a bogus `kind` and a foreign plugin, so neither yields
+a record that parses cleanly and merely points elsewhere. Replay
+therefore checks the goal identity on every `progress` — the completed
+goal, and a well-formed id that was never opened
+(`a_progress_record_naming_another_goal_fails_replay`). The second case
+is the sharper one: a guard written as an *ordering* comparison ("refuse
+only when the named goal sorts first") passes a fixture that only
+forges a lower-numbered goal. Without the check the replay is silent
+and destructive — a `progress` for another goal lands on the live one
+and overwrites its percent, current and next, so the ledger claims a
+goal is 90% done when its own record says otherwise.
+
 ## Import and resume
 
 Opening a ledger over an existing `goals/` dir replays it: the
