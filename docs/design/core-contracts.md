@@ -67,7 +67,17 @@ Equal values produce identical bytes; payload round-trips all byte values, with
 canonical padding/pad bits checked. Decoder accepts internal/leading JSON whitespace
 but no trailing bytes (including whitespace), rejects duplicate known members,
 unknown kinds, missing required fields, malformed numbers, raw string controls,
-and invalid IDs. Unknown metadata is discarded, not preserved on re-encoding.
+and invalid IDs. The record boundary is measured on all three sides
+(`duplicate_known_members_and_trailing_bytes_are_refused`): leading and internal
+whitespace is accepted, a trailing space/newline/tab, a second object, or a bare
+NUL is refused, a repeated **known** member is refused naming the field it
+repeated, and a repeated *unknown* member is skipped and accepted — "known" is
+load-bearing, and a blanket reject-any-repeat-key change would be a contract
+change rather than a fix. Nothing exercised any of that before: every fixture fed
+the encoder's own canonical bytes or spliced one member in front of them, so each
+known member appeared exactly once and the input ended exactly at the closing
+brace, which is why both guards — each a single droppable line — could have gone
+without anything noticing. Unknown metadata is discarded, not preserved on re-encoding.
 Original journal record bytes therefore must be retained by persistence; do not
 claim decode/re-encode preserves arbitrary extension metadata.
 

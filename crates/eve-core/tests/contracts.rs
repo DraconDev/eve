@@ -206,3 +206,93 @@ fn the_core_schema_matrix_holds_through_the_real_decoder() {
         );
     }
 }
+
+/// The decoder contract is explicit about its record boundary: internal
+/// and leading JSON whitespace is accepted, but "no trailing bytes
+/// (including whitespace)" and "duplicate known members" are refused.
+///
+/// Nothing exercised either refusal. Every fixture in this file feeds the
+/// encoder's own canonical bytes, or splices one member in front of them,
+/// so each known member appears exactly once and the input ends exactly
+/// at the closing brace. Both guards are single-line, both are
+/// droppable, and a canonical-form test suite cannot see either go: a
+/// reader that accepted a duplicate `sequence`, or one that stopped
+/// insisting the object ended the input, would pass everything here.
+///
+/// The "known" in "duplicate known members" is the sharp part, so both
+/// sides of it are measured: a repeated *unknown* member is skipped and
+/// accepted, exactly as the contract says, and a repeated known one is
+/// refused naming the field it repeated.
+#[test]
+fn duplicate_known_members_and_trailing_bytes_are_refused() {
+    let text = encode_envelope(&event());
+
+    // --- the record boundary: nothing may follow the object ---------
+    for trailing in [" ", "\n", "\t", "{}", "x", "\u{0}"] {
+        let mut input = text.clone().into_bytes();
+        input.extend_from_slice(trailing.as_bytes());
+        assert_eq!(
+            decode_envelope(&input),
+            Err(DecodeError::TrailingBytes),
+            "trailing {trailing:?} after the object is refused"
+        );
+    }
+
+    // --- leading and internal whitespace is accepted ----------------
+    // The contract distinguishes the two, so a decoder that simply
+    // demanded canonical bytes would fail here, and one that skipped all
+    // whitespace would fail the cases above.
+    let spaced = text
+        .replace("{\"branch\"", "  {\t\"branch\"")
+        .replace("\"branch\":\"branch\"", "\"branch\" :  \"branch\"");
+    assert_eq!(
+        decode_envelope(spaced.as_bytes()).unwrap(),
+        event(),
+        "leading and internal whitespace is accepted: only trailing is not"
+    );
+
+    // --- a duplicate *known* member is refused, naming the field ----
+    for name in [
+        "branch", "call", "kind", "parent", "payload", "plugin", "schema", "sequence", "session",
+    ] {
+        // Splice the member in a second time, carrying the value the
+        // first occurrence used so the duplicate is well formed.
+        let (key, value) = match name {
+            "branch" => ("branch", "\"branch\""),
+            "call" => ("call", "null"),
+            "kind" => ("kind", "\"message\""),
+            "parent" => ("parent", "1"),
+            "payload" => ("payload", "\"AP8=\""),
+            "plugin" => ("plugin", "null"),
+            "schema" => ("schema", "\"0.1.0\""),
+            "sequence" => ("sequence", "2"),
+            _ => ("session", "\"session\""),
+        };
+        // The encoder omits an absent optional member, so for those the
+        // first occurrence is the spliced one and a second copy is what
+        // makes the pair.
+        let needle = format!("\"{key}\":");
+        let copies = if text.contains(&needle) { 1 } else { 2 };
+        let spliced = format!("\"{key}\":{value},").repeat(copies);
+        let input = text.replacen('{', &format!("{{{spliced}"), 1);
+        match decode_envelope(input.as_bytes()) {
+            Err(DecodeError::InvalidValue { field, .. }) => {
+                assert_eq!(field, name, "the refusal names the member that repeated")
+            }
+            other => panic!("a duplicate {name} is refused: {other:?}"),
+        }
+    }
+
+    // --- a duplicate *unknown* member is skipped, and accepted ------
+    // The contract says "known", and the reader has no bit for an
+    // unknown name, so it skips the value and carries on. That is the
+    // other half of the same sentence, and the reason a blanket
+    // "reject any repeated key" change would be a contract change
+    // rather than a fix.
+    let with_dupe = format!("{{\"extra\":1,\"extra\":2,{}", &text[1..]);
+    assert_eq!(
+        decode_envelope(with_dupe.as_bytes()).unwrap(),
+        event(),
+        "a repeated unknown member is skipped, not refused"
+    );
+}
