@@ -31,6 +31,16 @@ driver over the existing adapter, journal, and approval seams.
    output is truncated with a marker, never dropped silently.
    Refusals and denials yield `success: false` with the reason as
    output, so the model observes the verdict it caused.
+   **The verdict must be this plan's.** The executor's `calls` list is
+   consulted by name, and a success recorded under a *different* tool's
+   name is refused rather than reported as this plan's result — otherwise
+   a model is told a call it did not make succeeded, carrying output it
+   never asked for. The guard was unexercised: every fixture that reached
+   it passed a matching name, so it could have been dropped as
+   "unreachable, then unreachable". It is pinned, together with the fact
+   that it is *hardening*: `calls` is appended with the plan's own name, so
+   a mismatch needs an executor that mis-records one
+   (`a_verdict_recorded_under_another_name_is_not_this_plans_success`).
 3. **History assembly.** The follow-up request is the prior
    conversation plus, in order: the assistant turn (text plus the
    wire tool calls it made), then one tool message per result.

@@ -11922,6 +11922,88 @@ mod tests {
     /// fell through to the refusal arm, so any granted non-shell call —
     /// whose executor output is empty — was reported to the model as failed
     /// and it would retry the side effect.
+    /// A verdict recorded under a *different* tool name is not this
+    /// plan's success.
+    ///
+    /// The follow-up contract says each settled plan yields exactly one
+    /// result "captured at dispatch time from the existing verdict
+    /// (`calls`)" — that plan's verdict. The guard is
+    /// `(Some((seen, true)), _) if seen == name`, and every fixture that
+    /// reached `plan_result` passed a matching name, so the guard itself
+    /// was never exercised: drop it and a result would report
+    /// `success: true` carrying another tool's output, and the model would
+    /// be told a call it did not make succeeded.
+    ///
+    /// This is hardening rather than a reachable defect, and the
+    /// distinction is worth keeping: `calls` is appended by the executor
+    /// with the plan's own name, so a mismatch needs an executor that
+    /// mis-records one. The fixture pins the behaviour so the guard is not
+    /// removed as "unreachable, then unreachable".
+    #[test]
+    fn a_verdict_recorded_under_another_name_is_not_this_plans_success() {
+        // A grant for this plan, so the refusal below cannot be blamed
+        // on the approval path: the only reason to refuse is the name.
+        use eve_plugin_api::approval::{ApprovalDecision, ApprovalRecord};
+        let grant = ApprovalRecord {
+            seq: 1,
+            tool: "tool/shell".to_string(),
+            plugin: None,
+            decision: ApprovalDecision::AllowedByAsk,
+            detail: "granted".to_string(),
+        };
+        let (success, text) = ChatSession::plan_result(
+            "tool/shell",
+            b"someone else's output",
+            Some(("tool/edit".to_string(), true)),
+            Some(grant),
+        );
+        assert!(
+            !success,
+            "a successful verdict recorded under another tool's name is not \
+             this plan's success: {text:?}"
+        );
+        assert!(
+            text.contains("tool/shell"),
+            "and the refusal names the plan that actually ran: {text}"
+        );
+        assert!(
+            !text.contains("someone else's output"),
+            "the other tool's output is not reported as this plan's: {text}"
+        );
+
+        // The same mismatch with a *failed* verdict is still a refusal,
+        // and so is a verdict with no name at all.
+        let (success, _) = ChatSession::plan_result(
+            "tool/shell",
+            b"",
+            Some(("tool/edit".to_string(), false)),
+            None,
+        );
+        assert!(!success, "a foreign failure is a failure too");
+        let (success, _) = ChatSession::plan_result("tool/shell", b"", None, None);
+        assert!(
+            !success,
+            "and no verdict at all is a refusal, never a success"
+        );
+
+        // The control: the same shape with a matching name still
+        // succeeds, so the fixture is not just refusing everything.
+        let (success, text) = ChatSession::plan_result(
+            "tool/shell",
+            b"mine
+",
+            Some(("tool/shell".to_string(), true)),
+            None,
+        );
+        assert!(
+            success
+                && text
+                    == "mine
+",
+            "a matching name is a success"
+        );
+    }
+
     #[test]
     fn a_granted_call_with_no_output_reports_success() {
         use eve_plugin_api::approval::{ApprovalDecision, ApprovalRecord};
