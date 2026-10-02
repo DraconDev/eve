@@ -66,6 +66,21 @@ The supported bounds are:
   pins both ends of the bound on both paths, since a cap tested only from
   above does not know which number it is testing).
 
+"Configurable lower" is the operative half of that list: a host may lower
+any bound, and no host may raise one past its cap. `HandoffBudget::validate`
+refuses a configured bound above `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES` or
+`MAX_REVIEW_BYTES`, and refuses a **zero** input or event bound — a zero
+budget must not read as unlimited, the same hazard as a zero deadline
+reading as "no deadline" in the shell runner. Every one of those checks sits
+before any journal is written
+(`a_configured_bound_cannot_exceed_its_hard_cap_or_mean_unlimited`, which
+pins each cap at exactly its value and at one over, so a guard loosened by a
+single byte is caught rather than an absurd budget standing in for the
+boundary). No fixture reached that function before: every bound test tunes a
+*usage* instead — four output bytes against a three-byte cap, a review
+summary of eight bytes against a cap of two — so a host asking for a 1 GiB
+review bound would have been granted it.
+
 There is no implicit wall-clock or process containment claim. A host that
 uses a blocking runtime must add its own cancellation/deadline mechanism and
 place it in the same sandbox/trust class as other tool execution.

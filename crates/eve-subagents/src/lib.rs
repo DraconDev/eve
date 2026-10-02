@@ -1539,6 +1539,131 @@ mod tests {
         }
     }
 
+    /// A caller-selected budget cannot raise a bound past its hard cap,
+    /// and a zero bound is a refusal rather than "unbounded".
+    ///
+    /// The bounds list calls the input and output caps "hard" and the
+    /// review bound "explicit per handoff ... with a 96 KiB hard cap".
+    /// The word *hard* lives in `HandoffBudget::validate`, which refuses
+    /// a configured bound above `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES` or
+    /// `MAX_REVIEW_BYTES` — and **no test reached that function at all**.
+    /// Every bound fixture tunes a *usage* instead: output 4 bytes against
+    /// a 3-byte cap, three events against a cap of one, a review summary of
+    /// eight bytes against a cap of two. A host that asked for a 1 GiB
+    /// review bound would have been granted it.
+    ///
+    /// The zero arm is the more dangerous half and it is the one a
+    /// "configurable lower" reading invites: `max_input_bytes == 0` must
+    /// refuse, not mean unlimited. If it meant unlimited, a zero budget
+    /// would admit an unbounded task — the same hazard as a zero deadline
+    /// meaning "no deadline" in the shell runner.
+    #[test]
+    fn a_configured_bound_cannot_exceed_its_hard_cap_or_mean_unlimited() {
+        // The numbers the bounds list states.
+        assert_eq!(MAX_INPUT_BYTES, 64 * 1024, "input: 64 KiB hard cap");
+        assert_eq!(MAX_OUTPUT_BYTES, 96 * 1024, "output: 96 KiB hard cap");
+        assert_eq!(MAX_REVIEW_BYTES, 96 * 1024, "review: 96 KiB hard cap");
+
+        fn fresh_spawner() -> Spawner {
+            Spawner {
+                seen: None,
+                events: VecDeque::from([Ok(ChildEvent::Complete {
+                    summary: b"ok".to_vec(),
+                })]),
+            }
+        }
+
+        // (label, the field it sets, the cap it may not exceed, the
+        // refusal text). The over-cap value is *one over*, not an absurd
+        // number: a guard written `> cap + 1` would refuse every absurd
+        // budget and let a real off-by-one through.
+        let caps: [(&str, fn(&mut HandoffBudget, u32), usize, &str); 3] = [
+            (
+                "input",
+                |budget, value| budget.max_input_bytes = value,
+                MAX_INPUT_BYTES,
+                "input bound exceeds handoff cap",
+            ),
+            (
+                "output",
+                |budget, value| budget.max_output_bytes = value,
+                MAX_OUTPUT_BYTES,
+                "output bound exceeds handoff cap",
+            ),
+            (
+                "review",
+                |budget, value| budget.max_review_bytes = value,
+                MAX_REVIEW_BYTES,
+                "review bound exceeds handoff cap",
+            ),
+        ];
+        for (label, tune, cap, refusal) in caps {
+            // The accepted side: exactly the cap is a legal budget.
+            let root = temp("budget-at-cap");
+            let mut led = coordinator(&root);
+            let mut req = request();
+            tune(&mut req.budget, cap as u32);
+            assert!(
+                led.spawn(&root.join("child"), req, &mut fresh_spawner())
+                    .is_ok(),
+                "{label}: a budget of exactly its cap is legal"
+            );
+            fs::remove_dir_all(&root).unwrap();
+
+            // The refused side: one over, refused before anything is
+            // written, with the reason naming which bound.
+            let root = temp("budget-over-cap");
+            let mut led = coordinator(&root);
+            let mut req = request();
+            tune(&mut req.budget, cap as u32 + 1);
+            let mut spawner = fresh_spawner();
+            let error = led
+                .spawn(&root.join("child"), req, &mut spawner)
+                .expect_err("a budget past its hard cap is refused");
+            assert!(
+                matches!(&error, HandoffError::Invalid(reason) if reason == &refusal),
+                "{label}: the refusal names the bound it hit: {error:?}"
+            );
+            assert!(
+                led.parent_records().unwrap().is_empty(),
+                "{label}: and refused before any record exists"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        // --- the zero arm: a refusal, not "unbounded" ----------------
+        let zeros: [(&str, fn(&mut HandoffBudget), &str); 2] = [
+            (
+                "zero input",
+                |budget: &mut HandoffBudget| budget.max_input_bytes = 0,
+                "input and event bounds must be non-zero",
+            ),
+            (
+                "zero events",
+                |budget: &mut HandoffBudget| budget.max_events = 0,
+                "input and event bounds must be non-zero",
+            ),
+        ];
+        for (label, tune, refusal) in zeros {
+            let root = temp("budget-zero");
+            let mut led = coordinator(&root);
+            let mut req = request();
+            tune(&mut req.budget);
+            let error = led
+                .spawn(&root.join("child"), req, &mut fresh_spawner())
+                .expect_err("a zero bound is refused rather than read as unlimited");
+            assert!(
+                matches!(&error, HandoffError::Invalid(reason) if reason == &refusal),
+                "{label}: the refusal says the bound must be non-zero: {error:?}"
+            );
+            assert!(
+                led.parent_records().unwrap().is_empty(),
+                "{label}: and refused before any record exists"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     #[test]
     fn review_bound_records_a_failed_review() {
         let root = temp("review-bound");
