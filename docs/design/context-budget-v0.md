@@ -110,7 +110,17 @@ eve/loop-compact-v0\nfirst=<seq> last=<seq> branch=<id> bytes=<n>\n<summary>
   summarized would be treated as already covered, so its facts could be
   dropped without ever passing through a summary. Fixing the selection
   walk fixes this with it; recording it here so the two are not read as
-  independent.
+  independent. The shape is now reproducible — a single turn whose text
+  records alternate small, oversized, small, oversized hands the hook
+  `[2, 4]` and journals `first=2 last=4` with sequence 3 sitting inside
+  the claimed range
+  (`a_hole_in_the_view_yields_a_non_contiguous_summary_header`, which
+  measures the candidate set the hook actually received as well as the
+  header it wrote). It is a characterisation of this defect, not an
+  endorsement of the walk: the selection *policy* stays deliberately
+  unpinned (`every_event_is_either_included_or_dropped_and_never_both`
+  in `eve-core` records that the walk is an open decision), so **fixing
+  the walk has to move this fixture and this paragraph together**.
 - The summary body is host-produced text, bounded like any admission
   (`max_output_bytes`); oversize summaries fail closed — the hook
   error path, not a truncated provenance claim.

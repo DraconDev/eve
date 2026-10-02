@@ -607,3 +607,165 @@ fn compact_now_summarizes_on_demand() {
         "auto passes plus exactly one on-demand summary"
     );
 }
+
+/// Records the exact candidate set the compactor hands it, so a test can
+/// compare what was summarized against what the header claims. The
+/// journalled header is the compactor's *word*; this is its evidence.
+#[derive(Debug, Clone, Default)]
+struct RecordingPolicy {
+    seen: std::rc::Rc<std::cell::RefCell<Vec<Vec<u64>>>>,
+}
+
+impl CompactPolicy for RecordingPolicy {
+    fn summarize(&mut self, covered: &[ContextEvent], _detail: &[u8]) -> Result<Vec<u8>, String> {
+        self.seen
+            .borrow_mut()
+            .push(covered.iter().map(|e| e.sequence.get()).collect());
+        Ok(b"covered history summarized".to_vec())
+    }
+}
+
+/// The summary-header section records a **defect**, not a guarantee:
+/// `first..=last` is the min and max of the summarized set, so when the
+/// selection admits a hole the header describes a range the summary
+/// never covered — "the header claims `first=2 last=4` — covering
+/// sequence 3, which was in the view and was never summarized".
+///
+/// No fixture could produce that shape. Every compaction fixture here
+/// floods one *newest* oversized event, so the admitted set is a true
+/// suffix, the candidates are contiguous, and `first == last - 1` by
+/// accident. The documented hole was therefore invisible: a change that
+/// made the walk admit holes would have shipped without contradicting
+/// anything in the suite, and a change that fixed the walk would have
+/// left the doc lying in the other direction.
+///
+/// This is a characterisation test of that documented state, not an
+/// endorsement: it pins the numbers the doc quotes, so **fixing the
+/// selection walk has to update this test and the doc together** — which
+/// is what the doc itself asks for ("recording it here so the two are not
+/// read as independent"). The selection *policy* stays unpinned on
+/// purpose; `context_window.rs` in `eve-core` documents that the walk is
+/// an open decision, and this test only pins what the compactor does with
+/// whatever the walk returns.
+#[test]
+fn a_hole_in_the_view_yields_a_non_contiguous_summary_header() {
+    let big = vec![b'z'; 500];
+    // One turn, four text records: small, big, small, big. Sequence 1 is
+    // protected (the session root's own slot) and the turn marker is
+    // protected, so the only records the budget can turn away are the
+    // two 500-byte texts — and the small text between them is admitted
+    // behind the first one, which is the hole.
+    let scripted = |words: Vec<Vec<u8>>| {
+        let mut events: Vec<ProviderEvent> =
+            words.into_iter().map(ProviderEvent::TextChunk).collect();
+        events.push(ProviderEvent::TurnEnd);
+        events.push(ProviderEvent::RunEnd);
+        ScriptedProvider::new(events)
+    };
+    let history = vec![b"tiny".to_vec(), big.clone(), b"tiny".to_vec(), big.clone()];
+
+    // Measure the real record sizes first: a budget of 1 MiB cannot drop
+    // anything, so the probe run compacts nothing and leaves the history
+    // exactly as the second run will see it.
+    let probe_dir = root("hole-probe");
+    let probe_set = probe_dir.join("run.segments");
+    let mut probe = open_loop(
+        &probe_set,
+        branch("b"),
+        1 << 20,
+        Box::new(RecordingPolicy::default()),
+        scripted(history.clone()),
+    );
+    let report = probe.run(0).expect("probe run completes");
+    assert_eq!(
+        report.compactions_done, 0,
+        "an unreachable budget never compacts"
+    );
+    drop(probe);
+    let probe_records = replay_all(&probe_set);
+    let kinds: Vec<&str> = probe_records.iter().map(|r| r.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["message", "message", "message", "message", "custom"],
+        "four texts and one turn marker: the fixture shape this defect needs"
+    );
+    // The budget that admits every record except the two oversized ones.
+    let budget: u64 = probe_records
+        .iter()
+        .filter(|r| r.payload.len() != big.len())
+        .map(|r| r.payload.len() as u64)
+        .sum();
+    assert!(
+        budget < 500,
+        "that budget cannot hold an oversized text, or the fixture is vacuous: {budget}"
+    );
+
+    let dir = root("hole");
+    let set_dir = dir.join("run.segments");
+    let policy = RecordingPolicy::default();
+    let seen = policy.seen.clone();
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        budget,
+        Box::new(policy),
+        scripted(history),
+    );
+    let report = loopy.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    assert_eq!(
+        report.compactions_done, 1,
+        "the dropped records compact once"
+    );
+    assert_eq!(report.compactions_failed, 0);
+    drop(loopy);
+
+    // What the compactor was actually handed: the two 500-byte records,
+    // with the small record between them *not* among them.
+    let summarized = seen.borrow().clone();
+    assert_eq!(
+        summarized,
+        vec![vec![2, 4]],
+        "the candidate set is the two oversized texts, and they are not contiguous"
+    );
+
+    // What it wrote: the min and max of that set, as the doc's header
+    // promises.
+    let records = replay_all(&set_dir);
+    assert_dense_chain(&records);
+    let ranges = summary_ranges(&records);
+    assert_eq!(ranges, vec![(2, 4)], "the header claims 2..=4");
+
+    // The defect, stated as the consequence: sequence 3 sits inside the
+    // claimed range, was never summarized, and was in the view — the
+    // "treated as already covered, so its facts could be dropped without
+    // ever passing through a summary" case. The view membership is
+    // recomputed from the same recorded sizes core was handed, so this
+    // is measured rather than assumed.
+    let events: Vec<ContextEvent> = records
+        .iter()
+        .filter(|r| r.kind != "summary")
+        .map(|r| ContextEvent {
+            sequence: eve_core::versioning::Sequence::new(r.seq).expect("recorded sequence"),
+            branch: branch("b"),
+            bytes: r.payload.len() as u64,
+            // What `maybe_compact` protects: the session root's slot and
+            // the turn marker.
+            protected: r.seq == 1 || r.kind == "custom",
+        })
+        .collect();
+    let in_view: Vec<u64> = ContextBudget { max_bytes: budget }
+        .select(&events)
+        .included
+        .iter()
+        .map(|e| e.sequence.get())
+        .collect();
+    assert!(
+        in_view.contains(&3) && !summarized[0].contains(&3),
+        "sequence 3 was in the view and was never summarized"
+    );
+    assert!(
+        (2..=4).contains(&3) && !summarized[0].contains(&3),
+        "and the header claims it anyway: first=2 last=4"
+    );
+}
