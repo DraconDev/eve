@@ -829,3 +829,169 @@ fn manifest_version_matrix() {
         }
     }
 }
+
+/// The manifest section gives `entry` and `files[].path` the same
+/// lexical rule — "relative path, `Component::Normal` segments only, no
+/// `..`, no absolute" — and the Limits table gives them a length rule
+/// (`MAX_PATH_BYTES`, 1024).
+///
+/// The only coverage was `relpath_gate`, a five-line unit test on the
+/// *private* helper: happy path, absolute, `..`, `a/./b`, empty. It never
+/// reached a manifest, never touched the length bound, and missed the
+/// very shapes the helper's own comments call out — empty segments from
+/// `//`, a leading or trailing `/`, and a `..` at the end. The
+/// integration suite covered the *plugin name* only
+/// (`store_names_cannot_escape_the_plugin_directory`), so a gate that
+/// stopped being consulted for `files[].path` would have shipped green
+/// while a manifest reached outside its source root — which is the whole
+/// reason the rule is lexical and checked before any copy.
+#[test]
+fn manifest_entry_and_file_paths_are_lexical_normal_and_length_bounded() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("manifest-paths");
+    let plugins = root.join("plugins");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), b"keep").unwrap();
+
+    // A source dir whose manifest body is written verbatim, with a real
+    // file at `on_disk` so a refusal can only be about the *path* and
+    // never about a missing payload.
+    let source_with = |dir: &str, on_disk: &str, manifest: String| -> PathBuf {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let file = path.join(on_disk);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"tool\n").unwrap();
+        std::fs::write(path.join("eve-plugin.json"), manifest.as_bytes()).unwrap();
+        path
+    };
+    // Every fixture writes the same body, so one hash serves them all.
+    let hash = sha256_hex(b"tool\n");
+    let manifest = |entry: &str, listed: &[(&str, Option<&str>)]| {
+        let files: Vec<String> = listed
+            .iter()
+            .map(|(rel, hash)| match hash {
+                Some(digest) => format!("{{\"path\":{},\"sha256\":\"{digest}\"}}", esc(rel)),
+                None => format!(
+                    "{{\"path\":{},\"sha256\":\"{}\"}}",
+                    esc(rel),
+                    "0".repeat(64)
+                ),
+            })
+            .collect();
+        format!(
+            "{{\"name\":\"hostile\",\"version\":\"0.1.0\",\"entry\":{},\"files\":[{}]}}",
+            esc(entry),
+            files.join(",")
+        )
+    };
+
+    // The money case first: a path that would overwrite the sentinel one
+    // directory above the source root.
+    let mut index = 0;
+    for hostile in [
+        "../outside/sentinel",
+        "a/../b",
+        "a//b",
+        "bin/",
+        "/abs",
+        "a/./b",
+        "..",
+        ".",
+        "",
+    ] {
+        index += 1;
+        let source = source_with(
+            &format!("src-file-{index}"),
+            "bin/tool",
+            manifest("bin/tool", &[(hostile, None)]),
+        );
+        let mut installer = open(&plugins);
+        let err = installer
+            .install_local("hostile", &source, &opts(false))
+            .expect_err("a non-lexical files[].path is refused");
+        assert!(
+            matches!(&err, InstallError::Manifest { reason, .. } if reason == "bad file path"),
+            "refused by the path gate, not incidentally: {err:?} ({hostile:?})"
+        );
+    }
+
+    // The same rule on the other site: `entry` is gated before it is
+    // matched against `files`, so a traversing entry never gets as far
+    // as the "is it in files" check.
+    let source = source_with(
+        "src-entry",
+        "bin/tool",
+        manifest("../outside/sentinel", &[("bin/tool", Some(&hash))]),
+    );
+    let mut installer = open(&plugins);
+    let err = installer
+        .install_local("hostile", &source, &opts(false))
+        .expect_err("a traversing entry is refused");
+    assert!(
+        matches!(&err, InstallError::Manifest { reason, .. } if reason == "bad \"entry\" path"),
+        "the entry path is gated on its own: {err:?}"
+    );
+
+    // The length bound has no fixture at all. `MAX_PATH_BYTES` is the
+    // longest relative path accepted, so exactly that many bytes must
+    // install and one more must be refused; a guard written `>=`, or a
+    // constant quietly lowered, is invisible to every other assertion
+    // here.
+    let mut at_cap = String::new();
+    while at_cap.len() + 4 <= eve_install::MAX_PATH_BYTES {
+        at_cap.push_str("abc/");
+    }
+    if at_cap.ends_with('/') {
+        at_cap.pop();
+    }
+    at_cap.push_str(&"a".repeat(eve_install::MAX_PATH_BYTES - at_cap.len()));
+    assert_eq!(at_cap.len(), eve_install::MAX_PATH_BYTES);
+    assert!(
+        !at_cap.starts_with('/') && !at_cap.ends_with('/') && !at_cap.contains("//"),
+        "the at-cap path is still lexical: {at_cap}"
+    );
+    let over_cap = format!("{at_cap}a");
+    assert_eq!(over_cap.len(), eve_install::MAX_PATH_BYTES + 1);
+
+    let deep = format!(
+        "{{\"name\":\"deep\",\"version\":\"0.1.0\",\"entry\":{},\"files\":[{{\"path\":{},\"sha256\":\"{}\"}}]}}",
+        esc(&at_cap),
+        esc(&at_cap),
+        hash
+    );
+    let source = source_with("src-at-cap", &at_cap, deep);
+    let mut installer = open(&plugins);
+    installer
+        .install_local("deep", &source, &opts(false))
+        .expect("a path of exactly MAX_PATH_BYTES installs");
+    assert!(
+        plugins.join("deep").join(&at_cap).is_file(),
+        "and the deep tree really landed inside the plugin directory"
+    );
+
+    // `entry` stays legal here, so the refusal can only be the *file*
+    // path's length gate: the two sites are separate checks and the
+    // over-long one is the second.
+    let source = source_with(
+        "src-over-cap",
+        "bin/tool",
+        manifest("bin/tool", &[(over_cap.as_str(), Some(&hash))]),
+    );
+    let mut installer = open(&plugins);
+    let err = installer
+        .install_local("deeper", &source, &opts(false))
+        .expect_err("one byte over MAX_PATH_BYTES is refused");
+    assert!(
+        matches!(&err, InstallError::Manifest { reason, .. } if reason == "bad file path"),
+        "the length bound is enforced on the file path: {err:?}"
+    );
+
+    // Nothing above ever wrote outside the plugin root.
+    assert_eq!(
+        std::fs::read(outside.join("sentinel")).unwrap(),
+        b"keep",
+        "no refused path reached outside the source root"
+    );
+}

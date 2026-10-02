@@ -58,7 +58,21 @@ the fs/shell/git precedent). Shape:
 - `entry`: relative path, `Component::Normal` segments only, no
   `..`, no absolute, must be in `files`.
 - `files[].path`: same lexical rules; `sha256` is 64 lowercase
-  hex of the source file bytes.
+  hex of the source file bytes. Both sites are the *same* gate, and
+  they are separate checks, so they are tested separately: a manifest
+  naming `../outside/sentinel`, `a/../b`, `a//b`, `bin/`, `/abs`,
+  `a/./b`, `..`, `.` or an empty path is refused with a typed
+  `Manifest` reason (`bad file path`, or `bad "entry" path` for a
+  traversing entry), a path of exactly `MAX_PATH_BYTES` installs and
+  one byte more is refused, and the outside file a traversing path
+  names is never touched
+  (`manifest_entry_and_file_paths_are_lexical_normal_and_length_bounded`).
+  The only earlier coverage was a five-line unit test on the *private*
+  helper — which never reached a manifest, never touched the length
+  bound, and missed exactly the empty-segment shapes (`//`, leading or
+  trailing `/`) that `Path::components` silently normalizes away. The
+  integration suite covered the *plugin name* only, so a gate that
+  stopped being consulted for `files[].path` would have shipped green.
 - `build` is optional. `approved:false` (or absent) means the
   script MUST NOT run. The installer never flips it; only an
   explicit `approve_build(name)` operator call does.
