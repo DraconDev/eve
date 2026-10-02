@@ -1615,6 +1615,94 @@ fn a_call_count_that_disagrees_with_its_entries_is_refused() {
 /// point that does not exist in the journal. A foreign session is the
 /// simpler claim: a snapshot must never be read into another session at
 /// all.
+/// A malformed stem is skipped even when the file behind it would
+/// decode — the ranking *is* observable, and this document said it was
+/// not.
+///
+/// "Whether the comparison is strictly `>`, and how a malformed stem is
+/// ranked, are not observable through that seam and are deliberately not
+/// asserted." The first half of that is fair: two entries cannot share a
+/// stem, so `>` against `>=` cannot be told apart through `load`. The
+/// second half is wrong. A stem that does not parse is skipped by
+/// `latest`, and the next valid file is loaded instead — so if a loader
+/// ranked a malformed stem at all (zero, or `u64::MAX`), the load would
+/// answer differently: the file behind `snap-abc.snap` can be made
+/// perfectly decodable, so a loader that considered it would return *its*
+/// `covered` instead of the real file's.
+///
+/// The fixture writes such a file: a well-formed snapshot body claiming
+/// `covered = 999`, stored under a name the store would never produce. The
+/// correct load is the real snapshot's 7. That is the ranking, asserted.
+#[test]
+fn a_malformed_stem_is_skipped_even_when_the_file_behind_it_decodes() {
+    let dir = root("malformed-stem");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let snaps = dir.join("core.snapshots");
+    let covered = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|loaded| loaded.map(|loaded| loaded.covered.get()))
+    };
+    assert_eq!(covered().unwrap(), Some(7), "the real snapshot loads");
+
+    // A decodable body claiming a much higher `covered`, under a name the
+    // store never writes. `covered` sits at bytes 27..35, after the
+    // session and branch ids, so the copy is internally consistent.
+    let good = std::fs::read(snaps.join("snap-000007.snap")).expect("the published bytes");
+    let mut forged = good.clone();
+    forged[27..35].copy_from_slice(&999u64.to_le_bytes());
+    let misnamed = snaps.join("snap-not-a-number.snap");
+    std::fs::write(&misnamed, &forged).expect("write");
+
+    assert_eq!(
+        covered().unwrap(),
+        Some(7),
+        "a stem that does not parse is skipped even though the file behind \
+         it decodes and claims a higher covered: a loader that ranked it at \
+         all would answer 999 here"
+    );
+
+    // And the shape of the refusal: the file is not *rejected* either —
+    // it is simply never a candidate, so removing it changes nothing.
+    std::fs::remove_file(&misnamed).expect("cleanup");
+    assert_eq!(
+        covered().unwrap(),
+        Some(7),
+        "so removing it changes nothing: the skip is a selection rule, \
+         not a decode failure"
+    );
+
+    // The case that separates *skipped* from *ranked above*: a malformed
+    // stem ranked last loses to the real snapshot either way, and alone in
+    // a directory a skipped stem leaves nothing to load. Both are checked.
+    //
+    // What this deliberately cannot separate is "skipped" from "ranked at
+    // zero", and that is not an oversight: the `covered` cross-check
+    // refuses a selected file whose covered disagrees with its stem, so a
+    // stem ranked at 0 selecting a body that claims 999 is refused exactly
+    // like a skipped stem selecting nothing. The two are the same answer,
+    // and the fixture above records that rather than pretending otherwise.
+    let alone = root("malformed-stem-alone");
+    let (solo_store, mut solo_ledger) = open_store(&alone);
+    let solo_snaps = alone.join("core.snapshots");
+    std::fs::create_dir_all(&solo_snaps).expect("dir");
+    std::fs::write(solo_snaps.join("snap-also-not-a-number.snap"), &forged).expect("write");
+    assert!(
+        solo_store
+            .load(&session(), &branch(), snap_config())
+            .expect("an empty store is not an error")
+            .is_none(),
+        "alone, an unparseable stem leaves nothing to load at all — it is \
+         never a candidate, so it is neither ranked last nor decoded"
+    );
+}
+
 #[test]
 fn a_snapshot_that_no_longer_matches_its_name_or_session_is_refused() {
     let dir = root("name-and-session-guard");

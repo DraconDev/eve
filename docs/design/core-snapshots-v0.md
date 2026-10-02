@@ -25,9 +25,16 @@ real publication is padded: the difference is invisible until a name the
 store would never produce turns up. It is therefore measured
 (`the_loader_selects_the_highest_covered_snapshot_numerically`), with
 `covered` taken from what the selected file decodes to rather than from any
-path the store reports. Whether the comparison is strictly `>`, and how a
-malformed stem is ranked, are not observable through that seam and are
-deliberately not asserted. At most
+path the store reports. A stem that does not parse is never a candidate,
+which *is* observable and is now asserted
+(`a_malformed_stem_is_skipped_even_when_the_file_behind_it_decodes`: a
+perfectly decodable body claiming `covered = 999` under a name the store
+would never write loses to the real snapshot, and alone in a directory it
+leaves nothing to load at all). Whether the comparison is strictly `>`
+stays unobservable — two entries cannot share a stem — and so does the
+difference between "skipped" and "ranked last", because the `covered`
+cross-check refuses a selected file whose covered disagrees with its stem,
+so both answer the same thing. At most
 one `.snap` is retained after a successful publication, and that is measured
 through the directory rather than through any store report
 (`publication_sweeps_every_snapshot_name_and_only_the_newest_survives`).
