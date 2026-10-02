@@ -91,6 +91,83 @@ fn exec_without_prompt_exits_two() {
     assert_eq!(out.status.code(), Some(2), "usage exits 2");
 }
 
+/// A bad sandbox name and an unknown flag are both CLI usage, and both
+/// refuse with exit 2 — the half of the exit-code table nobody drove.
+///
+/// The table lists three reasons for exit 2 — no prompt, unknown flag,
+/// bad sandbox name — and only the first had a fixture. The other two are
+/// argv parsing, which is the cheapest thing in the binary to get wrong
+/// silently: an unknown sandbox name that defaulted to `off` would hand
+/// an operator an unsandboxed turn while the command line they typed
+/// said otherwise.
+///
+/// The message matters as much as the code, because the whole reason a
+/// bad name is refused rather than guessed is that the operator can be
+/// told what the three legal levels are.
+#[test]
+fn a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess() {
+    let (dir, creds) = eve();
+    let root = dir.join("sess");
+
+    // A bad sandbox name: usage, and the reason names the legal levels.
+    let out = run(
+        &dir,
+        &creds,
+        &[root.to_str().unwrap(), "--sandbox", "bogus", "--", "hi"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a bad sandbox name is CLI usage, not a silent fallback to off"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for level in ["off", "workspace", "read-only"] {
+        assert!(
+            stderr.contains(level),
+            "the refusal names the legal level {level:?}: {stderr:?}"
+        );
+    }
+    // Nothing ran: no session root was written for a refused command
+    // line, so a later legitimate exec is unaffected.
+    assert!(
+        !root.exists(),
+        "a refused usage line creates no session root: {}",
+        root.display()
+    );
+
+    // An unknown flag: also usage.
+    let out = run(
+        &dir,
+        &creds,
+        &[root.to_str().unwrap(), "--nope", "--", "hi"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "an unknown flag is CLI usage too"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).is_empty(),
+        "and it says so on stderr rather than exiting silently"
+    );
+
+    // The control: the three legal names are not usage errors. `off` is
+    // the default level and runs the turn.
+    for level in ["off"] {
+        let root = dir.join(format!("sess-{level}"));
+        let out = run(
+            &dir,
+            &creds,
+            &[root.to_str().unwrap(), "--sandbox", level, "--", "hi"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "--sandbox {level} is a legal level and the turn runs"
+        );
+    }
+}
+
 #[test]
 fn exec_read_only_refuses_shell() {
     let (dir, creds) = eve();

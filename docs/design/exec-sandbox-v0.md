@@ -17,6 +17,16 @@ prints on stdout, and the exit code says what happened.
 - Exit 2: CLI usage (no prompt, unknown flag, bad sandbox name)
   (`exec_without_prompt_exits_two`); each test gets its own session
   root, so the runs are independent (`exec_roots_are_unique_per_test`).
+  Only "no prompt" had a fixture, so the other two reasons — the ones
+  cheapest to get wrong silently — are now driven too: a bad sandbox
+  name is refused rather than **defaulted to `off`**, which would hand an
+  operator an unsandboxed turn while the command line they typed said
+  otherwise, and the refusal names the three legal levels
+  (`a_bad_sandbox_name_or_unknown_flag_is_usage_not_a_guess`, which also
+  checks that a refused usage line writes no session root). The `workspace`
+  path below has no automated coverage **by design** and that is not
+  contradicted here: these fixtures need argv parsing only, not namespace
+  privileges.
 
 A single bare token is always the prompt; naming a root needs a
 prompt too. The turn journals exactly like its interactive twin,
