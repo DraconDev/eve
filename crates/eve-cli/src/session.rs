@@ -690,7 +690,12 @@ fn apply_edit(edit: &Edit) -> Result<String, String> {
         .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
     let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
-        diff.truncate(EDIT_DIFF_MAX);
+        // The cap is a byte count, so the cut can land in the middle of a
+        // multibyte character, and `String::truncate` panics there. Take
+        // the largest complete prefix instead — the same reasoning as
+        // `utf8_prefix` below, which this site is the caller of.
+        let keep = utf8_prefix(&diff, EDIT_DIFF_MAX).len();
+        diff.truncate(keep);
         diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
     }
     Ok(diff)
@@ -1534,7 +1539,12 @@ fn preview_edit(edit: &Edit) -> Result<String, String> {
     let updated = current.replacen(&edit.old, &edit.new, 1);
     let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
-        diff.truncate(EDIT_DIFF_MAX);
+        // The cap is a byte count, so the cut can land in the middle of a
+        // multibyte character, and `String::truncate` panics there. Take
+        // the largest complete prefix instead — the same reasoning as
+        // `utf8_prefix` below, which this site is the caller of.
+        let keep = utf8_prefix(&diff, EDIT_DIFF_MAX).len();
+        diff.truncate(keep);
         diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
     }
     Ok(diff)
@@ -9970,6 +9980,99 @@ mod tests {
 
     /// Under Ask the edit prompt shows the diff; `y` applies it and
     /// the grant records `AllowedByAsk`.
+    /// A capped diff is cut on a character boundary, and the old code
+    /// panicked.
+    ///
+    /// `EDIT_DIFF_MAX` is a byte count and the cut was
+    /// `diff.truncate(EDIT_DIFF_MAX)`, which panics unless that offset
+    /// lands on a char boundary. A diff whose byte 8192 falls inside a
+    /// multibyte character — a long run of `é` in an edited file hits it on
+    /// the first try — took the session down on ordinary content. The same
+    /// file already carries `utf8_prefix` for exactly this hazard, with a
+    /// comment naming it, a screen away from the site that needed it: the
+    /// sibling display cap had been fixed and this one had not. Two sites
+    /// capped a diff this way (`apply_edit` and `preview_edit`), so both
+    /// now take the largest complete prefix.
+    ///
+    /// The assertion here is the *absence of a panic*, and that is not a
+    /// weak claim: a `String` cannot hold a half character, so the split
+    /// is unrepresentable except as the crash. Reverting either site makes
+    /// this test fail by panicking, which is the honest shape for a panic
+    /// regression.
+    ///
+    /// Both capping sites are driven directly rather than through a
+    /// session: the crash is in this code, and going through `/edit` would
+    /// test the prompt projection too, where the truncation notice sits past
+    /// the prompt's own excerpt and is therefore not visible.
+    #[test]
+    fn a_capped_diff_is_cut_on_a_character_boundary() {
+        let files = scratch();
+        let path = files.join("wide.txt");
+        // One long line of two-byte characters, so a byte-indexed cut at
+        // 8192 lands inside one of them.
+        let original: String = "\u{e9}".repeat(6000);
+        let updated: String = "x".repeat(6000);
+        std::fs::write(&path, &original).expect("fixture writes");
+        let edit = Edit {
+            path: path.display().to_string(),
+            old: original.clone(),
+            new: updated.clone(),
+        };
+        std::fs::write(&path, &original).expect("fixture writes");
+        let marker = format!(
+            "\n[\u{2026}diff truncated at {} bytes]",
+            super::EDIT_DIFF_MAX
+        );
+
+        // Each site applies the edit, so the file is rewritten before the
+        // next one or its anchor is gone.
+        for label in ["apply_edit", "preview_edit"] {
+            std::fs::write(&path, &original).expect("fixture writes");
+            let edit = Edit {
+                path: path.display().to_string(),
+                old: original.clone(),
+                new: updated.clone(),
+            };
+            let capped = match label {
+                "apply_edit" => apply_edit(&edit),
+                _ => preview_edit(&edit),
+            }
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(
+                capped.len() <= super::EDIT_DIFF_MAX + marker.len(),
+                "{label}: the capped diff stays inside the bound plus its \
+                 notice: {} bytes",
+                capped.len()
+            );
+            assert!(
+                capped.contains("diff truncated at"),
+                "{label}: a diff past the cap is marked, so a reader can see \
+                 it is not the whole change"
+            );
+            assert!(
+                capped.ends_with(&marker),
+                "{label}: the notice is last, after a complete character"
+            );
+            assert!(
+                !capped.contains('\u{fffd}'),
+                "{label}: no replacement character, so the cut was on a \
+                 boundary rather than through one"
+            );
+            // The Ask preview must not touch the file: the diff it caps is
+            // the same diff, and a preview that applied the edit would
+            // make the approval prompt a lie.
+            let on_disk = std::fs::read_to_string(&path).expect("reads");
+            if label == "apply_edit" {
+                assert_eq!(on_disk, updated, "{label}: the edit applied");
+            } else {
+                assert_eq!(
+                    on_disk, original,
+                    "{label}: a preview leaves the file untouched"
+                );
+            }
+        }
+    }
+
     #[test]
     fn edit_ask_prompts_with_diff() {
         let dir = scratch();

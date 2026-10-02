@@ -18,6 +18,28 @@ dispatches as a real `tool/edit` call through the same gate as
 dispatch fails the call with the cause in the settle frame.
 Denied edits journal the approval record like any denial.
 
+**The 8 KiB cap is a byte cap, so the cut is taken on a character
+boundary.** Two sites cap a diff (`apply_edit`, which journals it, and
+`preview_edit`, which feeds the Ask prompt), and both now take the
+largest complete prefix via `utf8_prefix` rather than `String::truncate`.
+That is not a refinement: `truncate` **panics** when the index is not on
+a character boundary, and a file whose diff crosses byte 8192 inside a
+multibyte character — a long run of `é` in an edited file does it on the
+first try — took the session down on ordinary content. The sibling
+display cap in the same file had already been fixed for this, with a
+comment naming the hazard, a screen away from the site that needed it
+(`a_capped_diff_is_cut_on_a_character_boundary`, which drives both sites
+and fails *by panicking* if either reverts).
+
+One consequence worth stating rather than hiding: the Ask prompt shows
+only the first 2048 **characters** of the capped diff, while the
+truncation notice sits at the 8 KiB mark. A reviewer reading the prompt
+of a very large edit therefore cannot see that the diff was cut — the
+journaled diff carries the notice, the prompt does not.
+(`excerpt_detail` also guards its 2048-char cut with a *byte* length
+check, which is the same unit mismatch in the other direction; it is
+recorded here as a known gap, not as a guarantee.)
+
 The renderer is exact for one-region replacements (the edit
 case) and degrades to one wide hunk for far-apart changes —
 documented, not hidden. No newline-at-EOF tracking in v0
