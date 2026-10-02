@@ -133,6 +133,14 @@ the code remains the final syntax authority.
 | `models` | provider | argv | — | `<provider> [--refresh]` | builtin | no |
 | `model` | provider | session | — | `[id]` | builtin | no |
 | `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
+
+The alias column is not decorative, and the row for
+`` `status` (`state`) `` is the one fixture never resolved: only `/h` was
+pinned as an alias. `state` resolves on the **session** surface and is
+**refused on argv** — a session command reached from a shell has no
+session — and the refusal is a property of the surface rather than of the
+alias, since `/status` is refused there too
+(`the_state_alias_resolves_on_the_session_surface_only`).
 | `plugin` | loadout | argv | — | `<action>` | approval | yes |
 | `loadout` | loadout | session | — | `[default|coding]` | builtin | no |
 | `tools` | tools | session | — | — | builtin | no |

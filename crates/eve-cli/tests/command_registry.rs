@@ -256,3 +256,58 @@ fn argv_unknown_names_use_the_argv_wording_and_carry_suggestions() {
         "the refused token is escaped inside the message: {quoted}"
     );
 }
+
+/// The `/state` alias resolves, and only where the table says it does.
+///
+/// The command table's row is `` `status` (`state`) | session |
+/// session | `state` `` — four columns whose content is entirely
+/// surface-scoping: `state` is an alias, it resolves on the **session**
+/// surface, and it does *not* resolve on the argv surface. The only alias
+/// any fixture resolved was `/h`, so all three parts of that row were
+/// unasserted: an alias removed from the spec, or one that leaked onto
+/// argv, would leave the suite green while the table became false.
+///
+/// The argv half is the one worth pinning. `resolve_argv` is what a shell
+/// user types, and a session-only command reached from argv would run
+/// without the session it is about — so the refusal is the behaviour,
+/// not a limitation.
+#[test]
+fn the_state_alias_resolves_on_the_session_surface_only() {
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+
+    // The alias, on the surface the table names.
+    let canonical = registry
+        .resolve_session("/status")
+        .expect("the canonical name resolves");
+    assert_eq!(canonical.id, CommandId::Status);
+    assert_eq!(canonical.source, InvocationSource::Session);
+
+    let alias = registry
+        .resolve_session("/state")
+        .expect("the alias resolves on the session surface");
+    assert_eq!(
+        alias.id,
+        CommandId::Status,
+        "and names the same command the canonical form does"
+    );
+    assert_eq!(
+        alias.source, canonical.source,
+        "a resolved invocation carries the surface it resolved on, not the \\
+         one it was typed on"
+    );
+
+    // And not on argv: the table's third column says `session`, and a
+    // session command reached from a shell has no session.
+    let refused = registry.resolve_argv(&["state".into()]);
+    assert!(
+        refused.is_err(),
+        "a session-only command must not resolve from argv: {refused:?}"
+    );
+    // The canonical form is refused there too, which is what makes the
+    // refusal a property of the surface rather than of the alias.
+    assert!(
+        registry.resolve_argv(&["status".into()]).is_err(),
+        "and /status itself is argv-refused, so this is the surface rule, \\
+         not an alias rule"
+    );
+}
