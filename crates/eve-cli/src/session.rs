@@ -8324,6 +8324,110 @@ mod tests {
     ///
     /// The truncate half is the opposite policy on purpose: one big file
     /// degrades, with a marker, rather than aborting the turn.
+    /// Naming the same file three times inlines it once and charges the
+    /// budget once.
+    ///
+    /// `expand_mentions` keeps a `seen` set and skips a token it has
+    /// already expanded, and nothing tested it. The budget is the reason
+    /// it matters: the per-turn total is charged from the *kept* bytes of
+    /// each distinct file, so a turn naming one 32 KiB file three times
+    /// sits at 32 KiB and is admitted — where charging per token would
+    /// total 96 KiB and refuse a turn the user had every right to send. A
+    /// self-inflicted denial is the same failure shape as the admission
+    /// bound one, and the budget fixture that does exist only ever names
+    /// *distinct* files, so the dedupe could be dropped without anything
+    /// noticing.
+    ///
+    /// Driven through `expand_mentions` directly rather than the session,
+    /// because the claim is about the expansion itself: the session adds a
+    /// provider and an approval to say the same thing less precisely.
+    #[test]
+    fn a_repeated_mention_is_inlined_and_charged_once() {
+        let files = scratch();
+        // A file of exactly the per-file cap: charged at the cap, not
+        // truncated.
+        let fat_body = format!(
+            "{}\n{}",
+            "fat-sentinel-line",
+            "x".repeat(super::MAX_MENTION_FILE_BYTES - "fat-sentinel-line\n".len())
+        );
+        assert_eq!(fat_body.len(), super::MAX_MENTION_FILE_BYTES);
+        let fat = files.join("fat.txt");
+        std::fs::write(&fat, fat_body.as_bytes()).expect("fixture writes");
+
+        // --- the same file named three times: admitted --------------
+        // Charged once it is 32 KiB, inside the 64 KiB budget. Charged
+        // per token it would be 96 KiB and this turn would be refused.
+        let line = format!("compare @{p} and @{p} and @{p}", p = fat.display());
+        let expanded = expand(&line, "a repeated mention is not a refusal");
+        assert_eq!(
+            expanded.mentions.len(),
+            1,
+            "the same path is expanded once however often it is named"
+        );
+        assert_eq!(
+            expanded.mentions[0].bytes.len(),
+            super::MAX_MENTION_FILE_BYTES,
+            "and what is kept is the whole file"
+        );
+        assert!(
+            !expanded.mentions[0].truncated,
+            "a file at the per-file cap is not truncated"
+        );
+        assert_eq!(
+            expanded.text.matches("fat-sentinel-line").count(),
+            1,
+            "its content appears once, not once per mention"
+        );
+        assert_eq!(
+            expanded.text.matches("<file path=").count(),
+            1,
+            "one fenced block, not three"
+        );
+        assert!(
+            !expanded.text.contains("truncated at"),
+            "and nothing is announced as truncated"
+        );
+
+        // --- the contrast: three *distinct* capped files are refused
+        // Same count, same size, same budget, opposite outcome: the only
+        // difference is the dedupe, so this is what pins it.
+        let mut names = Vec::new();
+        for index in 0..3 {
+            let path = files.join(format!("distinct-{index}.txt"));
+            std::fs::write(&path, fat_body.as_bytes()).expect("fixture writes");
+            names.push(path.display().to_string());
+        }
+        let line = format!("compare @{} @{} @{}", names[0], names[1], names[2]);
+        let error = match expand_mentions(&line) {
+            Ok(_) => panic!("three distinct capped files pass the total budget"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains(&super::MAX_MENTION_TOTAL_BYTES.to_string())
+                && error.contains("refused"),
+            "the refusal names the budget and the outcome: {error}"
+        );
+
+        // --- a small file, for the content count without cap noise ---
+        let small = files.join("small.txt");
+        std::fs::write(&small, b"small body\n").expect("fixture writes");
+        let line = format!("compare @{p} @{p} @{p}", p = small.display());
+        let expanded = expand(&line, "a repeated small mention admits");
+        assert_eq!(expanded.mentions.len(), 1);
+        assert_eq!(expanded.text.matches("small body").count(), 1);
+        assert_eq!(expanded.text.matches("<file path=").count(), 1);
+    }
+
+    /// `expand_mentions` returns a private, `Debug`-less struct, so a
+    /// refusal is reported by hand rather than by `expect`.
+    fn expand(line: &str, what: &str) -> Expanded {
+        match expand_mentions(line) {
+            Ok(expanded) => expanded,
+            Err(error) => panic!("{what}: {error}"),
+        }
+    }
+
     #[test]
     fn mention_budgets_refuse_the_turn_and_truncate_the_file() {
         let dir = scratch();

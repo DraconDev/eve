@@ -39,6 +39,16 @@ deliberately *opposite* policies:
 - Per file: truncate at 32 KiB with a `[…truncated at …]` marker;
   the turn still submits.
 - Per turn: refuse **past** 64 KiB total — never bill half-context.
+  **The budget charges each distinct file once.** A turn naming one
+  32 KiB file three times is admitted, because it costs 32 KiB; charged
+  per token it would cost 96 KiB and the turn would be refused, which is
+  the same self-inflicted denial as an admission bound that is too tight.
+  The dedupe is what makes "past 64 KiB" a statement about content rather
+  than about typing
+  (`a_repeated_mention_is_inlined_and_charged_once`: one mention, one
+  fenced block, one copy of the content, and — as the contrast that gives
+  it meaning — three *distinct* capped files are refused, so only the
+  dedupe separates the two outcomes).
   "Past" is load-bearing: a turn landing on exactly 64 KiB is inside the
   budget and is admitted
   (`the_per_turn_mention_budget_admits_exactly_the_limit_and_refuses_past_it`).
