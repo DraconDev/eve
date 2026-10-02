@@ -695,3 +695,66 @@ fn gapped_replay_aborts_and_complete_replay_converges() {
     assert_eq!(cursor.consumed().map(|s| s.get()), Some(7));
     assert_eq!(reducer.applied, vec![1, 2, 3, 4, 5, 6, 7]);
 }
+
+/// A replayed record **above** the captured high-water is left for the
+/// live join, never folded into the reducer.
+///
+/// The contract is "fold every replayed record with sequence above the
+/// resume point **and at or below H**" — two conditions, and only the
+/// first of them was exercised. Every fixture in this file goes through
+/// `cycle`, which **pre-filters** the replayed frames to `<= h` before
+/// calling `catch_up`, so the cursor's own `within` check never saw a
+/// record above the bound. The production caller computes
+/// `high = replayed.last()` and passes it, so the guard was dead there too
+/// for the same reason. Nothing anywhere fed `catch_up` a record it was
+/// meant to refuse.
+///
+/// That is the whole point of capture-then-replay: H is what was *durable*
+/// at capture, so folding above it would apply a record the owner has not
+/// confirmed, and would advance the resume point past it — after which
+/// the live join has nothing left to deliver for it.
+#[test]
+fn replay_above_the_captured_high_water_is_left_for_the_live_join() {
+    let mut cursor = ResyncCursor::new(session());
+    let mut reducer = CallStateReducer::default();
+    let replayed: Vec<EventEnvelope> = [1u64, 2, 3, 4]
+        .into_iter()
+        .map(|seq| decode_envelope(&message(seq)).expect("frame decodes"))
+        .collect();
+
+    // H = 3: sequences 1..=3 are folded, 4 is not.
+    let applied = cursor
+        .catch_up(
+            &mut reducer,
+            replayed.clone(),
+            Some(Sequence::new(3).unwrap()),
+        )
+        .expect("a record above H is skipped, not a gap");
+    assert_eq!(applied, 3, "only the records at or below H are applied");
+    assert_eq!(
+        reducer.applied,
+        vec![1, 2, 3],
+        "and 4 never reached the reducer"
+    );
+    assert_eq!(
+        cursor.consumed(),
+        Some(Sequence::new(3).unwrap()),
+        "the resume point advances to H, not past it"
+    );
+
+    // The same replay with no bound folds everything: `None` is the other
+    // arm of the same check, and pinning it keeps this fixture from being
+    // read as "records above H are always dropped".
+    let mut unbounded = ResyncCursor::new(session());
+    let mut all = CallStateReducer::default();
+    let applied = unbounded
+        .catch_up(&mut all, replayed, None)
+        .expect("with no captured high-water there is no bound to skip past");
+    assert_eq!(applied, 4, "an unbounded catch-up folds the whole replay");
+    assert_eq!(all.applied, vec![1, 2, 3, 4]);
+    assert_eq!(
+        unbounded.consumed(),
+        Some(Sequence::new(4).unwrap()),
+        "and the resume point follows the last record folded"
+    );
+}

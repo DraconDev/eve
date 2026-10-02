@@ -25,6 +25,17 @@ marks unknown, EVE-12).
    decodes foreign-session aborts the cycle rather than skipping facts
    (`foreign_session_aborts_the_cycle`, with a gap refusing rather than
    silently skipping in `gapped_replay_aborts_and_complete_replay_converges`).
+   **The "at or below H" half had no fixture at all.** Every replay fixture
+   goes through the `cycle` helper, which *pre-filters* the replayed frames
+   to `<= h` before calling `catch_up` — so the cursor's own bound never saw
+   a record above H, and the production caller computes
+   `high = replayed.last()`, which makes it true by construction there too.
+   The guard was dead in every fixture and in production: with it removed,
+   a record the owner had not confirmed would be folded and the resume
+   point would advance past it, leaving the live join nothing to deliver
+   (`replay_above_the_captured_high_water_is_left_for_the_live_join`, which
+   also pins that `None` — no captured high-water — folds the whole replay,
+   so the rule reads as a bound and not as a filter).
 4. **Join live.** Drain the subscriber bulk ring and fold events strictly
    above the resume point. Events at or below it are duplicates — the
    capture-to-drain window overlaps replay by construction, and gap
