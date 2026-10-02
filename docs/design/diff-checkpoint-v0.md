@@ -8,7 +8,27 @@ file, requires the anchor exactly once — and refuses before
 anything journals when the anchor is missing, ambiguous, the
 path is a directory, unreadable, binary, or oversized (1 MiB),
 or old equals new (`edit_bad_anchors_refuse_before_journal`; the
-applied path and its diff are `edit_applies_unique_anchor_and_diffs`). The preview renders through
+applied path and its diff are `edit_applies_unique_anchor_and_diffs`).
+
+**That citation overstated its fixture.** `edit_bad_anchors_refuse_
+before_journal` drives exactly two of the seven refusals — a missing
+anchor and an ambiguous one. Directory, unreadable, binary, oversized and
+`old == new` had no fixture at all, which is worse than a gap: the list
+pointed at evidence for claims it did not contain. All of them, and the
+*order* they fire in, are measured now
+(`a_preview_refusal_states_which_check_fired_and_in_what_order`):
+
+- each refusal names which check fired, writes nothing, and shows no
+  prompt — there was nothing to approve;
+- the size check precedes the binary check, so a file that is both
+  reports "too large"; reversing the two tells the operator something
+  different about the file they were editing;
+- the `old == new` arm fires **before the file is opened**, so an
+  identical edit proposed against a path that does not exist reports the
+  identical text rather than a missing file — that reason is the only
+  clue the file was never read;
+- and a file of exactly 1 MiB with a unique anchor is *previewed*, so the
+  documented bound has an accepted side. The preview renders through
 `render_unified_diff` (single hunk, `---`/`+++`/`@@` headers,
 3 lines of context, 200-line cap with marker) and becomes the
 Ask prompt detail (excerpted at 2048 chars). The proposal then

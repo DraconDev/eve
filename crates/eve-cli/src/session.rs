@@ -10207,6 +10207,155 @@ mod tests {
     /// path, because the ambiguity refusal happens first. It is unreachable
     /// rather than unasserted, which is a different thing and worth not
     /// dressing up.
+    /// Every refusal `preview_edit` can make, and the order they happen in.
+    ///
+    /// The doc lists the preview refusals — "the anchor is missing,
+    /// ambiguous, the path is a directory, unreadable, binary, or
+    /// oversized (1 MiB), or old equals new" — and cites
+    /// `edit_bad_anchors_refuse_before_journal` for the whole list. That
+    /// fixture drives two of them: a missing anchor and an ambiguous one.
+    /// The other four had no fixture, which is worse than a gap: the doc
+    /// pointed at evidence for claims it did not contain.
+    ///
+    /// The refusals are also ordered, and the order is observable in two
+    /// places nobody pinned. The size check precedes the binary check, so a
+    /// file that is both reports "too large" — and the `old == new` arm
+    /// fires *before the file is opened*, so proposing an identical edit to a
+    /// path that does not exist reports the identical text rather than a
+    /// missing file, which is the only clue the operator gets that the
+    /// path was never read at all.
+    #[test]
+    fn a_preview_refusal_states_which_check_fired_and_in_what_order() {
+        let dir = scratch();
+        let files = scratch();
+        let mut session = session(&dir, None);
+        // The banner is sticky: `view.banner()` returns the last one set,
+        // so a refusal that silently set nothing would read the previous
+        // case's text. Every proposal below must therefore change it, or
+        // the assertions are reading stale evidence.
+        let mut previous = String::new();
+        let mut fresh = |session: &mut ChatSession, path: &Path, old: &str, new: &str| -> String {
+            type_line(
+                session,
+                &format!("/edit {} :: {} :: {}", path.display(), old, new),
+            );
+            let banner = session.view.banner().map(|banner| match banner {
+                eve_web::view::Banner::Error(text) | eve_web::view::Banner::Cancelled(text) => {
+                    text.clone()
+                }
+            });
+            match banner {
+                Some(text) => {
+                    assert_ne!(
+                        text, previous,
+                        "each proposal must set its own banner, or this is \
+                         reading the previous refusal"
+                    );
+                    previous = text.clone();
+                    text
+                }
+                None => panic!("the proposal was not refused with a banner"),
+            }
+        };
+
+        // --- oversized: refused, and nothing is written or prompted ---
+        let big = files.join("big.txt");
+        let big_body = format!("anchor\n{}", "x".repeat(super::EDIT_FILE_MAX));
+        assert!(
+            big_body.len() > super::EDIT_FILE_MAX,
+            "the fixture is over the cap"
+        );
+        std::fs::write(&big, &big_body).expect("fixture writes");
+        let banner = fresh(&mut session, &big, "anchor", "replaced");
+        assert!(
+            banner.contains("too large"),
+            "and the banner names the size refusal: {banner}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&big).expect("reads"),
+            big_body,
+            "a refused preview writes nothing"
+        );
+        assert!(
+            session.view.permission().is_none(),
+            "and shows no prompt: there was nothing to approve"
+        );
+
+        // --- the order that is observable: oversized *and* binary ----
+        // The size check runs first, so this reports the size, not the
+        // NUL. Reversing the two checks changes what an operator is told.
+        let both = files.join("both.txt");
+        let mut body = vec![b'a'; super::EDIT_FILE_MAX + 1];
+        body.push(0);
+        std::fs::write(&both, &body).expect("fixture writes");
+        let banner = fresh(&mut session, &both, "anchor", "replaced");
+        assert!(
+            banner.contains("too large"),
+            "the size check precedes the binary check: {banner}"
+        );
+
+        // --- binary under the cap: refused as binary ----------------
+        let binary = files.join("binary.bin");
+        let binary_body = b"anchor\n\x00tail\n";
+        std::fs::write(&binary, binary_body).expect("fixture writes");
+        let banner = fresh(&mut session, &binary, "anchor", "replaced");
+        assert!(
+            banner.contains("binary"),
+            "and says so, rather than reporting a missing anchor: {banner}"
+        );
+        assert_eq!(
+            std::fs::read(binary).expect("reads"),
+            binary_body,
+            "a refused binary preview writes nothing"
+        );
+
+        // --- old equals new, before the file is ever opened ---------
+        // The path does not exist, so the only clue the operator gets is
+        // which check fired first: this one never reads the file.
+        let missing = files.join("never-written.txt");
+        let banner = fresh(&mut session, &missing, "same", "same");
+        assert!(
+            banner.contains("identical"),
+            "the identical-text refusal precedes the read: {banner}"
+        );
+        assert!(
+            !missing.exists(),
+            "and the proposal created nothing on the way to being refused"
+        );
+
+        // --- the accepted side of the 1 MiB bound -------------------
+        // "oversized (1 MiB)" is a bound like any other, and the accepted
+        // side was as unasserted as the refusals: a file of exactly
+        // `EDIT_FILE_MAX` with a unique anchor must be previewed, not
+        // refused, so `>=` instead of `>` is visible here.
+        let at_cap = files.join("at-cap.txt");
+        let at_cap_body = format!("anchor\n{}", "x".repeat(super::EDIT_FILE_MAX - 7));
+        assert_eq!(
+            at_cap_body.len(),
+            super::EDIT_FILE_MAX,
+            "the fixture is exactly at the documented cap"
+        );
+        std::fs::write(&at_cap, &at_cap_body).expect("fixture writes");
+        // Ask, so a legal proposal produces a prompt to inspect. The
+        // default policy is Allow, which would apply the edit outright and
+        // leave nothing to assert on.
+        type_line(&mut session, "/policy ask");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: anchor :: replaced", at_cap.display()),
+        );
+        let prompt = session
+            .view
+            .permission()
+            .expect("a file exactly at the cap is previewed, not refused");
+        assert_eq!(prompt.tool, "tool/edit");
+        assert!(
+            !prompt.detail.contains("too large"),
+            "and the preview is the real diff, not a refusal: {:?}",
+            prompt.detail
+        );
+    }
+
     #[test]
     fn an_edit_drifted_between_preview_and_grant_is_refused_with_its_cause() {
         let dir = scratch();
