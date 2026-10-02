@@ -1203,3 +1203,113 @@ fn the_hunk_carries_exactly_three_lines_of_context() {
         "a change on the last line shows three above and none below"
     );
 }
+
+/// A pure insertion or deletion renders a hunk with an **empty side**,
+/// and its `@@` counts differ — which is the shape `/diff` reads when it
+/// reports "both sides' counts".
+///
+/// The sibling fixture only changes a line's *content*, so both sides of
+/// its hunk always have a line in them. A one-sided hunk is the shape an
+/// `/edit` produces whenever the new text is a different length from the
+/// old — appending a line, or removing one — and it is the case where the
+/// two counts in the header differ, so an off-by-one in either is
+/// invisible to everything in the suite today. `@@ -1,3 +1,4 @@` for an
+/// appended line is the whole content of the claim.
+///
+/// The adjacent case is the sharp one: appending a line makes the common
+/// prefix the entire old file, so a guard that tested only the old side
+/// would report "(no changes)" for a file that did change.
+#[test]
+fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
+    use eve_web::view::render_unified_diff;
+
+    let changed = |diff: &str| -> Vec<String> {
+        diff.lines()
+            .skip_while(|line| !line.starts_with("@@ "))
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    };
+
+    // --- a pure insertion: three lines in context, one added -------
+    let before = "a\nb\nc\n";
+    let after = "a\nb\nc\nd\n";
+    let diff = render_unified_diff("i.txt", before, after);
+    assert_eq!(
+        diff.lines().nth(2),
+        Some("@@ -1,3 +1,4 @@"),
+        "the header counts both sides, and they differ by the added line"
+    );
+    let hunk = changed(&diff);
+    assert_eq!(
+        hunk,
+        vec![
+            " a".to_string(),
+            " b".to_string(),
+            " c".to_string(),
+            "+d".to_string()
+        ],
+        "the added line is the only change, with the whole old file as \\
+         context — the prefix is the entire old side, so there is nothing \\
+         to remove"
+    );
+    assert!(
+        !hunk.iter().any(|line| line.starts_with('-')),
+        "and nothing is marked as removed"
+    );
+
+    // --- a pure deletion: the mirror, and the counts move the other way
+    let before = "a\nb\nc\nd\ne\n";
+    let after = "a\nb\nd\ne\n";
+    let diff = render_unified_diff("d.txt", before, after);
+    assert_eq!(
+        diff.lines().nth(2),
+        Some("@@ -1,5 +1,4 @@"),
+        "a deleted line makes the old side longer, not the new one"
+    );
+    let hunk = changed(&diff);
+    assert_eq!(
+        hunk,
+        vec![
+            " a".to_string(),
+            " b".to_string(),
+            "-c".to_string(),
+            " d".to_string(),
+            " e".to_string()
+        ],
+        "and nothing is marked as added"
+    );
+
+    // --- an append is not "no changes" ------------------------------
+    // The guard that produces "(no changes)" compares the common prefix
+    // with both sides' lengths; for an append the prefix *is* the whole
+    // old file, so testing only the old side would call a changed file
+    // unchanged. The `assert_ne!` below is the assertion written for that
+    // mutation, though in practice it fires one line earlier — a broken
+    // guard makes this diff literally "(no changes)", so the header-count
+    // assertion above catches it first. Kept because it states the claim
+    // on its own terms rather than as a side effect.
+    assert_ne!(
+        render_unified_diff("i.txt", before, after),
+        "(no changes)",
+        "an appended line is a change"
+    );
+    assert_eq!(
+        render_unified_diff("same.txt", before, before),
+        "(no changes)",
+        "while identical inputs stay a no-change report"
+    );
+
+    // --- and the counts track the real side lengths, not one of them -
+    // A copy-paste slip that sized both counts from `new_lines` would be
+    // invisible on every content change (where the sides are equal) and
+    // wrong on exactly these.
+    let before = "x\ny\nz\n";
+    let after = "x\ny\nz\n1\n2\n";
+    let diff = render_unified_diff("g.txt", before, after);
+    assert_eq!(
+        diff.lines().nth(2),
+        Some("@@ -1,3 +1,5 @@"),
+        "two appended lines: the new side is five, the old side three"
+    );
+}

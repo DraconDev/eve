@@ -43,7 +43,19 @@ both sides: a change in the middle of a twelve-line file shows exactly
 three above and three below and reports `@@ -4,7 +4,7 @@`; a change on
 line two shows the one line above it that exists and three below; a change
 on the last line is the mirror image
-(`the_hunk_carries_exactly_three_lines_of_context`). The proposal then
+(`the_hunk_carries_exactly_three_lines_of_context`).
+
+**A one-sided hunk was never rendered either.** Every fixture changes a
+line's *content*, so both sides of the hunk always carry a line — but an
+`/edit` that appends or removes a line produces a hunk with an empty
+side, and that is exactly the shape whose two `@@` counts differ, which
+is what `/diff` reports when it names both sides. Appending a line makes
+the common prefix the whole old file, so a guard that tested only the old
+side would report "(no changes)" for a file that did change; sizing both
+counts from the old side would be invisible on every content change and
+wrong on exactly these. All of it is pinned, insertion and deletion and
+the counts both ways
+(`a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change`). The proposal then
 dispatches as a real `tool/edit` call through the same gate as
 `tool/shell`: the grant journals the full diff (capped at
 8 KiB) as the call output; a TOCTOU drift between preview and
