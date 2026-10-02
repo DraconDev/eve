@@ -1110,9 +1110,11 @@ mod tests {
         assert!(matches!(error, GoalError::Corrupt(_)));
     }
 
-    /// Appends a well-formed `progress` record naming `goal_id`, exactly
-    /// as `report` would write it, straight through the segment writer.
-    fn append_progress_for(goals_dir: &Path, goal_id: &str, percent: u8) {
+    /// Appends one goal record body straight through the segment writer,
+    /// bypassing the API so a fixture can forge what the ledger would
+    /// never write itself. `fields` is the space-delimited tail after
+    /// `v=1`.
+    fn append_goal_record(goals_dir: &Path, fields: &str) {
         let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
             goals_dir,
             SessionId::new("session-1").unwrap(),
@@ -1128,15 +1130,7 @@ mod tests {
         let parent = writer.high_water();
         let sequence = parent.unwrap().next().unwrap();
         let mut payload = GOAL_SCHEMA.as_bytes().to_vec();
-        payload.extend_from_slice(
-            format!(
-                "\nv=1 kind=progress goal={} percent={percent} current={} next={}",
-                hex(goal_id.as_bytes()),
-                hex(b"current"),
-                hex(b"next")
-            )
-            .as_bytes(),
-        );
+        payload.extend_from_slice(format!("\nv=1 {fields}").as_bytes());
         let event = EventEnvelope {
             session: SessionId::new("session-1").unwrap(),
             branch: BranchId::new("main").unwrap(),
@@ -1150,6 +1144,112 @@ mod tests {
         };
         writer.append(encode_envelope(&event).as_bytes()).unwrap();
         writer.commit().unwrap();
+    }
+
+    /// A `progress` record shaped exactly as `report` writes it.
+    fn progress_fields(goal_id: &str, percent: u8) -> String {
+        format!(
+            "kind=progress goal={} percent={percent} current={} next={}",
+            hex(goal_id.as_bytes()),
+            hex(b"current"),
+            hex(b"next")
+        )
+    }
+
+    /// A second `opened` record while a goal is active is corruption,
+    /// and only on the replay path.
+    ///
+    /// Step 1 of the contract says "Reject unless no goal is currently
+    /// active: one active goal per session", and `apply` enforces it on
+    /// replay with "opened while a goal is active". The only fixture
+    /// behind that rule is `second_open_while_active_journals_nothing`,
+    /// which drives the **API** — `open_goal` returns `GoalActive` before
+    /// anything is written. Nothing exercised the replay arm, which is
+    /// the one that matters on resume: a journal holding two `opened`
+    /// records with no terminal between them is exactly what a partial
+    /// write, a hand-edited file, or a merge of two ledgers looks like.
+    ///
+    /// The replay is silently destructive without the check. The second
+    /// `opened` replaces the live goal — its objective is what the caller
+    /// then reads — and the minted counter advances with it, so the next
+    /// `goal/open` mints `goal-3` and `goal-2` is skipped: the ledger's
+    /// own "never-reused identity" promise, with an identity nobody ever
+    /// used.
+    ///
+    /// The contrast is the half that keeps the guard honest: two
+    /// `opened` records separated by a terminal one are ordinary history,
+    /// replay fine, and the second goal's identity follows on without a
+    /// gap. A fix that refused every second `opened` would fail here.
+    #[test]
+    fn a_second_opened_record_while_a_goal_is_active_fails_replay() {
+        let reopen = |dir: &Path| {
+            GoalLedger::open(
+                &dir.join("goals"),
+                SessionId::new("session-1").unwrap(),
+                BranchId::new("main").unwrap(),
+                JournalConfig::default(),
+            )
+        };
+        let opened_fields = |goal_id: &str, objective: &str| {
+            format!(
+                "kind=opened goal={} objective={}",
+                hex(goal_id.as_bytes()),
+                hex(objective.as_bytes())
+            )
+        };
+
+        // --- two live opens: the second never happened ---------------
+        let dir = temp("double-open-replay");
+        {
+            let mut goals = ledger(&dir);
+            goals.open_goal("the real objective").unwrap();
+        }
+        // A well-formed open for an identity that was never minted, with
+        // no terminal record in between.
+        append_goal_record(
+            &dir.join("goals"),
+            &opened_fields(&format!("{GOAL_ID_PREFIX}7"), "a forged objective"),
+        );
+        let error = reopen(&dir).expect_err("two open goals at once is corruption");
+        assert!(
+            matches!(error, GoalError::Corrupt(_)),
+            "and it is corruption, not something a caller may wave through: {error:?}"
+        );
+
+        // --- the contrast: a terminal between them is ordinary ------
+        let dir = temp("sequential-open-replay");
+        {
+            let mut goals = ledger(&dir);
+            let first = goals.open_goal("first objective").unwrap();
+            assert_eq!(first.as_str(), format!("{GOAL_ID_PREFIX}1"));
+            goals.complete().unwrap();
+            let second = goals.open_goal("second objective").unwrap();
+            assert_eq!(
+                second.as_str(),
+                format!("{GOAL_ID_PREFIX}2"),
+                "the counter follows on with no gap"
+            );
+        }
+        let mut reopened = reopen(&dir).expect("two goals in sequence are ordinary history");
+        let active = reopened.active().expect("the second goal is active");
+        assert_eq!(
+            active.goal.as_str(),
+            format!("{GOAL_ID_PREFIX}2"),
+            "and replay resolves to the last one"
+        );
+        assert_eq!(active.objective, b"second objective");
+        // The counter survived the replay: the next mint continues at 3
+        // rather than restarting or skipping. The active goal has to be
+        // closed first, which is the API's own rule, not this fixture's.
+        reopened.complete().expect("the replayed goal completes");
+        let next = reopened
+            .open_goal("third objective")
+            .expect("a goal can still be opened");
+        assert_eq!(
+            next.as_str(),
+            format!("{GOAL_ID_PREFIX}3"),
+            "so a resumed ledger never reuses or skips an identity"
+        );
     }
 
     /// A well-formed `progress` record naming a *different* goal is
@@ -1202,7 +1302,7 @@ mod tests {
             // is exactly the "terminal records are final" case.
             goals.open_goal("second objective").unwrap();
         }
-        append_progress_for(&dir.join("goals"), &previous, 90);
+        append_goal_record(&dir.join("goals"), &progress_fields(&previous, 90));
         let error = reopen(&dir).expect_err("progress naming a completed goal is corruption");
         assert!(
             matches!(error, GoalError::Corrupt(_)),
@@ -1222,7 +1322,7 @@ mod tests {
             "the forged id sorts after the minted one, so an ordering \
              comparison would let it through: {never_opened}"
         );
-        append_progress_for(&dir.join("goals"), &never_opened, 90);
+        append_goal_record(&dir.join("goals"), &progress_fields(&never_opened, 90));
         assert!(
             matches!(reopen(&dir), Err(GoalError::Corrupt(_))),
             "progress for a goal that was never opened is corruption too"
@@ -1241,7 +1341,7 @@ mod tests {
                 .as_str()
                 .to_string();
         }
-        append_progress_for(&dir.join("goals"), &active, 90);
+        append_goal_record(&dir.join("goals"), &progress_fields(&active, 90));
         let reopened = reopen(&dir).expect("progress for the active goal replays");
         assert_eq!(
             reopened.active().expect("still active").percent,

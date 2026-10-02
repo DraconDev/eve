@@ -18,7 +18,19 @@ never contend with it.
 
 1. Reject unless no goal is currently active: one active goal per
    session. A terminal `GoalCompleted`/`GoalBlocked` record must
-   close the active goal before another opens.
+   close the active goal before another opens. **Replay enforces the
+   same rule**, and that half needed its own fixture: the existing one
+   drives the API, where `open_goal` refuses before anything is
+   written, while a journal holding two `opened` records with no
+   terminal between them is what a partial write or a hand-edited file
+   looks like. The replay check is the one that matters on resume, and
+   without it the second `opened` silently replaces the live goal and
+   advances the mint counter, so the next `goal/open` mints `goal-3` and
+   skips an identity nobody used
+   (`a_second_opened_record_while_a_goal_is_active_fails_replay`, which
+   also pins the half that keeps the guard honest: two opens separated
+   by a terminal one are ordinary history, and a resumed ledger
+   continues minting without a gap).
 2. Validate the objective against the byte bound and mint a
    `goal-` prefixed identity.
 3. Commit `GoalOpened` before returning. No goal without a record.
