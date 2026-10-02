@@ -134,6 +134,19 @@ the code remains the final syntax authority.
 | `model` | provider | session | — | `[id]` | builtin | no |
 | `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
 
+The trust column is equally load-bearing and was pinned the same way:
+the listing fixture checked only that every entry carries a `trust=`
+marker, so the *level* was free — a command dropped from `approval` to
+`builtin` keeps its marker and the palette then tells an operator that
+`/edit` needs no approval when the gate still asks. Exactly seven
+commands are not `builtin`, at exactly these levels:
+`compact`, `plugin`, `policy`, `restore` and `edit` are `approval`;
+`docs` and `trust` are `project`
+(`the_trust_levels_the_table_lists_are_assigned_to_the_right_commands`,
+read from the rendered listing, so the fixture fails on a downgrade *and*
+on a wrong level — collapsing `approval` into `project` misdescribes the
+blast radius of three commands).
+
 The last column is not decoration, and its membership is pinned: the
 warned-about set is exactly the seven commands marked `yes` — `compact`,
 `edit`, `plugin`, `policy`, `restore`, `trust`, `undo` — and no others

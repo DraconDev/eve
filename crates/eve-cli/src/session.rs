@@ -6882,6 +6882,71 @@ mod tests {
         );
     }
 
+    /// The trust level is per command, and the seven non-`builtin` ones
+    /// are pinned.
+    ///
+    /// The same listing fixture checks that every entry carries a
+    /// `trust=` marker and nothing more, so the *level* was unpinned: a
+    /// command dropped from `approval` to `builtin` keeps its marker, its
+    /// rendering is unchanged in shape, and the palette then tells an
+    /// operator that `/edit` needs no approval when the gate still asks.
+    ///
+    /// Only the non-`builtin` assignments are listed, as a closed set, so
+    /// the fixture fails both ways — a downgrade and a wrong level. The
+    /// pair that matters most is `approval` versus `project`: `/policy`
+    /// and `/edit` are approval-gated while `/trust` and `/docs` are
+    /// project-scoped, so collapsing them into one level misdescribes the
+    /// blast radius of three commands.
+    #[test]
+    fn the_trust_levels_the_table_lists_are_assigned_to_the_right_commands() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/");
+        let listing = system_lines(&session)
+            .into_iter()
+            .find(|line| line.contains("eve commands:"))
+            .expect("/help lists commands");
+
+        let mut levels: Vec<(String, String)> = Vec::new();
+        for line in listing.lines().map(str::trim_start) {
+            let Some(rest) = line.strip_prefix('/') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let (Some(name), Some(trust)) = (
+                fields.next(),
+                fields.find_map(|field| field.strip_prefix("trust=")),
+            ) else {
+                continue;
+            };
+            // `trust=approval;` carries the separator; the level ends at
+            // the next `;` or the closing bracket.
+            let level = trust
+                .trim_end_matches(';')
+                .trim_end_matches(']')
+                .to_string();
+            if level != "builtin" {
+                levels.push((name.to_string(), level));
+            }
+        }
+        levels.sort();
+        assert_eq!(
+            levels,
+            vec![
+                ("compact".to_string(), "approval".to_string()),
+                ("docs".to_string(), "project".to_string()),
+                ("edit".to_string(), "approval".to_string()),
+                ("plugin".to_string(), "approval".to_string()),
+                ("policy".to_string(), "approval".to_string()),
+                ("restore".to_string(), "approval".to_string()),
+                ("trust".to_string(), "project".to_string()),
+            ],
+            "exactly these commands are not builtin, at exactly these trust \
+             levels: the palette's trust column is what an operator reads \
+             before typing one"
+        );
+    }
+
     /// Bare `/` lists the commands instead of erroring.
     /// A `/` typed on an **empty** composer opens the palette; a `/`
     /// typed after text is composer text.
