@@ -31,7 +31,19 @@ pointed at evidence for claims it did not contain. All of them, and the
   documented bound has an accepted side. The preview renders through
 `render_unified_diff` (single hunk, `---`/`+++`/`@@` headers,
 3 lines of context, 200-line cap with marker) and becomes the
-Ask prompt detail (excerpted at 2048 chars). The proposal then
+Ask prompt detail (excerpted at 2048 chars).
+
+The **radius** was asserted nowhere. The sibling fixture pins the header
+shape and the 200-line bound, but it changes line 3 of a five-line file,
+where any radius from 2 upward shows the same single line plus the rest —
+so nothing noticed the constant moving, or that `@@`'s counts, which are
+derived from it, moved with it. Three lines either side is what makes the
+hunk readable rather than a whole-file wall, so it is now pinned from
+both sides: a change in the middle of a twelve-line file shows exactly
+three above and three below and reports `@@ -4,7 +4,7 @@`; a change on
+line two shows the one line above it that exists and three below; a change
+on the last line is the mirror image
+(`the_hunk_carries_exactly_three_lines_of_context`). The proposal then
 dispatches as a real `tool/edit` call through the same gate as
 `tool/shell`: the grant journals the full diff (capped at
 8 KiB) as the call output; a TOCTOU drift between preview and

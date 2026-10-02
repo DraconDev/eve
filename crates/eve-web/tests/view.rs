@@ -1093,3 +1093,113 @@ fn undo_removes_only_the_last_exchange() {
     );
     assert_eq!(view.lines()[0].text, "a banner");
 }
+
+/// The hunk carries exactly **3 lines of context** on each side.
+///
+/// The design note says the renderer emits a single hunk with "`---`/
+/// `+++`/`@@` headers, 3 lines of context", and the sibling fixture pins
+/// the header shape and the 200-line bound. The context *radius* was
+/// never asserted: that fixture changes line 3 of a five-line file, where
+/// any radius from 2 upward shows the same single line plus the rest.
+/// Nothing noticed that the constant moved, or that `@@`'s counts — which
+/// are derived from it — moved with it.
+///
+/// The radius is what makes the diff readable rather than a whole-file
+/// wall, so it is worth pinning from both sides: the full three lines
+/// around a change in the middle of a long file, and fewer at the edges,
+/// because a file whose change is on line two has no line one to show.
+#[test]
+fn the_hunk_carries_exactly_three_lines_of_context() {
+    use eve_web::view::render_unified_diff;
+
+    let numbered = |lines: usize| -> String {
+        (1..=lines)
+            .map(|n| format!("line{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let body = |diff: &str| -> Vec<String> {
+        diff.lines()
+            .skip_while(|line| !line.starts_with("@@ "))
+            .skip(1)
+            .map(str::to_string)
+            .collect()
+    };
+
+    // A change in the middle of a twelve-line file: three unchanged lines
+    // above it, three below, and nothing else.
+    let before = numbered(12);
+    let after = before.replace("line7", "line7-changed");
+    let diff = render_unified_diff("c.txt", &before, &after);
+    let hunk = body(&diff);
+    let shown: Vec<String> = hunk
+        .iter()
+        .filter(|line| line.starts_with(' ') || line.starts_with('-') || line.starts_with('+'))
+        .cloned()
+        .collect();
+    let expected: Vec<String> = ["line4", "line5", "line6"]
+        .iter()
+        .map(|line| format!(" {line}"))
+        .chain([
+            "-line7".to_string(),
+            "+line7-changed".to_string(),
+            " line8".to_string(),
+            " line9".to_string(),
+            " line10".to_string(),
+        ])
+        .collect();
+    assert_eq!(
+        shown, expected,
+        "three lines of context either side of the change, and no more"
+    );
+    // The header's counts are derived from the radius, so they are part of
+    // the same claim: the hunk spans lines 4..10, which is seven lines.
+    assert!(
+        diff.contains("@@ -4,7 +4,7 @@"),
+        "and the header reports the span the context produced: {}",
+        diff.lines().nth(2).unwrap_or("<no header>")
+    );
+
+    // At the edge there is nothing to show, and the radius is capped by
+    // what exists rather than padded.
+    let before = numbered(12);
+    let after = before.replace("line2", "line2-changed");
+    let diff = render_unified_diff("d.txt", &before, &after);
+    let shown: Vec<String> = body(&diff)
+        .iter()
+        .filter(|line| line.starts_with(' '))
+        .cloned()
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            " line1".to_string(),
+            " line3".to_string(),
+            " line4".to_string(),
+            " line5".to_string()
+        ],
+        "a change on line two shows one line above it and three below: \\
+         the radius is capped by what exists"
+    );
+
+    // And a change on the *last* line is the mirror image, which is what
+    // makes the first case's asymmetry meaningful rather than a typo.
+    let before = numbered(12);
+    let after = before.replace("line12", "line12-changed");
+    let diff = render_unified_diff("e.txt", &before, &after);
+    let shown: Vec<String> = body(&diff)
+        .iter()
+        .filter(|line| line.starts_with(' '))
+        .cloned()
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            " line9".to_string(),
+            " line10".to_string(),
+            " line11".to_string()
+        ],
+        "a change on the last line shows three above and none below"
+    );
+}
