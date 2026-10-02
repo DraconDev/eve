@@ -15,7 +15,7 @@
 //! structs, moves `gpt-4o` ahead of `gpt-4o-mini` and over-bills the
 //! cheap model by roughly sixteen times with no error anywhere.
 
-use eve_provider::{cost_estimate_usd_micro, Usage};
+use eve_provider::{cost_estimate_usd_micro, Usage, PRICING_VERSION};
 
 /// One million prompt and one million completion tokens, so a row's two
 /// rates sum to exactly one entry in the table.
@@ -205,4 +205,93 @@ fn the_registry_overlay_shadows_the_static_table_and_matches_exactly() {
         None,
         "and an empty overlay behaves the same way"
     );
+}
+
+/// The pricing section says the table is the v1 one
+/// (`PRICING_VERSION = 1`) and that "arithmetic saturates instead of
+/// wrapping". The saturation half had no test anywhere: the arithmetic
+/// runs in `u128` and clamps to `u64::MAX`, and the source says why —
+/// "absurd counters must not wrap into a refund" — but nothing in the
+/// suite ever handed it an absurd counter.
+///
+/// A wrapped cost is worse than a missing one. An unpriced model is
+/// `None`, journalled as such and counted honestly; a wrapped multiply
+/// yields a small, confident, *wrong* number, and a wrapped sum can
+/// even come out below the prompt charge alone. The `u128` ladder is
+/// therefore load-bearing, and the single most likely "simplification"
+/// — doing it in `u64` because the fields are `u64` — passes every
+/// existing fixture, since they all use round token counts.
+#[test]
+fn absurd_token_counts_saturate_instead_of_wrapping_into_a_refund() {
+    // The version the doc names. A v2 table has to break this
+    // deliberately, which is what makes the on-disk records readable
+    // later: the point of journalling a version is that a reader can
+    // tell which prices produced a number.
+    assert_eq!(
+        PRICING_VERSION, 1,
+        "docs/design/usage-ledger-v0.md: the v1 table, `PRICING_VERSION = 1`"
+    );
+
+    // The anchor: a real million each, at the documented gpt-4o row
+    // (2_500_000 + 10_000_000 micro-USD per million). Every saturation
+    // claim below is measured against a number that is known to be
+    // right, so "large" is never mistaken for "correct".
+    let exact = cost("gpt-4o").expect("gpt-4o is priced");
+    assert_eq!(exact, 12_500_000, "a million tokens each is the row sum");
+
+    // One counter on its own is enough to saturate: u64::MAX prompt
+    // tokens at the gpt-4o rate is roughly 4.6e25 micro-USD, which is
+    // far past u64::MAX. In u64 that multiply wraps to an arbitrary
+    // value; the contract is the ceiling.
+    let absurd = |prompt: u64, completion: u64| {
+        cost_estimate_usd_micro(
+            "gpt-4o",
+            &Usage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: 0,
+            },
+        )
+        .expect("gpt-4o is priced")
+    };
+    assert_eq!(absurd(u64::MAX, 0), u64::MAX, "prompt alone saturates");
+    assert_eq!(absurd(0, u64::MAX), u64::MAX, "completion alone saturates");
+    assert_eq!(
+        absurd(u64::MAX, u64::MAX),
+        u64::MAX,
+        "both counters together still saturate rather than summing past the ceiling"
+    );
+    assert_eq!(
+        absurd(u64::MAX / 2, 0),
+        u64::MAX,
+        "half the ceiling is already past it at this rate"
+    );
+
+    // A large but genuinely finite count is priced exactly, not
+    // clipped: 1e12 prompt tokens is 1e6 million-token blocks, so the
+    // answer is a plain multiple of the row. This is the line between
+    // "big" and "absurd", and a saturate-everything refactor would
+    // cross it.
+    let big = absurd(1_000_000_000_000, 0);
+    assert_eq!(
+        big,
+        1_000_000_000_000u64 / 1_000_000 * 2_500_000,
+        "a large finite count is the exact row arithmetic, not the ceiling"
+    );
+    assert!(big < u64::MAX, "and it is nowhere near the ceiling");
+    assert!(big > exact, "so the ceiling above was not just 'big'");
+
+    // Saturation is monotone in the counters: more tokens never lowers
+    // the estimate. A wrapped sum can invert this, which is how a
+    // refund becomes a number nobody can explain.
+    let mut previous = 0;
+    for exponent in 0..19 {
+        let tokens = 1u64 << exponent;
+        let estimate = absurd(tokens, tokens);
+        assert!(
+            estimate >= previous,
+            "estimate fell from {previous} to {estimate} at 2^{exponent} tokens"
+        );
+        previous = estimate;
+    }
 }
