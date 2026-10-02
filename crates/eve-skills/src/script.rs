@@ -552,6 +552,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
+    /// The execution contract says "Params arrive as UTF-8 JSON on
+    /// stdin (at most 1 MiB)". The cap is enforced - and it is
+    /// enforced *first*, before the tool is even looked up, before the
+    /// `run` target is re-checked, and before anything is spawned -
+    /// but nothing tested it: `script_oversize_output_is_refused`
+    /// covers the other direction, and the input cap is referenced
+    /// nowhere in any test.
+    ///
+    /// That ordering is the load-bearing part, so it is checked by
+    /// side effect rather than by error text: the script records the
+    /// byte count it read and drops a marker file, and the refused
+    /// call must leave neither behind. Swapping the cap check below
+    /// the tool lookup - the natural way to tidy a function that
+    /// validates in an odd order - would hand an oversize blob to a
+    /// script nobody vetted, and only this fixture notices.
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_param_blob_is_refused_before_the_script_ever_starts() {
+        // The doc's number, pinned: `at most 1 MiB` is a bound a
+        // caller sizes against, not "whatever fits".
+        assert_eq!(
+            MAX_SCRIPT_INPUT_BYTES,
+            1 << 20,
+            "docs/design/skills-scripts-v0.md: `at most 1 MiB`"
+        );
+
+        let dir = skill_dir("run-params", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        let marker = dir.parent().unwrap().join("ran.txt");
+        executable(
+            &dir,
+            "echo.sh",
+            &format!(
+                "#!/bin/sh\ncat > stdin.json\nwc -c < stdin.json | tr -d ' \\n'\nprintf ran > '{}'\n",
+                marker.display()
+            ),
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+
+        // Exactly the cap: legal, and delivered whole. The script
+        // reports what it read, so a short write anywhere between the
+        // parent and the child's stdin shows up as a smaller number
+        // rather than as a shrug.
+        let prefix = "{\"pad\":\"";
+        let suffix = "\"}";
+        let at_cap = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(MAX_SCRIPT_INPUT_BYTES - prefix.len() - suffix.len())
+        );
+        assert_eq!(at_cap.len(), MAX_SCRIPT_INPUT_BYTES);
+        let result = run_skill_tool(&skill, "echo", &at_cap, Duration::from_secs(30))
+            .expect("a blob of exactly MAX_SCRIPT_INPUT_BYTES is not too large");
+        assert_eq!(
+            result.output,
+            MAX_SCRIPT_INPUT_BYTES.to_string().into_bytes(),
+            "the whole blob reached the script's stdin"
+        );
+        assert!(marker.exists(), "the at-cap call really ran the script");
+        std::fs::remove_file(&marker).expect("marker cleared");
+
+        // One byte over: refused, with the limit carried in the error
+        // so the caller can see which bound it hit.
+        let over_cap = format!("{at_cap}x");
+        let error = run_skill_tool(&skill, "echo", &over_cap, Duration::from_secs(30))
+            .expect_err("one byte over the cap is refused");
+        assert!(
+            matches!(error, SkillError::TooLarge { limit, .. } if limit == MAX_SCRIPT_INPUT_BYTES),
+            "the refusal is the size bound, carrying the limit: {error}"
+        );
+        assert!(
+            !marker.exists(),
+            "an oversize blob is refused before the spawn, so no script ran"
+        );
+
+        // ...and the cap is checked before the tool is even resolved:
+        // an unknown tool with an oversize blob is still a size
+        // refusal, never a lookup error, so no request can use a huge
+        // body to reach past the first check.
+        let error = run_skill_tool(&skill, "nope", &over_cap, Duration::from_secs(30))
+            .expect_err("oversize params are refused for any tool");
+        assert!(
+            matches!(error, SkillError::TooLarge { .. }),
+            "the size check comes first, not the tool lookup: {error}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn script_oversize_output_is_refused() {

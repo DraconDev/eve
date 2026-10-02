@@ -39,7 +39,14 @@ required at run time on Unix.
 - Working directory is the skill directory. The environment is
   inherited: process env, including secrets, is visible to scripts
   by construction. Operators who run untrusted skills accept this.
-- Params arrive as UTF-8 JSON on stdin (at most 1 MiB).
+- Params arrive as UTF-8 JSON on stdin (at most 1 MiB). The cap is
+  checked **first** — before the tool is even resolved — so an
+  oversize body is refused with the limit in the error and never
+  reaches a spawn; it is refused, never silently truncated
+  (`an_oversize_param_blob_is_refused_before_the_script_ever_starts`,
+  which pins the 1 MiB, requires the refused call to leave no trace of
+  a process, and reads a full 1 MiB back out of the script's stdin on
+  the accepted side).
 - Stdout (at most 1 MiB, matching the v0 frame cap) is the result
   bytes. Stderr is captured to `MAX_SCRIPT_STDERR_BYTES` (4 KiB) of
   *bytes read*, plus one overshoot byte the drainer keeps so a
