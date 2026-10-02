@@ -1598,6 +1598,125 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The review prompt is bounded at **both** ends and at both of the
+    /// two places it is checked, and neither had a fixture.
+    ///
+    /// `MAX_REVIEW_PROMPT_BYTES` is 16 KiB and the only `review_prompt`
+    /// in this file's tests is `b"reject missing evidence"` — 26 bytes.
+    /// Deleting the check in `HandoffRequest::validate` or the one in
+    /// `review` leaves every test green, and the consequence is that an
+    /// unbounded prompt is journaled: `ReviewStarted` carries it
+    /// verbatim, so it is written to the parent journal and then handed
+    /// to a fresh reviewer as context. A prompt is host-supplied text on
+    /// the path that decides whether a child's work is accepted, so the
+    /// bound belongs there rather than in the child's own budget — the
+    /// child's `HandoffBudget` never sees it.
+    ///
+    /// The two sites are asserted separately because they guard
+    /// different directions: `spawn` refuses a request whose prompt is
+    /// already too big *before touching a journal*, while `review`
+    /// refuses a result whose prompt grew too big, also before writing
+    /// `ReviewStarted`.
+    #[test]
+    #[test]
+    fn an_oversized_review_prompt_is_refused_before_any_journal_write() {
+        /// A child stream that completes, so a legal request really does
+        /// succeed rather than failing on an empty stream.
+        fn fresh_spawner() -> Spawner {
+            Spawner {
+                seen: None,
+                events: VecDeque::from([
+                    Ok(ChildEvent::Output(b"answer".to_vec())),
+                    Ok(ChildEvent::TurnComplete),
+                    Ok(ChildEvent::Complete {
+                        summary: b"summary".to_vec(),
+                    }),
+                ]),
+            }
+        }
+
+        // --- site one: the request, before any spawn record ---------
+        let root = temp("review-prompt-cap");
+        let mut first = coordinator(&root);
+        let mut spawner = fresh_spawner();
+        let mut req = request();
+        req.review_prompt = vec![b'p'; MAX_REVIEW_PROMPT_BYTES + 1];
+        assert!(matches!(
+            first.spawn(&root.join("child"), req, &mut spawner),
+            Err(HandoffError::Invalid("review prompt exceeds handoff cap"))
+        ));
+        assert!(
+            first.parent_records().unwrap().is_empty(),
+            "an oversize prompt must leave no record behind: the bound is \
+             about what is durable, not just what is returned"
+        );
+
+        // The accepted side: exactly the cap is legal, and it is the cap
+        // and not some smaller number.
+        let mut req = request();
+        req.review_prompt = vec![b'p'; MAX_REVIEW_PROMPT_BYTES];
+        assert!(
+            first.spawn(&root.join("child"), req, &mut spawner).is_ok(),
+            "a prompt of exactly MAX_REVIEW_PROMPT_BYTES is legal"
+        );
+        assert!(
+            first
+                .parent_records()
+                .unwrap()
+                .iter()
+                .any(|record| matches!(record, HandoffRecord::Spawned { .. })),
+            "and the spawn is journaled, so the accepted side is real"
+        );
+        fs::remove_dir_all(&root).unwrap();
+
+        // --- site two: a result whose prompt grew past the cap ------
+        // `spawn` runs one child stream and settles, so this is the
+        // ordinary path to a completed result.
+        let root = temp("review-prompt-cap-result");
+        let mut coordinator = coordinator(&root);
+        let mut spawner = fresh_spawner();
+        let mut result = coordinator
+            .spawn(&root.join("child"), request(), &mut spawner)
+            .expect("a legal request spawns and settles");
+        result.review_prompt = vec![b'p'; MAX_REVIEW_PROMPT_BYTES + 1];
+        let mut reviewer = Reviewer { seen: None };
+        assert!(
+            matches!(
+                coordinator.review(&result, &mut reviewer),
+                Err(HandoffError::Invalid("review prompt exceeds handoff cap"))
+            ),
+            "a result whose prompt grew past the cap is refused"
+        );
+        assert!(
+            reviewer.seen.is_none(),
+            "and the reviewer is never handed an oversize prompt"
+        );
+        assert!(
+            !coordinator
+                .parent_records()
+                .unwrap()
+                .iter()
+                .any(|record| matches!(record, HandoffRecord::ReviewStarted { .. })),
+            "and no ReviewStarted is journaled for it"
+        );
+
+        // The accepted side on this path too: the cap, not a smaller
+        // number, is what a result may carry.
+        let mut result = coordinator
+            .spawn(&root.join("child"), request(), &mut spawner)
+            .expect("a legal request spawns and settles again");
+        result.review_prompt = vec![b'p'; MAX_REVIEW_PROMPT_BYTES];
+        let mut reviewer = Reviewer { seen: None };
+        coordinator
+            .review(&result, &mut reviewer)
+            .expect("a prompt of exactly MAX_REVIEW_PROMPT_BYTES is legal");
+        assert!(
+            reviewer.seen.is_some(),
+            "and the reviewer really received it"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn wire_records_round_trip_without_free_text_delimiter_risk() {
         let record = HandoffRecord::Spawned {

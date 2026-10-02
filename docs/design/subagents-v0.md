@@ -51,7 +51,20 @@ The supported bounds are:
   handoff;
 - completed turns, tool-call events, and stream events: explicit per-handoff
   counters; and
-- review summary: explicit per-handoff byte bound (with a 96 KiB hard cap).
+- review summary: explicit per-handoff byte bound (with a 96 KiB hard cap);
+- review **prompt**: 16 KiB hard cap (`MAX_REVIEW_PROMPT_BYTES`), checked in
+  both directions — when a request arrives and again before a completed
+  result is reviewed — and each check refuses *before* anything is written,
+  so an oversize prompt leaves no `Spawned` or `ReviewStarted` record and
+  never reaches a reviewer. That the child's own `HandoffBudget` does not
+  cover this is the point: the prompt is host-supplied text on the path
+  that decides whether a child's work is accepted, and the child never
+  sees it. Both directions previously had no fixture at all — the only
+  `review_prompt` in the suite was 26 bytes long, so deleting either check
+  left every test green
+  (`an_oversized_review_prompt_is_refused_before_any_journal_write`, which
+  pins both ends of the bound on both paths, since a cap tested only from
+  above does not know which number it is testing).
 
 There is no implicit wall-clock or process containment claim. A host that
 uses a blocking runtime must add its own cancellation/deadline mechanism and
