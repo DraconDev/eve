@@ -199,14 +199,11 @@ pub struct Registry {
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
-    // Protocol method discipline: 1–128 bytes, printable ASCII minus
-    // quote and backslash. Shared with tool descriptors (EVE-18).
-    let len = name.len();
-    if len == 0 || len > 128 {
-        return false;
-    }
-    name.bytes()
-        .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    // Protocol method discipline: 1–`MAX_ID_LEN` bytes, printable ASCII
+    // minus quote and backslash — the identifier syntax itself, not a
+    // copy of it. A contribution name is a method name, and a second
+    // hand-written copy of the rule is a second claim nobody pins.
+    eve_core::ids::is_valid_id_syntax(name)
 }
 
 impl Registry {

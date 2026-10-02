@@ -37,6 +37,18 @@ impl core::fmt::Display for IdError {
     }
 }
 
+/// The shared name syntax: non-empty, at most [`MAX_ID_LEN`] bytes,
+/// printable ASCII (`0x20`–`0x7e`) minus `"` and `\`.
+///
+/// Identifiers and the plugin registry's *contribution* names are the
+/// same rule — a contribution name is a protocol method name, and
+/// `docs/design/core-contracts.md` states the byte window for both. It
+/// lives here so the registry, the UI schema, and `PluginId::new`
+/// cannot drift apart behind three copies of the literal.
+pub fn is_valid_id_syntax(raw: &str) -> bool {
+    validate(raw).is_ok()
+}
+
 fn validate(raw: &str) -> Result<(), IdError> {
     if raw.is_empty() {
         return Err(IdError::Empty);

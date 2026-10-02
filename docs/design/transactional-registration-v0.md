@@ -17,11 +17,18 @@ fake child whose dispose marks it killed) — no real processes.
 
 - `stage(manifest)` validates shape only: contribution names are 1–128
   bytes of printable ASCII minus quote/backslash (the protocol's method
-  discipline), unique within the manifest. It runs no activators, touches
+  discipline), unique within the manifest. That is the *identifier*
+  syntax itself — the same `MAX_ID_LEN` rule `PluginId::new` and the UI
+  schema enforce — not a second copy of the literal, so a contribution
+  name cannot drift from the ids the registry is keyed by. It runs no
+  activators, touches
   no global state, and allocates nothing observable. Invalid manifests
   are typed errors with the plugin id, never panics
   (`manifest_shape_refused_before_any_activation` — refused before *any*
-  activator runs).
+  activator runs). The name rule is pinned at both ends and over every
+  byte: the accepted set is exactly `0x20`–`0x7e` minus `"` and `\`, a
+  128-byte name stages, activates and is really owned by the plugin, and
+  129 is refused (`contribution_name_charset_and_length_bound_are_the_documented_rule`).
 - `activate(staged, activators)` runs one activator per contribution, in
   manifest order. Each activator either yields an owned resource or fails
   with a reason string. Re-activating an already-registered plugin id is

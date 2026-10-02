@@ -203,12 +203,10 @@ impl core::fmt::Display for UiError {
 impl std::error::Error for UiError {}
 
 fn valid_name(name: &str) -> bool {
-    let len = name.len();
-    if len == 0 || len > 128 {
-        return false;
-    }
-    name.bytes()
-        .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    // The identifier syntax, not a second copy of it: this is the same
+    // rule the plugin registry enforces, and `MAX_ID_LEN` is its one
+    // definition.
+    eve_core::ids::is_valid_id_syntax(name)
 }
 
 fn valid_title(title: &str) -> bool {

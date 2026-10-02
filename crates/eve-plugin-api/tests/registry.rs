@@ -2,6 +2,7 @@
 //! every activation succeeds; failures roll back in reverse order with
 //! plugin provenance and leave no ghosts.
 use eve_core::ids::PluginId;
+use eve_core::ids::MAX_ID_LEN;
 use eve_plugin_api::registry::{
     Activator, Contribution, ContributionKind, Disposable, HookClass, Registry, RegistryError,
 };
@@ -152,6 +153,96 @@ fn activate_commits_and_unregister_disposes_reverse() {
     assert_eq!(registry.provider_owner("pr1"), None);
     assert_eq!(registry.hook_owner("h1"), None);
     assert!(!registry.is_registered(&plugin("p-a")));
+}
+
+#[test]
+fn contribution_name_charset_and_length_bound_are_the_documented_rule() {
+    // The staging section states the rule as a range of *bytes*:
+    // "1–128 bytes of printable ASCII minus quote/backslash". The
+    // number is the identifier limit, so the fixtures follow the
+    // constant rather than restating 128 and hoping.
+    assert_eq!(MAX_ID_LEN, 128, "docs: `1–128 bytes`");
+
+    // Every byte, decided. The old fixture offered three hostile
+    // characters; nothing said what the *accepted* set was, so
+    // widening the window (a tab, a `~`, a raw high byte) or dropping
+    // the exclusions all shipped green. This walks the whole byte
+    // range against the same predicate the registry stages with.
+    for b in 0u8..=0xff {
+        let name = format!("a{}c", b as char);
+        // Bytes above 0x7e cannot round-trip through `char`, so those
+        // are built from the byte directly.
+        let candidate = if b <= 0x7f { Some(name) } else { None };
+        let accepted = match candidate {
+            Some(text) => stage_accepts(&text),
+            None => stage_accepts_bytes(&[b'a', b, b'c']),
+        };
+        let expected = (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\';
+        assert_eq!(
+            accepted,
+            expected,
+            "byte 0x{b:02x} should be {}",
+            if expected { "accepted" } else { "refused" }
+        );
+    }
+
+    // Real `String`s the per-byte walk cannot express: a lone `0xc3` is
+    // not valid UTF-8, so the high bytes above were settled by encoding
+    // rather than by the rule. These are short, well under the length
+    // bound, and still refused — the byte window is a charset rule, not
+    // a byte count.
+    for hostile in ["é", "aéb", "Ωmega", "\u{7f}del", "tab\there"] {
+        assert!(
+            !stage_accepts(hostile),
+            "a name with bytes outside the window is refused: {hostile:?}"
+        );
+    }
+
+    // Both ends of the bound. Every refused name in the old fixture was
+    // either empty or 129 bytes, so a `>=` that turned away a legal
+    // 128-byte name - or a cap quietly lowered to 127 - left it green.
+    let at_cap = "x".repeat(MAX_ID_LEN);
+    assert_eq!(at_cap.len(), MAX_ID_LEN);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut registry = Registry::new();
+    let staged = registry
+        .stage(plugin("p-edge"), vec![tool(&at_cap)])
+        .expect("a name of exactly MAX_ID_LEN bytes is legal");
+    let activator = succeeding(&at_cap, &log);
+    registry
+        .activate(staged, vec![activator])
+        .expect("a maximal name activates");
+    // ...and it is really committed, not merely unrejected: a name the
+    // host cannot look up is not a usable name.
+    assert_eq!(registry.tool_owner(&at_cap), Some(&plugin("p-edge")));
+
+    let over = "x".repeat(MAX_ID_LEN + 1);
+    let err = Registry::new()
+        .stage(plugin("p-edge"), vec![tool(&over)])
+        .expect_err("one byte over the bound is refused");
+    assert!(
+        matches!(err, RegistryError::InvalidContribution { .. }),
+        "one byte over MAX_ID_LEN is a shape error: {err:?}"
+    );
+}
+
+/// Stages a one-tool manifest and reports whether the name was accepted.
+fn stage_accepts(name: &str) -> bool {
+    Registry::new()
+        .stage(plugin("p-charset"), vec![tool(name)])
+        .is_ok()
+}
+
+/// The same question asked with a raw byte, for values `char` cannot
+/// hold — the registry takes a `String`, and a lone continuation byte
+/// is not one.
+fn stage_accepts_bytes(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => stage_accepts(text),
+        // Not UTF-8, so not a `String` at all: a name that cannot be
+        // encoded is refused by construction rather than by the rule.
+        Err(_) => false,
+    }
 }
 
 #[test]
