@@ -1015,3 +1015,81 @@ impl<P: Provider> Provider for SteeringProvider<'_, P> {
         self.inner.cancel();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire section promises that "an error longer than the event's
+    /// own bound still projects the completion rather than being
+    /// dropped", and this clamp is the only thing that makes it true.
+    ///
+    /// The integration fixture can see *that* a completion arrived but
+    /// never how much error text rode along — the observer retains event
+    /// names, not bodies — so the boundary between "clamped" and "not
+    /// clamped" is invisible from outside, and the existing fixture pins
+    /// the exception (a 2000-byte error projects) with the bound written
+    /// in a comment. Raise `MAX_SESSION_ERROR_BYTES` to 2048 and that
+    /// fixture still passes while the exception stops being exercised at
+    /// all.
+    ///
+    /// The floor is the sharper half. 512 is not a character boundary in
+    /// a run of three-byte characters, so a clamp that sliced there
+    /// instead of stepping back would panic — inside the projection, on
+    /// the error text of a task that merely failed. The existing fixture's
+    /// 2000 `é`s never reach that: 512 *is* a boundary there.
+    #[test]
+    fn a_task_error_over_the_event_bound_is_clamped_to_the_constant() {
+        // Accepted side: exactly the bound comes back whole, so the claim
+        // is "longer than", not "at or longer than". Whether the code
+        // takes the early return or clamps to the same length is not
+        // observable — the values are identical — so this asserts the
+        // value, which is the part a reader of the event can see.
+        let at_cap = "e".repeat(MAX_SESSION_ERROR_BYTES);
+        let clamped = clamp_session_error(Some(&at_cap)).expect("Some in, Some out");
+        assert_eq!(
+            clamped, at_cap,
+            "an error of exactly MAX_SESSION_ERROR_BYTES is delivered whole"
+        );
+        assert_eq!(
+            clamped.len(),
+            MAX_SESSION_ERROR_BYTES,
+            "not clamped to one byte short of the bound"
+        );
+
+        // Refused side: one byte over is clamped to the bound, keeping
+        // the prefix rather than the suffix.
+        let over = "e".repeat(MAX_SESSION_ERROR_BYTES + 1);
+        let clamped = clamp_session_error(Some(&over)).expect("clamped");
+        assert_eq!(
+            clamped.len(),
+            MAX_SESSION_ERROR_BYTES,
+            "one byte over is clamped to exactly the bound"
+        );
+        assert!(
+            over.starts_with(&clamped),
+            "and the kept part is the head, which is what the host reports"
+        );
+
+        // The floor: a run of three-byte characters, where the bound is
+        // not a character boundary. 510 is the largest multiple of three
+        // at or below 512, so that is where the clamp must stop.
+        let wide = "\u{20ac}".repeat(MAX_SESSION_ERROR_BYTES);
+        assert!(
+            !wide.is_char_boundary(MAX_SESSION_ERROR_BYTES),
+            "the fixture premise: the bound splits a three-byte character"
+        );
+        let clamped = clamp_session_error(Some(&wide)).expect("clamped");
+        assert_eq!(
+            clamped.len(),
+            510,
+            "the clamp floors at a character boundary, not at the bound"
+        );
+        assert!(wide.starts_with(&clamped), "and still keeps the head");
+
+        // A task that succeeded projects no error field at all: the
+        // clamp is an exception path, and a None that became Some("")
+        // would put an empty error on every successful completion.
+        assert_eq!(clamp_session_error(None), None);
+    }
+}

@@ -31,9 +31,21 @@ The wire body is a strict, flat object with an `event` discriminator and a
 validated session id. Counters are unsigned decimal values and `ok` is `1`
 or `0` (`session_event_shapes_and_event_names`). Task output is deliberately
 represented by its bounded byte count; the task report remains the
-host-owned result, and an error longer than the event's own bound still
+host-owned result, and an error longer than the event's own bound
+(`MAX_SESSION_ERROR_BYTES`, 512) still
 projects the completion rather than being dropped
-(`session_task_error_beyond_event_bound_still_projects_completion`). Event
+(`session_task_error_beyond_event_bound_still_projects_completion`).
+The two halves need different evidence, and it is worth saying why: the
+integration fixture observes that a completion arrived, but not how much
+error text rode along — the observer retains event names, not bodies —
+so the *boundary* is pinned where it is decided, in the crate
+(`a_task_error_over_the_event_bound_is_clamped_to_the_constant`: exactly
+the bound is delivered whole, one byte more is clamped to it as a
+prefix, and the clamp floors at a UTF-8 character boundary, which a
+slicing clamp would panic on inside the projection). The earlier fixture
+pinned the exception with the bound written in a comment, so raising it
+to 2048 left every assertion satisfied while the exception stopped being
+exercised. Event
 fields are validated before a call or notification is attempted, and the
 distinction matters: a field over `MAX_SESSION_FIELD_BYTES` (128) is
 **refused, not clipped**. The whole event fails with
