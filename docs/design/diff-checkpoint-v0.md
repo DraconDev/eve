@@ -31,14 +31,28 @@ comment naming the hazard, a screen away from the site that needed it
 (`a_capped_diff_is_cut_on_a_character_boundary`, which drives both sites
 and fails *by panicking* if either reverts).
 
-One consequence worth stating rather than hiding: the Ask prompt shows
-only the first 2048 **characters** of the capped diff, while the
-truncation notice sits at the 8 KiB mark. A reviewer reading the prompt
-of a very large edit therefore cannot see that the diff was cut — the
-journaled diff carries the notice, the prompt does not.
-(`excerpt_detail` also guards its 2048-char cut with a *byte* length
-check, which is the same unit mismatch in the other direction; it is
-recorded here as a known gap, not as a guarantee.)
+Two consequences worth stating rather than hiding, both now measured
+by `excerpt_detail`'s own fixture
+(`an_approval_excerpt_only_says_it_was_cut_when_it_was`):
+
+- The cap is a **character** cap, and the guard beside it used to measure
+  bytes. They disagreed exactly where it shows: a diff of 1250 two-byte
+  characters is 2500 bytes, so the guard decided to cut, the cut removed
+  nothing, and the prompt was annotated `…2048 chars shown`. An operator
+  was told their edit had been truncated when it had not, on the one
+  surface they read before granting. The guard now counts characters,
+  so the annotation appears exactly when something was removed.
+- A character cap of 2048 can cost up to 8192 bytes, which is four
+  times the `PERMISSION_DETAIL_MAX` slack the shell admission bound
+  budgets for the detail (the mirror of the `SHELL_COMMAND_EXCERPT`
+  arithmetic elsewhere: that one is bounded in bytes *because* its
+  output is ASCII, this one is not). And because the diff's own 8 KiB
+  notice sits past a 2048-character excerpt, a reviewer reading the
+  prompt of a very large edit cannot see that the diff was cut — the
+  journaled diff carries the notice, the prompt does not. Both are
+  recorded as measured facts, not as guarantees: neither is fixed here,
+  and each needs a decision about whether the contract is in characters
+  or in bytes.
 
 The renderer is exact for one-region replacements (the edit
 case) and degrades to one wide hunk for far-apart changes —

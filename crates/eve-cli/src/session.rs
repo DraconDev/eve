@@ -1553,7 +1553,12 @@ fn preview_edit(edit: &Edit) -> Result<String, String> {
 /// Prompt-sized head of a diff: the journal keeps the full text,
 /// the Ask prompt shows this.
 fn excerpt_detail(diff: &str) -> String {
-    if diff.len() <= PERMISSION_DETAIL_MAX {
+    // Compare in the unit the cut is taken in. The guard used to measure
+    // bytes while the cut takes characters, so a diff of 1250 two-byte
+    // characters (2500 bytes, nothing removed) was annotated
+    // "[…2048 chars shown]" - an approval prompt telling the operator
+    // their diff had been truncated when it had not.
+    if diff.chars().count() <= PERMISSION_DETAIL_MAX {
         return diff.to_string();
     }
     let mut head: String = diff.chars().take(PERMISSION_DETAIL_MAX).collect();
@@ -10004,6 +10009,87 @@ mod tests {
     /// session: the crash is in this code, and going through `/edit` would
     /// test the prompt projection too, where the truncation notice sits past
     /// the prompt's own excerpt and is therefore not visible.
+    /// The approval excerpt says it was cut only when it was.
+    ///
+    /// `PERMISSION_DETAIL_MAX` is documented as a *character* cap ("the
+    /// prompt detail is excerpted at 2048 chars"), and the cut takes
+    /// characters. The guard beside it measured **bytes**, so the two
+    /// disagreed exactly where it shows: a diff of 1250 two-byte
+    /// characters is 2500 bytes, so the guard decided to cut, the cut
+    /// removed nothing, and the prompt was annotated "…2048 chars
+    /// shown". That is an operator being told their edit was truncated
+    /// when it was not — on the one surface they read before granting.
+    ///
+    /// The false notice is the whole claim here; the boundary itself was
+    /// never asserted, because the guard made both outcomes look the
+    /// same for any diff whose byte length crossed 2048.
+    #[test]
+    fn an_approval_excerpt_only_says_it_was_cut_when_it_was() {
+        // ASCII, comfortably inside: shown whole, no annotation.
+        let short = "a".repeat(1000);
+        let excerpt = excerpt_detail(&short);
+        assert_eq!(excerpt, short, "a short diff is shown whole");
+        assert!(
+            !excerpt.contains("chars shown"),
+            "and nothing claims it was cut: {excerpt:.80}"
+        );
+
+        // 1250 two-byte characters: over the byte guard, under the
+        // character cap. Nothing was removed, so nothing may be claimed.
+        let straddling: String = "\u{e9}".repeat(1250);
+        assert_eq!(
+            straddling.chars().count() * 2,
+            straddling.len(),
+            "the fixture is two bytes per character"
+        );
+        assert!(
+            straddling.len() > super::PERMISSION_DETAIL_MAX,
+            "and over the byte count the old guard compared against"
+        );
+        let excerpt = excerpt_detail(&straddling);
+        assert_eq!(
+            excerpt, straddling,
+            "a diff of 1250 characters is not a 2048-character excerpt: \
+             the whole thing is shown"
+        );
+        assert!(
+            !excerpt.contains("chars shown"),
+            "so it is not annotated as cut: {excerpt:.80}"
+        );
+
+        // The refused side, where the annotation is true: the head is
+        // exactly the cap in characters, and it is a prefix of the diff.
+        let long: String = "\u{e9}".repeat(2500);
+        let excerpt = excerpt_detail(&long);
+        assert!(
+            excerpt.starts_with(
+                &long
+                    .chars()
+                    .take(super::PERMISSION_DETAIL_MAX)
+                    .collect::<String>()
+            ),
+            "the kept part is the head"
+        );
+        assert!(
+            excerpt.contains(&format!(
+                "[\u{2026}{} chars shown]",
+                super::PERMISSION_DETAIL_MAX
+            )),
+            "and a real cut is announced: {excerpt:.120}"
+        );
+        let kept = excerpt
+            .split("\n[\u{2026}")
+            .next()
+            .expect("the head is before the notice")
+            .chars()
+            .count();
+        assert_eq!(
+            kept,
+            super::PERMISSION_DETAIL_MAX,
+            "the cap is characters, which is what the doc says"
+        );
+    }
+
     #[test]
     fn a_capped_diff_is_cut_on_a_character_boundary() {
         let files = scratch();
