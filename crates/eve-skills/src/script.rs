@@ -338,6 +338,28 @@ mod tests {
     use super::super::{parse_skill_dir, SkillCatalog};
     use super::*;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// Serialises every fixture that spawns a script.
+    ///
+    /// A full-workspace run intermittently failed two of these with
+    /// `ETXTBSY` ("Text file busy") on the very script the fixture had
+    /// just written: `script_oversize_output_is_refused` and
+    /// `installed_skill_keeps_runnable_scripts`, at the same moment, in
+    /// different directories. The exec of a file another descriptor still
+    /// holds open for writing is what the kernel reports, and the write
+    /// here is a `std::fs::write` that returns before the exec — so the
+    /// holder is not one this test can see. It did not reproduce in six
+    /// isolated runs or under four-way parallel load, only with the whole
+    /// tree competing, which points at scheduling rather than at any one
+    /// fixture's logic.
+    ///
+    /// This is a mitigation, not a diagnosed fix, and it is the same
+    /// defence `lib.rs`'s install tests already use for inherited
+    /// descriptors (`SERIAL` there). The cost is about a second on a
+    /// module whose wall time (10-13 s either way) is set by the two
+    /// deadline fixtures, which no longer overlap.
+    static EXEC_SERIAL: Mutex<()> = Mutex::new(());
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -425,6 +447,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_echoes_params_from_stdin() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let dir = skill_dir("run-echo", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
         executable(&dir, "echo.sh", "#!/bin/sh\ncat\n");
         let report = SkillCatalog::discover(&[dir.parent().unwrap()]).expect("discovers");
@@ -440,6 +463,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_failure_carries_exit_and_stderr() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let dir = skill_dir("run-fail", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
         executable(&dir, "echo.sh", "#!/bin/sh\necho boom >&2\nexit 3\n");
         let skill = parse_skill_dir(&dir).expect("parses");
@@ -458,6 +482,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_timeout_kills_and_reports() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let dir = skill_dir("run-timeout", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
         executable(&dir, "echo.sh", "#!/bin/sh\nsleep 30\n");
         let skill = parse_skill_dir(&dir).expect("parses");
@@ -486,6 +511,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_script_never_runs_without_a_bounded_deadline() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         // The doc's numbers, pinned: moving the default or the cap
         // would change the contract these fixtures describe.
         assert_eq!(
@@ -570,6 +596,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_oversize_param_blob_is_refused_before_the_script_ever_starts() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         // The doc's number, pinned: `at most 1 MiB` is a bound a
         // caller sizes against, not "whatever fits".
         assert_eq!(
@@ -641,6 +668,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_oversize_output_is_refused() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let dir = skill_dir("run-big", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
         executable(&dir, "echo.sh", "#!/bin/sh\nhead -c 2000000 /dev/zero\n");
         let skill = parse_skill_dir(&dir).expect("parses");
@@ -653,6 +681,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_must_be_executable_and_known() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let dir = skill_dir(
             "run-exec",
             ECHO_MD,
@@ -680,6 +709,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relative_skill_root_runs() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let anchor = PathBuf::from("target/eve-relative-skill-test");
         let _ = std::fs::remove_dir_all(&anchor);
         let dir = anchor.join("scope/rel-skill");
@@ -699,6 +729,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn installed_skill_keeps_runnable_scripts() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         use super::super::{InstallOptions, SkillInstaller};
         let source = skill_dir("install-src", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
         executable(&source, "echo.sh", "#!/bin/sh\ncat\n");
@@ -722,6 +753,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_ref_symlink_targets_are_refused_at_parse_and_run() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         use std::os::unix::fs::symlink;
 
         // Parse time: the declared script is a symlink to a real
@@ -781,6 +813,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stderr_excerpt_is_a_lossy_decode_of_a_capped_byte_read() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         let cases: [(&str, &str, usize); 2] = [
             // ASCII: the byte read stops at the cap, plus the one
             // overshoot byte the drainer keeps.
@@ -838,6 +871,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn orphaned_descendant_marks_truncated_and_drops_its_pipe() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
         // The scripts below are children of the caller's own group and
         // their `sleep` outlives the direct child by design; they are
         // short-lived and confined to the runner's process group, so

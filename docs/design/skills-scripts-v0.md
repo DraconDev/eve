@@ -36,6 +36,17 @@ required at run time on Unix.
 
 ## Execution contract
 
+*On the fixtures behind this section.* The exec'ing fixtures run under
+one module-level lock. A full-workspace run intermittently failed two of
+them with `ETXTBSY` on the script they had just written, in different
+directories at the same moment; the mechanism was never identified, and
+it did not reproduce in isolation or under synthetic load, only with the
+whole tree competing. Serialising them is a mitigation the crate already
+uses elsewhere (`lib.rs`'s install tests), not a diagnosed fix, and it
+costs about a second — worth saying plainly, because a suite that hides
+its own flakiness behind "only under load" is a suite nobody should
+trust.
+
 - Working directory is the skill directory. The environment is
   inherited: process env, including secrets, is visible to scripts
   by construction. Operators who run untrusted skills accept this.
