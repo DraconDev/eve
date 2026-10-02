@@ -208,6 +208,18 @@ caller replays the journal:
    existing fixture only scrambled the reducer byte into an obviously-wrong
    value, which no accept-future loosening would have let through.
 3. Session or branch mismatch → None (a snapshot never crosses sessions).
+   The session half had no fixture at all — every existing one used the
+   session the snapshot was published under — and the `covered` cross-check
+   below had none either, because the loader-selection fixture
+   *deliberately re-encodes* its decoys so each file's internal `covered`
+   agrees with its filename. So a snapshot copied or renamed after
+   publication decoded cleanly, and the host resumed from a covered
+   sequence that file was never published for
+   (`a_snapshot_that_no_longer_matches_its_name_or_session_is_refused`:
+   a copy under a higher name is refused outright, the original still
+   loads once the copy is removed, and the same bytes read as another
+   session are refused too — so each refusal is about its own file or
+   argument, not about the store).
 4. Payload length past the cap, trailing bytes, `covered` mismatch, or
    checksum failure → None. Trailing bytes carry their own rule and their
    own fixture, because nothing else would notice them

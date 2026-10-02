@@ -1594,3 +1594,87 @@ fn a_call_count_that_disagrees_with_its_entries_is_refused() {
          are about the count and nothing else"
     );
 }
+
+/// A snapshot is refused when it does not belong to the session or the
+/// name it was published under.
+///
+/// The design note lists both as refusals — "Session or branch mismatch →
+/// None (a snapshot never crosses sessions)" and "`covered` mismatch … →
+/// None" — and neither arm had a fixture, because every existing one
+/// either used the right session or deliberately **re-encoded** its decoys
+/// so each file's internal `covered` agreed with its filename. The
+/// loader-selection fixture says so in a comment: it fixes up `bytes[27..35]`
+/// precisely because the cross-check would otherwise refuse. So a snapshot
+/// that was copied or renamed after publication decoded cleanly, and the
+/// host resumed from a covered sequence the file was never published for.
+///
+/// The two arms matter for different reasons, and the fixture pins each
+/// with its own failure mode. A renamed copy is *decodable* — every field
+/// still checks out except the one the name disagrees with — so with the
+/// cross-check gone the loader picks the higher stem and reports a resume
+/// point that does not exist in the journal. A foreign session is the
+/// simpler claim: a snapshot must never be read into another session at
+/// all.
+#[test]
+fn a_snapshot_that_no_longer_matches_its_name_or_session_is_refused() {
+    let dir = root("name-and-session-guard");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let snaps = dir.join("core.snapshots");
+    let published = snaps.join("snap-000007.snap");
+    assert!(published.is_file(), "the fixture published one snapshot");
+    let covered = || {
+        store
+            .load(&session(), &branch(), snap_config())
+            .map(|loaded| loaded.map(|loaded| loaded.covered.get()))
+    };
+    assert_eq!(
+        covered().unwrap(),
+        Some(7),
+        "and it loads under its own name"
+    );
+
+    // --- a copy published under a name it never had -----------------
+    // Every field inside still checks out; only the stem disagrees with
+    // the `covered` it carries. The higher stem wins selection, so with
+    // the cross-check gone this reports 7 for a file named 99.
+    let renamed = snaps.join("snap-000099.snap");
+    std::fs::copy(&published, &renamed).expect("copy");
+    assert!(
+        store
+            .load(&session(), &branch(), snap_config())
+            .expect("a refused file is not an error")
+            .is_none(),
+        "a snapshot whose name disagrees with the covered it carries is \\
+         refused outright, not loaded at a resume point it was never \\
+         published for"
+    );
+    std::fs::remove_file(&renamed).expect("cleanup");
+
+    // --- the original still loads, so the refusal was about the copy --
+    assert_eq!(
+        covered().unwrap(),
+        Some(7),
+        "and removing the misnamed copy restores the load: the refusal \\
+         was about that file, not about the store"
+    );
+
+    // --- a snapshot never crosses sessions --------------------------
+    let other = SessionId::new("s-other").unwrap();
+    assert!(
+        store
+            .load(&other, &branch(), snap_config())
+            .expect("a foreign session is a refusal, not an error")
+            .is_none(),
+        "the same file read as another session is refused: a resume point \\
+         is session-scoped"
+    );
+    // ...and the session it was published under still reads, so the
+    // refusal is about the argument rather than the file.
+    assert_eq!(covered().unwrap(), Some(7), "which still loads for its own");
+}
