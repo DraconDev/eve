@@ -131,7 +131,7 @@ granted, and approved.
 | Filesystem | ambient (inherited fds/cwd) | no import: cannot link |
 | Network / process spawn | ambient | no import: cannot link |
 | Env / clock / random | ambient | no import: cannot link |
-| Host log | stderr / JSON-RPC channel | single `host-log` import, 16 KiB cap, oversize truncated pre-format |
+| Host log | stderr / JSON-RPC channel | single `host-log` import, 16 KiB cap, oversize truncated pre-format, and the cut lands on a character boundary |
 | Unlisted method | unavailable / Unknown | `DeniedCapability` before the guest runs |
 | Runaway CPU | supervision timeout kills process | finite instantiation fuel + per-call fuel/epoch trap into typed errors |
 | Memory blowup | OS OOM / RSS pressure | store limiter denies growth into `OutOfMemory` |
@@ -152,8 +152,19 @@ Rules:
    over bytes where the import boundary is the proof.
 3. **Failure parity.** Both surfaces fail typed, never hang:
    EVE-42 pins the WASM side (`eve-plugin-wasm/tests/failures.rs`,
-   8 tests: blocked import, invalid guests, memory cap, cancel
-   generations/broadcast/races, log flood, churn).
+   9 tests: blocked import, instantiation fuel, invalid guests, memory
+   cap, cancel generations/broadcast/races, log flood, churn). The
+   count was 8 in an earlier draft and the enumeration had quietly
+   dropped the instantiation-fuel fixture, which is the one covering a
+   start-section loop burning CPU *before* a guest handle exists and so
+   before cancellation can attach — a real parity case, not a detail.
+   The log row's two sharp edges are measured at their own boundaries
+   rather than only from above: the 16 KiB cap is inclusive and a flood
+   fills it exactly, a full sink drops the next entry whole rather than
+   storing an empty line, and the pre-format cut stops on a character
+   boundary (a raw byte slice there panics inside the import handler
+   on a multi-byte log line)
+   (`the_log_sink_is_inclusive_at_its_cap_and_cuts_on_character_boundaries`).
 
 ## Bounded implementation gate (EVE-41 entry/exit)
 

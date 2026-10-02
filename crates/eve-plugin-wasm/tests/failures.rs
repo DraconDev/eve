@@ -272,3 +272,106 @@ fn instantiate_dispose_churn() {
         b"alive".to_vec()
     );
 }
+
+/// The capability table says the host log is a "single `host-log`
+/// import, 16 KiB cap, oversize truncated pre-format", and
+/// `log_flood_stays_bounded` is the fixture standing behind it. That
+/// fixture floods 1 MiB and then asserts `total <= max_log_bytes` — a
+/// bound satisfied by *any* cap at or above the entry it happened to
+/// write, so the documented 16 KiB was never pinned, and the two
+/// behaviours that make the cap a bound rather than a suggestion were
+/// untested:
+///
+/// * the cap is inclusive and actually *reached* — a flood fills it
+///   exactly, and once it is full a second flood adds nothing, because
+///   the sink's `budget == 0` arm drops the entry instead of storing a
+///   prefix;
+/// * the cut is on a **character** boundary. The sink truncates the
+///   guest's `String`, and the fixture only ever logs ASCII `x`, so
+///   `floor_char_boundary` was never exercised. The multi-byte line
+///   here comes from the guest's own `"invoke {method}"` log, by
+///   granting a method name that contains a two-byte character — no
+///   fixture change needed, and the grant check still runs first, so
+///   the log only happens because the method really was allowed.
+#[test]
+fn the_log_sink_is_inclusive_at_its_cap_and_cuts_on_character_boundaries() {
+    // The number the table states.
+    assert_eq!(
+        WasmLimits::default().max_log_bytes,
+        1 << 14,
+        "docs/design/wasm-substrate-v0.md: a `16 KiB` host-log cap"
+    );
+
+    // --- the cap is reached exactly, and then it is full ---------
+    let host = open(&["chatter"], WasmLimits::default());
+    let cap = host.limits().max_log_bytes;
+    let mut guest = host.spawn().expect("instantiates");
+    guest.call("chatter", b"").expect("flood succeeds");
+    let total: usize = guest.log().iter().map(|line| line.len()).sum();
+    assert_eq!(
+        total, cap,
+        "one flood fills the cap exactly: a cap that is never reached is \
+         not asserted by a <= check"
+    );
+    let before = guest.log().len();
+    guest
+        .call("chatter", b"")
+        .expect("the second flood also succeeds");
+    let total: usize = guest.log().iter().map(|line| line.len()).sum();
+    assert_eq!(
+        total, cap,
+        "and a full sink takes no more: the guest cannot grow it past the cap"
+    );
+    assert_eq!(
+        guest.log().len(),
+        before,
+        "the dropped entry is dropped whole, not stored as an empty line"
+    );
+
+    // --- the cut lands on a character boundary ------------------
+    // Every `invoke` logs `"invoke {method}"` at level 3, so the stored
+    // entry is `"3: "` plus that text.
+    let log_after = |cap: usize, method: &str| -> Vec<String> {
+        let limits = WasmLimits {
+            max_log_bytes: cap,
+            ..WasmLimits::default()
+        };
+        let host = open(&["h\u{e9}llo", "shoout", "shout"], limits);
+        let mut guest = host.spawn().expect("instantiates");
+        let _ = guest.call(method, b"");
+        guest.log().to_vec()
+    };
+    // The entry is `"3: "` plus the guest's `"invoke {method}"` line, so
+    // the text budget is `cap - 3`.
+    //
+    // `"invoke h\u{e9}llo"` is 13 bytes: 7 for `"invoke "`, one for `h`,
+    // two for `\u{e9}`, three for `llo`. With 9 bytes of text room the
+    // 9th byte is the *first* byte of `\u{e9}`, and taking it would split
+    // the character - so the entry stops at 8 and reads as `"invoke h"`.
+    assert_eq!(
+        log_after(12, "h\u{e9}llo"),
+        ["3: invoke h"],
+        "a cut that would split a character stops before it"
+    );
+    // One byte more of room and the whole character fits.
+    assert_eq!(
+        log_after(13, "h\u{e9}llo"),
+        ["3: invoke h\u{e9}"],
+        "a whole character is taken as soon as it fits"
+    );
+    // The same 13-byte cap and an ASCII name of the same *byte* width
+    // (six characters, so both lines are 13 bytes): the cut is identical
+    // in bytes and only the character count differs, which is what makes
+    // the boundary the rule rather than an accident of counting.
+    assert_eq!(
+        log_after(13, "shoout"),
+        ["3: invoke sho"],
+        "an ASCII line of the same width is cut at the same byte"
+    );
+    // A cap that fits the whole ASCII line stores it whole.
+    assert_eq!(
+        log_after(15, "shout"),
+        ["3: invoke shout"],
+        "a whole line is stored when the room is there"
+    );
+}
