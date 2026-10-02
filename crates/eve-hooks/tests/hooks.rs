@@ -1619,3 +1619,110 @@ fn the_first_turn_hook_to_stop_short_circuits_the_rest() {
         "and the skipped hook contributed nothing: {steer:?}"
     );
 }
+
+/// The note rules say truncation "to `MAX_HOOK_TEXT_CHARS` (300)
+/// happens after that, so the char budget and the byte budget agree
+/// here: the output is pure ASCII by construction".
+///
+/// The sanitisation is pinned by `hook_note_text_is_sanitised_to_ascii_graphics`
+/// — on a nine-character note, and on `héllo wörld` becoming
+/// `h llo w rld`. The *truncation* is not: the only length assertion
+/// anywhere is `ok_text.len() <= MAX_HOOK_TEXT_CHARS` applied to
+/// `"fs_read ok"`, which every positive bound satisfies. So nothing fed
+/// the sanitiser more than 300 characters, the documented 300 was never
+/// pinned against the constant, and the claim that the two budgets
+/// *agree* rested on a comment.
+///
+/// The agreement is a real property and it is easy to break in
+/// silence: the loop counts `out.len()`, which is a byte count, and
+/// only agrees with a character count because every character the
+/// sanitiser keeps is ASCII. Push the original character instead of a
+/// space for a non-graphic one — the obvious "more faithful" change —
+/// and a note of multi-byte characters would be counted at two bytes
+/// each, so the 300-char budget would quietly become a 150-char one
+/// while every ASCII fixture still passed.
+#[test]
+fn hook_note_truncation_lands_exactly_at_max_hook_text_chars() {
+    use eve_hooks::MAX_HOOK_TEXT_CHARS;
+    // The number the note rules state.
+    assert_eq!(
+        MAX_HOOK_TEXT_CHARS, 300,
+        "docs/design/hooks-tasks-v0.md: truncation to `MAX_HOOK_TEXT_CHARS` (300)"
+    );
+
+    // One hook, one note per call: the note travels back over the wire
+    // exactly as a plugin's would, so the bound under test is the host's
+    // sanitiser and not the fixture.
+    let note_for = |scratch_name: &str, id: &str, note: String| -> String {
+        let mut supervisor = Supervisor::new(supervise_config());
+        spawn(&mut supervisor, id, &[&format!("--post=note:{note}")]);
+        let mut registry = Registry::new();
+        stage_hook(&mut registry, id, scratch_name, HookClass::Advisory);
+        let mut chain = HookChain::build(
+            &mut supervisor,
+            &registry,
+            &[(scratch_name.to_string(), HookClass::Advisory)],
+            config(),
+        )
+        .expect("chain builds");
+        let notes = chain.post_tool("fs_read", true, b"out");
+        notes
+            .iter()
+            .find(|note| note.hook == scratch_name)
+            .expect("the hook replied with a note")
+            .note
+            .clone()
+    };
+
+    // --- the accepted side: exactly the cap survives whole --------
+    let at_cap = "x".repeat(MAX_HOOK_TEXT_CHARS);
+    let text = note_for("at-cap", "h-at-cap", at_cap.clone());
+    assert_eq!(
+        text.len(),
+        MAX_HOOK_TEXT_CHARS,
+        "a note of exactly MAX_HOOK_TEXT_CHARS is stored whole, not cut to 299"
+    );
+    assert_eq!(text, at_cap, "and it is the same note, not a mangle");
+
+    // --- the refused side: one character more is cut to the cap ---
+    let over = "x".repeat(MAX_HOOK_TEXT_CHARS + 1);
+    let text = note_for("over-cap", "h-over-cap", over.clone());
+    assert_eq!(
+        text.len(),
+        MAX_HOOK_TEXT_CHARS,
+        "one character past the cap is truncated to exactly the cap"
+    );
+    assert_eq!(
+        text, at_cap,
+        "and the kept part is the prefix, not a suffix"
+    );
+
+    // --- the two budgets agree, which is why the cap is a char cap --
+    // Every other character is a two-byte `é`, sanitised to one space.
+    // Counting bytes instead of characters would stop at 150 of these
+    // and every ASCII fixture above would still pass.
+    let mut wide = String::new();
+    for index in 0..MAX_HOOK_TEXT_CHARS {
+        wide.push(if index % 2 == 0 { 'x' } else { '\u{e9}' });
+    }
+    assert_eq!(wide.chars().count(), MAX_HOOK_TEXT_CHARS);
+    assert!(
+        !wide.is_ascii(),
+        "the fixture note is not ASCII to begin with"
+    );
+    let text = note_for("wide", "h-wide", wide);
+    assert!(
+        text.is_ascii(),
+        "the stored note is pure ASCII, so its byte count is its char count: {text:?}"
+    );
+    assert_eq!(
+        text.len(),
+        MAX_HOOK_TEXT_CHARS,
+        "and a note of MAX_HOOK_TEXT_CHARS multi-byte characters still fills the cap"
+    );
+    assert_eq!(
+        text.chars().filter(|c| *c == ' ').count(),
+        MAX_HOOK_TEXT_CHARS / 2,
+        "each rejected character became exactly one space"
+    );
+}

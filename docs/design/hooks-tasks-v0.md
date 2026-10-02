@@ -76,7 +76,15 @@ the same reason a tab would otherwise split a field
 
 Truncation to `MAX_HOOK_TEXT_CHARS` (300) happens after that, so the
 char budget and the byte budget agree here: the output is pure ASCII by
-construction. A
+construction. The agreement is a property, not a comment: the loop
+counts *bytes*, and only matches a character count because every
+character the sanitiser keeps is ASCII. Both ends of the bound and that
+agreement are measured, on notes longer than anything the earlier
+fixtures used — a note of exactly 300 characters is stored whole, 301 is
+cut to the cap as a *prefix*, and a 300-character note of two-byte
+characters still fills the cap and stores one space per rejected
+character
+(`hook_note_truncation_lands_exactly_at_max_hook_text_chars`). A
 transport, plugin, timeout, or malformed reply is fail-open and enters the
 bounded hook error log (`session_advisory_failures_are_fail_open`, and
 `advisory_fail_open_and_notes` for the post-tool shape it shares).
