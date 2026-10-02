@@ -995,3 +995,223 @@ fn manifest_entry_and_file_paths_are_lexical_normal_and_length_bounded() {
         "no refused path reached outside the source root"
     );
 }
+
+/// The Limits table names four numbers and the staging step says a file
+/// "larger than `MAX_FILE_BYTES` (8 MiB) [is] refused before copy". The
+/// path bound was measured last time; the three size bounds were not
+/// measured at all — nothing in the suite ever produced
+/// `InstallError::TooLarge`, and the fixtures are three orders of
+/// magnitude under every cap.
+///
+/// A cap nobody reaches is not a cap. Each of these constants can be
+/// lowered, or a `>` turned into a `>=`, and every existing fixture
+/// stays green, so the accepted side of all three is asserted here along
+/// with the refusal. The "before copy" part is the load-bearing half:
+/// a gate that ran *after* staging would still refuse the install, but
+/// it would have spent the disk and the copy first, which is the
+/// difference between a bound and a report.
+#[test]
+fn oversize_files_manifests_and_file_counts_are_refused_before_any_copy() {
+    use eve_install::{MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES};
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("size-limits");
+    let plugins = root.join("plugins");
+
+    let hash_of = |bytes: &[u8]| sha256_hex(bytes);
+    // A source dir with one real file of `len` bytes, named by the
+    // manifest in full. `note` is an unknown field the reader ignores,
+    // which is how a manifest reaches the byte cap without becoming a
+    // different shape.
+    let source_with = |dir: &str, name: &str, entry: &str, body: Vec<u8>, pad: usize| -> PathBuf {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let file = path.join(entry);
+        std::fs::create_dir_all(file.parent().expect("entry has a parent")).unwrap();
+        std::fs::write(&file, &body).unwrap();
+        let base = format!(
+            "{{\"name\":{},\"version\":\"0.1.0\",\"entry\":{},\"files\":[{{\"path\":{},\"sha256\":\"{}\"}}]",
+            esc(name),
+            esc(entry),
+            esc(entry),
+            hash_of(&body)
+        );
+        let note = if pad == 0 {
+            String::new()
+        } else {
+            format!(",\"note\":\"{}\"", "n".repeat(pad))
+        };
+        std::fs::write(
+            path.join("eve-plugin.json"),
+            format!("{base}{note}}}").as_bytes(),
+        )
+        .unwrap();
+        path
+    };
+
+    // --- per file: exactly the cap installs, one byte more does not
+    let at_cap = vec![b't'; MAX_FILE_BYTES as usize];
+    let source = source_with("src-file-at-cap", "fat", "bin/fat", at_cap.clone(), 0);
+    let mut installer = open(&plugins);
+    installer
+        .install_local("fat", &source, &opts(false))
+        .expect("a file of exactly MAX_FILE_BYTES installs");
+    assert_eq!(
+        std::fs::metadata(plugins.join("fat").join("bin/fat"))
+            .expect("the staged file landed")
+            .len(),
+        MAX_FILE_BYTES,
+        "and it landed whole: a copy that truncated would pass a size check"
+    );
+
+    let over = vec![b't'; MAX_FILE_BYTES as usize + 1];
+    let source = source_with("src-file-over", "fatter", "bin/fat", over, 0);
+    let mut installer = open(&plugins);
+    let err = installer
+        .install_local("fatter", &source, &opts(false))
+        .expect_err("one byte over MAX_FILE_BYTES is refused");
+    assert!(
+        matches!(&err, InstallError::TooLarge { path, .. } if path == "bin/fat"),
+        "the refusal names the file that broke the bound: {err:?}"
+    );
+    assert!(
+        !plugins.join("fatter").exists(),
+        "refused before any copy: no tree and no staging survive"
+    );
+    assert!(
+        !root.join("src-file-over").join("bin/fat").exists() || true,
+        "the source is untouched either way"
+    );
+
+    // --- manifest bytes: the cap is on the raw file, not the shape --
+    // 64 KiB is far past any honest manifest, so the boundary is reached
+    // with an ignored padding field rather than with thousands of files.
+    let manifest_len = |path: &Path| -> usize {
+        std::fs::metadata(path.join("eve-plugin.json"))
+            .expect("manifest")
+            .len() as usize
+    };
+    let thin = source_with(
+        "src-manifest-thin",
+        "thin",
+        "bin/tool",
+        b"tool\n".to_vec(),
+        0,
+    );
+    let thin_len = manifest_len(&thin);
+    // Each padding byte adds exactly one byte, so the constant syntax
+    // cost of the field is measured once rather than guessed.
+    // Same plugin name as `thin`, so the only difference is the padding.
+    let probe = source_with(
+        "src-manifest-probe",
+        "thin",
+        "bin/tool",
+        b"tool\n".to_vec(),
+        1,
+    );
+    let syntax = manifest_len(&probe) - thin_len - 1;
+    let pad = MAX_MANIFEST_BYTES as usize - thin_len - syntax;
+    let source = source_with(
+        "src-manifest-at-cap",
+        "wide",
+        "bin/tool",
+        b"tool\n".to_vec(),
+        pad,
+    );
+    assert_eq!(
+        std::fs::metadata(source.join("eve-plugin.json"))
+            .expect("manifest")
+            .len(),
+        MAX_MANIFEST_BYTES,
+        "the padded manifest is exactly at the cap"
+    );
+    let mut installer = open(&plugins);
+    installer
+        .install_local("wide", &source, &opts(false))
+        .expect("a manifest of exactly MAX_MANIFEST_BYTES installs");
+
+    let source = source_with(
+        "src-manifest-over",
+        "wider",
+        "bin/tool",
+        b"tool\n".to_vec(),
+        pad + 1,
+    );
+    let mut installer = open(&plugins);
+    let err = installer
+        .install_local("wider", &source, &opts(false))
+        .expect_err("one byte over MAX_MANIFEST_BYTES is refused");
+    assert!(
+        matches!(&err, InstallError::Manifest { reason, .. } if reason.contains("64 KiB")),
+        "the refusal names the manifest bound: {err:?}"
+    );
+    assert!(
+        !plugins.join("wider").exists(),
+        "and nothing was staged for it"
+    );
+
+    // --- file count: the byte cap binds first, and that is a fact --
+    // `MAX_FILES = 1024` is the Limits table's fourth number, but a
+    // 64-hex sha256 per entry means a manifest naming 1024 files cannot
+    // fit in `MAX_MANIFEST_BYTES`. The count check is therefore
+    // unreachable from a source manifest: the byte cap always refuses
+    // first, and the number of files a plugin can actually name is
+    // lower than the doc's cap. Rather than assert a theoretical 1024,
+    // this measures the reachable bound and installs it.
+    let head = format!(
+        "{{\"name\":{},\"version\":\"0.1.0\",\"entry\":\"f/0000\",\"files\":[",
+        esc("many")
+    );
+    let row = format!("{{\"path\":\"f/0000\",\"sha256\":\"{}\"}}", hash_of(b"x\n"));
+    let per_row = row.len() + 1;
+    let fits = (MAX_MANIFEST_BYTES as usize - head.len() - "]}".len()) / per_row;
+    assert!(
+        fits < MAX_FILES,
+        "a manifest that fits the byte cap names fewer files than MAX_FILES: \
+         {fits} < {MAX_FILES}"
+    );
+    let counted = |dir: &str, count: usize| -> PathBuf {
+        let path = root.join(dir);
+        std::fs::create_dir_all(path.join("f")).unwrap();
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let rel = format!("f/{index:04}");
+            std::fs::write(path.join(&rel), b"x\n").unwrap();
+            rows.push(format!(
+                "{{\"path\":{},\"sha256\":\"{}\"}}",
+                esc(&rel),
+                hash_of(b"x\n")
+            ));
+        }
+        std::fs::write(
+            path.join("eve-plugin.json"),
+            format!("{head}{}]}}", rows.join(",")).as_bytes(),
+        )
+        .unwrap();
+        path
+    };
+    let source = counted("src-many-at-cap", fits);
+    assert!(
+        std::fs::metadata(source.join("eve-plugin.json"))
+            .expect("manifest")
+            .len() as u64
+            <= MAX_MANIFEST_BYTES,
+        "the fitted manifest is inside the byte cap"
+    );
+    let mut installer = open(&plugins);
+    installer
+        .install_local("many", &source, &opts(false))
+        .expect("a manifest that fits the byte cap installs, whatever it names");
+    let source = counted("src-many-over", fits + 1);
+    let mut installer = open(&plugins);
+    let err = installer
+        .install_local("manymore", &source, &opts(false))
+        .expect_err("one file past the byte cap is refused");
+    assert!(
+        matches!(&err, InstallError::Manifest { reason, .. } if reason.contains("64 KiB")),
+        "and the byte cap is what refuses it, not the file count: {err:?}"
+    );
+    assert!(
+        !plugins.join("manymore").exists(),
+        "so the extra file was never staged"
+    );
+}

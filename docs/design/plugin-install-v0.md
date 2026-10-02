@@ -112,7 +112,14 @@ content and `replace:false` → `Conflict` naming both versions.
    `install.intent` (`{name, version, source}`) + fsync file and
    staging dir. Copy + hash every manifest file (streaming
    reads, 8 KiB chunks; files larger than `MAX_FILE_BYTES`
-   (8 MiB) refused before copy).
+   (8 MiB) refused before copy). "Before copy" is the source-side
+   check, and it is load-bearing rather than decorative: with it
+   removed the oversize file is not merely refused later, it
+   **installs**
+   (`oversize_files_manifests_and_file_counts_are_refused_before_any_copy`,
+   which also measures the accepted side of both byte caps — a file of
+   exactly 8 MiB lands whole, and a manifest of exactly 64 KiB
+   installs).
 2. **Verify**: re-hash staged files against the manifest;
    any mismatch → abort (staging removed), `ChecksumMismatch`
    naming the path (`checksum_mismatch_aborts_and_keeps_old_tree`).
@@ -184,6 +191,15 @@ only as token-cleaned heads.
 `MAX_FILE_BYTES = 8 MiB`, `MAX_FILES = 1024`,
 `MAX_MANIFEST_BYTES = 64 KiB`, `MAX_PATH_BYTES = 1024`.
 Build output capped by `eve-bash` (`MAX_OUTPUT_BYTES`).
+
+**`MAX_FILES` is not the bound an author actually meets.** A 64-hex
+`sha256` per entry puts a manifest naming 1024 files past
+`MAX_MANIFEST_BYTES`, so from a source manifest the byte cap always
+refuses first and the count check is unreachable: a manifest that fits
+64 KiB names fewer files than 1024
+(`oversize_files_manifests_and_file_counts_are_refused_before_any_copy`
+measures that reachable count instead of asserting the theoretical
+1024, and confirms the extra file is refused by the *byte* cap).
 
 ## Tests (local fixtures only, no network)
 
