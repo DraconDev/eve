@@ -349,7 +349,10 @@ The supplied screenshot is a wide, dark terminal running Eve. Its useful
 interaction ideas are structural rather than cosmetic: conversation stays
 in one chronological transcript; system notices use quiet role labels;
 provider failure is explicit and recoverable; trust, loadout, provider,
-policy, and phase remain visible in one dense status line; the composer
+policy, and phase remain visible in one dense status line — absent
+fields are *absent*, not rendered as `provider=` with nothing after it,
+and the hints ride at the end behind one `·`, with no leading separator
+when there is nothing in front of them; the composer
 stays anchored at the bottom; and terminal chrome remains outside Eve's
 own drawing. Its large empty middle, undifferentiated text rhythm, and
 bottom-edge crowding are reference weaknesses, not targets.
@@ -366,7 +369,15 @@ Eve uses a compact terminal language: plain role-tagged transcript lines,
 a bounded tool-activity strip, a bordered diff, a single explicit approval
 question, recoverable error/cancellation banners, a persistent
 loadout/provider/model/trust/policy/phase status line, and a persistent
-composer. State arrives through `ChatView`'s existing plain view-model
+composer. That status line is rendered by one method used by the page, both
+web projections and `/status`, and **it had no fixture at all** — every
+status assertion in the tree read the fields off the snapshot, so the
+rendering was untested. Dropping the empty-field filter would have put
+`provider= model=` into all four surfaces with nothing failing, which is
+the opposite of dense
+(`the_status_line_is_dense_and_puts_hints_last`, which pins the rendered
+string — the order is part of the claim, since anything scraping the line
+reads it as a sequence). State arrives through `ChatView`'s existing plain view-model
 methods; styling and layout do not create a second event path.
 
 Deterministic web/headless tests cover the same state transitions:

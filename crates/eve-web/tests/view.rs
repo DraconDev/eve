@@ -1313,3 +1313,83 @@ fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
         "two appended lines: the new side is five, the old side three"
     );
 }
+
+/// The status line is dense: absent fields are absent, not empty, and the
+/// hints ride at the end on one separator.
+///
+/// The platform doc says "trust, loadout, provider, policy, and phase
+/// remain visible in one dense status line", and `StatusSnapshot::line`
+/// is what puts them there — it renders the page, feeds both web
+/// projections, and backs `/status`. **No fixture called it.** Every
+/// status assertion in the tree reads the fields off the snapshot, so the
+/// rendering was untested: dropping the empty-field filter would emit
+/// `provider= model= trust=off` into all four surfaces and nothing would
+/// fail, which is the opposite of dense.
+///
+/// The order is part of the claim too. It names a *sequence*, and a
+/// reordered field list reads as a different line to anything scraping
+/// it, so the fixture pins the rendered string rather than the set.
+#[test]
+fn the_status_line_is_dense_and_puts_hints_last() {
+    use eve_web::view::StatusSnapshot;
+
+    let full = StatusSnapshot {
+        loadout: "default".to_string(),
+        provider: "mock-chat".to_string(),
+        model: "small".to_string(),
+        trust: "workspace".to_string(),
+        policy: "ask".to_string(),
+        phase: "idle".to_string(),
+        status: "running".to_string(),
+        hints: "press ? for help".to_string(),
+    };
+    assert_eq!(
+        full.line(),
+        "loadout=default provider=mock-chat model=small trust=workspace \
+         policy=ask phase=idle status=running · press ? for help",
+        "every field present, in the documented order, with the hints last \\
+         behind one separator"
+    );
+
+    // Absent fields are absent, not rendered as empty pairs — the
+    // property that makes the line dense.
+    let partial = StatusSnapshot {
+        provider: String::new(),
+        model: String::new(),
+        phase: String::new(),
+        hints: String::new(),
+        ..full.clone()
+    };
+    let line = partial.line();
+    assert_eq!(
+        line, "loadout=default trust=workspace policy=ask status=running",
+        "the empty fields leave no `name=` behind"
+    );
+    assert!(
+        !line.contains("provider=") && !line.contains("model=") && !line.contains("phase="),
+        "and no dangling key at all: {line}"
+    );
+
+    // Hints with nothing to hang them on must not leave a leading
+    // separator: the guard is `if !line.is_empty()` before the `" · "`,
+    // and that is the easy half to drop.
+    let hints_only = StatusSnapshot {
+        loadout: String::new(),
+        provider: String::new(),
+        model: String::new(),
+        trust: String::new(),
+        policy: String::new(),
+        phase: String::new(),
+        status: String::new(),
+        hints: "no loadout resolved".to_string(),
+    };
+    assert_eq!(
+        hints_only.line(),
+        "no loadout resolved",
+        "hints alone are the line, with no separator in front of them"
+    );
+    assert!(
+        !hints_only.line().starts_with(' '),
+        "and no leading space from a separator that had nothing before it"
+    );
+}
