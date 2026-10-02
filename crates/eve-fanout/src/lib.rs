@@ -1170,6 +1170,79 @@ mod tests {
         );
     }
 
+    /// A worker name is 1..=32 bytes, measured at both ends — and the
+    /// bound is load-bearing for a second reason.
+    ///
+    /// The doc calls worker names "validated" and states the durable
+    /// identity as `worker-<name>-<n>`. `validate_name` refuses an empty
+    /// name or one past `MAX_WORKER_NAME_LEN`, and every existing plan
+    /// fixture crosses the *charset* arm instead: `"../escape"`, a
+    /// duplicate, an empty list, nine workers. No fixture ever submitted
+    /// a name of 32 or 33 bytes, so the length arm had nothing behind it
+    /// — a cap lowered to 16, or a `>=` that turned away a legal
+    /// maximum-length name, would have left the suite green.
+    ///
+    /// The second reason is arithmetic. The name is not stored on its
+    /// own: it is interpolated into a session id and a plugin id, both of
+    /// which have their own 128-byte limit. The name cap therefore has to
+    /// stay far enough below that for `worker-<name>-<n>` to fit, or
+    /// raising it would not enlarge what a worker may be called — it would
+    /// move the failure from a clear name refusal to an identity that
+    /// cannot be built. That headroom is asserted here as a number, since
+    /// it is the only place both constants are visible together.
+    #[test]
+    fn a_worker_name_of_the_maximum_length_is_accepted_and_one_byte_more_is_refused() {
+        use eve_core::ids::MAX_ID_LEN;
+        // The identity both names are interpolated into.
+        assert_eq!(MAX_ID_LEN, 128, "ids are capped at 128 bytes");
+        // `worker-<name>-<n>` and `eve-worker-<name>-<n>`, with an
+        // ordinal wide enough for any session (u64, 20 digits).
+        let longest_id = "eve-worker-".len() + MAX_WORKER_NAME_LEN + 1 + 20;
+        assert!(
+            longest_id < MAX_ID_LEN,
+            "the longest identity a maximal name can build is {longest_id} \
+             bytes, inside the {MAX_ID_LEN}-byte id cap"
+        );
+
+        let spec = |name: &str| WorkerSpec {
+            name: name.to_string(),
+            task: b"t".to_vec(),
+            context: Vec::new(),
+        };
+
+        // --- the accepted side ------------------------------------
+        let at_cap = "w".repeat(MAX_WORKER_NAME_LEN);
+        assert_eq!(at_cap.len(), MAX_WORKER_NAME_LEN);
+        let plan = Plan::build(&[spec(&at_cap)], 1, 0).expect("a maximal name is legal");
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(
+            plan.entries[0].child.as_str(),
+            format!("worker-{at_cap}-1"),
+            "and the identity it mints is the documented shape"
+        );
+        assert_eq!(
+            plan.entries[0].plugin().as_str(),
+            format!("eve-worker-{at_cap}-1"),
+            "the plugin id is built from the same name"
+        );
+
+        // --- the refused side, with the bound in the message -----
+        let over = "w".repeat(MAX_WORKER_NAME_LEN + 1);
+        let error = Plan::build(&[spec(&over)], 1, 0).expect_err("one byte over is refused");
+        assert!(
+            matches!(&error, FanoutError::Invalid(reason)
+                if reason.contains(&format!("1..={MAX_WORKER_NAME_LEN}"))),
+            "the refusal states the range it enforces: {error}"
+        );
+        // The empty end shares the same arm, so it is pinned here too:
+        // a nameless worker would mint `worker--1`, which is a legal
+        // session id and therefore not caught anywhere downstream.
+        assert!(
+            matches!(Plan::build(&[spec("")], 1, 0), Err(FanoutError::Invalid(_))),
+            "an empty name is refused rather than minting `worker--1`"
+        );
+    }
+
     #[test]
     fn a_plan_refuses_before_any_child_exists() {
         assert!(matches!(

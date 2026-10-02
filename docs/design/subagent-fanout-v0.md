@@ -29,6 +29,21 @@ same way in the ledger: a terminal.
   journal, its own kernel lock, and no handle on the parent or its
   siblings. Communication is message-passing through the parent: the
   brief goes down, one bounded answer comes back, and nothing else.
+- A worker name is 1..=32 bytes of `[A-Za-z0-9._-]` and unique within the
+  request. Both ends of that bound are measured, which the earlier plan
+  fixtures did not do — they crossed the charset arm (`"../escape"`) and
+  the duplicate arm, so no fixture had ever submitted a 32- or 33-byte
+  name
+  (`a_worker_name_of_the_maximum_length_is_accepted_and_one_byte_more_is_refused`,
+  which also pins the empty end, since a nameless worker would mint
+  `worker--1` — a legal session id, and therefore not caught downstream).
+  **The bound is arithmetic before it is policy:** a name is interpolated
+  into both `worker-<name>-<n>` and `eve-worker-<name>-<n>`, which are ids
+  capped at 128 bytes. The cap has to stay well below that, or raising it
+  would not enlarge what a worker may be called — it would move the
+  failure from a clear name refusal to an identity that cannot be built.
+  That headroom is asserted as a number, since it is the one place both
+  constants are visible together.
 - Worker identity is session-scoped, not run-scoped:
   `worker-<name>-<n>` with `n` continuing across fan-outs in the same
   root, so a second `/fanout` never lands its terminal on the first run's
