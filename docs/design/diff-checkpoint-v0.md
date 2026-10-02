@@ -42,17 +42,28 @@ by `excerpt_detail`'s own fixture
   was told their edit had been truncated when it had not, on the one
   surface they read before granting. The guard now counts characters,
   so the annotation appears exactly when something was removed.
-- A character cap of 2048 can cost up to 8192 bytes, which is four
-  times the `PERMISSION_DETAIL_MAX` slack the shell admission bound
-  budgets for the detail (the mirror of the `SHELL_COMMAND_EXCERPT`
-  arithmetic elsewhere: that one is bounded in bytes *because* its
-  output is ASCII, this one is not). And because the diff's own 8 KiB
-  notice sits past a 2048-character excerpt, a reviewer reading the
-  prompt of a very large edit cannot see that the diff was cut — the
-  journaled diff carries the notice, the prompt does not. Both are
-  recorded as measured facts, not as guarantees: neither is fixed here,
-  and each needs a decision about whether the contract is in characters
-  or in bytes.
+- The prompt excerpt is too short to reach the diff's own 8 KiB
+  notice: that notice sits about 4096 characters in, the excerpt is
+  2048, so a reviewer reading the prompt of a very large edit cannot
+  see that the diff was cut. The journaled diff carries it; the prompt
+  does not. That gap is now *asserted* rather than described, so a
+  future change that fixes it has to move the assertion on purpose
+  (`a_wide_multibyte_edit_is_admitted_capped_and_annotated`).
+
+**An earlier draft of this section claimed a risk that turned out not to
+exist, and the correction is worth keeping.** It said a 2048-**character**
+cap can cost up to 8192 bytes — four times the `PERMISSION_DETAIL_MAX`
+slack — and implied that a legitimate wide edit could be refused by a
+bound it was never sized for. Driving the worst case end to end (a wide
+diff of two-byte characters, granted through `/policy allow`) shows the
+edit is **admitted and applied**: the two capped streams in
+`max_output_bytes` absorb the difference, and the arithmetic is only
+tight on the shell path, where the echoed command is bounded in bytes
+*because* its output is ASCII. That fixture also pins what is genuinely
+not testable: while `PERMISSION_DETAIL_MAX` and the literal it replaced
+are equal, no test can tell the constant from the copy, so writing the
+bound as `2 * SHELL_OUTPUT_MAX + PERMISSION_DETAIL_MAX` is documentation
+of intent rather than a measured guarantee.
 
 The renderer is exact for one-region replacements (the edit
 case) and degrades to one wide hunk for far-apart changes —

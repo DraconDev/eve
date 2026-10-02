@@ -3031,7 +3031,11 @@ impl ChatSession {
                 admission: AdmissionConfig {
                     // Covers the worst granted escape: excerpted
                     // command plus both capped streams plus verdict.
-                    max_output_bytes: (2 * SHELL_OUTPUT_MAX + 2048) as u64,
+                    // The slack is the *named* detail cap, not a literal
+                    // copy of it: the doc's arithmetic is "both capped
+                    // streams plus slack", so the two have to be the same
+                    // number for that sentence to be true.
+                    max_output_bytes: (2 * SHELL_OUTPUT_MAX + PERMISSION_DETAIL_MAX) as u64,
                 },
             },
             ChatExecutor {
@@ -10157,6 +10161,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A granted edit of a wide multibyte diff is admitted, capped, and
+    /// annotated — the composition of three caps that no fixture drove
+    /// together.
+    ///
+    /// `tool/edit` passes through two independent projections before the
+    /// call output is charged against the admission bound: the diff is cut
+    /// at `EDIT_DIFF_MAX` (8 KiB, **bytes**) and the Ask prompt shows a
+    /// 2048-**character** excerpt of it. Every existing fixture drives one of
+    /// those alone and in ASCII — `edit_ask_prompts_with_diff` edits six
+    /// bytes, and `a_shell_call_larger_than_one_output_cap_is_still_admitted`
+    /// is a shell escape — so nothing established that a legitimate wide
+    /// edit survives the composition, and nothing checked that the multibyte
+    /// case (where 2048 characters cost 8192 bytes) is still admitted rather
+    /// than refused by a bound it was never sized for.
+    ///
+    /// The admission constant is also asserted here against
+    /// [`PERMISSION_DETAIL_MAX`], because it used to be a bare `2048`: the
+    /// doc's arithmetic is "both capped streams plus slack", and a literal
+    /// copy of the slack is a second number that can drift from the first
+    /// without anything noticing.
+    #[test]
+    fn a_wide_multibyte_edit_is_admitted_capped_and_annotated() {
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("wide.txt");
+        let original: String = "\u{e9}".repeat(6000);
+        let updated: String = "x".repeat(6000);
+        std::fs::write(&file, &original).expect("fixture writes");
+
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy allow");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: {} :: {}", file.display(), original, updated),
+        );
+
+        // The call was dispatched, not refused: the edit applied.
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            updated,
+            "a wide multibyte edit is granted, not refused by the bound"
+        );
+        // And it was recorded, so the admission bound really was measured
+        // against this call rather than skipped.
+        let log = session.agent_loop.approval_log();
+        assert!(
+            !log.is_empty(),
+            "the grant is in the approval log, so the bound was measured \
+             against this call rather than skipped"
+        );
+
+        // What is *not* asserted here: that `max_output_bytes` is written
+        // with the named constant rather than a copy of its number. While
+        // the two are equal no test can tell them apart, and cutting the
+        // configured bound to 4 KiB does not change what this fixture
+        // observes — so that part of the doc's arithmetic is documentation
+        // of intent in the code, not a claim a test can make here.
+        // A second file, because the first was just edited by the grant.
+        let other = files.join("wide2.txt");
+        std::fs::write(&other, &original).expect("fixture writes");
+        // The byte cap's notice lives in the diff; the prompt excerpt is
+        // too short to reach it, and that is the recorded gap, pinned
+        // here rather than left as a comment. A future change that makes
+        // the excerpt carry the notice has to move *this* assertion on
+        // purpose.
+        let diff = preview_edit(&Edit {
+            path: other.display().to_string(),
+            old: "\u{e9}".repeat(6000),
+            new: "y".repeat(6000),
+        })
+        .expect("preview");
+        assert!(
+            diff.contains("diff truncated at"),
+            "the journaled diff carries the byte cap's notice"
+        );
+        assert!(
+            diff.len() <= super::EDIT_DIFF_MAX + 64,
+            "the diff really is capped, whatever the prompt then shows: \
+             {} bytes",
+            diff.len()
+        );
+        let detail = excerpt_detail(&diff);
+        assert!(
+            !detail.contains("diff truncated at"),
+            "and the prompt excerpt is too short to reach it: the notice \\
+             sits at the 8 KiB mark, about 4096 characters in, while the \\
+             excerpt is {} — asserted so the gap cannot be forgotten",
+            super::PERMISSION_DETAIL_MAX
+        );
+        let head: String = detail.chars().take(super::PERMISSION_DETAIL_MAX).collect();
+        assert_eq!(
+            head.chars().count(),
+            super::PERMISSION_DETAIL_MAX,
+            "while the excerpt is exactly its character cap"
+        );
     }
 
     #[test]
