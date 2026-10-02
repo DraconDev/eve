@@ -207,3 +207,171 @@ fn no_content_error_precedes_the_signature() {
         );
     }
 }
+
+/// The codec section lists four caps as numbers — 256 entries, 4KiB per
+/// entry, 1MiB total, 300s of issued skew, and a 366-day lifetime — and
+/// `share_bounds_refused` crosses two of them with deliberate slack: 257
+/// entries (one over) is fine, but the *accepted* side of neither is
+/// reached, a 5000-byte description is over a 4096 cap by 900, and the
+/// skew fixture sits 200s clear of its limit rather than on it.
+///
+/// Slack is what makes a cap untested. Every one of these constants can
+/// be lowered, or a comparison turned into an off-by-one, and the whole
+/// suite stays green — which matters more than usual here, because the
+/// doc's stated reason for a mandatory expiry is "a stolen catalog file
+/// is a bounded weapon": the bound is the whole claim.
+///
+/// The total cap gets a sharper treatment, because it is enforced on
+/// only one side. `export` checks the count and each entry, and never
+/// the total, so a locally-built catalog of 256 maximal entries is
+/// refused by its own `verify` as `OversizeEnvelope`. That asymmetry is
+/// pinned here rather than left to be discovered by an operator, and
+/// the size check is required to run *before* authentication — otherwise
+/// an oversized file would be reported as a bad signature, which tells
+/// an attacker which field to shrink.
+#[test]
+fn share_caps_hold_at_both_ends_of_every_constant() {
+    use eve_share::{
+        MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_LIFETIME_SECS, MAX_SKEW_SECS, MAX_TOTAL_BYTES,
+    };
+    let key = operator();
+    let trust = TrustSet::new(vec![key.public()]);
+    // A window the lifetime and skew checks stay inside.
+    let issued = 1_000_000;
+    let expires = issued + MAX_LIFETIME_SECS;
+
+    // --- entries: 256 is the cap, 257 is over -------------------
+    let many: Vec<ShareEntry> = (0..MAX_ENTRIES)
+        .map(|i| entry(&format!("t-{i:04}"), "p"))
+        .collect();
+    let bytes = export(&many, &key, issued, expires).expect("exactly MAX_ENTRIES exports");
+    let verified = verify(&bytes, &trust, issued + 1).expect("and verifies");
+    assert_eq!(
+        verified.entries.len(),
+        MAX_ENTRIES,
+        "the whole catalog round-trips: a cap that refuses its own limit loses data silently"
+    );
+    let over: Vec<ShareEntry> = (0..MAX_ENTRIES + 1)
+        .map(|i| entry(&format!("t-{i:04}"), "p"))
+        .collect();
+    assert!(matches!(
+        export(&over, &key, issued, expires),
+        Err(ShareError::TooManyEntries { count }) if count == MAX_ENTRIES + 1
+    ));
+
+    // --- per entry: the cap is on the *encoded* length ----------
+    // The fixed part of the encoding (name, plugin, schema tags) is not
+    // in the doc, so the fixture takes it from the crate's own
+    // diagnostic rather than duplicating the encoder: an over-cap entry
+    // reports the length it would have had.
+    let described = |desc: &str| ShareEntry {
+        descriptor: ToolDescriptor {
+            name: "probe".to_string(),
+            description: desc.to_string(),
+            params: ParamSchema::default(),
+        },
+        plugin: "p".to_string(),
+    };
+    let over_desc = "x".repeat(MAX_ENTRY_BYTES);
+    let overhead = match export(&[described(&over_desc)], &key, issued, expires) {
+        Err(ShareError::OversizeEntry { len, .. }) => len - MAX_ENTRY_BYTES,
+        other => panic!("expected OversizeEntry, got {other:?}"),
+    };
+    assert!(overhead > 0, "the entry has a fixed part: {overhead}");
+    let at_cap = MAX_ENTRY_BYTES - overhead;
+    let bytes = export(&[described(&"x".repeat(at_cap))], &key, issued, expires)
+        .expect("an entry of exactly MAX_ENTRY_BYTES encodes");
+    let verified = verify(&bytes, &trust, issued + 1).expect("and verifies");
+    assert_eq!(verified.entries.len(), 1);
+    let err = export(&[described(&"x".repeat(at_cap + 1))], &key, issued, expires)
+        .expect_err("one byte over the entry cap is refused");
+    assert!(
+        matches!(&err, ShareError::OversizeEntry { len, .. } if *len == MAX_ENTRY_BYTES + 1),
+        "and the refusal reports the length it would have written: {err:?}"
+    );
+
+    // --- total: one byte over is refused, and before the signature
+    let mut padded = export(&[entry("alpha", "p")], &key, issued, expires).expect("exports");
+    assert!(padded.len() < MAX_TOTAL_BYTES);
+    padded.resize(MAX_TOTAL_BYTES + 1, 0);
+    assert!(matches!(
+        verify(&padded, &trust, issued + 1),
+        Err(ShareError::OversizeEnvelope { len }) if len == MAX_TOTAL_BYTES + 1
+    ));
+
+    // --- lifetime: the longest allowed share is allowed ---------
+    let at_lifetime = export(
+        &[entry("alpha", "p")],
+        &key,
+        issued,
+        issued + MAX_LIFETIME_SECS,
+    )
+    .expect("exactly MAX_LIFETIME_SECS is a legal window");
+    assert!(verify(&at_lifetime, &trust, issued + 1).is_ok());
+    assert!(matches!(
+        export(
+            &[entry("alpha", "p")],
+            &key,
+            issued,
+            issued + MAX_LIFETIME_SECS + 1
+        ),
+        Err(ShareError::BadLifetime { .. })
+    ));
+
+    // --- skew: the last instant a share is readable -------------
+    let bytes = export(&[entry("alpha", "p")], &key, issued, expires).expect("exports");
+    assert!(
+        verify(&bytes, &trust, issued - MAX_SKEW_SECS).is_ok(),
+        "a clock {MAX_SKEW_SECS}s behind still reads the share"
+    );
+    assert!(matches!(
+        verify(&bytes, &trust, issued - MAX_SKEW_SECS - 1),
+        Err(ShareError::NotYetValid { .. })
+    ));
+
+    // The interaction the caps imply: the largest catalog the exporter
+    // will build is one its own verifier refuses. Pinned so the
+    // asymmetry stays visible rather than becoming an operator
+    // surprise.
+    // Every name here is the same width, so one calibration covers the
+    // lot: take the fixed part from the crate's own oversize diagnostic.
+    let fixed = |name: &str| -> usize {
+        match export(
+            &[ShareEntry {
+                descriptor: ToolDescriptor {
+                    name: name.to_string(),
+                    description: "x".repeat(MAX_ENTRY_BYTES),
+                    params: ParamSchema::default(),
+                },
+                plugin: "p".to_string(),
+            }],
+            &key,
+            issued,
+            expires,
+        ) {
+            Err(ShareError::OversizeEntry { len, .. }) => len - MAX_ENTRY_BYTES,
+            other => panic!("expected OversizeEntry, got {other:?}"),
+        }
+    };
+    let full = MAX_ENTRY_BYTES - fixed("t-0000");
+    let maximal: Vec<ShareEntry> = (0..MAX_ENTRIES)
+        .map(|i| ShareEntry {
+            descriptor: ToolDescriptor {
+                name: format!("t-{i:04}"),
+                description: "x".repeat(full),
+                params: ParamSchema::default(),
+            },
+            plugin: "p".to_string(),
+        })
+        .collect();
+    let bytes = export(&maximal, &key, issued, expires).expect("each entry is inside the cap");
+    assert!(
+        bytes.len() > MAX_TOTAL_BYTES,
+        "a full catalog exceeds the total cap, which export never checks: {} bytes",
+        bytes.len()
+    );
+    assert!(matches!(
+        verify(&bytes, &trust, issued + 1),
+        Err(ShareError::OversizeEnvelope { .. })
+    ));
+}

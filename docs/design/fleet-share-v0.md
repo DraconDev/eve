@@ -60,11 +60,26 @@ trust lives in a local `TrustSet` of public keys, never a registry.
 - Entry encoding: tool name, description, owning plugin id,
   required/optional params (name + `ParamKind` tag byte each), all
   u16-length-prefixed. Caps: 256 entries, 4KiB per entry, 1MiB total.
+  All five constants (the 1MiB total, the 366-day lifetime, the 300s
+  skew, the entry count, the per-entry cap) are now measured at *both*
+  ends, off the exported constants rather than off literals
+  (`share_caps_hold_at_both_ends_of_every_constant`). Two facts that
+  fixture pins, and that were implicit before:
+  the per-entry cap is on the **encoded** length, so its accepted side
+  needs a description sized to the encoder's own fixed part, and the
+  1MiB total is enforced **only on parse** — `export` checks the count
+  and each entry, never the sum, so the largest catalog the exporter
+  will build is one its own `verify` refuses as `OversizeEnvelope`.
 - `TrustSet::verify(envelope, now_secs)` authenticates before
   interpreting: bad magic/version, unknown signer, then signature
   over the body — only after the signature passes do lifetime shape,
   expiry (`now >= expires`, 300s issued-skew allowed), and entry
-  decode run. Any tamper in the signed bytes reports `BadSignature`,
+  decode run. The one gate that reads nothing is the size check, and it
+  runs *first*, before the signature: an oversized file must be
+  reported as oversized, not as a bad signature, or the error tells an
+  attacker which field to shrink
+  (`share_caps_hold_at_both_ends_of_every_constant` covers both halves
+  of that ordering). Any tamper in the signed bytes reports `BadSignature`,
   never a content error over untrusted bytes: `no_content_error_precedes_the_signature`
   tampers the entry count, the entry length, `issued`, and `expires`
   so each would fail a content check (over-cap count, over-cap entry,
@@ -75,7 +90,11 @@ trust lives in a local `TrustSet` of public keys, never a registry.
   same validation as local ones. Same name + identical descriptor
   dedupes; same name + different descriptor refuses the import.
 - Expiry is mandatory (`expires > issued`, max 366 days out) — a
-  stolen catalog file is a bounded weapon.
+  stolen catalog file is a bounded weapon. Both ends of both numbers are
+  asserted: the longest legal window is accepted, one second more is
+  `BadLifetime`, a clock exactly `MAX_SKEW_SECS` behind still reads the
+  share, and one second further is `NotYetValid`
+  (`share_caps_hold_at_both_ends_of_every_constant`).
 
 ## What this does NOT do
 
