@@ -8653,6 +8653,104 @@ mod tests {
         );
     }
 
+    /// A timed-out escape leaves no child behind — the doc's "killed and
+    /// reaped (no zombie)" half, which the verdict-text fixture never
+    /// touched.
+    ///
+    /// `shell_timeout_kills_and_keeps_partial` asserts that the note says
+    /// "timed out" and that pre-kill output survives. It says nothing
+    /// about the process: the timeout path kills the child and then calls
+    /// `wait()`, and a dropped `wait()` there would leave a zombie
+    /// attached to the session process for as long as it runs — invisible
+    /// to every other assertion in this suite, and a real leak in a host
+    /// that opens a session per turn.
+    ///
+    /// The fixture has the child report its own pid and then `exec` a
+    /// sleep, so the pid under test is the child itself and nothing is
+    /// left running behind it. The check is that `/proc/<pid>` is *gone*,
+    /// not merely not-running: a zombie is exactly what a missed reap
+    /// looks like, and it still has an entry.
+    #[test]
+    fn a_timed_out_escape_leaves_no_child_or_zombie_behind() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(300);
+        // `exec` keeps the pid: the shell is replaced by the sleep, so
+        // the pid the fixture prints is the pid the host must reap, and
+        // no grandchild outlives the test.
+        type_line(&mut session, "!echo pid=$$; exec sleep 30");
+        // One timing observation in this suite, and it is the only way to
+        // see the *kill*: a host that stopped killing and simply waited
+        // would still reap the child, so the process table would come
+        // out clean after the child's own 30s. The bound is 15s against a
+        // 30s child, and the passing path returns in about 0.3s, so the
+        // margin is on the side that matters.
+        let started = std::time::Instant::now();
+        type_line(&mut session, "y");
+        let assistant: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        let text = assistant
+            .iter()
+            .find(|text| text.starts_with("$ echo pid=$$;"))
+            .copied()
+            .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"));
+        assert!(
+            text.contains("timed out"),
+            "the escape really took the kill path, or this proves nothing: {text:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "the deadline returned in {:?}, so the child was waited out \
+             rather than killed",
+            started.elapsed()
+        );
+        // The pid is read from the echoed line, not by scanning tokens:
+        // the command text itself contains a `30`, and a scan finds that
+        // first and then checks a stranger's process table.
+        let echoed = text
+            .lines()
+            .nth(1)
+            .unwrap_or_else(|| panic!("the child printed its pid: {text:?}"));
+        let pid = echoed
+            .strip_prefix("pid=")
+            .unwrap_or_else(|| panic!("the pid line is labelled: {echoed:?}"));
+        assert!(
+            pid.chars().all(|c| c.is_ascii_digit()) && !pid.is_empty(),
+            "a pid, not a fragment: {pid:?}"
+        );
+
+        // A bounded spin, never a sleep: a slow machine makes this later,
+        // never different.
+        let start = std::time::Instant::now();
+        let state = loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => break None,
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit(')')
+                        .next()
+                        .and_then(|tail| tail.split_whitespace().next())
+                        .unwrap_or("?")
+                        .to_string();
+                    if start.elapsed() >= std::time::Duration::from_secs(5) {
+                        break Some(state);
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        };
+        assert_eq!(
+            state, None,
+            "the timed-out child is still in the process table (state {state:?}): \
+             a zombie here means the kill path never reaped it"
+        );
+    }
+
     /// The admission bound really is "both capped streams plus slack",
     /// and a real shell call fits inside it.
     ///

@@ -103,7 +103,17 @@ Three bounds, all marked in the journaled verdict line:
 
 - Wall timeout (10 s): the child is killed and reaped (no
   zombie), pre-kill output kept, `[timed out after …]` recorded
-  (`shell_timeout_kills_and_keeps_partial`).
+  (`shell_timeout_kills_and_keeps_partial` for the verdict and the
+  pre-kill output). The process half of that sentence was asserted by
+  nothing: the verdict fixture cannot see a zombie, and one host per
+  turn makes a missed reap a real leak rather than a curiosity. Both
+  halves are now measured against the child's own pid — it is gone from
+  `/proc` rather than left as a `Z` entry, and the call returns long
+  before the child could have exited by itself
+  (`a_timed_out_escape_leaves_no_child_or_zombie_behind`). That fixture
+  carries the suite's one timing observation, deliberately: a host that
+  stopped killing and merely waited would still reap, and the process
+  table would come out clean thirty seconds later.
 - Per-stream caps (8 KiB stdout, 8 KiB stderr): each truncates
   with a marker (`shell_output_truncates_at_cap`). Pipes drain on
   reader threads — a child filling
