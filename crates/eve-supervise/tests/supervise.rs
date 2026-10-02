@@ -437,6 +437,95 @@ fn alive(pid: &str) -> bool {
     }
 }
 
+/// Waits, without sleeping, for `predicate` to hold. Every wait in this
+/// suite is a bounded spin: a slow machine makes it later, never
+/// different.
+#[cfg(unix)]
+fn wait_for(what: &str, mut predicate: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !predicate() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// The platform-limits section says escalation "kills the whole process
+/// group, not just the direct child", so "a plugin that double-forks
+/// does *not* detach grandchildren beyond reach: they die with the
+/// plugin, and a finished fan-out leaves no descendant behind".
+///
+/// That is true of the *escalation* path, and only of it. `shutdown_plugin`
+/// closes stdin, waits the grace, and takes the kill path **only** when
+/// the child is still running; a plugin that exits on stdin EOF is
+/// reaped gracefully and its group is never signalled. So a
+/// double-forking plugin that *finishes* leaves its grandchildren running
+/// with the user's uid, environment, and descriptors — the exact
+/// outcome the sentence denies.
+///
+/// `shutdown_kills_the_plugins_whole_process_group` proves the other
+/// branch, and nothing pinned this one: the doc claimed a guarantee
+/// whose false half was invisible. Both halves are asserted here and
+/// there, which is what makes the corrected sentence true.
+#[cfg(unix)]
+#[test]
+fn a_cooperatively_exiting_plugin_leaves_its_orphan_descendant_running() {
+    let bin = fixture();
+    let record = std::env::temp_dir().join(format!(
+        "eve-supervise-fork-{}-{}.pid",
+        std::process::id(),
+        "cooperative"
+    ));
+    let _ = std::fs::remove_file(&record);
+    let mut supervised = supervisor();
+    supervised
+        .spawn(
+            pid("p-coop"),
+            &bin,
+            &args1("fork-exit-on-eof", &record.to_string_lossy()),
+        )
+        .expect("the fixture handshakes before it waits for EOF");
+    let pids = std::fs::read_to_string(&record).expect("the fixture recorded its pids");
+    let mut recorded = pids.split_whitespace();
+    let grandchild = recorded.next().expect("a grandchild pid").to_string();
+    let plugin = recorded.next().expect("the fixture's own pid").to_string();
+    assert!(
+        alive(&grandchild),
+        "the grandchild runs while the plugin does"
+    );
+
+    let reports = supervised.shutdown_all();
+    let report = reports
+        .iter()
+        .find(|report| report.plugin == pid("p-coop"))
+        .expect("one report per child");
+    assert!(report.graceful, "the plugin left on stdin EOF: {report:?}");
+    assert!(
+        !report.killed,
+        "so no kill path ran, and no group was signalled"
+    );
+    assert!(report.reaped, "and the host still reaped it: {report:?}");
+    // The plugin is gone; its grandchild is not, because the group was
+    // never signalled. An unconditional group kill would end it here,
+    // which is why the assertion is not vacuous.
+    wait_for("the plugin to be reaped", || !alive(&plugin));
+    assert!(
+        alive(&grandchild),
+        "a descendant of a plugin that exited first survives shutdown: the \
+         group guarantee holds on the kill path, not the graceful one"
+    );
+
+    // Cleanup: this grandchild is the point of the test, so the test
+    // removes it. Nothing in the supervisor will.
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &grandchild])
+        .status();
+    wait_for("the grandchild to be cleaned up", || !alive(&grandchild));
+    let _ = std::fs::remove_file(&record);
+}
+
 /// The stderr ring is a **last-N-bytes** ring with a truncation flag
 /// that is inclusive at the cap.
 ///

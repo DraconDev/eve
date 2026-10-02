@@ -76,18 +76,34 @@ polls (drain, grace), which no test timing depends on.
   spawn, and every kill path signals the group
   (`rustix::process::kill_process_group`, a safe API — the workspace
   still forbids `unsafe`, and nothing here needs it). So a plugin that
-  double-forks does *not* detach grandchildren beyond reach: they die
-  with the plugin, and a finished fan-out leaves no descendant behind
+  double-forks does *not* detach grandchildren beyond reach **on that
+  path**: they die with the plugin
   (`shutdown_kills_the_plugins_whole_process_group`, which records a
-  forked grandchild's pid and requires it gone). *This corrects an
-  earlier draft of this document*, which said v0 terminated direct
-  children only and that group termination was future hardening "never
-  claimed" — that was true when written and stopped being true when
-  supervision adopted descendant-aware kill. An operator reading the old
-  text would wrongly believe a double-forking plugin's grandchildren
-  survive a cancel.
+  forked grandchild's pid and requires it gone). *An earlier draft of
+  this document* said v0 terminated direct children only and that group
+  termination was future hardening "never claimed" — true when written,
+  and stale once supervision adopted descendant-aware kill. The sentence
+  above is the second correction: the first over-corrected by dropping
+  the graceful path entirely.
+- The guarantee is a property of the *kill* path, not of shutdown. A
+  plugin that exits on its own — the cooperative branch, the ordinary end
+  of a plugin's life — is reaped inside the grace window and its group is
+  never signalled, so a double-forking plugin that finished leaves its
+  grandchildren running with the user's uid, environment, and
+  descriptors after `shutdown_all` returns. The doc previously claimed a
+  finished fan-out leaves no descendant behind; that is true of
+  escalation and false of the graceful path, and the false half was
+  invisible to every fixture
+  (`a_cooperatively_exiting_plugin_leaves_its_orphan_descendant_running`
+  — the same fork, the opposite report, and the grandchild still running
+  at the end; the kill-branch fixture above pins the other end of the
+  same switch, so neither test passes either way).
 - The group is signalled only while the child is still running, so a
-  reaped pid can never have its group id recycled into someone else's.
+  reaped pid can never have its group id recycled into someone else's
+  process. Read that as a safety net, not as a measured branch: a
+  cooperative exit is reaped before any kill path runs, so the guard's
+  false branch is only reachable in the dying-but-unreaped window, and
+  what the suite actually pins is the branch split above.
 - Cooperative cancel needs a plugin that observes notifications; v0
   protocol plugins ignore them by design and always take the
   escalation path. The `cancel-ack` fixture mode proves the cooperative

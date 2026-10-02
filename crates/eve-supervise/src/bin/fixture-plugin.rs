@@ -231,6 +231,31 @@ fn main() {
             let _ = input.read_to_end(&mut sink);
             std::process::exit(0);
         }
+        // Fork a long-lived grandchild, then exit cleanly when the host
+        // closes stdin — the cooperative branch, with a descendant
+        // attached. The record at $2 is "<grandchild> <self>". Shutdown
+        // must NOT signal the group here: the plugin asked to leave, and
+        // the pid that led the group is about to be reaped.
+        "fork-exit-on-eof" => {
+            let record = std::env::args()
+                .nth(2)
+                .expect("fork-exit-on-eof takes a pid file");
+            let child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 120")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("fork-exit-on-eof spawns");
+            std::fs::write(&record, format!("{} {}", child.id(), std::process::id()))
+                .expect("fork-exit-on-eof records pids");
+            std::mem::forget(child);
+            let _protocol = serve_handshake(&mut input, &mut out);
+            let mut sink = Vec::new();
+            let _ = input.read_to_end(&mut sink);
+            std::process::exit(0);
+        }
         // Answer calls with a 70 KiB success payload by hand (bypassing
         // the plugin-side budget): the frame fits the 1 MiB wire cap
         // but exceeds the host's 64 KiB per-call budget, so the host
