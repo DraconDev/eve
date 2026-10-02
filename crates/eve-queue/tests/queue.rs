@@ -11,7 +11,8 @@
 use eve_core::{BranchId, SessionId};
 use eve_queue::{
     ItemDone, ItemId, ItemOutcome, ItemRunner, ItemState, JournalConfig, Queue, QueueError,
-    QueueRecord, QueueRun, RunId, RunPolicy, StopFlag, QUEUE_SCHEMA,
+    QueueRecord, QueueRun, RunId, RunPolicy, StopFlag, MAX_ITEMS, MAX_QUEUE_BYTES, MAX_TASK_BYTES,
+    QUEUE_SCHEMA,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -694,4 +695,87 @@ fn item_and_run_identities_reject_bad_shapes() {
     assert!(RunId::new("run-").is_err());
     assert!(RunId::new("run-1x").is_err());
     assert_eq!(RunId::mint(7).as_str(), "run-7");
+}
+
+/// The two size bounds, from both ends, and the line each refusal names.
+///
+/// The doc states "A task is the rest of the line: 1..=8192 bytes" and
+/// "At most 64 items and 256 KiB per file". The parse fixtures covered
+/// grammar — a missing tab, an empty id, a bad character, a tab inside the
+/// task, a duplicate id — so neither bound was reached: no fixture had
+/// built 64 or 65 items, or a task of 8192 or 8193 bytes. A cap nobody
+/// crosses is not a cap.
+///
+/// The two bounds are enforced by differently-shaped comparisons and the
+/// difference is load-bearing. The item count is checked *before* the push
+/// (`items.len() >= MAX_ITEMS`), so exactly 64 is admitted and the 65th is
+/// refused; a `>` there would silently admit 65. The task length is checked
+/// after the split (`task.len() > MAX_TASK_BYTES`), so exactly 8192 bytes
+/// is admitted; a `>=` there would refuse a legal task. The 256 KiB
+/// file bound is deliberately left out: it is a whole-file read bound
+/// reached only through a real file on disk, and `queue_file_bytes`
+/// would have to build 256 KiB to cross it — worth its own fixture, not a
+/// footnote here.
+#[test]
+fn the_item_count_and_task_length_edges_are_exact_and_name_their_line() {
+    // --- 64 items is the cap, 65 is not ---------------------------
+    let file_of = |count: usize| -> String {
+        (0..count)
+            .map(|index| format!("item-{index:03}\ttask {index}\n"))
+            .collect()
+    };
+    let queue = Queue::parse("probe", file_of(MAX_ITEMS).as_bytes())
+        .expect("exactly MAX_ITEMS items is inside the bound");
+    assert_eq!(
+        queue.items.len(),
+        MAX_ITEMS,
+        "the whole file is admitted, so the bound is a ceiling and not one \\
+         short of it"
+    );
+    match Queue::parse("probe", file_of(MAX_ITEMS + 1).as_bytes()) {
+        Err(QueueError::Parse { line, reason }) => {
+            assert_eq!(line, MAX_ITEMS + 1, "the refusal names the extra line");
+            assert_eq!(reason, "too many items", "and says which bound");
+        }
+        other => panic!("{MAX_ITEMS} + 1 items must be refused, got {other:?}"),
+    }
+
+    // --- a task of exactly MAX_TASK_BYTES is inside the bound ------
+    let at_cap = format!("one\t{}\n", "x".repeat(MAX_TASK_BYTES));
+    let queue = Queue::parse("probe", at_cap.as_bytes())
+        .expect("a task of exactly MAX_TASK_BYTES is inside the bound");
+    assert_eq!(
+        queue.items[0].task.len(),
+        MAX_TASK_BYTES,
+        "and the whole task is carried, not trimmed"
+    );
+    let over = format!("one\t{}\n", "x".repeat(MAX_TASK_BYTES + 1));
+    match Queue::parse("probe", over.as_bytes()) {
+        Err(QueueError::Parse { line, reason }) => {
+            assert_eq!(line, 1, "the refusal names its line");
+            assert_eq!(reason, "task out of bounds", "and says which bound");
+        }
+        other => panic!("one byte over must be refused, got {other:?}"),
+    }
+
+    // --- the two bounds together, and the file bound is separate --
+    // 64 maximal tasks are ~512 KiB, which is over the 256 KiB file
+    // bound: the *file* bound is what refuses this, not the count, and
+    // the refusal says so. A reader who assumed the count arm fired
+    // would be wrong about which rule is load-bearing at this size.
+    let big = file_of(64).replace("task", &"t".repeat(4090));
+    assert!(
+        big.len() > MAX_QUEUE_BYTES,
+        "the fixture is over the whole-file bound: {} bytes",
+        big.len()
+    );
+    match Queue::parse("probe", big.as_bytes()) {
+        Err(QueueError::Invalid(reason)) => {
+            assert!(
+                reason.contains("out of bounds"),
+                "the file bound refuses the file, not the item count: {reason}"
+            )
+        }
+        other => panic!("an oversize file must be refused, got {other:?}"),
+    }
 }

@@ -55,7 +55,17 @@ fix-caps       raise the journal cap in crates/eve-core/src/segments.rs
   field). A task may be `!`- or `/`-shaped text — the queue file is the
   operator's own, and the per-item turn treats every item as a task (see
   *What a turn is* below for the one shape it refuses).
-- At most 64 items and 256 KiB per file.
+- At most 64 items and 256 KiB per file. Both bounds are now measured
+  from both ends, which no parse fixture did: the grammar cases (missing
+  tab, empty id, bad character, tab inside a task, duplicate id) never
+  came near either number, so a cap nobody crosses is not a cap. They are
+  enforced by differently-shaped comparisons and the difference is
+  load-bearing — the count is checked before the push, so exactly 64 is
+  admitted and the 65th names its line; the task length is checked after
+  the split, so exactly 8192 bytes is carried whole. The two bounds also
+  interact: 64 maximal tasks are about 512 KiB, so at that size it is the
+  *file* bound that refuses the file, not the count
+  (`the_item_count_and_task_length_edges_are_exact_and_name_their_line`).
 - **Every** violation refuses the whole file, with the line number. A
   queue that starts and then refuses at item 40 has already run work
   nobody asked it to run.
