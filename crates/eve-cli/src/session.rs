@@ -6827,6 +6827,71 @@ mod tests {
     }
 
     /// Bare `/` lists the commands instead of erroring.
+    /// A `/` typed on an **empty** composer opens the palette; a `/`
+    /// typed after text is composer text.
+    ///
+    /// The platform doc states the first half — "typing `/` in an
+    /// ordinary composer opens the palette" — and the two fixtures above
+    /// submit a *line*, so they take the Enter branch (`bare_slash_lists_
+    /// commands`) and never reach the keypress path that implements the
+    /// rule. Nothing typed a `/` character into a live composer, so the
+    /// trigger itself was unasserted: an implementation that inserted it
+    /// as text would pass every fixture while the documented behaviour
+    /// quietly stopped.
+    ///
+    /// The second half matters just as much, and is the half a
+    /// "starts_with" refactor gets wrong: with a character already in the
+    /// composer, `/` is part of a path or a sentence, and opening the
+    /// palette there would swallow the keystroke.
+    #[test]
+    fn a_slash_opens_the_palette_only_on_an_empty_composer() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+
+        // On an empty composer the slash opens the palette and is not
+        // inserted as text.
+        assert!(!session.view.palette_is_open(), "the palette starts closed");
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            session.view.palette_is_open(),
+            "typing / on an empty composer opens the palette"
+        );
+        assert_eq!(
+            session.view.input(),
+            "",
+            "and the keystroke is not also inserted as text"
+        );
+
+        // After text, the same keystroke is composer text.
+        session.view.close_palette();
+        for character in "git status".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            !session.view.palette_is_open(),
+            "a slash after text does not open the palette: it is part of a path"
+        );
+        assert_eq!(
+            session.view.input(),
+            "git status/",
+            "and it lands in the composer, where the operator typed it"
+        );
+
+        // Back to empty, the rule applies again — so the trigger reads
+        // the composer rather than latching.
+        for _ in 0.."git status/".len() {
+            session.handle_key(InputKey::Backspace, &mut draw);
+        }
+        assert_eq!(session.view.input(), "", "the composer is empty again");
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            session.view.palette_is_open(),
+            "so a fresh slash opens the palette again"
+        );
+    }
+
     #[test]
     fn bare_slash_lists_commands() {
         let dir = scratch();

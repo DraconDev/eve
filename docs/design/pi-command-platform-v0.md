@@ -173,9 +173,22 @@ The palette is a compact projection of the session-visible subset.
 
 ## Command-palette state model
 
-Typing `/` in an ordinary composer opens the palette. A pending tool
-approval owns the keyboard first, so `/` and other keys cannot leak into
-palette filtering while an operator must answer `y` or `n`.
+Typing `/` in an ordinary composer opens the palette — and only on an
+**empty** composer, which is the half that was unasserted. The two fixtures
+that type `/` submit a *line*, so they take the Enter branch and never
+reach the keypress path that implements the rule; an implementation that
+inserted the slash as text would have passed both. A `/` typed after text
+is composer text — part of a path or a sentence — and the trigger reads
+the composer rather than latching, so backspacing to empty re-arms it
+(`a_slash_opens_the_palette_only_on_an_empty_composer`). The rule is
+implemented in two places, the terminal session and `eve_web`'s
+`SessionView::handle_key`; this fixture covers the shipped one, and the
+web copy has no fixture of its own — worth knowing before that copy is
+changed or deleted.
+
+A pending tool approval owns the keyboard first, so `/` and other keys
+cannot leak into palette filtering while an operator must answer `y` or
+`n`.
 
 Palette state is deliberately small and deterministic:
 
