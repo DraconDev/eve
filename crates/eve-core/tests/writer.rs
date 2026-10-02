@@ -1,5 +1,7 @@
 //! Fault injection distinguishes flushed bytes, durable bytes and receipts.
-use eve_core::journal::{Journal, JournalError, JournalStorage, ReplayItem};
+use eve_core::journal::{
+    Journal, JournalError, JournalStorage, ReplayItem, MAX_HEADER_EXTENSION_BYTES,
+};
 use eve_core::writer::{
     Ack, LockedSessionWriter, RelaxedLimits, SessionWriter, WriteMode, WriterError,
 };
@@ -155,6 +157,83 @@ fn every_partial_v2_header_is_rejected_and_unknown_metadata_is_typed() {
     )
     .is_err());
 }
+#[test]
+fn metadata_region_cap_accepts_4096_bytes_and_refuses_4097() {
+    // The framing section states the region as a u16 BE length
+    // "capped at 4096 bytes". The number is a documented value, not
+    // "some limit", so the fixtures follow the constant.
+    assert_eq!(
+        MAX_HEADER_EXTENSION_BYTES, 4096,
+        "docs/design/session-writer-v0.md: `capped at 4096 bytes`"
+    );
+    // `raw` is the writer-level fixture and prefixes whitespace, which
+    // a bare `Journal` frame walk does not skip; the bare envelope is
+    // what actually goes on the wire here.
+    let frame = |seq: u64| -> Vec<u8> { raw(seq).split_off(2) };
+    let payload = vec![0xA5_u8; MAX_HEADER_EXTENSION_BYTES];
+
+    // Accepted side: a region of exactly the cap. The header declares
+    // the length it wrote, so a mismatch here is a corrupt journal
+    // rather than a surprise at the next reopen.
+    let mut journal = Journal::create_with_extension(Storage::new(vec![]), session(), &payload)
+        .expect("a region of exactly MAX_HEADER_EXTENSION_BYTES is legal");
+    let mut bytes = journal.header_extension().to_vec();
+    assert_eq!(bytes, payload, "the whole region is readable, not a prefix");
+    journal
+        .append(&frame(1))
+        .expect("a record appends after a maximal region");
+    let mut framed = journal.into_storage().bytes.into_inner();
+    // magic + version + session length + "s" = 11 bytes, then the u16
+    // BE region length.
+    assert_eq!(
+        &framed[11..13],
+        &(MAX_HEADER_EXTENSION_BYTES as u16).to_be_bytes(),
+        "the header declares exactly the bytes it wrote"
+    );
+    let mut reopened = Journal::reopen(Storage::new(framed.clone())).expect("reopens");
+    let mut seen = Vec::new();
+    reopened
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                seen.push(record.raw_bytes().to_vec());
+            }
+        })
+        .expect("the frame after a maximal region still replays");
+    assert_eq!(seen, [frame(1)], "the region did not desync the frame walk");
+    assert_eq!(
+        reopened.header_extension(),
+        payload,
+        "the region survives the round trip byte for byte"
+    );
+    drop(reopened);
+
+    // Refused side, create: one byte over never gets a header at all.
+    let error = Journal::create_with_extension(
+        Storage::new(vec![]),
+        session(),
+        &vec![0xA5; MAX_HEADER_EXTENSION_BYTES + 1],
+    )
+    .expect_err("one byte over the cap is refused");
+    assert!(
+        matches!(&error, JournalError::Corrupt(reason) if reason.contains("extension region too large")),
+        "an oversize region is refused by the cap, not written: {error}"
+    );
+
+    // Refused side, reopen: a *hostile* file that declares 4097 while
+    // holding the legal 4096. The cap check has to be what refuses it —
+    // a plain short read would raise a different error, and a file
+    // declaring more than the cap must never be readable up to its
+    // own idea of the limit. Asserting the reason is what tells the
+    // two apart; `is_err()` alone would not.
+    framed[11..13].copy_from_slice(&((MAX_HEADER_EXTENSION_BYTES + 1) as u16).to_be_bytes());
+    let error = Journal::reopen(Storage::new(framed))
+        .expect_err("a declared region over the cap is refused");
+    assert!(
+        matches!(&error, JournalError::Corrupt(reason) if reason.contains("extension region too large")),
+        "the cap fires on a lying length field before any read: {error}"
+    );
+}
+
 #[test]
 fn relaxed_thresholds_reopen_and_durable_high_water_are_distinct() {
     let mode = WriteMode::Relaxed(RelaxedLimits {

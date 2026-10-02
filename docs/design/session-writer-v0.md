@@ -43,7 +43,12 @@ process dies, the kernel releases its descriptor and the next acquirer takes
 the SAME inode's lock, reading the stale record into `replaced_owner` as
 evidence (`process_exit_releases_lock_without_unlink_or_pid_guessing`).
 A corrupt or partial record refuses acquisition with `LockError::Corrupt`,
-and the bytes are preserved byte-for-byte, never auto-deleted. The
+and the bytes are preserved byte-for-byte, never auto-deleted. The error
+carries a *bounded* excerpt — one record plus the one byte that proves the
+record is longer than it should be, not the whole file — so a corrupt
+record of any size costs the caller the same 37 bytes of evidence
+(`corrupt_metadata_is_bounded_and_preserved`, which feeds a 1000-byte
+file and requires the error back to be exactly that bound). The
 variant names were wrong here for a while — this document said `LockHeld` and
 `LockCorrupt`, which are not types, while the same paragraph cited
 `Held(Option<LockOwner>)` correctly — and no test covered a corrupt record at
@@ -104,8 +109,18 @@ files consume no metadata and read as strict; v2 files reject oversized or
 truncated regions and unknown tags as typed errors (`UnsupportedMode`,
 `InvalidMetadata`)
 (`literal_v1_fixture_and_v2_metadata_never_probe_frame_bytes`,
-`every_partial_v2_header_is_rejected_and_unknown_metadata_is_typed`,
-`corrupt_metadata_is_bounded_and_preserved`). Mode changes after reopen are
+`every_partial_v2_header_is_rejected_and_unknown_metadata_is_typed`).
+The 4096-byte cap is enforced at two independent sites — the create path
+and the reopen path — and both edges of it are measured
+(`metadata_region_cap_accepts_4096_bytes_and_refuses_4097`): a region of
+exactly 4096 creates, round-trips byte for byte, and does not desync the
+frame walk, while 4097 is refused at create *and* on reopen of a file whose
+length field merely claims it. That reopen case asserts the refusal
+*reason*, not just that it failed, because a file declaring 4097 while
+holding 4096 would otherwise be caught by the short read that follows — a
+different error which would leave the cap unenforced on the read path and
+say nothing about what a hostile file can make the reader allocate. Mode
+changes after reopen are
 refused (`ModeMismatch`) in **both** directions, because switching
 durability semantics mid-history without an explicit operator decision
 would make acknowledgement meaning ambiguous.
