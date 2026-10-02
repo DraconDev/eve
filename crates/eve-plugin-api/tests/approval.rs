@@ -1117,3 +1117,128 @@ fn policy_resolution_is_by_explicitness_not_severity() {
          those are the ones this rule turns on"
     );
 }
+
+/// The descriptor section says a tool's `name` follows the "registry
+/// name rule: 1–128 printable ASCII minus quote/backslash", and then
+/// adds one sentence for the other site: "Field names follow the same
+/// registry name rule as tool names."
+///
+/// Nothing in this suite reached either bound. The description and
+/// field-*count* caps got a boundary fixture last time; the name caps
+/// got none, and this file contained no `128` at all — so deleting both
+/// `valid_name` calls in `validate_descriptor` would leave every test
+/// green while a plugin could ship a 1000-byte tool name or a 200-byte
+/// field name in its manifest. The registry's own 1–128 boundary is
+/// pinned in `registry.rs`; nothing tied the approval gate to it.
+#[test]
+fn descriptor_and_field_names_hold_the_registry_name_rule() {
+    use eve_core::ids::MAX_ID_LEN;
+    // The number both sites quote in their refusal text.
+    assert_eq!(MAX_ID_LEN, 128, "the descriptor name rule is 1–128 bytes");
+
+    // An empty registry means any descriptor that survives validation
+    // fails later as `UnknownTool`, so the error itself says whether the
+    // *name rule* passed. That is what lets the whole byte range be
+    // walked against the real validator.
+    let name_verdict = |name: &str| {
+        let err = ToolCatalog::build(
+            &Registry::new(),
+            vec![ToolDescriptor {
+                name: name.to_string(),
+                description: "d".to_string(),
+                params: ParamSchema {
+                    required: vec![],
+                    optional: vec![],
+                },
+            }],
+        )
+        .expect_err("an undescribed name never builds");
+        match err {
+            CatalogError::InvalidDescriptor { .. } => false,
+            other => {
+                assert!(
+                    matches!(other, CatalogError::UnknownTool { .. }),
+                    "a name past validation fails on the registry, not the rule: {other:?}"
+                );
+                true
+            }
+        }
+    };
+
+    // Every representable byte, decided against the documented window.
+    for b in 0u8..=0x7f {
+        let candidate = format!("a{}c", b as char);
+        let expected = (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\';
+        assert_eq!(
+            name_verdict(&candidate),
+            expected,
+            "byte 0x{b:02x} should be {}",
+            if expected { "accepted" } else { "refused" }
+        );
+    }
+    // Real `String`s a lone byte cannot express: a short, well-under-the
+    // -limit name is still refused, because the rule is about bytes.
+    for hostile in ["é", "aéb", "Ωmega", "\u{7f}del", "tab\there"] {
+        assert!(!name_verdict(hostile), "refused: {hostile:?}");
+    }
+
+    // Both ends of the bound, and the accepted name is really held.
+    let at_cap = "x".repeat(MAX_ID_LEN);
+    let registry = registered("p-edge", &[at_cap.as_str()]);
+    let catalog = ToolCatalog::build(&registry, vec![describe(&at_cap, vec![], vec![])])
+        .expect("a name of exactly MAX_ID_LEN bytes is legal");
+    assert!(
+        catalog.get(&at_cap).is_some(),
+        "and the catalog holds it: a name nothing can look up is not usable"
+    );
+    let over = "x".repeat(MAX_ID_LEN + 1);
+    let err = ToolCatalog::build(&Registry::new(), vec![describe(&over, vec![], vec![])])
+        .expect_err("one byte over the bound is refused");
+    match &err {
+        // The operator-facing reason quotes the bound as text, so it is
+        // checked against the constant rather than trusted: move the
+        // constant and forget this string, and this fails.
+        CatalogError::InvalidDescriptor { reason, .. } => assert!(
+            reason.contains(&MAX_ID_LEN.to_string()),
+            "the refusal names the bound it hit: {reason}"
+        ),
+        other => panic!("one byte over is a descriptor error: {other:?}"),
+    }
+
+    // The second site: field names carry the same rule, and the
+    // descriptor's own name stays legal so the field is what is judged.
+    let legal = "tool/fields";
+    let registry = registered("p-fields", &[legal]);
+    let with_field = |field_name: &str| {
+        ToolCatalog::build(
+            &registry,
+            vec![describe(
+                legal,
+                vec![field(field_name, ParamKind::String)],
+                vec![],
+            )],
+        )
+    };
+    assert!(
+        with_field(&"f".repeat(MAX_ID_LEN)).is_ok(),
+        "a field name of exactly MAX_ID_LEN bytes is legal"
+    );
+    let err = with_field(&"f".repeat(MAX_ID_LEN + 1))
+        .expect_err("one byte over the bound is refused for a field name too");
+    assert!(
+        matches!(&err, CatalogError::InvalidDescriptor { reason, .. }
+            if reason.contains("field name") && reason.contains(&MAX_ID_LEN.to_string())),
+        "and the refusal says which field name broke which rule: {err:?}"
+    );
+    // The window itself, on the field site: a `valid_name` call dropped
+    // from the field loop alone would let these through while every
+    // length fixture still passed.
+    for hostile in ["a\"b", "a\\b", "a\u{7f}b", "aéb"] {
+        let err = with_field(hostile).expect_err("a field name outside the window is refused");
+        assert!(
+            matches!(&err, CatalogError::InvalidDescriptor { reason, .. }
+                if reason.contains("field name")),
+            "refused for the name, not the count: {err:?}"
+        );
+    }
+}

@@ -40,8 +40,17 @@ in host-provided `ToolDescriptor`s:
   bucket (`descriptor_description_and_field_caps_hold_at_their_boundaries`).
   These bound what a plugin can put in a manifest, which is untrusted
   input; the earlier coverage reached neither constant, and an obviously
-  valid fixture is three orders of magnitude under the cap. Field names follow
-  the same registry name rule as tool names.
+  valid fixture is three orders of magnitude under the cap. The **name**
+  caps are the same story, and they are reached at *two* sites: the tool
+  name and each field name both go through the registry's 1–128 rule
+  (`descriptor_and_field_names_hold_the_registry_name_rule`, which walks
+  every representable byte through the real validator, requires 128 bytes
+  to be accepted and 129 refused at both sites, and checks each refusal's
+  operator-facing reason against the constant rather than trusting the
+  string). The field sentence used to be the only claim in this document
+  with no fixture behind it, and deleting the field-name check alone
+  would have left the suite green while a plugin shipped a 200-byte
+  parameter name.
 - `ToolCatalog::build(registry, descriptors)` validates both
   directions: every descriptor names a **committed tool** (unknown →
   `UnknownTool`), and every committed tool has **exactly one**
