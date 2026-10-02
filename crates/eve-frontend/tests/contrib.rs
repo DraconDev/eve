@@ -430,3 +430,132 @@ fn host_error_vocabulary_untouched() {
         Err(HostError::UnknownKind(_))
     ));
 }
+
+/// Registration bounds, measured at both ends off the exported limits.
+///
+/// The identity section says a contribution `name` follows the protocol
+/// method discipline ("1–128 bytes") and a spec `title` is "1–64
+/// chars". The existing fixtures cross both with hand-typed literals —
+/// `"n".repeat(129)` and `"t".repeat(65)` — and never submit an
+/// **at-cap** value, so nothing asserts the accepted side of either. A cap
+/// quietly lowered to 120 or 32 satisfies every literal in the file.
+///
+/// The two budgets are also deliberately different, and only one of them
+/// is a byte count. `valid_title` counts `chars()`, so a title of 64
+/// multi-byte characters is legal even though it is 128 bytes — the
+/// opposite of the host-log note cap, which counts bytes because its
+/// output is sanitised to ASCII. Nothing measured that distinction, so
+/// "chars" in the doc could have been "bytes" in the code without anyone
+/// noticing.
+///
+/// Every at-cap case is also *committed* and looked up, not merely
+/// unrejected: a bound that accepts but drops is a different bug, and
+/// `is_empty` is the only thing the name fixture could see.
+#[test]
+fn registration_bounds_are_inclusive_and_follow_the_exported_limits() {
+    use eve_core::ids::MAX_ID_LEN;
+    use eve_frontend::contrib::MAX_TITLE_CHARS;
+    // The numbers the identity section states.
+    assert_eq!(
+        MAX_ID_LEN, 128,
+        "the protocol method discipline: 1-128 bytes"
+    );
+    assert_eq!(
+        MAX_TITLE_CHARS, 64,
+        "docs/design/ui-contrib-v0.md: title `1-64 chars`"
+    );
+
+    let mut registry = registry_with(&["plug"]);
+    let id = plugin("plug");
+
+    // --- name: 128 bytes in, 129 refused ---------------------------
+    let at_cap = "n".repeat(MAX_ID_LEN);
+    registry
+        .register(id.clone(), &at_cap, UiKind::Panel, spec("T", "b"))
+        .expect("a name of exactly MAX_ID_LEN bytes is legal");
+    assert_eq!(
+        registry.len(),
+        1,
+        "and it is committed: a name the host cannot look up is not usable"
+    );
+    let over = "n".repeat(MAX_ID_LEN + 1);
+    let err = registry
+        .register(id.clone(), &over, UiKind::Panel, spec("T", "b"))
+        .expect_err("one byte over the name bound is refused");
+    assert!(
+        matches!(err, eve_frontend::contrib::UiError::InvalidName { .. }),
+        "and it is a name refusal, not a spec or quota one: {err:?}"
+    );
+    assert_eq!(registry.len(), 1, "the refused name changed nothing");
+
+    // --- title: 64 *characters* in, 65 refused ----------------------
+    // Two-byte characters on purpose: this title is 128 bytes and legal,
+    // which is the whole difference between "chars" and "bytes".
+    let wide = "\u{e9}".repeat(MAX_TITLE_CHARS);
+    assert_eq!(wide.chars().count(), MAX_TITLE_CHARS);
+    assert_eq!(
+        wide.len(),
+        MAX_ID_LEN,
+        "the fixture premise: as bytes this title is twice the char budget"
+    );
+    registry
+        .register(
+            id.clone(),
+            "wide-title",
+            UiKind::StatusItem,
+            spec(&wide, "b"),
+        )
+        .expect("the title budget counts characters, not bytes");
+    let err = registry
+        .register(
+            id.clone(),
+            "long-title",
+            UiKind::StatusItem,
+            spec(&"\u{e9}".repeat(MAX_TITLE_CHARS + 1), "b"),
+        )
+        .expect_err("one character over the title bound is refused");
+    assert!(
+        matches!(&err, eve_frontend::contrib::UiError::InvalidSpec { rule, .. }
+            if rule.contains("title")),
+        "and the refusal names the title rule: {err:?}"
+    );
+    // A title that is legal by characters but far over the *byte* budget
+    // of anything else in the host is still legal here, so the two rules
+    // cannot be silently unified later.
+    assert_eq!(registry.len(), 2, "one more contribution committed");
+
+    // --- body: MAX_SPEC_BYTES in, one byte over refused ------------
+    let body = UiSpec {
+        title: "T".to_string(),
+        body: vec![b'x'; MAX_SPEC_BYTES],
+    };
+    registry
+        .register(id.clone(), "at-body-cap", UiKind::PromptWidget, body)
+        .expect("a body of exactly MAX_SPEC_BYTES is legal");
+    let err = registry
+        .register(
+            id.clone(),
+            "over-body-cap",
+            UiKind::PromptWidget,
+            UiSpec {
+                title: "T".to_string(),
+                body: vec![b'x'; MAX_SPEC_BYTES + 1],
+            },
+        )
+        .expect_err("one byte over MAX_SPEC_BYTES is refused");
+    assert!(
+        matches!(err, eve_frontend::contrib::UiError::QuotaExceeded { limit, .. }
+            if limit == MAX_SPEC_BYTES),
+        "and the refusal carries the limit it hit: {err:?}"
+    );
+    assert_eq!(registry.len(), 3, "the refused body changed nothing");
+
+    // The per-plugin item cap is the other number in this area; it is
+    // already asserted at its boundary elsewhere in this file, so this
+    // fixture stops at the three bounds above.
+    assert_eq!(
+        registry.remove(&id, &at_cap).is_ok(),
+        true,
+        "the at-cap name is removable, so it really was committed"
+    );
+}

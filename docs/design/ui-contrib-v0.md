@@ -49,7 +49,13 @@ schema test alongside the frontend-host tags.
   plugins can never contribute).
 - `name` follows the protocol method discipline shared with
   `registry.rs`: 1–128 bytes, printable ASCII minus quote/backslash.
-  Violations fail as `InvalidName`.
+  Violations fail as `InvalidName`. Both ends are measured off the
+  exported limits, and the at-cap name is *committed and looked up*
+  rather than merely unrejected
+  (`registration_bounds_are_inclusive_and_follow_the_exported_limits`)
+  — the earlier fixtures crossed with hand-typed `"n".repeat(129)` and
+  never submitted a legal 128-byte name, so a cap quietly lowered to 120
+  satisfied every assertion in the file.
 - One `(plugin, name)` pair commits once: a repeat fails as
   `DuplicateContribution`. Names are per-plugin (two plugins may
   each own `"status"`); cross-plugin collision is impossible by
@@ -57,6 +63,12 @@ schema test alongside the frontend-host tags.
 - `spec: UiSpec { title, body }` is validated before commit:
   title 1–64 chars printable, body at most `MAX_SPEC_BYTES = 4096`.
   Violations fail as `InvalidSpec(&'static str)` with the rule named.
+  **The title budget counts characters, and the body budget counts
+  bytes** — the two are not interchangeable, and the distinction is
+  load-bearing rather than incidental: a 64-character two-byte title is
+  128 bytes and is legal here, while the host-log note cap counts bytes
+  because its output is sanitised to ASCII. `MAX_SPEC_BYTES` is
+  likewise inclusive (`…follow_the_exported_limits`).
 
 Registration order is commit order: a monotonically increasing
 sequence per entry. Unregistration disposes in reverse commit order
