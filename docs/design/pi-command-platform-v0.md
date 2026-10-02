@@ -134,7 +134,19 @@ the code remains the final syntax authority.
 | `model` | provider | session | — | `[id]` | builtin | no |
 | `skills` | loadout | argv | — | `<list|install|run>` | builtin | no |
 
-The alias column is not decorative, and the row for
+The last column is not decoration, and its membership is pinned: the
+warned-about set is exactly the seven commands marked `yes` — `compact`,
+`edit`, `plugin`, `policy`, `restore`, `trust`, `undo` — and no others
+(`only_the_table_destructive_commands_are_warned_about`, which reads the
+set out of the *rendered* listing rather than the registry's flags). The
+listing fixture above only counted that the marker appears on *some*
+entries, so downgrading `/edit` or `/undo` would have left every assertion
+satisfied while the palette and `/help` stopped warning an operator about
+a command that asks approval or rewrites a file. Membership is compared
+as a set: the listing is grouped by category, so its order is
+presentation, not contract.
+
+The alias column is not decorative either, and the row for
 `` `status` (`state`) `` is the one fixture never resolved: only `/h` was
 pinned as an alias. `state` resolves on the **session** surface and is
 **refused on argv** — a session command reached from a shell has no

@@ -6826,6 +6826,62 @@ mod tests {
         );
     }
 
+    /// The destructive set is exactly the seven commands the table marks,
+    /// and `/edit` is one of them.
+    ///
+    /// The listing fixture above pins that the `destructive` marker is
+    /// *present on some* commands — it counts them rather than naming
+    /// them. So the whole warning surface is unpinned in the direction
+    /// that matters: flipping `/edit` or `/undo` to non-destructive
+    /// leaves every assertion satisfied while the palette and `/help`
+    /// stop warning an operator about a command that asks approval or
+    /// rewrites a file.
+    ///
+    /// The set is read out of the *rendered* listing rather than from
+    /// the registry's flags, so this pins what the operator actually
+    /// reads. It is a closed set on purpose: adding a destructive command
+    /// without updating the table fails here, which is the direction
+    /// that would otherwise be silent.
+    #[test]
+    fn only_the_table_destructive_commands_are_warned_about() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/");
+        let listing = system_lines(&session)
+            .into_iter()
+            .find(|line| line.contains("eve commands:"))
+            .expect("/help lists commands");
+        let destructive: Vec<String> = listing
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.contains("; destructive"))
+            .map(|line| {
+                line.trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .expect("an entry names its command")
+                    .to_string()
+            })
+            .collect();
+        // Compared as a set: the listing is grouped by category, so its
+        // order is presentation. The *membership* is the claim, and
+        // pinning the order would make a re-categorisation look like a
+        // regression in a warning surface.
+        let mut sorted = destructive.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec!["compact", "edit", "plugin", "policy", "restore", "trust", "undo"],
+            "exactly the commands the command table marks destructive are \
+             warned about, and no others"
+        );
+        assert!(
+            destructive.iter().any(|name| name == "edit"),
+            "and `/edit` is among them: it rewrites a file and asks approval, \
+             so losing that warning is the regression this exists to catch"
+        );
+    }
+
     /// Bare `/` lists the commands instead of erroring.
     /// A `/` typed on an **empty** composer opens the palette; a `/`
     /// typed after text is composer text.
