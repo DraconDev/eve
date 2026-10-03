@@ -67,6 +67,7 @@ impl CommandSurface {
 pub enum CommandId {
     Chat,
     Web,
+    Tui,
     Exec,
     Usage,
     Login,
@@ -107,6 +108,7 @@ impl CommandId {
         match self {
             Self::Chat => "chat",
             Self::Web => "web",
+            Self::Tui => "tui",
             Self::Exec => "exec",
             Self::Usage => "usage",
             Self::Login => "login",
@@ -532,6 +534,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve web [session-root] [--port <port>]",
         ),
         spec(
+            CommandId::Tui,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Argv,
+            "drive the terminal surface",
+            "eve tui [session-root]",
+        ),
+        spec(
             CommandId::Exec,
             &[],
             CommandCategory::Session,
@@ -821,7 +831,9 @@ fn spec(
     // intentionally exhaustive: adding a command cannot silently omit
     // its trust/effect classification.
     let (argument_hint, trust, destructive) = match id {
-        CommandId::Chat | CommandId::Exec => ("[session-root]", CommandTrust::Builtin, false),
+        CommandId::Chat | CommandId::Tui | CommandId::Exec => {
+            ("[session-root]", CommandTrust::Builtin, false)
+        }
         CommandId::Web => (
             "[session-root] [--port <port>]",
             CommandTrust::Builtin,

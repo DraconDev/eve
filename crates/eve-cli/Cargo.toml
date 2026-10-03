@@ -29,6 +29,11 @@ eve-goals = { path = "../eve-goals" }
 eve-fanout = { path = "../eve-fanout" }
 eve-queue = { path = "../eve-queue" }
 eve-eval = { path = "../eve-eval" }
+eve-tui = { path = "../eve-tui" }
+# The driver owns the terminal handle; eve-tui owns layout, render
+# and the restoration guard.
+ratatui = "0.29"
+crossterm = "0.28.1"
 
 [dev-dependencies]
 eve-test-support = { path = "../eve-test-support" }

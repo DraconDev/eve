@@ -4128,6 +4128,19 @@ impl ChatSession {
             }
         };
         match invocation.id {
+            // Backstop only: the registry refuses an argv-only command
+            // on the session surface before dispatch, so this arm is
+            // unreachable today. It stays because the match is
+            // exhaustive on purpose, and because "a terminal cannot be
+            // opened from inside one" is the reason to keep saying so
+            // if that ordering ever changes.
+            CommandId::Tui => {
+                self.view.show_error(&format!(
+                    "`/{}` is an argv-only command; run `eve {}` from a shell",
+                    invocation.id.as_str(),
+                    invocation.id.as_str()
+                ));
+            }
             CommandId::Help => {
                 // Help is projected from the same metadata used for
                 // resolution, so a newly registered command cannot be
@@ -7202,7 +7215,7 @@ mod tests {
             argv_only,
             vec![
                 "auth", "chat", "eval", "goals", "list", "login", "logout", "models", "plugin",
-                "queue", "replay", "run", "skills", "usage", "version", "web", "worker"
+                "queue", "replay", "run", "skills", "tui", "usage", "version", "web", "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell"

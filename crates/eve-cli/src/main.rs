@@ -97,8 +97,15 @@ fn main() {
             if args.next().is_some() {
                 usage();
             }
-            eprintln!("eve chat is retired; use `eve web` for the interactive workbench or `eve exec` for one-shot CLI turns");
+            eprintln!("eve chat is retired; use `eve tui` for the terminal surface, `eve web` for the browser workbench, or `eve exec` for one-shot CLI turns");
             std::process::exit(2);
+        }
+        CommandId::Tui => {
+            let (dir, extra) = (args.next(), args.next());
+            if extra.is_some() {
+                usage();
+            }
+            run_tui(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -1989,6 +1996,109 @@ fn discover_live() -> Result<Option<session::LiveProvider>, String> {
 /// the sandbox level, runs one prompt headless, prints the reply.
 /// Exit 0: turn completed. Exit 1: turn refused or failed (reason
 /// on stderr). Exit 2: CLI usage (via `usage()`).
+/// `eve tui [session-root]`: the terminal surface.
+///
+/// Pixels only. The session, its journal and its provider live behind
+/// `ChatSession`; this function owns a ratatui `Terminal` and the key
+/// loop, and hands every frame to `eve_tui::render`. The composer is
+/// edited through the shared view model, so what is typed here and what
+/// `/resume` rebuilds later are the same lines.
+///
+/// Terminal restoration is the guard's job, not this function's:
+/// `guard_stdout` gives the alternate screen and cooked mode back on a
+/// clean return, an early exit and an unwind alike.
+fn run_tui(root: &Path) {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use eve_web::view::SessionView;
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::Terminal;
+
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        // No TTY: refuse rather than write escape sequences into a pipe
+        // or a CI log, and name both alternatives.
+        eprintln!(
+            "eve tui needs a terminal; use `eve exec` for one-shot turns \
+             or `eve web` for the workbench"
+        );
+        std::process::exit(1);
+    }
+
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+    let live = discover_live().unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+
+    let mut guard = eve_tui::term::guard_stdout().unwrap_or_else(|error| {
+        eprintln!("eve tui: {error}");
+        std::process::exit(1);
+    });
+    let mut terminal =
+        Terminal::new(CrosstermBackend::new(std::io::stdout())).unwrap_or_else(|error| {
+            guard.restore();
+            eprintln!("eve tui: terminal unavailable: {error}");
+            std::process::exit(1);
+        });
+
+    let redraw = |terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+                  view: &SessionView| {
+        let _ = terminal.draw(|frame| {
+            eve_tui::render::draw_in(frame, view, frame.area());
+        });
+    };
+
+    loop {
+        redraw(&mut terminal, &chat.view);
+        let event = match event::read() {
+            Ok(event) => event,
+            Err(error) => {
+                guard.restore();
+                eprintln!("eve tui: input failed: {error}");
+                std::process::exit(1);
+            }
+        };
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
+                {
+                    break;
+                }
+                match key.code {
+                    KeyCode::Esc => break,
+                    KeyCode::Enter => {
+                        let text = chat.view.take_input();
+                        if !text.trim().is_empty() {
+                            // The callback draws every chunk as it lands,
+                            // which is what makes the answer stream in
+                            // rather than appearing all at once.
+                            let mut draw = |view: &SessionView| redraw(&mut terminal, view);
+                            chat.submit(&text, &mut draw);
+                            redraw(&mut terminal, &chat.view);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        chat.view.backspace();
+                    }
+                    KeyCode::Char(character) => {
+                        chat.view.insert_char(character);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    guard.restore();
+}
+
 fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
         eprintln!("cannot create session root {}: {error}", root.display());
