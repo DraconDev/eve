@@ -8,7 +8,7 @@
 //! Contract: `docs/design/tui-chat-v0.md`.
 
 use crate::layout::{display_width, regions, wrapped_rows, Regions};
-use eve_web::view::{Role, SessionView};
+use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -47,33 +47,50 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
         return;
     }
     let lines = view.lines();
-    let mut rows: Vec<Line> = Vec::new();
     let budget = usize::from(area.height);
-    // Build from the end so the latest line survives a full region.
+    // Newest first, whole entries at a time, and only then restored to
+    // oldest-first order. Reversing one flat row list instead would flip
+    // the rows *inside* a wrapped line as well — a line's tail would
+    // appear above its own head — and would pin the transcript to the
+    // oldest rows when it overflowed, hiding the answer the operator is
+    // waiting for.
+    let mut blocks: Vec<Vec<Line>> = Vec::new();
+    let mut budget_left = budget;
     for entry in lines.iter().rev() {
-        let style = style_for(entry.role);
-        let mut wrapped = wrap(&entry.text, usize::from(area.width));
-        // Only the first row of a line carries its tag; continuation rows
-        // render bare at column 0.
-        if let Some(tag) = tag_for(entry.role) {
-            if let Some(first) = wrapped.first_mut() {
-                let mut spans = vec![Span::styled(
-                    format!("{tag} "),
-                    Style::default().add_modifier(Modifier::DIM),
-                )];
-                spans.append(first);
-                *first = spans;
-            }
-        }
-        for spans in wrapped {
-            rows.push(Line::from(spans).style(style));
-        }
-        if rows.len() >= budget {
+        if budget_left == 0 {
             break;
         }
+        let rows = entry_rows(entry, area.width);
+        let take = rows.len().min(budget_left);
+        blocks.push(rows[..take].to_vec());
+        budget_left -= take;
     }
-    rows.reverse();
+    blocks.reverse();
+    let rows: Vec<Line> = blocks.into_iter().flatten().collect();
     frame.render_widget(Paragraph::new(rows), area);
+}
+
+/// One transcript line as rendered rows: the first row carries the role
+/// tag, continuation rows are bare text at column 0.
+fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
+    let style = style_for(entry.role);
+    let width = usize::from(width);
+    let tag = tag_for(entry.role);
+    let indent = tag.map_or(0, |tag| display_width(tag) + 1);
+    let mut rows = wrap_rows(&entry.text, width.saturating_sub(indent).max(1), width);
+    if let Some(tag) = tag {
+        if let Some(first) = rows.first_mut() {
+            let mut spans = vec![Span::styled(
+                format!("{tag} "),
+                Style::default().add_modifier(Modifier::DIM),
+            )];
+            spans.append(first);
+            *first = spans;
+        }
+    }
+    rows.into_iter()
+        .map(|spans| Line::from(spans).style(style))
+        .collect()
 }
 
 /// `None` for a row that carries no tag of its own.
@@ -99,18 +116,44 @@ fn style_for(role: Role) -> Style {
 /// sequence of adjacent spans, because ratatui draws spans one after
 /// another and a dropped space is a typo the reader sees. A word wider
 /// than the window is broken by character rather than clipped.
+/// Full-width wrap: every row gets the whole window. Used directly by
+/// the wrap tests; production rows come from [`wrap_rows`], which
+/// narrows the first row for a role tag.
+#[cfg(test)]
 fn wrap(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
+    wrap_rows(text, width, width)
+}
+
+/// Wrap where the first row is narrower than the rest, because a role
+/// tag occupies its columns.
+///
+/// Getting this wrong is invisible in a unit test that only checks row
+/// order and fatal on a terminal: the first row is laid out at the full
+/// width, the tag is prepended to it, and the overflow is *clipped*
+/// rather than wrapped — so the rest of that line silently disappears.
+/// `first_width` is the width the text itself may use on row one.
+fn wrap_rows(text: &str, first_width: usize, width: usize) -> Vec<Vec<Span<'static>>> {
     let width = width.max(1);
+    let mut row_width = first_width.max(1);
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut used: usize = 0;
 
-    fn flush(rows: &mut Vec<Vec<Span<'static>>>, words: &mut Vec<String>, used: &mut usize) {
+    fn flush(
+        rows: &mut Vec<Vec<Span<'static>>>,
+        words: &mut Vec<String>,
+        used: &mut usize,
+        row_width: &mut usize,
+        width: usize,
+    ) {
         if !words.is_empty() || !rows.is_empty() {
             let joined = words.join(" ");
             rows.push(vec![Span::raw(joined)]);
             words.clear();
             *used = 0;
+            // Only row one is narrowed by a tag; continuations are full
+            // width, bare at column 0.
+            *row_width = width;
         }
     }
 
@@ -120,10 +163,10 @@ fn wrap(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
             loop {
                 let word_width = display_width(rest);
                 let space = usize::from(!words.is_empty());
-                if !words.is_empty() && used + space + word_width.min(width) > width {
-                    flush(&mut rows, &mut words, &mut used);
+                if !words.is_empty() && used + space + word_width.min(row_width) > row_width {
+                    flush(&mut rows, &mut words, &mut used, &mut row_width, width);
                 }
-                if word_width <= width {
+                if word_width <= row_width {
                     used += usize::from(!words.is_empty()) + word_width;
                     words.push(rest.to_string());
                     break;
@@ -134,7 +177,7 @@ fn wrap(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
                 let mut split = 0;
                 for (offset, character) in rest.char_indices() {
                     let character_width = display_width(&character.to_string());
-                    if taken + character_width > width {
+                    if taken + character_width > row_width {
                         break;
                     }
                     taken += character_width;
@@ -146,11 +189,11 @@ fn wrap(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
                 }
                 used += usize::from(!words.is_empty()) + display_width(&rest[..split]);
                 words.push(rest[..split].to_string());
-                flush(&mut rows, &mut words, &mut used);
+                flush(&mut rows, &mut words, &mut used, &mut row_width, width);
                 rest = &rest[split..];
             }
         }
-        flush(&mut rows, &mut words, &mut used);
+        flush(&mut rows, &mut words, &mut used, &mut row_width, width);
     }
     if words.is_empty() && rows.is_empty() {
         rows.push(Vec::new());
@@ -265,7 +308,6 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::regions;
     use eve_web::view::ToolStatus;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -389,6 +431,87 @@ mod tests {
         assert!(
             before.contains("eve: one") && during.contains("eve: one two"),
             "the earlier answer is still there after the stream grows"
+        );
+    }
+
+    /// A transcript longer than its region shows the *newest* rows, in
+    /// chronological order, with a wrapped line's own rows kept
+    /// together and in sequence.
+    ///
+    /// This is the bug the terminal made visible: the transcript holds
+    /// the project-docs blob, so on a short window the region was filled
+    /// with the oldest rows, the newest answer was pushed off the top,
+    /// and every wrapped line appeared tail-first — a line's last row
+    /// above its own first row. Pinning oldest-first within the window
+    /// and newest-first at the window's bottom is the whole contract.
+    #[test]
+    fn an_overflowing_transcript_shows_the_newest_rows_in_order() {
+        // Five rows of content, a four-row window.
+        let mut view = SessionView::new();
+        view.push_user("oldest question");
+        view.push_system("alpha beta gamma delta epsilon zeta eta theta iota kappa");
+        view.push_user("newest question");
+        view.begin_assistant();
+        view.append_chunk("the newest answer");
+
+        let buffer = draw_view(&view, 40, 7);
+        let text = text_of(&buffer);
+        let rows: Vec<String> = text
+            .lines()
+            .take(usize::from(buffer.area.height) - usize::from(crate::layout::INPUT_MIN_ROWS))
+            .map(|row| row.trim_end().to_string())
+            .filter(|row| !row.is_empty())
+            .collect();
+
+        assert_eq!(
+            rows,
+            vec![
+                "sys: alpha beta gamma delta epsilon zeta".to_string(),
+                "eta theta iota kappa".to_string(),
+                "you: newest question".to_string(),
+                "eve: the newest answer".to_string(),
+            ],
+            "the window fills with the newest rows, oldest-first, and a wrapped \
+             line's rows stay in sequence"
+        );
+        assert!(
+            !text.contains("oldest question"),
+            "and the oldest row is what falls off, not the answer being waited for"
+        );
+    }
+
+    /// A tagged line that outgrows the window wraps instead of losing
+    /// its tail.
+    ///
+    /// The role tag occupies columns on the first row, so the text's
+    /// first row is narrower than the window. Laying it out at the full
+    /// width and prepending the tag afterwards fits, passes every
+    /// order-and-tag assertion, and silently drops the rest of the
+    /// line — which is exactly what happened on a real terminal before
+    /// this test existed.
+    #[test]
+    fn a_long_tagged_line_keeps_every_word_it_was_given() {
+        let mut view = SessionView::new();
+        let words: Vec<String> = (0..40).map(|index| format!("w{index}")).collect();
+        view.push_system(&words.join(" "));
+        let buffer = draw_view(&view, 24, 12);
+        let text = text_of(&buffer);
+        let rendered: String = text
+            .lines()
+            .map(|row| row.trim_end())
+            .collect::<Vec<&str>>()
+            .join(" ");
+        for word in &words {
+            assert!(
+                rendered.contains(word.as_str()),
+                "{word} was dropped by the wrap: {text}"
+            );
+        }
+        // And the tag is still on the first row, with the narrower text.
+        assert!(text.contains("sys: w0 w1"), "tagged first row: {text}");
+        assert!(
+            text.lines().all(|row| row.chars().count() <= 24),
+            "no row is laid out wider than the window: {text}"
         );
     }
 
