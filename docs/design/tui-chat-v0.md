@@ -2,16 +2,30 @@
 
 > **Status:** the TUI is the frontend direction again, pivoted to a
 > TUI-first product (a Rust take on the original pi vision, which is also
-> what makes a server-hosted session workable). The `eve-tui` crate was
-> deleted in `4ce67fda` and is **not** in the tree, so nothing below
-> describes shipped behaviour: this is the contract the crate is being
-> rebuilt to, thin and pixels-only over the EVE-20 host contract, and the
-> deleted implementation is recoverable from `4ce67fda^` for reference
-> rather than as a starting point. Every claim here is a target for
-> test-assertion as it lands — an unasserted claim is unfinished work,
-> not history. The CLI/web projection tests in `crates/eve-web` and
-> `crates/eve-frontend` remain the only *shipped* frontend coverage until
-> the crate returns.
+> what makes a server-hosted session workable). `crates/eve-tui` is back
+> in the tree as a thin, pixels-only crate over the EVE-20 host
+> contract, built from scratch: the deleted implementation is recoverable
+> from `4ce67fda^` for reference, not as a starting point.
+>
+> **Shipped so far**, each with the test that pins it: terminal lifecycle
+> and restoration (`teardown_runs_once_on_drop` and the four guards
+> beside it), region geometry as pure functions of view state and area
+> (`every_region_gets_its_row_when_the_view_has_all_of_them`), and
+> rendering through `TestBackend` including streaming
+> (`streaming_extends_the_last_row_and_never_rewrites_earlier_ones`).
+> Reached through `eve tui`, which refuses a non-TTY stdout by name
+> rather than writing escape sequences into a pipe
+> (`tui_without_a_tty_refuses_and_writes_no_escape_sequences`).
+>
+> **Not yet, and therefore not claimed:** answering an approval at the
+> prompt, arrow keys and scrolling, the command palette, the markdown
+> subset, the windowed transcript, copy-friendly export, the diff and
+> help overlays, golden snapshots, and the projection-parity gate. The
+> driver today accepts characters, backspace, Enter, Esc and Ctrl-C —
+> the key mapping itself is not asserted yet. Every claim below that is
+> not named above is a target for test-assertion as it lands, not a
+> description of behaviour. The CLI/web projection tests in
+> `crates/eve-web` and `crates/eve-frontend` remain shipped coverage.
 
 ## Role
 
@@ -38,7 +52,19 @@ Top to bottom, recomputed every frame from the live area:
    truncated while the transcript still has rows to yield.
 
 Below ~8 rows the transcript may hit zero height; input and banner
-keep theirs. Every region is a pure function of view state + area.
+keep theirs. Every region is a pure function of view state + area, and
+that is asserted rather than reviewed: each region takes a row only
+when the view has one (`every_region_gets_its_row_when_the_view_has_all_of_them`),
+a tall draft grows the input at the transcript's expense
+(`a_tall_draft_grows_the_input_and_takes_from_the_transcript`), and under
+pressure it is the transcript that yields rather than the actionable
+words (`under_pressure_the_transcript_gives_way_never_the_actionable_words`;
+degenerate areas are asserted never to panic or oversubscribe in
+`degenerate_areas_never_panic_or_oversubscribe`). Widths go through
+`unicode-width` display columns, never bytes or chars
+(`display_width_is_columns_not_bytes_or_chars`), and the height count is
+the same wrap the renderer draws with
+(`wrapping_counts_rows_the_way_the_renderer_will_draw_them`).
 
 ## State transitions (view model, no I/O)
 
@@ -59,7 +85,18 @@ keep theirs. Every region is a pure function of view state + area.
 
 The backend is ratatui `Terminal<CrosstermBackend<Stdout>>` (0.29, from
 the vendored tree); tests drive the same `render` through `TestBackend`
-and assert on cell contents — no live TTY in gates. Wrapping is owned by the view
+and assert on cell contents — no live TTY in gates. That is how the
+shipped surface is pinned today: the four regions with their role tags
+at 80x24 (`a_frame_at_80x24_shows_the_four_regions_with_their_tags`),
+tool rows, banner and approval wording in the rows the layout chose
+(`tool_status_banner_and_approval_render_where_the_layout_put_them`), a
+quiet view drawing none of them
+(`a_quiet_view_draws_no_strip_no_banner_and_no_approval`), and streaming
+that extends the current line while every earlier row stays untouched
+(`streaming_extends_the_last_row_and_never_rewrites_earlier_ones`).
+Word wrapping is pinned separately because it is where a reader sees a
+typo — a dropped space between words
+(`wrapped_lines_keep_their_words_and_their_width`). Wrapping is owned by the view
 (`visual_rows`: word-aware, wide-safe, `\n`-splitting), shared by
 the height count, the renderer, the input box, and the cursor, so
 counting and drawing agree by construction instead of tracking the

@@ -74,7 +74,7 @@ Errors and cancels keep their banner line (`error: …`, `cancelled …`).
 Tool permission is a distinct owned region above the banner:
 
 ```text
-y allow / n deny: allow shell "rm -rf /tmp/x"?
+y allow / n deny: allow shell rm -rf /tmp/x?
 ```
 
 The hint leads so narrow widths clip detail, never the actionable
@@ -90,3 +90,23 @@ scrolled window exact, top reachable), resize matrix incl. degenerate,
 Unicode widths/cursor, headless projection parity (same events → same
 ordered facts in `copy_text`), guard restoration, `clippy`/`fmt`, and
 repeated default-parallel runs.
+
+**Where the gates stand today.** Asserted, with no TTY involved: terminal
+restoration on every exit path (`teardown_runs_once_on_drop`,
+`a_panic_unwinds_back_to_a_restored_terminal` and the rest of that group
+in `tui-chat-v0.md`), region geometry including degenerate areas
+(`degenerate_areas_never_panic_or_oversubscribe`), display widths in
+columns rather than bytes (`display_width_is_columns_not_bytes_or_chars`),
+word wrap as the renderer draws it
+(`wrapped_lines_keep_their_words_and_their_width`), and the frame at
+80x24 with its regions, tool rows, banner and approval wording
+(`a_frame_at_80x24_shows_the_four_regions_with_their_tags`,
+`tool_status_banner_and_approval_render_where_the_layout_put_them`).
+
+**Not yet gated, so not claimed:** the resize *matrix* (layout is
+degenerate-safe; a matrix of named terminal sizes is not written), the
+windowed transcript and its wrap-count cache, `copy_text` export, the
+markdown subset, navigation and mouse mapping, the palette, the
+projection-parity gate, and golden snapshots. `copy_text` and
+`CommandPalette` already exist in the shared view model; what is missing
+is the TUI-side assertion that the pixels agree with them.
