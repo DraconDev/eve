@@ -40,6 +40,29 @@ impl Regions {
 /// one of draft, two of border.
 pub const INPUT_MIN_ROWS: u16 = 3;
 
+/// The named terminal sizes the layout contract is asserted at.
+///
+/// Named rather than swept: a sweep proves the arithmetic, and a name is
+/// what a bug report carries. A reader who resized to 20x5 can look up
+/// what the frame owes them. Both suites in this crate use this one list,
+/// so a size cannot be asserted in the geometry and forgotten in the
+/// drawing.
+#[cfg(test)]
+pub(crate) const NAMED_TERMINAL_SIZES: &[(u16, u16)] = &[
+    (80, 24),
+    (60, 14),
+    (40, 10),
+    (20, 5),
+    (13, 7),
+    (3, 3),
+    (2, 3),
+    (1, 1),
+    (1, 0),
+    (0, 24),
+    (0, 0),
+    (200, 60),
+];
+
 /// The width of a line's text, in terminal columns.
 ///
 /// Wrapping, the cursor and the height count all go through this, so
@@ -709,6 +732,179 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No two regions share a cell, at any size.
+    ///
+    /// The row total already says the frame is accounted for, and that
+    /// is not the same claim: two one-row regions drawn on the *same*
+    /// row still sum to the frame's height, and the row they both claim
+    /// is a row neither of the others has. Regions are stacked bottom-up
+    /// from a moving row, so this is an invariant of the layout and not
+    /// an accident — and it has to be said, because "accounted for" and
+    /// "disjoint" are different properties and only one of them is
+    /// implied by the other.
+    #[test]
+    fn no_two_regions_share_a_cell_at_any_size() {
+        let view = view_with_everything();
+        for height in 0..=8u16 {
+            for width in [0u16, 1, 2, 3, 79, 80, 200] {
+                // A non-zero origin too: a layout that computed rows
+                // relative to the origin instead of the area would sum
+                // correctly here and draw off the frame.
+                for x in [0u16, 4] {
+                    for y in [0u16, 2] {
+                        let area = Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        };
+                        let found = regions(area, &view);
+                        let all = [
+                            ("transcript", found.transcript),
+                            ("tools", found.tools),
+                            ("permission", found.permission),
+                            ("banner", found.banner),
+                            ("input", found.input),
+                        ];
+                        for (name, rect) in &all {
+                            assert!(
+                                rect.x >= area.x
+                                    && rect.y >= area.y
+                                    && rect.x + rect.width <= area.x + area.width
+                                    && rect.y + rect.height <= area.y + area.height,
+                                "{name} {rect:?} leaves the frame {area:?} at {x},{y} {width}x{height}"
+                            );
+                        }
+                        for (index, (name, rect)) in all.iter().enumerate() {
+                            for (other_name, other) in &all[index + 1..] {
+                                assert!(
+                                    !shares_a_cell(*rect, *other),
+                                    "{name} {rect:?} and {other_name} {other:?} share a cell \
+                                     at {x},{y} {width}x{height}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The input and the banner keep their rows; the transcript is what
+    /// gives way.
+    ///
+    /// The contract states the priority order — input > permission >
+    /// banner > tools > transcript — and "under pressure the transcript
+    /// is what gives way, never the actionable words". That is a claim
+    /// about *which* region shrinks, so it needs a test that squeezes the
+    /// frame until something has to go and checks that it was the
+    /// transcript. Asserting the input's minimum height alone would pass
+    /// a layout that took the banner's row to buy it.
+    #[test]
+    fn the_input_and_the_banner_keep_their_rows_under_pressure() {
+        let mut view = view_with_everything();
+        // A draft long enough to want more rows than the minimum, so the
+        // input and the banner are genuinely competing for the frame.
+        for character in "word ".repeat(40).chars() {
+            view.insert_char(character);
+        }
+        // The rows the composer asks for at this width: the draft's rows
+        // plus its border, and never fewer than the legible minimum.
+        let wanted_input = wrapped_rows(view.input(), 78)
+            .saturating_add(2)
+            .max(INPUT_MIN_ROWS);
+        assert!(
+            wanted_input > INPUT_MIN_ROWS,
+            "the fixture's draft is meant to wrap, so the input wants more than the \
+             minimum: {wanted_input} rows"
+        );
+        let tool_rows = u16::try_from(view.tools().len()).expect("a small tool count");
+        // Everything except the transcript, at the widest window.
+        let wanted = wanted_input + 1 + 1 + tool_rows;
+
+        for height in 0..=12u16 {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height,
+            };
+            let found = regions(area, &view);
+            assert_eq!(
+                found.input.height,
+                wanted_input.min(height),
+                "the input keeps its rows at height {height}"
+            );
+            if height >= wanted_input + 1 {
+                assert_eq!(
+                    found.permission.height, 1,
+                    "the approval keeps its row at {height}"
+                );
+            }
+            if height >= wanted_input + 2 {
+                assert_eq!(
+                    found.banner.height, 1,
+                    "the banner keeps its row at {height}"
+                );
+            }
+            if height >= wanted_input + 2 + tool_rows {
+                assert_eq!(
+                    found.tools.height, tool_rows,
+                    "every tool row is kept at {height}"
+                );
+            }
+            if height >= wanted {
+                assert_eq!(
+                    found.transcript.height,
+                    height - wanted,
+                    "the transcript takes exactly what is left at {height}"
+                );
+            } else {
+                assert_eq!(
+                    found.transcript.height, 0,
+                    "the transcript is the region that gives way, at {height}"
+                );
+            }
+        }
+
+        // And the same at every named window, where the draft wraps
+        // differently because the width is different.
+        for &(width, height) in NAMED_TERMINAL_SIZES {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let found = regions(area, &view);
+            // The rows the draft needs at *this* width — a narrower
+            // window wraps it onto more rows, so the input asks for more.
+            let inner = usize::from(width.saturating_sub(2)).max(1);
+            let wants = wrapped_rows(view.input(), inner)
+                .saturating_add(2)
+                .max(INPUT_MIN_ROWS);
+            assert_eq!(
+                found.input.height,
+                wants.min(height),
+                "the input gets the rows it asks for at {width}x{height}: {found:?}"
+            );
+        }
+    }
+
+    /// Whether two rectangles have a cell in common.
+    ///
+    /// A zero-height or zero-width rectangle has no cells at all, so it
+    /// cannot overlap anything — which is what lets a degenerate frame
+    /// carry regions that are present but invisible.
+    fn shares_a_cell(one: Rect, other: Rect) -> bool {
+        if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
+            return false;
+        }
+        let columns = one.x < other.x + other.width && other.x < one.x + one.width;
+        let rows = one.y < other.y + other.height && other.y < one.y + one.height;
+        columns && rows
     }
 
     #[test]

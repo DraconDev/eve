@@ -374,7 +374,7 @@ fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::entry_row_count;
+    use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
     use eve_web::view::{InputKey, ToolStatus};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1264,7 +1264,7 @@ mod tests {
                     .position(|(start, end)| *start <= caret && caret < *end);
                 let named = text.chars().nth(caret).expect("an index in the draft");
                 match drawn {
-                    Some(index) => assert_eq!(
+                    Some(_index) => assert_eq!(
                         buffer[cell].symbol(),
                         named.to_string(),
                         "caret {caret} of {text:?} at width {width} covers the \
@@ -1288,6 +1288,319 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A view with every region occupied and every awkward string in it.
+    ///
+    /// Degenerate frames only fail on content: a short fixture fits
+    /// anywhere, so the case that panics is a window too small for a long
+    /// unbroken token, a wide glyph, a decomposed accent, a multi-row
+    /// draft, a tool row, a banner and an approval at once.
+    fn view_with_everything_drawn() -> SessionView {
+        let mut view = SessionView::new();
+        view.push_user("what is the build status?");
+        view.begin_assistant();
+        view.append_chunk("building \u{754c}e\u{301} \u{754c}e\u{301} now");
+        view.set_tool("bash", ToolStatus::Running);
+        view.set_tool("cargo", ToolStatus::Done);
+        view.show_error("one tool call failed");
+        view.show_permission("shell", "rm -rf /tmp/x");
+        for character in
+            "a draft long enough to wrap onto a second row even in a narrow window".chars()
+        {
+            view.insert_char(character);
+        }
+        for _ in 0..40 {
+            view.push_system(
+                "a-very-long-unbroken-token /home/dracon/Dev/eve/crates/eve-tui/src/layout.rs",
+            );
+        }
+        view
+    }
+
+    /// A frame draws at every named terminal size: no panic, no cell
+    /// outside the window, and every row claimed once.
+    ///
+    /// This is the resize matrix. The layout is already degenerate-safe
+    /// and the degenerate draw is already pinned, but "degenerate sizes
+    /// do not crash" is not the same claim as "the frame is right at the
+    /// sizes a person actually resizes to" — one is the absence of a
+    /// failure and the other is the presence of a layout, and only the
+    /// second one is what an operator sees after dragging a window edge.
+    #[test]
+    fn every_named_terminal_size_lays_out_a_whole_frame() {
+        let view = view_with_everything_drawn();
+        for &(width, height) in NAMED_TERMINAL_SIZES {
+            let buffer = draw_view(&view, width, height);
+            assert_eq!(
+                (buffer.area.width, buffer.area.height),
+                (width, height),
+                "the frame is the window it was handed at {width}x{height}"
+            );
+
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let found = regions(area, &view);
+            assert_eq!(
+                found.rows(),
+                height,
+                "every row is claimed exactly once at {width}x{height}: {found:?}"
+            );
+            let all = [
+                ("transcript", found.transcript),
+                ("tools", found.tools),
+                ("permission", found.permission),
+                ("banner", found.banner),
+                ("input", found.input),
+            ];
+            for (name, rect) in &all {
+                assert!(
+                    rect.x + rect.width <= width && rect.y + rect.height <= height,
+                    "{name} {rect:?} is inside the {width}x{height} frame"
+                );
+            }
+            for (index, (name, rect)) in all.iter().enumerate() {
+                for (other_name, other) in &all[index + 1..] {
+                    assert!(
+                        !overlaps(*rect, *other),
+                        "{name} {rect:?} and {other_name} {other:?} share a cell at \
+                         {width}x{height}"
+                    );
+                }
+            }
+
+            // And the window is what was drawn: no cell carries a symbol
+            // the window cannot show, which a region that drew outside
+            // the frame would produce.
+            for y in 0..height {
+                for x in 0..width {
+                    assert!(
+                        !buffer[(x, y)].symbol().is_empty(),
+                        "cell ({x}, {y}) at {width}x{height} has no symbol to draw"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A resize is a sequence of frames, not a set of sizes.
+    ///
+    /// Every other test here hands the layout one size at a time. That is
+    /// not what a window does: it is small, then large, then small again,
+    /// and each frame inherits the *view* the last one left behind —
+    /// including the viewport height and scroll bound the last frame
+    /// measured at its own width. A layout that cached a rectangle, or a
+    /// viewport that was never re-measured, would pass every single-size
+    /// assertion here and still show a stale frame after a drag.
+    #[test]
+    fn resizing_through_the_matrix_re_derives_every_frame() {
+        let mut view = view_with_everything_drawn();
+        // History long enough that the bottom is pinned at every size.
+        for index in 0..60 {
+            view.push_system(&format!(
+                "line {index} of history that has to wrap at every width"
+            ));
+        }
+
+        let mut pinned = Vec::new();
+        for &(width, height) in &[(20u16, 5u16), (80, 24), (13, 7), (2, 3), (40, 10), (1, 1)] {
+            // Each frame re-measures, exactly as the driver does before it
+            // reads a key: the previous frame's geometry is not carried.
+            fitted(&mut view, width, height);
+            let found = crate::layout::regions(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                &view,
+            );
+            assert_eq!(
+                found.rows(),
+                height,
+                "the frame at {width}x{height} is accounted for after the previous size"
+            );
+            assert_eq!(
+                found.transcript.height,
+                view.viewport_height(),
+                "the viewport the view holds is the one it was just measured at, \
+                 at {width}x{height}"
+            );
+
+            let buffer = draw_view(&view, width, height);
+            assert_eq!(
+                (buffer.area.width, buffer.area.height),
+                (width, height),
+                "the drawn frame is this size, not the last one"
+            );
+            pinned.push((width, height, text_of(&buffer)));
+        }
+
+        // The composer's rows and its caret follow the width: a window
+        // too narrow for the draft shows fewer draft rows, and the caret
+        // lands on the row that width puts it on.
+        let mut draft = view_with_everything_drawn();
+        let wide_caret = caret_cell(&mut draft, 80, 24);
+        let narrow_caret = caret_cell(&mut draft, 20, 5);
+        assert_eq!(
+            wide_caret.0, 0,
+            "the draft is one row at 80 columns: {wide_caret:?}"
+        );
+        assert!(
+            narrow_caret.0 > wide_caret.0,
+            "and the caret is on a later draft row at 20, where the draft wraps: \
+             {narrow_caret:?} vs {wide_caret:?}"
+        );
+    }
+
+    /// Where the composer draws its caret at this size, counted from the
+    /// composer's own text area — (draft row, draft column).
+    ///
+    /// Absolute frame coordinates are not comparable across sizes: the
+    /// composer sits at a different `y` in a five-row frame than in a
+    /// twenty-four-row one, so a raw row says nothing about which draft
+    /// row the caret is on.
+    fn caret_cell(view: &mut SessionView, width: u16, height: u16) -> (u16, u16) {
+        fitted(view, width, height);
+        let buffer = draw_view(view, width, height);
+        let input = crate::layout::regions(
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            view,
+        )
+        .input;
+        let mut marked = None;
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if buffer[(x, y)].modifier.contains(Modifier::REVERSED) {
+                    marked = Some((y, x));
+                }
+            }
+        }
+        let (y, x) = marked.expect("the composer draws a caret");
+        (
+            y.saturating_sub(input.y).saturating_sub(1),
+            x.saturating_sub(input.x).saturating_sub(1),
+        )
+    }
+
+    /// The bottom stays the bottom, and the top stays the top, as the
+    /// width changes.
+    ///
+    /// The width decides how many rows the history has, so a resize moves
+    /// both ends of the scroll range. The newest line must remain visible
+    /// at the bottom after every resize, and an operator parked at the top
+    /// must not be left pointing past a history that just got shorter — the
+    /// offset is clamped by the measurement that replaced it. Both are
+    /// things only a *sequence* of sizes can show: each one on its own is
+    /// a perfectly good frame.
+    #[test]
+    fn the_bottom_and_the_top_survive_a_resize() {
+        let mut view = view_with_everything_drawn();
+        for index in 0..60 {
+            view.push_system(&format!("line {index} with enough words to wrap somewhere"));
+        }
+        let newest = "line 59 with enough words";
+
+        fitted(&mut view, 40, 10);
+        view.stick_to_bottom();
+        let bound_wide = view.max_scroll();
+        assert!(bound_wide > 4, "there is history to scroll: {bound_wide}");
+        assert!(text_of(&draw_view(&view, 40, 10)).contains(newest));
+
+        // Narrower: the same history is far taller, so the bound grows.
+        fitted(&mut view, 20, 5);
+        assert!(
+            view.max_scroll() > bound_wide,
+            "a narrower window wraps more, so the history is taller: {} vs {bound_wide}",
+            view.max_scroll()
+        );
+        view.stick_to_bottom();
+        assert_eq!(view.scroll_offset(), 0, "still pinned to the newest line");
+        let narrow_frame = text_of(&draw_view(&view, 20, 5));
+        let narrow_transcript = crate::layout::regions(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 5,
+            },
+            &view,
+        )
+        .transcript
+        .height;
+        if narrow_transcript == 0 {
+            // A five-row frame with a draft that wraps cannot show both:
+            // the composer takes the rows, which is the documented
+            // priority, and there is nothing above it to scroll.
+            assert!(
+                !narrow_frame.contains(newest),
+                "a frame with no transcript row shows no history at 20x5"
+            );
+        } else {
+            assert!(
+                narrow_frame.contains(newest),
+                "the newest line is on screen at 20x5"
+            );
+        }
+
+        // Wider again: the history is shorter, and an operator parked at
+        // the top is still at the top rather than past the end of it.
+        let bound_tall = view.max_scroll();
+        assert!(
+            bound_tall > bound_wide,
+            "the narrow frame measured more history: {bound_tall} vs {bound_wide}"
+        );
+        view.scroll_to_top();
+        assert_eq!(
+            view.scroll_offset(),
+            bound_tall,
+            "at the top of the tall history"
+        );
+        fitted(&mut view, 80, 24);
+        assert!(
+            view.max_scroll() < bound_wide,
+            "a wider window wraps less, so the history is shorter"
+        );
+        assert_eq!(
+            view.scroll_offset(),
+            view.max_scroll(),
+            "the offset is clamped to the history the new width actually has"
+        );
+        let top_frame = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            top_frame.contains("you: what is the build status?"),
+            "and the first line of the history is what the frame shows: {top_frame}"
+        );
+        assert!(
+            !top_frame.contains(newest),
+            "while the newest line is not: {top_frame}"
+        );
+
+        view.stick_to_bottom();
+        assert!(
+            text_of(&draw_view(&view, 80, 24)).contains(newest),
+            "the newest line is on screen at the wide size too"
+        );
+    }
+
+    /// Whether two rectangles have a cell in common.
+    fn overlaps(one: Rect, other: Rect) -> bool {
+        if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
+            return false;
+        }
+        let columns = one.x < other.x + other.width && other.x < one.x + one.width;
+        let rows = one.y < other.y + other.height && other.y < one.y + one.height;
+        columns && rows
     }
 
     /// The rows the transcript counts and the rows it draws agree, for
