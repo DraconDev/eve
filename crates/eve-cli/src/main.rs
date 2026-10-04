@@ -14,7 +14,8 @@ use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, Invoca
 use std::path::Path;
 
 fn usage() -> ! {
-    eprintln!("usage: eve [web [session-root] [--port <port>]]");
+    eprintln!("usage: eve [tui [session-root]]");
+    eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!(
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
@@ -56,8 +57,8 @@ fn usage() -> ! {
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("       eve web [session-root] [--port <port>]");
-    eprintln!("With no subcommand, eve starts the local web workbench.");
+    eprintln!("With no subcommand, eve opens the terminal surface; `eve web` serves the");
+    eprintln!("local web workbench, and `eve exec` runs one-shot turns in a pipe.");
     eprintln!("`eve chat` is retired; it prints that notice and exits 2.");
     std::process::exit(2);
 }
@@ -2017,9 +2018,12 @@ fn run_tui(root: &Path) {
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         // No TTY: refuse rather than write escape sequences into a pipe
         // or a CI log, and name both alternatives.
+        // Bare `eve` lands here too, so the message cannot assume the
+        // operator typed `tui`: what they need is a terminal, and the two
+        // ways to work without one.
         eprintln!(
-            "eve tui needs a terminal; use `eve exec` for one-shot turns \
-             or `eve web` for the workbench"
+            "the terminal surface needs a terminal; use `eve web` for the browser \
+             workbench or `eve exec` for one-shot turns in a pipe"
         );
         std::process::exit(1);
     }

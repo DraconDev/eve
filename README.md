@@ -1,9 +1,16 @@
 # Eve
 
-A Rust coding-agent harness with a local web workbench, headless/CLI
-frontends, extensive community-oriented runtime plugin support, and a
-tiny trusted core. The former TUI is retired and is not a supported
-product surface.
+A Rust coding-agent harness with a terminal surface, a local web
+workbench, headless/CLI frontends, extensive community-oriented runtime
+plugin support, and a tiny trusted core.
+
+Bare `eve` opens the terminal surface; `eve web` serves the workbench in a
+browser and `eve exec` runs one-shot turns in a pipe. The TUI was
+retired once and is now a supported product surface again — it is the
+default because a terminal surface fails *legibly* without one (it says
+so and names the surfaces that do not need a terminal), where the
+workbench fails like a broken install on a machine with no port and no
+browser.
 
 This repository currently contains the **bootstrap workspace** (EVE-02) and the
 approved research/design documents. The implementation follows the gated

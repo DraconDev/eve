@@ -43,6 +43,10 @@ existing session seams.
 
 ## Contract
 
+`eve web` is reachable by name and always was; bare `eve` no longer
+resolves here (it opens the terminal surface), which changes where an
+operator has to type one word, not what this surface does.
+
 1. **Session roots.** `eve web <root>` keeps today's shape when
    `<root>/segments` exists: one session, id `chat`,
    byte-identical routes. Otherwise `<root>` is a sessions

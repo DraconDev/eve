@@ -371,10 +371,21 @@ impl CommandRegistry {
 
     /// Resolve the first argv token. The returned tail is untouched so
     /// existing nested command parsers keep their documented syntax.
+    /// Bare `eve` is the terminal surface.
+    ///
+    /// This used to resolve to the web workbench, on the reasoning that a
+    /// browser surface is the one that works everywhere. It is the one
+    /// that does *not* work everywhere: it needs a port and a browser,
+    /// and on a machine with neither it fails in a way that reads like a
+    /// broken install rather than a missing browser. The terminal surface
+    /// needs a terminal and says so when there is not one, naming the
+    /// other two. That is the better failure, so it is the better
+    /// default — and `eve web` is one word away for anyone who wants the
+    /// workbench.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
-                id: CommandId::Web,
+                id: CommandId::Tui,
                 args: Vec::new(),
                 raw_tail: None,
                 source: InvocationSource::Argv,

@@ -13,9 +13,15 @@
 > (`every_region_gets_its_row_when_the_view_has_all_of_them`), and
 > rendering through `TestBackend` including streaming
 > (`streaming_extends_the_last_row_and_never_rewrites_earlier_ones`).
-> Reached through `eve tui`, which refuses a non-TTY stdout by name
-> rather than writing escape sequences into a pipe
-> (`tui_without_a_tty_refuses_and_writes_no_escape_sequences`).
+> Reached through `eve tui` — and through **bare `eve`**, which
+> resolves to this surface (`the_registry_resolves_a_bare_invocation_to_
+> the_terminal_surface`). It refuses a non-TTY stdout by name rather than
+> writing escape sequences into a pipe, and the refusal names `eve web`
+> so the surface that does work without a terminal is one word away
+> (`a_piped_bare_eve_refuses_and_names_the_web_workbench`,
+> `tui_without_a_tty_refuses_and_writes_no_escape_sequences`). With a
+> terminal, bare `eve` opens this surface and Ctrl-D leaves it
+> (`bare_eve_with_a_terminal_opens_the_terminal_surface`).
 >
 > **Not yet, and therefore not claimed:** the command palette
 > in this surface, the markdown subset, the windowed transcript and its
@@ -45,6 +51,22 @@ holds no journal, lock, quota, provider, or dispatch state, and no
 business logic may bypass core contracts to reach the screen faster.
 
 ## Reopening a root
+
+## How the surface is reached
+
+`eve` with no subcommand opens this surface. It used to open the web
+workbench, on the reasoning that a browser surface is the one that works
+everywhere — and it is the one that does *not*: it needs a port and a
+browser, and on a machine with neither it fails like a broken install
+rather than a missing browser. A terminal surface needs a terminal and
+says so when there is not one, naming the two surfaces that do not need
+one. `eve web`, `eve exec` and `eve tui` all still work by name; the
+default moved, the commands did not.
+
+The fixture for this is at the process boundary, not in the registry: a
+pty for the success path (a piped fixture would exercise the refusal for
+every invocation, including the one it meant to test as success), and a
+pipe for the refusal.
 
 `eve tui [dir]` opens the session root the same way every other
 surface does, and a root that already holds history comes back with it:
