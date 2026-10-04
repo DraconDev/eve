@@ -81,8 +81,22 @@ The letter gestures need to be **repeated** (`kk`, `jj`, `gg`, `GG`).
 TUI that swallows the `g` of "git status" cannot type. vim separates
 gesture from text with modes; this surface has one keyboard, so the
 first press is typed — the operator sees it — and the repeat takes the
-letter back and scrolls. Every word stays typable
+letter back and scrolls. Every word that does not *double* one of those
+letters stays typable, and a doubled one ("kill", "jitter") is the
+price: the second letter is the gesture
 (`a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it`).
+An arm belongs to the draft it was typed in, so submitting disarms it —
+otherwise the first `k` of the next word would be taken back
+(`a_submitted_letter_does_not_arm_the_next_word`).
+
+Two surfaces own the keyboard before the table above applies: a pending
+tool approval swallows every key but its own answers (`y`/`n`/`Esc`),
+and an open command palette swallows them as palette input, `PageUp`
+and `PageDown` among them
+(`an_unmapped_key_changes_nothing_and_says_so`). The palette is not
+drawn by this surface yet — `tui-chat-v0.md` lists it as not claimed —
+so opening it with `/` today hides the keyboard with nothing on screen
+to show why.
 
 An offset past the top is the top, because the view clamps to the rows
 above the window rather than counting toward a number nothing will

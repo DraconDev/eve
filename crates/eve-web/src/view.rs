@@ -376,7 +376,17 @@ impl SessionView {
     pub fn input(&self) -> &str {
         &self.input
     }
+    /// Takes the draft, for submission.
+    ///
+    /// The caret and the navigation arm go with it. Both belong to the
+    /// draft this drains: a caret left at index 3 of an empty composer
+    /// is nowhere, and an arm carried over would steal the first letter
+    /// of the *next* word — type `k`, press Enter, then type "keep" and
+    /// the leading `k` would be taken back as a gesture, scrolling a
+    /// row and leaving "eep" in the composer.
     pub fn take_input(&mut self) -> String {
+        self.pending = None;
+        self.cursor = 0;
         std::mem::take(&mut self.input)
     }
     pub fn insert_char(&mut self, character: char) {
@@ -415,7 +425,12 @@ impl SessionView {
             let after = (self.palette.query().len(), self.palette.selected_index());
             return before != after || !self.palette.is_open();
         }
-        let before = (self.cursor, self.scroll);
+        // "The frame changed" is the draft's length, the caret and the
+        // offset: every editing key moves one of them, and the first
+        // character typed after a submit moves the length alone — the
+        // caret index is 1 before it and 1 after it, because the draft
+        // it is indexing is a different one.
+        let before = (self.input.len(), self.cursor, self.scroll);
         match key {
             InputKey::Char(character) => {
                 // The contract claims `k`, `j`, `g` and `G` as
@@ -495,7 +510,7 @@ impl SessionView {
         // The redraw answer is "did the view change", which is what a
         // frame has to be redrawn for. A scroll the history cannot
         // satisfy reports no change: the offset did not move.
-        before != (self.cursor, self.scroll)
+        before != (self.input.len(), self.cursor, self.scroll)
     }
 
     /// Rows one page is, from the last frame's transcript region.

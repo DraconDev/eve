@@ -2102,11 +2102,14 @@ fn run_tui(root: &Path) {
 /// One keystroke from the terminal into the session, redrawing through
 /// `draw` as the view changes.
 ///
-/// The driver owns no key logic: it translates and hands over. That is
-/// what makes an Ask approval answerable here — a driver that decides
-/// `y` and `n` for itself, or skips the session's key path, strands the
-/// operator on a paused chain with the prompt still drawn and no way
-/// out, and nothing else in the binary would notice.
+/// The driver translates and hands over; the one decision it keeps is
+/// whether `Esc` means "leave this surface", because that is a fact
+/// about the surface and not about the session, and only the driver
+/// knows what is on screen. Everything else — approvals included — goes
+/// through the session's key path. A driver that decided `y` and `n`
+/// for itself, or skipped that path, would strand the operator on a
+/// paused chain with the prompt still drawn and no way out, and nothing
+/// else in the binary would notice.
 pub(crate) fn tui_step(
     chat: &mut session::ChatSession,
     key: crossterm::event::KeyEvent,

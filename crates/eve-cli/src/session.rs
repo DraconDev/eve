@@ -6643,6 +6643,22 @@ mod tests {
         crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
         assert_eq!(chat.view.input(), "", "submitted");
 
+        // An arm belongs to the draft it was typed in. Submitting
+        // disarms it, so the next word's first letter is text again even
+        // when it is the letter that armed: "k", Enter, "keep".
+        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        assert_eq!(chat.view.input(), "k", "the arming letter is visible");
+        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+        for character in "keep".chars() {
+            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+        }
+        assert_eq!(
+            chat.view.input(),
+            "keep",
+            "a submitted letter does not arm the next word"
+        );
+        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+
         // Submitting re-sticks: new output wins over scrollback.
         assert_eq!(
             chat.view.scroll_offset(),

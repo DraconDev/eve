@@ -1822,6 +1822,57 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     );
 }
 
+/// A submitted word does not arm the next word's first letter.
+///
+/// The arming letter belongs to the draft a submit drains. Carried over,
+/// it takes back the first `k` of "kill" as if it were a repeat — the
+/// row scrolls and the composer is left with "ill", with no keypress to
+/// explain it.
+#[test]
+fn a_submitted_letter_does_not_arm_the_next_word() {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.set_max_scroll(HISTORY_ROWS);
+    view.push_user("first question");
+    view.push_system("first answer");
+
+    view.handle_key(InputKey::Char('k'));
+    assert_eq!(view.input(), "k", "the arming letter is visible");
+    assert_eq!(view.take_input(), "k", "and is submitted");
+    assert_eq!(view.input(), "", "leaving an empty composer");
+
+    // "keep" opens with the armed letter, which is where a carried-over
+    // arm would steal it.
+    for character in "keep".chars() {
+        assert!(
+            view.handle_key(InputKey::Char(character)),
+            "typing after a submit is text and needs a frame"
+        );
+    }
+    assert_eq!(
+        view.input(),
+        "keep",
+        "the first letter of the next word is a letter, not a repeat"
+    );
+    assert_eq!(view.scroll_offset(), 0, "and nothing scrolled");
+
+    // The caret belongs to the drained draft too: left where it was, the
+    // first character of the next word would land at the same index as
+    // before, and the redraw answer — which is what the driver spends a
+    // frame on — would have nothing to compare.
+    let mut caret = eve_web::view::SessionView::new();
+    for character in "abc".chars() {
+        caret.handle_key(InputKey::Char(character));
+    }
+    assert_eq!(caret.take_input(), "abc", "submitted");
+    assert!(caret.input().is_empty(), "an empty composer");
+    assert!(
+        caret.handle_key(InputKey::Char('x')),
+        "and typing into it is a change the answer must see"
+    );
+    assert_eq!(caret.input(), "x");
+}
+
 #[test]
 fn an_unmapped_key_changes_nothing_and_says_so() {
     let mut view = eve_web::view::SessionView::new();
