@@ -121,9 +121,29 @@ column — placed by that same engine
 (`wrap_row_text_with_caret`), so a two-column glyph moves it two columns
 and a combining mark moves it none. Two things are drawn: a reversed cell
 on the character the caret is before (the space after the text when it is
-at the end, and the last cell when the row is full), and the terminal's
-own cursor at the same place, because an input method composes into the
-terminal's cursor and cannot see a block the surface drew.
+at the end, and the last glyph's own cell when the row is full), and the
+terminal's own cursor at the same place, because an input method
+composes into the terminal's cursor and cannot see a block the surface
+drew.
+
+Every row is a **verbatim slice** of the text, and the caret's column is
+the display width of that slice before the caret. One string serves both
+jobs, so the caret cannot land where the drawing does not go. Rows used
+to be built by joining their words with a single space, which re-spelled
+the draft — two typed spaces came out as one, and the column was then
+re-derived from those words, so a caret pointing at the space after a
+word fell through to the *next* word's column and covered its first
+glyph: `echo hi` at index 4 and index 5 drew the identical cell, and two
+keystrokes looked like one caret. A row is drawn as it was typed
+(`a_row_is_what_was_typed_and_nothing_else`), and a caret index that
+names a character lands on that character's cell
+(`the_block_is_on_the_character_the_caret_names`).
+
+A space the wrap consumed at a break is drawn nowhere, so a caret
+pointing at one is at the start of the row that draws the character
+after it — where typing will put the next one. A caret before the first
+character of a row is likewise at that row's start rather than at the
+previous row's edge, which is what the caret did once before.
 
 The cell is *marked*, never the character re-spelled into its own span:
 ratatui segments each span into graphemes and drops the zero-width ones,
@@ -131,8 +151,9 @@ so a row split per character would erase every combining mark in the
 draft. Asserted with wide, combining and ASCII characters in one draft
 (`the_composer_draws_the_caret_in_display_columns`), at every caret
 position, with the engine's own arithmetic pinned separately
-(`a_caret_lands_in_display_columns`) and a wrapped draft putting the
-caret on the row its text is on
+(`a_caret_lands_in_display_columns`), a caret on a separator
+(`a_caret_before_a_separator_lands_on_that_separator`), and a wrapped
+draft putting the caret on the row its text is on
 (`a_wrapped_draft_puts_its_caret_on_its_own_row`).
 
 ## Terminal lifecycle

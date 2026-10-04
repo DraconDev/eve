@@ -1085,14 +1085,14 @@ mod tests {
         let words = "one two three four five six seven";
         let first_row_chars = "one two three four".chars().count();
         assert_eq!(first_row_chars, 18);
-        let (at_edge_buffer, at_edge, at_edge_cursor, left) = composer(words, first_row_chars);
+        let (at_edge_buffer, at_edge, at_edge_cursor, left) = composer(words, first_row_chars - 1);
         let (second_buffer, on_second, on_second_cursor, _) = composer(words, first_row_chars + 1);
 
         assert_eq!(
             at_edge.1,
             left + 17,
-            "at the end of the first wrapped row — which fills the 18-column \
-             inner width, so its last cell is the caret's"
+            "at the last character of the first wrapped row — which fills the \
+             18-column inner width, so its last cell is the caret's"
         );
         let row_text: String = (0..20)
             .map(|x| {
@@ -1105,15 +1105,18 @@ mod tests {
             row_text.contains("four"),
             "and that row holds the first four words: {row_text:?}"
         );
-        assert_eq!(
-            on_second.0,
-            at_edge.0 + 1,
-            "one character further and the caret is on the second row"
-        );
-        assert_eq!(
-            on_second.1, left,
-            "at the start of that row, before the `f` of `five`"
-        );
+        // The space at the break is in no row: it is where the break
+        // happened, not a cell anything is drawn in. A caret there and a
+        // caret before the next character are the same place, and that
+        // place is the start of the row that draws the character after.
+        for (caret, why) in [
+            (first_row_chars, "the break's own space"),
+            (first_row_chars + 1, "before the `f` of `five`"),
+        ] {
+            let (_, (row, column), _, _) = composer(words, caret);
+            assert_eq!(row, at_edge.0 + 1, "{why}: on the second row");
+            assert_eq!(column, left, "{why}: at that row's start");
+        }
         let second_row_text: String = (0..20)
             .map(|x| {
                 String::from(
@@ -1142,18 +1145,19 @@ mod tests {
     /// the terminal, which is an invisible caret at the end of a row.
     #[test]
     fn a_full_row_of_wide_glyphs_still_shows_the_caret() {
-        // A six-column window has a four-column composer, so the first two
-        // two-column glyphs fill its first row exactly and the third
-        // wraps.
         let glyph = "\u{754c}";
-        let draft = format!("{glyph}{glyph}{glyph}");
-        let (buffer, (row, column), cursor, left) = composer_in(&draft, 2, 6, 9);
+        // A six-column window has a four-column composer, so two
+        // two-column glyphs fill its first row exactly. The caret at the
+        // end of that row is past its last column: it names the cell the
+        // text does not reach, which a wide glyph's second cell is.
+        let full = format!("{glyph}{glyph}");
+        let (buffer, (row, column), cursor, left) = composer_in(&full, 2, 6, 9);
         assert_eq!(
             cursor,
             (row, column),
             "the terminal cursor is on the same cell"
         );
-        assert_eq!(column - left, 2, "on the glyph itself");
+        assert_eq!(column - left, 2, "on the last glyph, not past the window");
         let cell = (
             u16::try_from(column).expect("a small column"),
             u16::try_from(row).expect("a small row"),
@@ -1164,11 +1168,38 @@ mod tests {
             "and the marked cell holds a glyph, so the block is drawn"
         );
 
-        // At the end of the draft the caret is on the blank cell after the
-        // wrapped glyph: a blank cell is one a terminal can draw, unlike
-        // the cell a wide glyph owns.
-        let (buffer, (row, column), _, left) = composer_in(&draft, 3, 6, 9);
-        assert_eq!(row, cursor.0 + 1, "on the second row");
+        // A third glyph wraps, and the caret in front of it is on the row
+        // that draws it — a caret left at the end of the full row would
+        // sit in the cell the wrapped glyph is not in.
+        let wrapped = format!("{glyph}{glyph}{glyph}");
+        let (buffer, (row, column), _, left) = composer_in(&wrapped, 2, 6, 9);
+        assert_eq!(column - left, 0, "in front of the wrapped glyph");
+        let cell = (
+            u16::try_from(column).expect("a small column"),
+            u16::try_from(row).expect("a small row"),
+        );
+        assert_eq!(buffer[cell].symbol(), glyph);
+        let above: String = (0..6)
+            .map(|x| {
+                String::from(
+                    buffer[(
+                        x,
+                        u16::try_from(row).expect("a small row").saturating_sub(1),
+                    )]
+                        .symbol(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            above,
+            format!("\u{2502}{glyph} {glyph} \u{2502}"),
+            "so it really is on the row below the full one"
+        );
+
+        // At the end of the draft the caret is on the blank cell after
+        // that glyph: a blank cell is one a terminal can draw, unlike the
+        // cell a wide glyph owns.
+        let (buffer, (row, column), _, left) = composer_in(&wrapped, 3, 6, 9);
         assert_eq!(column - left, 2, "just past that row's glyph");
         let cell = (
             u16::try_from(column).expect("a small column"),
@@ -1179,6 +1210,84 @@ mod tests {
             " ",
             "which is the cell the next character would occupy"
         );
+    }
+
+    /// The block sits on the character the caret index names.
+    ///
+    /// The caret is an insertion index: it names the character typing
+    /// will push along. Reading the column off the row's *words* instead
+    /// of the row's *text* covered the wrong character after every word —
+    /// `echo hi` at index 4 drew the same cell as index 5, so two
+    /// different keystrokes looked like one caret and the block hid the
+    /// first character of the next word.
+    ///
+    /// The one index with no cell of its own is a space the wrap
+    /// consumed at a break: nothing draws it, so the caret goes to the
+    /// start of the row that draws the character after it. Both are
+    /// asserted here, against the rows the engine actually produced.
+    #[test]
+    fn the_block_is_on_the_character_the_caret_names() {
+        for (text, width) in [
+            ("echo hi", 20u16),
+            ("a界b 界", 20),
+            ("go now 界 ok", 20),
+            ("hello world", 30),
+            ("aa bb cc", 6),
+            ("one two three four five", 7),
+            ("hello world", 6),
+        ] {
+            // The composer draws inside its border, so this is the width
+            // the engine wraps at.
+            let inner = usize::from(width.saturating_sub(2));
+            let rows = wrap_row_text(text, inner, inner);
+            // Where each row sits in the draft: rows are verbatim slices,
+            // so each one is found after the one before it.
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            let mut at = 0;
+            for row in &rows {
+                let byte = text
+                    .get(at..)
+                    .and_then(|rest| rest.find(row.as_str()))
+                    .expect("a row is a slice of the draft");
+                let start = text[..at + byte].chars().count();
+                spans.push((start, start + row.chars().count()));
+                at += byte + row.len();
+            }
+            for caret in 0..text.chars().count() {
+                let (buffer, (row, column), _, left) = composer_in(text, caret, width, 9);
+                let cell = (
+                    u16::try_from(column).expect("a small column"),
+                    u16::try_from(row).expect("a small row"),
+                );
+                let drawn = spans
+                    .iter()
+                    .position(|(start, end)| *start <= caret && caret < *end);
+                let named = text.chars().nth(caret).expect("an index in the draft");
+                match drawn {
+                    Some(index) => assert_eq!(
+                        buffer[cell].symbol(),
+                        named.to_string(),
+                        "caret {caret} of {text:?} at width {width} covers the \
+                         character it names, in row {row} {rows:?}"
+                    ),
+                    None => {
+                        let index = spans
+                            .iter()
+                            .position(|(start, _)| *start > caret)
+                            .unwrap_or_else(|| panic!("a caret has a row in {text:?}"));
+                        assert_eq!(
+                            column, left,
+                            "caret {caret} of {text:?} names a space the wrap \
+                             consumed, so it is at the start of row {index} {rows:?}"
+                        );
+                        assert!(
+                            named.is_whitespace(),
+                            "and only a whitespace character can be consumed by a break: {text:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The rows the transcript counts and the rows it draws agree, for
