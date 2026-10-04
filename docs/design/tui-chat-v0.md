@@ -170,9 +170,20 @@ Init/restore are the only crossterm calls outside event polling.
 
 - ratatui 0.29 via the vendored tree; MSRV-pinned transitive crates
   per `docs/development.md` (instability, unicode-segmentation).
-- `cargo test` exercises resize (re-layout at several areas incl.
-  degenerate), Unicode widths, empty transcript, error/cancel
-  banners, and guard restoration via injectable setup/teardown —
-  restoration is proven without a TTY.
+- `cargo test` exercises resize at twelve named terminal sizes, from
+  200x60 down to 1x1, 1x0 and 0x0 — the frame is accounted for and no two
+  regions share a cell at every one of them
+  (`every_named_terminal_size_lays_out_a_whole_frame`,
+  `no_two_regions_share_a_cell_at_any_size`), the input and the banner
+  keep their rows under pressure
+  (`the_input_and_the_banner_keep_their_rows_under_pressure`), and a
+  resize *sequence* re-measures every frame
+  (`resizing_through_the_matrix_re_derives_every_frame`,
+  `the_bottom_and_the_top_survive_a_resize`; the sizes live in
+  `eve-tui::layout::NAMED_TERMINAL_SIZES`). Also exercised: Unicode
+  widths, the composer's caret at every index of a draft with wide,
+  combining and ASCII characters, empty transcript, error/cancel banners,
+  and guard restoration via injectable setup/teardown — restoration is
+  proven without a TTY.
 - Authorization ≠ containment: the TUI never claims keystroke or
   output isolation beyond what the host terminal provides.

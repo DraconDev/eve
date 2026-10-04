@@ -158,8 +158,35 @@ word wrap as the renderer draws it
 (`a_frame_at_80x24_shows_the_four_regions_with_their_tags`,
 `tool_status_banner_and_approval_render_where_the_layout_put_them`).
 
-**Not yet gated, so not claimed:** the resize *matrix* (layout is
-degenerate-safe; a matrix of named terminal sizes is not written), the
+The **resize matrix** is asserted at twelve named sizes — 80x24, 60x14,
+40x10, 20x5, 13x7, 3x3, 2x3, 1x1, 1x0, 0x24, 0x0, 200x60 — from one list
+in `eve-tui::layout` (`NAMED_TERMINAL_SIZES`), so a size cannot be
+asserted in the geometry and forgotten in the drawing. Each size is drawn
+with every region occupied and every awkward string in it
+(`every_named_terminal_size_lays_out_a_whole_frame`), and three claims
+are pinned separately because each is a different failure:
+
+- **No two regions share a cell** (`no_two_regions_share_a_cell_at_any_size`),
+  swept over seven widths, nine heights and two origins. The row total is
+  not this claim: two one-row regions on the same row still sum to the
+  frame's height.
+- **Input and banner keep their rows under pressure**
+  (`the_input_and_the_banner_keep_their_rows_under_pressure`), squeezed
+  from 24 rows to none: the input takes what it asks for, then the
+  approval, then the banner, then the tool rows, and the transcript is
+  what gives way.
+- **A resize is a sequence, not a set of sizes**
+  (`resizing_through_the_matrix_re_derives_every_frame`,
+  `the_bottom_and_the_top_survive_a_resize`): each frame re-measures, the
+  viewport is the one just measured, the newest line stays visible after
+  every resize, and an offset parked at the top is clamped to the history
+  the new width actually has.
+
+At a size too small to hold both, the composer takes the rows and there is
+no transcript above it — the documented priority, asserted rather than
+assumed.
+
+**Not yet gated, so not claimed:** the
 windowed transcript and its wrap-count cache, `copy_text` export, the
 markdown subset, mouse capture and wheel mapping, the palette in this
 surface, the projection-parity gate, and golden snapshots. `copy_text`
