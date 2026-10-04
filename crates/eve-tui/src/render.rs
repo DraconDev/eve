@@ -7,7 +7,7 @@
 //!
 //! Contract: `docs/design/tui-chat-v0.md`.
 
-use crate::layout::{display_width, regions, wrapped_rows, Regions};
+use crate::layout::{display_width, regions, wrap_row_text, wrapped_rows, Regions};
 use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -132,73 +132,15 @@ fn wrap(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
 /// width, the tag is prepended to it, and the overflow is *clipped*
 /// rather than wrapped — so the rest of that line silently disappears.
 /// `first_width` is the width the text itself may use on row one.
+///
+/// The rows come from [`wrap_row_text`], the same engine
+/// [`wrapped_rows`] counts: a second copy of this algorithm here is
+/// exactly how the count and the draw drifted apart once already.
 fn wrap_rows(text: &str, first_width: usize, width: usize) -> Vec<Vec<Span<'static>>> {
-    let width = width.max(1);
-    let mut row_width = first_width.max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut used: usize = 0;
-
-    fn flush(
-        rows: &mut Vec<Vec<Span<'static>>>,
-        words: &mut Vec<String>,
-        used: &mut usize,
-        row_width: &mut usize,
-        width: usize,
-    ) {
-        if !words.is_empty() || !rows.is_empty() {
-            let joined = words.join(" ");
-            rows.push(vec![Span::raw(joined)]);
-            words.clear();
-            *used = 0;
-            // Only row one is narrowed by a tag; continuations are full
-            // width, bare at column 0.
-            *row_width = width;
-        }
-    }
-
-    for paragraph in text.split('\n') {
-        for word in paragraph.split_whitespace() {
-            let mut rest = word;
-            loop {
-                let word_width = display_width(rest);
-                let space = usize::from(!words.is_empty());
-                if !words.is_empty() && used + space + word_width.min(row_width) > row_width {
-                    flush(&mut rows, &mut words, &mut used, &mut row_width, width);
-                }
-                if word_width <= row_width {
-                    used += usize::from(!words.is_empty()) + word_width;
-                    words.push(rest.to_string());
-                    break;
-                }
-                // Too wide for any row: break it at a character boundary
-                // and keep going with the remainder.
-                let mut taken = 0;
-                let mut split = 0;
-                for (offset, character) in rest.char_indices() {
-                    let character_width = display_width(&character.to_string());
-                    if taken + character_width > row_width {
-                        break;
-                    }
-                    taken += character_width;
-                    split = offset + character.len_utf8();
-                }
-                if split == 0 {
-                    words.push(rest.to_string());
-                    break;
-                }
-                used += usize::from(!words.is_empty()) + display_width(&rest[..split]);
-                words.push(rest[..split].to_string());
-                flush(&mut rows, &mut words, &mut used, &mut row_width, width);
-                rest = &rest[split..];
-            }
-        }
-        flush(&mut rows, &mut words, &mut used, &mut row_width, width);
-    }
-    if words.is_empty() && rows.is_empty() {
-        rows.push(Vec::new());
-    }
-    rows
+    wrap_row_text(text, first_width, width)
+        .into_iter()
+        .map(|row| vec![Span::raw(row)])
+        .collect()
 }
 
 /// One row per tool call, `name status`, hidden when there are none.
@@ -551,5 +493,54 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(joined(&rows[0]), "abcdefgh");
         assert_eq!(joined(&rows[1]), "ijklmnop");
+    }
+
+    /// The rows the layout reserves and the rows drawn here come from
+    /// one engine, and this is what keeps them that way: every width,
+    /// wide glyphs, an emoji ZWJ sequence whose characters are wider
+    /// apart than its string, and a word after a word too long for the
+    /// window.
+    ///
+    /// The last of those is the regression. A two-column glyph cannot
+    /// straddle the right edge, so an oversized wide word leaves its
+    /// last row a column short and the word after it starts a fresh row;
+    /// counting that remainder in arithmetic reserved one row too few,
+    /// and the composer clipped what the count had promised it.
+    #[test]
+    fn the_row_count_equals_the_rows_drawn_at_every_width() {
+        let wide = "\u{754c}".repeat(26);
+        let texts = [
+            String::new(),
+            "short".to_string(),
+            "aaa bbb ccc".to_string(),
+            "abcdefghij".to_string(),
+            "a\n\nb".to_string(),
+            "\u{754c}\u{754c}\u{754c}".to_string(),
+            wide.clone(),
+            format!("{wide} {}", "a".repeat(25)),
+            format!("{wide}{wide}"),
+            format!("{}\u{1f600} tail", "x".repeat(40)),
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} tail".to_string(),
+            format!("\n{wide} \n\n"),
+        ];
+        for text in &texts {
+            for width in 1..=64usize {
+                let rows = wrap(text, width);
+                assert_eq!(
+                    usize::from(wrapped_rows(text, width)),
+                    rows.len(),
+                    "count must equal drawn rows for {text:?} at width {width}"
+                );
+                for row in &rows {
+                    let drawn = joined(row);
+                    let columns = display_width(&drawn);
+                    assert!(
+                        columns <= width || display_width(drawn.trim()) > width,
+                        "{drawn:?} is {columns} columns at width {width}, and \
+                         nothing that could be broken would have fitted"
+                    );
+                }
+            }
+        }
     }
 }

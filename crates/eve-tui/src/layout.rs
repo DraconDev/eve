@@ -49,46 +49,124 @@ pub fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
+/// The rows `text` occupies at `width` columns, in draw order, as the
+/// exact text of each row.
+///
+/// This is the *one* wrap engine: [`wrapped_rows`] counts what it
+/// returns and `render` draws it, so the composer's height and the
+/// transcript's rows cannot disagree about where a break falls.
+///
+/// They did disagree once, because they were two algorithms written
+/// from the same prose. A word too wide for the window is broken at a
+/// *character* boundary — a two-column glyph cannot straddle the edge,
+/// so the row it leaves behind can be one column short of the window —
+/// and the counting version instead did the break in arithmetic that
+/// assumed any column would do. On an odd width with wide text it
+/// therefore reserved one row fewer than the renderer drew.
+///
+/// `first_width` is the columns the text itself may use on row one (a
+/// role tag takes some); every later row gets `width`.
+pub fn wrap_row_text(text: &str, first_width: usize, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut row_width = first_width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
+    let mut used: usize = 0;
+
+    for paragraph in text.split('\n') {
+        for word in paragraph.split_whitespace() {
+            let mut rest = word;
+            loop {
+                let word_width = display_width(rest);
+                // A word too wide for the row is broken rather than
+                // clipped, so it only forces a new row when not even the
+                // columns it would keep would fit.
+                if !words.is_empty() && used + 1 + word_width.min(row_width) > row_width {
+                    flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+                }
+                if word_width <= row_width {
+                    used += usize::from(!words.is_empty()) + word_width;
+                    words.push(rest);
+                    break;
+                }
+                let Some(split) = break_at_columns(rest, row_width) else {
+                    // Nothing can be broken off the front — not even one
+                    // character — so this row overflows rather than
+                    // looping forever on a word it cannot shorten.
+                    words.push(rest);
+                    break;
+                };
+                used += usize::from(!words.is_empty()) + display_width(&rest[..split]);
+                words.push(&rest[..split]);
+                flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+                rest = &rest[split..];
+            }
+        }
+        flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+    }
+    if words.is_empty() && rows.is_empty() {
+        // Empty text still has a row: the cursor has to have somewhere
+        // to sit.
+        rows.push(String::new());
+    }
+    rows
+}
+
+/// Ends the current row and starts a full-width one.
+///
+/// The spaces between words are kept: a row is joined text, not a
+/// sequence of adjacent spans, because a dropped space is a typo the
+/// reader sees.
+fn flush(
+    rows: &mut Vec<String>,
+    words: &mut Vec<&str>,
+    used: &mut usize,
+    row_width: &mut usize,
+    width: usize,
+) {
+    if words.is_empty() && rows.is_empty() {
+        // Nothing drawn yet, so there is no row to end — only row one is
+        // narrowed by a tag.
+        return;
+    }
+    rows.push(words.join(" "));
+    words.clear();
+    *used = 0;
+    *row_width = width;
+}
+
+/// Where `word` breaks at `width` columns: the byte offset of the first
+/// character that would straddle the edge, or `None` when there is
+/// nothing to carry to the next row.
+///
+/// The break is at a character boundary by definition — splitting a
+/// wide glyph would draw half of it.
+fn break_at_columns(word: &str, width: usize) -> Option<usize> {
+    let mut taken: usize = 0;
+    for (offset, character) in word.char_indices() {
+        taken += display_width(&character.to_string());
+        if taken > width {
+            return (offset > 0).then_some(offset);
+        }
+    }
+    // Everything fit after all: `display_width` of the whole string can
+    // be narrower than the sum of its characters (an emoji ZWJ sequence
+    // is two columns as a string, several characters wide apart).
+    None
+}
+
 /// How many rows `text` occupies at `width` columns.
 ///
-/// Greedy and word-aware: a word longer than the window is broken rather
-/// than allowed to run off it, and empty text is still one row (the
-/// cursor has to have somewhere to sit). Explicit newlines split.
+/// Counts [`wrap_row_text`], so it is the number of rows the renderer
+/// will actually draw. Greedy and word-aware: a word longer than the
+/// window is broken rather than allowed to run off it, and empty text is
+/// still one row (the cursor has to have somewhere to sit). Explicit
+/// newlines split.
 pub fn wrapped_rows(text: &str, width: usize) -> u16 {
-    let width = width.max(1);
-    let mut rows: u16 = 0;
-    for paragraph in text.split('\n') {
-        if paragraph.is_empty() {
-            rows += 1;
-            continue;
-        }
-        let mut used: usize = 0;
-        for word in paragraph.split_whitespace() {
-            let word_width = display_width(word);
-            if used == 0 {
-                used = word_width;
-            } else if used + 1 + word_width <= width {
-                used += 1 + word_width;
-            } else {
-                rows = rows.saturating_add(1);
-                used = word_width;
-            }
-            // A word wider than the window is broken into as many rows as
-            // it needs — by arithmetic, not by re-splitting it. A loop
-            // here re-derived the same remainder from the same word and
-            // never finished: `rows` climbed to `u16::MAX` and the frame
-            // panicked with an overflow on any terminal too narrow to
-            // hold the word, which includes a pty with no window size.
-            if word_width > width {
-                let extra = word_width - 1;
-                let added = u16::try_from(extra / width).unwrap_or(u16::MAX);
-                rows = rows.saturating_add(added);
-                used = (extra % width) + 1;
-            }
-        }
-        rows = rows.saturating_add(1);
-    }
-    rows.max(1)
+    let rows = wrap_row_text(text, width, width).len();
+    // A frame is `u16` rows tall at most, and never zero: a terminal
+    // with no window size must not be able to overflow this.
+    u16::try_from(rows).unwrap_or(u16::MAX).max(1)
 }
 
 /// Splits the frame bottom-up: input first, then the permission hint,
@@ -313,5 +391,57 @@ mod tests {
         assert_eq!(wrapped_rows("abcdefgh", 4), 2);
         // Wide characters are counted in columns.
         assert_eq!(wrapped_rows("\u{754c}\u{754c}\u{754c}", 4), 2);
+        // A wide word too long for the window leaves its last row short
+        // by a column — a two-column glyph cannot straddle the edge —
+        // which pushes the word after it onto a row of its own. Counting
+        // that remainder in arithmetic instead cost a row here.
+        let wide = "\u{754c}".repeat(26);
+        assert_eq!(
+            wrapped_rows(&format!("{wide} {}", "a".repeat(25)), 39),
+            3,
+            "an odd width with wide text still counts every row drawn"
+        );
+        // A window narrower than one glyph: nothing can be broken off
+        // the front, so the row overflows. Re-deriving the remainder
+        // from the same word used to spin here forever and then panic on
+        // the `u16` row count.
+        assert_eq!(wrapped_rows(&"\u{754c}".repeat(4), 1), 1);
+    }
+
+    /// Where the break falls, asserted against an oracle that is not the
+    /// engine: `count` glyphs of two columns each, split into rows of
+    /// `width / 2` whole glyphs. A break that ignored the glyph width
+    /// would still fill a row — just with twice the columns, and one
+    /// row fewer than the glyphs need.
+    #[test]
+    fn an_oversized_wide_word_breaks_at_the_last_glyph_that_fits() {
+        for count in 1..=24usize {
+            let word = "\u{754c}".repeat(count);
+            for width in 2..=40usize {
+                let rows = wrap_row_text(&word, width, width);
+                let per_row = width / 2;
+                let expected = count.div_ceil(per_row);
+                assert_eq!(
+                    rows.len(),
+                    expected,
+                    "{count} glyphs at {width} columns: {rows:?}"
+                );
+                for (index, row) in rows.iter().enumerate() {
+                    let glyphs = row.chars().count();
+                    let want = if index + 1 == expected {
+                        count - per_row * (expected - 1)
+                    } else {
+                        per_row
+                    };
+                    assert_eq!(
+                        glyphs,
+                        want,
+                        "row {index} of {count} glyphs at {width} columns: \
+                         {row:?} ({} columns)",
+                        display_width(row)
+                    );
+                }
+            }
+        }
     }
 }
