@@ -44,6 +44,28 @@ All durable truth stays behind `eve_frontend::Session`; the crate
 holds no journal, lock, quota, provider, or dispatch state, and no
 business logic may bypass core contracts to reach the screen faster.
 
+## Reopening a root
+
+`eve tui [dir]` opens the session root the same way every other
+surface does, and a root that already holds history comes back with it:
+`ChatSession::open` replays `<root>/segments` through the *same*
+projection `/resume` uses, so a killed-and-restarted TUI shows the
+conversation it was showing. The restored transcript is the live one
+line for line — same roles, same text, same counts, each answer still
+below its question — and the surface says where it came from
+(`restored N user line(s), … from journal`) so a restored transcript is
+never mistaken for a fresh one. What the reopen adds is only what it
+announces about *this* process (project docs, provider, loadout,
+posture), below the restored history, which is the shape `/resume` also
+leaves: history first, the note about the rebuild last.
+
+Pinned by `a_reopened_session_shows_the_lines_the_live_one_did`: two
+real turns through the loop, the root reopened through the same `open`
+the TUI calls, the same counts and the same conversation back, the
+rebuild's notice present, the drawn frame at 80x24 showing both
+questions, and `/resume` on the same root restoring the identical
+conversation — a reopen is not a second dialect of resume.
+
 ## Layout (80x24 contract)
 
 Top to bottom, recomputed every frame from the live area:

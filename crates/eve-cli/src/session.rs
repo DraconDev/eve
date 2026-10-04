@@ -8054,6 +8054,168 @@ mod tests {
         );
     }
 
+    /// A reopened TUI shows what the live session showed.
+    ///
+    /// The contract for this surface is the sentence in its own doc
+    /// comment: "what is typed here and what `/resume` rebuilds later are
+    /// the same lines". A journal exists precisely so a killed session
+    /// comes back, and `open` already replays one — but replaying is not
+    /// the claim. The claim is that the *reopened* transcript carries the
+    /// same lines in the same order with the same counts as the session
+    /// that journaled them, because a transcript that came back with its
+    /// history in a different place, or missing the answer to the
+    /// question, is a different conversation.
+    #[test]
+    fn a_reopened_session_shows_the_lines_the_live_one_did() {
+        let dir = scratch();
+        let (base_url, bodies, server) = capture_server(2);
+        let shown: Vec<(Role, String)> = {
+            let mut live = session(&dir, Some(mock_live_on("mock-chat", &base_url)));
+            // Two turns, so the reopened transcript has to restore a
+            // conversation and not echo one line back.
+            type_line(&mut live, "what did we decide yesterday");
+            type_line(&mut live, "and who signed it off");
+            live.view
+                .lines()
+                .iter()
+                .map(|line| (line.role, line.text.clone()))
+                .collect()
+        };
+        server.join().expect("server drains");
+        assert_eq!(
+            bodies.lock().expect("reads").len(),
+            2,
+            "two turns were asked"
+        );
+
+        let count =
+            |lines: &[(Role, String)], role: Role| lines.iter().filter(|(r, _)| *r == role).count();
+        assert_eq!(count(&shown, Role::User), 2, "two questions: {shown:?}");
+        assert_eq!(count(&shown, Role::Assistant), 2, "two answers: {shown:?}");
+
+        // The reopened root, through the same `open` the TUI calls.
+        let (rebuilt, mut view_again) = {
+            let reopened = session(&dir, None);
+            let lines: Vec<(Role, String)> = reopened
+                .view
+                .lines()
+                .iter()
+                .map(|line| (line.role, line.text.clone()))
+                .collect();
+            // And the reopen announces the restore, so an operator can
+            // tell a restored transcript from a fresh one.
+            assert!(
+                reopened
+                    .view
+                    .lines()
+                    .iter()
+                    .any(|line| line.role == Role::System && line.text.contains("from journal")),
+                "the reopen announces where the history came from: {lines:?}"
+            );
+            (lines, reopened.view)
+        };
+
+        assert_eq!(
+            count(&rebuilt, Role::User),
+            count(&shown, Role::User),
+            "every user line the live session showed: {rebuilt:?}"
+        );
+        assert_eq!(
+            count(&rebuilt, Role::Assistant),
+            count(&shown, Role::Assistant),
+            "every assistant line the live session showed: {rebuilt:?}"
+        );
+        // Every conversation line is back, with the text it was shown
+        // with — not a summary of it, and not a re-ordering.
+        let conversation: Vec<(&Role, &str)> = shown
+            .iter()
+            .filter(|(role, _)| *role != Role::System)
+            .map(|(role, text)| (role, text.as_str()))
+            .collect();
+        let rebuilt_conversation: Vec<(&Role, &str)> = rebuilt
+            .iter()
+            .filter(|(role, _)| *role != Role::System)
+            .map(|(role, text)| (role, text.as_str()))
+            .collect();
+        assert_eq!(
+            rebuilt_conversation, conversation,
+            "the reopened conversation is the live one, line for line in order"
+        );
+
+        // Order within the rebuilt conversation: each answer follows its
+        // question, in the order they happened.
+        let order: Vec<&str> = rebuilt.iter().map(|(_, text)| text.as_str()).collect();
+        let at = |needle: &str| {
+            order
+                .iter()
+                .position(|text| text.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is in the transcript: {order:?}"))
+        };
+        assert!(
+            at("what did we decide yesterday") < at("and who signed it off"),
+            "the questions keep their order: {order:?}"
+        );
+        assert!(
+            at("what did we decide yesterday") < at("ok"),
+            "and each answer follows its question: {order:?}"
+        );
+
+        // And the surface the TUI actually draws shows them: the
+        // rebuild is not a view-model fact the pixels disagree with.
+        {
+            use ratatui::backend::TestBackend;
+            use ratatui::Terminal;
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+            eve_tui::layout::fit_scroll(&mut view_again, area);
+            terminal
+                .draw(|frame| eve_tui::render::draw_in(frame, &view_again, frame.area()))
+                .expect("frame draws");
+            let drawn: String = (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<String>>()
+                .join("\n");
+            for needle in ["what did we decide yesterday", "and who signed it off"] {
+                assert!(
+                    drawn.contains(needle),
+                    "the reopened transcript is drawn, not only modelled: {needle:?} in\n{drawn}"
+                );
+            }
+        }
+
+        // `/resume` reads the same journal through the same projection,
+        // and the two agree line for line: a reopen is not a second
+        // dialect of resume, and an operator who runs `/resume` on the
+        // same root sees no difference in what was restored.
+        let resumed: Vec<(Role, String)> = {
+            let mut again = session(&dir, None);
+            type_line(&mut again, "/resume");
+            again
+                .view
+                .lines()
+                .iter()
+                .map(|line| (line.role, line.text.clone()))
+                .collect()
+        };
+        let conversation_of = |lines: &[(Role, String)]| -> Vec<(Role, String)> {
+            lines
+                .iter()
+                .filter(|(role, _)| *role != Role::System)
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            conversation_of(&resumed),
+            conversation_of(&rebuilt),
+            "/resume and the reopen restore the same conversation"
+        );
+    }
+
     #[test]
     fn project_docs_load_into_context() {
         let dir = scratch();
