@@ -9,7 +9,7 @@
 
 use crate::layout::{
     display_width, entry_text_width, regions, tag_for, transcript_rows, wrap_row_text,
-    wrap_row_text_with_caret, wrapped_rows, Regions,
+    wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
@@ -216,7 +216,19 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     let style = style_for(entry.role);
     let width = usize::from(width);
     let tag = tag_for(entry.role);
-    let mut rows = wrap_rows(&entry.text, entry_text_width(entry, width), width);
+    let first_width = entry_text_width(entry, width);
+    // The markdown subset is for **assistant** lines and only assistant
+    // lines. A user quoting a shell transcript or a system line carrying
+    // a path is showing characters, not a document: interpreting those
+    // would eat markers out of quoted evidence, which is the one thing a
+    // reader of an error message cannot afford.
+    let mut rows: Vec<Vec<Span<'static>>> = match entry.role {
+        Role::Assistant => {
+            let parsed = crate::markdown::interpret(&entry.text);
+            styled_rows(&parsed.text, first_width, width, &parsed.runs)
+        }
+        _ => wrap_rows(&entry.text, first_width, width),
+    };
     if let Some(tag) = tag {
         if let Some(first) = rows.first_mut() {
             let mut spans = vec![Span::styled(
@@ -230,6 +242,112 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     rows.into_iter()
         .map(|spans| Line::from(spans).style(style))
         .collect()
+}
+
+/// The rows `text` occupies, with the style runs mapped onto them.
+///
+/// The wrap pass reports each row as a **char** range and the runs are
+/// char ranges too, so one forward cursor converts both to byte offsets.
+/// Deriving a row's position separately would be a second walk per row —
+/// and one that could disagree with the wrap it is decorating, which is
+/// how a style run ends up covering a row boundary the wrap never made.
+fn styled_rows(
+    text: &str,
+    first_width: usize,
+    width: usize,
+    runs: &[crate::markdown::Run],
+) -> Vec<Vec<Span<'static>>> {
+    let ranges = wrap_row_text_ranges(text, first_width, width);
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut cursor_chars = 0usize;
+    let mut cursor_bytes = 0usize;
+    let mut run_at = 0usize;
+    for (start, end) in ranges {
+        let from = byte_offset_after(text, cursor_bytes, start - cursor_chars);
+        let to = byte_offset_after(text, from, end - start);
+        out.push(spans_for_row(text, start, end, from, to, runs, &mut run_at));
+        cursor_chars = end;
+        cursor_bytes = to;
+    }
+    out
+}
+
+/// Byte offset `chars` characters past `from`.
+///
+/// Rows arrive in order and cover the text without going backwards, so
+/// the whole translation is one pass over the line rather than one per
+/// row.
+fn byte_offset_after(text: &str, from: usize, chars: usize) -> usize {
+    match text[from..].char_indices().nth(chars) {
+        Some((offset, _)) => from + offset,
+        None => text.len(),
+    }
+}
+
+/// One row's spans, cut at the runs that fall inside it.
+///
+/// `run_at` only skips runs that ended *before* this row. A run that
+/// spans a row boundary is picked up again on the next row, which is why
+/// the walk stops at the first run starting past this row instead of
+/// consuming the list.
+fn spans_for_row(
+    text: &str,
+    start: usize,
+    end: usize,
+    from: usize,
+    to: usize,
+    runs: &[crate::markdown::Run],
+    run_at: &mut usize,
+) -> Vec<Span<'static>> {
+    while *run_at < runs.len() && runs[*run_at].end <= start {
+        *run_at += 1;
+    }
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor = start;
+    let mut cut = from;
+    let mut index = *run_at;
+    while index < runs.len() && runs[index].start < end {
+        let run = runs[index];
+        let rs = run.start.max(start);
+        if rs > cursor {
+            let stop = byte_offset_after(text, cut, rs - cursor);
+            spans.push(Span::raw(text[cut..stop].to_string()));
+            cut = stop;
+            cursor = rs;
+        }
+        let re = run.end.min(end);
+        let stop = byte_offset_after(text, cut, re - cursor);
+        if stop > cut {
+            spans.push(Span::styled(
+                text[cut..stop].to_string(),
+                style_for_mark(run.mark),
+            ));
+            cut = stop;
+        }
+        cursor = re;
+        index += 1;
+    }
+    if cursor < end && cut < to {
+        spans.push(Span::raw(text[cut..to].to_string()));
+    }
+    spans
+}
+
+/// How each mark in the subset is drawn.
+///
+/// `Heading` is bold because the contract's table says "bold heading
+/// line"; `Code` gets its own colour because the table says "distinct
+/// color", and a code run that differed from its surroundings by
+/// emphasis alone would not be scannable in a terminal.
+fn style_for_mark(mark: crate::markdown::Mark) -> Style {
+    use crate::markdown::Mark;
+    match mark {
+        Mark::Plain => Style::default(),
+        Mark::Heading | Mark::Bold => Style::default().add_modifier(Modifier::BOLD),
+        Mark::Italic => Style::default().add_modifier(Modifier::ITALIC),
+        Mark::Code => Style::default().fg(Color::Cyan),
+        Mark::Quote => Style::default().add_modifier(Modifier::DIM),
+    }
 }
 
 fn style_for(role: Role) -> Style {
@@ -2153,6 +2271,235 @@ mod tests {
         assert!(
             !text.contains("/undo"),
             "and no stale command rows either:\n{text}"
+        );
+    }
+
+    /// Whether any cell in a row carries a colour, for the code run —
+    /// the table says "distinct color", and a run differing only by
+    /// emphasis would not be scannable in a terminal.
+    fn row_has_color(buffer: &Buffer, y: u16) -> bool {
+        (0..buffer.area.width).any(|x| buffer[(x, y)].style().fg.is_some())
+    }
+
+    /// The column a needle starts at in a row, so a style can be asserted
+    /// on the characters themselves.
+    ///
+    /// Runs that share a row cannot be told apart by asking whether the
+    /// *row* carries a modifier: "bold", "italic" and "code" all land on
+    /// one row here, so a row-level question is true of all three at once
+    /// and would pass for a style that had spread over the whole line.
+    fn row_column_of(buffer: &Buffer, y: u16, needle: &str) -> u16 {
+        let line: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        line.find(needle)
+            .map(|column| u16::try_from(column).expect("a terminal row fits u16"))
+            .unwrap_or_else(|| panic!("{needle:?} is not on row {y}: {line:?}"))
+    }
+
+    /// The markdown subset, drawn on an assistant line: every row of the
+    /// contract's table reaches the cells.
+    ///
+    /// The parser has its own fixtures for what it produces; this one is
+    /// about the half between that and a terminal — that the runs survive
+    /// the wrap (a run that straddles a row boundary has to be cut and
+    /// restarted, not dropped), that markers are gone from the text, and
+    /// that each mark reaches the screen as its own style.
+    #[test]
+    fn the_subset_is_drawn_on_an_assistant_line() {
+        let mut view = SessionView::new();
+        view.begin_assistant();
+        view.append_chunk("# Title\nplain **bold** and *italic* and `code`\n- bullet\n> quoted\n```\nfenced **literal**\n```");
+
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+
+        // Headings: markers stripped, the line bold.
+        assert!(
+            text.contains("Title"),
+            "the heading marker is stripped: {text}"
+        );
+        assert!(
+            !text.contains("# Title"),
+            "no `#` survives on screen: {text}"
+        );
+        let heading = row_with(&buffer, "Title");
+        assert!(
+            row_has(&buffer, heading, Modifier::BOLD),
+            "a heading is a bold line:\n{text}"
+        );
+
+        // Inline runs. Asserted per row, not as a blanket "no `**` on
+        // screen": the fenced row below *must* keep its markers, so a
+        // whole-screen scan would assert the opposite of the contract.
+        let inline = row_with(&buffer, "plain");
+        assert_eq!(
+            row_text(&buffer, inline),
+            "plain bold and italic and code",
+            "the inline row shows the words with their markers stripped"
+        );
+        let bold = row_with(&buffer, "bold");
+        let italic_col = row_column_of(&buffer, bold, "italic");
+        let bold_col = row_column_of(&buffer, bold, "bold");
+        let code_col = row_column_of(&buffer, bold, "code");
+        assert!(row_has(&buffer, bold, Modifier::BOLD), "**bold** is bold");
+        // Cell-level, not row-level: all three runs share one row, so
+        // asking whether "the row" is italic would be true for the bold
+        // word too and the assertion could not tell a correct run from a
+        // style that had spread across the whole line.
+        assert!(
+            buffer[(bold_col, bold)]
+                .style()
+                .add_modifier
+                .contains(Modifier::BOLD)
+                && !buffer[(bold_col, bold)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::ITALIC),
+            "the bold cells are bold and not italic"
+        );
+        assert!(
+            buffer[(italic_col, bold)]
+                .style()
+                .add_modifier
+                .contains(Modifier::ITALIC)
+                && !buffer[(italic_col, bold)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::BOLD),
+            "the italic cells are italic and not bold: the two runs did not merge"
+        );
+        assert_eq!(
+            buffer[(code_col, bold)].style().fg,
+            Some(Color::Cyan),
+            "the code cells carry their own colour, per the table's \"distinct \
+             color\", and the words beside them carry none"
+        );
+        assert_ne!(
+            buffer[(bold_col, bold)].style().fg,
+            Some(Color::Cyan),
+            "so the colour did not spread onto the bold word"
+        );
+
+        // Bullet: the marker is KEPT.
+        assert!(
+            text.contains("- bullet"),
+            "a bullet keeps its marker: {text}"
+        );
+
+        // Quote: a dimmed prefix run.
+        let quote = row_with(&buffer, "quoted");
+        assert!(
+            row_has(&buffer, quote, Modifier::DIM),
+            "a quote row is dimmed at the prefix:\n{text}"
+        );
+
+        // A paired fence hides its markers and makes its rows literal.
+        assert!(
+            !text.contains("```"),
+            "a paired fence shows no markers:\n{text}"
+        );
+        assert!(
+            text.contains("fenced **literal**"),
+            "fenced rows keep their markers as characters:\n{text}"
+        );
+    }
+
+    /// User and system lines are never interpreted — the same markdown in
+    /// a user's message stays exactly the characters they typed.
+    ///
+    /// This is the half that would be invisible if only the parser were
+    /// tested: `interpret` is correct for assistant text, and the gate
+    /// is *who calls it*. A user pasting a shell transcript with
+    /// `--**bold**` in it, or a system line carrying a path, would watch
+    /// markers vanish from quoted evidence if the role check went.
+    #[test]
+    fn user_and_system_lines_are_never_interpreted() {
+        let source = "# not a heading and **not bold** and `not code`";
+        let mut view = SessionView::new();
+        view.push_user(source);
+        view.push_system(source);
+
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+
+        for needle in ["# not a heading", "**not bold**", "`not code`"] {
+            assert!(
+                text.contains(needle),
+                "a user line keeps {needle:?} verbatim:\n{text}"
+            );
+        }
+        let user_row = row_with(&buffer, "# not a heading");
+        assert!(
+            !row_has(&buffer, user_row, Modifier::ITALIC)
+                && buffer[(2, user_row)].style().fg != Some(Color::Cyan),
+            "and carries no markdown style:\n{text}"
+        );
+        assert!(
+            row_has(&buffer, user_row, Modifier::BOLD),
+            "the bold on it is the user *role's*, not the subset's: Role::User is \
+             drawn bold whatever it says, which is why the negative above is \
+             about italic and the code colour specifically"
+        );
+    }
+
+    /// An unclosed marker on an assistant line still draws the whole
+    /// line: the marker shows and the text after it survives.
+    ///
+    /// "Never swallows the line" is the property. An implementation that
+    /// dropped the rest of the row when it hit an unmatched marker would
+    /// look fine on every closed case and silently lose the tail of any
+    /// answer containing a stray `*`.
+    #[test]
+    fn an_unclosed_marker_draws_the_whole_line() {
+        let mut view = SessionView::new();
+        view.begin_assistant();
+        view.append_chunk("the tail of this sentence matters");
+
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("the tail of this sentence matters"),
+            "the line is drawn in full:\n{text}"
+        );
+
+        let mut star = SessionView::new();
+        star.begin_assistant();
+        star.append_chunk("a *dangling marker and the rest");
+        let buffer = draw_view(&star, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("a *dangling marker and the rest"),
+            "an unclosed `*` shows and swallows nothing:\n{text}"
+        );
+        assert!(
+            !text.contains("dangling marker and the rest\"") && !text.contains("a dangling"),
+            "and the marker was not quietly applied as italic:\n{text}"
+        );
+
+        let mut fence = SessionView::new();
+        fence.begin_assistant();
+        fence.append_chunk("```\nstill **bold** below");
+        let buffer = draw_view(&fence, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("```"),
+            "an unpaired fence shows all three of its backticks:\n{text}"
+        );
+        // The lines after an unpaired fence are ordinary lines — an
+        // unpaired fence opened no region, so there is nothing for them
+        // to be literal with respect to. Stated here as well as in the
+        // parser fixture, because it is the half a reader is most likely
+        // to hold the opposite expectation about.
+        let below = row_with(&buffer, "still bold below");
+        assert_eq!(
+            row_text(&buffer, below),
+            "still bold below",
+            "the line after the fence is scanned as ordinary text"
+        );
+        assert!(
+            row_has(&buffer, below, Modifier::BOLD),
+            "so its `**…**` is a bold run:\n{text}"
         );
     }
 }

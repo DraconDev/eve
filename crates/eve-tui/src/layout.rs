@@ -132,6 +132,37 @@ pub fn wrap_row_text_with_caret(
     width: usize,
     caret: Option<usize>,
 ) -> (Vec<String>, Option<(usize, usize)>) {
+    let (rows, caret_at) = place_rows(text, first_width, width, caret);
+    let rows = rows.iter().map(|placed| placed.text.to_string()).collect();
+    (rows, caret_at)
+}
+
+/// The rows `text` occupies, each as the char range it covers in `text`.
+///
+/// The ranges come out of the same pass that places the rows, so they
+/// cannot disagree with the slices: asking a second question of the text
+/// afterwards is how a style run ends up covering a row boundary the
+/// wrap never made. One walk, two answers.
+pub fn wrap_row_text_ranges(text: &str, first_width: usize, width: usize) -> Vec<(usize, usize)> {
+    place_rows(text, first_width, width, None)
+        .0
+        .iter()
+        .map(|placed| (placed.start, placed.end))
+        .collect()
+}
+
+/// The one wrap pass: rows placed, plus where a caret at `caret` lands
+/// in them as `(row index, column in display columns)`.
+///
+/// `Placed` already carries each row's char range in the whole text, so
+/// callers that need the ranges and callers that need the text are
+/// reading the same placement rather than re-deriving it.
+fn place_rows(
+    text: &str,
+    first_width: usize,
+    width: usize,
+    caret: Option<usize>,
+) -> (Vec<Placed<'_>>, Option<(usize, usize)>) {
     let mut wrap = Wrap {
         source: "",
         row_width: first_width.max(1),
@@ -198,13 +229,8 @@ pub fn wrap_row_text_with_caret(
             end: 0,
         });
     }
-    let rows: Vec<String> = wrap
-        .rows
-        .iter()
-        .map(|placed| placed.text.to_string())
-        .collect();
     let caret_at = wrap.caret.map(|caret| wrap.caret_place(caret));
-    (rows, caret_at)
+    (wrap.rows, caret_at)
 }
 
 /// One row that has been laid out: its exact text, and the char indices

@@ -36,8 +36,14 @@
 > the pixels `draw_in` produces
 > (`the_terminal_palette_opens_on_an_empty_composer_and_draws`).
 >
+> **Shipped:** the markdown subset for assistant lines, exactly as
+> `tui-read-v0.md` specifies — headings, bold/italic/code runs, fences,
+> bullets and quotes, `_` always literal, an unclosed marker literal and
+> never swallowing the line, and user/system lines never interpreted.
+> Details and fixtures live in `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> the markdown subset, the windowed transcript and its
+> the windowed transcript and its
 > wrap-count cache, copy-friendly export, the diff and help overlays,
 > golden snapshots, and mouse capture and wheel scrolling. The driver
 routes every keystroke through one

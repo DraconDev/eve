@@ -10,5 +10,6 @@
 //! Contract: `docs/design/tui-chat-v0.md`, `docs/design/tui-read-v0.md`.
 
 pub mod layout;
+pub mod markdown;
 pub mod render;
 pub mod term;

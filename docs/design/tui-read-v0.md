@@ -219,10 +219,33 @@ process survives the degenerate sizes and still exits 0 on `Ctrl-D`. The
 buffer suite proves the layout without a terminal; that script proves the
 terminal agrees.
 
+**Shipped:** the markdown subset above. `eve-tui`'s `markdown` module is the
+whole vocabulary in the table and nothing beyond it, and `entry_rows` calls it
+for assistant lines only — a user quoting a shell transcript and a system line
+carrying a path keep their markers, because those are characters, not a
+document. Fence pairing and interpretation are two `O(chars)` walks rather than
+one: a fence must be known to pair within the `ChatLine` before the first of the
+pair can be hidden, and that is lookahead no single forward pass can do
+(measured flat at ~39 ns/char from 680 to 68,000 chars). Run offsets are char
+offsets because the wrap pass reports char ranges, and
+`wrap_row_text_ranges` returns those from the *same* placement pass that
+builds the rows rather than re-deriving them.
+
+Pinned at both ends. Every table row goes through the production parser
+(`every_row_of_the_contract_table`), the fence rules through
+(`fences_hide_their_markers_and_their_rows_are_literal`,
+`an_unclosed_fence_is_literal`), the unclosed markers through
+(`every_unclosed_marker_is_literal`, `an_unclosed_marker_draws_the_whole_line`),
+`_` through (`underscore_is_always_literal`), and the role gate through
+(`the_subset_is_drawn_on_an_assistant_line`,
+`user_and_system_lines_are_never_interpreted`). The run-into-cell step is
+asserted per column rather than per row, because the three inline runs share a
+row and a row-level question would pass for a style that had spread across the
+whole line.
+
 **Not yet gated, so not claimed:** the
-windowed transcript and its wrap-count cache, `copy_text` export, the
-markdown subset, mouse capture and wheel mapping, the palette in this
-surface, and golden snapshots. `copy_text`
+windowed transcript and its wrap-count cache, `copy_text` export, mouse capture
+and wheel mapping, and golden snapshots. `copy_text`
 and `CommandPalette` already exist in the shared view model; what is
 missing is the TUI-side assertion that the pixels agree with them.
 
