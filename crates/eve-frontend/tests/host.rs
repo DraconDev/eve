@@ -191,9 +191,43 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
 
 #[test]
 fn wire_tags_are_pinned() {
-    assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
-    assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
-    assert_eq!(FrontendKind::Tui.wire_tag(), "tui");
+    // Exhaustive by construction, on purpose. Three loose
+    // `assert_eq!(kind.wire_tag(), "...")` lines pin only the kinds
+    // somebody remembered to write down: add a fourth variant and this
+    // test still compiles and still passes while the new tag ships
+    // unpinned. A `match` is the one construct the compiler refuses to
+    // let go stale, so a missing arm is a build failure instead of a
+    // silent hole in the contract.
+    fn pinned(kind: FrontendKind) -> &'static str {
+        match kind {
+            FrontendKind::Rpc => "rpc",
+            FrontendKind::Headless => "headless",
+            FrontendKind::Tui => "tui",
+        }
+    }
+
+    let kinds = [FrontendKind::Rpc, FrontendKind::Headless, FrontendKind::Tui];
+    for kind in kinds {
+        assert_eq!(
+            kind.wire_tag(),
+            pinned(kind),
+            "{} is pinned to a different tag than the contract documents",
+            pinned(kind)
+        );
+    }
+
+    // The tags are distinct, so no two kinds can collapse onto one name
+    // on the wire and make the list above ambiguous.
+    let mut tags: Vec<&str> = kinds.iter().map(|k| k.wire_tag()).collect();
+    let total = tags.len();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(
+        tags.len(),
+        total,
+        "every kind has its own wire tag: {tags:?}"
+    );
+
     assert_eq!(Capability::History.wire_tag(), "history");
     assert_eq!(Capability::LiveEvents.wire_tag(), "live-events");
     assert_eq!(Capability::SessionInfo.wire_tag(), "session-info");

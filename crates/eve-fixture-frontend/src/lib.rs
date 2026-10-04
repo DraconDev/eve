@@ -92,10 +92,12 @@ impl Approver for ScriptedApprover {
     }
 }
 
-/// The fixture frontend: an Rpc-kind session driver with its own
+/// The fixture frontend: a session driver with its own
 /// reducer, its own UI registry view, a scripted approval gate, and
 /// cancellation observation — every surface through public
-/// contracts only.
+/// contracts only. The kind is a handshake parameter, not a fixed
+/// property: the conformance suite drives Rpc and Tui peers through the
+/// same contract and compares the facts they read.
 pub struct FixtureFrontend {
     session: Session,
     negotiated: Negotiated,
@@ -114,9 +116,24 @@ impl FixtureFrontend {
         name: &str,
         members: BTreeSet<PluginId>,
     ) -> Result<Self, HostError> {
+        Self::open_as(FrontendKind::Rpc, dir, session, name, members)
+    }
+
+    /// The same handshake, as an explicitly chosen kind. `open` is this
+    /// with `Rpc`; a terminal peer is the same driver asked for
+    /// `FrontendKind::Tui`, which is what makes the conformance
+    /// comparison between them meaningful — one implementation, two
+    /// declared kinds, identical contract facts.
+    pub fn open_as(
+        kind: FrontendKind,
+        dir: &Path,
+        session: SessionId,
+        name: &str,
+        members: BTreeSet<PluginId>,
+    ) -> Result<Self, HostError> {
         let hello = FrontendHello {
             name: name.to_string(),
-            kind: FrontendKind::Rpc,
+            kind,
             contract_version: CONTRACT_VERSION,
             want: vec![
                 Capability::History,
@@ -134,7 +151,8 @@ impl FixtureFrontend {
         })
     }
 
-    /// The handshake echo: exact version, Rpc kind, full grant.
+    /// The handshake echo: exact version, the kind asked for, full
+    /// grant.
     pub fn negotiated(&self) -> &Negotiated {
         &self.negotiated
     }
@@ -174,10 +192,14 @@ impl FixtureFrontend {
         self.ui.register(plugin, name, kind, spec)
     }
 
-    /// Host-owned Rpc projection of the contribution set: rows the
-    /// RPC peer renders as dialogs, never widget handles.
+    /// The host-owned projection for the kind this frontend actually
+    /// negotiated. Rendering a hardcoded `Rpc` here would make the
+    /// projection a claim about the driver rather than about the
+    /// session: a terminal peer would be handed rows through a path
+    /// that says "rpc" and the kind it declared would quietly stop
+    /// mattering.
     pub fn contrib_view(&self) -> ModeView {
-        self.ui.render(FrontendKind::Rpc)
+        self.ui.render(self.negotiated.kind)
     }
 
     /// Installs the approval gate this frontend answers through.

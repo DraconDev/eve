@@ -180,8 +180,17 @@ struct FixtureDriver {
 
 impl FixtureDriver {
     fn open(set_dir: &Path) -> Self {
+        Self::open_as(FrontendKind::Rpc, set_dir)
+    }
+
+    /// A fixture peer that declares `kind`. The driver is otherwise
+    /// identical — same reducer, same registry, same contract calls —
+    /// so a difference in the facts it reads is a difference in the
+    /// contract, not in the implementation.
+    fn open_as(kind: FrontendKind, set_dir: &Path) -> Self {
         Self {
-            frontend: FixtureFrontend::open(
+            frontend: FixtureFrontend::open_as(
+                kind,
                 set_dir,
                 session(),
                 "conform-fixture",
@@ -246,10 +255,18 @@ fn session_control_conformance() {
 
     let mut headless = HeadlessDriver::open(&set_dir);
     let mut fixture = FixtureDriver::open(&set_dir);
+    // The terminal surface is driven through the same checks. The kind
+    // is the only thing that differs, so the transcripts must not.
+    let mut tui = FixtureDriver::open_as(FrontendKind::Tui, &set_dir);
     let headless_rows = check_control(&mut headless, FrontendKind::Headless);
     let fixture_rows = check_control(&mut fixture, FrontendKind::Rpc);
+    let tui_rows = check_control(&mut tui, FrontendKind::Tui);
     // Different kinds, different implementations — identical facts.
     assert_eq!(headless_rows, fixture_rows);
+    assert_eq!(
+        tui_rows, fixture_rows,
+        "a terminal peer reads exactly what an Rpc peer reads"
+    );
 
     // One live batch lands identically on both.
     let live = envelope(7, "m7");
@@ -512,8 +529,9 @@ fn ui_contribution_projection_conformance() {
     let owner = eve_core::ids::PluginId::new("ui-owner").unwrap();
     let mut members = std::collections::BTreeSet::new();
     members.insert(owner.clone());
-    let mut frontend = FixtureFrontend::open(&set_dir, session(), "conform-contrib", members)
-        .expect("the fixture frontend opens");
+    let mut frontend =
+        FixtureFrontend::open(&set_dir, session(), "conform-contrib", members.clone())
+            .expect("the fixture frontend opens");
     frontend
         .contrib_register(
             owner.clone(),
@@ -536,6 +554,46 @@ fn ui_contribution_projection_conformance() {
         }
         other => panic!("an Rpc frontend must see rows, got {other:?}"),
     }
+
+    // The projection follows the negotiated kind, not a hardcoded one.
+    // A terminal peer runs the same registry and must reach the same
+    // view through its own declared kind: if `contrib_view` still said
+    // `Rpc` internally, a Tui frontend would be handed rows by a path
+    // that claims to be a different surface, and the kind it
+    // negotiated would quietly stop affecting anything.
+    let mut tui_frontend = FixtureFrontend::open_as(
+        FrontendKind::Tui,
+        &set_dir,
+        session(),
+        "conform-tui",
+        members.clone(),
+    )
+    .expect("a terminal peer opens the same way");
+    assert_eq!(
+        tui_frontend.negotiated().kind,
+        FrontendKind::Tui,
+        "the terminal peer really did negotiate as a terminal"
+    );
+    // Each frontend owns its own registry, so the terminal peer gets the
+    // same contribution registered rather than inheriting the Rpc
+    // peer's -- otherwise this would compare an empty registry against
+    // a populated one and prove nothing.
+    tui_frontend
+        .contrib_register(
+            owner.clone(),
+            "panel.inspect",
+            UiKind::Panel,
+            UiSpec {
+                title: "Inspect".to_string(),
+                body: b"inspect the tree".to_vec(),
+            },
+        )
+        .expect("the terminal peer registers the same contribution");
+    assert_eq!(
+        tui_frontend.contrib_view(),
+        frontend.contrib_view(),
+        "the same contributions project identically for a terminal peer"
+    );
 
     // A non-member plugin cannot smuggle a contribution in: the
     // registry is bound to the member set, so this is refused rather
@@ -589,6 +647,21 @@ fn ui_contribution_projection_conformance() {
             ModeView::Rows(_)
         ),
         "while the same registry projects rows for an Rpc peer"
+    );
+    // And the terminal surface projects them too: only the kind with
+    // nothing to draw into gets absence. Asserted from a frontend's own
+    // side here, and from the registry's side in `mode_behavior`.
+    assert!(
+        matches!(
+            headless_registry.render(FrontendKind::Tui),
+            ModeView::Rows(_)
+        ),
+        "a terminal peer projects rows as well; absence is headless-only"
+    );
+    assert_eq!(
+        headless_registry.render(FrontendKind::Tui),
+        headless_registry.render(FrontendKind::Rpc),
+        "the terminal projection is the Rpc projection, not a near-miss"
     );
     assert_eq!(
         frontend.contrib_view().version(),

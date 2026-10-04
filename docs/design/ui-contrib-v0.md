@@ -120,7 +120,13 @@ notice per entry, in disposal order, so tests observe the order.
   payloads (`PromptWidget` rows carry the `prompt-widget` tag).
   `FrontendKind::Tui` renders the same rows as `FrontendKind::Rpc`,
   byte for byte: the terminal surface draws panels, status items and
-  prompt widgets for real, so absence would be a lie.
+  prompt widgets for real, so absence would be a lie. Pinned from both
+  sides — `mode_behavior` on the registry, and
+  `ui_contribution_projection_conformance` on a real terminal peer
+  that handshakes as `Tui`, registers the same contribution, and must
+  reach the same view. The fixture frontend projects for the kind it
+  negotiated rather than a hardcoded one (`FixtureFrontend::contrib_view`),
+  so a terminal peer's declared kind reaches the projection at all.
 - `ModeView::Null` for headless: explicit absence, never silent.
   Headless callers see `Null`, not an empty row list that could be
   mistaken for "no contributions" (`mode_behavior`; the same rule is
