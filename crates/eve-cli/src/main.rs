@@ -2100,7 +2100,7 @@ pub(crate) fn tui_step(
     // Esc leaves the surface, but only when nothing modal is up: with an
     // approval pending or the palette open, Esc is how the operator
     // cancels *that*, and swallowing it into a quit would throw away the
-    // prompt instead of dismissing it. Ctrl-C always quits.
+    // prompt instead of dismissing it. Ctrl-C and Ctrl-D always quit.
     if input == InputKey::Esc && chat.view.permission().is_none() && !chat.view.palette_is_open() {
         return true;
     }
@@ -2111,15 +2111,18 @@ pub(crate) fn tui_step(
 ///
 /// `None` means "no key" — a function key, a release, or a modifier
 /// combination the surface does not name — and the driver drops it
-/// rather than inventing a meaning. Ctrl-C maps to `ControlC`, which the
-/// session answers with "quit", so Ctrl-C is the one chord that means
-/// the same thing everywhere.
+/// rather than inventing a meaning. Ctrl-C and Ctrl-D map to their own
+/// keys, which the session answers with "quit", so either chord leaves
+/// the surface from anywhere, modal or not: an operator reaching for the
+/// EOF they have typed into a shell for twenty years must not have to
+/// learn that this surface is the exception.
 pub(crate) fn tui_input_key(key: crossterm::event::KeyEvent) -> Option<eve_web::view::InputKey> {
     use crossterm::event::{KeyCode, KeyModifiers};
     use eve_web::view::InputKey;
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('c') => Some(InputKey::ControlC),
+            KeyCode::Char('d') => Some(InputKey::ControlD),
             _ => None,
         };
     }

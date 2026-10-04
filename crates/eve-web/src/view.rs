@@ -17,6 +17,7 @@ pub enum InputKey {
     Left,
     Right,
     ControlC,
+    ControlD,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,7 +180,9 @@ impl CommandPalette {
                 self.selected = 0;
                 PaletteAction::Updated
             }
-            InputKey::ControlC | InputKey::Left | InputKey::Right => PaletteAction::Ignored,
+            InputKey::ControlC | InputKey::ControlD | InputKey::Left | InputKey::Right => {
+                PaletteAction::Ignored
+            }
         }
     }
 
@@ -398,6 +401,7 @@ impl SessionView {
             | InputKey::Enter
             | InputKey::Esc
             | InputKey::ControlC => {}
+            InputKey::ControlD => {}
         }
         false
     }

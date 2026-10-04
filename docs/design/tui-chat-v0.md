@@ -17,15 +17,20 @@
 > rather than writing escape sequences into a pipe
 > (`tui_without_a_tty_refuses_and_writes_no_escape_sequences`).
 >
-> **Not yet, and therefore not claimed:** answering an approval at the
-> prompt, arrow keys and scrolling, the command palette, the markdown
-> subset, the windowed transcript, copy-friendly export, the diff and
-> help overlays, golden snapshots, and the projection-parity gate. The
-> driver today accepts characters, backspace, Enter, Esc and Ctrl-C —
-> the key mapping itself is not asserted yet. Every claim below that is
-> not named above is a target for test-assertion as it lands, not a
-> description of behaviour. The CLI/web projection tests in
-> `crates/eve-web` and `crates/eve-frontend` remain shipped coverage.
+> **Not yet, and therefore not claimed:** arrow keys and
+> scrolling, the command palette, the markdown subset, the windowed
+> transcript, copy-friendly export, the diff and help overlays, golden
+> snapshots, and the projection-parity gate. The driver routes every
+> keystroke through one translation (`tui_input_key`) into the
+> session's key path, which is what makes an Ask-gated tool call
+> answerable: `y` and `n` reach the pending prompt
+> (`the_tui_key_path_answers_a_pending_approval`), and the mapping
+> itself is asserted
+> (`the_tui_key_path_maps_the_exit_chords_and_drops_the_rest`).
+> Every claim below that is not named above is a target for
+> test-assertion as it lands, not a description of behaviour. The
+> CLI/web projection tests in `crates/eve-web` and `crates/eve-frontend`
+> remain shipped coverage.
 
 ## Role
 

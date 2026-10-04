@@ -3065,14 +3065,14 @@ impl ChatSession {
     /// keyboard/session seam for deterministic clients and tests.
     pub(crate) fn handle_input(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) -> bool {
         if self.pending_tool.is_some() {
-            if key == InputKey::ControlC {
+            if matches!(key, InputKey::ControlC | InputKey::ControlD) {
                 return true;
             }
             self.answer_pending(key, draw);
             draw(&self.view);
             return false;
         }
-        if key == InputKey::ControlC {
+        if matches!(key, InputKey::ControlC | InputKey::ControlD) {
             return true;
         }
         if self.view.palette_is_open() {
@@ -3106,7 +3106,7 @@ impl ChatSession {
                 }
             }
             InputKey::Esc | InputKey::Up | InputKey::Down => {}
-            InputKey::ControlC => return true,
+            InputKey::ControlC | InputKey::ControlD => return true,
         }
         false
     }
@@ -6374,12 +6374,18 @@ mod tests {
     /// and it means that in the terminal rather than being a chord the
     /// TUI forgot. Unmapped chords map to nothing instead of guessing.
     #[test]
-    fn the_tui_key_path_maps_control_c_and_drops_the_rest() {
+    fn the_tui_key_path_maps_the_exit_chords_and_drops_the_rest() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         assert_eq!(
             crate::tui_input_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(InputKey::ControlC),
-            "ctrl-c is the one chord that quits"
+            "ctrl-c is the chord that quits"
+        );
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            Some(InputKey::ControlD),
+            "and ctrl-d is the other one an operator has typed into a \
+             shell for twenty years"
         );
         assert_eq!(
             crate::tui_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
@@ -6452,7 +6458,46 @@ mod tests {
         server.join().expect("server drains");
     }
 
-    /// Unique, self-cleaning scratch space for one test.
+    /// Both exit chords leave the surface, whatever is on screen.
+    ///
+    /// Esc is the careful one — it means "cancel this" while a prompt is
+    /// up — so the chords carry the rest of the weight, including the
+    /// wedge they have to escape: an approval that must be answerable
+    /// must still be *leavable*. Ctrl-D is EOF in every shell an operator
+    /// has typed into, and dropping it is the kind of narrowing nobody
+    /// asks for.
+    #[test]
+    fn both_exit_chords_quit_even_with_an_approval_pending() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let chord = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+        let mut draw = |_: &ChatView| {};
+
+        for (index, code) in [KeyCode::Char('c'), KeyCode::Char('d')]
+            .into_iter()
+            .enumerate()
+        {
+            let turns = vec![sse_tool_turn(
+                "running the plan",
+                "call-1",
+                SHELL_TOOL,
+                "{\"command\":\"printf must-not-run\"}",
+            )];
+            let (base_url, _bodies, server) = script_server(turns);
+            let dir = scratch();
+            let mut pending = session(&dir, Some(mock_live_on("m1", &base_url)));
+            pending.apply_policy_rule(PolicyRule::Ask);
+            type_line(&mut pending, "run it");
+            assert!(
+                pending.view.permission().is_some(),
+                "the Ask default leaves an approval on screen"
+            );
+            assert!(
+                crate::tui_step(&mut pending, chord(code), &mut draw),
+                "chord {index} leaves the surface even with a prompt up"
+            );
+            server.join().expect("server drains");
+        }
+    }
     ///
     /// The guard removes the directory when the binding goes out of scope,
     /// so a finished test leaves nothing in `/tmp`; the once-per-process
