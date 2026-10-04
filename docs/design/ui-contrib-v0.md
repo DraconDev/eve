@@ -1,8 +1,9 @@
 # Declarative UI contributions v0 (`eve-frontend::contrib`)
 
-> **Current surface note:** the supported production frontend is the
-> local web workbench plus headless consumers. The TUI-specific rendering
-> language below is historical; RPC/web rows remain the transport-neutral
+> **Current surface note:** the supported production frontends are the
+> terminal surface (the default for a bare `eve`), the local web
+> workbench, and headless consumers. The TUI-specific rendering language
+> below is historical; RPC/web rows remain the transport-neutral
 > contract, and headless remains explicit absence.
 
 Panels, status items, and prompt widgets contributed by plugins under

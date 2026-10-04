@@ -50,8 +50,6 @@ All durable truth stays behind `eve_frontend::Session`; the crate
 holds no journal, lock, quota, provider, or dispatch state, and no
 business logic may bypass core contracts to reach the screen faster.
 
-## Reopening a root
-
 ## How the surface is reached
 
 `eve` with no subcommand opens this surface. It used to open the web
@@ -67,6 +65,8 @@ The fixture for this is at the process boundary, not in the registry: a
 pty for the success path (a piped fixture would exercise the refusal for
 every invocation, including the one it meant to test as success), and a
 pipe for the refusal.
+
+## Reopening a root
 
 `eve tui [dir]` opens the session root the same way every other
 surface does, and a root that already holds history comes back with it:

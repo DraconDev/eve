@@ -19,7 +19,9 @@
 //! `openpty` fixture would have to ask for an exception to a workspace
 //! rule to test one line of dispatch; `script` gives the child a real
 //! terminal without a single unsafe block. Where it is missing the
-//! terminal half says so loudly instead of passing quietly.
+//! terminal half *fails* rather than passing quietly: the alternate
+//! screen is one of the two things this gate exists to prove, and a
+//! green run that never allocated a terminal proves nothing about it.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,12 +31,33 @@ fn eve() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_eve"))
 }
 
-fn scratch() -> PathBuf {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("eve-default-surface-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    dir
+/// A scratch directory that removes itself when the test ends, whether
+/// it ended by assertion or by panic. House style elsewhere in this
+/// crate deletes these by hand; a hand-written delete is skipped by the
+/// one test that failed, and this file runs the binary against real
+/// session roots, so what it leaves behind accumulates (dozens of
+/// `eve-default-surface-*` trees were observed before this guard).
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("eve-default-surface-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn have_script() -> bool {
@@ -148,15 +171,14 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
 /// that refused to start.
 #[test]
 fn bare_eve_with_a_terminal_opens_the_terminal_surface() {
-    if !have_script() {
-        eprintln!(
-            "default-surface: `script(1)` is unavailable, so the terminal half of \
-             this gate did not run; the refusal half still did"
-        );
-        return;
-    }
-    let dir = scratch();
-    let (code, seen) = run_on_a_terminal(&[], &dir);
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the alternate screen \
+         this gate asserts was never allocated. Install util-linux `script` \
+         rather than reading this green as proof that bare `eve` draws."
+    );
+    let dir = Scratch::new();
+    let (code, seen) = run_on_a_terminal(&[], dir.path());
 
     assert!(
         seen.contains("\u{1b}[?1049h"),
@@ -184,9 +206,9 @@ fn bare_eve_with_a_terminal_opens_the_terminal_surface() {
 /// surfaces do not.
 #[test]
 fn a_piped_bare_eve_refuses_and_names_the_web_workbench() {
-    let dir = scratch();
+    let dir = Scratch::new();
     let output = Command::new(eve())
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .output()
         .expect("eve runs");
     assert_eq!(
@@ -212,7 +234,7 @@ fn a_piped_bare_eve_refuses_and_names_the_web_workbench() {
 /// `eve web` still serves: the default moved, the command did not.
 #[test]
 fn eve_web_still_serves_the_workbench() {
-    let dir = scratch();
+    let dir = Scratch::new();
     // `--port 0` is refused by the parser on purpose (a port of zero is
     // not a port), so the fixture finds a free one and hands it over.
     let port = {
@@ -226,12 +248,15 @@ fn eve_web_still_serves_the_workbench() {
     // order `eve web [session-root] [--port <port>]` documents, and it
     // has to exist: the workbench opens the loop's journal writer under
     // it rather than creating the tree itself.
-    let root = dir.join("sess");
+    let root = dir.path().join("sess");
     std::fs::create_dir_all(&root).expect("session root");
     let mut child = Command::new(eve())
         .args(["web", root.to_str().expect("path"), "--port", &port])
-        .current_dir(&dir)
-        .env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"))
+        .current_dir(dir.path())
+        .env(
+            "EVE_CREDENTIALS_FILE",
+            dir.path().join("no-credentials.env"),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -259,11 +284,11 @@ fn eve_web_still_serves_the_workbench() {
 /// the turn rather than opening a terminal.
 #[test]
 fn eve_tui_and_eve_exec_stay_reachable_by_name() {
-    let dir = scratch();
+    let dir = Scratch::new();
 
     let tui = Command::new(eve())
         .arg("tui")
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .output()
         .expect("eve runs");
     assert_eq!(
@@ -275,12 +300,15 @@ fn eve_tui_and_eve_exec_stay_reachable_by_name() {
     let exec = Command::new(eve())
         .args([
             "exec",
-            dir.join("sess").to_str().expect("path"),
+            dir.path().join("sess").to_str().expect("path"),
             "--",
             "/status",
         ])
-        .current_dir(&dir)
-        .env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"))
+        .current_dir(dir.path())
+        .env(
+            "EVE_CREDENTIALS_FILE",
+            dir.path().join("no-credentials.env"),
+        )
         .output()
         .expect("eve runs");
     assert!(

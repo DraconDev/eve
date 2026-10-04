@@ -9,10 +9,10 @@ Status: research and design complete; Designer checkpoint complete — verdict *
 
 ## Goal shape
 
-Eve is a Rust coding-agent harness: a CLI and local web application
-that orchestrates LLM-driven agent sessions with tools, plus
-headless/automation modes. The former default TUI is retired; current
-priority is the CLI/web contract, a tiny trusted core, and bounded
+Eve is a Rust coding-agent harness: a terminal surface (the default a
+bare `eve` opens), a local web workbench, and headless/automation modes
+that orchestrate LLM-driven agent sessions with tools. Current priority
+is the terminal/web/headless contract, a tiny trusted core, and bounded
 long-session resource behavior.
 
 ## Recommended architecture

@@ -3,8 +3,9 @@
 ## Status and scope
 
 This document is the contract for Eve's command-first local harness.
-Eve supports a plain CLI and a localhost web workbench. The TUI is
-retired as a product surface and removed from the supported runtime. The
+Eve supports a plain CLI, a localhost web workbench, and the terminal
+surface. All three are supported runtime surfaces; a bare `eve` opens
+the terminal one. The
 shared runtime is the existing typed command registry, `ChatSession`,
 durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
 catalog, supervisor, and executor. It does not introduce a second agent

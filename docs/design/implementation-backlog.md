@@ -1,8 +1,9 @@
 # Eve implementation backlog
 
 > **Current implementation note:** rows that mention the former TUI are
-> historical planning records. The TUI is retired; current frontend
-> acceptance is CLI/web/headless projection and durable replay.
+> historical planning records. The terminal surface is supported and is
+> what a bare `eve` opens; current frontend acceptance is
+> terminal/web/headless projection and durable replay.
 
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
