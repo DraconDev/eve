@@ -85,6 +85,31 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
   post-1.95 language or library features, no new dependencies without
   vendoring.
 
+## Terminal dependencies
+
+`docs/design/tui-chat-v0.md`'s compatibility section defers to this
+file for the terminal surface's versions and their MSRV pinning, so the
+record lives here rather than being restated per design doc.
+
+- Versions: `ratatui` is required as `0.29` and resolves to 0.29.0;
+  `crossterm` is required as `0.28.1` and resolves to 0.28.1. Both are
+  declared in `crates/eve-tui/Cargo.toml` and `crates/eve-cli/Cargo.toml`,
+  and the resolution that actually builds is `Cargo.lock` plus the
+  vendored tree — the manifest range is a floor, not the version in use.
+- Declared MSRVs, all below the workspace floor and all expected to be:
+  ratatui declares `rust-version = 1.74.0`, crossterm `1.63.0`, and the
+  transitive `instability` 0.3.1 declares `1.61`. `unicode-segmentation`
+  1.12.0 declares no `rust-version` at all.
+- The pinning rule: a dependency's declared MSRV is a claim about that
+  crate, not this workspace's floor, and it is never what enforces the
+  floor. The `verify.sh` msrv gate compiling on 1.95 is what enforces it,
+  so every crate above — including `unicode-segmentation`, whose bound is
+  whatever that gate proves rather than anything it states — must build
+  on 1.95. A vendored crate that starts needing post-1.95 language or
+  library features fails that gate instead of quietly raising the floor;
+  raising the floor is a deliberate change to `rust-version.workspace`
+  and to this paragraph, not a side effect of a dependency bump.
+
 ## Fixture conventions
 
 - Crate unit tests live in `src` under `#[cfg(test)]`; integration tests live in
