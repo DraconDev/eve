@@ -114,10 +114,13 @@ notice per entry, in disposal order, so tests observe the order.
 
 `UiRegistry::render(kind: FrontendKind) -> ModeView`:
 
-- `ModeView::Rows(Vec<UiRow>)` for RPC/web. `UiRow { owner,
-  name, kind: &'static str, title, body }` — plain data, no widget
-  handles. Web/RPC serializes rows into dialog payloads
-  (`PromptWidget` rows carry the `prompt-widget` tag).
+- `ModeView::Rows(Vec<UiRow>)` for RPC/web and for the terminal
+  surface. `UiRow { owner, name, kind: &'static str, title, body }` —
+  plain data, no widget handles. Web/RPC serializes rows into dialog
+  payloads (`PromptWidget` rows carry the `prompt-widget` tag).
+  `FrontendKind::Tui` renders the same rows as `FrontendKind::Rpc`,
+  byte for byte: the terminal surface draws panels, status items and
+  prompt widgets for real, so absence would be a lie.
 - `ModeView::Null` for headless: explicit absence, never silent.
   Headless callers see `Null`, not an empty row list that could be
   mistaken for "no contributions" (`mode_behavior`; the same rule is
@@ -131,7 +134,10 @@ notice per entry, in disposal order, so tests observe the order.
   (`headless_absence_survives_an_empty_registry`, which also records the
   asymmetry instead of hiding it: headless is absence unconditionally,
   while RPC projects rows and an empty registry there is honestly an
-  empty row list).
+  empty row list). The terminal surface projects rows like RPC and is
+  pinned to do so (`mode_behavior`, which asserts `Tui` renders rows
+  byte-identical to `Rpc`, and that `Null` stays reserved for
+  `Headless`).
 - Rendering never fails: rows are projections of already-validated
   state, so `render` returns no `Result`.
 
@@ -141,7 +147,7 @@ notice per entry, in disposal order, so tests observe the order.
 `ModeView::version()`. A future version bumps the constant, keeps
 v1 tags frozen, and negotiates — same rule as `CONTRACT_VERSION`.
 The schema test pins every wire tag byte-for-byte: the three UI kind
-tags and the two frontend-kind tags. **It does not pin a `Null` marker,
+tags and the three frontend-kind tags. **It does not pin a `Null` marker,
 because there is no such byte** — `ModeView::Null` is a projection
 variant, not a serialised tag, and what the suite pins is that headless
 projects it. An earlier draft of this line claimed the marker was pinned

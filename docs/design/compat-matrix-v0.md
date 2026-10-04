@@ -82,7 +82,8 @@ inside those bounds — this is covered by fixtures, not by review.
 3. Manifests without `manifest_version` remain valid v0 manifests.
    Authors may add `"manifest_version": 1` to opt into the explicit
    label; validation is otherwise identical.
-4. The frontend contract is already at version 1; its exact-match
+4. The frontend contract is at version 2; version 2 only widens the
+   set of kinds a hello may declare (adding `tui`), and its exact-match
    rule is unchanged.
 5. MCP tracks the pinned external spec; a pin bump is a deliberate
    code change with its own migration note, not an automatic follow.

@@ -419,6 +419,39 @@ fn mode_behavior() {
         !matches!(headless, ModeView::Rows(_)),
         "headless absence is explicit"
     );
+    // Terminal: rows, byte-identical to the RPC projection.
+    //
+    // `Tui` is folded into the same arm as `Rpc` in `Registry::render`,
+    // so without this the new kind would be proven only by the compiler:
+    // a future edit that moved it to `Null` — plausible, since "headless
+    // gets absence" invites "every non-RPC kind gets absence" — would
+    // blank the terminal surface and stay green. The assertion is
+    // equality with the RPC rows, not a length check, so a terminal
+    // projection that drifted from the surface it mirrors would also
+    // fail here.
+    let tui = registry.render(FrontendKind::Tui);
+    assert_eq!(tui.version(), UI_SCHEMA_VERSION);
+    let ModeView::Rows(tui_rows) = tui else {
+        panic!("the terminal surface renders rows, not absence");
+    };
+    assert_eq!(
+        tui_rows, rows,
+        "the terminal surface projects the same rows as the web surface"
+    );
+    // And the distinction the match encodes is exactly one: absence is
+    // for the kind with nothing to draw into, not for "not RPC".
+    assert_eq!(
+        [FrontendKind::Rpc, FrontendKind::Tui]
+            .iter()
+            .all(|k| matches!(registry.render(*k), ModeView::Rows(_))),
+        true,
+        "rows for every drawing surface"
+    );
+    assert_eq!(
+        registry.render(FrontendKind::Headless),
+        ModeView::Null,
+        "absence stays reserved for headless"
+    );
 }
 
 #[test]
