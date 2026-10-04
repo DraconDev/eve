@@ -1,8 +1,11 @@
 # Eve architecture
 
 > **Current implementation note:** the supported frontend direction is
-> CLI + localhost web with a headless/event-log seam. TUI references in
-> this historical architecture document are superseded unless explicitly
+> the terminal surface + CLI + localhost web, with a headless/event-log
+> seam. A bare `eve` opens the terminal surface; it renders through the
+> `eve-tui` crate (`crates/eve-tui`), which owns layout, rendering, and
+> the terminal handle and nothing else. Remaining TUI references in this
+> historical architecture document are superseded unless explicitly
 > labelled as future or research context.
 
 Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
@@ -106,7 +109,7 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. The former TUI renderer decision is historical; the supported web/RPC and headless projections are the current frontend seam.
+2. The terminal renderer is no longer an open item: `crates/eve-tui` ships and a bare `eve` opens it. The supported web/RPC and headless projections remain the current transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: remote installation stays disabled; a future catalog may describe local materialization only, and any own registry remains deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).
