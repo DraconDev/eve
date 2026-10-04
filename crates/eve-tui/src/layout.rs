@@ -611,6 +611,26 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     }
 }
 
+/// Whether two rectangles have a cell in common.
+///
+/// A zero-height or zero-width rectangle has no cells at all, so it
+/// cannot overlap anything — which is what lets a degenerate frame carry
+/// regions that are present but invisible.
+///
+/// One predicate for the whole crate: the geometry suite and the drawing
+/// suite both ask this question, and two copies of the answer would
+/// eventually disagree about the degenerate case, which is exactly where a
+/// disagreement would be invisible.
+#[cfg(test)]
+pub(crate) fn shares_a_cell(one: Rect, other: Rect) -> bool {
+    if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
+        return false;
+    }
+    let columns = one.x < other.x + other.width && other.x < one.x + one.width;
+    let rows = one.y < other.y + other.height && other.y < one.y + one.height;
+    columns && rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,11 +830,19 @@ mod tests {
         for character in "word ".repeat(40).chars() {
             view.insert_char(character);
         }
-        // The rows the composer asks for at this width: the draft's rows
-        // plus its border, and never fewer than the legible minimum.
-        let wanted_input = wrapped_rows(view.input(), 78)
-            .saturating_add(2)
-            .max(INPUT_MIN_ROWS);
+        // The rows the composer asks for at this width, written out
+        // rather than recomputed from the wrap engine the layout itself
+        // calls: `"word "` forty times is 200 characters and fifteen
+        // words fit in each of 78 columns, so it is three rows — plus its
+        // border, and never fewer than the legible minimum. An
+        // expectation taken from `wrapped_rows` would move with the code
+        // it is checking.
+        let wanted_input = 5u16;
+        assert_eq!(
+            wrapped_rows(view.input(), 78),
+            3,
+            "the fixture is 200 characters of \"word \": three rows at 78 columns"
+        );
         assert!(
             wanted_input > INPUT_MIN_ROWS,
             "the fixture's draft is meant to wrap, so the input wants more than the \
@@ -890,21 +918,39 @@ mod tests {
                 wants.min(height),
                 "the input gets the rows it asks for at {width}x{height}: {found:?}"
             );
-        }
-    }
 
-    /// Whether two rectangles have a cell in common.
-    ///
-    /// A zero-height or zero-width rectangle has no cells at all, so it
-    /// cannot overlap anything — which is what lets a degenerate frame
-    /// carry regions that are present but invisible.
-    fn shares_a_cell(one: Rect, other: Rect) -> bool {
-        if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
-            return false;
+            // The whole priority order, at this width too: whatever the
+            // input takes, the approval and the banner keep their row
+            // next, the tool rows after them, and the transcript is
+            // whatever is left. Priority asserted only at width 80 is a
+            // claim about one window.
+            assert_eq!(
+                found.permission.height,
+                u16::from(u8::from(found.input.height < height)),
+                "the approval is served right after the input at {width}x{height}"
+            );
+            let after_input = found.input.height + found.permission.height;
+            assert_eq!(
+                found.banner.height,
+                u16::from(u8::from(after_input < height)),
+                "the banner right after that at {width}x{height}"
+            );
+            let after_banner = after_input + found.banner.height;
+            assert_eq!(
+                found.tools.height,
+                tool_rows.min(height.saturating_sub(after_banner)),
+                "then the tool rows at {width}x{height}"
+            );
+            assert_eq!(
+                found.transcript.height,
+                height
+                    - found.input.height
+                    - found.permission.height
+                    - found.banner.height
+                    - found.tools.height,
+                "and the transcript takes exactly what is left at {width}x{height}"
+            );
         }
-        let columns = one.x < other.x + other.width && other.x < one.x + one.width;
-        let rows = one.y < other.y + other.height && other.y < one.y + one.height;
-        columns && rows
     }
 
     #[test]

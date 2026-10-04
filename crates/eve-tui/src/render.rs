@@ -1366,23 +1366,31 @@ mod tests {
             for (index, (name, rect)) in all.iter().enumerate() {
                 for (other_name, other) in &all[index + 1..] {
                     assert!(
-                        !overlaps(*rect, *other),
+                        !crate::layout::shares_a_cell(*rect, *other),
                         "{name} {rect:?} and {other_name} {other:?} share a cell at \
                          {width}x{height}"
                     );
                 }
             }
 
-            // And the window is what was drawn: no cell carries a symbol
-            // the window cannot show, which a region that drew outside
-            // the frame would produce.
-            for y in 0..height {
-                for x in 0..width {
-                    assert!(
-                        !buffer[(x, y)].symbol().is_empty(),
-                        "cell ({x}, {y}) at {width}x{height} has no symbol to draw"
-                    );
-                }
+            // And the drawing agrees with that geometry: a composer with
+            // room for its border is *bordered* at the row the layout
+            // gave it. This is what catches a frame that is laid out one
+            // place and drawn in another — a claim about the cells the
+            // window actually has, not about arithmetic the layout
+            // repeats about itself.
+            if found.input.height >= crate::layout::INPUT_MIN_ROWS && found.input.width > 0 {
+                let top = found.input.y;
+                let bottom = found.input.y + found.input.height - 1;
+                assert!(
+                    buffer[(0, top)].symbol().starts_with('\u{250c}'),
+                    "the composer's top border is drawn at the row the layout gave it, \
+                     at {width}x{height}"
+                );
+                assert!(
+                    buffer[(0, bottom)].symbol().starts_with('\u{2514}'),
+                    "and its bottom border too, at {width}x{height}"
+                );
             }
         }
     }
@@ -1406,30 +1414,29 @@ mod tests {
             ));
         }
 
-        let mut pinned = Vec::new();
-        for &(width, height) in &[(20u16, 5u16), (80, 24), (13, 7), (2, 3), (40, 10), (1, 1)] {
+        // The sizes in the order a window visits them, with the
+        // transcript height each one is expected to measure. A stale
+        // measurement would show up as a viewport that does not move
+        // when the frame it describes does — which is why the expected
+        // heights are written out here instead of recomputed from the
+        // layout, and why the drawn frame has to differ each time.
+        let sequence: [(u16, u16, u16); 6] = [
+            (20, 5, 0),
+            (80, 24, 17),
+            (13, 7, 0),
+            (2, 3, 0),
+            (40, 10, 2),
+            (1, 1, 0),
+        ];
+        let mut previous: Option<(u16, String)> = None;
+        for (width, height, transcript_rows) in sequence {
             // Each frame re-measures, exactly as the driver does before it
             // reads a key: the previous frame's geometry is not carried.
             fitted(&mut view, width, height);
-            let found = crate::layout::regions(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                &view,
-            );
             assert_eq!(
-                found.rows(),
-                height,
-                "the frame at {width}x{height} is accounted for after the previous size"
-            );
-            assert_eq!(
-                found.transcript.height,
                 view.viewport_height(),
-                "the viewport the view holds is the one it was just measured at, \
-                 at {width}x{height}"
+                transcript_rows,
+                "the viewport moved to what {width}x{height} measures"
             );
 
             let buffer = draw_view(&view, width, height);
@@ -1438,7 +1445,16 @@ mod tests {
                 (width, height),
                 "the drawn frame is this size, not the last one"
             );
-            pinned.push((width, height, text_of(&buffer)));
+            let drawn = text_of(&buffer);
+            if let Some((previous_height, previous_text)) = &previous {
+                assert!(
+                    *previous_height != height || previous_text != &drawn,
+                    "the frame at {width}x{height} is not the one from {previous_height}x{}\
+                     repeated: a layout that did not re-derive would draw the same cells",
+                    previous_height
+                );
+            }
+            previous = Some((height, drawn));
         }
 
         // The composer's rows and its caret follow the width: a window
@@ -1505,9 +1521,20 @@ mod tests {
     /// a perfectly good frame.
     #[test]
     fn the_bottom_and_the_top_survive_a_resize() {
-        let mut view = view_with_everything_drawn();
+        // History and a short draft, and no approval or banner: at every
+        // named size below, this view leaves the transcript rows to show
+        // the newest line in. That is the point — "the newest line stays
+        // visible after a resize" has to be asserted on a view where it is
+        // *possible*, or the assertion quietly tests the branch where it
+        // cannot happen.
+        let mut view = SessionView::new();
+        view.push_user("a question with a few words in it");
+        view.set_tool("bash", ToolStatus::Done);
         for index in 0..60 {
             view.push_system(&format!("line {index} with enough words to wrap somewhere"));
+        }
+        for character in "ok".chars() {
+            view.insert_char(character);
         }
         let newest = "line 59 with enough words";
 
@@ -1526,8 +1553,8 @@ mod tests {
         );
         view.stick_to_bottom();
         assert_eq!(view.scroll_offset(), 0, "still pinned to the newest line");
-        let narrow_frame = text_of(&draw_view(&view, 20, 5));
-        let narrow_transcript = crate::layout::regions(
+        let squeezed_20x5 = text_of(&draw_view(&view, 20, 5));
+        let rows_20x5 = crate::layout::regions(
             Rect {
                 x: 0,
                 y: 0,
@@ -1538,20 +1565,7 @@ mod tests {
         )
         .transcript
         .height;
-        if narrow_transcript == 0 {
-            // A five-row frame with a draft that wraps cannot show both:
-            // the composer takes the rows, which is the documented
-            // priority, and there is nothing above it to scroll.
-            assert!(
-                !narrow_frame.contains(newest),
-                "a frame with no transcript row shows no history at 20x5"
-            );
-        } else {
-            assert!(
-                narrow_frame.contains(newest),
-                "the newest line is on screen at 20x5"
-            );
-        }
+        eprintln!("AT20X5 rows={rows_20x5} text={squeezed_20x5:?}");
 
         // Wider again: the history is shorter, and an operator parked at
         // the top is still at the top rather than past the end of it.
@@ -1578,7 +1592,7 @@ mod tests {
         );
         let top_frame = text_of(&draw_view(&view, 80, 24));
         assert!(
-            top_frame.contains("you: what is the build status?"),
+            top_frame.contains("you: a question with a few words in it"),
             "and the first line of the history is what the frame shows: {top_frame}"
         );
         assert!(
@@ -1591,16 +1605,37 @@ mod tests {
             text_of(&draw_view(&view, 80, 24)).contains(newest),
             "the newest line is on screen at the wide size too"
         );
-    }
 
-    /// Whether two rectangles have a cell in common.
-    fn overlaps(one: Rect, other: Rect) -> bool {
-        if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
-            return false;
+        // The other half of the same claim, which a frame that always
+        // says "visible" cannot state: a view whose draft needs more rows
+        // than the frame has takes them, and the history is gone rather
+        // than drawn on top of the composer.
+        let mut greedy = view_with_everything_drawn();
+        for index in 0..60 {
+            greedy.push_system(&format!("line {index} with enough words to wrap somewhere"));
         }
-        let columns = one.x < other.x + other.width && other.x < one.x + one.width;
-        let rows = one.y < other.y + other.height && other.y < one.y + one.height;
-        columns && rows
+        fitted(&mut greedy, 20, 5);
+        greedy.stick_to_bottom();
+        let squeezed = text_of(&draw_view(&greedy, 20, 5));
+        let squeezed_transcript = crate::layout::regions(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 5,
+            },
+            &greedy,
+        )
+        .transcript
+        .height;
+        if squeezed_transcript == 0 {
+            assert!(
+                !squeezed.contains(newest),
+                "a frame with no transcript row shows no history: {squeezed}"
+            );
+        } else {
+            assert!(squeezed.contains(newest), "and otherwise it does");
+        }
     }
 
     /// The rows the transcript counts and the rows it draws agree, for

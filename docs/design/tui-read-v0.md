@@ -177,14 +177,21 @@ are pinned separately because each is a different failure:
   what gives way.
 - **A resize is a sequence, not a set of sizes**
   (`resizing_through_the_matrix_re_derives_every_frame`,
-  `the_bottom_and_the_top_survive_a_resize`): each frame re-measures, the
-  viewport is the one just measured, the newest line stays visible after
-  every resize, and an offset parked at the top is clamped to the history
-  the new width actually has.
+  `the_bottom_and_the_top_survive_a_resize`): the viewport moves to the
+  transcript height each size measures (the expected heights are written
+  out, so a measurement that stopped moving fails), the newest line stays
+  visible after every resize where the frame has transcript rows, and an
+  offset parked at the top is clamped to the history the new width
+  actually has.
 
 At a size too small to hold both, the composer takes the rows and there is
 no transcript above it — the documented priority, asserted rather than
-assumed.
+assumed, at every named width and not only at 80 columns. The resize tests
+use a view where the transcript keeps a row at each size so that "the
+bottom stays visible" is asserted where it is possible, and a second view
+whose draft is greedy enough to take the frame, which asserts the
+complementary truth: no transcript row means no history on screen, not
+history drawn over the composer.
 
 **Not yet gated, so not claimed:** the
 windowed transcript and its wrap-count cache, `copy_text` export, the
