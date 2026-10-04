@@ -242,7 +242,11 @@ pub fn transcript_rows(view: &SessionView, width: u16) -> u16 {
 /// engine the renderer draws with — so a surface cannot set one and guess
 /// the other, and a caller never re-derives either by hand.
 ///
-/// Pure geometry: nothing is drawn and nothing is read.
+/// Pure geometry: nothing is drawn and nothing is read. It costs one
+/// count of the transcript's rows, which the width-keyed wrap cache in
+/// `tui-read-v0.md` will make O(viewport); the renderer counts the same
+/// rows for its own clamp, and until the cache lands a frame pays for
+/// that twice.
 pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     let regions = regions(area, view);
     view.set_viewport_height(regions.transcript.height);

@@ -690,48 +690,63 @@ mod tests {
         assert_eq!(joined(&rows[1]), "ijklmnop");
     }
 
-    /// A bound the view was given that the drawing has since outgrown
-    /// shows the top, not nothing.
+    /// A window that got wider after the measurement shows the top, not
+    /// nothing.
     ///
-    /// The view clamps its own offsets to what the last frame measured,
-    /// so this is the other half of that guarantee: a frame whose rows
-    /// have shrunk since the measurement must not blank the window.
-    /// Counting the rows again is what makes the bound a position rather
-    /// than a promise, and this is where that promise is kept.
+    /// The view clamps its own offsets to the rows the last frame had, so
+    /// an offset can only outrun the drawing when the geometry changed
+    /// after it was measured — a wider terminal wraps fewer rows, so the
+    /// history is shorter than the bound the view still holds. The
+    /// renderer counts the rows again for exactly that case: the top of
+    /// the shorter history, not an empty region.
     #[test]
-    fn an_offset_past_the_rows_that_are_there_now_is_the_top() {
-        fn scrolled(rows_up: u16) -> SessionView {
+    fn a_wider_window_after_the_measurement_shows_the_top() {
+        fn measured_narrow() -> SessionView {
             let mut view = SessionView::new();
             for index in 1..=8 {
-                view.push_user(&format!("question {index}"));
-                view.push_system(&format!("answer {index}"));
+                view.push_user(&format!("question {index} with a longer tail of words"));
+                view.push_system(&format!("answer {index} with a longer tail of words"));
             }
-            // A bound from a frame that was much taller: every row the
-            // view might ask for was there then.
-            view.set_max_scroll(u16::MAX);
-            view.scroll_up(rows_up);
-            fitted(&mut view, 40, 9);
+            // Measured in a narrow window, where these lines wrap into far
+            // more rows than they will in a wide one.
+            fitted(&mut view, 20, 9);
+            view.scroll_to_top();
             view
         }
-        fn rows(view: &SessionView) -> Vec<String> {
-            text_of(&draw_view(view, 40, 9))
+        fn rows(view: &SessionView, width: u16) -> Vec<String> {
+            text_of(&draw_view(view, width, 9))
                 .lines()
                 .take(6)
                 .map(|row| row.trim_end().to_string())
                 .collect()
         }
 
-        let top = rows(&scrolled(u16::MAX));
-        assert_eq!(
-            top.first().map(String::as_str),
-            Some("you: question 1"),
-            "the oldest row is on screen, not a blank region: {top:?}"
+        let narrow = measured_narrow();
+        let bound = narrow.scroll_offset();
+        assert!(
+            bound > 6,
+            "the narrow window had rows to scroll back: {bound}"
         );
+
+        // The same view, drawn wider: fewer rows above the window than the
+        // offset claims.
+        let wide = rows(&narrow, 80);
         assert_eq!(
-            rows(&scrolled(9_000)),
-            top,
-            "and any offset past the history is that same window"
+            wide.iter().filter(|row| !row.is_empty()).count(),
+            6,
+            "the wider window still shows a full transcript: {wide:?}"
         );
+        assert!(
+            !wide.iter().any(|row| row.trim().is_empty()),
+            "with no row left blank by an offset past the top: {wide:?}"
+        );
+
+        // And the top is the same window whether or not the view's bound
+        // has caught up yet.
+        let mut caught_up = measured_narrow();
+        fitted(&mut caught_up, 80, 9);
+        caught_up.scroll_to_top();
+        assert_eq!(rows(&caught_up, 80), wide, "the top is the top");
     }
 
     /// From the top, the keys that go back down the history work.

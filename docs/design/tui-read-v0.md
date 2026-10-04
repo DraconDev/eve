@@ -100,7 +100,7 @@ until `Home`/`gg` shows a blank transcript
 `a_narrowed_first_row_is_counted_at_its_own_width`,
 `a_top_past_lines_wider_than_the_first_row_still_shows_rows`,
 `from_the_top_the_downward_keys_move_the_window`,
-`an_offset_past_the_rows_that_are_there_now_is_the_top`).
+`a_wider_window_after_the_measurement_shows_the_top`).
 
 ## Copy-friendly export
 
@@ -162,6 +162,6 @@ the pixels that follow, including the clamped top and the keys below it
 (`scrolling_moves_the_window_over_the_same_history`,
 `from_the_top_the_downward_keys_move_the_window`,
 `a_top_past_lines_wider_than_the_first_row_still_shows_rows`,
-`an_offset_past_the_rows_that_are_there_now_is_the_top`) and the
+`a_wider_window_after_the_measurement_shows_the_top`) and the
 count/draw agreement the clamp rests on
 (`an_entry_counts_the_rows_it_will_draw_at_every_width`).
