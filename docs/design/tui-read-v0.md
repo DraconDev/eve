@@ -158,6 +158,25 @@ word wrap as the renderer draws it
 (`a_frame_at_80x24_shows_the_four_regions_with_their_tags`,
 `tool_status_banner_and_approval_render_where_the_layout_put_them`).
 
+**Projection parity** is asserted, not folklore
+(`eve-web/tests/projection-parity.rs`): one journal on disk, reduced by
+the headless `TranscriptReducer` and replayed into the shared view model,
+compared **after every event** so a divergence is named at the fact that
+caused it. The expected side is a model written in the test from each
+kind's documented meaning — a message appends to the open answer or opens
+one, an admission and a settle set one tool row, usage and custom each add
+a system line — and never a second call to `apply_event`, because a gate
+whose oracle is the code under test cannot fail. Five mutations of the
+view confirm it: dropping a message, reordering a notice, projecting one
+twice, inventing a system line, and inventing a tool row each fail
+(`the_view_and_the_headless_reducer_carry_the_same_ordered_facts`), and a
+companion test shows the four failure modes are differences rather than
+things the comparison swallows
+(`the_oracle_notices_a_dropped_a_reordered_and_a_duplicated_fact`). The
+settle fixtures use the writer's own payload layout, so the statuses are
+the discriminant's doing and not an accident of a byte happening to be
+zero.
+
 The **resize matrix** is asserted at twelve named sizes — 80x24, 60x14,
 40x10, 20x5, 13x7, 3x3, 2x3, 1x1, 1x0, 0x24, 0x0, 200x60 — from one list
 in `eve-tui::layout` (`NAMED_TERMINAL_SIZES`), so a size cannot be
@@ -203,7 +222,7 @@ terminal agrees.
 **Not yet gated, so not claimed:** the
 windowed transcript and its wrap-count cache, `copy_text` export, the
 markdown subset, mouse capture and wheel mapping, the palette in this
-surface, the projection-parity gate, and golden snapshots. `copy_text`
+surface, and golden snapshots. `copy_text`
 and `CommandPalette` already exist in the shared view model; what is
 missing is the TUI-side assertion that the pixels agree with them.
 

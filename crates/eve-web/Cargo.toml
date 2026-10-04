@@ -9,5 +9,13 @@ license.workspace = true
 [dependencies]
 eve-frontend = { path = "../eve-frontend" }
 
+# The projection-parity gate drives the *same* journal through the
+# headless reducer and the shared view model, so the test needs the
+# envelopes both of them consume. Dev-only: the library's own surface
+# never sees them.
+[dev-dependencies]
+eve-core = { path = "../eve-core" }
+eve-test-support = { path = "../eve-test-support" }
+
 [lints]
 workspace = true

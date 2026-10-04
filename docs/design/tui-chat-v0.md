@@ -20,8 +20,8 @@
 > **Not yet, and therefore not claimed:** the command palette
 > in this surface, the markdown subset, the windowed transcript and its
 > wrap-count cache, copy-friendly export, the diff and help overlays,
-> golden snapshots, mouse capture and wheel scrolling, and the
-> projection-parity gate. The driver routes every keystroke through one
+> golden snapshots, and mouse capture and wheel scrolling. The driver
+routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is
 > what makes an Ask-gated tool call answerable: `y` and `n` reach the
 > pending prompt (`the_tui_key_path_answers_a_pending_approval`), the
