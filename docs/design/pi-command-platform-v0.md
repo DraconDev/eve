@@ -5,8 +5,8 @@
 This document is the contract for Eve's command-first local harness.
 Eve supports a plain CLI, a localhost web workbench, and the terminal
 surface. All three are supported runtime surfaces; a bare `eve` opens
-the terminal one. The
-shared runtime is the existing typed command registry, `ChatSession`,
+the terminal one. The shared runtime is the existing typed command
+registry, `ChatSession`,
 durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
 catalog, supervisor, and executor. It does not introduce a second agent
 runtime, a second plugin protocol, a frontend-owned dispatcher, or a
@@ -137,8 +137,11 @@ the code remains the final syntax authority.
 
 **The surface column was wrong for `chat`, and the table still omits
 built-ins.** It listed `chat` as resolving on both surfaces; the registry
-marks it argv-only — "retired TUI compatibility command" — so a chat typed
-inside a session has nothing to run. More importantly the *direction* that
+marks it argv-only — `chat` is no longer a surface of its own and
+survives only as an argv compatibility shim, refusing and naming the
+surfaces that replaced it (`eve chat` points at `eve tui`, `eve web` and
+`eve exec`) — so a chat typed inside a session has nothing to run. More
+importantly the *direction* that
 costs an operator a command was silent: both resolvers filter on the
 surface, so marking `/resume` or `/exec` session-only would remove them
 from the shell with no existing test turning red, while the reverse
@@ -472,8 +475,9 @@ input is involved.
 
 `default` and `coding` are aliases of the existing
 `dist/loadout/default.json` ABI-v0 bundle. The curated runtime members
-are `core`, `provider`, `skills`, `fs`, `bash`, and `git`; the retired
-`tui` member is no longer a product loadout component. Together
+are `core`, `provider`, `skills`, `fs`, `bash`, and `git`; the terminal
+surface is not a loadout member, because it draws through `eve-cli`
+rather than a bundle member. Together
 they expose the dependable local primitives for session/provider work,
 project documents, filesystem read/write/edit, shell, and git. Optional
 plugins are not part of this curated bundle and remain off unless the
