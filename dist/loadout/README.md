@@ -1,8 +1,8 @@
 # Default loadout bundle
 
 The named set of first-party plugins a fresh `eve` install ships:
-core + fs, bash, git, provider, and skills (the retired TUI is not a
-supported loadout member).
+core + fs, bash, git, provider, and skills (the terminal surface draws
+through `eve-cli`, not a loadout member).
 
 - Definition: [`default.json`](default.json) — machine-readable, versions
   pinned to the workspace crates. Nothing here is reserved: the

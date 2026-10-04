@@ -3,8 +3,9 @@
 Versioned, transport-independent contract between the session host
 and its CLI, web, and headless frontends. It describes WHO may read a
 session, WHAT they receive, and HOW versions stay compatible. It is
-not a widget toolkit or a rendering library; the retired TUI is not a
-supported surface.
+not a widget toolkit or a rendering library; the terminal surface draws
+through `eve-tui`, which implements this contract rather than one of
+its own.
 
 ## Non-goals
 

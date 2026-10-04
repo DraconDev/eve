@@ -25,8 +25,9 @@ registry now serves both `eve` argv and interactive slash commands.
 The command palette, web workbench, deterministic projection states, and
 local-only plugin activation bridge are specified in
 `docs/design/pi-command-platform-v0.md` and covered by the
-`eve-web`/`eve-cli` seams rather than a parallel runtime. The TUI is
-retired from the supported product surface.
+`eve-web`/`eve-cli` seams rather than a parallel runtime. The terminal
+surface is supported and is what a bare `eve` opens; `eve web` and
+`eve exec` remain reachable by name.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote

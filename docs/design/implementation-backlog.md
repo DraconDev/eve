@@ -61,7 +61,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-18 | Public tool registry and approval policy | EVE-17 | M0 | Denial and unavailable approval prevent dispatch |
 | EVE-19 | Fake-provider core agent loop | EVE-18 | M0 | Deterministic turn/tool/cancel/restart behaviors |
 | EVE-20 | Library-independent frontend host contract | EVE-19 | M0 | Headless reference consumer and capabilities |
-| EVE-21 | Former TUI interface (retired; historical) | EVE-20 | M0 (retired) | Superseded by CLI/web/headless projection gates |
+| EVE-21 | Terminal interface (shipped; historical planning row) | EVE-20 | M0 (shipped) | Superseded by terminal/web/headless projection gates |
 | EVE-22 | M0 integrated exit gate | EVE-21 | M0 exit | All M0 (a–l) and quality gates pass |
 | EVE-23 | Filesystem subprocess plugin | EVE-22 | M1 | Temporary-workspace edits, conflicts, paths and limits |
 | EVE-24 | Shell subprocess plugin | EVE-23 | M1 | Harmless command, exit, saturation and cancellation tests |

@@ -101,7 +101,14 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // `script`'s own stderr is inherited rather than piped. A pipe
+        // nobody reads fills at ~64 KiB and then blocks the child, which
+        // would surface here as a killed run and a baffling exit-code
+        // assertion rather than as the real failure; inheriting cannot
+        // block and keeps the diagnostics on the test output. The
+        // surface's own stderr is the pty, so it already arrives in
+        // stdout with the frame.
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("the pty runner starts");
 
