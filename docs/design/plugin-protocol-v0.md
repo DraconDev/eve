@@ -125,6 +125,21 @@ These are deterministic in-process protocol conformance tests, not subprocess
 supervision tests. EVE-05's fixture child remains unrelated to this protocol;
 EVE-16 adds process/pipe conformance, deadlines, and lifecycle handling.
 
+The frontend contract's kind does not travel here, and that is pinned rather
+than merely intended. `FrontendKind` changes with the *frontend* host contract
+(it gained `tui`, and `CONTRACT_VERSION` moved with it), so carrying it across
+would weld a versioned value onto a frozen ABI and let the two drift without a
+decision. Three guards, weakest link last: the crates do not name each other,
+so a kind cannot appear in a frame type at all
+(`a_frontend_kind_cannot_be_named_in_a_plugin_frame`, read from the manifests);
+every frame shape is pinned byte-for-byte, leaving no member for a kind to
+occupy (`no_frame_shape_carries_a_frontend_kind`); and a peer that splices a
+kind into any object of any frame is ignored exactly as the wire contract
+above says unknown well-formed members are — the decoded frame and its
+re-encoding are unchanged (`a_smuggled_frontend_kind_reaches_nothing`). The
+splice is enumerated across every nesting level on purpose: a version that
+spliced only at the top level passed against a real `params.kind` leak.
+
 No compression, batching, encryption/auth, discovery, streaming call output,
 or version fallback is implemented in v0. Remote CI is not authorized by this
 spec; local locked/offline quality gates remain the verification path.

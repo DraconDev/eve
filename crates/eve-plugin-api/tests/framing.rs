@@ -557,3 +557,234 @@ fn an_unknown_method_or_notification_leaves_the_peer_usable() {
         }
     );
 }
+
+/// Every frame shape the frozen v0 profile can produce, with its exact
+/// canonical encoding. Byte-for-byte, so these tests are a pin on the
+/// whole wire shape and not a model of it.
+fn every_shape() -> Vec<(&'static str, Frame, &'static str)> {
+    let shapes = vec![
+        (
+            "handshake-request",
+            Frame::new(
+                FrameKind::HandshakeRequest,
+                Payload::Handshake {
+                    id: "h1".into(),
+                    protocol: PROTOCOL_V0.into(),
+                },
+            )
+            .unwrap(),
+            "{\"id\":\"h1\",\"jsonrpc\":\"2.0\",\"method\":\"eve/handshake\",\"params\":{\"protocol\":\"0.1.0\"}}\n",
+        ),
+        (
+            "handshake-response",
+            Frame::new(
+                FrameKind::HandshakeResponse,
+                Payload::Handshake {
+                    id: "h1".into(),
+                    protocol: PROTOCOL_V0.into(),
+                },
+            )
+            .unwrap(),
+            "{\"id\":\"h1\",\"jsonrpc\":\"2.0\",\"result\":{\"protocol\":\"0.1.0\"}}\n",
+        ),
+        (
+            "call",
+            Frame::new(
+                FrameKind::Request,
+                Payload::Call {
+                    id: "c1".into(),
+                    method: "m".into(),
+                    params: b"hi".to_vec(),
+                },
+            )
+            .unwrap(),
+            "{\"id\":\"c1\",\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"data\":\"aGk=\"}}\n",
+        ),
+        (
+            "result-ok",
+            Frame::new(
+                FrameKind::Response,
+                Payload::Result {
+                    id: "c1".into(),
+                    outcome: Ok(b"hi".to_vec()),
+                },
+            )
+            .unwrap(),
+            "{\"id\":\"c1\",\"jsonrpc\":\"2.0\",\"result\":{\"data\":\"aGk=\"}}\n",
+        ),
+        (
+            "result-error",
+            Frame::new(
+                FrameKind::Response,
+                Payload::Result {
+                    id: "c1".into(),
+                    outcome: Err(RpcError {
+                        code: -32601,
+                        message: "unknown_method".into(),
+                    }),
+                },
+            )
+            .unwrap(),
+            "{\"error\":{\"code\":-32601,\"message\":\"unknown_method\"},\"id\":\"c1\",\"jsonrpc\":\"2.0\"}\n",
+        ),
+        (
+            "notification",
+            Frame::new(
+                FrameKind::Notification,
+                Payload::Event {
+                    name: "n".into(),
+                    body: b"hi".to_vec(),
+                },
+            )
+            .unwrap(),
+            "{\"jsonrpc\":\"2.0\",\"method\":\"n\",\"params\":{\"data\":\"aGk=\"}}\n",
+        ),
+    ];
+    shapes
+}
+
+/// The wire tags `FrontendKind` spells on the frontend contract. Spelled
+/// as literals on purpose: this crate does not depend on `eve-frontend`,
+/// and the next test proves that it cannot.
+const FRONTEND_KIND_TAGS: [&str; 3] = ["rpc", "headless", "tui"];
+
+/// The frontend kind is structurally unreachable from a plugin frame.
+///
+/// `FrontendKind` grew a terminal variant and the host contract version
+/// moved with it. The plugin protocol v0 ABI is frozen, and the tempting
+/// mistake is to help the host across by carrying the kind — a `kind`
+/// member on the handshake, a kind-shaped param. That welds a value whose
+/// set changes with the *host* contract version onto a wire whose ABI is
+/// pinned, so the two would drift together and a frozen ABI would move
+/// without anyone deciding to move it.
+///
+/// This is the strongest of the three guarantees, because it needs no
+/// cooperation from the code under test: if neither crate names the other,
+/// a `FrontendKind` value cannot appear in a frame type at all. Read from
+/// the manifests rather than from memory, so a dependency added later is
+/// caught here instead of by review.
+#[test]
+fn a_frontend_kind_cannot_be_named_in_a_plugin_frame() {
+    let api_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("this crate's own manifest is readable");
+    let frontend_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../eve-frontend/Cargo.toml"
+    ))
+    .expect("the sibling frontend manifest is readable");
+
+    assert!(
+        !api_manifest.contains("eve-frontend"),
+        "eve-plugin-api must not depend on eve-frontend: that is the only \
+         way a FrontendKind could reach a frame type"
+    );
+    assert!(
+        !frontend_manifest.contains("eve-plugin-api"),
+        "eve-frontend must not depend on eve-plugin-api either: a \
+         dependency could carry a kind across in the other direction"
+    );
+}
+
+/// No frame shape has a member a frontend kind could occupy.
+///
+/// Every encoding is pinned byte-for-byte against the production
+/// encoder, so this is not a list of member names someone remembered to
+/// write down — add a `kind` member to any payload and the exact string
+/// moves, so the test fails. There is deliberately no substring scan for
+/// the tags: `"jsonrpc"` contains `rpc`, and a scan that matched it would
+/// either be permanently red or be quietly widened until it proved
+/// nothing. The exact bytes are the assertion.
+#[test]
+fn no_frame_shape_carries_a_frontend_kind() {
+    for (name, frame, exact) in every_shape() {
+        let encoded = encode_frame(&frame).expect("a valid frame encodes");
+        assert_eq!(
+            encoded, exact,
+            "the {name} wire shape moved; if it grew a member, say why here — \
+             a frontend kind in this frame is exactly what these tests forbid"
+        );
+        assert!(
+            !encoded.contains("\"kind\""),
+            "{name} carries a `kind` member: {encoded:?}"
+        );
+    }
+    // The tag list is the sweep's reach: a blank or duplicated tag would
+    // quietly test nothing. (Its length is deliberately *not* asserted —
+    // it is a const, so any comparison against a literal is a tautology
+    // that can never fail and would only look like coverage.)
+    let mut sorted = FRONTEND_KIND_TAGS.to_vec();
+    sorted.sort_unstable();
+    let total = sorted.len();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        total,
+        "every frontend kind tag is distinct, or this sweep tests a kind twice"
+    );
+    assert!(
+        FRONTEND_KIND_TAGS.iter().all(|t| !t.is_empty()),
+        "a blank tag would splice nothing and pass vacuously"
+    );
+}
+
+/// A peer that sends a frontend kind anyway changes nothing.
+///
+/// The frozen profile already decides this half: "Unknown well-formed
+/// members/values are ignored" (docs/design/plugin-protocol-v0.md). So a
+/// smuggled member is dropped by the decoder, and the plugin sees exactly
+/// the frame it would have seen without it. That is what makes the
+/// guarantee real rather than advisory — there is no path by which the
+/// kind influences anything, and these assertions hold that line.
+///
+/// The kind is spliced into **every** object in the frame, not just the
+/// outermost one, and that breadth is the whole test. An earlier version
+/// spliced only at the top level and passed against a real leak: the ABI
+/// had started reading `params.kind` while the test was still writing
+/// `kind` beside `jsonrpc`. Different objects, so the guard never met
+/// the thing it was guarding. Enumerating the `{` positions covers top
+/// level and every nesting level at once, so where a leak would be read
+/// from is no longer a decision the test has to get right.
+///
+/// The re-encode assertion is the load-bearing one. Decoding and
+/// comparing catches a kind reaching `Frame`, but a kind quietly wired
+/// into a payload round-trips *identically* and only betrays itself on
+/// the way back out.
+#[test]
+fn a_smuggled_frontend_kind_reaches_nothing() {
+    for tag in FRONTEND_KIND_TAGS {
+        for (name, frame, _) in every_shape() {
+            let clean = encode_frame(&frame).expect("a valid frame encodes");
+            let splices = clean
+                .match_indices('{')
+                .map(|(at, _)| {
+                    let (head, tail) = clean.split_at(at + 1);
+                    format!("{head}\"kind\":\"{tag}\",{tail}")
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                !splices.is_empty(),
+                "the {name} shape has no object to splice a kind into, so this \
+                 tag is not being tested against it"
+            );
+
+            let plain = decode_frame(clean.as_bytes()).expect("the clean shape decodes");
+            for smuggled in splices {
+                let smuggled_frame = decode_frame(smuggled.as_bytes()).unwrap_or_else(|e| {
+                    panic!("the {name} shape must decode, not fail: {e}\nin {smuggled:?}")
+                });
+
+                assert_eq!(
+                    plain, smuggled_frame,
+                    "a peer sending kind={tag} changed the decoded {name} frame; \
+                     the frontend kind has reached the frozen ABI\nin {smuggled:?}"
+                );
+                assert_eq!(
+                    encode_frame(&smuggled_frame).expect("re-encodes"),
+                    clean,
+                    "kind={tag} survived a decode/encode round trip on {name}; the \
+                     payload can carry it, so a receiver could observe it\nin {smuggled:?}"
+                );
+            }
+        }
+    }
+}
