@@ -780,7 +780,9 @@ dependencies = [
 name = "eve-web"
 version = "0.1.0"
 dependencies = [
+ "eve-core",
  "eve-frontend",
+ "eve-test-support",
 ]
 
 [[package]]

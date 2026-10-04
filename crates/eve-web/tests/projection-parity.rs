@@ -55,16 +55,13 @@ fn project(facts: &Facts, sequence: u64, kind: &str, call: Option<&str>, payload
     let (mut lines, mut tools) = facts.clone();
     let text = String::from_utf8_lossy(payload).into_owned();
     match kind {
-        "message" => {
-            let open = lines
-                .last()
-                .is_some_and(|(role, _)| *role == Role::Assistant);
-            match lines.last_mut() {
-                Some((role, existing)) if *role == Role::Assistant => existing.push_str(&text),
-                _ => lines.push((Role::Assistant, text)),
-            }
-            assert!(open || lines.last().is_some_and(|(r, _)| *r == Role::Assistant));
-        }
+        "message" => match lines.last_mut() {
+            // Streaming appends to the answer that is still open, and
+            // opens one when none is: two messages either side of a tool
+            // call are one line, two messages in a row are one line.
+            Some((role, existing)) if *role == Role::Assistant => existing.push_str(&text),
+            _ => lines.push((Role::Assistant, text)),
+        },
         "call-admitted" => {
             let name = call.unwrap_or("?").to_string();
             match tools.iter_mut().find(|(row, _)| row == &name) {
@@ -264,12 +261,6 @@ fn the_view_and_the_headless_reducer_carry_the_same_ordered_facts() {
         assert_eq!(*payload, event.payload, "payload agrees at event {index}");
     }
 
-    for event in &events {
-        eprintln!(
-            "DEBUG ev seq={} kind={:?} call={:?} payload={:?}",
-            event.sequence, event.kind, event.call, event.payload
-        );
-    }
     let mut view = SessionView::new();
     let mut expected: Facts = (Vec::new(), Vec::new());
     for (index, event) in events.iter().enumerate() {
