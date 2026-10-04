@@ -6285,6 +6285,173 @@ mod tests {
         assert!(!answer.is_empty(), "and the turn really ran: {answer:?}");
     }
 
+    /// The TUI's key path answers a pending approval, and deny runs
+    /// nothing.
+    ///
+    /// The approval seam is the one place where the terminal surface can
+    /// wedge an operator: the prompt is drawn, and if no key ever
+    /// reaches `handle_input`, the session sits on a paused chain with no
+    /// way out and no error. The TUI therefore owns no key logic of its
+    /// own — every crossterm keystroke becomes the same `InputKey` the
+    /// streamed surface sends, and this drives that translation with a
+    /// real `KeyEvent` rather than a hand-built enum value, because the
+    /// translation is where a TUI-specific bug would live.
+    #[test]
+    fn the_tui_key_path_answers_a_pending_approval() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"printf must-not-run\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut denied = session(&dir, Some(mock_live_on("m1", &base_url)));
+        denied.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut denied, "run it");
+        assert!(
+            denied.view.permission().is_some(),
+            "the Ask default leaves an approval on screen"
+        );
+
+        assert!(
+            !crate::tui_step(&mut denied, keystroke(KeyCode::Char('n')), &mut draw),
+            "deny is an answer, not a quit"
+        );
+        assert!(
+            denied.view.permission().is_none(),
+            "answering clears the prompt"
+        );
+        assert!(
+            !assistant_lines(&denied)
+                .iter()
+                .any(|line| line.contains("must-not-run")),
+            "a denied call never ran: {:?}",
+            assistant_lines(&denied)
+        );
+        server.join().expect("server drains");
+
+        // The same keystroke path, the other answer: allow dispatches.
+        let allowed_dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"printf must-not-run\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut allowed = session(&allowed_dir, Some(mock_live_on("m1", &base_url)));
+        allowed.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut allowed, "run it");
+        assert!(
+            allowed.view.permission().is_some(),
+            "and it asks again for the second session"
+        );
+        assert!(
+            !crate::tui_step(&mut allowed, keystroke(KeyCode::Char('y')), &mut draw),
+            "allow is an answer, not a quit"
+        );
+        assert!(
+            allowed.view.permission().is_none(),
+            "the prompt is answered either way"
+        );
+        assert!(
+            assistant_lines(&allowed)
+                .iter()
+                .any(|line| line.contains("must-not-run")),
+            "an allowed call is dispatched: {:?}",
+            assistant_lines(&allowed)
+        );
+        server.join().expect("server drains");
+    }
+
+    /// Ctrl-C quits from any state, including with an approval pending,
+    /// and it means that in the terminal rather than being a chord the
+    /// TUI forgot. Unmapped chords map to nothing instead of guessing.
+    #[test]
+    fn the_tui_key_path_maps_control_c_and_drops_the_rest() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputKey::ControlC),
+            "ctrl-c is the one chord that quits"
+        );
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            None,
+            "an unnamed chord is dropped rather than guessed at"
+        );
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
+            None,
+            "and a key the surface does not name"
+        );
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            Some(InputKey::Char('y')),
+            "while an ordinary character still reaches the composer"
+        );
+    }
+
+    /// Esc leaves the terminal surface, unless something modal is up.
+    ///
+    /// The surface needs a way out that is not a chord, and Esc is the
+    /// one an operator reaches for. It must not become a quit while an
+    /// approval is pending or the palette is open: there it means "cancel
+    /// this", and swallowing it would discard the prompt — the same class
+    /// of wedge as an unanswerable approval, in the opposite direction.
+    #[test]
+    fn escape_quits_unless_something_modal_is_up() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut idle = session(&dir, None);
+        assert!(
+            crate::tui_step(&mut idle, escape(), &mut draw),
+            "an idle surface leaves on Esc"
+        );
+
+        // With an approval pending, Esc cancels the call instead.
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"printf must-not-run\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let pending_dir = scratch();
+        let mut pending = session(&pending_dir, Some(mock_live_on("m1", &base_url)));
+        pending.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut pending, "run it");
+        assert!(
+            pending.view.permission().is_some(),
+            "the Ask default leaves an approval on screen"
+        );
+        assert!(
+            !crate::tui_step(&mut pending, escape(), &mut draw),
+            "Esc with a prompt on screen cancels the call rather than leaving"
+        );
+        assert!(
+            pending.view.permission().is_none(),
+            "and the prompt is dismissed, not stranded"
+        );
+        assert!(
+            !assistant_lines(&pending)
+                .iter()
+                .any(|line| line.contains("must-not-run")),
+            "a cancelled call never ran: {:?}",
+            assistant_lines(&pending)
+        );
+        server.join().expect("server drains");
+    }
+
     /// Unique, self-cleaning scratch space for one test.
     ///
     /// The guard removes the directory when the binding goes out of scope,

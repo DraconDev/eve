@@ -522,6 +522,18 @@ mod tests {
             assert_eq!(buffer.area.width, width);
             assert_eq!(buffer.area.height, height);
         }
+        // The same sizes carrying text that actually overflows them. The
+        // fixture above is short, which is why a zero-width frame with a
+        // long unbroken token panicked on a real pty before any test
+        // reached it.
+        let mut view = view_with_a_turn();
+        view.push_system(
+            "a-very-long-unbroken-token /home/dracon/Dev/eve/crates/eve-tui/src/layout.rs",
+        );
+        for (width, height) in [(0u16, 0u16), (1, 1), (1, 24), (2, 3)] {
+            let buffer = draw_view(&view, width, height);
+            assert_eq!(buffer.area.height, height);
+        }
     }
 
     #[test]

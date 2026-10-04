@@ -70,32 +70,25 @@ pub fn wrapped_rows(text: &str, width: usize) -> u16 {
             } else if used + 1 + word_width <= width {
                 used += 1 + word_width;
             } else {
-                rows += 1;
+                rows = rows.saturating_add(1);
                 used = word_width;
             }
-            // A word that cannot fit at all is broken by character.
-            while used > width {
-                rows += 1;
-                used = display_width(strip_columns(word, width).1);
+            // A word wider than the window is broken into as many rows as
+            // it needs — by arithmetic, not by re-splitting it. A loop
+            // here re-derived the same remainder from the same word and
+            // never finished: `rows` climbed to `u16::MAX` and the frame
+            // panicked with an overflow on any terminal too narrow to
+            // hold the word, which includes a pty with no window size.
+            if word_width > width {
+                let extra = word_width - 1;
+                let added = u16::try_from(extra / width).unwrap_or(u16::MAX);
+                rows = rows.saturating_add(added);
+                used = (extra % width) + 1;
             }
         }
-        rows += 1;
+        rows = rows.saturating_add(1);
     }
     rows.max(1)
-}
-
-/// The first columns of `word` and the remainder after them, by display
-/// width rather than byte offset.
-fn strip_columns(word: &str, width: usize) -> (&str, &str) {
-    let mut taken: usize = 0;
-    for (offset, character) in word.char_indices() {
-        let next = taken + display_width(&character.to_string());
-        if next > width {
-            return (&word[..offset], &word[offset..]);
-        }
-        taken = next;
-    }
-    (word, "")
 }
 
 /// Splits the frame bottom-up: input first, then the permission hint,

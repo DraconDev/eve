@@ -2008,7 +2008,7 @@ fn discover_live() -> Result<Option<session::LiveProvider>, String> {
 /// `guard_stdout` gives the alternate screen and cooked mode back on a
 /// clean return, an early exit and an unwind alike.
 fn run_tui(root: &Path) {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::event::{self, Event, KeyEventKind};
     use eve_web::view::SessionView;
     use ratatui::backend::CrosstermBackend;
     use ratatui::Terminal;
@@ -2064,39 +2064,76 @@ fn run_tui(root: &Path) {
                 std::process::exit(1);
             }
         };
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
-                {
-                    break;
-                }
-                match key.code {
-                    KeyCode::Esc => break,
-                    KeyCode::Enter => {
-                        let text = chat.view.take_input();
-                        if !text.trim().is_empty() {
-                            // The callback draws every chunk as it lands,
-                            // which is what makes the answer stream in
-                            // rather than appearing all at once.
-                            let mut draw = |view: &SessionView| redraw(&mut terminal, view);
-                            chat.submit(&text, &mut draw);
-                            redraw(&mut terminal, &chat.view);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        chat.view.backspace();
-                    }
-                    KeyCode::Char(character) => {
-                        chat.view.insert_char(character);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+        let Event::Key(key) = event else {
+            // A resize is not a key: the next loop draws at the new size.
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
         }
+        let mut draw = |view: &SessionView| redraw(&mut terminal, view);
+        if tui_step(&mut chat, key, &mut draw) {
+            break;
+        }
+        redraw(&mut terminal, &chat.view);
     }
     guard.restore();
+}
+
+/// One keystroke from the terminal into the session, redrawing through
+/// `draw` as the view changes. Returns true when the key means "quit".
+///
+/// The driver owns no key logic: it translates and hands over. That is
+/// what makes an Ask approval answerable here — a driver that decides
+/// `y` and `n` for itself, or skips the session's key path, strands the
+/// operator on a paused chain with the prompt still drawn and no way
+/// out, and nothing else in the binary would notice.
+pub(crate) fn tui_step(
+    chat: &mut session::ChatSession,
+    key: crossterm::event::KeyEvent,
+    draw: &mut dyn FnMut(&eve_web::view::SessionView),
+) -> bool {
+    use eve_web::view::InputKey;
+    let Some(input) = tui_input_key(key) else {
+        return false;
+    };
+    // Esc leaves the surface, but only when nothing modal is up: with an
+    // approval pending or the palette open, Esc is how the operator
+    // cancels *that*, and swallowing it into a quit would throw away the
+    // prompt instead of dismissing it. Ctrl-C always quits.
+    if input == InputKey::Esc && chat.view.permission().is_none() && !chat.view.palette_is_open() {
+        return true;
+    }
+    chat.handle_key(input, draw)
+}
+
+/// One crossterm keystroke as the view model's `InputKey`.
+///
+/// `None` means "no key" — a function key, a release, or a modifier
+/// combination the surface does not name — and the driver drops it
+/// rather than inventing a meaning. Ctrl-C maps to `ControlC`, which the
+/// session answers with "quit", so Ctrl-C is the one chord that means
+/// the same thing everywhere.
+pub(crate) fn tui_input_key(key: crossterm::event::KeyEvent) -> Option<eve_web::view::InputKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use eve_web::view::InputKey;
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') => Some(InputKey::ControlC),
+            _ => None,
+        };
+    }
+    match key.code {
+        KeyCode::Char(character) => Some(InputKey::Char(character)),
+        KeyCode::Enter => Some(InputKey::Enter),
+        KeyCode::Backspace => Some(InputKey::Backspace),
+        KeyCode::Esc => Some(InputKey::Esc),
+        KeyCode::Left => Some(InputKey::Left),
+        KeyCode::Right => Some(InputKey::Right),
+        KeyCode::Up => Some(InputKey::Up),
+        KeyCode::Down => Some(InputKey::Down),
+        _ => None,
+    }
 }
 
 fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
