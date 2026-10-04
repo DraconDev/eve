@@ -26,9 +26,15 @@ pub use eve_core::ids::PluginId;
 pub use eve_core::resync::{JoinReport, ResyncReducer};
 pub use eve_core::{EventEnvelope, EventKind, Sequence, SessionId, SpineEvent};
 
-/// Host contract version. Handshakes match it exactly; a future
-/// version negotiates and keeps these v1 tags frozen.
-pub const CONTRACT_VERSION: u32 = 1;
+/// Host contract version. Handshakes match it exactly.
+///
+/// Version 2 adds the `tui` frontend kind. The v1 tags (`rpc`,
+/// `headless`) are unchanged and stay frozen: a v2 host still refuses a
+/// v1 hello as `IncompatibleContract`, and a v1 frontend keeps working
+/// against a v1-capable host. Adding a kind widens what a hello may say
+/// without changing what an existing one means, so it is a version bump
+/// rather than a silent extension.
+pub const CONTRACT_VERSION: u32 = 2;
 /// Upper bound on events per `replay` call; past it the result flags
 /// `truncated` instead of growing without bound (viewport discipline).
 pub const MAX_REPLAY_EVENTS: usize = 4096;
@@ -39,6 +45,9 @@ pub const MAX_REPLAY_EVENTS: usize = 4096;
 pub enum FrontendKind {
     Rpc,
     Headless,
+    /// The terminal surface. Added at contract version 2; the v1 kinds
+    /// above are untouched.
+    Tui,
 }
 
 impl FrontendKind {
@@ -48,6 +57,7 @@ impl FrontendKind {
         match self {
             Self::Rpc => "rpc",
             Self::Headless => "headless",
+            Self::Tui => "tui",
         }
     }
 
@@ -57,6 +67,7 @@ impl FrontendKind {
         match tag {
             "rpc" => Ok(Self::Rpc),
             "headless" => Ok(Self::Headless),
+            "tui" => Ok(Self::Tui),
             _ => Err(HostError::UnknownKind(tag.to_string())),
         }
     }

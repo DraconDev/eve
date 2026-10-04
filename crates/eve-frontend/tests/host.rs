@@ -143,7 +143,17 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
     assert_eq!(grant.kind, FrontendKind::Headless);
     assert_eq!(grant.granted, all_caps());
 
-    for bad in [0, 2, u32::MAX] {
+    // Every wrong version is refused, and the wrong versions are derived
+    // from the constant rather than written as literals. A hardcoded `2`
+    // was correct while the contract sat at 1 and silently became the
+    // *current* version the moment it moved — turning this negative case
+    // into a positive one that unwraps a successful handshake.
+    for bad in [
+        0,
+        CONTRACT_VERSION.saturating_sub(1),
+        CONTRACT_VERSION.saturating_add(1),
+        u32::MAX,
+    ] {
         assert_eq!(
             Session::handshake(
                 &set_dir,
@@ -183,6 +193,7 @@ fn handshake_negotiates_exact_version_and_echoes_kind() {
 fn wire_tags_are_pinned() {
     assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
     assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
+    assert_eq!(FrontendKind::Tui.wire_tag(), "tui");
     assert_eq!(Capability::History.wire_tag(), "history");
     assert_eq!(Capability::LiveEvents.wire_tag(), "live-events");
     assert_eq!(Capability::SessionInfo.wire_tag(), "session-info");
@@ -622,4 +633,51 @@ fn every_capability_tag_parses_back_to_itself() {
         "the grant is the request verbatim: the host does no filtering of its own"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The success direction of `FrontendKind::parse`, pinned for every
+/// kind — the counterpart to `every_capability_tag_parses_back_to_itself`
+/// for the other hand-typed tag on the wire.
+///
+/// `wire_tags_are_pinned` reads each literal back out of `wire_tag`
+/// without ever going through `parse`, so swapping two arms of `parse`
+/// leaves it green while every caller is handed the wrong kind — and the
+/// host echoes that kind into its grant and its log, so the mistake
+/// propagates silently. `parse` is the only place an unknown or
+/// mis-routed tag can be caught, so the round-trip is asserted there.
+///
+/// The `tui` kind added at contract version 2 is included: a new tag
+/// with no round-trip assertion is exactly the case this covers.
+#[test]
+fn every_frontend_kind_tag_parses_back_to_itself() {
+    let all = [FrontendKind::Rpc, FrontendKind::Headless, FrontendKind::Tui];
+    for kind in all {
+        let tag = kind.wire_tag();
+        assert_eq!(
+            FrontendKind::parse(tag).expect("a pinned tag parses"),
+            kind,
+            "{tag} must parse back to {kind:?}, or a frontend is silently \
+             attached to the wrong surface"
+        );
+    }
+
+    // Distinct tags, or the round-trip above would still pass while two
+    // kinds shared a name on the wire.
+    let mut tags: Vec<&str> = all.iter().map(|k| k.wire_tag()).collect();
+    let total = tags.len();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(
+        tags.len(),
+        total,
+        "every kind has its own wire tag: {tags:?}"
+    );
+
+    // The v1 tags are frozen: adding `tui` widened the set, it did not
+    // rename anything a v1 host or frontend already spoke.
+    assert_eq!(FrontendKind::Rpc.wire_tag(), "rpc");
+    assert_eq!(FrontendKind::Headless.wire_tag(), "headless");
+
+    // And the bump is the one the contract records.
+    assert_eq!(CONTRACT_VERSION, 2, "the terminal kind landed at version 2");
 }

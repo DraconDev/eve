@@ -433,13 +433,19 @@ impl<'a> UiRegistry<'a> {
             .collect()
     }
 
-    /// Host-owned projection for one surface mode. Web/RPC
-    /// receive rows in commit order; headless receives explicit
-    /// absence. Infallible: rows project already-validated state.
+    /// Host-owned projection for one surface mode. Web/RPC and the
+    /// terminal surface receive rows in commit order; headless receives
+    /// explicit absence. Infallible: rows project already-validated
+    /// state.
+    ///
+    /// The terminal surface projects rows rather than absence because it
+    /// draws panels, status items and prompt widgets for real — it is a
+    /// rendering surface, not a sink. Only headless has nothing to draw
+    /// into, and that is the distinction this match encodes.
     pub fn render(&self, kind: FrontendKind) -> ModeView {
         match kind {
             FrontendKind::Headless => ModeView::Null,
-            FrontendKind::Rpc => {
+            FrontendKind::Rpc | FrontendKind::Tui => {
                 let mut ordered: Vec<(&(PluginId, String), &Entry)> = self.entries.iter().collect();
                 ordered.sort_by_key(|(_, entry)| entry.seq);
                 ModeView::Rows(

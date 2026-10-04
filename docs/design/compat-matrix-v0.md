@@ -19,7 +19,7 @@ a silent hang, never a silent downgrade.
 | Plugin manifest | absent `manifest_version` | `"manifest_version": 1` | absent (v0) or `1`, same shape | any other value refused explicitly |
 | Provider wire | implicit v0 (no version field) | same | bad values fail: the strict parser rejects a non-integer, a truncated object, and trailing bytes | refused by the wire validator |
 | MCP | protocolVersion `2025-03-26` | same (external spec, pinned) | exact echo only | negotiate fails, no calls issued |
-| Frontend contract | — | `CONTRACT_VERSION = 1` | exact match; unknown capability tags fail the hello | `Version`/`Capability` refusal, no session |
+| Frontend contract | — | `CONTRACT_VERSION = 2` | exact match; unknown capability tags fail the hello | `Version`/`Capability` refusal, no session |
 
 ## Capability negotiation (explicit on every surface)
 

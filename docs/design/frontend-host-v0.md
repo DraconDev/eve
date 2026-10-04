@@ -33,15 +33,20 @@ read.
 
 ## Handshake and capabilities
 
-- `CONTRACT_VERSION: u32 = 1`. `FrontendHello { name, kind,
+- `CONTRACT_VERSION: u32 = 2`. Version 2 adds the `tui` frontend kind;
+  the v1 tags are unchanged and frozen. `FrontendHello { name, kind,
   contract_version, want }`; the host grants only an exact version
   match — anything else fails as `IncompatibleContract { have, want
   }`. Strict v0: forward compatibility is a named future version's
   job, not a silent assumption.
-- `FrontendKind::{Rpc, Headless}` with wire tags `"rpc" | "headless"`.
-  Unknown kind strings are refused visibly (`UnknownKind`); the
-  negotiated kind is echoed back and stays attached to the session.
-  The web adapter uses the RPC/read projection contract.
+- `FrontendKind::{Rpc, Headless, Tui}` with wire tags
+  `"rpc" | "headless" | "tui"`. Unknown kind strings are refused
+  visibly (`UnknownKind`); the negotiated kind is echoed back and stays
+  attached to the session. The web adapter uses the RPC/read projection
+  contract. `Tui` is the terminal surface, and it projects UI
+  contributions as rows exactly as `Rpc` does — only `Headless` is
+  explicit absence, because it is the one kind with nothing to draw
+  into (`Registry::render`).
 - `Capability::{History, LiveEvents, SessionInfo}` with wire tags
   `"history" | "live-events" | "session-info"`. Unknown capability
   strings are refused (`UnknownCapability`). Calls without the
@@ -50,9 +55,11 @@ read.
   version match and echoed kind in
   `handshake_negotiates_exact_version_and_echoes_kind`).
 - Per-kind obligations (documented, enforced where checkable): the
-  web/RPC projection honors `truncated` by re-requesting with `after`;
-  headless never blocks on input. v0 checks: kind echoed, unknown
-  kinds refused, truncation flagged.
+  web/RPC and terminal projections honor `truncated` by re-requesting
+  with `after`; headless never blocks on input. v0 checks: kind
+  echoed, unknown kinds refused, truncation flagged, and every kind tag
+  pinned and round-tripped
+  (`every_frontend_kind_tag_parses_back_to_itself`).
 
 ## Session reads (all through the resync paths, EVE-14)
 
@@ -111,7 +118,9 @@ path; web presentation state is a projection, not a second event source.
 
 ## Compatibility promise
 
-v1 readers accept exactly v1 tags. Any future version bumps
-`CONTRACT_VERSION`, keeps this module's v1 tags frozen, and
-negotiates — v1 frontends keep working against a v1-capable host.
-The schema test pins every wire tag byte-for-byte.
+v1 readers accept exactly v1 tags. Version 2 is the current version:
+it widens the set of kinds a hello may declare with `tui`, and leaves
+every v1 tag byte-for-byte unchanged, so a v1 frontend still works
+against a v1-capable host. Any future version bumps
+`CONTRACT_VERSION` again, keeps the v1 and v2 tags frozen, and
+negotiates. The schema test pins every wire tag byte-for-byte.
