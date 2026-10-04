@@ -109,8 +109,8 @@ that extends the current line while every earlier row stays untouched
 (`streaming_extends_the_last_row_and_never_rewrites_earlier_ones`).
 Word wrapping is pinned separately because it is where a reader sees a
 typo — a dropped space between words
-(`wrapped_lines_keep_their_words_and_their_width`). Wrapping is owned by the view
-(`visual_rows`: word-aware, wide-safe, `\n`-splitting), shared by
+(`wrapped_lines_keep_their_words_and_their_width`). Wrapping is one engine in `eve-tui`
+(`layout::wrap_row_text`: word-aware, wide-safe, `\n`-splitting), shared by
 the height count, the renderer, the input box, and the caret, so
 counting and drawing agree by construction instead of tracking the
 widget's internal wrapper. Unicode flows through `unicode-width`

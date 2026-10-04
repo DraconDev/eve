@@ -12,7 +12,7 @@ use crate::layout::{
     wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use eve_web::view::{ChatLine, Role, SessionView};
-use ratatui::buffer::Cell;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -275,14 +275,19 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
     let inner = Rect {
-        x: area.x + 1,
-        y: area.y + 1,
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
         width: area.width.saturating_sub(2),
         height: area.height.saturating_sub(2),
     };
     let Some((row, column)) = caret_at else {
         return;
     };
+    // The caret has to name a cell the terminal will draw, and the
+    // window's last column is not always one: when a row is full, the
+    // cell after the last glyph belongs to that glyph, and ratatui skips
+    // those cells when it draws. A block there is a block on nothing.
+    let column = column.min(caret_column_cap(frame.buffer_mut(), inner, row));
     // The block is a caret the terminal cannot refuse to draw, and it goes
     // on the cell the next character will occupy.
     //
@@ -302,6 +307,40 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
     if let Some((x, y)) = cell_position(inner, row, column) {
         frame.set_cursor_position(ratatui::layout::Position::new(x, y));
     }
+}
+
+/// The furthest column a caret can sit on this row and still land on a
+/// cell that gets drawn: the blank cell after the row's text, or the last
+/// glyph's own cell when the row fills the window.
+///
+/// Read from the cells the widget wrote rather than from the row's text:
+/// a two-column glyph occupies two cells, the second of which is blank
+/// and skipped by the draw, so the last column of the window is only a
+/// caret's cell when the row ends before it.
+fn caret_column_cap(buffer: &Buffer, inner: Rect, row: usize) -> usize {
+    if inner.width == 0 || inner.height == 0 {
+        return 0;
+    }
+    // `row` is the draft's; the buffer is addressed in the frame's
+    // coordinates, so the text area's origin comes into it.
+    let edge = inner.x.saturating_add(inner.width);
+    let y = inner
+        .y
+        .saturating_add(u16::try_from(row).unwrap_or(u16::MAX))
+        .min(inner.y.saturating_add(inner.height).saturating_sub(1));
+    for x in (inner.x..edge).rev() {
+        let cell = &buffer[(x, y)];
+        if cell.symbol() == " " {
+            continue;
+        }
+        // A wide glyph claims the cells it spans: the caret cannot sit on
+        // any of them but the first.
+        let glyph = u16::try_from(display_width(cell.symbol()).max(1)).unwrap_or(1);
+        let after = x.saturating_add(glyph);
+        return usize::from(if after >= edge { x } else { after }) - usize::from(inner.x);
+    }
+    // An empty row: the caret belongs at its start.
+    0
 }
 
 /// The cell a draft's row and column name, clamped to the composer's text
@@ -923,6 +962,17 @@ mod tests {
     /// from its start: the buffer, the cell drawn as the caret, where the
     /// terminal cursor went, and the draft's column zero.
     fn composer(draft: &str, caret: usize) -> (Buffer, (usize, usize), (usize, usize), usize) {
+        composer_in(draft, caret, 20, 9)
+    }
+
+    /// [`composer`] in a window of the given size, for the cases where the
+    /// window is what makes the case — a full row, a narrow composer.
+    fn composer_in(
+        draft: &str,
+        caret: usize,
+        width: u16,
+        height: u16,
+    ) -> (Buffer, (usize, usize), (usize, usize), usize) {
         let mut view = SessionView::new();
         view.push_user("a question");
         for character in draft.chars() {
@@ -938,8 +988,8 @@ mod tests {
         let area = Rect {
             x: 0,
             y: 0,
-            width: 20,
-            height: 9,
+            width,
+            height,
         };
         let input = regions(area, &view).input;
         let backend = TestBackend::new(area.width, area.height);
@@ -1080,6 +1130,55 @@ mod tests {
             "the terminal cursor on the first row"
         );
         assert_eq!(on_second_cursor, on_second, "and on the second");
+    }
+
+    /// A caret at the end of a full row of wide glyphs lands on a
+    /// glyph, not on the blank half of one.
+    ///
+    /// The window's last column is not automatically a caret's cell. A
+    /// two-column glyph occupies two cells and the second of them is
+    /// blank and skipped by the draw, so a caret clamped to the last
+    /// column lands there — and a block on a skipped cell never reaches
+    /// the terminal, which is an invisible caret at the end of a row.
+    #[test]
+    fn a_full_row_of_wide_glyphs_still_shows_the_caret() {
+        // A six-column window has a four-column composer, so the first two
+        // two-column glyphs fill its first row exactly and the third
+        // wraps.
+        let glyph = "\u{754c}";
+        let draft = format!("{glyph}{glyph}{glyph}");
+        let (buffer, (row, column), cursor, left) = composer_in(&draft, 2, 6, 9);
+        assert_eq!(
+            cursor,
+            (row, column),
+            "the terminal cursor is on the same cell"
+        );
+        assert_eq!(column - left, 2, "on the glyph itself");
+        let cell = (
+            u16::try_from(column).expect("a small column"),
+            u16::try_from(row).expect("a small row"),
+        );
+        assert_eq!(
+            buffer[cell].symbol(),
+            glyph,
+            "and the marked cell holds a glyph, so the block is drawn"
+        );
+
+        // At the end of the draft the caret is on the blank cell after the
+        // wrapped glyph: a blank cell is one a terminal can draw, unlike
+        // the cell a wide glyph owns.
+        let (buffer, (row, column), _, left) = composer_in(&draft, 3, 6, 9);
+        assert_eq!(row, cursor.0 + 1, "on the second row");
+        assert_eq!(column - left, 2, "just past that row's glyph");
+        let cell = (
+            u16::try_from(column).expect("a small column"),
+            u16::try_from(row).expect("a small row"),
+        );
+        assert_eq!(
+            buffer[cell].symbol(),
+            " ",
+            "which is the cell the next character would occupy"
+        );
     }
 
     /// The rows the transcript counts and the rows it draws agree, for

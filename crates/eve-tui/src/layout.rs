@@ -758,6 +758,33 @@ mod tests {
             wrap_row_text_with_caret("", 20, 20, Some(0)),
             (vec![String::new()], Some((0, 0)))
         );
+
+        // A *wrapped* row carrying a wide glyph: the second row's column
+        // is measured from that row's own start, and the row's end is a
+        // display width. Counting characters instead is a column short
+        // for every wide glyph already behind the caret.
+        let mixed = "aa \u{754c} bb";
+        assert_eq!(
+            wrap_row_text_with_caret(mixed, 6, 6, Some(5)).0,
+            vec!["aa \u{754c}".to_string(), "bb".to_string()]
+        );
+        // chars: a(0) a(1) space(2) \u{754c}(3) space(4) b(5) b(6)
+        for (caret, row, column) in [(3, 0, 3), (4, 0, 5), (5, 1, 0), (6, 1, 1), (7, 1, 2)] {
+            assert_eq!(
+                wrap_row_text_with_caret(mixed, 6, 6, Some(caret)).1,
+                Some((row, column)),
+                "caret at char {caret} of {mixed:?} is row {row}, column {column}"
+            );
+        }
+
+        // A combining mark moves the caret not at all, on a wrapped row
+        // either.
+        let combining = "aa e\u{301} bb";
+        assert_eq!(
+            wrap_row_text_with_caret(combining, 6, 6, Some(4)).1,
+            wrap_row_text_with_caret(combining, 6, 6, Some(5)).1,
+            "the mark is not a column"
+        );
     }
 
     #[test]
