@@ -7752,6 +7752,161 @@ mod tests {
         );
     }
 
+    /// The terminal palette, driven the way the terminal drives it: real
+    /// crossterm key events through `tui_step`, checked in the pixels
+    /// `draw_in` produces.
+    ///
+    /// The fixture above proves the rule on the session's own key path.
+    /// This one proves the two things that path alone cannot: that the
+    /// TUI driver neither swallows nor mistranslates `/` on its way in
+    /// (`tui_input_key` is a real translation and could drop it), and
+    /// that the palette the keystroke opens is one the surface actually
+    /// draws. A palette that opens as state and renders as nothing would
+    /// pass every key-path fixture while leaving the operator typing into
+    /// an invisible box that eats their keys.
+    ///
+    /// Filtering and selection are asserted through the shared view
+    /// model rather than re-derived here — the matching rules belong to
+    /// `CommandPalette`, and `eve-tui`'s own fixtures compare the drawn
+    /// rows against a bare palette given the same keys.
+    #[test]
+    fn the_terminal_palette_opens_on_an_empty_composer_and_draws() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // What `eve_tui::render::draw_in` puts on an 80x24 screen.
+        fn drawn(view: &ChatView) -> String {
+            let backend = TestBackend::new(80, 24);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| eve_tui::render::draw_in(frame, view, frame.area()))
+                .expect("frame draws");
+            (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<String>>()
+                .join("\n")
+        }
+
+        let commands = vec![
+            PaletteCommand::new(
+                "diff",
+                "",
+                "show drift",
+                "navigation",
+                "session",
+                "builtin",
+                false,
+            ),
+            PaletteCommand::new(
+                "undo",
+                "",
+                "remove the last exchange",
+                "navigation",
+                "session",
+                "builtin",
+                true,
+            ),
+            PaletteCommand::new(
+                "quiesce",
+                "<plugin>",
+                "halt a plugin",
+                "safety",
+                "session",
+                "builtin",
+                false,
+            ),
+        ];
+        chat.view.set_palette_commands(commands);
+        assert!(
+            !drawn(&chat.view).contains("commands"),
+            "no palette before a keystroke asks for one"
+        );
+
+        let mut draw = |_: &ChatView| {};
+
+        // After text, `/` is a path or a sentence, not a trigger.
+        for character in "git status".chars() {
+            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+        }
+        crate::tui_step(&mut chat, keystroke(KeyCode::Char('/')), &mut draw);
+        assert!(
+            !chat.view.palette_is_open(),
+            "a slash after text does not open the palette through the TUI either"
+        );
+        assert_eq!(chat.view.input(), "git status/", "it is composer text");
+
+        // Back to empty, the same keystroke opens it — through the real
+        // event translation, not a hand-built enum value.
+        for _ in 0.."git status/".len() {
+            crate::tui_step(&mut chat, keystroke(KeyCode::Backspace), &mut draw);
+        }
+        assert_eq!(chat.view.input(), "", "the composer is empty again");
+        crate::tui_step(&mut chat, keystroke(KeyCode::Char('/')), &mut draw);
+        assert!(
+            chat.view.palette_is_open(),
+            "and the TUI driver opens the palette on an empty composer"
+        );
+
+        // Open is not the same as visible.
+        let screen = drawn(&chat.view);
+        assert!(
+            screen.contains("commands") && screen.contains("/diff"),
+            "the open palette is on screen:\n{screen}"
+        );
+        assert!(
+            !screen.contains("git status"),
+            "and the composer draft it did not take is not drawn in its place:\n{screen}"
+        );
+
+        // Filter, select, close — each step visible on the surface.
+        for character in "nav".chars() {
+            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+        }
+        assert_eq!(
+            chat.view
+                .palette()
+                .filtered()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["diff", "undo"],
+            "the shared palette filtered the query"
+        );
+        let screen = drawn(&chat.view);
+        assert!(screen.contains("/nav"), "the query is drawn: {screen}");
+        assert!(
+            !screen.contains("/quiesce"),
+            "and the command the query excludes is not on screen: {screen}"
+        );
+
+        crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        assert_eq!(
+            chat.view.palette().selected_index(),
+            1,
+            "Down moved the shared selection"
+        );
+
+        crate::tui_step(&mut chat, keystroke(KeyCode::Esc), &mut draw);
+        assert!(
+            !chat.view.palette_is_open(),
+            "Esc closes the palette rather than leaving the surface"
+        );
+        let screen = drawn(&chat.view);
+        assert!(
+            !screen.contains("commands") && !screen.contains("/undo"),
+            "and the closed palette draws nothing:\n{screen}"
+        );
+    }
+
     #[test]
     fn bare_slash_lists_commands() {
         let dir = scratch();

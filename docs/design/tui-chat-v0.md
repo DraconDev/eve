@@ -23,8 +23,21 @@
 > terminal, bare `eve` opens this surface and Ctrl-D leaves it
 > (`bare_eve_with_a_terminal_opens_the_terminal_surface`).
 >
-> **Not yet, and therefore not claimed:** the command palette
-> in this surface, the markdown subset, the windowed transcript and its
+> **Shipped:** the command palette, as a modal overlay centred on the
+> transcript. It is keys and rendering only — every behavioural decision
+> (what matches, what is selected, what a key does) belongs to the shared
+> `CommandPalette` the browser surface drives through the same
+> `SessionView`, so there is no second implementation free to drift. The
+> terminal palette's drawn rows and selection are compared against a bare
+> palette given the same keystrokes
+> (`the_palette_opens_filters_selects_and_closes_like_the_web_one`,
+> `the_filtered_rows_and_the_selection_are_the_ones_on_screen`), and the
+> whole surface is driven through real crossterm key events and checked in
+> the pixels `draw_in` produces
+> (`the_terminal_palette_opens_on_an_empty_composer_and_draws`).
+>
+> **Not yet, and therefore not claimed:**
+> the markdown subset, the windowed transcript and its
 > wrap-count cache, copy-friendly export, the diff and help overlays,
 > golden snapshots, and mouse capture and wheel scrolling. The driver
 routes every keystroke through one

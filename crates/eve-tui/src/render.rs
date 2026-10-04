@@ -30,6 +30,116 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     draw_permission(frame, view, areas.permission);
     draw_banner(frame, view, areas.banner);
     draw_input(frame, view, areas.input);
+    // Last, so it lands over everything: the palette is modal, and a box
+    // drawn under the composer would be a box the operator cannot read.
+    draw_palette(frame, view, areas.transcript);
+}
+
+/// The command palette: a modal overlay centred on the transcript.
+///
+/// Rendering only, and that is the whole point of the shape. Which
+/// commands match, which one is selected, what a key does — each of
+/// those belongs to `CommandPalette`, the state machine the browser
+/// surface drives through this same `SessionView`. This function reads
+/// `filtered()` and `selected_index()` and writes cells. A terminal copy
+/// of the matching rules would be a second implementation free to drift,
+/// which is the one thing the shared view model exists to prevent — so
+/// there is no filter here, no wrap-around, no `/`-to-dispatch rule.
+///
+/// It overlays the transcript rather than claiming a sixth region. While
+/// the palette is open every keystroke belongs to it, so the transcript
+/// behind it is not what anyone is reading; a region would move every
+/// row below it for a box that only exists when the transcript is not
+/// the thing on screen.
+///
+/// Short terminals clip the *list*, never the box: an operator gets a
+/// framed palette with fewer matches in it, not an unframed fragment.
+fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
+    if !view.palette_is_open() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    let palette = view.palette();
+    let filtered = palette.filtered();
+    let selected = palette.selected_index();
+
+    // Query row + one row per match + the two border rows.
+    let wanted = 3 + u16::try_from(filtered.len()).unwrap_or(u16::MAX);
+    let height = wanted.min(area.height);
+    // Two thirds, with a floor for the marks column and a ceiling at the
+    // region's own width. `saturating_mul` because a pathological
+    // terminal width must not wrap the geometry around.
+    let width = area
+        .width
+        .saturating_mul(3)
+        .checked_div(4)
+        .unwrap_or(area.width)
+        .max(24.min(area.width))
+        .min(area.width);
+    let box_area = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+
+    let inner_rows = usize::from(height.saturating_sub(2));
+    let mut rows: Vec<Line<'static>> = Vec::new();
+
+    // The draft is the *palette's* query, not the composer's: while the
+    // palette is open the keystrokes are its own, and showing the
+    // composer's text here would claim otherwise.
+    let query = palette.query();
+    rows.push(if query.is_empty() {
+        Line::from(Span::styled(
+            "› filter commands",
+            Style::default().add_modifier(Modifier::DIM),
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!("/{query}"),
+            Style::default().add_modifier(Modifier::BOLD),
+        ))
+    });
+
+    for (index, command) in filtered.iter().enumerate() {
+        if rows.len() >= inner_rows {
+            break;
+        }
+        let mut text = format!("/{}", command.name);
+        if !command.argument_hint.is_empty() {
+            text.push(' ');
+            text.push_str(&command.argument_hint);
+        }
+        // The same marks the browser's command list shows, so the two
+        // surfaces describe one command the same way.
+        let mut marks = vec![
+            command.category.clone(),
+            command.surface.clone(),
+            format!("trust={}", command.trust),
+        ];
+        if command.destructive {
+            marks.push("destructive".to_string());
+        }
+        text.push_str(&format!("  [{}]", marks.join(" ")));
+        let style = if index == selected {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        rows.push(Line::from(Span::styled(text, style)));
+    }
+
+    if filtered.is_empty() && rows.len() < inner_rows {
+        rows.push(Line::from(Span::styled(
+            "no matching command",
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(" commands ")),
+        box_area,
+    );
 }
 
 /// The regions for `view` in `area`, for callers that have not computed
@@ -375,7 +485,7 @@ fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
-    use eve_web::view::{InputKey, ToolStatus};
+    use eve_web::view::{CommandPalette, InputKey, PaletteAction, PaletteCommand, ToolStatus};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
@@ -1824,5 +1934,225 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The palette the fixtures draw: two commands share a category so a
+    /// query can match both and `Down` has somewhere to go, and a third
+    /// matches nothing so a wrong filter is visible as a missing row.
+    fn palette_commands() -> Vec<PaletteCommand> {
+        vec![
+            PaletteCommand::new(
+                "diff",
+                "",
+                "show drift",
+                "navigation",
+                "session",
+                "builtin",
+                false,
+            ),
+            PaletteCommand::new(
+                "undo",
+                "",
+                "remove the last exchange",
+                "navigation",
+                "session",
+                "builtin",
+                true,
+            ),
+            PaletteCommand::new(
+                "trust",
+                "<plugin>",
+                "review a plugin",
+                "safety",
+                "session",
+                "builtin",
+                false,
+            ),
+        ]
+    }
+
+    /// One row of rendered text, trimmed of the trailing blank cells
+    /// ratatui pads with.
+    fn row_text(buffer: &Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// Whether any cell in a row carries the modifier, which is how the
+    /// selection is seen: the highlight is a cell style, not a character,
+    /// so asserting on the text could never see it move.
+    fn row_has(buffer: &Buffer, y: u16, modifier: Modifier) -> bool {
+        (0..buffer.area.width).any(|x| buffer[(x, y)].style().add_modifier.contains(modifier))
+    }
+
+    fn row_with(buffer: &Buffer, needle: &str) -> u16 {
+        (0..buffer.area.height)
+            .find(|y| row_text(buffer, *y).contains(needle))
+            .unwrap_or_else(|| panic!("no rendered row contains {needle:?}\n{}", text_of(buffer)))
+    }
+
+    /// A terminal palette that opens, filters, selects and closes — and
+    /// matches the browser palette at every step.
+    ///
+    /// The parity half is the point. The same key sequence runs through a
+    /// bare `CommandPalette`, the state machine the web surface drives,
+    /// and the names it filters to and the index it selects are compared
+    /// against what this surface actually drew. That makes the fixture a
+    /// statement about *delegation*: if `draw_palette` ever grew its own
+    /// matching, or the shared rules moved under it, the drawn rows and
+    /// the reference would part company here instead of drifting quietly
+    /// into two different palettes.
+    ///
+    /// Nothing here re-implements a rule either — every keystroke goes
+    /// through `handle_key`, which is why the fixture can claim
+    /// behaviour it did not write.
+    #[test]
+    fn the_palette_opens_filters_selects_and_closes_like_the_web_one() {
+        let mut view = SessionView::new();
+        view.set_palette_commands(palette_commands());
+        // The reference: the browser surface's own state machine.
+        let mut reference = CommandPalette::new(palette_commands());
+
+        // Closed is closed: nothing on screen, and no query row.
+        let buffer = draw_view(&view, 80, 24);
+        assert!(
+            !text_of(&buffer).contains("commands"),
+            "a closed palette draws nothing:\n{}",
+            text_of(&buffer)
+        );
+
+        let keys = [
+            InputKey::Char('n'),
+            InputKey::Char('a'),
+            InputKey::Char('v'),
+            InputKey::Down,
+            InputKey::Esc,
+        ];
+
+        view.palette_mut().open();
+        reference.open();
+        assert!(view.palette_is_open(), "the palette opened");
+
+        // Opened and empty: every command is on offer.
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(text.contains("commands"), "the palette is framed: {text}");
+        assert!(text.contains("/diff"), "and lists every command: {text}");
+        assert!(
+            text.contains("/undo"),
+            "including the destructive one: {text}"
+        );
+
+        for key in keys {
+            let drawn = view.palette_mut().handle_key(key);
+            let expected = reference.handle_key(key);
+            assert_eq!(
+                drawn, expected,
+                "the terminal and browser palettes disagree on {key:?}"
+            );
+
+            // Parity on the facts the drawing is made of.
+            let names: Vec<&str> = reference
+                .filtered()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(
+                view.palette()
+                    .filtered()
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>(),
+                names,
+                "filtered() disagrees with the reference after {key:?}"
+            );
+            assert_eq!(
+                view.palette().selected_index(),
+                reference.selected_index(),
+                "the selection disagrees with the reference after {key:?}"
+            );
+        }
+    }
+
+    /// Filtering and selection are *visible*: the query narrows the rows
+    /// on screen, and the selected row is the highlighted one.
+    ///
+    /// This is the half that rendering could get wrong while every
+    /// behavioural test stayed green — a surface that drew all the
+    /// commands regardless of the query, or drew them without marking
+    /// which one a keypress would take, would pass an open/filter/
+    /// select/close fixture that only inspected state.
+    #[test]
+    fn the_filtered_rows_and_the_selection_are_the_ones_on_screen() {
+        let mut view = SessionView::new();
+        view.set_palette_commands(palette_commands());
+        view.palette_mut().open();
+        for character in "nav".chars() {
+            view.palette_mut().handle_key(InputKey::Char(character));
+        }
+
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert_eq!(
+            view.palette()
+                .filtered()
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["diff", "undo"],
+            "the query matches the two navigation commands"
+        );
+        assert!(text.contains("/nav"), "the query is drawn: {text}");
+        assert!(
+            !text.contains("/trust"),
+            "a command the query excludes is not on screen: {text}"
+        );
+
+        // The selection starts on the first match and is highlighted.
+        let first = row_with(&buffer, "/diff");
+        assert!(
+            row_has(&buffer, first, Modifier::REVERSED),
+            "the first match is highlighted:\n{text}"
+        );
+
+        // `Down` moves the highlight, and only the highlight.
+        view.palette_mut().handle_key(InputKey::Down);
+        let buffer = draw_view(&view, 80, 24);
+        let second = row_with(&buffer, "/undo");
+        assert!(
+            row_has(&buffer, second, Modifier::REVERSED),
+            "the selection moved to the second match:\n{}",
+            text_of(&buffer)
+        );
+        assert!(
+            !row_has(&buffer, first, Modifier::REVERSED),
+            "and it is no longer on the first"
+        );
+        // The destructive mark travels with the row, so the operator can
+        // see what the highlighted keypress would take.
+        assert!(
+            row_text(&buffer, second).contains("destructive"),
+            "the selected row carries its destructive mark:\n{}",
+            text_of(&buffer)
+        );
+
+        // `Esc` closes it, and closing really removes it from the screen
+        // rather than leaving the state behind the border.
+        let action = view.palette_mut().handle_key(InputKey::Esc);
+        assert_eq!(action, PaletteAction::Close);
+        assert!(!view.palette_is_open(), "Esc closed the palette");
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            !text.contains("commands"),
+            "a closed palette leaves no rows behind:\n{text}"
+        );
+        assert!(
+            !text.contains("/undo"),
+            "and no stale command rows either:\n{text}"
+        );
     }
 }

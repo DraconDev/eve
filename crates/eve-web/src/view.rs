@@ -434,12 +434,29 @@ impl SessionView {
             let after = (self.palette.query().len(), self.palette.selected_index());
             return before != after || !self.palette.is_open();
         }
-        // "The frame changed" is the draft's length, the caret and the
-        // offset: every editing key moves one of them, and the first
-        // character typed after a submit moves the length alone — the
-        // caret index is 1 before it and 1 after it, because the draft
-        // it is indexing is a different one.
-        let before = (self.input.len(), self.cursor, self.scroll);
+        // "The frame changed" is the draft's length, the caret, the
+        // offset, and whether the palette is open: every editing key
+        // moves one of them, and the first character typed after a
+        // submit moves the length alone — the caret index is 1 before it
+        // and 1 after it, because the draft it is indexing is a
+        // different one.
+        //
+        // The palette's open state is in that tuple because a `/` typed
+        // on an empty composer moves none of the other three: it takes
+        // the keystroke instead of inserting it, so the draft, the caret
+        // and the offset are all exactly as they were. Answering "the
+        // frame did not change" there was defensible only while nothing
+        // drew the palette — there was no frame to redraw. Once the
+        // surface renders it, the palette is most of the screen, and a
+        // `/` that reported no change left the operator pressing a key
+        // that appeared to do nothing until some unrelated key happened
+        // to force a redraw.
+        let before = (
+            self.input.len(),
+            self.cursor,
+            self.scroll,
+            self.palette.is_open(),
+        );
         match key {
             InputKey::Char(character) => {
                 // The contract claims `k`, `j`, `g` and `G` as
@@ -519,7 +536,13 @@ impl SessionView {
         // The redraw answer is "did the view change", which is what a
         // frame has to be redrawn for. A scroll the history cannot
         // satisfy reports no change: the offset did not move.
-        before != (self.input.len(), self.cursor, self.scroll)
+        before
+            != (
+                self.input.len(),
+                self.cursor,
+                self.scroll,
+                self.palette.is_open(),
+            )
     }
 
     /// Rows one page is, from the last frame's transcript region.

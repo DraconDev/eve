@@ -1953,3 +1953,50 @@ fn a_page_is_the_viewport_and_never_zero() {
     assert_eq!(view.scroll_offset(), 1, "a page is at least one row");
     assert_eq!(view.viewport_height(), 0);
 }
+
+/// A key that changes what is on screen must say so.
+///
+/// `handle_key` returns "the frame changed", and every caller uses that
+/// answer to decide whether to redraw. The `/` on an empty composer moves
+/// the draft's length not at all — it takes the keystroke instead of
+/// inserting it — so nothing about the composer changed, and the answer
+/// used to be "no change". That was consistent with a surface that drew
+/// no palette, where there was nothing new to draw. Once the terminal
+/// surface renders the palette it occupies most of the screen, and the
+/// honest answer became "changed": the operator pressed `/` and saw
+/// nothing happen until some unrelated key happened to force a redraw.
+///
+/// The rule is general, so the fixture is stated generally: the palette's
+/// open state is part of what "the view changed" means, and this pins the
+/// keystroke that depends on it.
+#[test]
+fn opening_the_palette_reports_a_frame_change() {
+    let mut view = eve_web::view::SessionView::new();
+
+    // A slash on an empty composer opens the palette and takes the key,
+    // so the composer is untouched — and the frame is not.
+    assert!(!view.palette_is_open(), "the palette starts closed");
+    assert_eq!(view.input(), "", "and the composer starts empty");
+    assert!(
+        view.handle_key(InputKey::Char('/')),
+        "a `/` that opens the palette changed the frame, so the surface \
+         must redraw: without this the palette appears to do nothing"
+    );
+    assert!(view.palette_is_open(), "the palette is open");
+    assert_eq!(view.input(), "", "and the keystroke was not composer text");
+
+    // The same key on a non-empty composer is text, and already reported
+    // a change — the rule does not double-count or regress it.
+    let mut typed = eve_web::view::SessionView::new();
+    typed.handle_key(InputKey::Char('g'));
+    typed.handle_key(InputKey::Char('i'));
+    assert!(
+        typed.handle_key(InputKey::Char('/')),
+        "a slash after text is composer text, which changes the draft"
+    );
+    assert_eq!(typed.input(), "gi/", "and it lands in the draft");
+    assert!(
+        !typed.palette_is_open(),
+        "without opening the palette: `/` after text is part of a path"
+    );
+}
