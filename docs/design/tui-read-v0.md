@@ -60,23 +60,35 @@ transcript region (`set_viewport_height`).
 - `Up` / `k` → 1 row up; `Down` / `j` → 1 row down
 - `PageUp` / `PageDown` → `view_height` rows
 - `Home` / `g` → top (`scroll_up(u16::MAX)`); `End` / `G` → re-stick
-- Mouse wheel up/down → 3 rows; all else → no-op (`false`)
+- Any key not named above → no-op (`false`)
 - Any `push_*` / `append_chunk` / `apply_event` re-sticks (unchanged)
 
-Two deviations from the list above, both because the surface is a
-composer and not a pager:
+The wheel rows this contract once listed (mouse wheel up/down → 3 rows)
+are **not** mapped: mouse capture is not enabled yet. Capturing the
+mouse costs the operator native scrollback selection, which is a
+terminal-level trade-off this surface has not settled, so the wheel
+line lives under the deviation and not in the table above. The keys
+above are unaffected.
 
-- The letter gestures need to be **repeated** (`kk`, `jj`, `gg`, `GG`).
-  `k`, `j`, `g` and `G` are the first letters of ordinary words, and a
-  TUI that swallows the `g` of "git status" cannot type. vim separates
-  gesture from text with modes; this surface has one keyboard, so the
-  first press is typed — the operator sees it — and the repeat takes the
-  letter back and scrolls. Every word stays typable
-  (`a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it`).
-- Mouse capture is **not** enabled yet, so wheel scrolling is not
-  mapped. Capturing the mouse costs the operator native scrollback
-  selection, which is a terminal-level trade-off this surface has not
-  settled; the keys above are unaffected.
+The letter gestures need to be **repeated** (`kk`, `jj`, `gg`, `GG`).
+`k`, `j`, `g` and `G` are the first letters of ordinary words, and a
+TUI that swallows the `g` of "git status" cannot type. vim separates
+gesture from text with modes; this surface has one keyboard, so the
+first press is typed — the operator sees it — and the repeat takes the
+letter back and scrolls. Every word stays typable
+(`a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it`).
+
+`scroll_up(u16::MAX)` is a request for "the top", and the window clamps
+it to the rows that exist. The clamp *counts* those rows and the
+window *draws* them, so both go through one engine with the same two
+widths: a role tag narrows the first row and nothing else. Counting
+every row at the tag-narrowed width instead gives a line that fits a
+continuation row but not the tagged first row two rows instead of one,
+and a clamp sized from that count reaches past the history it measured
+until `Home`/`gg` shows a blank transcript
+(`an_entry_counts_the_rows_it_will_draw_at_every_width`,
+`a_narrowed_first_row_is_counted_at_its_own_width`,
+`a_top_past_lines_wider_than_the_first_row_still_shows_rows`).
 
 ## Copy-friendly export
 
@@ -135,4 +147,7 @@ answers and the untyped-key no-op in the shared view model
 real crossterm events through the TUI driver
 (`the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw`), and
 the pixels that follow, including the clamped top
-(`scrolling_moves_the_window_over_the_same_history`).
+(`scrolling_moves_the_window_over_the_same_history`,
+`a_top_past_lines_wider_than_the_first_row_still_shows_rows`) and the
+count/draw agreement the clamp rests on
+(`an_entry_counts_the_rows_it_will_draw_at_every_width`).

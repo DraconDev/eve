@@ -163,7 +163,22 @@ fn break_at_columns(word: &str, width: usize) -> Option<usize> {
 /// still one row (the cursor has to have somewhere to sit). Explicit
 /// newlines split.
 pub fn wrapped_rows(text: &str, width: usize) -> u16 {
-    let rows = wrap_row_text(text, width, width).len();
+    wrapped_rows_at(text, width, width)
+}
+
+/// How many rows `text` occupies when its first row may use only
+/// `first_width` columns.
+///
+/// This is the count for anything drawn through a role tag: the tag
+/// narrows row one and nothing else. Counting those rows at `width`
+/// instead is not an approximation — it is a different number, because a
+/// line too wide for the tag but narrower than the window becomes two
+/// rows under that count and one under the drawing. A scroll clamp built
+/// on it reaches past the history it was measuring and empties the
+/// window at the top, so the count takes the same two widths the rows
+/// are built with.
+pub fn wrapped_rows_at(text: &str, first_width: usize, width: usize) -> u16 {
+    let rows = wrap_row_text(text, first_width, width).len();
     // A frame is `u16` rows tall at most, and never zero: a terminal
     // with no window size must not be able to overflow this.
     u16::try_from(rows).unwrap_or(u16::MAX).max(1)
@@ -406,6 +421,48 @@ mod tests {
         // from the same word used to spin here forever and then panic on
         // the `u16` row count.
         assert_eq!(wrapped_rows(&"\u{754c}".repeat(4), 1), 1);
+    }
+
+    /// Counting a tagged first row counts it *narrower*, which is not a
+    /// rounding of the same number.
+    ///
+    /// Anything drawn behind a role tag wraps row one against the tag's
+    /// columns and every later row against the window. Counting those
+    /// rows at the window width instead gave a line that fits a
+    /// continuation row but not the tagged first row two rows instead of
+    /// one — a clamp sized from that count reaches past the history it
+    /// measured, and the transcript's top scrolls to nothing.
+    #[test]
+    fn a_narrowed_first_row_is_counted_at_its_own_width() {
+        for text in [
+            "",
+            "short",
+            "a b c d e f g h i j k l",
+            "one\ntwo two two\nthree three",
+            &"x".repeat(40),
+            &"\u{754c}".repeat(30),
+        ] {
+            for first_width in 1..=40usize {
+                for width in 1..=40usize {
+                    assert_eq!(
+                        usize::from(wrapped_rows_at(text, first_width, width)),
+                        wrap_row_text(text, first_width, width).len(),
+                        "counted rows must equal drawn rows for {text:?} with \
+                         a first row of {first_width} and a window of {width}"
+                    );
+                }
+            }
+        }
+        // The disagreement this exists for, as numbers. A short first
+        // line takes the tag, and every line after it is drawn at the
+        // 40-column window — where 36 columns fits — so this text is
+        // three drawn rows. Counted at 35 columns for every row it is
+        // five, which is the two-row-per-line over-count that scrolled
+        // the transcript's top to nothing.
+        let text = format!("done\n{}\n{}", "x".repeat(36), "x".repeat(36));
+        assert_eq!(wrap_row_text(&text, 35, 40).len(), 3);
+        assert_eq!(usize::from(wrapped_rows_at(&text, 35, 40)), 3);
+        assert_eq!(usize::from(wrapped_rows(&text, 35)), 5);
     }
 
     /// Where the break falls, asserted against an oracle that is not the

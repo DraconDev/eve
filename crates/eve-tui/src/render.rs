@@ -7,7 +7,9 @@
 //!
 //! Contract: `docs/design/tui-chat-v0.md`.
 
-use crate::layout::{display_width, regions, wrap_row_text, wrapped_rows, Regions};
+use crate::layout::{
+    display_width, regions, wrap_row_text, wrapped_rows, wrapped_rows_at, Regions,
+};
 use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -131,8 +133,14 @@ fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
 }
 
 /// Rows `entry` occupies at `width`, counted rather than built.
+///
+/// The count takes the tag-narrowed first row the rows are built with
+/// (`wrapped_rows_at`), not the plain window width: a line that fits a
+/// continuation row but not the tagged first row is one drawn row and
+/// two counted rows, and a clamp sized from that count reaches past the
+/// history and blanks the window at the top.
 fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
-    wrapped_rows(&entry.text, entry_text_width(entry, width))
+    wrapped_rows_at(&entry.text, entry_text_width(entry, width), width)
 }
 
 /// `None` for a row that carries no tag of its own.
@@ -693,6 +701,124 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(joined(&rows[0]), "abcdefgh");
         assert_eq!(joined(&rows[1]), "ijklmnop");
+    }
+
+    /// The rows the transcript counts and the rows it draws agree, for
+    /// every role and every width — including the lines that fit the
+    /// window but not row one's tag.
+    ///
+    /// The clamp on a scroll past the top counts rows without drawing
+    /// them; the window draws them. When the two disagree, the clamp
+    /// reaches past the history and `Home`/`gg` shows an empty
+    /// transcript. Counting every row at the tag-narrowed width was one
+    /// such disagreement, and it was invisible to the single-width test
+    /// above, which is why this one asks for the entry's rows directly.
+    #[test]
+    fn an_entry_counts_the_rows_it_will_draw_at_every_width() {
+        // Lines one to five columns wider than `40 - 5`, so they only
+        // fit a continuation row; the rest are the shapes that have
+        // broken row counting before.
+        fn wide_line(width: usize) -> String {
+            let head = "the quick brown fox jumps over";
+            let mut line = head.to_string();
+            while display_width(&line) < width + 4 {
+                line.push('x');
+            }
+            line
+        }
+        for role in [Role::User, Role::Assistant, Role::System] {
+            for text in [
+                String::new(),
+                "short".to_string(),
+                wide_line(20),
+                format!("done\n{}\n", wide_line(20)),
+                wide_line(20),
+                "\u{754c}".repeat(30),
+            ] {
+                for width in 1..=64u16 {
+                    let entry = ChatLine {
+                        role,
+                        text: text.clone(),
+                    };
+                    assert_eq!(
+                        usize::from(entry_row_count(&entry, usize::from(width))),
+                        entry_rows(&entry, width).len(),
+                        "counted rows must equal drawn rows for role {role:?} \
+                         and {text:?} at width {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The top of the transcript is the top, even when the newest entry
+    /// has lines too wide for its own first row.
+    ///
+    /// This is the operator-visible half of the invariant above: a
+    /// window clamped past the history is a blank screen, not the top.
+    #[test]
+    fn a_top_past_lines_wider_than_the_first_row_still_shows_rows() {
+        // 36 columns: wider than `40 - 5` for "eve: ", narrower than the
+        // window, so only a continuation row fits these lines.
+        fn wide(index: usize) -> String {
+            let head = format!("line {index}");
+            format!("{head}{}", "x".repeat(36 - head.len()))
+        }
+        fn scrolled(rows_up: u16) -> SessionView {
+            let mut view = SessionView::new();
+            view.push_user("the question");
+            view.begin_assistant();
+            view.append_chunk("done\n");
+            for index in 1..=5 {
+                let newline = if index == 5 { "" } else { "\n" };
+                view.append_chunk(&wide(index));
+                view.append_chunk(newline);
+            }
+            view.set_viewport_height(6);
+            view.scroll_up(rows_up);
+            view
+        }
+        fn rows(view: &SessionView) -> Vec<String> {
+            text_of(&draw_view(view, 40, 9))
+                .lines()
+                .take(6)
+                .map(|row| row.trim_end().to_string())
+                .collect()
+        }
+
+        let bottom = rows(&scrolled(0));
+        assert_eq!(
+            bottom.last().map(String::as_str),
+            Some(wide(5).as_str()),
+            "unstuck, the newest row is the last line of the answer"
+        );
+        assert_eq!(
+            bottom.iter().filter(|row| !row.is_empty()).count(),
+            6,
+            "the window is full: {bottom:?}"
+        );
+
+        let at_top = rows(&scrolled(u16::MAX));
+        assert_eq!(
+            at_top.first().map(String::as_str),
+            Some("you: the question"),
+            "`Home`/`gg` shows the transcript's first row: {at_top:?}"
+        );
+        assert_eq!(
+            at_top.iter().filter(|row| !row.is_empty()).count(),
+            6,
+            "with a full window, not a blanked one: {at_top:?}"
+        );
+        assert!(
+            !at_top.iter().any(|row| row.contains(&wide(5))),
+            "and nothing from below the fold leaking in: {at_top:?}"
+        );
+
+        assert_eq!(
+            rows(&scrolled(50)),
+            at_top,
+            "a scroll past the top is the top, whatever the lines are"
+        );
     }
 
     /// The rows the layout reserves and the rows drawn here come from
