@@ -50,7 +50,12 @@ except on width change, which rebuilds once per resize.
 ## Navigation (pure event mapping, no I/O)
 
 `handle_event(&Event, view_height) -> bool` maps input to view actions
-and reports whether a redraw is needed:
+and reports whether a redraw is needed. Shipped as
+`SessionView::handle_key(InputKey) -> bool`: the view is
+transport-neutral and holds no crossterm type, the driver translates a
+keystroke into the same `InputKey` every other surface sends, and the
+viewport height a page is measured in is set from the last frame's
+transcript region (`set_viewport_height`).
 
 - `Up` / `k` → 1 row up; `Down` / `j` → 1 row down
 - `PageUp` / `PageDown` → `view_height` rows
@@ -58,8 +63,20 @@ and reports whether a redraw is needed:
 - Mouse wheel up/down → 3 rows; all else → no-op (`false`)
 - Any `push_*` / `append_chunk` / `apply_event` re-sticks (unchanged)
 
-The production guard enables mouse capture alongside raw mode and
-releases it in teardown (best-effort, idempotent).
+Two deviations from the list above, both because the surface is a
+composer and not a pager:
+
+- The letter gestures need to be **repeated** (`kk`, `jj`, `gg`, `GG`).
+  `k`, `j`, `g` and `G` are the first letters of ordinary words, and a
+  TUI that swallows the `g` of "git status" cannot type. vim separates
+  gesture from text with modes; this surface has one keyboard, so the
+  first press is typed — the operator sees it — and the repeat takes the
+  letter back and scrolls. Every word stays typable
+  (`a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it`).
+- Mouse capture is **not** enabled yet, so wheel scrolling is not
+  mapped. Capturing the mouse costs the operator native scrollback
+  selection, which is a terminal-level trade-off this surface has not
+  settled; the keys above are unaffected.
 
 ## Copy-friendly export
 
@@ -106,7 +123,16 @@ word wrap as the renderer draws it
 **Not yet gated, so not claimed:** the resize *matrix* (layout is
 degenerate-safe; a matrix of named terminal sizes is not written), the
 windowed transcript and its wrap-count cache, `copy_text` export, the
-markdown subset, navigation and mouse mapping, the palette, the
-projection-parity gate, and golden snapshots. `copy_text` and
-`CommandPalette` already exist in the shared view model; what is missing
-is the TUI-side assertion that the pixels agree with them.
+markdown subset, mouse capture and wheel mapping, the palette in this
+surface, the projection-parity gate, and golden snapshots. `copy_text`
+and `CommandPalette` already exist in the shared view model; what is
+missing is the TUI-side assertion that the pixels agree with them.
+
+Navigation *is* gated now, at both ends: the key mapping, its redraw
+answers and the untyped-key no-op in the shared view model
+(`every_contract_key_maps_to_a_view_action_and_a_redraw_answer`,
+`an_unmapped_key_changes_nothing_and_says_so`), the same keys driven as
+real crossterm events through the TUI driver
+(`the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw`), and
+the pixels that follow, including the clamped top
+(`scrolling_moves_the_window_over_the_same_history`).

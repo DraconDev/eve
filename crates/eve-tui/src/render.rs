@@ -38,10 +38,11 @@ pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect) {
 /// bare at column 0.
 ///
 /// Only the newest lines are drawn — the region's height, not the
-/// transcript's length — so a long session costs the same per frame as a
-/// short one. Scrolling and the windowed wrap cache are separate work
-/// (`tui-read-v0.md`); the pinned-to-bottom behaviour the contract
-/// requires is here.
+/// transcript's length — so a long session costs the same per frame as
+/// a short one, unless the operator has scrolled: then the window moves
+/// up by the view's offset, bounded by the rows that exist. The
+/// windowed wrap cache is separate work (`tui-read-v0.md`); the
+/// pinned-to-bottom behaviour the contract requires is here.
 fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -56,14 +57,41 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     // waiting for.
     let mut blocks: Vec<Vec<Line>> = Vec::new();
     let mut budget_left = budget;
+    // The window is anchored to the newest rows and moves up from there:
+    // the transcript's last `budget` rows, less the rows the operator has
+    // scrolled past. Anchoring is the whole contract — pinned to the
+    // latest output, oldest-first within the window — and it is also
+    // what makes scrolling mean anything: a window pinned to a long
+    // line's *first* rows has nothing above it to scroll into.
+    //
+    // Each entry contributes the slice of its rows that falls inside the
+    // window, taken from its tail, because the window's last row is the
+    // transcript's last row. A whole entry that fits is taken whole.
+    //
+    // The view may ask for more than the history holds — `Home` is
+    // `scroll_up(u16::MAX)`, the contract's way of saying "the top" — so
+    // the request is clamped to the rows above the window. Counting them
+    // is `wrapped_rows`, which never materialises a row; the wrap cache
+    // that will make this O(viewport) instead of O(transcript) is
+    // `tui-read-v0.md`'s separate item.
+    let width = usize::from(area.width);
+    let history: usize = lines
+        .iter()
+        .map(|entry| usize::from(entry_row_count(entry, width)))
+        .sum();
+    let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
+    let mut skipped = view.scroll_offset().min(reachable);
     for entry in lines.iter().rev() {
         if budget_left == 0 {
             break;
         }
         let rows = entry_rows(entry, area.width);
-        let take = rows.len().min(budget_left);
-        blocks.push(rows[..take].to_vec());
-        budget_left -= take;
+        let dropped = skipped.min(u16::try_from(rows.len()).unwrap_or(u16::MAX));
+        skipped -= dropped;
+        let end = rows.len() - usize::from(dropped);
+        let start = end.saturating_sub(budget_left);
+        blocks.push(rows[start..end].to_vec());
+        budget_left -= end - start;
     }
     blocks.reverse();
     let rows: Vec<Line> = blocks.into_iter().flatten().collect();
@@ -76,8 +104,7 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     let style = style_for(entry.role);
     let width = usize::from(width);
     let tag = tag_for(entry.role);
-    let indent = tag.map_or(0, |tag| display_width(tag) + 1);
-    let mut rows = wrap_rows(&entry.text, width.saturating_sub(indent).max(1), width);
+    let mut rows = wrap_rows(&entry.text, entry_text_width(entry, width), width);
     if let Some(tag) = tag {
         if let Some(first) = rows.first_mut() {
             let mut spans = vec![Span::styled(
@@ -91,6 +118,21 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     rows.into_iter()
         .map(|spans| Line::from(spans).style(style))
         .collect()
+}
+
+/// The columns one entry's text may use on its first row: the window
+/// less the role tag.
+///
+/// The rows and the row count must agree on this, or a scroll clamps at
+/// a boundary the drawing never had.
+fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
+    let indent = tag_for(entry.role).map_or(0, |tag| display_width(tag) + 1);
+    width.saturating_sub(indent).max(1)
+}
+
+/// Rows `entry` occupies at `width`, counted rather than built.
+fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
+    wrapped_rows(&entry.text, entry_text_width(entry, width))
 }
 
 /// `None` for a row that carries no tag of its own.
@@ -419,6 +461,164 @@ mod tests {
         assert!(
             !text.contains("oldest question"),
             "and the oldest row is what falls off, not the answer being waited for"
+        );
+    }
+
+    /// Scrolling moves the window up, one row at a time, the top of the
+    /// history is reachable, and a scroll the history cannot satisfy
+    /// stays at the top instead of blanking the window.
+    ///
+    /// This is the bug a frame test caught: `Home` is the contract's
+    /// `scroll_up(u16::MAX)` — "as far up as you can ask" — and drawing
+    /// that request literally dropped every row on screen, because the
+    /// walk kept subtracting from a budget the history never had. The
+    /// window now clamps to the rows that exist.
+    #[test]
+    fn scrolling_moves_the_window_over_the_same_history() {
+        fn scrolled(rows_up: u16) -> SessionView {
+            let mut view = SessionView::new();
+            view.push_user("oldest question");
+            view.push_system("alpha beta gamma delta epsilon zeta eta theta iota kappa");
+            view.push_user("middle question");
+            view.push_system("another long system line about nothing much at all");
+            view.push_user("newest question");
+            view.begin_assistant();
+            view.append_chunk("the newest answer");
+            view.set_viewport_height(4);
+            view.scroll_up(rows_up);
+            view
+        }
+        fn rows(view: &SessionView) -> Vec<String> {
+            text_of(&draw_view(view, 40, 7))
+                .lines()
+                .take(4)
+                .map(|row| row.trim_end().to_string())
+                .filter(|row| !row.is_empty())
+                .collect()
+        }
+
+        let bottom = rows(&scrolled(0));
+        assert_eq!(
+            bottom.last().map(String::as_str),
+            Some("eve: the newest answer")
+        );
+        assert!(
+            !bottom.iter().any(|row| row.contains("oldest")),
+            "unstuck, the oldest rows are off screen"
+        );
+
+        let one_up = rows(&scrolled(1));
+        assert_eq!(one_up.len(), 4, "the window stays full");
+        assert_eq!(
+            one_up[1..],
+            bottom[..bottom.len() - 1].to_vec(),
+            "one row up drops the newest row and keeps everything else"
+        );
+        assert!(
+            one_up[0].contains("middle"),
+            "and the row above the window scrolls in: {one_up:?}"
+        );
+
+        let mut top = scrolled(1);
+        top.scroll_to_top();
+        let at_top = rows(&top);
+        assert_eq!(
+            at_top.first().map(String::as_str),
+            Some("you: oldest question"),
+            "Home/`g` reaches the oldest row: {at_top:?}"
+        );
+        assert_eq!(
+            at_top.len(),
+            4,
+            "and the window is full, not blanked: {at_top:?}"
+        );
+        assert!(
+            !at_top.iter().any(|row| row.contains("newest answer")),
+            "with nothing from below the fold leaking in"
+        );
+
+        assert_eq!(
+            rows(&scrolled(9_000)),
+            at_top,
+            "a scroll the history cannot satisfy is the top, not an empty window"
+        );
+
+        let mut stuck_again = scrolled(3);
+        stuck_again.stick_to_bottom();
+        assert_eq!(
+            rows(&stuck_again),
+            bottom,
+            "End/`G` returns to the newest row"
+        );
+    }
+
+    /// A newest line longer than the window is pinned by its *last*
+    /// rows, and scrolling moves into the ones above it.
+    ///
+    /// This is the case where the window used to be unwindowed: it took
+    /// a long entry's first rows, so a streaming answer's newest text —
+    /// the part the operator is waiting for — was off screen, and there
+    /// was nothing above the window for `Up` to scroll into. The
+    /// transcript's last rows are what the window shows, which is what
+    /// "pinned to the latest line" means.
+    #[test]
+    fn a_newest_line_longer_than_the_window_shows_its_last_rows() {
+        fn long_answer() -> SessionView {
+            let mut view = SessionView::new();
+            view.push_user("the question");
+            view.begin_assistant();
+            for index in 1..=12 {
+                let newline = if index == 12 { "" } else { "\n" };
+                view.append_chunk(&format!("row {index} of a long answer{newline}"));
+            }
+            view.set_viewport_height(3);
+            view
+        }
+        fn rows(view: &SessionView) -> Vec<String> {
+            text_of(&draw_view(view, 40, 6))
+                .lines()
+                .take(3)
+                .map(|row| row.trim_end().to_string())
+                .filter(|row| !row.is_empty())
+                .collect()
+        }
+
+        assert_eq!(
+            rows(&long_answer()),
+            vec![
+                "row 10 of a long answer".to_string(),
+                "row 11 of a long answer".to_string(),
+                "row 12 of a long answer".to_string(),
+            ],
+            "the newest rows are on screen, not the first ones — and a \
+             continuation row carries no tag, because the tag is on the \
+             line's own first row"
+        );
+
+        let mut scrolled = long_answer();
+        scrolled.scroll_up(2);
+        assert_eq!(
+            rows(&scrolled),
+            vec![
+                "row 8 of a long answer".to_string(),
+                "row 9 of a long answer".to_string(),
+                "row 10 of a long answer".to_string(),
+            ],
+            "two rows up moves two rows earlier in the same long line"
+        );
+
+        // The top of that long line, and no further: the question is the
+        // only row above it.
+        let mut top = long_answer();
+        top.scroll_to_top();
+        assert_eq!(
+            rows(&top),
+            vec![
+                "you: the question".to_string(),
+                "eve: row 1 of a long answer".to_string(),
+                "row 2 of a long answer".to_string(),
+            ],
+            "Home reaches the beginning of the transcript"
         );
     }
 

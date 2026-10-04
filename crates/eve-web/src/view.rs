@@ -16,6 +16,10 @@ pub enum InputKey {
     Backspace,
     Left,
     Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     ControlC,
     ControlD,
 }
@@ -183,6 +187,9 @@ impl CommandPalette {
             InputKey::ControlC | InputKey::ControlD | InputKey::Left | InputKey::Right => {
                 PaletteAction::Ignored
             }
+            InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
+                PaletteAction::Ignored
+            }
         }
     }
 
@@ -313,6 +320,15 @@ pub struct SessionView {
     input: String,
     cursor: usize,
     palette: CommandPalette,
+    /// Rows the operator has scrolled up from the bottom. Zero is
+    /// "stuck to the newest output"; `u16::MAX` is as far as the view
+    /// can ask to go, and the renderer clamps it to the history that
+    /// actually exists.
+    scroll: u16,
+    /// Rows the transcript region last had, which is what a page is.
+    viewport: u16,
+    /// A navigation letter waiting to find out whether it is repeated.
+    pending: Option<char>,
 }
 
 impl SessionView {
@@ -371,42 +387,166 @@ impl SessionView {
     pub fn move_right(&mut self) {
         self.cursor = (self.cursor + 1).min(self.input.chars().count());
     }
+    /// The contract's key path: one transport-neutral key in, the view
+    /// actions it takes and whether the frame has to be redrawn out.
+    ///
+    /// A pending approval owns the keyboard first, the same rule the
+    /// terminal session applies before it reaches this view. Without it a
+    /// slash typed while an operator must answer `y` or `n` opens the
+    /// palette and starts filtering the command being approved. The
+    /// meaning of `y`/`n` is the session's business; swallowing the key
+    /// is this view's.
     pub fn handle_key(&mut self, key: InputKey) -> bool {
-        // A pending approval owns the keyboard first, the same rule the
-        // terminal session applies before it reaches this view. Without
-        // it a slash typed while an operator must answer `y` or `n` opens
-        // the palette and starts filtering the command being approved.
-        // The meaning of `y`/`n` is the session's business; swallowing
-        // the key is this view's.
         if self.permission.is_some() {
             return false;
         }
         if self.palette.is_open() {
+            let before = (self.palette.query().len(), self.palette.selected_index());
             let _ = self.palette.handle_key(key);
-            return false;
+            let after = (self.palette.query().len(), self.palette.selected_index());
+            return before != after || !self.palette.is_open();
         }
+        let before = (self.cursor, self.scroll);
         match key {
             InputKey::Char(character) => {
-                if character == '/' && self.input.is_empty() {
-                    self.palette.open();
-                } else {
+                // The contract claims `k`, `j`, `g` and `G` as
+                // navigation, and those are also the first letters of
+                // ordinary words — "git status", "kill the port", "just
+                // once". vim tells a gesture from text with modes; this
+                // surface has one keyboard and a composer, so a gesture
+                // has to be repeated to count: `gg` is the top, `kk` a
+                // row up, `jj` a row down, `GG` the newest row. The
+                // first press is typed straight away, so the operator
+                // sees what they pressed and no word is untypable; the
+                // repeat takes the letter back and moves the view.
+                if self.pending == Some(character) {
+                    self.pending = None;
+                    self.backspace();
+                    match character {
+                        'k' => self.scroll_up(1),
+                        'j' => self.scroll_down(1),
+                        'g' => self.scroll_to_top(),
+                        _ => self.stick_to_bottom(),
+                    }
+                } else if self.input.is_empty() && matches!(character, 'k' | 'j' | 'g' | 'G') {
+                    self.pending = Some(character);
                     self.insert_char(character);
+                } else {
+                    self.pending = None;
+                    if self.input.is_empty() && character == '/' {
+                        self.palette.open();
+                    } else {
+                        self.insert_char(character);
+                    }
                 }
             }
-            InputKey::Backspace => self.backspace(),
-            InputKey::Left => self.move_left(),
-            InputKey::Right => self.move_right(),
-            InputKey::Up
-            | InputKey::Down
-            | InputKey::Enter
-            | InputKey::Esc
-            | InputKey::ControlC => {}
-            InputKey::ControlD => {}
+            InputKey::Backspace => {
+                self.pending = None;
+                self.backspace();
+            }
+            InputKey::Left => {
+                self.pending = None;
+                self.move_left();
+            }
+            InputKey::Right => {
+                self.pending = None;
+                self.move_right();
+            }
+            InputKey::Up => {
+                self.pending = None;
+                self.scroll_up(1);
+            }
+            InputKey::Down => {
+                self.pending = None;
+                self.scroll_down(1);
+            }
+            InputKey::PageUp => {
+                self.pending = None;
+                self.scroll_up(self.page());
+            }
+            InputKey::PageDown => {
+                self.pending = None;
+                self.scroll_down(self.page());
+            }
+            InputKey::Home => {
+                self.pending = None;
+                self.scroll_to_top();
+            }
+            InputKey::End => {
+                self.pending = None;
+                self.stick_to_bottom();
+            }
+            // Enter is the session's to submit and Esc its to cancel;
+            // either way a letter that was not repeated is text, and it
+            // is already in the draft.
+            InputKey::Enter | InputKey::Esc | InputKey::ControlC | InputKey::ControlD => {
+                self.pending = None;
+            }
         }
-        false
+        // The redraw answer is "did the view change", which is what a
+        // frame has to be redrawn for. A scroll the history cannot
+        // satisfy reports no change: the offset did not move.
+        before != (self.cursor, self.scroll)
+    }
+
+    /// Rows one page is, from the last frame's transcript region.
+    ///
+    /// At least one row: a zero-height window would make a page key a
+    /// no-op, and an operator pressing it in a tiny terminal means "go",
+    /// not "stay put".
+    fn page(&self) -> u16 {
+        self.viewport.max(1)
+    }
+
+    pub fn set_viewport_height(&mut self, rows: u16) {
+        self.viewport = rows;
+    }
+
+    pub fn viewport_height(&self) -> u16 {
+        self.viewport
+    }
+
+    /// Rows scrolled up from the bottom; zero means stuck to the newest
+    /// output.
+    pub fn scroll_offset(&self) -> u16 {
+        self.scroll
+    }
+
+    /// True while the operator is reading back through the transcript
+    /// rather than watching the newest output.
+    pub fn is_scrolled(&self) -> bool {
+        self.scroll > 0
+    }
+
+    pub fn scroll_up(&mut self, rows: u16) {
+        self.scroll = self.scroll.saturating_add(rows);
+    }
+
+    pub fn scroll_down(&mut self, rows: u16) {
+        self.scroll = self.scroll.saturating_sub(rows);
+    }
+
+    /// Back to the newest output.
+    pub fn stick_to_bottom(&mut self) {
+        self.scroll = 0;
+    }
+
+    /// As far up as the view can ask: the renderer clamps to the history
+    /// that exists, so this is "top" whatever the terminal is showing.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll = u16::MAX;
+    }
+
+    /// New output wins over scrollback, so anything that adds to the
+    /// transcript re-sticks. Without this a reply that lands while the
+    /// operator is reading history scrolls past the thing they are
+    /// reading.
+    fn re_stick(&mut self) {
+        self.scroll = 0;
     }
 
     pub fn apply_event(&mut self, event: &FrontendEvent) {
+        self.re_stick();
         let text = String::from_utf8_lossy(&event.payload);
         match event.kind {
             "message" => self.append_chunk(&text),
@@ -449,6 +589,7 @@ impl SessionView {
     }
 
     pub fn push_system(&mut self, text: &str) {
+        self.re_stick();
         self.lines.push(ChatLine {
             role: Role::System,
             text: text.to_string(),
@@ -456,6 +597,7 @@ impl SessionView {
     }
 
     pub fn push_user(&mut self, text: &str) {
+        self.re_stick();
         self.lines.push(ChatLine {
             role: Role::User,
             text: text.to_string(),
@@ -463,6 +605,7 @@ impl SessionView {
     }
 
     pub fn begin_assistant(&mut self) {
+        self.re_stick();
         self.lines.push(ChatLine {
             role: Role::Assistant,
             text: String::new(),
@@ -482,6 +625,7 @@ impl SessionView {
     }
 
     pub fn append_chunk(&mut self, chunk: &str) {
+        self.re_stick();
         if !self
             .lines
             .last()
@@ -533,6 +677,7 @@ impl SessionView {
     }
 
     pub fn clear_transcript(&mut self) {
+        self.re_stick();
         self.lines.clear();
         self.tools.clear();
         self.banner = None;

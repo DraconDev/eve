@@ -1735,6 +1735,46 @@ impl WebTurnError {
     }
 }
 
+/// Whether one key left the surface, and whether the frame it left
+/// behind has to be drawn again.
+///
+/// The two answers are separate because they answer different
+/// questions: a chord quits without drawing anything, and a key that
+/// changed nothing (Esc with no prompt up, a scroll at the top, a
+/// key the surface does not name) needs no frame. Collapsing them
+/// into one bool is what made every key redraw before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyResult {
+    pub quit: bool,
+    pub redraw: bool,
+}
+
+impl KeyResult {
+    /// Nothing happened: no redraw, no quit.
+    pub const NOTHING: Self = Self {
+        quit: false,
+        redraw: false,
+    };
+    /// The key left the surface, so nothing needs drawing.
+    pub const QUIT: Self = Self {
+        quit: true,
+        redraw: false,
+    };
+    /// The view changed and the surface stays.
+    pub fn redraw() -> Self {
+        Self {
+            quit: false,
+            redraw: true,
+        }
+    }
+    pub fn from_redraw(redraw: bool) -> Self {
+        Self {
+            quit: false,
+            redraw,
+        }
+    }
+}
+
 impl ChatSession {
     pub(crate) fn high_water(&self) -> Option<u64> {
         self.agent_loop.high_water().map(|sequence| sequence.get())
@@ -3063,57 +3103,71 @@ impl ChatSession {
     /// Routes one transport-neutral input event. The web service does
     /// not expose terminal events; this method remains the shared
     /// keyboard/session seam for deterministic clients and tests.
-    pub(crate) fn handle_input(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) -> bool {
+    pub(crate) fn handle_input(
+        &mut self,
+        key: InputKey,
+        draw: &mut dyn FnMut(&ChatView),
+    ) -> KeyResult {
         if self.pending_tool.is_some() {
             if matches!(key, InputKey::ControlC | InputKey::ControlD) {
-                return true;
+                return KeyResult::QUIT;
             }
             self.answer_pending(key, draw);
             draw(&self.view);
-            return false;
+            // A pending call owns the keyboard, so only an answer (or a
+            // chord that leaves) changes anything; every other key is
+            // swallowed here rather than reaching the composer.
+            return KeyResult::redraw();
         }
         if matches!(key, InputKey::ControlC | InputKey::ControlD) {
-            return true;
+            return KeyResult::QUIT;
         }
         if self.view.palette_is_open() {
-            match self.view.handle_palette_key(key) {
-                PaletteAction::Dispatch(line) => self.run_slash(&line),
-                PaletteAction::Close | PaletteAction::Updated | PaletteAction::Ignored => {}
+            let redraw = match self.view.handle_palette_key(key) {
+                PaletteAction::Dispatch(line) => {
+                    self.run_slash(&line);
+                    true
+                }
+                PaletteAction::Close | PaletteAction::Updated => true,
+                PaletteAction::Ignored => false,
+            };
+            if redraw {
+                draw(&self.view);
             }
-            draw(&self.view);
-            return false;
+            return KeyResult::from_redraw(redraw);
         }
-        match key {
-            InputKey::Enter => {
-                let text = self.view.take_input();
-                if text.trim().is_empty() {
-                    return false;
-                }
-                if text.starts_with('/') {
-                    self.run_slash(&text);
-                } else {
-                    self.submit(&text, draw);
-                }
+        if key == InputKey::Enter {
+            let text = self.view.take_input();
+            if text.trim().is_empty() {
+                return KeyResult::NOTHING;
             }
-            InputKey::Backspace => self.view.backspace(),
-            InputKey::Left => self.view.move_left(),
-            InputKey::Right => self.view.move_right(),
-            InputKey::Char(character) => {
-                if character == '/' && self.view.input().is_empty() {
-                    self.view.open_palette();
-                } else {
-                    self.view.insert_char(character);
-                }
+            if text.starts_with('/') {
+                self.run_slash(&text);
+            } else {
+                self.submit(&text, draw);
             }
-            InputKey::Esc | InputKey::Up | InputKey::Down => {}
-            InputKey::ControlC | InputKey::ControlD => return true,
+            return KeyResult::redraw();
         }
-        false
+        if key == InputKey::Esc {
+            // The surface reads Esc as "leave" when nothing modal is up,
+            // which the driver decides before it gets here. Anything else
+            // Esc could mean is session business and none of it is.
+            return KeyResult::NOTHING;
+        }
+        // Everything left is the view's: the caret, the palette and the
+        // scrollback, reported as "does this need a frame". A second
+        // translation table in the driver is how the keys drifted apart
+        // in the first place.
+        KeyResult::from_redraw(self.view.handle_key(key))
     }
 
     /// Compatibility wrapper for callers that still name the old
     /// keyboard method; no TUI/rendering type crosses this boundary.
-    pub(crate) fn handle_key(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) -> bool {
+    pub(crate) fn handle_key(
+        &mut self,
+        key: InputKey,
+        draw: &mut dyn FnMut(&ChatView),
+    ) -> KeyResult {
         self.handle_input(key, draw)
     }
 
@@ -6320,7 +6374,7 @@ mod tests {
         );
 
         assert!(
-            !crate::tui_step(&mut denied, keystroke(KeyCode::Char('n')), &mut draw),
+            !crate::tui_step(&mut denied, keystroke(KeyCode::Char('n')), &mut draw).quit,
             "deny is an answer, not a quit"
         );
         assert!(
@@ -6353,7 +6407,7 @@ mod tests {
             "and it asks again for the second session"
         );
         assert!(
-            !crate::tui_step(&mut allowed, keystroke(KeyCode::Char('y')), &mut draw),
+            !crate::tui_step(&mut allowed, keystroke(KeyCode::Char('y')), &mut draw).quit,
             "allow is an answer, not a quit"
         );
         assert!(
@@ -6420,7 +6474,7 @@ mod tests {
         let dir = scratch();
         let mut idle = session(&dir, None);
         assert!(
-            crate::tui_step(&mut idle, escape(), &mut draw),
+            crate::tui_step(&mut idle, escape(), &mut draw).quit,
             "an idle surface leaves on Esc"
         );
 
@@ -6441,7 +6495,7 @@ mod tests {
             "the Ask default leaves an approval on screen"
         );
         assert!(
-            !crate::tui_step(&mut pending, escape(), &mut draw),
+            !crate::tui_step(&mut pending, escape(), &mut draw).quit,
             "Esc with a prompt on screen cancels the call rather than leaving"
         );
         assert!(
@@ -6492,7 +6546,7 @@ mod tests {
                 "the Ask default leaves an approval on screen"
             );
             assert!(
-                crate::tui_step(&mut pending, chord(code), &mut draw),
+                crate::tui_step(&mut pending, chord(code), &mut draw).quit,
                 "chord {index} leaves the surface even with a prompt up"
             );
             server.join().expect("server drains");
@@ -6531,6 +6585,117 @@ mod tests {
                 Err(error) => panic!("session opens: {error}"),
             }
         }
+    }
+
+    /// The contract's navigation keys reach the view through the same
+    /// handoff everything else uses, and the driver reports the redraw
+    /// the view asks for.
+    ///
+    /// A page is measured in the rows the transcript region actually
+    /// has, which only the driver knows, so the test sets the viewport
+    /// the way the loop does and then presses real `KeyEvent`s.
+    #[test]
+    fn the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.set_viewport_height(4);
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw);
+        assert!(!step.quit && step.redraw, "one row up: {step:?}");
+        assert_eq!(chat.view.scroll_offset(), 1, "the offset moved");
+
+        // `kk` is the same gesture: the letter is typed on the first
+        // press, so it is visible, and the repeat hands it back and
+        // scrolls.
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        assert!(step.redraw, "the first `k` is typed: {step:?}");
+        assert_eq!(chat.view.input(), "k", "and visible in the composer");
+        assert_eq!(chat.view.scroll_offset(), 1, "without scrolling yet");
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        assert!(step.redraw, "the repeat scrolls: {step:?}");
+        assert_eq!(chat.view.input(), "", "and hands the letter back");
+        assert_eq!(chat.view.scroll_offset(), 2);
+
+        // A word that starts with a claimed letter is typable: "git".
+        for character in "git status".chars() {
+            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+        }
+        assert_eq!(chat.view.input(), "git status", "typed in full");
+        assert_eq!(chat.view.scroll_offset(), 2, "and nothing scrolled");
+        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+        assert_eq!(chat.view.input(), "", "submitted");
+
+        // Submitting re-sticks: new output wins over scrollback.
+        assert_eq!(
+            chat.view.scroll_offset(),
+            0,
+            "the submitted line pulled it back"
+        );
+
+        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        assert_eq!(
+            chat.view.scroll_offset(),
+            1,
+            "empty composer, so it scrolls"
+        );
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageUp), &mut draw);
+        assert!(step.redraw, "a page up: {step:?}");
+        assert_eq!(chat.view.scroll_offset(), 5, "four rows of viewport");
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageDown), &mut draw);
+        assert!(step.redraw, "a page down: {step:?}");
+        assert_eq!(chat.view.scroll_offset(), 1);
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Home), &mut draw);
+        assert_eq!(chat.view.scroll_offset(), u16::MAX, "Home is the top");
+        assert!(step.redraw, "and it needs a frame: {step:?}");
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        assert!(step.redraw, "one row back down: {step:?}");
+        assert_eq!(chat.view.scroll_offset(), u16::MAX - 1);
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::End), &mut draw);
+        assert!(step.redraw, "End re-sticks: {step:?}");
+        assert_eq!(chat.view.scroll_offset(), 0, "and lands on the newest row");
+
+        // Already at the newest row: nothing moved, so nothing to draw.
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        assert_eq!(step, KeyResult::NOTHING, "a scroll that cannot move");
+
+        // A key the surface does not name is dropped, not guessed at,
+        // and it costs no frame.
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::F(5)), &mut draw);
+        assert_eq!(step, KeyResult::NOTHING, "an unnamed key is a no-op");
+    }
+
+    /// A reply that lands while the operator is reading back through the
+    /// transcript pulls the window back to the newest output.
+    #[test]
+    fn a_reply_re_sticks_a_scrolled_transcript() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.set_viewport_height(4);
+        chat.view.push_user("first question");
+        let step = crate::tui_step(
+            &mut chat,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+            &mut draw,
+        );
+        assert!(step.redraw);
+        assert!(chat.view.is_scrolled(), "the operator is reading back");
+        chat.view.push_user("second question");
+        assert!(
+            !chat.view.is_scrolled(),
+            "new output wins over scrollback, or the answer scrolls past it"
+        );
     }
 
     /// Types `text` char-by-char through the keystroke path, then Enter.
@@ -10413,7 +10578,11 @@ mod tests {
         let mut session = session(&dir, None);
         session.view.open_palette();
         let mut noop = |_: &ChatView| {};
-        assert!(session.handle_input(special(InputKey::ControlC), &mut noop));
+        assert!(
+            session
+                .handle_input(special(InputKey::ControlC), &mut noop)
+                .quit
+        );
     }
 
     #[test]

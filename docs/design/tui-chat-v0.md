@@ -17,15 +17,18 @@
 > rather than writing escape sequences into a pipe
 > (`tui_without_a_tty_refuses_and_writes_no_escape_sequences`).
 >
-> **Not yet, and therefore not claimed:** arrow keys and
-> scrolling, the command palette, the markdown subset, the windowed
-> transcript, copy-friendly export, the diff and help overlays, golden
-> snapshots, and the projection-parity gate. The driver routes every
-> keystroke through one translation (`tui_input_key`) into the
-> session's key path, which is what makes an Ask-gated tool call
-> answerable: `y` and `n` reach the pending prompt
-> (`the_tui_key_path_answers_a_pending_approval`), and the mapping
-> itself is asserted
+> **Not yet, and therefore not claimed:** the command palette
+> in this surface, the markdown subset, the windowed transcript and its
+> wrap-count cache, copy-friendly export, the diff and help overlays,
+> golden snapshots, mouse capture and wheel scrolling, and the
+> projection-parity gate. The driver routes every keystroke through one
+> translation (`tui_input_key`) into the session's key path, which is
+> what makes an Ask-gated tool call answerable: `y` and `n` reach the
+> pending prompt (`the_tui_key_path_answers_a_pending_approval`), the
+> navigation keys reach the view and report whether the frame has to be
+> redrawn (`the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw`,
+> `every_contract_key_maps_to_a_view_action_and_a_redraw_answer`), and
+> the mapping itself is asserted
 > (`the_tui_key_path_maps_the_exit_chords_and_drops_the_rest`).
 > Every claim below that is not named above is a target for
 > test-assertion as it lands, not a description of behaviour. The

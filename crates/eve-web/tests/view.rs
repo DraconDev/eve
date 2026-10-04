@@ -1464,3 +1464,380 @@ fn a_slash_opens_the_palette_only_when_no_approval_owns_the_keyboard() {
          applies again"
     );
 }
+
+/// One navigation case: the key, the view it acts on, and what the
+/// view is expected to say afterwards.
+struct NavigationCase {
+    what: &'static str,
+    draft: &'static str,
+    from: u16,
+    /// Every key pressed in order, so a chord is one case.
+    keys: Vec<InputKey>,
+    scroll: u16,
+    draft_after: &'static str,
+    redraw: bool,
+}
+
+/// The read contract's keys, each with the action it takes and the
+/// redraw answer it gives (`tui-read-v0.md`, Navigation).
+///
+/// Both halves matter. The action is what the operator sees; the redraw
+/// answer is what the driver spends a frame on, and a key that changed
+/// nothing must say so rather than redraw forever.
+fn navigation_case(case: NavigationCase) {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.push_user("the first question");
+    view.push_user("the second question");
+    view.begin_assistant();
+    view.append_chunk("an answer with more than one row of history");
+    view.scroll_up(case.from);
+    if !case.draft.is_empty() {
+        for character in case.draft.chars() {
+            view.insert_char(character);
+        }
+    }
+    let mut redraw = false;
+    for key in case.keys {
+        // The last key's answer is the one the driver acts on.
+        redraw = view.handle_key(key);
+    }
+    assert_eq!(
+        view.scroll_offset(),
+        case.scroll,
+        "{}: scroll offset",
+        case.what
+    );
+    assert_eq!(view.input(), case.draft_after, "{}: draft", case.what);
+    assert_eq!(
+        redraw, case.redraw,
+        "{}: redraw answer (scroll {} from {})",
+        case.what, case.scroll, case.from
+    );
+}
+
+#[test]
+fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
+    let cases = [
+        NavigationCase {
+            what: "Up scrolls one row up",
+            draft: "",
+            from: 0,
+            keys: vec![InputKey::Up],
+            scroll: 1,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "k is the same gesture",
+            draft: "",
+            from: 4,
+            keys: vec![InputKey::Char('k'), InputKey::Char('k')],
+            scroll: 5,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "Down scrolls one row down",
+            draft: "",
+            from: 4,
+            keys: vec![InputKey::Down],
+            scroll: 3,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "j is the same gesture",
+            draft: "",
+            from: 1,
+            keys: vec![InputKey::Char('j'), InputKey::Char('j')],
+            scroll: 0,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "PageUp moves a whole viewport",
+            draft: "",
+            from: 0,
+            keys: vec![InputKey::PageUp],
+            scroll: 10,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "PageDown moves a whole viewport back",
+            draft: "",
+            from: 10,
+            keys: vec![InputKey::PageDown],
+            scroll: 0,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "Home goes to the top",
+            draft: "",
+            from: 3,
+            keys: vec![InputKey::Home],
+            scroll: u16::MAX,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "g goes to the top",
+            draft: "",
+            from: 3,
+            keys: vec![InputKey::Char('g'), InputKey::Char('g')],
+            scroll: u16::MAX,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "End re-sticks to the newest output",
+            draft: "",
+            from: 7,
+            keys: vec![InputKey::End],
+            scroll: 0,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "G re-sticks to the newest output",
+            draft: "",
+            from: 7,
+            keys: vec![InputKey::Char('G'), InputKey::Char('G')],
+            scroll: 0,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "a navigation letter types once the composer has text",
+            draft: "run",
+            from: 0,
+            keys: vec![InputKey::Char('k')],
+            scroll: 0,
+            draft_after: "runk",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "g types too, so the word is typable",
+            draft: "run",
+            from: 2,
+            keys: vec![InputKey::Char('g')],
+            scroll: 2,
+            draft_after: "rung",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "Down at the newest row changes nothing",
+            draft: "",
+            from: 0,
+            keys: vec![InputKey::Down],
+            scroll: 0,
+            draft_after: "",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "End with nothing scrolled changes nothing",
+            draft: "",
+            from: 0,
+            keys: vec![InputKey::End],
+            scroll: 0,
+            draft_after: "",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "Esc is not a navigation key",
+            draft: "run",
+            from: 1,
+            keys: vec![InputKey::Esc],
+            scroll: 1,
+            draft_after: "run",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "Enter is the session's to submit, not the view's",
+            draft: "run",
+            from: 1,
+            keys: vec![InputKey::Enter],
+            scroll: 1,
+            draft_after: "run",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "Ctrl-C leaves, which is the session's answer",
+            draft: "run",
+            from: 1,
+            keys: vec![InputKey::ControlC],
+            scroll: 1,
+            draft_after: "run",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "Ctrl-D is the same",
+            draft: "run",
+            from: 1,
+            keys: vec![InputKey::ControlD],
+            scroll: 1,
+            draft_after: "run",
+            redraw: false,
+        },
+    ];
+    for case in cases {
+        navigation_case(case);
+    }
+}
+
+/// A key with no view action is a no-op, not a surprise. Two kinds: an
+/// ordinary letter is text (a redraw, but never a gesture), and a key
+/// the surface does not name changes nothing and says so.
+/// A navigation letter is also the first letter of a word, and a word
+/// has to be typable.
+///
+/// vim tells a gesture from text with modes; this surface has one
+/// keyboard, so a gesture has to be repeated (`gg` is the top, `kk` a row
+/// up). A letter that is not repeated was text all along, and it lands in
+/// the draft in full — with the letter that disarmed it.
+#[test]
+fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.push_user("first question");
+    view.push_user("second question");
+
+    // "git status", typed from an empty composer one character at a
+    // time: the `g` arms, the `i` proves it was a word.
+    for (index, character) in "git status".chars().enumerate() {
+        let redraw = view.handle_key(InputKey::Char(character));
+        assert_eq!(
+            view.input(),
+            &"git status"[..=index],
+            "after {index} characters: {character:?} must not be swallowed"
+        );
+        assert_eq!(view.scroll_offset(), 0, "typing never scrolls");
+        assert!(redraw, "and every character needs a frame");
+    }
+
+    // The same for the other claimed letters, as words.
+    for word in ["kill the port", "just once", "Go north"] {
+        let mut view = eve_web::view::SessionView::new();
+        view.set_viewport_height(10);
+        view.push_user("first question");
+        for character in word.chars() {
+            view.handle_key(InputKey::Char(character));
+        }
+        assert_eq!(view.input(), word, "{word:?} is typable from empty");
+        assert_eq!(view.scroll_offset(), 0, "{word:?} scrolled nothing");
+    }
+
+    // The first press is typed, so the operator sees it; the repeat
+    // takes it back and moves the view.
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.push_user("first question");
+    assert!(
+        view.handle_key(InputKey::Char('k')),
+        "the first `k` is text the operator can see"
+    );
+    assert_eq!(view.input(), "k", "so it appears in the composer at once");
+    assert!(
+        view.handle_key(InputKey::Char('k')),
+        "and the repeat is the row up, which does need a frame"
+    );
+    assert_eq!(view.scroll_offset(), 1, "one row up");
+    assert_eq!(view.input(), "", "with the letter handed back");
+
+    // A gesture abandoned by a navigation key is text, not a jump: the
+    // operator typed a letter and then wanted the view.
+    view.handle_key(InputKey::Char('g'));
+    assert_eq!(view.input(), "g", "typed");
+    view.handle_key(InputKey::Up);
+    assert_eq!(view.scroll_offset(), 2, "and the view moved");
+    assert_eq!(view.input(), "g", "the letter stays where it was typed");
+    view.stick_to_bottom();
+    view.backspace();
+    view.handle_key(InputKey::Char('g'));
+    view.handle_key(InputKey::Char('g'));
+    assert_eq!(
+        view.scroll_offset(),
+        u16::MAX,
+        "a fresh `gg` still reaches the top"
+    );
+}
+
+#[test]
+fn an_unmapped_key_changes_nothing_and_says_so() {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.scroll_up(2);
+    assert!(
+        view.handle_key(InputKey::Char('z')),
+        "an ordinary letter in an empty composer is text, and text needs a frame"
+    );
+    assert_eq!(view.input(), "z", "and it lands in the draft");
+    assert_eq!(
+        view.scroll_offset(),
+        2,
+        "without scrolling: a letter the contract does not claim is not a gesture"
+    );
+
+    // With the palette up, the navigation keys mean nothing to it, and
+    // the view says "no frame" rather than redrawing an unchanged one.
+    view.open_palette();
+    for key in [
+        InputKey::PageUp,
+        InputKey::PageDown,
+        InputKey::Home,
+        InputKey::End,
+        InputKey::ControlC,
+        InputKey::ControlD,
+    ] {
+        assert_eq!(
+            view.handle_palette_key(key),
+            eve_web::view::PaletteAction::Ignored,
+            "the palette ignores {key:?} rather than inventing a meaning"
+        );
+        assert!(
+            !view.handle_key(key),
+            "{key:?} through the view is a no-op, not a redraw"
+        );
+        assert!(view.palette_is_open(), "and the palette stays open");
+        assert_eq!(view.scroll_offset(), 2, "with the transcript where it was");
+    }
+}
+
+/// New output wins over scrollback: a reply that lands while the
+/// operator is reading history puts them back at the newest row.
+#[test]
+fn arriving_output_re_sticks_the_transcript() {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(10);
+    view.push_user("first");
+    view.scroll_up(u16::MAX);
+    assert!(view.is_scrolled(), "the operator is reading back");
+    view.append_chunk("an answer arrives");
+    assert!(
+        !view.is_scrolled(),
+        "and the answer pulls the window back to it"
+    );
+    assert_eq!(view.scroll_offset(), 0);
+
+    view.scroll_up(4);
+    view.push_user("another question");
+    assert_eq!(view.scroll_offset(), 0, "a new line re-sticks too");
+}
+
+/// A page is a viewport tall, and a zero-height viewport still moves
+/// rather than making the key a dead press.
+#[test]
+fn a_page_is_the_viewport_and_never_zero() {
+    let mut view = eve_web::view::SessionView::new();
+    view.set_viewport_height(24);
+    view.push_user("first");
+    view.handle_key(InputKey::PageUp);
+    assert_eq!(view.scroll_offset(), 24);
+    view.set_viewport_height(0);
+    view.stick_to_bottom();
+    view.handle_key(InputKey::PageUp);
+    assert_eq!(view.scroll_offset(), 1, "a page is at least one row");
+    assert_eq!(view.viewport_height(), 0);
+}

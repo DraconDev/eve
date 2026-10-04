@@ -2011,6 +2011,7 @@ fn run_tui(root: &Path) {
     use crossterm::event::{self, Event, KeyEventKind};
     use eve_web::view::SessionView;
     use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
     use ratatui::Terminal;
 
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -2053,9 +2054,23 @@ fn run_tui(root: &Path) {
             eve_tui::render::draw_in(frame, view, frame.area());
         });
     };
+    // The first frame is not optional, and every later one waits for the
+    // key that asked for it.
+    let mut needs_redraw = true;
 
     loop {
-        redraw(&mut terminal, &chat.view);
+        // The transcript's height is what a page is, so the view is told
+        // the size it is being drawn at before any key is read. It is
+        // pure geometry, not a second layout: the regions come from one
+        // call the draw below also uses.
+        if let Ok(size) = terminal.size() {
+            let area = Rect::new(0, 0, size.width, size.height);
+            chat.view
+                .set_viewport_height(eve_tui::layout::regions(area, &chat.view).transcript.height);
+        }
+        if std::mem::take(&mut needs_redraw) {
+            redraw(&mut terminal, &chat.view);
+        }
         let event = match event::read() {
             Ok(event) => event,
             Err(error) => {
@@ -2066,22 +2081,24 @@ fn run_tui(root: &Path) {
         };
         let Event::Key(key) = event else {
             // A resize is not a key: the next loop draws at the new size.
+            needs_redraw = true;
             continue;
         };
         if key.kind != KeyEventKind::Press {
             continue;
         }
         let mut draw = |view: &SessionView| redraw(&mut terminal, view);
-        if tui_step(&mut chat, key, &mut draw) {
+        let step = tui_step(&mut chat, key, &mut draw);
+        if step.quit {
             break;
         }
-        redraw(&mut terminal, &chat.view);
+        needs_redraw = step.redraw;
     }
     guard.restore();
 }
 
 /// One keystroke from the terminal into the session, redrawing through
-/// `draw` as the view changes. Returns true when the key means "quit".
+/// `draw` as the view changes.
 ///
 /// The driver owns no key logic: it translates and hands over. That is
 /// what makes an Ask approval answerable here — a driver that decides
@@ -2092,17 +2109,19 @@ pub(crate) fn tui_step(
     chat: &mut session::ChatSession,
     key: crossterm::event::KeyEvent,
     draw: &mut dyn FnMut(&eve_web::view::SessionView),
-) -> bool {
+) -> session::KeyResult {
     use eve_web::view::InputKey;
     let Some(input) = tui_input_key(key) else {
-        return false;
+        // A key the surface does not name is dropped, and dropping it
+        // changes nothing to draw.
+        return session::KeyResult::NOTHING;
     };
     // Esc leaves the surface, but only when nothing modal is up: with an
     // approval pending or the palette open, Esc is how the operator
     // cancels *that*, and swallowing it into a quit would throw away the
     // prompt instead of dismissing it. Ctrl-C and Ctrl-D always quit.
     if input == InputKey::Esc && chat.view.permission().is_none() && !chat.view.palette_is_open() {
-        return true;
+        return session::KeyResult::QUIT;
     }
     chat.handle_key(input, draw)
 }
@@ -2135,6 +2154,10 @@ pub(crate) fn tui_input_key(key: crossterm::event::KeyEvent) -> Option<eve_web::
         KeyCode::Right => Some(InputKey::Right),
         KeyCode::Up => Some(InputKey::Up),
         KeyCode::Down => Some(InputKey::Down),
+        KeyCode::PageUp => Some(InputKey::PageUp),
+        KeyCode::PageDown => Some(InputKey::PageDown),
+        KeyCode::Home => Some(InputKey::Home),
+        KeyCode::End => Some(InputKey::End),
         _ => None,
     }
 }
