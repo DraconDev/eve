@@ -7,7 +7,7 @@
 //! the permission hint survives a narrow window) are exactly the ones
 //! that are painful to check by eye over ssh.
 
-use eve_web::view::SessionView;
+use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
@@ -182,6 +182,74 @@ pub fn wrapped_rows_at(text: &str, first_width: usize, width: usize) -> u16 {
     // A frame is `u16` rows tall at most, and never zero: a terminal
     // with no window size must not be able to overflow this.
     u16::try_from(rows).unwrap_or(u16::MAX).max(1)
+}
+
+/// The role tag a row carries, or `None` for a row that carries none.
+pub(crate) fn tag_for(role: Role) -> Option<&'static str> {
+    match role {
+        Role::User => Some("you:"),
+        Role::Assistant => Some("eve:"),
+        Role::System => Some("sys:"),
+    }
+}
+
+/// The columns one entry's text may use on its first row: the window
+/// less the role tag.
+///
+/// The rows and the row count must agree on this, or a scroll clamps at
+/// a boundary the drawing never had.
+pub(crate) fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
+    let indent = tag_for(entry.role).map_or(0, |tag| display_width(tag) + 1);
+    width.saturating_sub(indent).max(1)
+}
+
+/// Rows `entry` occupies at `width`, counted rather than built.
+///
+/// The count takes the tag-narrowed first row the rows are built with
+/// (`wrapped_rows_at`), not the plain window width: a line that fits a
+/// continuation row but not the tagged first row is one drawn row and
+/// two counted rows, and a clamp sized from that count reaches past the
+/// history and blanks the window at the top.
+pub(crate) fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
+    wrapped_rows_at(&entry.text, entry_text_width(entry, width), width)
+}
+
+/// Every row the transcript occupies at `width` columns.
+///
+/// Both the window and the view's scroll bounds come from this, so they
+/// cannot disagree about how long the history is: the renderer clamps
+/// what it draws to it, and the driver tells the view the same number so
+/// `Home` is a position rather than a request. Saturating at `u16::MAX`
+/// rows because that is the width of an offset — a transcript longer
+/// than a frame cannot scroll further in any case.
+pub fn transcript_rows(view: &SessionView, width: u16) -> u16 {
+    let width = usize::from(width);
+    view.lines()
+        .iter()
+        .try_fold(0u16, |total, entry| {
+            total.checked_add(entry_row_count(entry, width))
+        })
+        .unwrap_or(u16::MAX)
+}
+
+/// The geometry of one frame, told to the view in the same call.
+///
+/// The view answers navigation keys with a scroll offset and needs two
+/// numbers to make that offset mean anything: how tall the transcript
+/// region is, because that is what a page is, and how many rows the
+/// history reaches back above it. Both come from here — the regions from
+/// [`regions`], the rows from [`transcript_rows`] with the same wrap
+/// engine the renderer draws with — so a surface cannot set one and guess
+/// the other, and a caller never re-derives either by hand.
+///
+/// Pure geometry: nothing is drawn and nothing is read.
+pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
+    let regions = regions(area, view);
+    view.set_viewport_height(regions.transcript.height);
+    view.set_max_scroll(
+        transcript_rows(view, regions.transcript.width).saturating_sub(regions.transcript.height),
+    );
+    regions
 }
 
 /// Splits the frame bottom-up: input first, then the permission hint,

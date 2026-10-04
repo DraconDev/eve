@@ -52,14 +52,20 @@ except on width change, which rebuilds once per resize.
 `handle_event(&Event, view_height) -> bool` maps input to view actions
 and reports whether a redraw is needed. Shipped as
 `SessionView::handle_key(InputKey) -> bool`: the view is
-transport-neutral and holds no crossterm type, the driver translates a
-keystroke into the same `InputKey` every other surface sends, and the
-viewport height a page is measured in is set from the last frame's
-transcript region (`set_viewport_height`).
+transport-neutral and holds no crossterm type, and the driver translates
+a keystroke into the same `InputKey` every other surface sends.
+
+A scroll offset is only a position if the view knows how far the history
+reaches, so the driver hands it that with the page size, in one geometry
+step per frame (`eve_tui::layout::fit_scroll`: the transcript region's
+height, and the rows above it counted by the renderer's own wrap engine).
+Both numbers are geometry, both come from the frame being drawn, and
+neither the driver nor a test re-derives either by hand.
 
 - `Up` / `k` → 1 row up; `Down` / `j` → 1 row down
 - `PageUp` / `PageDown` → `view_height` rows
-- `Home` / `g` → top (`scroll_up(u16::MAX)`); `End` / `G` → re-stick
+- `Home` / `g` → top (`scroll_to_top()`, as many rows up as the history
+  reaches); `End` / `G` → re-stick
 - Any key not named above → no-op (`false`)
 - Any `push_*` / `append_chunk` / `apply_event` re-sticks (unchanged)
 
@@ -78,17 +84,23 @@ first press is typed — the operator sees it — and the repeat takes the
 letter back and scrolls. Every word stays typable
 (`a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it`).
 
-`scroll_up(u16::MAX)` is a request for "the top", and the window clamps
-it to the rows that exist. The clamp *counts* those rows and the
-window *draws* them, so both go through one engine with the same two
-widths: a role tag narrows the first row and nothing else. Counting
+An offset past the top is the top, because the view clamps to the rows
+above the window rather than counting toward a number nothing will
+read: `Home` used to answer `u16::MAX`, and every `Down` after it
+subtracted from a request no view could answer, so the frame sat still
+while the key claimed it had moved. The window clamps too, on its own
+count, so a bound that went stale between frames cannot blank it. That
+count *is* the drawing's, and it takes the same two widths the rows are
+built with: a role tag narrows the first row and nothing else. Counting
 every row at the tag-narrowed width instead gives a line that fits a
 continuation row but not the tagged first row two rows instead of one,
 and a clamp sized from that count reaches past the history it measured
 until `Home`/`gg` shows a blank transcript
 (`an_entry_counts_the_rows_it_will_draw_at_every_width`,
 `a_narrowed_first_row_is_counted_at_its_own_width`,
-`a_top_past_lines_wider_than_the_first_row_still_shows_rows`).
+`a_top_past_lines_wider_than_the_first_row_still_shows_rows`,
+`from_the_top_the_downward_keys_move_the_window`,
+`an_offset_past_the_rows_that_are_there_now_is_the_top`).
 
 ## Copy-friendly export
 
@@ -146,8 +158,10 @@ answers and the untyped-key no-op in the shared view model
 `an_unmapped_key_changes_nothing_and_says_so`), the same keys driven as
 real crossterm events through the TUI driver
 (`the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw`), and
-the pixels that follow, including the clamped top
+the pixels that follow, including the clamped top and the keys below it
 (`scrolling_moves_the_window_over_the_same_history`,
-`a_top_past_lines_wider_than_the_first_row_still_shows_rows`) and the
+`from_the_top_the_downward_keys_move_the_window`,
+`a_top_past_lines_wider_than_the_first_row_still_shows_rows`,
+`an_offset_past_the_rows_that_are_there_now_is_the_top`) and the
 count/draw agreement the clamp rests on
 (`an_entry_counts_the_rows_it_will_draw_at_every_width`).

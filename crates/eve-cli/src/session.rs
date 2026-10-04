@@ -6602,7 +6602,21 @@ mod tests {
 
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.view.set_viewport_height(4);
+        // The geometry the loop hands the view before every key, over a
+        // transcript with something to scroll through: the page size and
+        // how far the history reaches back.
+        for index in 1..=8 {
+            chat.view.push_user(&format!("question {index}"));
+            chat.view.push_system(&format!("answer {index}"));
+        }
+        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 10));
+        let page = chat.view.viewport_height();
+        let history = chat.view.max_scroll();
+        assert!(page > 0, "the transcript region has rows: {page}");
+        assert!(
+            history > page,
+            "and the history is taller than it: {history}"
+        );
 
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw);
         assert!(!step.quit && step.redraw, "one row up: {step:?}");
@@ -6644,21 +6658,49 @@ mod tests {
             "empty composer, so it scrolls"
         );
 
+        let before_page = chat.view.scroll_offset();
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageUp), &mut draw);
         assert!(step.redraw, "a page up: {step:?}");
-        assert_eq!(chat.view.scroll_offset(), 5, "four rows of viewport");
+        assert_eq!(
+            chat.view.scroll_offset(),
+            (before_page + page).min(history),
+            "a page is the viewport the loop measured, and it stops at the top"
+        );
 
+        // The history the driver measured is the top the view can reach.
+        // `Home` used to answer `u16::MAX` — a request only the renderer
+        // could interpret — which left `Down` and `PageDown` subtracting
+        // from a number far above the history: no pixels moved while every
+        // press claimed a frame.
+        let top = chat.view.max_scroll();
+        assert!(top > 0, "this transcript reaches back {top} rows");
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageDown), &mut draw);
         assert!(step.redraw, "a page down: {step:?}");
-        assert_eq!(chat.view.scroll_offset(), 1);
+        assert_eq!(
+            chat.view.scroll_offset(),
+            (before_page + page).min(history).saturating_sub(page),
+            "and it lands where the page below that window is"
+        );
 
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::Home), &mut draw);
-        assert_eq!(chat.view.scroll_offset(), u16::MAX, "Home is the top");
+        assert_eq!(chat.view.scroll_offset(), top, "Home is the top of it");
         assert!(step.redraw, "and it needs a frame: {step:?}");
 
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
         assert!(step.redraw, "one row back down: {step:?}");
-        assert_eq!(chat.view.scroll_offset(), u16::MAX - 1);
+        assert_eq!(
+            chat.view.scroll_offset(),
+            top - 1,
+            "from the top, `Down` is one row down"
+        );
+
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageDown), &mut draw);
+        assert!(step.redraw, "and a page down from there: {step:?}");
+        assert_eq!(
+            chat.view.scroll_offset(),
+            (top - 1).saturating_sub(page),
+            "is a viewport closer to the newest row"
+        );
 
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::End), &mut draw);
         assert!(step.redraw, "End re-sticks: {step:?}");
@@ -6682,14 +6724,23 @@ mod tests {
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.view.set_viewport_height(4);
-        chat.view.push_user("first question");
+        for index in 1..=6 {
+            chat.view.push_user(&format!("question {index}"));
+        }
+        // The loop's geometry step: how tall the region is, and how far
+        // the history reaches back above it. Without the second number
+        // there is nowhere for the page key to go.
+        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 8));
+        assert!(
+            chat.view.max_scroll() > 0,
+            "the history is taller than the window"
+        );
         let step = crate::tui_step(
             &mut chat,
             KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
             &mut draw,
         );
-        assert!(step.redraw);
+        assert!(step.redraw, "a page up draws: {step:?}");
         assert!(chat.view.is_scrolled(), "the operator is reading back");
         chat.view.push_user("second question");
         assert!(

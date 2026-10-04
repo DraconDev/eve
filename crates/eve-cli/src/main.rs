@@ -2059,14 +2059,16 @@ fn run_tui(root: &Path) {
     let mut needs_redraw = true;
 
     loop {
-        // The transcript's height is what a page is, so the view is told
-        // the size it is being drawn at before any key is read. It is
-        // pure geometry, not a second layout: the regions come from one
-        // call the draw below also uses.
+        // The transcript's height is what a page is, and the rows above
+        // it are how far the transcript reaches back, so the view is told
+        // both before any key is read. It is pure geometry, not a second
+        // layout: the regions come from one call the draw below also uses,
+        // and the row count comes from the same wrap engine the draw
+        // uses. Without the second number `Home` has no position to go
+        // to — a request no view can answer means `Down` from the top
+        // moves nothing while claiming it did.
         if let Ok(size) = terminal.size() {
-            let area = Rect::new(0, 0, size.width, size.height);
-            chat.view
-                .set_viewport_height(eve_tui::layout::regions(area, &chat.view).transcript.height);
+            eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, size.width, size.height));
         }
         if std::mem::take(&mut needs_redraw) {
             redraw(&mut terminal, &chat.view);

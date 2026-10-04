@@ -8,7 +8,8 @@
 //! Contract: `docs/design/tui-chat-v0.md`.
 
 use crate::layout::{
-    display_width, regions, wrap_row_text, wrapped_rows, wrapped_rows_at, Regions,
+    display_width, entry_text_width, regions, tag_for, transcript_rows, wrap_row_text,
+    wrapped_rows, Regions,
 };
 use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
@@ -70,17 +71,15 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     // window, taken from its tail, because the window's last row is the
     // transcript's last row. A whole entry that fits is taken whole.
     //
-    // The view may ask for more than the history holds — `Home` is
-    // `scroll_up(u16::MAX)`, the contract's way of saying "the top" — so
-    // the request is clamped to the rows above the window. Counting them
-    // is `wrapped_rows`, which never materialises a row; the wrap cache
-    // that will make this O(viewport) instead of O(transcript) is
+    // The view is told how far the history reaches (`fit_scroll`, the
+    // same wrap engine), and this clamp is the second half of that: a
+    // bound that was stale when it was set — a narrower window, a cleared
+    // session — must not blank the window, so the offset is measured
+    // against the rows that are there now. Counting them is
+    // `wrapped_rows`, which never materialises a row; the wrap cache that
+    // will make this O(viewport) instead of O(transcript) is
     // `tui-read-v0.md`'s separate item.
-    let width = usize::from(area.width);
-    let history: usize = lines
-        .iter()
-        .map(|entry| usize::from(entry_row_count(entry, width)))
-        .sum();
+    let history = usize::from(transcript_rows(view, area.width));
     let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
     let mut skipped = view.scroll_offset().min(reachable);
     for entry in lines.iter().rev() {
@@ -120,36 +119,6 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     rows.into_iter()
         .map(|spans| Line::from(spans).style(style))
         .collect()
-}
-
-/// The columns one entry's text may use on its first row: the window
-/// less the role tag.
-///
-/// The rows and the row count must agree on this, or a scroll clamps at
-/// a boundary the drawing never had.
-fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
-    let indent = tag_for(entry.role).map_or(0, |tag| display_width(tag) + 1);
-    width.saturating_sub(indent).max(1)
-}
-
-/// Rows `entry` occupies at `width`, counted rather than built.
-///
-/// The count takes the tag-narrowed first row the rows are built with
-/// (`wrapped_rows_at`), not the plain window width: a line that fits a
-/// continuation row but not the tagged first row is one drawn row and
-/// two counted rows, and a clamp sized from that count reaches past the
-/// history and blanks the window at the top.
-fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
-    wrapped_rows_at(&entry.text, entry_text_width(entry, width), width)
-}
-
-/// `None` for a row that carries no tag of its own.
-fn tag_for(role: Role) -> Option<&'static str> {
-    match role {
-        Role::User => Some("you:"),
-        Role::Assistant => Some("eve:"),
-        Role::System => Some("sys:"),
-    }
 }
 
 fn style_for(role: Role) -> Style {
@@ -300,7 +269,8 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eve_web::view::ToolStatus;
+    use crate::layout::entry_row_count;
+    use eve_web::view::{InputKey, ToolStatus};
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
@@ -320,6 +290,25 @@ mod tests {
             })
             .expect("frame draws");
         terminal.backend().buffer().clone()
+    }
+
+    /// The geometry the driver tells the view before it reads a key: the
+    /// transcript region's height, and how far the history reaches back
+    /// at the width it is drawn at.
+    ///
+    /// Both come from the same calls the driver makes, so a scrolling
+    /// fixture cannot sit at an offset the drawing has no rows for — the
+    /// question every one of these tests is about.
+    fn fitted(view: &mut SessionView, width: u16, height: u16) {
+        crate::layout::fit_scroll(
+            view,
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        );
     }
 
     /// The plain text of one wrapped row, which is what the wrap tests
@@ -473,14 +462,12 @@ mod tests {
     }
 
     /// Scrolling moves the window up, one row at a time, the top of the
-    /// history is reachable, and a scroll the history cannot satisfy
-    /// stays at the top instead of blanking the window.
+    /// history is reachable, and an offset past the top stays at the top
+    /// instead of blanking the window.
     ///
-    /// This is the bug a frame test caught: `Home` is the contract's
-    /// `scroll_up(u16::MAX)` — "as far up as you can ask" — and drawing
-    /// that request literally dropped every row on screen, because the
-    /// walk kept subtracting from a budget the history never had. The
-    /// window now clamps to the rows that exist.
+    /// The fixture is fitted the way the loop fits the real view, so the
+    /// offsets here are positions inside a history the drawing has, not
+    /// requests a renderer has to interpret.
     #[test]
     fn scrolling_moves_the_window_over_the_same_history() {
         fn scrolled(rows_up: u16) -> SessionView {
@@ -492,7 +479,7 @@ mod tests {
             view.push_user("newest question");
             view.begin_assistant();
             view.append_chunk("the newest answer");
-            view.set_viewport_height(4);
+            fitted(&mut view, 40, 7);
             view.scroll_up(rows_up);
             view
         }
@@ -579,7 +566,7 @@ mod tests {
                 let newline = if index == 12 { "" } else { "\n" };
                 view.append_chunk(&format!("row {index} of a long answer{newline}"));
             }
-            view.set_viewport_height(3);
+            fitted(&mut view, 40, 6);
             view
         }
         fn rows(view: &SessionView) -> Vec<String> {
@@ -703,6 +690,154 @@ mod tests {
         assert_eq!(joined(&rows[1]), "ijklmnop");
     }
 
+    /// A bound the view was given that the drawing has since outgrown
+    /// shows the top, not nothing.
+    ///
+    /// The view clamps its own offsets to what the last frame measured,
+    /// so this is the other half of that guarantee: a frame whose rows
+    /// have shrunk since the measurement must not blank the window.
+    /// Counting the rows again is what makes the bound a position rather
+    /// than a promise, and this is where that promise is kept.
+    #[test]
+    fn an_offset_past_the_rows_that_are_there_now_is_the_top() {
+        fn scrolled(rows_up: u16) -> SessionView {
+            let mut view = SessionView::new();
+            for index in 1..=8 {
+                view.push_user(&format!("question {index}"));
+                view.push_system(&format!("answer {index}"));
+            }
+            // A bound from a frame that was much taller: every row the
+            // view might ask for was there then.
+            view.set_max_scroll(u16::MAX);
+            view.scroll_up(rows_up);
+            fitted(&mut view, 40, 9);
+            view
+        }
+        fn rows(view: &SessionView) -> Vec<String> {
+            text_of(&draw_view(view, 40, 9))
+                .lines()
+                .take(6)
+                .map(|row| row.trim_end().to_string())
+                .collect()
+        }
+
+        let top = rows(&scrolled(u16::MAX));
+        assert_eq!(
+            top.first().map(String::as_str),
+            Some("you: question 1"),
+            "the oldest row is on screen, not a blank region: {top:?}"
+        );
+        assert_eq!(
+            rows(&scrolled(9_000)),
+            top,
+            "and any offset past the history is that same window"
+        );
+    }
+
+    /// From the top, the keys that go back down the history work.
+    ///
+    /// `Home` used to be a request no view could answer — an offset only
+    /// the renderer interpreted — so `Down` and `PageDown` subtracted
+    /// from a number far above the history: the frame never changed while
+    /// every press claimed it had, and only `End` could recover. The
+    /// view now knows how far the history reaches (`set_max_scroll`),
+    /// and this is what that buys — one row down is one row down, in
+    /// pixels, and a downward key at the newest row says it has nothing
+    /// to draw.
+    #[test]
+    fn from_the_top_the_downward_keys_move_the_window() {
+        fn history() -> SessionView {
+            let mut view = SessionView::new();
+            for index in 1..=6 {
+                view.push_user(&format!("question {index}"));
+                view.push_system(&format!("answer {index} with a second row of it"));
+            }
+            fitted(&mut view, 40, 9);
+            view
+        }
+        fn rows(view: &SessionView) -> Vec<String> {
+            text_of(&draw_view(view, 40, 9))
+                .lines()
+                .take(6)
+                .map(|row| row.trim_end().to_string())
+                .collect()
+        }
+
+        let bottom = history();
+        assert_eq!(bottom.max_scroll(), 6, "six rows above the window");
+        let at_top = {
+            let mut view = history();
+            view.handle_key(InputKey::Home);
+            assert_eq!(view.scroll_offset(), 6, "`Home` is the top of it");
+            view
+        };
+        assert_eq!(
+            rows(&at_top).first().map(String::as_str),
+            Some("you: question 1"),
+            "and the top is the oldest row: {:?}",
+            rows(&at_top)
+        );
+
+        let one_down = {
+            let mut view = history();
+            view.handle_key(InputKey::Home);
+            view.handle_key(InputKey::Down);
+            assert_eq!(
+                view.scroll_offset(),
+                5,
+                "one `Down` from the top is one row down, not 65 534"
+            );
+            view
+        };
+        let (top_rows, down_rows) = (rows(&at_top), rows(&one_down));
+        assert_eq!(
+            down_rows[..top_rows.len() - 1],
+            top_rows[1..],
+            "the window moves down exactly one row: {down_rows:?}"
+        );
+        assert_ne!(
+            down_rows[top_rows.len() - 1],
+            top_rows[top_rows.len() - 1],
+            "and the row below the old window scrolls in behind it"
+        );
+
+        let page_down = {
+            let mut view = history();
+            view.handle_key(InputKey::Home);
+            view.handle_key(InputKey::PageDown);
+            assert_eq!(
+                view.scroll_offset(),
+                0,
+                "a page down from the top reaches the newest rows"
+            );
+            view
+        };
+        assert_eq!(rows(&page_down), rows(&bottom));
+
+        let mut spent = history();
+        spent.handle_key(InputKey::Home);
+        for _ in 0..6 {
+            assert!(
+                spent.handle_key(InputKey::Down),
+                "each press down the history draws"
+            );
+        }
+        assert_eq!(spent.scroll_offset(), 0, "six presses reach the bottom");
+        assert!(
+            !spent.handle_key(InputKey::Down),
+            "and one more says there is nothing to draw"
+        );
+        assert!(
+            !spent.handle_key(InputKey::PageDown),
+            "a whole page below the newest row, too"
+        );
+        assert!(
+            spent.handle_key(InputKey::Up),
+            "while `Up` from the newest row is still a row up"
+        );
+        assert_eq!(spent.scroll_offset(), 1);
+    }
+
     /// The rows the transcript counts and the rows it draws agree, for
     /// every role and every width — including the lines that fit the
     /// window but not row one's tag.
@@ -774,7 +909,7 @@ mod tests {
                 view.append_chunk(&wide(index));
                 view.append_chunk(newline);
             }
-            view.set_viewport_height(6);
+            fitted(&mut view, 40, 9);
             view.scroll_up(rows_up);
             view
         }

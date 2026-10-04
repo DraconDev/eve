@@ -1484,6 +1484,15 @@ struct NavigationCase {
 /// Both halves matter. The action is what the operator sees; the redraw
 /// answer is what the driver spends a frame on, and a key that changed
 /// nothing must say so rather than redraw forever.
+/// How far this fixture's history reaches back, in rows.
+///
+/// The view cannot wrap text, so the driver measures the history with
+/// the renderer's own engine and tells the view the result; `Home` is
+/// that number of rows up, not a request only the renderer could
+/// interpret. A table that left it unset would be asserting that `Home`
+/// is a number the view invented.
+const HISTORY_ROWS: u16 = 24;
+
 fn navigation_case(case: NavigationCase) {
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(10);
@@ -1491,6 +1500,7 @@ fn navigation_case(case: NavigationCase) {
     view.push_user("the second question");
     view.begin_assistant();
     view.append_chunk("an answer with more than one row of history");
+    view.set_max_scroll(HISTORY_ROWS);
     view.scroll_up(case.from);
     if !case.draft.is_empty() {
         for character in case.draft.chars() {
@@ -1574,20 +1584,20 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             redraw: true,
         },
         NavigationCase {
-            what: "Home goes to the top",
+            what: "Home goes to the top of the history",
             draft: "",
             from: 3,
             keys: vec![InputKey::Home],
-            scroll: u16::MAX,
+            scroll: HISTORY_ROWS,
             draft_after: "",
             redraw: true,
         },
         NavigationCase {
-            what: "g goes to the top",
+            what: "g goes to the top of the history",
             draft: "",
             from: 3,
             keys: vec![InputKey::Char('g'), InputKey::Char('g')],
-            scroll: u16::MAX,
+            scroll: HISTORY_ROWS,
             draft_after: "",
             redraw: true,
         },
@@ -1626,6 +1636,51 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             scroll: 2,
             draft_after: "rung",
             redraw: true,
+        },
+        NavigationCase {
+            what: "Down from the top is one row down",
+            draft: "",
+            from: HISTORY_ROWS,
+            keys: vec![InputKey::Down],
+            scroll: HISTORY_ROWS - 1,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "PageDown from the top is a viewport down",
+            draft: "",
+            from: HISTORY_ROWS,
+            keys: vec![InputKey::PageDown],
+            scroll: HISTORY_ROWS - 10,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "j from the top is one row down too",
+            draft: "",
+            from: HISTORY_ROWS,
+            keys: vec![InputKey::Char('j'), InputKey::Char('j')],
+            scroll: HISTORY_ROWS - 1,
+            draft_after: "",
+            redraw: true,
+        },
+        NavigationCase {
+            what: "Up at the top changes nothing",
+            draft: "",
+            from: HISTORY_ROWS,
+            keys: vec![InputKey::Up],
+            scroll: HISTORY_ROWS,
+            draft_after: "",
+            redraw: false,
+        },
+        NavigationCase {
+            what: "PageUp at the top changes nothing",
+            draft: "",
+            from: HISTORY_ROWS,
+            keys: vec![InputKey::PageUp],
+            scroll: HISTORY_ROWS,
+            draft_after: "",
+            redraw: false,
         },
         NavigationCase {
             what: "Down at the newest row changes nothing",
@@ -1701,6 +1756,7 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
 fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(10);
+    view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first question");
     view.push_user("second question");
 
@@ -1721,6 +1777,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     for word in ["kill the port", "just once", "Go north"] {
         let mut view = eve_web::view::SessionView::new();
         view.set_viewport_height(10);
+        view.set_max_scroll(HISTORY_ROWS);
         view.push_user("first question");
         for character in word.chars() {
             view.handle_key(InputKey::Char(character));
@@ -1733,6 +1790,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     // takes it back and moves the view.
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(10);
+    view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first question");
     assert!(
         view.handle_key(InputKey::Char('k')),
@@ -1759,7 +1817,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     view.handle_key(InputKey::Char('g'));
     assert_eq!(
         view.scroll_offset(),
-        u16::MAX,
+        HISTORY_ROWS,
         "a fresh `gg` still reaches the top"
     );
 }
@@ -1768,6 +1826,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
 fn an_unmapped_key_changes_nothing_and_says_so() {
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(10);
+    view.set_max_scroll(HISTORY_ROWS);
     view.scroll_up(2);
     assert!(
         view.handle_key(InputKey::Char('z')),
@@ -1811,8 +1870,9 @@ fn an_unmapped_key_changes_nothing_and_says_so() {
 fn arriving_output_re_sticks_the_transcript() {
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(10);
+    view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first");
-    view.scroll_up(u16::MAX);
+    view.scroll_to_top();
     assert!(view.is_scrolled(), "the operator is reading back");
     view.append_chunk("an answer arrives");
     assert!(
@@ -1832,6 +1892,7 @@ fn arriving_output_re_sticks_the_transcript() {
 fn a_page_is_the_viewport_and_never_zero() {
     let mut view = eve_web::view::SessionView::new();
     view.set_viewport_height(24);
+    view.set_max_scroll(40);
     view.push_user("first");
     view.handle_key(InputKey::PageUp);
     assert_eq!(view.scroll_offset(), 24);

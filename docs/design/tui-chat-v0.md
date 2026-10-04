@@ -86,7 +86,10 @@ the same wrap the renderer draws with
 - Input: `insert_char(c)`, `backspace()`, `move_left/right/home/end`,
   `take_input()` drains the draft. The cursor is a char index, never
   a byte index.
-- `scroll_up(n)` / `scroll_down(n)` / `stick_to_bottom()`; any
+- `scroll_up(n)` / `scroll_down(n)` / `scroll_to_top()` /
+  `stick_to_bottom()`, all clamped to `set_max_scroll(rows)` — how far
+  the history reached back in the last frame, which the driver measures
+  with the renderer's wrap engine; any
   `push_*`/`append_chunk` re-sticks (new output wins over scrollback).
 
 ## Rendering

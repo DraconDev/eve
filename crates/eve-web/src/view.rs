@@ -321,12 +321,21 @@ pub struct SessionView {
     cursor: usize,
     palette: CommandPalette,
     /// Rows the operator has scrolled up from the bottom. Zero is
-    /// "stuck to the newest output"; `u16::MAX` is as far as the view
-    /// can ask to go, and the renderer clamps it to the history that
-    /// actually exists.
+    /// "stuck to the newest output".
     scroll: u16,
     /// Rows the transcript region last had, which is what a page is.
     viewport: u16,
+    /// How far up the history actually reaches, in rows: what the last
+    /// frame's transcript had above the window.
+    ///
+    /// The view cannot wrap text — that is the renderer's engine, and
+    /// the renderer is the only place the widths are known — so it is
+    /// told, next to the viewport height it is already told, by the same
+    /// call. That number is what makes the scroll offsets real: `Home`
+    /// is this many rows up, not a sentinel that only the renderer can
+    /// interpret, so one `Down` from the top is one row down instead of
+    /// 65 534 presses away from it.
+    max_scroll: u16,
     /// A navigation letter waiting to find out whether it is repeated.
     pending: Option<char>,
 }
@@ -506,6 +515,26 @@ impl SessionView {
         self.viewport
     }
 
+    /// How far up the history reaches, in rows.
+    ///
+    /// Set by the caller that measured the last frame, from the same
+    /// wrap engine the renderer draws with. An offset can never exceed
+    /// it, so `Home` is a position rather than a request, and a key that
+    /// would move past the top or the newest row leaves the offset where
+    /// it is — which is what lets the redraw answer be true.
+    pub fn set_max_scroll(&mut self, rows: u16) {
+        self.max_scroll = rows;
+        // The transcript can lose rows under the operator: a narrower
+        // window wraps more, a cleared session is shorter. An offset
+        // that now points past the history is not a position any more.
+        self.scroll = self.scroll.min(rows);
+    }
+
+    /// Rows between the newest output and the top of the history.
+    pub fn max_scroll(&self) -> u16 {
+        self.max_scroll
+    }
+
     /// Rows scrolled up from the bottom; zero means stuck to the newest
     /// output.
     pub fn scroll_offset(&self) -> u16 {
@@ -519,7 +548,7 @@ impl SessionView {
     }
 
     pub fn scroll_up(&mut self, rows: u16) {
-        self.scroll = self.scroll.saturating_add(rows);
+        self.scroll = self.scroll.saturating_add(rows).min(self.max_scroll);
     }
 
     pub fn scroll_down(&mut self, rows: u16) {
@@ -531,10 +560,10 @@ impl SessionView {
         self.scroll = 0;
     }
 
-    /// As far up as the view can ask: the renderer clamps to the history
-    /// that exists, so this is "top" whatever the terminal is showing.
+    /// The top of the history: as many rows up as the transcript has
+    /// above the window, which is what the last frame measured.
     pub fn scroll_to_top(&mut self) {
-        self.scroll = u16::MAX;
+        self.scroll = self.max_scroll;
     }
 
     /// New output wins over scrollback, so anything that adds to the
