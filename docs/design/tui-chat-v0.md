@@ -56,8 +56,10 @@ Top to bottom, recomputed every frame from the live area:
    `name status` with `pending|running|done|failed`.
 3. Banner (1 line, hidden when empty): `error: …` or `cancelled …`.
 4. Input (3 minimum, bordered): current prompt draft with a visible
-   cursor; the box grows with a wrapped draft — input is never
-   truncated while the transcript still has rows to yield.
+   caret, drawn at the view's char index by display width; the box grows
+   with a wrapped draft — input is never truncated while the transcript
+   still has rows to yield, and the caret goes with the text when the
+   draft wraps onto a second row.
 
 Below ~8 rows the transcript may hit zero height; input and banner
 keep theirs. Every region is a pure function of view state + area, and
@@ -109,10 +111,29 @@ Word wrapping is pinned separately because it is where a reader sees a
 typo — a dropped space between words
 (`wrapped_lines_keep_their_words_and_their_width`). Wrapping is owned by the view
 (`visual_rows`: word-aware, wide-safe, `\n`-splitting), shared by
-the height count, the renderer, the input box, and the cursor, so
+the height count, the renderer, the input box, and the caret, so
 counting and drawing agree by construction instead of tracking the
 widget's internal wrapper. Unicode flows through `unicode-width`
-display widths for cursor placement; the view never byte-slices.
+display widths for caret placement; the view never byte-slices.
+
+The caret is `SessionView::cursor()` — a **char index**, which is not a
+column — placed by that same engine
+(`wrap_row_text_with_caret`), so a two-column glyph moves it two columns
+and a combining mark moves it none. Two things are drawn: a reversed cell
+on the character the caret is before (the space after the text when it is
+at the end, and the last cell when the row is full), and the terminal's
+own cursor at the same place, because an input method composes into the
+terminal's cursor and cannot see a block the surface drew.
+
+The cell is *marked*, never the character re-spelled into its own span:
+ratatui segments each span into graphemes and drops the zero-width ones,
+so a row split per character would erase every combining mark in the
+draft. Asserted with wide, combining and ASCII characters in one draft
+(`the_composer_draws_the_caret_in_display_columns`), at every caret
+position, with the engine's own arithmetic pinned separately
+(`a_caret_lands_in_display_columns`) and a wrapped draft putting the
+caret on the row its text is on
+(`a_wrapped_draft_puts_its_caret_on_its_own_row`).
 
 ## Terminal lifecycle
 

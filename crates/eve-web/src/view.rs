@@ -376,6 +376,15 @@ impl SessionView {
     pub fn input(&self) -> &str {
         &self.input
     }
+
+    /// The caret's index into the draft, in chars and never in bytes.
+    ///
+    /// The renderer turns this into a column with display widths, because
+    /// a char index is not a column: one character can be two columns
+    /// wide, or none.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
     /// Takes the draft, for submission.
     ///
     /// The caret and the navigation arm go with it. Both belong to the

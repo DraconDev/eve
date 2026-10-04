@@ -53,8 +53,9 @@ pub fn display_width(text: &str) -> usize {
 /// exact text of each row.
 ///
 /// This is the *one* wrap engine: [`wrapped_rows`] counts what it
-/// returns and `render` draws it, so the composer's height and the
-/// transcript's rows cannot disagree about where a break falls.
+/// returns and `render` draws it, so the composer's height, the
+/// transcript's rows and the caret's column cannot disagree about where
+/// a break falls.
 ///
 /// They did disagree once, because they were two algorithms written
 /// from the same prose. A word too wide for the window is broken at a
@@ -67,72 +68,218 @@ pub fn display_width(text: &str) -> usize {
 /// `first_width` is the columns the text itself may use on row one (a
 /// role tag takes some); every later row gets `width`.
 pub fn wrap_row_text(text: &str, first_width: usize, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut row_width = first_width.max(1);
-    let mut rows: Vec<String> = Vec::new();
-    let mut words: Vec<&str> = Vec::new();
-    let mut used: usize = 0;
+    wrap_row_text_with_caret(text, first_width, width, None).0
+}
 
-    for paragraph in text.split('\n') {
-        for word in paragraph.split_whitespace() {
+/// The rows `text` occupies, and where a caret at `caret` lands in them:
+/// `(row index, column in display columns)`.
+///
+/// The caret is a **char index** into `text` — the view's index, which is
+/// never a byte index — and the column is *display* columns, because
+/// that is what a terminal has: a two-column glyph moves the caret two
+/// columns and a combining mark moves it none. Counting bytes or `chars`
+/// for the column puts the caret inside a wide glyph and after a
+/// combining mark's base, which is where an operator cannot type.
+///
+/// The position comes out of the same pass that builds the rows. Asking
+/// the caret's place separately would be a second wrap algorithm, and the
+/// two would disagree exactly where this engine is subtle: at a row
+/// break, inside a word broken mid-glyph, and at the end of the text.
+///
+/// `None` asks for the rows only, and the rows are the ones
+/// [`wrap_row_text`] returns.
+pub fn wrap_row_text_with_caret(
+    text: &str,
+    first_width: usize,
+    width: usize,
+    caret: Option<usize>,
+) -> (Vec<String>, Option<(usize, usize)>) {
+    let mut wrap = Wrap {
+        row_width: first_width.max(1),
+        width: width.max(1),
+        words: Vec::new(),
+        used: 0,
+        placed: Vec::new(),
+        caret,
+    };
+
+    for (paragraph, offset) in paragraphs(text) {
+        for (word_start, word) in words(paragraph, offset) {
+            let mut start = word_start;
             let mut rest = word;
             loop {
                 let word_width = display_width(rest);
                 // A word too wide for the row is broken rather than
                 // clipped, so it only forces a new row when not even the
                 // columns it would keep would fit.
-                if !words.is_empty() && used + 1 + word_width.min(row_width) > row_width {
-                    flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+                if !wrap.words.is_empty()
+                    && wrap.used + 1 + word_width.min(wrap.row_width) > wrap.row_width
+                {
+                    wrap.flush();
                 }
-                if word_width <= row_width {
-                    used += usize::from(!words.is_empty()) + word_width;
-                    words.push(rest);
+                if word_width <= wrap.row_width {
+                    wrap.used += usize::from(!wrap.words.is_empty()) + word_width;
+                    wrap.words.push((start, rest));
                     break;
                 }
-                let Some(split) = break_at_columns(rest, row_width) else {
+                let Some(split) = break_at_columns(rest, wrap.row_width) else {
                     // Nothing can be broken off the front — not even one
                     // character — so this row overflows rather than
                     // looping forever on a word it cannot shorten.
-                    words.push(rest);
+                    wrap.words.push((start, rest));
                     break;
                 };
-                used += usize::from(!words.is_empty()) + display_width(&rest[..split]);
-                words.push(&rest[..split]);
-                flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+                wrap.used += usize::from(!wrap.words.is_empty()) + display_width(&rest[..split]);
+                wrap.words.push((start, &rest[..split]));
+                wrap.flush();
+                start += rest[..split].chars().count();
                 rest = &rest[split..];
             }
         }
-        flush(&mut rows, &mut words, &mut used, &mut row_width, width);
+        wrap.flush();
     }
-    if words.is_empty() && rows.is_empty() {
-        // Empty text still has a row: the cursor has to have somewhere
-        // to sit.
-        rows.push(String::new());
+    if wrap.placed.is_empty() {
+        // Empty text still has a row: the cursor has to have somewhere to
+        // sit.
+        wrap.placed.push(Placed {
+            words: Vec::new(),
+            end: 0,
+        });
     }
-    rows
+    let rows: Vec<String> = wrap
+        .placed
+        .iter()
+        .map(|placed| {
+            placed
+                .words
+                .iter()
+                .map(|(_, word)| *word)
+                .collect::<Vec<&str>>()
+                .join(" ")
+        })
+        .collect();
+    let caret_at = wrap.caret.map(|caret| wrap.caret_place(caret));
+    (rows, caret_at)
 }
 
-/// Ends the current row and starts a full-width one.
-///
-/// The spaces between words are kept: a row is joined text, not a
-/// sequence of adjacent spans, because a dropped space is a typo the
-/// reader sees.
-fn flush(
-    rows: &mut Vec<String>,
-    words: &mut Vec<&str>,
-    used: &mut usize,
-    row_width: &mut usize,
+/// One row that has been laid out: its words, and the char index it ends
+/// at in the whole text.
+struct Placed<'a> {
+    words: Vec<(usize, &'a str)>,
+    end: usize,
+}
+
+/// One row in progress, and the caret waiting for a row to land in.
+struct Wrap<'a> {
+    row_width: usize,
     width: usize,
-) {
-    if words.is_empty() && rows.is_empty() {
-        // Nothing drawn yet, so there is no row to end — only row one is
-        // narrowed by a tag.
-        return;
+    /// The words of the row being built, each with the char index it
+    /// starts at in the whole text, so a caret in the text can be found
+    /// in a row without guessing where whitespace went.
+    words: Vec<(usize, &'a str)>,
+    used: usize,
+    placed: Vec<Placed<'a>>,
+    caret: Option<usize>,
+}
+
+impl<'a> Wrap<'a> {
+    /// Ends the current row and starts a full-width one.
+    fn flush(&mut self) {
+        if self.words.is_empty() && self.placed.is_empty() {
+            // Nothing drawn yet, so there is no row to end — only row one
+            // is narrowed by a tag.
+            return;
+        }
+        // The spaces between words are kept: a row is joined text, not a
+        // sequence of adjacent spans, because a dropped space is a typo
+        // the reader sees.
+        let end = self
+            .words
+            .last()
+            .map_or(0, |(start, word)| *start + word.chars().count());
+        self.placed.push(Placed {
+            words: std::mem::take(&mut self.words),
+            end,
+        });
+        self.used = 0;
+        self.row_width = self.width;
     }
-    rows.push(words.join(" "));
-    words.clear();
-    *used = 0;
-    *row_width = width;
+
+    /// Where the caret sits, in the first row that has not ended before
+    /// it.
+    ///
+    /// Resolving this once, over the finished rows, is what makes a caret
+    /// at a break land at the edge of the row the text actually ends on —
+    /// a caret guessed while a row was being built can only be right if it
+    /// guessed that the next word would fit in this row.
+    fn caret_place(&self, caret: usize) -> (usize, usize) {
+        for (index, placed) in self.placed.iter().enumerate() {
+            if caret <= placed.end {
+                return (index, column_in(placed, caret));
+            }
+        }
+        let last = self.placed.len().saturating_sub(1);
+        (last, column_in(&self.placed[last], usize::MAX))
+    }
+}
+
+/// The display column a caret sits at inside one laid-out row.
+///
+/// `column` is where the next word starts; each word is followed by the
+/// single space the row joins them with, so the count carries that gap and
+/// the last word's trailing gap is stripped — a row has no trailing space
+/// to put a caret before. A caret past the row's end (the end of the text,
+/// or a gap the engine collapsed) is the row's edge.
+fn column_in(placed: &Placed<'_>, caret: usize) -> usize {
+    let mut column = 0;
+    for (start, word) in &placed.words {
+        let chars = word.chars().count();
+        if caret <= *start {
+            return column;
+        }
+        if caret < *start + chars {
+            let head: String = word.chars().take(caret - *start).collect();
+            return column + display_width(&head);
+        }
+        column += display_width(word) + 1;
+    }
+    column.saturating_sub(1)
+}
+
+/// `text`'s newline-separated paragraphs with the char index each starts
+/// at, so a caret in the text can be located in a row.
+fn paragraphs(text: &str) -> Vec<(&str, usize)> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for paragraph in text.split('\n') {
+        out.push((paragraph, offset));
+        offset += paragraph.chars().count() + 1;
+    }
+    out
+}
+
+/// One paragraph's whitespace-separated words, each with the char index
+/// it starts at in the whole text.
+///
+/// `split_whitespace` on its own loses that index — which is what a caret
+/// needs to find its row — so the walk is by `char_indices`: a byte index
+/// cannot be counted into a char index without walking the prefix.
+fn words(paragraph: &str, offset: usize) -> Vec<(usize, &str)> {
+    let mut out: Vec<(usize, &str)> = Vec::new();
+    let mut word: Option<(usize, usize)> = None;
+    for (char_pos, (byte, character)) in paragraph.char_indices().enumerate() {
+        if character.is_whitespace() {
+            if let Some((start, start_byte)) = word.take() {
+                out.push((offset + start, &paragraph[start_byte..byte]));
+            }
+        } else if word.is_none() {
+            word = Some((char_pos, byte));
+        }
+    }
+    if let Some((start, start_byte)) = word {
+        out.push((offset + start, &paragraph[start_byte..]));
+    }
+    out
 }
 
 /// Where `word` breaks at `width` columns: the byte offset of the first
@@ -504,6 +651,115 @@ mod tests {
     /// continuation row but not the tagged first row two rows instead of
     /// one — a clamp sized from that count reaches past the history it
     /// measured, and the transcript's top scrolls to nothing.
+    /// A caret lands where the operator's hand is, in columns and not
+    /// in bytes or characters.
+    ///
+    /// The column is *display* width: a two-column glyph advances it by
+    /// two and a combining mark by none. Counting `chars()` puts the
+    /// caret inside a wide glyph — half a character past the edge of what
+    /// is drawn — and counting bytes puts it further still.
+    #[test]
+    fn a_caret_lands_in_display_columns() {
+        // ASCII: one column per character, exactly.
+        assert_eq!(
+            wrap_row_text_with_caret("hello", 20, 20, Some(3)),
+            (vec!["hello".to_string()], Some((0, 3)))
+        );
+        assert_eq!(
+            wrap_row_text_with_caret("hello", 20, 20, Some(5)),
+            (vec!["hello".to_string()], Some((0, 5))),
+            "a caret at the end of the text sits after the last character"
+        );
+
+        // Wide: each glyph is two columns, so the caret after three
+        // characters is six columns along, not three.
+        let wide = "\u{754c}\u{754c}\u{754c}";
+        assert_eq!(
+            wrap_row_text_with_caret(wide, 20, 20, Some(1)),
+            (vec![wide.to_string()], Some((0, 2))),
+            "a wide glyph is two columns"
+        );
+
+        // Combining: the mark adds no column, so the caret after the base
+        // character and after the mark are the same place.
+        let combining = "e\u{301}x";
+        assert_eq!(display_width(combining), 2);
+        assert_eq!(
+            wrap_row_text_with_caret(combining, 20, 20, Some(1)),
+            (vec![combining.to_string()], Some((0, 1))),
+            "a combining mark is not a column"
+        );
+        assert_eq!(
+            wrap_row_text_with_caret(combining, 20, 20, Some(2)),
+            (vec![combining.to_string()], Some((0, 1))),
+            "and the character after it is at the same column"
+        );
+
+        // Mixed: ASCII, wide, combining, ASCII — the case a byte index
+        // gets wrong three times in four characters.
+        let mixed = "a\u{754c}e\u{301}b";
+        assert_eq!(display_width(mixed), 5);
+        for (caret, column) in [(0, 0), (1, 1), (2, 3), (3, 4), (4, 4)] {
+            assert_eq!(
+                wrap_row_text_with_caret(mixed, 20, 20, Some(caret)).1,
+                Some((0, column)),
+                "char {caret} of {mixed:?} is at display column {column}"
+            );
+        }
+    }
+
+    /// The caret follows the text onto the next row at a break, and to
+    /// the end of a row that a too-long word was broken across.
+    #[test]
+    fn a_caret_follows_the_rows_it_wraps_onto() {
+        // "aa bb cc" at six columns: "aa bb" then "cc".
+        assert_eq!(
+            wrap_row_text_with_caret("aa bb cc", 6, 6, Some(0)).0,
+            vec!["aa bb".to_string(), "cc".to_string()]
+        );
+        assert_eq!(
+            wrap_row_text_with_caret("aa bb cc", 6, 6, Some(3)),
+            (vec!["aa bb".to_string(), "cc".to_string()], Some((0, 3))),
+            "immediately before the `b`, which is drawn in column 3"
+        );
+        assert_eq!(
+            wrap_row_text_with_caret("aa bb cc", 6, 6, Some(5)),
+            (vec!["aa bb".to_string(), "cc".to_string()], Some((0, 5))),
+            "and at the caret between the words"
+        );
+        assert_eq!(
+            wrap_row_text_with_caret("aa bb cc", 6, 6, Some(6)).1,
+            Some((1, 0)),
+            "the first character of the second row"
+        );
+        assert_eq!(
+            wrap_row_text_with_caret("aa bb cc", 6, 6, Some(8)).1,
+            Some((1, 2)),
+            "and the end of the text"
+        );
+
+        // A word longer than the window is broken by the engine; the
+        // caret inside the piece that went to the next row is there, not
+        // in the truncated first half.
+        let long = "abcdefgh";
+        assert_eq!(
+            wrap_row_text_with_caret(long, 4, 4, Some(2)).1,
+            Some((0, 2)),
+            "inside the piece that stayed"
+        );
+        assert_eq!(
+            wrap_row_text_with_caret(long, 4, 4, Some(6)).1,
+            Some((1, 2)),
+            "inside the piece that was carried over"
+        );
+
+        // An empty draft has a row, and the caret is at its start.
+        assert_eq!(
+            wrap_row_text_with_caret("", 20, 20, Some(0)),
+            (vec![String::new()], Some((0, 0)))
+        );
+    }
+
     #[test]
     fn a_narrowed_first_row_is_counted_at_its_own_width() {
         for text in [

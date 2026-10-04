@@ -9,9 +9,10 @@
 
 use crate::layout::{
     display_width, entry_text_width, regions, tag_for, transcript_rows, wrap_row_text,
-    wrapped_rows, Regions,
+    wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use eve_web::view::{ChatLine, Role, SessionView};
+use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -263,7 +264,72 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
         }
         kept.join(" ")
     };
-    frame.render_widget(Paragraph::new(shown).block(block), area);
+    let caret = view.cursor().min(shown.chars().count());
+    // These rows are this crate's wrap engine's, not a widget's own
+    // wrapper. The box's height has always come from that engine — a
+    // draft that wraps to three rows gets three rows of box — so letting
+    // a second wrapper decide where the breaks fall could only ever
+    // disagree with the height it was given.
+    let (rows, caret_at) = wrap_row_text_with_caret(&shown, inner_width, inner_width, Some(caret));
+    let lines: Vec<Line<'static>> = rows.into_iter().map(Line::from).collect();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+
+    let inner = Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let Some((row, column)) = caret_at else {
+        return;
+    };
+    // The block is a caret the terminal cannot refuse to draw, and it goes
+    // on the cell the next character will occupy.
+    //
+    // The cell is marked, never the character re-spelled: ratatui
+    // segments each span into graphemes and drops the zero-width ones, so
+    // a row built one span per character would erase every combining mark
+    // in the draft.
+    if let Some(cell) = buffer_cell(frame, inner, row, column) {
+        // `set_style` replaces, so the cell's own style is the base: the
+        // caret block must not erase the colour under it.
+        let style = cell.style().add_modifier(Modifier::REVERSED);
+        cell.set_style(style);
+    }
+    // The terminal's own cursor goes to the same place: it is what an
+    // input method composes into, and a caret only the surface draws is a
+    // caret an IME cannot see.
+    if let Some((x, y)) = cell_position(inner, row, column) {
+        frame.set_cursor_position(ratatui::layout::Position::new(x, y));
+    }
+}
+
+/// The cell a draft's row and column name, clamped to the composer's text
+/// area: a draft taller than its box has a caret below the fold, and
+/// marking a cell outside the area would draw on the transcript or the
+/// border.
+fn buffer_cell<'a>(
+    frame: &'a mut Frame,
+    inner: Rect,
+    row: usize,
+    column: usize,
+) -> Option<&'a mut Cell> {
+    let (x, y) = cell_position(inner, row, column)?;
+    frame
+        .buffer_mut()
+        .cell_mut(ratatui::layout::Position::new(x, y))
+}
+
+/// Where a draft's row and column are on screen, clamped to `inner`.
+fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    let row = u16::try_from(row).unwrap_or(u16::MAX).min(inner.height - 1);
+    let column = u16::try_from(column)
+        .unwrap_or(u16::MAX)
+        .min(inner.width.saturating_sub(1));
+    Some((inner.x + column, inner.y + row))
 }
 
 #[cfg(test)]
@@ -851,6 +917,169 @@ mod tests {
             "while `Up` from the newest row is still a row up"
         );
         assert_eq!(spent.scroll_offset(), 1);
+    }
+
+    /// One composer frame with `draft` in it and the caret `caret` chars
+    /// from its start: the buffer, the cell drawn as the caret, where the
+    /// terminal cursor went, and the draft's column zero.
+    fn composer(draft: &str, caret: usize) -> (Buffer, (usize, usize), (usize, usize), usize) {
+        let mut view = SessionView::new();
+        view.push_user("a question");
+        for character in draft.chars() {
+            view.insert_char(character);
+        }
+        // The caret starts at the end of what was typed; walk it back
+        // through the keys the operator uses.
+        for _ in 0..draft.chars().count().saturating_sub(caret) {
+            assert!(view.handle_key(InputKey::Left), "`Left` moves the caret");
+        }
+        assert_eq!(view.cursor(), caret, "the view's caret is a char index");
+
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 9,
+        };
+        let input = regions(area, &view).input;
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| draw_in(frame, &view, area))
+            .expect("frame draws");
+        let position = terminal
+            .get_cursor_position()
+            .expect("the terminal reports where it drew the cursor");
+        let buffer = terminal.backend().buffer().clone();
+        let mut marked = None;
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if buffer[(x, y)].modifier.contains(Modifier::REVERSED) {
+                    marked = Some((usize::from(y), usize::from(x)));
+                }
+            }
+        }
+        (
+            buffer,
+            marked.expect("a caret is drawn in the composer"),
+            (usize::from(position.y), usize::from(position.x)),
+            usize::from(input.x) + 1,
+        )
+    }
+
+    /// The composer draws a caret where the operator is typing, in
+    /// display columns.
+    ///
+    /// Wide, combining and ASCII characters in one draft, because that is
+    /// where a column goes wrong: a char index is not a column. A
+    /// two-column glyph advances the caret two columns and a combining
+    /// mark advances it none, so counting characters puts the caret half a
+    /// glyph inside 界 and a column past the e of a decomposed é. The
+    /// marked cell is the assertion, and the terminal cursor goes to the
+    /// same column.
+    #[test]
+    fn the_composer_draws_the_caret_in_display_columns() {
+        // a (1 column) 界 (2) e + U+0301 (1) b (1): 5 columns, 5 chars.
+        let draft = "a\u{754c}e\u{301}b";
+        assert_eq!(display_width(draft), 5);
+        assert_eq!(draft.chars().count(), 5);
+
+        // Five chars over five columns. Caret 4 is between the mark and
+        // the `b`, which is the column the `b` occupies: the mark itself
+        // is in no cell of its own.
+        for (caret, column) in [(0, 0), (1, 1), (2, 3), (3, 4), (4, 4), (5, 5)] {
+            let (_buffer, (row, marked_column), cursor, left) = composer(draft, caret);
+            assert_eq!(
+                marked_column - left,
+                column,
+                "caret at char {caret} of {draft:?} is display column {column}"
+            );
+            assert_eq!(
+                cursor,
+                (row, marked_column),
+                "the terminal cursor is there too"
+            );
+        }
+
+        // The mark over the `e` survives being drawn: a caret is a block
+        // on a cell, not a re-spelling of the character. ratatui drops
+        // zero-width graphemes, so a row built one span per character
+        // would erase it.
+        let (buffer, (row, column), _, left) = composer(draft, 5);
+        let row_text: String = (0..20)
+            .map(|x| buffer[(x, u16::try_from(row).expect("a small row"))].symbol())
+            .collect();
+        assert!(
+            row_text.contains('\u{301}'),
+            "the combining mark is still drawn: {row_text:?}"
+        );
+        assert_eq!(column - left, 5, "the caret at the end is after the draft");
+
+        // An empty draft has a caret too: the operator has to be able to
+        // see where the first character will land.
+        let (_, (row, column), cursor, left) = composer("", 0);
+        assert_eq!((row, column), (row, left));
+        assert_eq!(cursor, (row, column));
+    }
+
+    /// A draft that wraps puts its caret on the row its text is on.
+    ///
+    /// The composer grows with the draft, so a caret can be on its second
+    /// or third row. Putting it on the first row looks like a wrapped
+    /// draft that is not: the text is there, the caret is elsewhere, and
+    /// the next character lands elsewhere again.
+    #[test]
+    fn a_wrapped_draft_puts_its_caret_on_its_own_row() {
+        // 18 columns of text is "one two three four" — which is 18
+        // characters too, since every glyph here is one column wide.
+        let words = "one two three four five six seven";
+        let first_row_chars = "one two three four".chars().count();
+        assert_eq!(first_row_chars, 18);
+        let (at_edge_buffer, at_edge, at_edge_cursor, left) = composer(words, first_row_chars);
+        let (second_buffer, on_second, on_second_cursor, _) = composer(words, first_row_chars + 1);
+
+        assert_eq!(
+            at_edge.1,
+            left + 17,
+            "at the end of the first wrapped row — which fills the 18-column \
+             inner width, so its last cell is the caret's"
+        );
+        let row_text: String = (0..20)
+            .map(|x| {
+                String::from(
+                    at_edge_buffer[(x, u16::try_from(at_edge.0).expect("a small row"))].symbol(),
+                )
+            })
+            .collect();
+        assert!(
+            row_text.contains("four"),
+            "and that row holds the first four words: {row_text:?}"
+        );
+        assert_eq!(
+            on_second.0,
+            at_edge.0 + 1,
+            "one character further and the caret is on the second row"
+        );
+        assert_eq!(
+            on_second.1, left,
+            "at the start of that row, before the `f` of `five`"
+        );
+        let second_row_text: String = (0..20)
+            .map(|x| {
+                String::from(
+                    second_buffer[(x, u16::try_from(on_second.0).expect("a small row"))].symbol(),
+                )
+            })
+            .collect();
+        assert!(
+            second_row_text.contains("five"),
+            "and that row is the rest of the draft: {second_row_text:?}"
+        );
+        assert_eq!(
+            at_edge_cursor, at_edge,
+            "the terminal cursor on the first row"
+        );
+        assert_eq!(on_second_cursor, on_second, "and on the second");
     }
 
     /// The rows the transcript counts and the rows it draws agree, for
