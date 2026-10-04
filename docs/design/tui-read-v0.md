@@ -179,10 +179,11 @@ are pinned separately because each is a different failure:
   (`resizing_through_the_matrix_re_derives_every_frame`,
   `the_bottom_and_the_top_survive_a_resize`): the viewport moves to the
   transcript height each size measures (the expected heights are written
-  out, so a measurement that stopped moving fails), the newest line stays
-  visible after every resize where the frame has transcript rows, and an
-  offset parked at the top is clamped to the history the new width
-  actually has.
+  out, so a measurement that stopped moving fails), two sizes are visited
+  *twice* and must draw the same cells both times — a layout carrying
+  state between frames would draw the frames in between instead — the
+  newest line stays visible after every resize, and an offset parked at
+  the top is clamped to the history the new width actually has.
 
 At a size too small to hold both, the composer takes the rows and there is
 no transcript above it — the documented priority, asserted rather than
@@ -192,6 +193,12 @@ bottom stays visible" is asserted where it is possible, and a second view
 whose draft is greedy enough to take the frame, which asserts the
 complementary truth: no transcript row means no history on screen, not
 history drawn over the composer.
+
+The live half is `scripts/resize-matrix.sh`: it resizes a real `eve tui`
+through the named sizes under tmux, prints each frame, and checks the
+process survives the degenerate sizes and still exits 0 on `Ctrl-D`. The
+buffer suite proves the layout without a terminal; that script proves the
+terminal agrees.
 
 **Not yet gated, so not claimed:** the
 windowed transcript and its wrap-count cache, `copy_text` export, the

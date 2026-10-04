@@ -1415,20 +1415,28 @@ mod tests {
         }
 
         // The sizes in the order a window visits them, with the
-        // transcript height each one is expected to measure. A stale
-        // measurement would show up as a viewport that does not move
-        // when the frame it describes does — which is why the expected
-        // heights are written out here instead of recomputed from the
-        // layout, and why the drawn frame has to differ each time.
-        let sequence: [(u16, u16, u16); 6] = [
+        // transcript height each one is expected to measure. The expected
+        // heights are written out rather than recomputed from the layout,
+        // so a measurement that stopped moving fails here.
+        //
+        // Two sizes are visited *twice*, and that is the point. A layout
+        // that carried a rectangle or a viewport from the previous frame
+        // draws the same cells every time regardless of size, and a
+        // sequence of distinct sizes cannot notice that — the frames all
+        // differ, so "no two frames are equal" would pass. Coming back to a
+        // size and getting the same frame is what re-derivation means: the
+        // second visit has the frames in between behind it and must not
+        // show them.
+        let sequence: [(u16, u16, u16); 7] = [
             (20, 5, 0),
             (80, 24, 17),
             (13, 7, 0),
-            (2, 3, 0),
-            (40, 10, 2),
+            (20, 5, 0),
             (1, 1, 0),
+            (80, 24, 17),
+            (20, 5, 0),
         ];
-        let mut previous: Option<(u16, String)> = None;
+        let mut frames: Vec<((u16, u16), String)> = Vec::new();
         for (width, height, transcript_rows) in sequence {
             // Each frame re-measures, exactly as the driver does before it
             // reads a key: the previous frame's geometry is not carried.
@@ -1446,15 +1454,23 @@ mod tests {
                 "the drawn frame is this size, not the last one"
             );
             let drawn = text_of(&buffer);
-            if let Some((previous_height, previous_text)) = &previous {
-                assert!(
-                    *previous_height != height || previous_text != &drawn,
-                    "the frame at {width}x{height} is not the one from {previous_height}x{}\
-                     repeated: a layout that did not re-derive would draw the same cells",
-                    previous_height
+
+            if let Some((_, earlier)) = frames.iter().find(|(size, _)| *size == (width, height)) {
+                assert_eq!(
+                    earlier, &drawn,
+                    "{width}x{height} drawn again after other sizes shows the same cells: \
+                     a layout carrying state from the frames between them would not"
                 );
             }
-            previous = Some((height, drawn));
+            for (size, other) in &frames {
+                if *size != (width, height) {
+                    assert_ne!(
+                        other, &drawn,
+                        "a frame at {width}x{height} is not the frame at {size:?}"
+                    );
+                }
+            }
+            frames.push(((width, height), drawn));
         }
 
         // The composer's rows and its caret follow the width: a window
@@ -1527,22 +1543,34 @@ mod tests {
         // visible after a resize" has to be asserted on a view where it is
         // *possible*, or the assertion quietly tests the branch where it
         // cannot happen.
+        //
+        // The newest lines are short enough to draw whole in a narrow
+        // window, so "on screen" is an exact claim rather than "some
+        // fragment of it"; the long lines earlier in the history are what
+        // makes the width decide how tall the history is.
         let mut view = SessionView::new();
         view.push_user("a question with a few words in it");
         view.set_tool("bash", ToolStatus::Done);
-        for index in 0..60 {
-            view.push_system(&format!("line {index} with enough words to wrap somewhere"));
+        for index in 0..10 {
+            view.push_system(&format!(
+                "line {index} with enough words to wrap onto several rows in a narrow window"
+            ));
+        }
+        for index in 10..60 {
+            view.push_system(&format!("line {index}"));
         }
         for character in "ok".chars() {
             view.insert_char(character);
         }
-        let newest = "line 59 with enough words";
+        // The same string the view pushes, built the same way, so the two
+        // cannot drift apart and make an assertion vacuously true.
+        let newest = format!("line {}", 59);
 
         fitted(&mut view, 40, 10);
         view.stick_to_bottom();
         let bound_wide = view.max_scroll();
         assert!(bound_wide > 4, "there is history to scroll: {bound_wide}");
-        assert!(text_of(&draw_view(&view, 40, 10)).contains(newest));
+        assert!(text_of(&draw_view(&view, 40, 10)).contains(newest.as_str()));
 
         // Narrower: the same history is far taller, so the bound grows.
         fitted(&mut view, 20, 5);
@@ -1554,18 +1582,11 @@ mod tests {
         view.stick_to_bottom();
         assert_eq!(view.scroll_offset(), 0, "still pinned to the newest line");
         let squeezed_20x5 = text_of(&draw_view(&view, 20, 5));
-        let rows_20x5 = crate::layout::regions(
-            Rect {
-                x: 0,
-                y: 0,
-                width: 20,
-                height: 5,
-            },
-            &view,
-        )
-        .transcript
-        .height;
-        eprintln!("AT20X5 rows={rows_20x5} text={squeezed_20x5:?}");
+        assert!(
+            squeezed_20x5.contains(newest.as_str()),
+            "the newest line is on screen at 20x5, in the one transcript row it has: \
+             {squeezed_20x5}"
+        );
 
         // Wider again: the history is shorter, and an operator parked at
         // the top is still at the top rather than past the end of it.
@@ -1596,13 +1617,13 @@ mod tests {
             "and the first line of the history is what the frame shows: {top_frame}"
         );
         assert!(
-            !top_frame.contains(newest),
+            !top_frame.contains(newest.as_str()),
             "while the newest line is not: {top_frame}"
         );
 
         view.stick_to_bottom();
         assert!(
-            text_of(&draw_view(&view, 80, 24)).contains(newest),
+            text_of(&draw_view(&view, 80, 24)).contains(newest.as_str()),
             "the newest line is on screen at the wide size too"
         );
 
@@ -1630,11 +1651,11 @@ mod tests {
         .height;
         if squeezed_transcript == 0 {
             assert!(
-                !squeezed.contains(newest),
+                !squeezed.contains(newest.as_str()),
                 "a frame with no transcript row shows no history: {squeezed}"
             );
         } else {
-            assert!(squeezed.contains(newest), "and otherwise it does");
+            assert!(squeezed.contains(newest.as_str()), "and otherwise it does");
         }
     }
 

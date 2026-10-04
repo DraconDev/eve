@@ -848,6 +848,32 @@ mod tests {
             "the fixture's draft is meant to wrap, so the input wants more than the \
              minimum: {wanted_input} rows"
         );
+        // The rows the draft asks for at each named width, stated out.
+        //
+        // The draft is `"word "` forty times: five columns per word, so a
+        // row holds `inner / 5` words and the draft needs
+        // `ceil(40 / words_per_row)` rows — plus the border, and never
+        // fewer than the legible minimum. Taking this from `wrapped_rows`
+        // instead would move with the engine it is checking: a break in
+        // the wrap engine would change both sides of the comparison.
+        fn wants_at(width: u16) -> u16 {
+            let inner = usize::from(width.saturating_sub(2)).max(1);
+            let per_row = inner / 5;
+            let rows = if per_row == 0 {
+                40
+            } else {
+                40usize.div_ceil(per_row)
+            };
+            u16::try_from(rows.saturating_add(2).max(usize::from(INPUT_MIN_ROWS)))
+                .expect("a small window")
+        }
+        assert_eq!(
+            wants_at(80),
+            5,
+            "three rows of the draft at 78 columns, plus its border"
+        );
+        assert_eq!(wants_at(200), 4, "two rows at 198 columns, plus its border");
+
         let tool_rows = u16::try_from(view.tools().len()).expect("a small tool count");
         // Everything except the transcript, at the widest window.
         let wanted = wanted_input + 1 + 1 + tool_rows;
@@ -865,7 +891,7 @@ mod tests {
                 wanted_input.min(height),
                 "the input keeps its rows at height {height}"
             );
-            if height >= wanted_input + 1 {
+            if height > wanted_input {
                 assert_eq!(
                     found.permission.height, 1,
                     "the approval keeps its row at {height}"
@@ -909,13 +935,9 @@ mod tests {
             let found = regions(area, &view);
             // The rows the draft needs at *this* width — a narrower
             // window wraps it onto more rows, so the input asks for more.
-            let inner = usize::from(width.saturating_sub(2)).max(1);
-            let wants = wrapped_rows(view.input(), inner)
-                .saturating_add(2)
-                .max(INPUT_MIN_ROWS);
             assert_eq!(
                 found.input.height,
-                wants.min(height),
+                wants_at(width).min(height),
                 "the input gets the rows it asks for at {width}x{height}: {found:?}"
             );
 
