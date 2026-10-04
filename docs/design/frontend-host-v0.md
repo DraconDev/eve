@@ -2,10 +2,22 @@
 
 Versioned, transport-independent contract between the session host
 and its CLI, web, and headless frontends. It describes WHO may read a
-session, WHAT they receive, and HOW versions stay compatible. It is
-not a widget toolkit or a rendering library; the terminal surface draws
-through `eve-tui`, which implements this contract rather than one of
-its own.
+session, WHAT they receive, and HOW versions stay compatible.
+
+**The standing rule: a frontend owns presentation and nothing else.**
+Layout, rendering, and the terminal handle are the frontend's; session
+state, journaling, and effects are the host's. A frontend that takes
+durable truth of its own is outside this contract whatever it draws —
+which is what the "no writes" non-goal below means in practice. This is
+a rule about every surface, not a description of how one ended: this
+contract is not a widget toolkit or a rendering library, and it does not
+become one because a new surface renders through it.
+
+The terminal surface keeps to the same rule without joining this crate.
+`eve tui` draws through `eve-tui` over the CLI's `ChatSession` and
+holds no journal, lock, quota, or dispatch state; this contract's
+transport-neutral projection is what the web and headless frontends
+read.
 
 ## Non-goals
 
