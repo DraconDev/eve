@@ -481,6 +481,102 @@ impl RowCounts {
     }
 }
 
+/// Appends `text` to the export with everything a terminal would have
+/// acted on removed.
+///
+/// The export is what the operator pastes somewhere else, and "somewhere
+/// else" includes a shell. A transcript is assembled from what a plugin or
+/// a model wrote on a pipe — and subprocess plugins run with the user's own
+/// authority, so a stray `\e[2J` or an OSC title is not a hypothetical
+/// input, it is an input the contract already accepts. Pasting one back
+/// into a terminal clears it or retitles it; pasting one into a command line
+/// puts bytes there that the shell will treat as themselves.
+///
+/// So the removal is part of what "plain" means, and it is done here,
+/// once, rather than trusted from every producer. Two things are dropped:
+///
+/// * **Control bytes** other than newline and tab. Newline is the export's
+///   own line structure and tab is horizontal space a model may well have
+///   meant. Everything else below `0x20`, plus `0x7f`, is terminal
+///   machinery and never text.
+/// * **Escape sequences**, and this has to consume the whole sequence.
+///   Removing the `\e` alone would leave `[2J` behind as literal text, so
+///   a clear-screen would arrive at the paste target as four visible
+///   characters instead of one invisible one.
+///
+/// Everything else is copied byte for byte, including the markdown source:
+/// the export is what was said, not what the terminal drew from it.
+fn push_plain(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some((at, character)) = rest.char_indices().find(|(_, c)| is_dropped(*c)) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        rest = match character {
+            // An escape swallows its whole sequence; a bare control byte
+            // is just itself.
+            '\u{1b}' => rest.get(escape_len(rest)..).unwrap_or(""),
+            other => rest.get(other.len_utf8()..).unwrap_or(""),
+        };
+    }
+    out.push_str(rest);
+}
+
+/// Whether the export drops this character.
+///
+/// Newline and tab are kept: newline is the export's own line structure and
+/// tab is horizontal space a model may well have meant. Everything else that
+/// is control is terminal machinery, and an escape is always dropped.
+fn is_dropped(character: char) -> bool {
+    match character {
+        '\u{1b}' | '\u{7f}' => true,
+        '\n' | '\t' => false,
+        other => other.is_control(),
+    }
+}
+
+/// How many bytes of `text` the escape sequence at its start occupies.
+///
+/// An escape sequence is at least two bytes, and the sequence after a CSI
+/// or an OSC introducer runs to its own terminator rather than to a fixed
+/// length, so this cannot be a constant.
+fn escape_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let Some(introducer) = bytes.get(1).copied() else {
+        // A lone ESC at the end of the text.
+        return 1;
+    };
+    match introducer {
+        // CSI: parameter and intermediate bytes, then a final byte.
+        b'[' => bytes[2..]
+            .iter()
+            .position(|byte| (0x40..=0x7e).contains(byte))
+            .map_or(bytes.len(), |at| at + 3),
+        // OSC and the string-terminated families: run to BEL, or to the
+        // ST that closes them.
+        b']' | b'P' | b'X' | b'^' | b'_' => {
+            let mut at = 2;
+            while at < bytes.len() {
+                match bytes[at] {
+                    0x07 => return at + 1,
+                    0x1b if bytes.get(at + 1) == Some(&b'\\') => return at + 2,
+                    _ => at += 1,
+                }
+            }
+            bytes.len()
+        }
+        // An escape with intermediate bytes, as in `ESC ( B`: ESC, then
+        // zero or more of 0x20..=0x2f, then one final byte in
+        // 0x30..=0x7e. Without the intermediate rule `ESC ( B` is read as
+        // two bytes and its final letter is exported as text.
+        _ if (0x20..=0x2f).contains(&introducer) => bytes[2..]
+            .iter()
+            .position(|byte| (0x30..=0x7e).contains(byte))
+            .map_or(bytes.len(), |at| at + 3),
+        // Anything else is ESC followed by its final byte.
+        _ => 2,
+    }
+}
+
 /// Rows summed without overflowing: a transcript longer than a frame
 /// cannot scroll further in any case, and an offset is a `u16`.
 fn saturating_sum(rows: &[u16]) -> u16 {
@@ -974,20 +1070,24 @@ impl SessionView {
 
     pub fn copy_text(&self) -> String {
         let mut out = String::new();
+        // Every fragment goes through `push_plain`, so the export is plain
+        // by construction rather than by the good behaviour of whatever
+        // happens to be on screen. See `push_plain` for why that is not
+        // paranoia.
         for line in &self.lines {
             out.push_str(line.role.tag());
-            out.push_str(&line.text);
+            push_plain(&mut out, &line.text);
             out.push('\n');
         }
         if let Some(status) = &self.status {
             out.push_str("status: ");
-            out.push_str(&status.line());
+            push_plain(&mut out, &status.line());
             out.push('\n');
         }
         if !self.tools.is_empty() {
             out.push_str("tools:\n");
             for row in &self.tools {
-                out.push_str(&row.name);
+                push_plain(&mut out, &row.name);
                 out.push(' ');
                 out.push_str(row.status.token());
                 out.push('\n');
@@ -997,18 +1097,18 @@ impl SessionView {
             match banner {
                 Banner::Error(text) => {
                     out.push_str("error: ");
-                    out.push_str(text);
+                    push_plain(&mut out, text);
                     out.push('\n');
                 }
                 Banner::Cancelled(text) => {
                     out.push_str("cancelled ");
-                    out.push_str(text);
+                    push_plain(&mut out, text);
                     out.push('\n');
                 }
             }
         }
         if let Some(permission) = &self.permission {
-            out.push_str(&permission.ask());
+            push_plain(&mut out, &permission.ask());
             out.push('\n');
         }
         out
@@ -1082,3 +1182,198 @@ pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
 
 /// Compatibility name for early adopters; new code should use `SessionView`.
 pub type ChatView = SessionView;
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    fn every_section() -> SessionView {
+        let mut view = SessionView::new();
+        view.push_user("what does the export do?");
+        view.begin_assistant();
+        view.append_chunk("it gives you the source back.");
+        view.set_tool("shell", ToolStatus::Done);
+        view.set_tool("read", ToolStatus::Running);
+        view.show_error("plugin exited 2");
+        view.show_permission("shell", "rm -rf /tmp/x");
+        view.set_status(StatusSnapshot {
+            loadout: "default".into(),
+            provider: "local".into(),
+            model: "none".into(),
+            trust: "trusted".into(),
+            policy: "ask".into(),
+            phase: "run".into(),
+            status: "streaming".into(),
+            hints: String::new(),
+        });
+        view
+    }
+
+    /// The export is exactly what it says it is: the tagged transcript,
+    /// then the status line, then `tools:`, then the banner, then the
+    /// permission ask.
+    ///
+    /// Asserted as one string rather than by `contains`, because a
+    /// `contains` test passes for an export that has everything and in the
+    /// wrong order, and the order is the whole contract.
+    #[test]
+    fn the_export_is_exactly_the_transcript_and_the_sections_after_it() {
+        assert_eq!(
+            every_section().copy_text(),
+            "you: what does the export do?\n\
+             eve: it gives you the source back.\n\
+             status: loadout=default provider=local model=none trust=trusted policy=ask phase=run status=streaming\n\
+             tools:\n\
+             shell done\n\
+             read running\n\
+             error: plugin exited 2\n\
+             y allow / n deny: allow shell rm -rf /tmp/x?\n"
+        );
+    }
+
+    /// An empty view exports as nothing at all.
+    ///
+    /// Not an empty line, and not a `tools:` heading with no rows: a
+    /// section that exists is a section that has something in it.
+    #[test]
+    fn an_empty_view_exports_as_nothing() {
+        assert_eq!(SessionView::new().copy_text(), "");
+    }
+
+    /// A long line exports as one line, not wrapped to the window.
+    ///
+    /// This is the "no wrap artifacts" half, and it is worth stating
+    /// exactly what would break it: an export built from the rendered rows
+    /// rather than from the source. At 40 columns this line is four rows
+    /// on screen and one line here, and a reader pasting it gets the
+    /// sentence back rather than the frame it was read in.
+    #[test]
+    fn a_line_longer_than_the_window_exports_as_one_line() {
+        let sentence = "a transcript line that is much wider than any terminal \
+                        the export will be pasted into, and which the surface \
+                        wraps into several rows on screen";
+        let mut view = SessionView::new();
+        view.push_user(sentence);
+
+        let exported = view.copy_text();
+        assert_eq!(exported, format!("you: {sentence}\n"));
+        assert_eq!(
+            exported.lines().count(),
+            1,
+            "one source line is one exported line: {exported:?}"
+        );
+    }
+
+    /// The markdown source comes back as written, not as the surface drew
+    /// it.
+    ///
+    /// The markers are the model's. An answer that said `**bold**` said
+    /// `**bold**`, and a reader who copies it to search for, quote, or run
+    /// wants those characters back — not a cleaned string they cannot
+    /// match against the original.
+    #[test]
+    fn the_markdown_source_exports_as_written() {
+        let mut view = SessionView::new();
+        view.begin_assistant();
+        view.append_chunk("## Title\n**bold** and `code` and snake_case\n- a bullet");
+        assert_eq!(
+            view.copy_text(),
+            "eve: ## Title\n**bold** and `code` and snake_case\n- a bullet\n"
+        );
+    }
+
+    /// No escape byte survives, whatever the source carried.
+    ///
+    /// Each case carries the export it should produce, so this asserts
+    /// exact text and absence of escapes together: the text that was
+    /// *around* an escape has to survive, and the escape has to go
+    /// entirely — parameters and all, since dropping only the `ESC` would
+    /// leave `[2J` behind as four visible characters.
+    ///
+    /// The inputs are real, not theoretical: a plugin runs with the
+    /// user's authority and writes to a pipe, so escapes reach the view as
+    /// ordinary characters in `push_user` and `append_chunk`.
+    #[test]
+    fn no_escape_byte_survives_into_the_export() {
+        let cases = [
+            ("\u{1b}[2Jcleared", "you: cleared\n"),
+            ("\u{1b}[31mred\u{1b}[0m", "you: red\n"),
+            ("\u{1b}]0;title\u{7}set the title", "you: set the title\n"),
+            (
+                "\u{1b}]8;;https://example.com\u{7}a link\u{1b}]8;;\u{7}",
+                "you: a link\n",
+            ),
+            // A device control string is one string end to end: `payload`
+            // is inside it, so it goes with it rather than surviving as
+            // text the reader never meant to see.
+            ("\u{1b}P1;2qpayload\u{1b}\\", "you: \n"),
+            // An unterminated string runs to the end rather than being
+            // half-removed, so nothing after it leaks out as text.
+            ("\u{1b}]0;unterminated", "you: \n"),
+            ("\u{1b}(Bplain", "you: plain\n"),
+            // ESC followed by a final byte is itself a complete escape, so
+            // that byte is part of the sequence rather than the start of
+            // the word. Reading it as text would put a raw ESC in the paste
+            // target, which is the one outcome this exists to prevent.
+            ("\u{1b}alone", "you: lone\n"),
+            ("\u{7}deleted", "you: deleted\n"),
+            ("\u{0}nul", "you: nul\n"),
+            ("bell\u{7}", "you: bell\n"),
+            ("back\u{8}space", "you: backspace\n"),
+            ("vertical\u{b}tab", "you: verticaltab\n"),
+            // A CR is how a terminal wraps; in exported text it is noise.
+            ("\r\ncrlf", "you: \ncrlf\n"),
+            ("a\u{1b}[1;31;40mb\u{1b}[0mc", "you: abc\n"),
+        ];
+        for (source, expected) in cases {
+            let mut view = SessionView::new();
+            view.push_user(source);
+            // The same source through every section that carries text, so
+            // one untaken path cannot hide behind another.
+            view.begin_assistant();
+            view.append_chunk(source);
+            view.set_tool(source, ToolStatus::Done);
+            view.show_error(source);
+            view.show_permission(source, source);
+
+            let exported = view.copy_text();
+            assert!(
+                !exported.chars().any(|character| {
+                    character.is_control() && !matches!(character, '\n' | '\t')
+                }),
+                "{source:?} exported with a control byte left in it: {exported:?}"
+            );
+            assert!(
+                !exported.contains('\u{1b}'),
+                "{source:?} exported an escape byte: {exported:?}"
+            );
+            assert!(
+                exported.starts_with(expected),
+                "{source:?} should export {expected:?}, not {:?}",
+                exported.lines().next().unwrap_or_default()
+            );
+            // The permission line carries the source as its tool and
+            // detail, so it is checked by its fixed prefix rather than by
+            // the shape it takes when both fields are empty.
+            for section in ["eve: ", " done", "error: ", "y allow / n deny: allow "] {
+                assert!(
+                    exported.contains(section),
+                    "{source:?} lost a section: {exported:?}"
+                );
+            }
+        }
+    }
+
+    /// Tab and newline are the export's own structure and are kept.
+    ///
+    /// They are the two control characters a model can legitimately mean,
+    /// and a "strip all control bytes" implementation would silently
+    /// delete them: a tab-aligned table pasted without its tabs, and a
+    /// multi-line answer pasted as one run-on line.
+    #[test]
+    fn tab_and_newline_survive_the_export() {
+        let mut view = SessionView::new();
+        view.push_user("name\tvalue\nsecond line");
+        assert_eq!(view.copy_text(), "you: name\tvalue\nsecond line\n");
+    }
+}

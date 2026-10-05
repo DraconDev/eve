@@ -47,8 +47,14 @@
 > row-count cache keyed on a revision so a streamed chunk re-counts one
 > line and not the history. Details and fixtures live in `tui-read-v0.md`.
 >
+> **Shipped:** copy-friendly export. `copy_text()` returns the tagged
+> source lines, a `status:` line, a `tools:` section, and the banner and
+> permission lines, with no wrap artifacts and no ANSI — the last enforced
+> in the export itself, since a plugin's output reaches the view through a
+> pipe. Details and fixtures are in `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> copy-friendly export, the diff and help overlays,
+> the diff and help overlays,
 > golden snapshots, and mouse capture and wheel scrolling. The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is

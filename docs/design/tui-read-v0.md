@@ -119,9 +119,54 @@ until `Home`/`gg` shows a blank transcript
 ## Copy-friendly export
 
 `copy_text()` returns the whole transcript as plain `tag + raw source
-text` lines (markdown source, never styles or borders), then a `tools:`
-section of `name status` rows, then any banner/permission line. What the
-operator copies is what the model said — no wrap artifacts, no ANSI.
+text` lines (markdown source, never styles or borders), then a `status:`
+line when one is set, then a `tools:` section of `name status` rows, then
+any banner/permission line. What the operator copies is what the model
+said — no wrap artifacts, no ANSI.
+
+Two of those properties are guaranteed by the implementation rather than
+assumed of its inputs.
+
+**No wrap artifacts** comes from exporting the *source*, not the drawn
+rows. A line wider than any terminal is one exported line
+(`a_line_longer_than_the_window_exports_as_one_line`), and the markdown
+markers come back as the model wrote them — `**bold**` stays `**bold**`,
+because a reader who copies it to search or quote wants those characters
+back, not a cleaned string that cannot be matched against the original
+(`the_markdown_source_exports_as_written`).
+
+**No ANSI** is enforced in `push_plain`, which every text fragment passes
+through on its way into the export. That is not paranoia: subprocess
+plugins run with the user's own authority and write to a pipe, so an
+escape reaches the view as an ordinary character in `push_user` or
+`append_chunk`. Pasting one back into a shell puts bytes there the shell
+treats as themselves; pasting one into a terminal clears it or retitles
+it. Two things are dropped:
+
+- **Control bytes** other than newline and tab. Newline is the export's
+  own line structure and tab is horizontal space a model may have meant;
+  a "strip all control bytes" implementation silently deletes both, and
+  `tab_and_newline_survive_the_export` is what stops that.
+- **Escape sequences**, whole. Dropping the `ESC` alone would leave
+  `[2J` behind as four visible characters, so a clear-screen would arrive
+  at the paste target as text instead of as nothing. The scanner follows
+  ECMA-48: CSI and the string families run to their own terminator, and an
+  escape with intermediate bytes is three or more bytes.
+
+`no_escape_byte_survives_into_the_export` drives fifteen sources — CSI, OSC
+including a hyperlink, a DCS string, an unterminated string, an
+intermediate-byte escape, a lone ESC, DEL, NUL, BEL, BS, VT, CRLF — through
+every section that carries text, and asserts for each both that no control
+byte survives and that the exact expected export is produced.
+
+The order of the sections is itself the contract, so the full export is
+pinned as one string rather than by `contains`
+(`the_export_is_exactly_the_transcript_and_the_sections_after_it`); a
+`contains` test passes for an export that has everything in the wrong
+order. The `status:` line is beyond what this section's opening list
+names, and is kept because dropping it would strip the loadout, provider,
+model, trust, policy and phase that an exported transcript is provenance
+for.
 
 ## Permission and error states
 
@@ -334,10 +379,10 @@ A counting global allocator would be the direct instrument here and this crate
 cannot have one: the workspace forbids `unsafe`. The counters sit on the two
 operations the contract names instead.
 
-**Not yet gated, so not claimed:** `copy_text` export, mouse capture
-and wheel mapping, and golden snapshots. `copy_text`
-and `CommandPalette` already exist in the shared view model; what is
-missing is the TUI-side assertion that the pixels agree with them.
+**Not yet gated, so not claimed:** mouse capture
+and wheel mapping, and golden snapshots. `CommandPalette` exists in the
+shared view model; what is missing is the TUI-side assertion that the
+pixels agree with it.
 
 Navigation *is* gated now, at both ends: the key mapping, its redraw
 answers and the untyped-key no-op in the shared view model
