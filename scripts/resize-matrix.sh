@@ -5,8 +5,8 @@
 # The resize matrix in `crates/eve-tui` proves the layout at twelve named
 # sizes without a terminal. This proves the other half: that a real
 # terminal, resized the way a person drags a window edge, shows a frame
-# that agrees — and that the process survives the degenerate sizes and
-# still exits cleanly.
+# that agrees — and that the process survives the gauntlet, including the
+# sizes tmux refuses outright, and still exits cleanly.
 #
 # Usage: bash scripts/resize-matrix.sh [path-to-eve-binary]
 # Needs tmux and a binary; with neither, say so rather than pretending.
@@ -34,9 +34,12 @@ fi
 # that a person keeps in step: `the_live_resize_matrix_walks_every_named_size`
 # in `crates/eve-tui/src/layout.rs` reads this array and fails when a size is
 # added there and not here, or the other way round. The degenerate sizes are
-# here because the contract says this script survives them; tmux refuses to
-# shrink a window past its own minimum and exits 0, so the visit proves the
-# process is alive, not that the pane reached zero columns.
+# here because the contract says this script survives them, and tmux 3.6a
+# refuses a zero width or height outright: `resize-window` exits 1 with
+# "width too small" or "height too small", and `window-size manual` does not
+# lower that floor — the smallest pane it honours is 1x1. So the loop records
+# the refusal and keeps going; what the visit proves is that the process is
+# alive to be resized away from it, not that a pane reached zero columns.
 sizes=(80x24 60x14 40x10 20x5 13x7 3x3 2x3 1x1 1x0 0x24 0x0 200x60)
 session="eve-resize-$$"
 workdir="$(mktemp -d)"
@@ -50,10 +53,18 @@ tmux send-keys -t "$session" -l "what is the build status?"
 sleep 1
 
 failed=0
+refused=0
 for size in "${sizes[@]}"; do
   width="${size%x*}"
   height="${size#*x}"
-  tmux resize-window -t "$session" -x "$width" -y "$height"
+  # A refused resize is data, not a failure: tmux answers a zero width or
+  # height with exit 1 and a one-line reason, and `set -e` would otherwise
+  # kill the walk one size in — leaving 200x60 unwalked and the exit check
+  # below never reached, which is the state this script existed to catch.
+  if ! refusal="$(tmux resize-window -t "$session" -x "$width" -y "$height" 2>&1)"; then
+    refused=$((refused + 1))
+    echo "resize-matrix: tmux refused ${width}x${height}: ${refusal}" >&2
+  fi
   sleep 1
   echo "=== ${width}x${height} ==="
   tmux capture-pane -pe -t "$session" | grep -n . | head -6 || true
@@ -70,7 +81,7 @@ if ((failed == 0)); then
   tmux send-keys -t "$session" C-d
   sleep 2
   if tmux capture-pane -pe -t "$session" | grep -q "EXITED-0"; then
-    echo "resize-matrix: PASS — every named size drew a frame and Ctrl-D exited 0"
+    echo "resize-matrix: PASS — ${#sizes[@]} named sizes walked, ${refused} refused by tmux's 1x1 floor, a frame at each, and Ctrl-D exited 0"
   else
     echo "resize-matrix: FAIL — the session did not exit 0 after the resize gauntlet" >&2
     failed=1

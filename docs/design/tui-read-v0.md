@@ -299,16 +299,18 @@ history drawn over the composer.
 
 The live half is `scripts/resize-matrix.sh`: it resizes a real `eve tui`
 through the named sizes under tmux, prints each frame, and checks the
-process survives the degenerate sizes and still exits 0 on `Ctrl-D`. The
-two are one list — the script's array is compared with
-`NAMED_TERMINAL_SIZES` by `the_live_resize_matrix_walks_every_named_size`,
-so a size added to one and not the other fails instead of quietly leaving
-the live half walking fewer sizes than the buffer suite proves. The
-degenerate sizes are walked deliberately: tmux refuses to shrink a window
-past its own minimum and exits 0, so what the visit proves is that the
-process is alive at them, not that a pane reached zero columns. The
-buffer suite proves the layout without a terminal; that script proves the
-terminal agrees.
+process survives the gauntlet and still exits 0 on `Ctrl-D`. The two are
+one list — the script's array is compared with `NAMED_TERMINAL_SIZES` by
+`the_live_resize_matrix_walks_every_named_size`, so a size added to one
+and not the other fails instead of quietly leaving the live half walking
+fewer sizes than the buffer suite proves. Three of the named sizes are
+degenerate, and tmux 3.6a refuses them: `resize-window` exits 1 with
+"width too small" or "height too small", and `window-size manual` does not
+lower the floor — the smallest pane it honours is 1x1. The script records
+each refusal and keeps walking, so what a degenerate size proves is that
+the process is alive to be resized away from it, not that a pane reached
+zero columns. The buffer suite proves the layout without a terminal; that
+script proves the terminal agrees.
 
 **Shipped:** the markdown subset above. `eve-tui`'s `markdown` module is the
 whole vocabulary in the table and nothing beyond it, and `entry_rows` calls it

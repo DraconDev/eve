@@ -154,19 +154,19 @@ fragment is no longer within a few lines of its anchor.
   what the walk proves — that the process is alive at the degenerate sizes,
   not that a pane reached zero columns, which is tmux's clamp, closed by
   `the_live_resize_matrix_walks_every_named_size`
-- [ ] `docs/design/tui-read-v0.md:379` — "cost 449 µs in total" — a
+- [ ] `docs/design/tui-read-v0.md:381` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   holds the number that matters: that a streamed chunk re-counts one
   line. Pin the rework per chunk with the counters, or drop the number
   and keep the structural claim.
-- [ ] `docs/design/tui-read-v0.md:535` — "argument from the code rather
+- [ ] `docs/design/tui-read-v0.md:537` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
   fields, and names that as an argument rather than a gate. Assert it:
   render the overlay's rows from `HelpView` and compare them with
   `CommandRegistry::help()` for the same registry.
-- [ ] `docs/design/tui-read-v0.md:624` — "Checked on a real terminal as
+- [ ] `docs/design/tui-read-v0.md:626` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the
   check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
