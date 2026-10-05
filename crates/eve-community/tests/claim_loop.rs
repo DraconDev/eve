@@ -132,13 +132,27 @@ fn parse_entry(done: bool, body: &str) -> Entry {
 
 /// The last backticked word in an entry: the test that bites, once an
 /// entry is closed.
+///
+/// Read by position rather than by splitting on the tick: `split`
+/// yields one more piece than there are ticks, so the piece inside the
+/// final pair is at `len - 2` of an **odd**-length vector. Getting that
+/// parity backwards returns `None` for a perfectly balanced entry, and a
+/// gate that rejects every correctly closed entry is worse than no gate
+/// — so [`a_closed_entry_names_the_test_at_its_end`] covers this
+/// function directly, against a closed entry, rather than waiting for
+/// the queue to produce one.
+///
+/// An odd number of ticks is a malformed entry, not a citation.
 fn cited_test(rest: &str) -> Option<&str> {
-    let ticks: Vec<&str> = rest.split('`').collect();
-    if ticks.len() % 2 == 0 {
-        Some(ticks[ticks.len() - 2])
-    } else {
-        None
+    let ticks: Vec<usize> = rest.match_indices('`').map(|(at, _)| at).collect();
+    // At least one pair, and no orphan: zero ticks passes the parity test
+    // and then has no final pair to read.
+    if ticks.len() < 2 || !ticks.len().is_multiple_of(2) {
+        return None;
     }
+    let start = ticks[ticks.len() - 2] + 1;
+    let end = ticks[ticks.len() - 1];
+    Some(&rest[start..end])
 }
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -169,8 +183,11 @@ fn defined_functions() -> Vec<String> {
     let mut names = Vec::new();
     for path in sources {
         let text = std::fs::read_to_string(&path).expect("a source is readable");
-        for (_, tail) in text.match_indices("fn ") {
-            let name: String = tail[3..]
+        // `split`, not `match_indices`: the iterator of the latter yields
+        // the match itself ("fn "), and `&tail[3..]` of that is the empty
+        // string, so a set built that way holds no names at all.
+        for tail in text.split("fn ") {
+            let name: String = tail
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
@@ -247,6 +264,46 @@ fn every_queue_entry_still_points_at_the_words_it_is_about() {
             entry.quote
         );
     }
+}
+
+#[test]
+fn a_closed_entry_names_the_test_at_its_end() {
+    let closed = "docs/design/tui-read-v0.md:5` — \"crate is not in the tree\" — \
+                  restated to match the tree, pinned by `the_status_block_matches_the_tree`";
+    let entry = parse_entry(true, &format!("`{closed}"));
+    assert_eq!(
+        cited_test(&entry.rest),
+        Some("the_status_block_matches_the_tree"),
+        "an entry closed the way the spec asks ends in `the_test`, and that is \
+         the name the other fixture looks for. Getting this wrong makes the \
+         gate reject every correctly closed entry: {}",
+        entry.rest
+    );
+
+    let two = "docs/design/tui-read-v0.md:5` — \"q\" — first tried `a_first_name`, \
+               then settled on `a_second_name`";
+    let entry = parse_entry(true, &format!("`{two}"));
+    assert_eq!(
+        cited_test(&entry.rest),
+        Some("a_second_name"),
+        "the citation is the LAST backticked word: an entry that names the \
+         attempt as well as the result cites the result"
+    );
+
+    let orphaned = "docs/design/tui-read-v0.md:5` — \"q\" — closed by `a_trailing_orphan";
+    let entry = parse_entry(true, &format!("`{orphaned}"));
+    assert_eq!(
+        cited_test(&entry.rest),
+        None,
+        "an unpaired tick is a malformed entry, not a citation: {}",
+        entry.rest
+    );
+
+    assert_eq!(
+        cited_test("no backticks at all"),
+        None,
+        "an entry that names nothing has cited nothing"
+    );
 }
 
 #[test]
