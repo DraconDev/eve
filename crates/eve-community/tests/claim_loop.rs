@@ -15,7 +15,9 @@
 //!   - a target that does not name both contract docs,
 //!   - a metric block that is not the recorded command byte for byte,
 //!   - an entry whose quoted words have left the line it anchors,
-//!   - a closed entry naming a `fn` that does not exist under `crates/`,
+//!   - a closed entry that says neither which test bites nor why the
+//!     claim was corrected to match the code, or a correction whose
+//!     quoted words are not in the doc it anchors,
 //!   - a queue that grew a document the loop was not pointed at.
 //!
 //! The same move as `crates/eve-web/tests/view_home.rs`: re-pointing
@@ -67,6 +69,26 @@ fn fenced(text: &str) -> String {
     let after = &text[start + 3..];
     let end = after.find("```").expect("the fenced block is closed");
     after[..end].trim().to_string()
+}
+
+/// The text of the doc an entry anchors, within [`ANCHOR_WINDOW`] lines of
+/// its anchor. This is where a claim's words are looked for, both the ones
+/// the entry quotes and the ones a correction puts there.
+fn window_around(entry: &Entry) -> String {
+    let path = workspace().join(&entry.anchor);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        entry.line >= 1 && entry.line <= lines.len(),
+        "{}:{} is outside a file of {} lines, so the entry points at nothing",
+        entry.anchor,
+        entry.line,
+        lines.len()
+    );
+    let first = (entry.line - 1).saturating_sub(ANCHOR_WINDOW);
+    let last = (entry.line - 1 + ANCHOR_WINDOW + 1).min(lines.len());
+    lines[first..last].join("\n")
 }
 
 /// One queue entry: ``- [ ] `file:line` — "words" — what closing it takes``,
@@ -130,29 +152,59 @@ fn parse_entry(done: bool, body: &str) -> Entry {
     }
 }
 
-/// The last backticked word in an entry: the test that bites, once an
-/// entry is closed.
+/// How a closed entry says it closed.
 ///
-/// Read by position rather than by splitting on the tick: `split`
-/// yields one more piece than there are ticks, so the piece inside the
-/// final pair is at `len - 2` of an **odd**-length vector. Getting that
-/// parity backwards returns `None` for a perfectly balanced entry, and a
-/// gate that rejects every correctly closed entry is worse than no gate
-/// — so [`a_closed_entry_names_the_test_at_its_end`] covers this
-/// function directly, against a closed entry, rather than waiting for
-/// the queue to produce one.
+/// A claim closes two ways, and a queue that only accepts one of them
+/// pushes the loop into inventing a test for a sentence no fixture could
+/// bite: a claim the code contradicts is *corrected*, and the words that
+/// correction put in the doc are the evidence. So an entry ends either
+/// with ``closed by `the_test` `` or with ``corrected: "the words now in
+/// the doc"``, and this reads which one it said.
 ///
-/// An odd number of ticks is a malformed entry, not a citation.
-fn cited_test(rest: &str) -> Option<&str> {
-    let ticks: Vec<usize> = rest.match_indices('`').map(|(at, _)| at).collect();
-    // At least one pair, and no orphan: zero ticks passes the parity test
-    // and then has no final pair to read.
-    if ticks.len() < 2 || !ticks.len().is_multiple_of(2) {
-        return None;
+/// The clause has to be **introduced**. An earlier version took the last
+/// backticked word in the entry, which meant an entry that merely named a
+/// path in its own prose — `crates/eve-tui`, `eve help` — closed itself
+/// with that path as its test, and the gate failed an entry that had said
+/// nothing of the kind. Prose is not a citation; only the clause is.
+///
+/// The two are mutually exclusive: an entry that names a test *and*
+/// records a correction has not decided what it did, and picking
+/// silently would let a correction hide behind a test that was never
+/// run.
+#[derive(Debug, PartialEq, Eq)]
+enum Closure<'a> {
+    /// `… closed by \`the_test\`` — the test that bites.
+    Test(&'a str),
+    /// `… corrected: "words now in the doc"` — the tree says otherwise.
+    Corrected(&'a str),
+}
+
+/// The marker that introduces a recorded correction, and its terminator.
+const CORRECTED: (&str, char) = ("corrected: \"", '"');
+
+/// The marker that introduces the test citation, and its terminator.
+const CLOSED_BY: (&str, char) = ("closed by `", '`');
+
+/// The text a marker opens, up to its terminator.
+fn between<'a>(rest: &'a str, (marker, terminator): (&str, char)) -> Option<&'a str> {
+    let after = &rest[rest.find(marker)? + marker.len()..];
+    let end = after.find(terminator)?;
+    Some(&after[..end])
+}
+
+fn closure(rest: &str) -> Option<Closure<'_>> {
+    let corrected = between(rest, CORRECTED);
+    let test = between(rest, CLOSED_BY);
+    match (corrected, test) {
+        (Some(_), Some(_)) => panic!(
+            "a closed entry says how it closed one way or the other: a test that \
+             bites, or a correction with the words it put in the doc. This one \
+             says both: {rest}"
+        ),
+        (Some(words), None) => Some(Closure::Corrected(words)),
+        (None, Some(test)) => Some(Closure::Test(test)),
+        (None, None) => None,
     }
-    let start = ticks[ticks.len() - 2] + 1;
-    let end = ticks[ticks.len() - 1];
-    Some(&rest[start..end])
 }
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -236,26 +288,9 @@ fn every_queue_entry_still_points_at_the_words_it_is_about() {
          the parse stopped finding them: {} entries",
         entries.len()
     );
-    let root = workspace();
     for entry in &entries {
-        let path = root.join(&entry.anchor);
-        let lines = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("{} is readable: {error}", path.display()))
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
         assert!(
-            entry.line >= 1 && entry.line <= lines.len(),
-            "{}:{} is outside a file of {} lines, so the entry points at nothing",
-            entry.anchor,
-            entry.line,
-            lines.len()
-        );
-        let first = (entry.line - 1).saturating_sub(ANCHOR_WINDOW);
-        let last = (entry.line - 1 + ANCHOR_WINDOW + 1).min(lines.len());
-        let window = lines[first..last].join("\n");
-        assert!(
-            window.contains(&entry.quote),
+            window_around(entry).contains(&entry.quote),
             "{}:{} no longer holds {:?} within {ANCHOR_WINDOW} lines. The claim \
              this entry is about moved or was corrected, so close or re-anchor \
              the entry rather than leaving it to describe a claim that is gone.",
@@ -267,64 +302,105 @@ fn every_queue_entry_still_points_at_the_words_it_is_about() {
 }
 
 #[test]
-fn a_closed_entry_names_the_test_at_its_end() {
+fn a_closed_entry_is_read_as_a_test_or_a_correction() {
     let closed = "docs/design/tui-read-v0.md:5` — \"crate is not in the tree\" — \
-                  restated to match the tree, pinned by `the_status_block_matches_the_tree`";
+                  restated to match the tree, closed by `the_status_block_matches_the_tree`";
     let entry = parse_entry(true, &format!("`{closed}"));
     assert_eq!(
-        cited_test(&entry.rest),
-        Some("the_status_block_matches_the_tree"),
-        "an entry closed the way the spec asks ends in `the_test`, and that is \
-         the name the other fixture looks for. Getting this wrong makes the \
-         gate reject every correctly closed entry: {}",
+        closure(&entry.rest),
+        Some(Closure::Test("the_status_block_matches_the_tree")),
+        "an entry closed by a test says `closed by `the_test``, and that is the \
+         name the other fixture looks up under crates/. Getting this wrong makes \
+         the gate reject every correctly closed entry: {}",
         entry.rest
     );
 
-    let two = "docs/design/tui-read-v0.md:5` — \"q\" — first tried `a_first_name`, \
-               then settled on `a_second_name`";
-    let entry = parse_entry(true, &format!("`{two}"));
+    let prose = "docs/design/tui-read-v0.md:5` — \"crate is not in the tree\" — the \
+                 status mentions `crates/eve-tui` and `eve help`, and says nothing \
+                 else about how it closed";
+    let entry = parse_entry(true, &format!("`{prose}"));
     assert_eq!(
-        cited_test(&entry.rest),
-        Some("a_second_name"),
-        "the citation is the LAST backticked word: an entry that names the \
-         attempt as well as the result cites the result"
-    );
-
-    let orphaned = "docs/design/tui-read-v0.md:5` — \"q\" — closed by `a_trailing_orphan";
-    let entry = parse_entry(true, &format!("`{orphaned}"));
-    assert_eq!(
-        cited_test(&entry.rest),
+        closure(&entry.rest),
         None,
-        "an unpaired tick is a malformed entry, not a citation: {}",
+        "a path named in an entry's own prose is not a citation. Reading the last \
+         backticked word instead of the closing clause closed this entry with \
+         `crates/eve-tui` as its test, which is a path and not a fixture: {}",
         entry.rest
     );
 
+    let corrected = "docs/design/tui-read-v0.md:5` — \"crate is not in the tree\" — \
+                     the status now names the crate and the suites it ships, \
+                     corrected: \"crates/eve-tui is in the tree\"";
+    let entry = parse_entry(true, &format!("`{corrected}"));
     assert_eq!(
-        cited_test("no backticks at all"),
+        closure(&entry.rest),
+        Some(Closure::Corrected("crates/eve-tui is in the tree")),
+        "a claim the tree contradicts closes as a correction, and the words it \
+         quotes are the evidence the other fixture looks for in the doc: {}",
+        entry.rest
+    );
+
+    let unterminated = "docs/design/tui-read-v0.md:5` — \"q\" — corrected: \"no end";
+    assert_eq!(
+        closure(&parse_entry(true, &format!("`{unterminated}")).rest),
         None,
-        "an entry that names nothing has cited nothing"
+        "a correction whose quote is never closed is malformed, not a closure"
+    );
+
+    assert_eq!(
+        closure("no closing clause at all"),
+        None,
+        "an entry that names nothing has closed nothing"
     );
 }
 
 #[test]
-fn a_closed_entry_names_a_test_that_exists() {
+#[should_panic(expected = "says how it closed one way or the other")]
+fn an_entry_that_names_a_test_and_a_correction_is_refused() {
+    let both = "docs/design/tui-read-v0.md:5` — \"q\" — closed by `a_test`, and \
+                corrected: \"some other words\"";
+    let entry = parse_entry(true, &format!("`{both}"));
+    let _ = closure(&entry.rest);
+}
+
+#[test]
+fn a_closed_entry_states_how_it_closed() {
     let text = spec();
     let defined = defined_functions();
+    let mut closed = 0;
     for entry in queue_entries(&text) {
         if !entry.done {
             continue;
         }
-        let test = cited_test(&entry.rest).unwrap_or_else(|| {
-            panic!("a closed entry names its test in backticks: {}", entry.rest)
-        });
-        assert!(
-            defined.contains(&test.to_string()),
-            "a closed entry names the test that bites, so `fn {test}` has to \
-             exist under crates/. An entry closed with a name that resolves to \
-             nothing is a claim with no assertion behind it: {}",
-            entry.rest
-        );
+        closed += 1;
+        match closure(&entry.rest) {
+            Some(Closure::Test(test)) => assert!(
+                defined.contains(&test.to_string()),
+                "a closed entry names the test that bites, so `fn {test}` has to \
+                 exist under crates/. An entry closed with a name that resolves \
+                 to nothing is a claim with no assertion behind it: {}",
+                entry.rest
+            ),
+            Some(Closure::Corrected(words)) => assert!(
+                window_around(&entry).contains(words),
+                "{}:{} was closed as a correction quoting {:?}, and those words \
+                 are not in the doc next to the anchor. A correction's evidence \
+                 is what it put in the doc: a claim cannot be closed by saying it \
+                 was corrected. Entry: {}",
+                entry.anchor,
+                entry.line,
+                words,
+                entry.rest
+            ),
+            None => panic!(
+                "a closed entry says how it closed: `closed by `the_test`` for a \
+                 claim a fixture bites, or `corrected: \"the words now in the \
+                 doc\"` for one the tree contradicts. This one says neither: {}",
+                entry.rest
+            ),
+        }
     }
+    let _ = closed;
 }
 
 #[test]

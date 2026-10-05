@@ -145,7 +145,8 @@ are a queue in that file; `bash scripts/tui-claim-queue.sh` prints the
 next one, and `crates/eve-community/tests/claim_loop.rs` fails when the
 spec stops naming both contracts, when the metric block drifts from the
 recorded command, when an entry no longer points at the words it is
-about, or when an entry is closed with a test that does not exist.
+about, or when a checked entry neither names a test that exists nor
+quotes the correction it made.
 
 ## CI and platform coverage
 

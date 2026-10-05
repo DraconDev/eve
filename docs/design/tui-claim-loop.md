@@ -34,10 +34,13 @@ it to the same two — the metric is not part of a re-point.
 > (2) verify the claim against the code, not against the doc; (3) add a
 > NEW test that bites — one that fails if the behaviour regresses — or,
 > when the code does not support the claim, correct the claim to match
-> the code instead of inventing behaviour; (4) mark the entry done and
-> name the test that bites, or leave it open with the reason recorded in
-> the doc; (5) cite that test in the doc next to the claim; (6) run that
-> crate's tests and keep all five gates green. A turn counts ONLY if it
+> the code instead of inventing behaviour; (4) mark the entry done the
+> way **Queue conventions** below says — `closed by \`the_test\``, or
+> `corrected: "the words now in the doc"` for a claim the tree
+> contradicts — or leave it open with the reason recorded in the doc;
+> (5) cite that test in the doc next to the claim, or make the
+> correction say what it changed; (6) run that crate's tests and keep all
+> five gates green. A turn counts ONLY if it
 > adds a new biting test or corrects a false claim — citing a
 > pre-existing helper, renaming, reformatting, or adding a test that
 > passes either way is NOT progress and must not be reported as one.
@@ -84,14 +87,21 @@ The target says it; this is the shape a turn actually takes.
    the doc, to decide what is true.
 3. Write the test in the crate that owns the behaviour — fixtures in
    `crates/eve-tui/tests/`, assertions in the module's own `#[cfg(test)]`
-   block, driver-level fixtures in `crates/eve-cli/tests/`.
-4. Mark the entry `- [x]` and end it with the test's name in backticks.
-5. Cite that test in the doc next to the claim.
+   block, driver-level fixtures in `crates/eve-cli/tests/`. When the code
+   does not support the claim, correct the doc instead and close the entry
+   in the correction form below; do not invent a test to have something to
+   cite.
+4. Mark the entry `- [x]` and close it one of the two ways below: `closed
+   by \`the_test\`` when a fixture bites, or `corrected: "the words now in
+   the doc"` when the claim was false.
+5. Cite that test in the doc next to the claim, or make the correction say
+   what it changed.
 6. `bash scripts/verify.sh && bash scripts/test-gates.sh`.
 
 An entry is only done when the test **bites**: break the behaviour on
 purpose, watch the gate fail, put it back. A test that passes either way
-is not an assertion and does not close an entry.
+is not an assertion and does not close an entry. A correction is done when
+the doc says what the tree says, and quotes what it now says.
 
 ## The queue
 
@@ -164,13 +174,33 @@ holds that entry to the same rules as the nine above.
 
 An entry is `- [ ] file:line — "quoted words" — what closing it takes`,
 and when it is closed it becomes `- [x]`, keeps its anchor and its quote,
-and **ends with the name of the test that bites**, in backticks. That
-convention is what lets the gate check the queue instead of trusting it:
+and ends in **one of two forms**:
+
+- `… closed by \`the_test\`` — the fixture that bites. That `fn` has to
+  exist under `crates/`, so an entry cannot be closed by a test nobody
+  wrote.
+- `… corrected: "the words now in the doc"` — the code contradicts the
+  claim, so the doc was corrected instead. Those quoted words have to be
+  in the doc the entry anchors, which is what makes a correction
+  evidence rather than an assertion that something was fixed.
+
+The two are mutually exclusive. An entry that names a test *and* records a
+correction has not said what it did, and a silent preference for either
+reading would let a correction hide behind a test that was never run.
+
+A claim the tree contradicts cannot be closed by writing a test for the
+sentence as it stands: that test would pin the falsehood, and the loop's
+own rule is to correct the claim rather than invent behaviour. Three of
+the entries below are exactly that case.
+
+That convention is what lets the gate check the queue instead of trusting
+it:
 
 - every entry, checked or not, must anchor a line that still contains
   its quoted words;
-- every checked entry must name a `fn` that exists under `crates/`, so an
-  entry cannot be closed by a test nobody wrote;
+- every checked entry must close in one of the two forms above, and the
+  evidence each form names — a real `fn`, or words present in the
+  anchored doc — must be there;
 - the queue must name no document other than the two TUI contracts.
 
 Claims that are honestly labelled **not** shipped are not queue entries.
@@ -184,7 +214,9 @@ correct thing for the loop to do about those sentences is leave them.
 `crates/eve-community/tests/claim_loop.rs` reads this file and fails on:
 a target that does not name both contracts, a metric block that is not
 the recorded command byte for byte, an entry whose quoted words have left
-its anchor line, a checked entry naming a test that does not exist, or a
+its anchor line, a checked entry that says neither which test bites nor
+why it was corrected, a correction whose quoted words are not in the doc
+it anchors, a checked entry naming both a test and a correction, or a
 queue that grew a document the loop was not pointed at.
 
 A convention in a document is a claim about a future turn that nothing
