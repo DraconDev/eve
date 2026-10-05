@@ -17,6 +17,13 @@
 //! pairing is one scan over the lines; interpretation is one scan over the
 //! characters. Everything else happens in that single character pass, so
 //! the `O(chars)` bound the contract states holds exactly.
+//!
+//! The allocations are the contract's two — the cleaned string and its
+//! runs — plus one vector of fence boundaries that is **empty, and so
+//! never allocated**, for text containing no fences. There is no vector
+//! of the line's characters: the inline scan advances by byte offsets,
+//! which is what keeps a `Vec<char>` per line off a path that runs for
+//! every line of every message on every frame.
 
 /// What a run of characters is drawn as. The contract's table is the
 /// whole vocabulary; there is no "link" because there are no links.
@@ -51,8 +58,8 @@ pub struct Run {
 /// A line's cleaned text plus the style runs over it.
 ///
 /// `text` is what the reader sees: markers removed, literals kept. The
-/// runs index into it. The two together are the entire output — the
-/// contract allows no allocation beyond the cleaned string and its runs.
+/// runs index into it. Those two are the entire output, and the only
+/// things `interpret` allocates for text with no fences in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interpreted {
     pub text: String,
@@ -68,21 +75,21 @@ const FENCE: &str = "```";
 /// interpreted, because a message that quotes code is not a document to be
 /// marked up.
 pub fn interpret(text: &str) -> Interpreted {
-    let lines = split_lines(text);
-    let fenced = fence_states(&lines);
+    let fences = find_fences(text);
     let mut out = String::with_capacity(text.len());
     let mut runs: Vec<Run> = Vec::new();
     // Char index in `out`, tracked as we append: run offsets are char
     // offsets and recomputing them by walking would be a second pass per
     // run, which is O(chars * runs).
     let mut at = 0usize;
+    let mut cursor = 0usize;
 
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
             out.push('\n');
             at += 1;
         }
-        match fenced[index] {
+        match fences.state(index, &mut cursor, line) {
             Fence::Delimiter => {
                 // The markers are hidden, so the row is blank. A blank
                 // row costs no characters, which is why it is not pushed
@@ -110,6 +117,53 @@ pub fn interpret(text: &str) -> Interpreted {
     Interpreted { text: out, runs }
 }
 
+/// Pairs fences within this `ChatLine`, once.
+///
+/// Only the *boundaries* are recorded, not a state per line: an answer
+/// with no fences allocates nothing here at all, which is what keeps the
+/// contract's "no allocation beyond the cleaned string plus style runs"
+/// true for the text that has no fences in it. A state-per-line vector
+/// would be allocated once per message on every frame, forever, for the
+/// common case that needs none of it.
+#[derive(Debug, Default)]
+struct Fences {
+    /// Inclusive line ranges lying between a paired fence's delimiters.
+    inside: Vec<(usize, usize)>,
+    /// The line of an opener that never closed. There is at most one:
+    /// any later fence line would have closed it.
+    unpaired: Option<usize>,
+}
+
+impl Fences {
+    /// Where `index` sits with respect to a fence.
+    ///
+    /// `cursor` walks `inside` forward only: the line indices arrive in
+    /// order and the ranges do not overlap, so every range is examined
+    /// once across the whole message.
+    fn state(&self, index: usize, cursor: &mut usize, line: &str) -> Fence {
+        while self
+            .inside
+            .get(*cursor)
+            .is_some_and(|&(_, end)| end < index)
+        {
+            *cursor += 1;
+        }
+        if let Some(&(start, end)) = self.inside.get(*cursor) {
+            if index >= start && index <= end {
+                return Fence::Inside;
+            }
+        }
+        if self.unpaired == Some(index) {
+            return Fence::Unpaired;
+        }
+        if is_fence_line(line) {
+            Fence::Delimiter
+        } else {
+            Fence::Literal
+        }
+    }
+}
+
 /// Where a line sits with respect to a fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fence {
@@ -123,51 +177,36 @@ enum Fence {
     Inside,
 }
 
-/// The lines of one `ChatLine`, without their separators.
+/// One walk over the lines, pairing fences.
 ///
-/// Splitting on `\n` and iterating is a single walk; nothing here
-/// rescans the text.
-fn split_lines(text: &str) -> Vec<&str> {
-    text.split('\n').collect()
-}
-
-/// Pairs fences within this line-set, once.
-///
-/// An unpaired fence is `Literal` — both the delimiter and everything
-/// after it — because the contract says an unclosed fence is literal
-/// text. That is also what keeps fence state out of the windowed
-/// renderer: pairing never reaches past one `ChatLine`.
-fn fence_states(lines: &[&str]) -> Vec<Fence> {
-    let mut states = vec![Fence::Literal; lines.len()];
+/// The lines are re-visited by the main pass rather than collected here:
+/// `str::split` is a single walk each time, and a `Vec<&str>` of the
+/// lines would be an allocation the contract does not permit.
+fn find_fences(text: &str) -> Fences {
+    let mut inside = Vec::new();
     let mut open: Option<usize> = None;
-    for (index, line) in lines.iter().enumerate() {
+    for (index, line) in text.split('\n').enumerate() {
         if !is_fence_line(line) {
             continue;
         }
         match open {
-            None => {
-                states[index] = Fence::Delimiter;
-                open = Some(index);
-            }
+            None => open = Some(index),
             Some(started) => {
-                states[index] = Fence::Delimiter;
-                for inner in states.iter_mut().take(index).skip(started + 1) {
-                    *inner = Fence::Inside;
+                if index > started + 1 {
+                    inside.push((started + 1, index - 1));
                 }
                 open = None;
             }
         }
     }
-    if let Some(started) = open {
-        // Unclosed: the opening delimiter is verbatim text — see
-        // `Fence::Unpaired` — and the lines after it are ordinary lines
-        // again, because an unpaired fence opened no region.
-        states[started] = Fence::Unpaired;
-        for inner in states.iter_mut().skip(started + 1) {
-            *inner = Fence::Literal;
-        }
+    // An unpaired opener is `Unpaired` — verbatim, delimiters and all —
+    // because the contract says an unclosed fence is literal text. That
+    // is also what keeps fence state out of the windowed renderer:
+    // pairing never reaches past one `ChatLine`.
+    Fences {
+        inside,
+        unpaired: open,
     }
-    states
 }
 
 /// A line whose first non-space characters are the fence triple.
@@ -221,91 +260,90 @@ fn interpret_line(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec<R
 /// the line is still scanned — that is the "never swallows the line" half
 /// of the rule, and it is why the failure path does not `return`.
 fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec<Run>) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        match chars[i] {
+    // The scan walks byte offsets rather than collecting the line's
+    // characters: every step below advances by a whole char, and a
+    // `Vec<char>` per line would be an allocation the contract does not
+    // permit — on every line of every message, on every frame.
+    let mut cursor = 0usize;
+    while cursor < line.len() {
+        let character = line[cursor..]
+            .chars()
+            .next()
+            .expect("a cursor advanced by a whole char is on a char boundary");
+        match character {
             // A code run's contents are literal: whatever markers are in
             // there are characters, which is the other half of the rule.
-            '`' => match find(&chars, i + 1, '`') {
+            '`' => match find_from(line, cursor + 1, '`') {
                 Some(close) => {
                     let start = *at;
-                    for character in &chars[i + 1..close] {
-                        push_char(out, at, *character);
-                    }
+                    push_text(out, at, &line[cursor + 1..close]);
                     runs.push(Run {
                         start,
                         end: *at,
                         mark: Mark::Code,
                     });
-                    i = close + 1;
+                    cursor = close + 1;
                 }
                 None => {
                     push_char(out, at, '`');
-                    i += 1;
+                    cursor += 1;
                 }
             },
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                let body = i + 2;
-                match find_pair(&chars, body) {
-                    Some(close) => {
+            // Requiring the pair is what stops `**bold` from matching the
+            // `*` of a later `*italic*` and turning half the line bold.
+            '*' if line[cursor..].starts_with("**") => {
+                let body = cursor + 2;
+                match line[body..].find("**") {
+                    Some(offset) => {
+                        let close = body + offset;
                         let start = *at;
-                        for character in &chars[body..close] {
-                            push_char(out, at, *character);
-                        }
+                        push_text(out, at, &line[body..close]);
                         runs.push(Run {
                             start,
                             end: *at,
                             mark: Mark::Bold,
                         });
-                        i = close + 2;
+                        cursor = close + 2;
                     }
                     None => {
                         push_text(out, at, "**");
-                        i += 2;
+                        cursor += 2;
                     }
                 }
             }
-            '*' => match find(&chars, i + 1, '*') {
+            '*' => match find_from(line, cursor + 1, '*') {
                 Some(close) => {
                     let start = *at;
-                    for character in &chars[i + 1..close] {
-                        push_char(out, at, *character);
-                    }
+                    push_text(out, at, &line[cursor + 1..close]);
                     runs.push(Run {
                         start,
                         end: *at,
                         mark: Mark::Italic,
                     });
-                    i = close + 1;
+                    cursor = close + 1;
                 }
                 None => {
                     push_char(out, at, '*');
-                    i += 1;
+                    cursor += 1;
                 }
             },
             // `_` is never a marker, so it falls through to the literal
             // arm with no special case anywhere in this function.
             character => {
                 push_char(out, at, character);
-                i += 1;
+                cursor += character.len_utf8();
             }
         }
     }
 }
 
-/// The index of the first `needle` at or after `from`.
-fn find(chars: &[char], from: usize, needle: char) -> Option<usize> {
-    (from..chars.len()).find(|i| chars[*i] == needle)
-}
-
-/// The index of a closing `**`, found as the next `*` with another
-/// beside it.
+/// The byte offset of the first `needle` at or after `from`.
 ///
-/// Requiring the pair is what stops `**bold` from matching the `*` of a
-/// later `*italic*` and turning half the line bold.
-fn find_pair(chars: &[char], from: usize) -> Option<usize> {
-    (from..chars.len()).find(|i| chars[*i] == '*' && chars.get(i + 1) == Some(&'*'))
+/// Every needle here is ASCII, so the offset `str::find` returns is a
+/// byte offset that is also a char boundary, and `from` is one because
+/// `cursor` only ever advances by a whole char.
+fn find_from(line: &str, from: usize, needle: char) -> Option<usize> {
+    line[from..].find(needle).map(|offset| from + offset)
 }
 
 fn push_text(out: &mut String, at: &mut usize, text: &str) {

@@ -231,6 +231,28 @@ offsets because the wrap pass reports char ranges, and
 `wrap_row_text_ranges` returns those from the *same* placement pass that
 builds the rows rather than re-deriving them.
 
+The "no allocation beyond the cleaned string plus style runs" line above holds
+for fence-free text, which is the common case: the fence pass records *only
+boundaries* rather than a state per line, so a message with no ``` in it
+allocates a vector that is never filled, and the inline scan advances by byte
+offsets rather than collecting each line's characters. The three allocations the
+first implementation made — a `Vec<&str>` of the lines, a `Vec<Fence>` of their
+states, and a `Vec<char>` **per line** — were all off a path that runs for every
+line of every message on every frame.
+
+The row count and the drawing have to agree about the text they measure, and
+they now go through one function, `layout::entry_display_text`. Stripping
+markers changes how many wrapped rows a line occupies, so a count taken from the
+raw text over-reports, `max_scroll` grows past the rows that exist, and scrolling
+to the top of the history shows blank screen instead of the start of the answer
+— a 32-paragraph markdown answer did exactly that, and no fixture caught it,
+because every earlier scrolling fixture sat at the *bottom* of a transcript,
+where an over-counted bound is invisible. `the_row_count_measures_the_text_the_renderer_draws`
+pins the agreement over three widths and three answer sizes; it pads each
+paragraph until the raw form wraps to one more row than the interpreted form,
+because ordinary prose barely loses a row across a whole answer and a
+hand-written fixture does not reliably reproduce the condition.
+
 Pinned at both ends. Every table row goes through the production parser
 (`every_row_of_the_contract_table`), the fence rules through
 (`fences_hide_their_markers_and_their_rows_are_literal`,
@@ -238,7 +260,10 @@ Pinned at both ends. Every table row goes through the production parser
 (`every_unclosed_marker_is_literal`, `an_unclosed_marker_draws_the_whole_line`),
 `_` through (`underscore_is_always_literal`), and the role gate through
 (`the_subset_is_drawn_on_an_assistant_line`,
-`user_and_system_lines_are_never_interpreted`). The run-into-cell step is
+`user_and_system_lines_are_never_interpreted`). A run crossing a row
+boundary is pinned by `a_run_that_crosses_a_row_boundary_is_cut_and_restarted`,
+whose last row holds a single character — the case a handler that only
+restarts a run when a row is *full* would miss. The run-into-cell step is
 asserted per column rather than per row, because the three inline runs share a
 row and a row-level question would pass for a style that had spread across the
 whole line.

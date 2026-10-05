@@ -222,6 +222,13 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
     // a path is showing characters, not a document: interpreting those
     // would eat markers out of quoted evidence, which is the one thing a
     // reader of an error message cannot afford.
+    //
+    // `interpret` is called once per frame per line, and the row count in
+    // `layout` calls it too. That is a deliberate trade: the same string
+    // would have to be built twice to avoid it, and the count is what
+    // keeps the scroll bound honest. One walk per consumer is O(chars)
+    // and the frame budget absorbs it; a *disagreement* between the two
+    // is not absorbable at any price.
     let mut rows: Vec<Vec<Span<'static>>> = match entry.role {
         Role::Assistant => {
             let parsed = crate::markdown::interpret(&entry.text);
@@ -2500,6 +2507,145 @@ mod tests {
         assert!(
             row_has(&buffer, below, Modifier::BOLD),
             "so its `**…**` is a bold run:\n{text}"
+        );
+    }
+
+    /// The row count and the drawn rows must measure the same text — the
+    /// scroll bound is sized from the count.
+    ///
+    /// Interpreting an assistant line removes characters: `**bold**` loses
+    /// four, `` `code` `` two, a `## ` heading three, a fence delimiter
+    /// six. A line that wrapped to two rows raw can fit one row
+    /// interpreted. If the count still measured the raw text it would
+    /// over-report, `max_scroll` would be too large, and scrolling to the
+    /// top of the history would land *past* the real rows — a window of
+    /// blank screen where the start of the answer should be.
+    ///
+    /// Invisible at the bottom of a transcript, which is where every
+    /// earlier fixture looked.
+    #[test]
+    fn the_row_count_measures_the_text_the_renderer_draws() {
+        /// A paragraph padded until its **raw** form wraps to one more row
+        /// than its **interpreted** form — which is the whole condition,
+        /// and is not something hand-written text reliably produces. At
+        /// 80 columns an ordinary sentence barely loses a row across a
+        /// whole answer; here each paragraph loses exactly one, so the
+        /// count drifts by one row per paragraph and a 32-paragraph answer
+        /// drifts by 32.
+        fn sensitive_paragraph(index: usize, width: usize) -> String {
+            let mut text = format!("Paragraph {index} has a **bold** and a `tick`");
+            let tag = 5usize; // the `eve:` tag, as `entry_text_width` allows for
+            let rows = |candidate: &str| {
+                usize::from(crate::layout::wrapped_rows_at(
+                    candidate,
+                    width - tag,
+                    width,
+                ))
+            };
+            for _ in 0..1_000 {
+                if rows(&text) > rows(&crate::markdown::interpret(&text).text) {
+                    return text;
+                }
+                text.push_str(" more");
+            }
+            panic!("a paragraph sensitive to the marker count was not found");
+        }
+
+        fn answer(paragraphs: usize, width: usize) -> String {
+            (0..paragraphs)
+                .map(|index| sensitive_paragraph(index, width))
+                .collect::<Vec<String>>()
+                .join("\n")
+        }
+
+        // The invariant itself, over answer sizes and window widths.
+        for width in [40u16, 61, 80] {
+            for paragraphs in [1usize, 8, 32] {
+                let mut view = SessionView::new();
+                view.push_user("the question");
+                view.begin_assistant();
+                view.append_chunk(&answer(paragraphs, usize::from(width)));
+                let counted = crate::layout::transcript_rows(&view, width);
+                let drawn: usize = view
+                    .lines()
+                    .iter()
+                    .map(|line| usize::from(entry_rows(line, width).len()))
+                    .sum();
+                assert_eq!(
+                    usize::from(counted),
+                    drawn,
+                    "{paragraphs} paragraphs at {width}: the counted rows and the \
+                     drawn rows must agree on the text they measure"
+                );
+            }
+        }
+
+        // And the symptom it caused: an answer long enough to drift, then
+        // scrolled to the top of its own history, must still show its
+        // first paragraph.
+        let (width, height) = (80u16, 24u16);
+        let mut view = SessionView::new();
+        view.push_user("the question");
+        view.begin_assistant();
+        view.append_chunk(&answer(32, usize::from(width)));
+        fitted(&mut view, width, height);
+        view.scroll_up(view.max_scroll());
+        let text = text_of(&draw_view(&view, width, height));
+        assert!(
+            text.contains("Paragraph 0 has"),
+            "scrolled to the top of the history, the first paragraph is on \
+             screen:\n{text}"
+        );
+    }
+
+    /// A run that crosses a row boundary is cut at the boundary and
+    /// restarted, not dropped or doubled.
+    ///
+    /// The wrap splits a long marked run across rows, and the rows are
+    /// built independently. A run-handling path that treated each row as
+    /// its own text would either lose the tail or re-emit it twice, and
+    /// neither shows up in a fixture whose runs fit inside one row.
+    #[test]
+    fn a_run_that_crosses_a_row_boundary_is_cut_and_restarted() {
+        let mut view = SessionView::new();
+        view.begin_assistant();
+        // Wide enough to need four rows at 20 columns: the `**` markers
+        // leave 56 characters, and a 15-column tagged first row plus three
+        // 20-column rows is 75 — so the run is cut three times, not once.
+        // The last row holds a single character, which is the case a
+        // handler that only re-starts a run when a row is *full* would
+        // miss.
+        view.append_chunk(&format!("**{}**", "b".repeat(56)));
+
+        let width = 20u16;
+        let buffer = draw_view(&view, width, 24);
+        let text = text_of(&buffer);
+
+        // Every `b` is on screen exactly once: no tail dropped, no repeat.
+        let drawn = text.chars().filter(|c| *c == 'b').count();
+        assert_eq!(drawn, 56, "every bolded character is drawn once:\n{text}");
+        // No `**` survives, and the total width is respected.
+        assert!(!text.contains("**"), "the marker is stripped:\n{text}");
+        for y in 0..4u16 {
+            let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(
+                row.trim_end().chars().count() <= usize::from(width),
+                "row {y} does not exceed the window"
+            );
+        }
+        // And the style is continuous: bold on the first row, on the
+        // continuation rows, and off past the end of the run.
+        let bold_rows: Vec<u16> = (0..5u16)
+            .filter(|y| row_has(&buffer, *y, Modifier::BOLD))
+            .collect();
+        assert_eq!(
+            bold_rows,
+            vec![0, 1, 2, 3],
+            "the run stays bold across all four rows it spans:\n{text}"
+        );
+        assert!(
+            !row_has(&buffer, 4, Modifier::BOLD),
+            "and stops at the end of the run:\n{text}"
         );
     }
 }

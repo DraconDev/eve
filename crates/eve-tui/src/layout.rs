@@ -514,8 +514,37 @@ pub(crate) fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
 /// continuation row but not the tagged first row is one drawn row and
 /// two counted rows, and a clamp sized from that count reaches past the
 /// history and blanks the window at the top.
+///
+/// It counts [`entry_display_text`] — the text the renderer actually
+/// draws — and not `entry.text`. Markers being stripped changes how many
+/// wrapped rows a line occupies, so counting the raw text over-reports,
+/// and every consumer of this number inherits the error: `max_scroll`
+/// grows, the top of the history is scrolled past the end of the real
+/// rows, and a window that should show the start of an answer shows blank.
+/// An assistant answer of markdown paragraphs could scroll to the top of
+/// its own history and find nothing there.
+///
+/// Both paths therefore go through one function. Two answers to "what
+/// text does this entry draw" is one too many.
 pub(crate) fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
-    wrapped_rows_at(&entry.text, entry_text_width(entry, width), width)
+    wrapped_rows_at(
+        &entry_display_text(entry),
+        entry_text_width(entry, width),
+        width,
+    )
+}
+
+/// The text `entry` is drawn and measured as.
+///
+/// The assistant subset is applied here and only here, so the renderer
+/// and the row counter cannot disagree about it. The markers an
+/// interpreted line loses are the same characters that made its raw form
+/// wrap one row longer.
+pub(crate) fn entry_display_text(entry: &ChatLine) -> String {
+    match entry.role {
+        Role::Assistant => crate::markdown::interpret(&entry.text).text,
+        _ => entry.text.clone(),
+    }
 }
 
 /// Every row the transcript occupies at `width` columns.
