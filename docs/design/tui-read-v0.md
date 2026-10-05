@@ -603,11 +603,44 @@ in `eve-cli`, and it asserts **row deltas** — 3, then 6, then 3, then 0 —
 rather than "it scrolled", because a wheel that moved one row would satisfy
 the latter.
 
-**Not yet gated, so not claimed:** nothing in this module's list. The
-remaining ungated surface is the help overlay's and diff panel's mouse
-behaviour specifically — a click on a palette row selects it, and a click
-in a diff does nothing — which is a separate item from the wheel and
+**Not yet gated, so not claimed:** clicking a palette row, and clicking
+inside the help or diff panels — a separate item from the wheel and
 capture this contract names.
+
+## The pty smoke gate
+
+Everything above is asserted against a `Buffer` or a string. That is
+right for most of it and wrong for two things: this surface has had
+rendering defects that are **invisible to `TestBackend`** because the
+buffer they produce is correct and the terminal they reach is not. Two of
+them — a transcript showing its *oldest* rows when it overflowed, and a
+role tag clipped off the front of a row — are pinned here.
+
+So `crates/eve-cli/tests/pty_surface.rs` runs the **built binary** under
+`tmux`, which is a terminal emulator rather than a mock, and reads the
+pane back. Three checks, all at 80x24:
+
+- the surface opens on a real pty, draws a real composer, and Ctrl-D
+  leaves it with status 0 read out of the pane the process itself
+  printed to;
+- an overflowing transcript keeps its **newest** rows on screen — the
+  last category `/help` pushes is visible *and* the first row is not,
+  which is what makes it an overflow rather than a short transcript;
+- every visible **entry** shows its role tag in front of its first row.
+
+`/help` is what fills the transcript in the overflow check: a builtin that
+needs no provider and no network, pushing more lines than the window can
+hold. The tag check deliberately does *not* use it — the whole listing is
+one entry, so every visible line of it is a wrapped continuation that
+correctly has no tag. It reads the startup transcript instead, where the
+surface pushes several separate system entries.
+
+**tmux is required, not optional.** There is no meaningful fallback:
+without a pty there is nothing to look at, and a gate that prints
+"skipped" and passes is the failure this repository keeps warning about.
+The fixture says so and fails, and CI installs it
+(`.github/workflows/quality.yml`). Headless throughout — a detached
+session, no window.
 
 Navigation *is* gated now, at both ends: the key mapping, its redraw
 answers and the untyped-key no-op in the shared view model

@@ -24,6 +24,12 @@ jobs:
           set -euo pipefail
           timeout --kill-after=5s 180s rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
           timeout --kill-after=5s 180s rustup toolchain install 1.95 --profile minimal
+      # The pty smoke test drives the real binary through tmux. It is not
+      # optional: without a pty there is no way to see what the terminal
+      # does, and a gate that quietly skips itself is the failure this
+      # repository keeps warning about.
+      - name: Install tmux (pty smoke gate)
+        run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Workspace quality gates
         run: timeout --kill-after=5s 3300s bash scripts/verify.sh
       - name: Failure propagation fixtures
