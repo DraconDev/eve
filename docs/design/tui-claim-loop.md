@@ -167,11 +167,11 @@ fragment is no longer within a few lines of its anchor.
   overlay's rows from `HelpView` and compared them with
   `CommandRegistry::help()` for the same registry, closed by
   `the_help_overlay_draws_what_eve_help_prints`
-- [ ] `docs/design/tui-read-v0.md:626` — "Checked on a real terminal as
+- [x] `docs/design/tui-read-v0.md:626` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
-  hand. Nothing in the tree runs it, so the claim is a memory. Put the
-  check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
-  tmux harness.
+  hand. Nothing in the tree ran it, so the claim was a memory. The check
+  now runs in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
+  tmux harness, closed by `the_surface_takes_and_releases_mouse_reporting`
 - [ ] `docs/design/tui-chat-v0.md:271` — "Init/restore are the only
   crossterm calls outside event polling" — true today (`eve-tui` reaches
   crossterm only through `term.rs`), and held by nothing: the next

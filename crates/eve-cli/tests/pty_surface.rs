@@ -294,6 +294,163 @@ fn an_overflowing_transcript_keeps_its_newest_rows() {
     );
 }
 
+/// Mouse capture reaches a real terminal and is released on the way out.
+///
+/// `term.rs` pins the step order without a terminal; only tmux can say whether
+/// the escape bytes actually flipped the pane's mouse reporting. The binary
+/// runs twice in one pane, so a first run that leaked capture cannot hide
+/// behind a fresh pane: flag 1 while up, flag 0 after each exit, both runs
+/// exiting 0. A teardown that stopped releasing capture would leave flag 1
+/// after the exit and fail here rather than in an operator's shell.
+#[test]
+fn the_surface_takes_and_releases_mouse_reporting() {
+    let tmux = tmux();
+    let dir = scratch("mouse");
+    std::fs::create_dir_all(&dir).expect("the scratch session directory is created");
+    let session = format!("eve-pty-mouse-{}", std::process::id());
+    let _ = Command::new(&tmux)
+        .args(["kill-session", "-t", &session])
+        .output();
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_eve"))
+        .canonicalize()
+        .expect("the eve binary exists")
+        .to_string_lossy()
+        .into_owned();
+    let dir = dir.canonicalize().expect("the scratch directory exists");
+    let dir = dir.to_string_lossy().into_owned();
+    // Twice in one pane: the shell prints each run's own exit status, then
+    // sleeps so the pane survives the second exit for the final reading.
+    let script = format!(
+        "cd {dir} && {binary} tui; printf '__EVE_RUN1__%d__' $?; \
+         {binary} tui; printf '__EVE_RUN2__%d__' $?; sleep 60"
+    );
+    let started = Command::new(&tmux)
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "-x",
+            &COLUMNS.to_string(),
+            "-y",
+            &ROWS.to_string(),
+            "-c",
+            &dir,
+            "sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .expect("tmux starts a detached session");
+    assert!(
+        started.status.success(),
+        "tmux refused to start the surface: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // The session is killed on every exit below, so a failure cannot leave
+    // a stray server entry behind the suite.
+    struct Guard<'a> {
+        tmux: &'a str,
+        session: String,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.tmux)
+                .args(["kill-session", "-t", &self.session])
+                .output();
+        }
+    }
+    let _guard = Guard {
+        tmux: &tmux,
+        session: session.clone(),
+    };
+
+    let send = |keys_to_send: &str| {
+        let _ = Command::new(&tmux)
+            .args(["send-keys", "-t", &session, keys_to_send])
+            .output();
+    };
+    let pane = || run(&tmux, &["capture-pane", "-p", "-t", &session]);
+    let mouse_flag = || {
+        run(
+            &tmux,
+            &["display-message", "-p", "-t", &session, "#{mouse_any_flag}"],
+        )
+        .trim()
+        .to_string()
+    };
+    // Polling, because a cold binary takes seconds to draw its first frame
+    // and teardown takes milliseconds: fixed sleeps either flake or waste
+    // minutes across the suite.
+    let wait_flag = |want: &str, secs: u64| {
+        for _ in 0..secs * 4 {
+            if mouse_flag() == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!(
+            "mouse reporting never read {want} (flag is {}):\n{}",
+            mouse_flag(),
+            pane()
+        );
+    };
+    let wait_marker = |marker: &str, secs: u64| -> i32 {
+        for tick in 0..secs * 4 {
+            let text = pane();
+            if let Some(index) = text.find(marker) {
+                let rest = &text[index + marker.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                return digits.parse().unwrap_or(-1);
+            }
+            // A Ctrl-D sent while the surface is still drawing its first
+            // frame can be swallowed by startup, so the leave key is resent
+            // until the shell prints the run's own exit status.
+            if tick % 8 == 7 {
+                send("C-d");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        panic!("the pane never printed {marker}:\n{}", pane());
+    };
+
+    // First run up: the pane reports mouse on while the surface owns it. The
+    // settle lets the first frame land before the leave key, so the key is
+    // read by the event loop rather than swallowed by startup.
+    wait_flag("1", 20);
+    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    send("C-d");
+    // Capture is released first on the way out, so the flag reads 0 well
+    // before the shell prints the run's own exit status.
+    wait_flag("0", 10);
+    assert_eq!(
+        wait_marker("__EVE_RUN1__", 20),
+        0,
+        "the first run exits 0; the pane was:\n{}",
+        pane()
+    );
+    // Second run up in the same pane: the flag already reads 0 from the
+    // first teardown, so reaching 1 again proves the second run took
+    // capture rather than inheriting a leak.
+    wait_flag("1", 20);
+    std::thread::sleep(std::time::Duration::from_millis(2_000));
+    send("C-d");
+    wait_flag("0", 10);
+    assert_eq!(
+        wait_marker("__EVE_RUN2__", 20),
+        0,
+        "the second run exits 0; the pane was:\n{}",
+        pane()
+    );
+    assert_eq!(
+        mouse_flag(),
+        "0",
+        "mouse reporting is off after the surface leaves:\n{}",
+        pane()
+    );
+}
+
 /// Every entry that is on screen shows its role tag in front of its
 /// first row.
 ///

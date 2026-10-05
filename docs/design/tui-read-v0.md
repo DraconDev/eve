@@ -627,8 +627,9 @@ and one a counter wired to nothing cannot make at all.
 
 Checked on a real terminal as well, since the step list cannot prove that
 a syscall reached a pty: tmux 3.6a reports whether an application has
-mouse reporting on, and the binary run twice in one pane reads `mouse_on`
-while up and `mouse_off` after each exit, both runs exiting 0.
+mouse reporting on, and `the_surface_takes_and_releases_mouse_reporting`
+runs the binary twice in one pane, reading flag 1 (`mouse_on`) while up
+and flag 0 (`mouse_off`) after each exit, both runs exiting 0.
 
 The mapping fixture is `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
 in `eve-cli`, and it asserts **row deltas** — 3, then 6, then 3, then 0 —
