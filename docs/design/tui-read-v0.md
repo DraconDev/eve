@@ -378,8 +378,8 @@ evidence that the count still holds. Every transcript mutation marks each cached
 width with the lowest line index that changed, so a chunk re-counts one line
 rather than the session — a cache that dropped to zero on each chunk would
 re-wrap the whole history once per chunk, which is the cost the cache exists to
-remove. Measured: 50 chunks over a 2,000-line session cost 449 µs in total, ~9 µs
-each.
+remove. Pinned: 50 chunks over a 2,000-line session re-count 50 lines in total,
+one per chunk (`a_streamed_chunk_recounts_only_the_line_it_changed`).
 
 That watermark has to be **per width, and it was not, at first**. Re-counting one
 width absorbs only that width's pending changes, so a single watermark held on

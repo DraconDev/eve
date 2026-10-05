@@ -3040,6 +3040,46 @@ mod tests {
         }
     }
 
+    /// A streamed chunk re-counts the line it changed, not the session.
+    ///
+    /// The cache is keyed on what changed: every transcript mutation marks
+    /// each cached width with the lowest line index that changed, so a chunk
+    /// that grows the last assistant line re-counts one line rather than the
+    /// session. A cache that dropped to zero on each chunk would re-wrap the
+    /// whole history once per chunk — 2,000 lines per chunk, 100,000 over 50
+    /// chunks — which is the cost the cache exists to remove. The counters
+    /// read the rework directly, so this cannot be flaky the way a wall
+    /// clock is.
+    #[test]
+    fn a_streamed_chunk_recounts_only_the_line_it_changed() {
+        let width = 80u16;
+        let mut view = long_session(2_000);
+        crate::layout::transcript_rows(&mut view, width);
+        let mut total = 0usize;
+        for chunk in 0..50 {
+            crate::test_counting::arm();
+            view.append_chunk(
+                " and more text arrives, long enough to change what this line wraps to",
+            );
+            let _ = crate::layout::transcript_rows(&mut view, width);
+            let (rows_built, lines_counted) = crate::test_counting::taken();
+            assert_eq!(
+                lines_counted, 1,
+                "chunk {chunk}: a streamed chunk re-counts the one line it changed, \
+                 not the 2,000-line session"
+            );
+            assert_eq!(
+                rows_built, 0,
+                "chunk {chunk}: re-counting wraps lines, it does not build styled rows"
+            );
+            total += lines_counted;
+        }
+        assert_eq!(
+            total, 50,
+            "50 chunks over a 2,000-line session re-count 50 lines in total, one per chunk"
+        );
+    }
+
     /// The window is exact at every scroll position: the rows on screen
     /// are the rows the transcript holds at that offset.
     ///
