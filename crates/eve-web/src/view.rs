@@ -514,7 +514,7 @@ fn push_plain(out: &mut String, text: &str) {
         rest = match character {
             // An escape swallows its whole sequence; a bare control byte
             // is just itself.
-            '\u{1b}' => rest.get(escape_len(rest)..).unwrap_or(""),
+            '\u{1b}' => after_escape(rest),
             other => rest.get(other.len_utf8()..).unwrap_or(""),
         };
     }
@@ -534,6 +534,26 @@ fn is_dropped(character: char) -> bool {
     }
 }
 
+/// The text following `text`'s leading escape sequence.
+///
+/// A length that is not a char boundary must never be used to slice: `ESC`
+/// followed by one ASCII byte and then a two-byte character lands in the
+/// middle of that character, and slicing there is either a panic or — with
+/// a `get(..).unwrap_or("")` — the silent loss of everything after it. An
+/// exported transcript that quietly ends mid-sentence is the worst outcome
+/// this function can have, so the fallback drops the `ESC` alone and keeps
+/// the rest. A dangling escape costs one byte of the text; it does not
+/// cost the text.
+fn after_escape(text: &str) -> &str {
+    let length = escape_len(text);
+    match text.get(length..) {
+        // `length` is never 0: an escape is at least the `ESC` itself, and
+        // a zero-length slice would spin this loop forever.
+        Some(rest) if length >= 1 => rest,
+        _ => text.get(1..).unwrap_or(""),
+    }
+}
+
 /// How many bytes of `text` the escape sequence at its start occupies.
 ///
 /// An escape sequence is at least two bytes, and the sequence after a CSI
@@ -545,6 +565,13 @@ fn escape_len(text: &str) -> usize {
         // A lone ESC at the end of the text.
         return 1;
     };
+    // Every sequence byte in ECMA-48 is 7-bit. A byte of 0x80 or above is
+    // the start of a UTF-8 character, so it is text the model wrote
+    // immediately after a dangling escape rather than a sequence
+    // parameter — and consuming it would drop the character.
+    if introducer >= 0x80 {
+        return 1;
+    }
     match introducer {
         // CSI: parameter and intermediate bytes, then a final byte.
         b'[' => bytes[2..]
@@ -1324,6 +1351,23 @@ mod export_tests {
             // A CR is how a terminal wraps; in exported text it is noise.
             ("\r\ncrlf", "you: \ncrlf\n"),
             ("a\u{1b}[1;31;40mb\u{1b}[0mc", "you: abc\n"),
+            // An escape is a 7-bit sequence, so a UTF-8 lead byte after
+            // one is the start of a character the model wrote, not a
+            // sequence parameter. Both arms of the scanner can otherwise
+            // land mid-character and, with a fallback that returned the
+            // empty string, silently delete everything after it — an
+            // exported transcript that ends mid-sentence.
+            ("\u{1b}\u{e9} rest", "you: \u{e9} rest\n"),
+            ("\u{1b}\u{20ac} euro", "you: \u{20ac} euro\n"),
+            ("\u{1b}\u{1f600} rest", "you: \u{1f600} rest\n"),
+            // The two-byte arm: `ESC` plus one ASCII byte is a complete
+            // escape, so the `7` goes with it, and the character starting
+            // the next byte survives whole.
+            ("\u{1b}7\u{e9}clair", "you: \u{e9}clair\n"),
+            ("ok\u{1b}nai\u{308}ve tail", "you: okai\u{308}ve tail\n"),
+            // A multi-byte character inside a real sequence, which must
+            // not shift where the sequence ends.
+            ("\u{1b}[1;31m\u{e9}\u{1b}[0mb", "you: \u{e9}b\n"),
         ];
         for (source, expected) in cases {
             let mut view = SessionView::new();
@@ -1335,6 +1379,20 @@ mod export_tests {
             view.set_tool(source, ToolStatus::Done);
             view.show_error(source);
             view.show_permission(source, source);
+            // The status line is a sixth text-carrying section and it
+            // goes through the same scanner; putting an escape in one of
+            // its fields is what makes that a checked claim rather than an
+            // assumed one.
+            view.set_status(StatusSnapshot {
+                loadout: source.into(),
+                provider: String::new(),
+                model: String::new(),
+                trust: String::new(),
+                policy: String::new(),
+                phase: String::new(),
+                status: String::new(),
+                hints: String::new(),
+            });
 
             let exported = view.copy_text();
             assert!(
@@ -1355,7 +1413,13 @@ mod export_tests {
             // The permission line carries the source as its tool and
             // detail, so it is checked by its fixed prefix rather than by
             // the shape it takes when both fields are empty.
-            for section in ["eve: ", " done", "error: ", "y allow / n deny: allow "] {
+            for section in [
+                "eve: ",
+                "status: loadout=",
+                " done",
+                "error: ",
+                "y allow / n deny: allow ",
+            ] {
                 assert!(
                     exported.contains(section),
                     "{source:?} lost a section: {exported:?}"

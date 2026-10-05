@@ -153,11 +153,29 @@ it. Two things are dropped:
   ECMA-48: CSI and the string families run to their own terminator, and an
   escape with intermediate bytes is three or more bytes.
 
-`no_escape_byte_survives_into_the_export` drives fifteen sources — CSI, OSC
-including a hyperlink, a DCS string, an unterminated string, an
-intermediate-byte escape, a lone ESC, DEL, NUL, BEL, BS, VT, CRLF — through
-every section that carries text, and asserts for each both that no control
-byte survives and that the exact expected export is produced.
+Two rules there are about not losing text rather than about removing it,
+and both were found by the fixture rather than by reading the code.
+
+Every byte of an ECMA-48 sequence is 7-bit, so a byte of `0x80` or above
+after an `ESC` is the start of a character the model wrote, not a sequence
+parameter — consuming it would delete the character. And a length computed
+from the bytes can land *inside* a UTF-8 character (`ESC`, one ASCII byte,
+then a two-byte character lands mid-character), where slicing either
+panics or, with a fallback that returns an empty string, silently deletes
+everything after it. An exported transcript that quietly ends mid-sentence
+is the worst outcome this function can have. So `escape_len` returns 1 for
+a lead byte, and `after_escape` falls back to dropping the `ESC` alone
+whenever the computed length is not a char boundary. The two are
+independent: each one alone prevents the loss, and both are what make it
+impossible rather than merely unlikely.
+
+`no_escape_byte_survives_into_the_export` drives twenty-one sources — CSI,
+OSC including a hyperlink, a DCS string, an unterminated string, an
+intermediate-byte escape, a lone ESC, DEL, NUL, BEL, BS, VT, CRLF, and
+six that put a multi-byte character next to an escape — through every
+section that carries text, transcript, status, tools, banner and
+permission, and asserts for each both that no control byte survives and
+that the exact expected export is produced.
 
 The order of the sections is itself the contract, so the full export is
 pinned as one string rather than by `contains`
