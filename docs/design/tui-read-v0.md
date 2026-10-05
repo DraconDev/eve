@@ -15,6 +15,15 @@ only — no journal, lock, quota, provider, or dispatch state, per
 stream projected into `ChatView` must carry the same facts, in order, as
 the headless `TranscriptReducer` consumes — asserted, not folklore.
 
+## How these claims get asserted
+
+The improvement loop walks this file and `tui-chat-v0.md` **one claim per
+turn**: it verifies the claim against the code, writes a test that bites
+or corrects the claim to match the code, and cites that test next to the
+claim. Its target, its metric and the queue of claims still open are in
+`docs/design/tui-claim-loop.md`, which is held by a gate rather than a
+convention.
+
 ## Markdown subset (assistant lines only)
 
 Single pass, O(chars), no nesting, no allocation beyond the cleaned

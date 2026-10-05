@@ -1,0 +1,191 @@
+# The claim loop, pointed at the TUI contracts
+
+Status: process, not a contract. Nothing here describes behaviour that
+ships. This file is the **specification the improvement loop runs from**:
+what it iterates on, what it counts, what one turn looks like, and which
+claims are still open. The behaviour itself lives in
+`docs/design/tui-chat-v0.md` and `docs/design/tui-read-v0.md`.
+
+## What changed, and what did not
+
+The loop ran 289 iterations against
+`docs/design/implementation-backlog.md`, walking *every* design doc for
+a claim no test bites. Its target opened "Iterate against
+`docs/design/implementation-backlog.md` by making design-doc claims
+test-asserted, one focused iteration at a time."
+
+It is now pointed at two documents. Everything else about it — the
+per-turn procedure, the rule for what counts as progress, the
+non-negotiables, and above all **the metric** — is unchanged, because a
+re-point and a re-measure are two different decisions and only one was
+made.
+
+## Target
+
+The text the loop runs on. Paste it verbatim; the gate asserts the two
+contract docs are named in it. Start a loop with this target and the
+metric below (`direction: max`), and re-point a running one by refining
+it to the same two — the metric is not part of a re-point.
+
+> Iterate against `docs/design/tui-chat-v0.md` and
+> `docs/design/tui-read-v0.md` by making their claims test-asserted, one
+> claim per turn. Each turn: (1) take the **next open entry** from the
+> queue below and only that one — a turn that takes two asserts neither;
+> (2) verify the claim against the code, not against the doc; (3) add a
+> NEW test that bites — one that fails if the behaviour regresses — or,
+> when the code does not support the claim, correct the claim to match
+> the code instead of inventing behaviour; (4) mark the entry done and
+> name the test that bites, or leave it open with the reason recorded in
+> the doc; (5) cite that test in the doc next to the claim; (6) run that
+> crate's tests and keep all five gates green. A turn counts ONLY if it
+> adds a new biting test or corrects a false claim — citing a
+> pre-existing helper, renaming, reformatting, or adding a test that
+> passes either way is NOT progress and must not be reported as one.
+> Non-negotiables: the protocol v0 ABI stays frozen;
+> `docs/community/plugin-guide.md` keeps its quoted frames, limits, and
+> codes exact; `dist/` and `vendor/` stay tracked (never let a tool
+> "clean" them); builds are locked and offline; production code uses
+> `.expect("reason")`, never `.unwrap()`; every crate carries
+> `[lints] workspace = true`; no network, registry, publish, or remote
+> distribution; docs stay honest (no sandboxing, certification, or
+> isolation claims beyond what ships). Run `bash scripts/verify.sh` and
+> `bash scripts/test-gates.sh` before declaring a turn landed.
+
+## Metric — unchanged
+
+Verbatim, byte for byte, in a fenced block so no one re-wraps it:
+
+```
+grep -rho 'fn [a-z_][a-z0-9_]*' crates --include='*.rs' | awk '{print $2}' | sort -u > /tmp/eve-loop-fns.txt; grep -ho '`[a-z][a-z0-9_]*_[a-z0-9_]*`' docs/design/*.md | tr -d '`' | sort -u | grep -F -x -f /tmp/eve-loop-fns.txt | wc -l
+```
+
+Direction: **max**. It counts the backticked snake_case identifiers in
+`docs/design/*.md` that name a real `fn` somewhere under `crates/`, so
+it rises when a doc gains a citation to a test that exists and falls when
+one is deleted.
+
+It was deliberately left alone. Narrowing it to the two TUI docs would
+have made the number describe the loop's new scope, and the count would
+then have to be compared across a definition change — the plateau stop,
+the best value and every iteration's delta are all read against one
+measure, and there is no honest way to read an old best value under a new
+one. Asserting a claim in either TUI doc still moves this number, because
+both live in `docs/design/` and every fixture is a `fn` under `crates/`.
+Changing the metric is its own decision, on its own turn, and it is not
+this one.
+
+## One turn
+
+The target says it; this is the shape a turn actually takes.
+
+1. `bash scripts/tui-claim-queue.sh` prints the first open entry and how
+   many are left.
+2. Read the anchored line and its paragraph, then read the **code**, not
+   the doc, to decide what is true.
+3. Write the test in the crate that owns the behaviour — fixtures in
+   `crates/eve-tui/tests/`, assertions in the module's own `#[cfg(test)]`
+   block, driver-level fixtures in `crates/eve-cli/tests/`.
+4. Mark the entry `- [x]` and end it with the test's name in backticks.
+5. Cite that test in the doc next to the claim.
+6. `bash scripts/verify.sh && bash scripts/test-gates.sh`.
+
+An entry is only done when the test **bites**: break the behaviour on
+purpose, watch the gate fail, put it back. A test that passes either way
+is not an assertion and does not close an entry.
+
+## The queue
+
+Open claims, in the order a turn should take them. Each entry names the
+file and line it comes from and quotes the words it is about, so an entry
+cannot outlive the line it describes: the gate fails when a quoted
+fragment is no longer within a few lines of its anchor.
+
+- [ ] `docs/design/tui-read-v0.md:5` — "crate is not in the tree" — the
+  status block still says the crate is absent and the file titles itself
+  "not yet implemented". `crates/eve-tui` exists and most of what
+  follows is marked shipped below. Restate the status to say what the
+  tree holds; no test bites a status paragraph, so this entry closes on
+  the correction and the reason recorded in the doc.
+- [ ] `docs/design/tui-read-v0.md:82` — "mouse capture is not enabled
+  yet" — the Navigation section says the wheel is unmapped because
+  capture costs scrollback selection, while the Shipped section at line
+  550 says capture is asked for on entry and released first on teardown,
+  and `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
+  maps it. One of the two is false. Correct the section and put the
+  wheel line back in the table it was removed from.
+- [ ] `docs/design/tui-read-v0.md:106` — "drawn by this surface yet" —
+  the same section says the palette is not drawn and that `tui-chat-v0.md`
+  lists it as not claimed. The palette shipped; what that file lists as
+  not claimed is *clicking* a palette row, not the palette. Correct the
+  two sentences.
+- [ ] `docs/design/tui-read-v0.md:288` — "The live half is" — the doc
+  says `scripts/resize-matrix.sh` resizes through the named sizes. The
+  script carries 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
+  says in a comment that they are "kept in step with it by hand"; the
+  four missing ones include every zero-width case the doc says the script
+  survives. `tui-chat-v0.md:288` repeats the claim. Either derive the
+  list from one source or add a fixture that fails when they drift.
+- [ ] `docs/design/tui-read-v0.md:360` — "cost 449 µs in total" — a
+  wall-clock measurement with no gate behind it. The crate counts styled
+  rows and lines counted (`test_counting`) but not rework, so nothing
+  holds the number that matters: that a streamed chunk re-counts one
+  line. Pin the rework per chunk with the counters, or drop the number
+  and keep the structural claim.
+- [ ] `docs/design/tui-read-v0.md:516` — "argument from the code rather
+  than a" — the help section says the overlay's text matches `eve help`
+  because both are the same two `format!` strings re-fed the same
+  fields, and names that as an argument rather than a gate. Assert it:
+  render the overlay's rows from `HelpView` and compare them with
+  `CommandRegistry::help()` for the same registry.
+- [ ] `docs/design/tui-read-v0.md:605` — "Checked on a real terminal as
+  well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
+  hand. Nothing in the tree runs it, so the claim is a memory. Put the
+  check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
+  tmux harness.
+- [ ] `docs/design/tui-chat-v0.md:271` — "Init/restore are the only
+  crossterm calls outside event polling" — true today (`eve-tui` reaches
+  crossterm only through `term.rs`), and held by nothing: the next
+  feature that wants a call adds one. A fixture that walks the sources
+  and names the two modules is the same move as
+  `crates/eve-web/tests/view_home.rs`.
+- [ ] `docs/design/tui-chat-v0.md:185` — "exposes push-only mutation" —
+  the state-transition section promises each mutator is O(chars) or
+  O(1). The counters that exist measure a *frame*, not a mutation, so
+  nothing measures what the sentence promises. Measure `append_chunk`'s
+  re-count with the counters, the way the window fixture measures a
+  frame.
+
+An empty queue is not the end of the work, it is the end of the *known*
+work: a claim added to either contract document gets its own entry here
+by hand, with the same anchor and the same quoted words, and the gate
+holds that entry to the same rules as the nine above.
+
+## Queue conventions
+
+An entry is `- [ ] file:line — "quoted words" — what closing it takes`,
+and when it is closed it becomes `- [x]`, keeps its anchor and its quote,
+and **ends with the name of the test that bites**, in backticks. That
+convention is what lets the gate check the queue instead of trusting it:
+
+- every entry, checked or not, must anchor a line that still contains
+  its quoted words;
+- every checked entry must name a `fn` that exists under `crates/`, so an
+  entry cannot be closed by a test nobody wrote;
+- the queue must name no document other than the two TUI contracts.
+
+Claims that are honestly labelled **not** shipped are not queue entries.
+`tui-read-v0.md` and `tui-chat-v0.md` both say that clicking a palette
+row, and clicking inside the help or diff panels, is not gated and not
+claimed: implementing it is a feature item, not a loop turn, and the
+correct thing for the loop to do about those sentences is leave them.
+
+## What holds this file
+
+`crates/eve-community/tests/claim_loop.rs` reads this file and fails on:
+a target that does not name both contracts, a metric block that is not
+the recorded command byte for byte, an entry whose quoted words have left
+its anchor line, a checked entry naming a test that does not exist, or a
+queue that grew a document the loop was not pointed at.
+
+A convention in a document is a claim about a future turn that nothing
+checks. This one is checked.

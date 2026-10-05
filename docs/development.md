@@ -135,6 +135,18 @@ record lives here rather than being restated per design doc.
   fixtures. Domain fake models, clocks, and storage fault seams belong to EVE-05;
   this goal defines conventions and gate fixtures, not those runtime implementations.
 
+## The claim loop
+
+`docs/design/tui-claim-loop.md` is the specification the improvement
+loop runs from: its target is the TUI contract claims in
+`docs/design/tui-chat-v0.md` and `docs/design/tui-read-v0.md`, one claim
+per turn, with the metric it has always run unchanged. The open claims
+are a queue in that file; `bash scripts/tui-claim-queue.sh` prints the
+next one, and `crates/eve-community/tests/claim_loop.rs` fails when the
+spec stops naming both contracts, when the metric block drifts from the
+recorded command, when an entry no longer points at the words it is
+about, or when an entry is closed with a test that does not exist.
+
 ## CI and platform coverage
 
 `.github/workflows/quality.yml` is a GitHub Actions **definition only**. It offers

@@ -92,6 +92,15 @@ routes every keystroke through one
 > CLI/web projection tests in `crates/eve-web` and `crates/eve-frontend`
 > remain shipped coverage.
 
+## How these claims get asserted
+
+The improvement loop walks this file and `tui-read-v0.md` **one claim per
+turn**: it verifies the claim against the code, writes a test that bites
+or corrects the claim to match the code, and cites that test next to the
+claim. Its target, its metric and the queue of claims still open are in
+`docs/design/tui-claim-loop.md`, which is held by a gate rather than a
+convention.
+
 ## Role
 
 `eve-tui` is a thin crate over the EVE-20 host contract
