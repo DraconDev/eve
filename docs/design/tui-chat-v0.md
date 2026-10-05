@@ -268,7 +268,10 @@ clean exit, early error return, and unwind. The real setup enables
 raw mode and enters the alternate screen; the real teardown leaves
 the alternate screen and disables raw mode, idempotently. A failed
 setup returns the error with no half-state (no guard, no teardown).
-Init/restore are the only crossterm calls outside event polling.
+Init/restore are the only crossterm calls outside event polling, held by
+`only_term_rs_and_event_polling_touch_crossterm` in
+`crates/eve-tui/tests/crossterm_boundary.rs`: it walks `eve-tui/src`
+and the driver, and fails on any other crossterm path.
 
 ## Compatibility
 

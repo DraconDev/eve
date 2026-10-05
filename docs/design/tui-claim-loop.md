@@ -172,12 +172,13 @@ fragment is no longer within a few lines of its anchor.
   hand. Nothing in the tree ran it, so the claim was a memory. The check
   now runs in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
   tmux harness, closed by `the_surface_takes_and_releases_mouse_reporting`
-- [ ] `docs/design/tui-chat-v0.md:271` — "Init/restore are the only
+- [x] `docs/design/tui-chat-v0.md:271` — "Init/restore are the only
   crossterm calls outside event polling" — true today (`eve-tui` reaches
   crossterm only through `term.rs`), and held by nothing: the next
   feature that wants a call adds one. A fixture that walks the sources
   and names the two modules is the same move as
-  `crates/eve-web/tests/view_home.rs`.
+  `crates/eve-web/tests/view_home.rs`, closed by
+  `only_term_rs_and_event_polling_touch_crossterm`
 - [ ] `docs/design/tui-chat-v0.md:185` — "exposes push-only mutation" —
   the state-transition section promises each mutator is O(chars) or
   O(1). The counters that exist measure a *frame*, not a mutation, so
