@@ -527,6 +527,12 @@ pub(crate) fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
 /// Both paths therefore go through one function. Two answers to "what
 /// text does this entry draw" is one too many.
 pub(crate) fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
+    // Test-only: the fixture measures whether a frame counts the whole
+    // session or only the lines it draws. Named here rather than in the
+    // renderer because this is the function that wraps, and both the
+    // cached fill and the uncached fallback route through it.
+    #[cfg(test)]
+    crate::test_counting::note_count();
     wrapped_rows_at(
         &entry_display_text(entry),
         entry_text_width(entry, width),
@@ -547,22 +553,92 @@ pub(crate) fn entry_display_text(entry: &ChatLine) -> String {
     }
 }
 
-/// Every row the transcript occupies at `width` columns.
-///
-/// Both the window and the view's scroll bounds come from this, so they
-/// cannot disagree about how long the history is: the renderer clamps
-/// what it draws to it, and the driver tells the view the same number so
-/// `Home` is a position rather than a request. Saturating at `u16::MAX`
-/// rows because that is the width of an offset — a transcript longer
-/// than a frame cannot scroll further in any case.
-pub fn transcript_rows(view: &SessionView, width: u16) -> u16 {
-    let width = usize::from(width);
+/// The rows each line occupies at `width`, counted now.
+fn count_every_line(view: &SessionView, width: usize) -> Vec<u16> {
     view.lines()
         .iter()
-        .try_fold(0u16, |total, entry| {
-            total.checked_add(entry_row_count(entry, width))
-        })
-        .unwrap_or(u16::MAX)
+        .map(|entry| entry_row_count(entry, width))
+        .collect()
+}
+
+/// Every row the transcript occupies at `width` columns, counted now.
+///
+/// This is the whole-transcript cost, and it is what the cache exists to
+/// avoid: every line is wrapped, and every assistant line is run through
+/// the markdown subset first. On a session of tens of thousands of lines
+/// that is the frame's dominant work, and it is repeated for a frame
+/// that draws the newest two dozen rows.
+pub fn count_transcript_rows(view: &SessionView, width: u16) -> u16 {
+    saturating_total(&count_every_line(view, usize::from(width)))
+}
+
+/// Rows summed without overflowing. A transcript longer than a frame
+/// cannot scroll further in any case, and an offset is a `u16`; `.max(1)`
+/// so an empty transcript is still one row rather than no rows at all.
+fn saturating_total(rows: &[u16]) -> u16 {
+    rows.iter()
+        .fold(0u16, |total, rows| total.saturating_add(*rows))
+        .max(1)
+}
+
+/// Every row the transcript occupies at `width`, counted once and then
+/// remembered until the transcript changes.
+///
+/// Width-keyed because the count is the only input, and remembered
+/// because the transcript changes on every streamed chunk while the
+/// terminal's width does not. The revision is part of the key: an answer
+/// still arriving grows its last line in place, so the line count
+/// standing still is not evidence that the count still holds.
+///
+/// Only the tail is re-counted. A stream of chunks appends to the last
+/// line, so `changed_from` names one line and the counts for everything
+/// before it survive — a cache that dropped to zero on each chunk would
+/// re-wrap the whole history once per chunk, which is the cost this
+/// exists to remove.
+pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
+    let revision = view.revision();
+    if let Some(total) = view.row_counts().total(width, revision) {
+        return total;
+    }
+    let changed_from = view.changed_from();
+    let lines = view.lines().len();
+    // The counts are moved out rather than read in place: the view
+    // cannot lend its counts and its transcript at the same time, and
+    // filling the tail needs both.
+    let mut rows =
+        view.row_counts_mut()
+            .take(width)
+            .map_or_else(Vec::new, |(_, mut rows, valid)| {
+                rows.truncate(valid.min(lines));
+                rows
+            });
+    if changed_from < rows.len() {
+        rows.truncate(changed_from);
+    }
+    let width = usize::from(width);
+    rows.reserve(lines.saturating_sub(rows.len()));
+    for index in rows.len()..lines {
+        rows.push(entry_row_count(&view.lines()[index], width));
+    }
+    let total = saturating_total(&rows);
+    view.clear_changed_from();
+    view.row_counts_mut()
+        .set(width as u16, revision, rows, lines);
+    total
+}
+
+/// The rows at `width`, from the cache when it is fresh and counted when
+/// it is not, without taking a mutable borrow.
+///
+/// The renderer reads the count to clamp a scroll offset, and a clamp
+/// that needs `&mut` would force every drawing frame to take one. A
+/// stale cache is counted on the spot instead of written back, so a frame
+/// that draws without fitting first — which is what the buffer fixtures
+/// do — is still correct, only not faster.
+pub(crate) fn transcript_rows_readonly(view: &SessionView, width: u16) -> u16 {
+    view.row_counts()
+        .total(width, view.revision())
+        .unwrap_or_else(|| count_transcript_rows(view, width))
 }
 
 /// The geometry of one frame, told to the view in the same call.
@@ -576,16 +652,17 @@ pub fn transcript_rows(view: &SessionView, width: u16) -> u16 {
 /// the other, and a caller never re-derives either by hand.
 ///
 /// Pure geometry: nothing is drawn and nothing is read. It costs one
-/// count of the transcript's rows, which the width-keyed wrap cache in
-/// `tui-read-v0.md` will make O(viewport); the renderer counts the same
-/// rows for its own clamp, and until the cache lands a frame pays for
-/// that twice.
+/// count of the transcript's rows the first time it is asked at a width,
+/// and a lookup after that; the renderer asks for the same number for
+/// its own clamp and reads the same cache, so a frame pays for the count
+/// once and a frame that does not change the transcript pays for
+/// nothing.
 pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     let regions = regions(area, view);
     view.set_viewport_height(regions.transcript.height);
-    view.set_max_scroll(
-        transcript_rows(view, regions.transcript.width).saturating_sub(regions.transcript.height),
-    );
+    let height = regions.transcript.height;
+    let max_scroll = transcript_rows(view, regions.transcript.width).saturating_sub(height);
+    view.set_max_scroll(max_scroll);
     regions
 }
 

@@ -8,8 +8,8 @@
 //! Contract: `docs/design/tui-chat-v0.md`.
 
 use crate::layout::{
-    display_width, entry_text_width, regions, tag_for, transcript_rows, wrap_row_text,
-    wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
+    display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
+    wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use eve_web::view::{ChatLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
@@ -154,9 +154,7 @@ pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect) {
 /// Only the newest lines are drawn — the region's height, not the
 /// transcript's length — so a long session costs the same per frame as
 /// a short one, unless the operator has scrolled: then the window moves
-/// up by the view's offset, bounded by the rows that exist. The
-/// windowed wrap cache is separate work (`tui-read-v0.md`); the
-/// pinned-to-bottom behaviour the contract requires is here.
+/// up by the view's offset, bounded by the rows that exist.
 fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -187,15 +185,36 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     // bound that was stale when it was set — a narrower window, a cleared
     // session — must not blank the window, so the offset is measured
     // against the rows that are there now. Counting them is
-    // `wrapped_rows`, which never materialises a row; the wrap cache that
-    // will make this O(viewport) instead of O(transcript) is
-    // `tui-read-v0.md`'s separate item.
-    let history = usize::from(transcript_rows(view, area.width));
+    // `transcript_rows_readonly`, which reads the width-keyed cache
+    // `fit_scroll` filled and counts on the spot only when that cache is
+    // stale.
+    let history = usize::from(transcript_rows_readonly(view, area.width));
     let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
     let mut skipped = view.scroll_offset().min(reachable);
-    for entry in lines.iter().rev() {
+    // The per-line counts, when the cache is fresh. Walking the session
+    // to find the window is arithmetic against these; without them it
+    // would wrap — and clean a copy of — every line it passes, which is
+    // the whole cost this removes.
+    let counts = view
+        .row_counts()
+        .for_width(area.width)
+        .filter(|(at, _, _)| *at == view.revision())
+        .map(|(_, rows, _)| rows);
+    for (index, entry) in lines.iter().enumerate().rev() {
         if budget_left == 0 {
             break;
+        }
+        // An entry that ends above the window is skipped on its **count**,
+        // never on its rows. Scrolled into a long session that is almost
+        // every entry, and building styled rows for each of them — an
+        // owned `String` per wrapped row — is what made a frame cost the
+        // whole transcript rather than the window.
+        let counted = counts
+            .and_then(|rows| rows.get(index).copied())
+            .unwrap_or_else(|| entry_row_count(entry, usize::from(area.width)));
+        if counted <= skipped {
+            skipped -= counted;
+            continue;
         }
         let rows = entry_rows(entry, area.width);
         let dropped = skipped.min(u16::try_from(rows.len()).unwrap_or(u16::MAX));
@@ -213,6 +232,8 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
 /// One transcript line as rendered rows: the first row carries the role
 /// tag, continuation rows are bare text at column 0.
 fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    crate::test_counting::note_count();
     let style = style_for(entry.role);
     let width = usize::from(width);
     let tag = tag_for(entry.role);
@@ -246,6 +267,8 @@ fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
             *first = spans;
         }
     }
+    #[cfg(test)]
+    crate::test_counting::note_rows(rows.len());
     rows.into_iter()
         .map(|spans| Line::from(spans).style(style))
         .collect()
@@ -2565,7 +2588,13 @@ mod tests {
                 view.push_user("the question");
                 view.begin_assistant();
                 view.append_chunk(&answer(paragraphs, usize::from(width)));
-                let counted = crate::layout::transcript_rows(&view, width);
+                let counted = crate::layout::transcript_rows(&mut view, width);
+                assert_eq!(
+                    counted,
+                    crate::layout::count_transcript_rows(&view, width),
+                    "{paragraphs} paragraphs at {width}: the cached count is the \
+                     count, not a number that drifted from it"
+                );
                 let drawn: usize = view
                     .lines()
                     .iter()
@@ -2647,5 +2676,238 @@ mod tests {
             !row_has(&buffer, 4, Modifier::BOLD),
             "and stops at the end of the run:\n{text}"
         );
+    }
+
+    /// A session of `lines` messages, each long enough to wrap, with
+    /// markdown on the assistant ones so the transcript carries the subset
+    /// as well as the wrapping.
+    fn long_session(lines: usize) -> SessionView {
+        let mut view = SessionView::new();
+        for index in 0..lines {
+            if index % 2 == 0 {
+                view.push_system(&format!(
+                    "system {index} says something long enough to wrap at the \
+                     window widths these fixtures use"
+                ));
+            } else {
+                view.begin_assistant();
+                view.append_chunk(&format!(
+                    "assistant {index} answers **in bold** with a `tick` and \
+                     enough ordinary words that the line wraps more than once"
+                ));
+            }
+        }
+        view
+    }
+
+    /// One frame's work over a session of `lines` messages: the styled
+    /// rows it built, and the lines it had to count.
+    ///
+    /// Measured after the count cache is warm, which is the steady state a
+    /// TUI spends essentially all of its time in.
+    fn frame_work(lines: usize, scroll: u16) -> (usize, usize) {
+        let (width, height) = (80u16, 24u16);
+        let mut view = long_session(lines);
+        fitted(&mut view, width, height);
+        view.scroll_up(scroll);
+        // One warm frame, then the measured one: the first pays for the
+        // counts and for whatever lazy state the terminal holds, and
+        // neither is what a per-frame bound is about.
+        drop(draw_view(&view, width, height));
+        crate::test_counting::arm();
+        drop(draw_view(&view, width, height));
+        crate::test_counting::taken()
+    }
+
+    /// Tens of thousands of lines render at a cost set by the window,
+    /// not by the transcript.
+    ///
+    /// A frame's work is `O(viewport)`, and the way to show a bound like
+    /// that is to change one variable and nothing else: the same frame,
+    /// the same window, the same scroll, against 100 messages and against
+    /// 20,000. A transcript-proportional cost is a factor of 200 here; a
+    /// viewport-proportional one is about one.
+    ///
+    /// Both at the bottom of the transcript and scrolled into it, because
+    /// they take different paths: at the bottom the walk stops as soon as
+    /// the window fills, and scrolled up it walks the whole session
+    /// skipping entries on their counts. A windowed transcript that only
+    /// passed the first would be no use to the person reading history.
+    #[test]
+    fn a_tens_of_thousands_of_lines_session_renders_at_the_cost_of_the_window() {
+        for (name, scroll) in [
+            ("stuck to the newest rows", 0u16),
+            ("in the history", 1_000),
+        ] {
+            let (small_rows, small_counts) = frame_work(100, scroll);
+            let (large_rows, large_counts) = frame_work(20_000, scroll);
+
+            assert!(
+                large_rows <= small_rows + 8,
+                "{name}: 20,000 messages built {large_rows} styled rows against \
+                 {small_rows} for 100. A frame must build the rows it draws and \
+                 no others, however long the session is"
+            );
+            assert_eq!(
+                large_counts, small_counts,
+                "{name}: 20,000 messages counted {large_counts} lines against \
+                 {small_counts} for 100. The counts are cached, so a frame that \
+                 draws the window must not re-wrap the lines above it"
+            );
+        }
+    }
+
+    /// The window is exact at every scroll position: the rows on screen
+    /// are the rows the transcript holds at that offset.
+    ///
+    /// "Exact" is taken from the whole transcript's rows rather than from
+    /// a second windowing of the same code — a window that is merely
+    /// self-consistent would pass a fixture that compared it with itself.
+    /// So the expectation is a flat list of every row of every entry, and
+    /// the frame is compared against the slice that offset names.
+    #[test]
+    fn the_window_is_exact_at_every_offset_of_a_long_session() {
+        let (width, height) = (80u16, 24u16);
+        let mut view = long_session(400);
+        fitted(&mut view, width, height);
+
+        let all_rows: Vec<String> = view
+            .lines()
+            .iter()
+            .flat_map(|line| entry_rows(line, width))
+            .map(|row| joined(&row.spans).trim_end().to_string())
+            .collect();
+        let transcript_height = usize::from(
+            crate::layout::regions(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                &view,
+            )
+            .transcript
+            .height,
+        );
+        let max_scroll = view.max_scroll();
+        assert!(
+            max_scroll > 200,
+            "this fixture needs a session taller than the window to scroll: \
+             max_scroll is {max_scroll}"
+        );
+
+        for offset in [
+            0u16,
+            1,
+            2,
+            7,
+            40,
+            max_scroll / 2,
+            max_scroll - 1,
+            max_scroll,
+        ] {
+            view.scroll_up(offset);
+            let drawn: Vec<String> = text_of(&draw_view(&view, width, height))
+                .lines()
+                .take(transcript_height)
+                .map(|row| row.trim_end().to_string())
+                .collect();
+
+            // The window is anchored to the newest row and reaches back
+            // `offset` rows from there, so its first row is this one.
+            let end = all_rows.len() - usize::from(offset);
+            let start = end.saturating_sub(transcript_height);
+            assert_eq!(
+                drawn,
+                all_rows[start..end],
+                "offset {offset}: the rows on screen are rows {start}..{end} of \
+                 the transcript's {} rows",
+                all_rows.len()
+            );
+            view.scroll_down(offset);
+        }
+    }
+
+    /// The counts survive what actually changes a transcript: a streamed
+    /// answer, a resized window, and a cleared session.
+    ///
+    /// A cache keyed on anything weaker than the text would pass every
+    /// fixture above and then show a scroll bound computed from counts
+    /// that no longer describe the session. Each of these mutates the
+    /// transcript in a way that changes its rows — a line that was one row
+    /// long is now three — so a stale count is a wrong `max_scroll`, and
+    /// the window is wrong with it.
+    #[test]
+    fn the_counts_follow_a_stream_a_resize_and_a_clear() {
+        let (width, height) = (80u16, 24u16);
+        let mut view = long_session(40);
+        fitted(&mut view, width, height);
+        let before = view.max_scroll();
+
+        // A streamed chunk grows the last line in place, so the line count
+        // does not move while the row count must.
+        view.append_chunk(
+            " and then a great deal more arrives, long enough that this \
+             single assistant line is now several rows tall rather than one",
+        );
+        fitted(&mut view, width, height);
+        assert!(
+            view.max_scroll() > before,
+            "a streamed chunk that adds rows must move the bound: {before} -> {}",
+            view.max_scroll()
+        );
+        assert_eq!(
+            view.max_scroll().saturating_add(transcript_height(&view)),
+            crate::layout::transcript_rows(&mut view, width),
+            "the view's bound and the cached count agree after streaming: the \
+             bound is the count less the window"
+        );
+
+        // A different width is a different count, and coming back to the
+        // first width must be the first width's answer.
+        let at_eighty = view.max_scroll();
+        fitted(&mut view, 61, height);
+        let at_sixty_one = view.max_scroll();
+        assert_ne!(
+            at_eighty, at_sixty_one,
+            "a narrower window wraps more rows and reaches further back"
+        );
+        fitted(&mut view, width, height);
+        assert_eq!(
+            view.max_scroll(),
+            at_eighty,
+            "the first width is remembered"
+        );
+
+        // A cleared session has no rows to scroll back into.
+        view.clear_transcript();
+        fitted(&mut view, width, height);
+        assert_eq!(
+            view.max_scroll(),
+            0,
+            "a cleared session has no history to scroll"
+        );
+        let text = text_of(&draw_view(&view, width, height));
+        assert!(
+            !text.contains("system 0"),
+            "and nothing of it is left on screen:\n{text}"
+        );
+    }
+
+    /// The height of the transcript region, read the way a frame reads
+    /// it, so the fixtures above do not re-derive the geometry by hand.
+    fn transcript_height(view: &SessionView) -> u16 {
+        crate::layout::regions(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 24,
+            },
+            view,
+        )
+        .transcript
+        .height
     }
 }

@@ -310,7 +310,7 @@ impl PermissionPrompt {
 }
 
 /// The daemon-owned, presentation-neutral view state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SessionView {
     lines: Vec<ChatLine>,
     tools: Vec<ToolRow>,
@@ -338,6 +338,143 @@ pub struct SessionView {
     max_scroll: u16,
     /// A navigation letter waiting to find out whether it is repeated.
     pending: Option<char>,
+    /// Bumped whenever a transcript line's text changes, in place or by
+    /// append, along with the lowest line index that changed.
+    ///
+    /// The wrap-count cache is keyed on this, and it cannot be keyed on
+    /// the number of lines: a streamed answer grows the *last* assistant
+    /// line in place, so a session can change what its rows wrap to while
+    /// its line count stands still. `changed_from` is what lets a stream
+    /// of chunks re-count one line rather than the whole session.
+    revision: u64,
+    changed_from: usize,
+    /// How many rows each transcript line occupies, per width.
+    row_counts: RowCounts,
+}
+
+/// How many rows the transcript's lines occupy, per width.
+///
+/// The renderer wraps text, so it is the only place that can answer this;
+/// the view holds the numbers it is told, exactly as it already holds
+/// `viewport` and `max_scroll`. A width is the key because that is the
+/// one input the count depends on, and holding it per width means a
+/// resize back to a previous width is a lookup rather than a re-wrap of
+/// the whole session.
+///
+/// The counts are **per line**, not one total, and that is the whole
+/// point. Drawing a window near the top of a long session has to find
+/// which lines fall inside it, and doing that by counting each line as
+/// it walks past would wrap — and allocate a cleaned copy of — every line
+/// in the session, on every frame. With the counts here, the walk is
+/// arithmetic and the only lines whose text is touched are the ones the
+/// window actually shows.
+#[derive(Debug, Default)]
+pub struct RowCounts {
+    /// One entry per width seen. A terminal has one width and a
+    /// drag-resize produces a bounded handful of others.
+    entries: Vec<RowCount>,
+}
+
+/// The rows of one width.
+#[derive(Debug)]
+struct RowCount {
+    width: u16,
+    /// The view revision these counts were taken at.
+    revision: u64,
+    /// Rows per line, indexed as the transcript's lines are. `rows[i]` is
+    /// meaningful only for `i < valid`.
+    rows: Vec<u16>,
+    /// How many leading lines are known good. A streamed answer changes
+    /// only its last line, so this tracks the counts as the answer grows
+    /// instead of dropping to zero on every chunk.
+    valid: usize,
+}
+
+impl RowCounts {
+    /// The counts for `width`, if any were taken.
+    pub fn for_width(&self, width: u16) -> Option<(u64, &[u16], usize)> {
+        self.entries
+            .iter()
+            .find(|entry| entry.width == width)
+            .map(|entry| (entry.revision, entry.rows.as_slice(), entry.valid))
+    }
+
+    /// The total rows for `width`, but only if they were counted at
+    /// `revision`.
+    ///
+    /// The revision is checked on read rather than cleared on write
+    /// because a streamed answer changes the transcript without the
+    /// renderer being asked to count anything.
+    pub fn total(&self, width: u16, revision: u64) -> Option<u16> {
+        let entry = self.entries.iter().find(|entry| entry.width == width)?;
+        (entry.revision == revision).then(|| saturating_sum(&entry.rows))
+    }
+
+    /// Moves the counts for `width` out, for a caller that has to hold
+    /// them while it also reads the transcript.
+    ///
+    /// The view cannot lend out its counts and its lines at once, and a
+    /// caller that re-counts needs both.
+    pub fn take(&mut self, width: u16) -> Option<(u64, Vec<u16>, usize)> {
+        let index = self.entries.iter().position(|entry| entry.width == width)?;
+        let entry = self.entries.remove(index);
+        Some((entry.revision, entry.rows, entry.valid))
+    }
+
+    /// Records counts for `width`, replacing any it held.
+    pub fn set(&mut self, width: u16, revision: u64, rows: Vec<u16>, valid: usize) {
+        self.entries.retain(|entry| entry.width != width);
+        self.entries.push(RowCount {
+            width,
+            revision,
+            rows,
+            valid,
+        });
+    }
+
+    /// How many widths are held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Rows summed without overflowing: a transcript longer than a frame
+/// cannot scroll further in any case, and an offset is a `u16`.
+fn saturating_sum(rows: &[u16]) -> u16 {
+    rows.iter()
+        .fold(0u16, |total, rows| total.saturating_add(*rows))
+        .max(1)
+}
+
+/// A fresh view: no transcript, no history, and no row counts.
+impl Default for SessionView {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            tools: Vec::new(),
+            banner: None,
+            permission: None,
+            status: None,
+            input: String::new(),
+            cursor: 0,
+            palette: CommandPalette::default(),
+            scroll: 0,
+            viewport: 0,
+            max_scroll: 0,
+            pending: None,
+            revision: 0,
+            // Nothing has changed yet, so there is no line whose count
+            // needs re-taking. `0` would mean "every line is stale" and
+            // would make an empty view re-count on its first frame for no
+            // reason.
+            changed_from: usize::MAX,
+            row_counts: RowCounts::default(),
+        }
+    }
 }
 
 impl SessionView {
@@ -648,6 +785,33 @@ impl SessionView {
         &self.lines
     }
 
+    /// The transcript's revision: bumped by anything that changes what
+    /// its lines wrap to.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The lowest line index whose text changed since the counts were
+    /// last taken. Counts below it are still good.
+    pub fn changed_from(&self) -> usize {
+        self.changed_from
+    }
+
+    /// Records that the row counts now cover the whole transcript, so the
+    /// renderer does not have to assume it.
+    pub fn clear_changed_from(&mut self) {
+        self.changed_from = usize::MAX;
+    }
+
+    /// The renderer's width-keyed row counts, for reading and writing.
+    pub fn row_counts(&self) -> &RowCounts {
+        &self.row_counts
+    }
+
+    pub fn row_counts_mut(&mut self) -> &mut RowCounts {
+        &mut self.row_counts
+    }
+
     pub fn tools(&self) -> &[ToolRow] {
         &self.tools
     }
@@ -666,6 +830,7 @@ impl SessionView {
 
     pub fn push_system(&mut self, text: &str) {
         self.re_stick();
+        self.bump_revision(self.lines.len());
         self.lines.push(ChatLine {
             role: Role::System,
             text: text.to_string(),
@@ -674,6 +839,7 @@ impl SessionView {
 
     pub fn push_user(&mut self, text: &str) {
         self.re_stick();
+        self.bump_revision(self.lines.len());
         self.lines.push(ChatLine {
             role: Role::User,
             text: text.to_string(),
@@ -682,6 +848,7 @@ impl SessionView {
 
     pub fn begin_assistant(&mut self) {
         self.re_stick();
+        self.bump_revision(self.lines.len());
         self.lines.push(ChatLine {
             role: Role::Assistant,
             text: String::new(),
@@ -697,6 +864,7 @@ impl SessionView {
             if let Some(line) = self.lines.last_mut() {
                 line.text.clear();
             }
+            self.bump_revision(self.lines.len().saturating_sub(1));
         }
     }
 
@@ -711,6 +879,10 @@ impl SessionView {
         }
         if let Some(line) = self.lines.last_mut() {
             line.text.push_str(chunk);
+            // The row count is keyed on the revision, and a streamed
+            // answer changes what its rows wrap to without changing how
+            // many lines there are.
+            self.bump_revision(self.lines.len().saturating_sub(1));
         }
     }
 
@@ -757,6 +929,7 @@ impl SessionView {
         self.lines.clear();
         self.tools.clear();
         self.banner = None;
+        self.bump_revision(0);
     }
 
     pub fn undo_last_exchange(&mut self) -> bool {
@@ -764,7 +937,25 @@ impl SessionView {
             return false;
         };
         self.lines.truncate(index);
+        self.bump_revision(index);
         true
+    }
+
+    /// Marks the transcript as changed from `line` onwards, so a cached
+    /// row count taken before this point is known to be stale.
+    ///
+    /// The line index is kept rather than only the counter so that a
+    /// stream of chunks re-counts one line instead of the session: every
+    /// chunk appends to the last assistant line, and a cache that had to
+    /// drop to zero on each of them would re-wrap the whole history once
+    /// per chunk, which is the cost this cache exists to remove.
+    ///
+    /// Saturating rather than wrapping: a u64 of streamed chunks is not
+    /// reachable, and a wrapped counter would silently re-validate a
+    /// stale count as if it were fresh.
+    fn bump_revision(&mut self, line: usize) {
+        self.revision = self.revision.saturating_add(1);
+        self.changed_from = self.changed_from.min(line);
     }
 
     pub fn copy_text(&self) -> String {

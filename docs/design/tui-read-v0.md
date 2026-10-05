@@ -268,8 +268,52 @@ asserted per column rather than per row, because the three inline runs share a
 row and a row-level question would pass for a style that had spread across the
 whole line.
 
-**Not yet gated, so not claimed:** the
-windowed transcript and its wrap-count cache, `copy_text` export, mouse capture
+**Shipped:** the windowed transcript. A frame's work is set by the window, not
+by the length of the session, and two things make that true rather than
+merely intended.
+
+The **counts are per line and width-keyed**, not one total. Drawing a window
+near the top of a long session has to find which lines fall inside it, and
+counting each line as the walk passes it would wrap — and clean a copy of —
+every line in the session, on every frame. `view::RowCounts` holds
+`rows: Vec<u16>` indexed as the transcript's lines are, so the walk is
+arithmetic and only the lines the window actually shows are touched.
+
+The cache is keyed on a **revision, not a line count**. A streamed answer grows
+its last assistant line in place, so the line count standing still is not
+evidence that the count still holds. The view bumps a revision and records the
+lowest line index that changed, so a chunk re-counts one line rather than the
+session — a cache that dropped to zero on each chunk would re-wrap the whole
+history once per chunk, which is the cost the cache exists to remove.
+
+An entry that ends above the window is skipped on its **count**, never on its
+rows. Building styled rows for each of them — an owned `String` per wrapped row
+— is what made a scrolled frame cost the whole transcript.
+
+Measured, not asserted: at 80x24 both stuck to the newest rows and scrolled into
+the history, 100 messages and 20,000 messages each build 22 styled rows and
+count 11 lines. Without the per-line skip the 20,000 case builds 1,022 rows
+against 200; without the cache it counts 20,022 lines against 122. Both
+failures are in `a_tens_of_thousands_of_lines_session_renders_at_the_cost_of_the_window`,
+which reads counters rather than a wall clock, so it cannot be flaky.
+
+The count is read from the cache by the drawing clamp through a `&SessionView`,
+because a clamp needing `&mut` would force every drawing frame to take one; a
+stale cache is counted on the spot instead, which is what the buffer fixtures
+exercise.
+
+Exactness is pinned against the whole transcript rather than a second windowing
+of the same code — a window that is merely self-consistent would pass a fixture
+comparing it with itself
+(`the_window_is_exact_at_every_offset_of_a_long_session`, over eight offsets
+including both ends), and cache invalidation is pinned for the three things
+that actually change a transcript (`the_counts_follow_a_stream_a_resize_and_a_clear`).
+
+A counting global allocator would be the direct instrument here and this crate
+cannot have one: the workspace forbids `unsafe`. The counters sit on the two
+operations the contract names instead.
+
+**Not yet gated, so not claimed:** `copy_text` export, mouse capture
 and wheel mapping, and golden snapshots. `copy_text`
 and `CommandPalette` already exist in the shared view model; what is
 missing is the TUI-side assertion that the pixels agree with them.

@@ -42,9 +42,13 @@
 > never swallowing the line, and user/system lines never interpreted.
 > Details and fixtures live in `tui-read-v0.md`.
 >
+> **Shipped:** the windowed transcript — a frame's work is set by the
+> window, not by the session's length, through a width-keyed per-line
+> row-count cache keyed on a revision so a streamed chunk re-counts one
+> line and not the history. Details and fixtures live in `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> the windowed transcript and its
-> wrap-count cache, copy-friendly export, the diff and help overlays,
+> copy-friendly export, the diff and help overlays,
 > golden snapshots, and mouse capture and wheel scrolling. The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is
