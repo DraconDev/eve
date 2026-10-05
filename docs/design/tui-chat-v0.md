@@ -197,6 +197,10 @@ the same wrap the renderer draws with
   the history reached back in the last frame, which the driver measures
   with the renderer's wrap engine; any
   `push_*`/`append_chunk` re-sticks (new output wins over scrollback).
+  A chunk re-counts the one line it changed, not the session — 50
+  chunks over 2,000 lines re-count 50 lines, held by
+  `a_streamed_chunk_recounts_only_the_line_it_changed` with the frame
+  counters.
 
 ## Rendering
 
