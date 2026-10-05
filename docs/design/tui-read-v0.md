@@ -113,10 +113,11 @@ Two surfaces own the keyboard before the table above applies: a pending
 tool approval swallows every key but its own answers (`y`/`n`/`Esc`),
 and an open command palette swallows them as palette input, `PageUp`
 and `PageDown` among them
-(`an_unmapped_key_changes_nothing_and_says_so`). The palette is not
-drawn by this surface yet — `tui-chat-v0.md` lists it as not claimed —
-so opening it with `/` today hides the keyboard with nothing on screen
-to show why.
+(`an_unmapped_key_changes_nothing_and_says_so`). The palette is drawn
+here: `/` opens it as a modal overlay centred on the transcript, filters
+and selects like the browser's
+(`the_palette_opens_filters_selects_and_closes_like_the_web_one`). What
+`tui-chat-v0.md` lists as not claimed is clicking a palette row, not it.
 
 An offset past the top is the top, because the view clamps to the rows
 above the window rather than counting toward a number nothing will

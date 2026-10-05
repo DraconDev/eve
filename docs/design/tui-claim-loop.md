@@ -130,31 +130,35 @@ fragment is no longer within a few lines of its anchor.
   cited the fixture by the row so the claim has an assertion behind it
   rather than the trade-off argument that is argued under **Shipped**,
   corrected: "wheel row is in the table because capture is on"
-- [ ] `docs/design/tui-read-v0.md:117` — "drawn by this surface yet" —
-  the same section says the palette is not drawn and that `tui-chat-v0.md`
-  lists it as not claimed. The palette shipped; what that file lists as
-  not claimed is *clicking* a palette row, not the palette. Correct the
-  two sentences.
-- [ ] `docs/design/tui-read-v0.md:299` — "The live half is" — the doc
+- [x] `docs/design/tui-read-v0.md:117` — "drawn by this surface yet" —
+  the same section said the palette is not drawn and that `tui-chat-v0.md`
+  lists it as not claimed. The palette shipped: `/` opens it as a modal
+  overlay centred on the transcript, filters and selects like the browser's,
+  and `tui-chat-v0.md` marks it **Shipped** at line 26 with three fixtures
+  behind it. What that file lists as not claimed (its line 78) is *clicking*
+  a palette row, not the palette — the overlay is keys-only, which is also
+  what this file's own not-claimed list says. Corrected both sentences and
+  cited the fixture beside the claim, corrected: "palette is drawn"
+- [ ] `docs/design/tui-read-v0.md:300` — "The live half is" — the doc
   says `scripts/resize-matrix.sh` resizes through the named sizes. The
   script carries 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
   says in a comment that they are "kept in step with it by hand"; the
   four missing ones include every zero-width case the doc says the script
   survives. `tui-chat-v0.md:288` repeats the claim. Either derive the
   list from one source or add a fixture that fails when they drift.
-- [ ] `docs/design/tui-read-v0.md:371` — "cost 449 µs in total" — a
+- [ ] `docs/design/tui-read-v0.md:372` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   holds the number that matters: that a streamed chunk re-counts one
   line. Pin the rework per chunk with the counters, or drop the number
   and keep the structural claim.
-- [ ] `docs/design/tui-read-v0.md:527` — "argument from the code rather
+- [ ] `docs/design/tui-read-v0.md:528` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
   fields, and names that as an argument rather than a gate. Assert it:
   render the overlay's rows from `HelpView` and compare them with
   `CommandRegistry::help()` for the same registry.
-- [ ] `docs/design/tui-read-v0.md:616` — "Checked on a real terminal as
+- [ ] `docs/design/tui-read-v0.md:617` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the
   check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
@@ -205,8 +209,8 @@ closes the entry without touching the doc is a fiction the gate refuses.
 
 A claim the tree contradicts cannot be closed by writing a test for the
 sentence as it stands: that test would pin the falsehood, and the loop's
-own rule is to correct the claim rather than invent behaviour. One of
-the entries below is exactly that case.
+own rule is to correct the claim rather than invent behaviour. The entries
+closed in `corrected` form are the ones the tree contradicted.
 
 That convention is what lets the gate check the queue instead of trusting
 it:
