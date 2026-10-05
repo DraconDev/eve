@@ -32,10 +32,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     draw_input(frame, view, areas.input);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
-    // The diff view draws over the transcript like the palette does, and
-    // after it: two overlays at once is a driver decision, and when both
-    // are open the diff is the one that answers "what would change".
-    draw_diff(frame, view, areas.transcript);
+    //
     // The diff view draws over the transcript like the palette does, and
     // after it: two overlays at once is a driver decision, and when both
     // are open the diff is the one that answers "what would change".
@@ -43,26 +40,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     draw_palette(frame, view, areas.transcript);
 }
 
-/// The command palette: a modal overlay centred on the transcript.
-///
-/// Rendering only, and that is the whole point of the shape. Which
-/// commands match, which one is selected, what a key does — each of
-/// those belongs to `CommandPalette`, the state machine the browser
-/// surface drives through this same `SessionView`. This function reads
-/// `filtered()` and `selected_index()` and writes cells. A terminal copy
-/// of the matching rules would be a second implementation free to drift,
-/// which is the one thing the shared view model exists to prevent — so
-/// there is no filter here, no wrap-around, no `/`-to-dispatch rule.
-///
-/// It overlays the transcript rather than claiming a sixth region. While
-/// the palette is open every keystroke belongs to it, so the transcript
-/// behind it is not what anyone is reading; a region would move every
-/// row below it for a box that only exists when the transcript is not
-/// the thing on screen.
-///
-/// Short terminals clip the *list*, never the box: an operator gets a
-/// framed palette with fewer matches in it, not an unframed fragment.
-/// The diff view: every proposed edit, one row per diff line, coloured by
+/// The diff view: every applied edit, one row per diff line, coloured by
 /// kind.
 ///
 /// Colours come from [`eve_web::view::DiffLine`] rather than from the
@@ -72,9 +50,13 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
 /// removal and this one can disagree, and nothing notices until a frame is
 /// looked at.
 ///
-/// Every row is drawn. The view is the surface's answer to "what is about
-/// to change", and a diff that silently stops at the window's height is a
-/// diff that reads as a complete one.
+/// Overlays the transcript for the same reason the palette does — while it
+/// is open every key belongs to it — and fills the window, because a diff
+/// that silently stops at the window's height is a diff that reads as a
+/// complete one. It does not appear at all below [`MIN_DIFF_WIDTH`]: a
+/// one-column body is a column of characters, and a misleading fragment is
+/// worse than none. The view stays open, so a wider terminal brings it
+/// back.
 fn draw_diff(frame: &mut Frame, view: &SessionView, area: Rect) {
     if !view.diff_is_open() || area.height == 0 || area.width == 0 {
         return;
@@ -172,6 +154,25 @@ fn help_label(height: usize, total: usize) -> String {
     "up/down scrolls · esc closes".to_string()
 }
 
+/// The command palette: a modal overlay centred on the transcript.
+///
+/// Rendering only, and that is the whole point of the shape. Which
+/// commands match, which one is selected, what a key does — each of
+/// those belongs to `CommandPalette`, the state machine the browser
+/// surface drives through this same `SessionView`. This function reads
+/// `filtered()` and `selected_index()` and writes cells. A terminal copy
+/// of the matching rules would be a second implementation free to drift,
+/// which is the one thing the shared view model exists to prevent — so
+/// there is no filter here, no wrap-around, no `/`-to-dispatch rule.
+///
+/// It overlays the transcript rather than claiming a sixth region. While
+/// the palette is open every keystroke belongs to it, so the transcript
+/// behind it is not what anyone is reading; a region would move every
+/// row below it for a box that only exists when the transcript is not
+/// the thing on screen.
+///
+/// Short terminals clip the *list*, never the box: an operator gets a
+/// framed palette with fewer matches in it, not an unframed fragment.
 fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
     if !view.palette_is_open() || area.height == 0 || area.width == 0 {
         return;
