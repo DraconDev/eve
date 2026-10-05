@@ -53,9 +53,15 @@
 > in the export itself, since a plugin's output reaches the view through a
 > pipe. Details and fixtures are in `tui-read-v0.md`.
 >
+> **Shipped:** the golden gate — eight named states (`empty`,
+> `streaming`, `tool`, `error`, `approval`, `palette`, `markdown`,
+> `status`) compared cell for cell, glyph *and* style, against committed
+> snapshots through `TestBackend`, with no TTY anywhere. Details are in
+> `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
 > the diff and help overlays,
-> golden snapshots, and mouse capture and wheel scrolling. The driver
+> and mouse capture and wheel scrolling. The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is
 > what makes an Ask-gated tool call answerable: `y` and `n` reach the

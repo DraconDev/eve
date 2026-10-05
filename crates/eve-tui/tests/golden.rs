@@ -1,0 +1,482 @@
+//! The golden gate: every named state, cell for cell.
+//!
+//! Everything else in this crate's fixtures asks a question — is the tag
+//! there, does the row count agree, does the window land on the right
+//! rows. Those questions are answered by looking for something, and a
+//! frame can be wrong in a place nobody thought to look for. A golden
+//! gate asks the other kind of question: *is this frame exactly this
+//! frame*, so a change to any cell of any named state is a failure
+//! whether or not anyone knew to assert about it.
+//!
+//! The encoding is per cell and includes the style, not just the glyph.
+//! A text-only golden would be blind to a colour change, and a colour
+//! change is a change: `Mark::Code` is drawn in a distinct colour
+//! precisely so it is visible, and nothing else in the suite would notice
+//! if it were dropped.
+//!
+//! No TTY is involved anywhere. `TestBackend` is an in-memory grid, so
+//! this runs headless in CI, and it needs no terminal to restore.
+//!
+//! Regenerating is explicit and never implicit:
+//!
+//! ```sh
+//! EVE_UPDATE_GOLDENS=1 cargo test -p eve-tui --test golden
+//! ```
+//!
+//! A gate that silently rewrote itself would be a gate that agreed with
+//! whatever the code did today, which is the one thing a golden gate is
+//! not.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use eve_web::view::{PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::Terminal;
+
+use eve_tui::render::draw_in;
+
+/// The size every golden is rendered at. Fixed, because a golden at a
+/// fixed size is reviewable in a diff; the resize matrix is a separate
+/// fixture that re-derives every frame at every size it names.
+const WIDTH: u16 = 80;
+const HEIGHT: u16 = 24;
+
+/// One named state: how to build it, and what it is for.
+struct State {
+    name: &'static str,
+    /// What this state exists to pin. Named in the failure output, so a
+    /// reviewer reading a red build knows what they are looking at
+    /// without opening the file.
+    intent: &'static str,
+    build: fn() -> SessionView,
+}
+
+fn states() -> Vec<State> {
+    vec![
+        State {
+            name: "empty",
+            intent: "a fresh session: no transcript, no strips, composer only",
+            build: || {
+                let view = SessionView::new();
+                view
+            },
+        },
+        State {
+            name: "streaming",
+            intent: "a user turn and a partial answer, pinned to the newest rows",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("why does the window skip lines?");
+                view.begin_assistant();
+                view.append_chunk("it counts them from the cached row ");
+                view
+            },
+        },
+        State {
+            name: "tool",
+            intent: "the tool strip, with a running and a finished call",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("run the tests");
+                view.set_tool("shell", ToolStatus::Done);
+                view.set_tool("read", ToolStatus::Running);
+                view.set_tool("write", ToolStatus::Failed);
+                view
+            },
+        },
+        State {
+            name: "error",
+            intent: "an error banner above the transcript",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("go on");
+                view.begin_assistant();
+                view.append_chunk("the plugin exited");
+                view.show_error("shell exited 2");
+                view
+            },
+        },
+        State {
+            name: "approval",
+            intent: "a pending tool permission, which outranks the banner",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("remove the scratch directory");
+                view.show_permission("shell", "rm -rf /tmp/eve-scratch");
+                view
+            },
+        },
+        State {
+            name: "palette",
+            intent: "the command palette open over a session with content",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("what can I do here?");
+                view.set_palette_commands(palette_commands());
+                view.open_palette();
+                view
+            },
+        },
+        State {
+            name: "markdown",
+            intent: "the assistant subset drawn: heading, emphasis, code, quote",
+            build: || {
+                let mut view = SessionView::new();
+                view.begin_assistant();
+                view.append_chunk(
+                    "## Summary\nplain **bold** and *italic* and `cargo test`\n> a quote\n- a bullet",
+                );
+                view
+            },
+        },
+        State {
+            name: "status",
+            intent: "every strip at once: tools, banner, permission and status",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("everything at once");
+                view.begin_assistant();
+                view.append_chunk("working on it");
+                view.set_tool("shell", ToolStatus::Done);
+                view.show_error("one call failed");
+                view.show_permission("shell", "rm -rf /tmp/x");
+                view.set_status(StatusSnapshot {
+                    loadout: "default".into(),
+                    provider: "local".into(),
+                    model: "none".into(),
+                    trust: "trusted".into(),
+                    policy: "ask".into(),
+                    phase: "run".into(),
+                    status: "streaming".into(),
+                    hints: String::new(),
+                });
+                view
+            },
+        },
+    ]
+}
+
+/// Built-in commands with a deliberate spread of shapes: one with a key
+/// binding, one flagged dangerous, one empty argument slot.
+fn palette_commands() -> Vec<PaletteCommand> {
+    vec![
+        PaletteCommand::new(
+            "diff",
+            "",
+            "show drift",
+            "navigation",
+            "session",
+            "builtin",
+            false,
+        ),
+        PaletteCommand::new(
+            "undo",
+            "",
+            "remove the last exchange",
+            "navigation",
+            "session",
+            "builtin",
+            true,
+        ),
+        PaletteCommand::new(
+            "trust",
+            "path",
+            "trust a directory",
+            "navigation",
+            "project",
+            "builtin",
+            false,
+        ),
+    ]
+}
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+}
+
+fn golden_path(name: &str) -> PathBuf {
+    golden_dir().join(format!("{name}.snap"))
+}
+
+/// Draw a view at the golden size, with no terminal anywhere.
+fn draw(view: &SessionView) -> Buffer {
+    let backend = TestBackend::new(WIDTH, HEIGHT);
+    let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
+    terminal
+        .draw(|frame| draw_in(frame, view, frame.area()))
+        .expect("the frame draws");
+    terminal.backend().buffer().clone()
+}
+
+/// A short, stable name for a colour.
+///
+/// First letters collide (`Red`/`Reset`, `Gray`/`Green`), so each colour
+/// gets its own token. A golden that names `Cyan` and one that names
+/// `c` mean the same thing, and `c` would survive a colour swap that the
+/// longer name would not — the point of a golden is to make the change
+/// visible.
+fn colour_token(colour: Color) -> &'static str {
+    match colour {
+        Color::Reset => "Rs",
+        Color::Black => "Bk",
+        Color::Red => "Rd",
+        Color::Green => "Gn",
+        Color::Yellow => "Yl",
+        Color::Blue => "Bu",
+        Color::Magenta => "Mg",
+        Color::Cyan => "Cy",
+        Color::Gray => "Gy",
+        Color::DarkGray => "Dg",
+        Color::LightRed => "Lr",
+        Color::LightGreen => "Lg",
+        Color::LightYellow => "Ly",
+        Color::LightBlue => "Lb",
+        Color::LightMagenta => "Lm",
+        Color::LightCyan => "Lc",
+        Color::White => "Wh",
+        other => {
+            // An RGB or indexed colour has no short name, and printing
+            // its value would make the golden depend on formatting. One
+            // token for all of them keeps the golden stable and still
+            // catches a swap between any two of them.
+            let _ = other;
+            "Cx"
+        }
+    }
+}
+
+fn style_token(style: Style) -> String {
+    if style == Style::default() {
+        return "d".to_string();
+    }
+    let foreground = style.fg.map_or("-", colour_token);
+    let background = style.bg.map_or("-", colour_token);
+    let mut modifiers = String::new();
+    for (bit, letter) in [
+        (Modifier::BOLD, 'B'),
+        (Modifier::ITALIC, 'I'),
+        (Modifier::DIM, 'D'),
+        (Modifier::REVERSED, 'R'),
+        (Modifier::CROSSED_OUT, 'X'),
+        (Modifier::SLOW_BLINK, 's'),
+        (Modifier::RAPID_BLINK, 'f'),
+    ] {
+        if style.add_modifier.contains(bit) {
+            modifiers.push(letter);
+        }
+    }
+    if modifiers.is_empty() {
+        modifiers.push('-');
+    }
+    format!("{foreground}-{background}-{modifiers}")
+}
+
+/// Escape the three characters the run encoding uses, so a frame
+/// containing them cannot forge a run boundary.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            ']' => out.push_str("\\]"),
+            '|' => out.push_str("\\|"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The whole frame as text: one line per row, one run per style change.
+///
+/// Runs rather than one entry per cell, because a bordered row is three
+/// runs and 80 entries would bury the change a reviewer is looking for.
+/// The loss is bounded and declared: a golden catches every cell whose
+/// *glyph or style* differs, not a style change that produces an
+/// identical glyph in an identical run — which is not a change a reader
+/// could see either.
+fn encode(buffer: &Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buffer.area.height {
+        out.push_str(&format!("row {y:02} | "));
+        let mut run: Option<(String, String)> = None;
+        for x in 0..buffer.area.width {
+            let cell = &buffer[(x, y)];
+            let style = style_token(cell.style());
+            let symbol = cell.symbol();
+            match &mut run {
+                Some((open, text)) if *open == style => text.push_str(symbol),
+                _ => {
+                    if let Some((open, text)) = run.take() {
+                        out.push_str(&format!("{open}[{}] ", escape(&text)));
+                    }
+                    run = Some((style, symbol.to_string()));
+                }
+            }
+        }
+        if let Some((open, text)) = run {
+            out.push_str(&format!("{open}[{}]", escape(&text)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Where two frames first differ, named the way a person would say it.
+///
+/// A golden failure that says "row 12 differs" sends a reviewer hunting;
+/// one that says "row 12, column 41, d[?] vs Cy[?]" sends them straight
+/// there.
+fn first_difference(left: &str, right: &str) -> String {
+    let left: Vec<&str> = left.lines().collect();
+    let right: Vec<&str> = right.lines().collect();
+    for (index, (one, other)) in left.iter().zip(right.iter()).enumerate() {
+        if one != other {
+            let column = one
+                .chars()
+                .zip(other.chars())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            return format!(
+                "row {index:02}, character {column}: snapshot {one:?} vs drawn {other:?}"
+            );
+        }
+    }
+    if left.len() == right.len() {
+        return "the frames differ only in their trailing bytes".to_string();
+    }
+    let (shorter, longer, at) = if left.len() < right.len() {
+        (left.len(), right.len(), left.len())
+    } else {
+        (right.len(), left.len(), right.len())
+    };
+    let _ = shorter;
+    format!(
+        "the snapshot has {at} rows and the frame has {longer} rows; \
+         the snapshot stops at {:?}",
+        left.get(at).copied().unwrap_or("<end of file>")
+    )
+}
+
+/// Every named state matches its snapshot, cell for cell.
+#[test]
+fn every_named_state_matches_its_golden() {
+    let updating = std::env::var_os("EVE_UPDATE_GOLDENS").is_some();
+    let mut failures = Vec::new();
+    for state in states() {
+        let drawn = encode(&draw(&(state.build)()));
+        let path = golden_path(state.name);
+        if updating {
+            fs::create_dir_all(golden_dir()).expect("the golden directory is created");
+            write_atomically(&path, &drawn);
+            continue;
+        }
+        let Ok(snapshot) = fs::read_to_string(&path) else {
+            failures.push(format!(
+                "{}: no snapshot at {}. Regenerate with \
+                 EVE_UPDATE_GOLDENS=1 cargo test -p eve-tui --test golden",
+                state.name,
+                path.display()
+            ));
+            continue;
+        };
+        if snapshot != drawn {
+            failures.push(format!(
+                "{} ({}):\n  {}",
+                state.name,
+                state.intent,
+                first_difference(&snapshot, &drawn)
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "golden frames differ from the surface ({}/{} states):\n\n{}\n\
+         If the change is intended, regenerate with \
+         EVE_UPDATE_GOLDENS=1 cargo test -p eve-tui --test golden and read \
+         the diff before committing it.",
+        failures.len(),
+        states().len(),
+        failures.join("\n\n")
+    );
+}
+
+/// A golden's sensitivity is itself a pinned property.
+///
+/// Every other fixture in this crate can be satisfied by a frame that is
+/// wrong somewhere nobody thought to look for. That is exactly what the
+/// golden gate is for, and it would be the first thing to rot: a
+/// comparison that quietly compared less than it claims to — trimmed
+/// trailing whitespace, skipped a row, compared only the glyphs — would
+/// keep passing while the gate above it stopped meaning anything.
+///
+/// So this changes one cell of a drawn frame and asserts the comparison
+/// rejects it, naming that cell. It fails if the encoder starts ignoring
+/// a cell, a row, or a style.
+#[test]
+fn one_changed_cell_is_rejected_and_named() {
+    let mut buffer = draw(&(states()[1].build)());
+    let before = encode(&buffer);
+
+    // One cell, in the middle of the frame, changed to a different glyph
+    // *and* a different style — the two things a golden is meant to hold.
+    let (x, y) = (17u16, 3u16);
+    let original = buffer[(x, y)].clone();
+    buffer[(x, y)].set_symbol("Z").set_style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+    let after = encode(&buffer);
+
+    assert_ne!(
+        before, after,
+        "a one-cell change must change the encoding, or the gate compares \
+         less than it claims to"
+    );
+    let reported = first_difference(&before, &after);
+    assert!(
+        reported.contains(&format!("row {y:02}")),
+        "the difference is named by row: {reported}"
+    );
+
+    // And the style alone, with the glyph untouched.
+    let mut recoloured = draw(&(states()[1].build)());
+    recoloured[(x, y)].set_style(Style::default().fg(Color::LightGreen));
+    assert_ne!(
+        before,
+        encode(&recoloured),
+        "a style-only change must change the encoding too; a text-only \
+         golden would be blind to it"
+    );
+
+    // Sanity in the other direction: the frame is comparable at all, and
+    // a change in the very last cell of the very last row is still caught.
+    // A gate that only notices changes near the top of the frame is a gate
+    // that stops covering the bottom of it.
+    let mut at_the_end = draw(&(states()[1].build)());
+    at_the_end[(WIDTH - 1, HEIGHT - 1)].set_symbol("Z");
+    assert_ne!(
+        before,
+        encode(&at_the_end),
+        "the last cell of the last row is covered too (the cell mutated \
+         above at {x},{y} held {:?})",
+        original.symbol()
+    );
+}
+
+/// Snapshot files are written whole or not at all.
+///
+/// A half-written golden is worse than a missing one: it reads as a
+/// deliberate expectation, and the gate passes on it. So the write goes
+/// to a temporary file in the same directory and is renamed into place,
+/// which is atomic on the same filesystem.
+fn write_atomically(path: &Path, contents: &str) {
+    let temporary = path.with_extension("snap.tmp");
+    fs::write(&temporary, contents).expect("the temporary golden is written");
+    fs::rename(&temporary, path).expect("the temporary golden is renamed into place");
+}

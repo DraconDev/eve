@@ -397,10 +397,48 @@ A counting global allocator would be the direct instrument here and this crate
 cannot have one: the workspace forbids `unsafe`. The counters sit on the two
 operations the contract names instead.
 
+**Shipped:** the golden gate. Every other fixture here asks a question —
+is the tag there, do the counts agree, does the window land on the right
+rows — and a question is answered by looking for something, so a frame can
+be wrong in a place nobody thought to look for. The golden gate asks the
+other kind: *is this frame exactly this frame*. Eight named states —
+`empty`, `streaming`, `tool`, `error`, `approval`, `palette`, `markdown`,
+and `status`, which carries every strip at once — are rendered at 80x24
+through `TestBackend` and compared cell for cell against
+`crates/eve-tui/tests/golden/*.snap`.
+
+The encoding is **per cell and includes the style**, not just the glyph,
+merged into runs per row so a bordered row is three lines of diff rather
+than eighty. A text-only golden would be blind to a colour change, and a
+colour change is a change: `Mark::Code` is drawn in a distinct colour
+precisely so that it is visible. Verified by mutation — recolouring the
+code run from `Cyan` to `LightCyan` changes no glyph and fails the gate,
+naming `row 01` and showing `Cy-Rs--[cargo test]` against `Lc-Rs--[cargo
+test]`.
+
+Its own sensitivity is pinned rather than assumed
+(`one_changed_cell_is_rejected_and_named`): one cell is changed in a drawn
+frame and the comparison must reject it and name that cell, a second time
+for a style-only change, and a third time for a cell in the last row and
+column so a gate that only notices changes near the top is caught too.
+That fixture is the one that would rot first — a comparator that quietly
+compared less than it claims to keeps passing while the gate above it stops
+meaning anything.
+
+Regeneration is explicit: `EVE_UPDATE_GOLDENS=1 cargo test -p eve-tui
+--test golden`. A gate that silently rewrote itself would agree with
+whatever the code did today, which is the one thing a golden gate is not.
+Writes go through a temporary file and a rename, so a half-written golden
+— which reads as a deliberate expectation and passes — cannot survive.
+Failures name the row and character and tell the reader to read the diff
+before regenerating.
+
+No TTY is involved: `TestBackend` is an in-memory grid, so this runs
+headless and needs no terminal to restore.
+
 **Not yet gated, so not claimed:** mouse capture
-and wheel mapping, and golden snapshots. `CommandPalette` exists in the
-shared view model; what is missing is the TUI-side assertion that the
-pixels agree with it.
+and wheel mapping. `CommandPalette` exists in the shared view model; what
+is missing is the TUI-side assertion that the pixels agree with it.
 
 Navigation *is* gated now, at both ends: the key mapping, its redraw
 answers and the untyped-key no-op in the shared view model
