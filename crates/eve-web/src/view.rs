@@ -342,6 +342,8 @@ pub struct SessionView {
     row_counts: RowCounts,
     /// The diff of the edits this session has proposed, if it is open.
     diff: DiffView,
+    /// The command reference, if it is open.
+    help: HelpView,
 }
 
 /// How many rows the transcript's lines occupy, per width.
@@ -632,6 +634,7 @@ impl Default for SessionView {
             pending: None,
             row_counts: RowCounts::default(),
             diff: DiffView::default(),
+            help: HelpView::default(),
         }
     }
 }
@@ -974,6 +977,33 @@ impl SessionView {
         &mut self.diff
     }
 
+    /// Opens the help overlay on `entries`, replacing whatever it held.
+    ///
+    /// The entries arrive already sorted and grouped, because the command
+    /// registry is what knows the categories and it is the only thing that
+    /// does. The view does not re-sort them: a second ordering here would
+    /// be a second answer to "what order are commands in", and the two
+    /// would disagree the moment a category was renamed.
+    pub fn show_help(&mut self, entries: Vec<HelpEntry>) {
+        self.help.show(entries);
+    }
+
+    pub fn close_help(&mut self) {
+        self.help.close();
+    }
+
+    pub fn help_is_open(&self) -> bool {
+        self.help.is_open()
+    }
+
+    pub fn help(&self) -> &HelpView {
+        &self.help
+    }
+
+    pub fn help_mut(&mut self) -> &mut HelpView {
+        &mut self.help
+    }
+
     pub fn tools(&self) -> &[ToolRow] {
         &self.tools
     }
@@ -1302,6 +1332,156 @@ impl DiffView {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+}
+
+/// One command, as the help overlay shows it.
+///
+/// Data, not text. The registry already knows the category, the surface,
+/// the trust marker and whether a command is destructive, and a renderer
+/// that had to recover any of that from a formatted line would be parsing
+/// a string to recover what was known already — the same trap
+/// [`DiffLine`] exists to close on the other side of this view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelpEntry {
+    /// The category heading this entry sits under, e.g. `Navigation`.
+    pub category: String,
+    /// The canonical command name, without its leading slash.
+    pub name: String,
+    /// The argument hint, or empty for a command that takes none.
+    pub argument: String,
+    /// One line saying what the command does.
+    pub summary: String,
+    /// Which surface resolves it: `session` or `argv`.
+    pub surface: String,
+    /// Its trust marker: `builtin`, `approval`, `project`, …
+    pub trust: String,
+    /// Whether execution may destroy user or journal state.
+    pub destructive: bool,
+}
+
+impl HelpEntry {
+    /// The discoverability markers, as one string.
+    ///
+    /// Shared by the overlay and the plain-text `/help` so the two cannot
+    /// describe the same command differently — which is exactly the drift
+    /// this type is here to prevent, and the one a reader would notice
+    /// only by comparing the two.
+    pub fn markers(&self) -> String {
+        format!(
+            "surface={}; trust={}{}",
+            self.surface,
+            self.trust,
+            if self.destructive {
+                "; destructive"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// The command reference, and where it is scrolled to.
+///
+/// Entries rather than rows, because the grouping is already decided: the
+/// registry hands them over sorted by category and then by name, and a
+/// renderer that re-grouped them would be the second ordering. The panel
+/// draws a heading whenever the category changes, which is what the sorted
+/// order is for.
+#[derive(Debug, Default)]
+pub struct HelpView {
+    entries: Vec<HelpEntry>,
+    open: bool,
+    scroll: u16,
+}
+
+impl HelpView {
+    /// Replaces the entries and opens the view.
+    pub fn show(&mut self, entries: Vec<HelpEntry>) {
+        self.entries = entries;
+        self.open = true;
+        self.scroll = 0;
+    }
+
+    /// Opens the view on what it already holds, as `/diff` does for the
+    /// edits already recorded.
+    pub fn open(&mut self) {
+        self.open = true;
+        self.scroll = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.scroll = 0;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn entries(&self) -> &[HelpEntry] {
+        &self.entries
+    }
+
+    pub fn scroll(&self) -> u16 {
+        self.scroll
+    }
+
+    /// How many rows the overlay will draw.
+    ///
+    /// Must count **exactly** what the panel draws: one row per command,
+    /// one per category heading, and the blank separator the panel puts
+    /// before every heading after the first. Counting only the commands
+    /// and the headings makes this number smaller than the panel, and
+    /// everything derived from it then lies — the position label undercounts
+    /// what is on screen and the scroll bound stops one row short of the
+    /// bottom. It is the same shape as the transcript's row count drifting
+    /// from the rows it draws, which is why it is spelled out here rather
+    /// than left to whoever writes the renderer.
+    ///
+    /// A count rather than a `rows()` accessor, because a row accessor
+    /// would build the Vec the renderer is about to build anyway, and the
+    /// scroll bound is asked on every keystroke while the rows are needed
+    /// on every frame.
+    pub fn row_count(&self) -> usize {
+        let mut rows = 0usize;
+        let mut category: Option<&str> = None;
+        for entry in &self.entries {
+            if category != Some(entry.category.as_str()) {
+                category = Some(entry.category.as_str());
+                // The separator is not drawn before the very first
+                // heading, so a list that has never scrolled has no blank
+                // row at the top of it.
+                if rows > 0 {
+                    rows += 1;
+                }
+                rows += 1;
+            }
+            rows += 1;
+        }
+        rows
+    }
+
+    /// Moves the window, clamped to the rows it can actually scroll, for
+    /// the same reason the diff view clamps: a window pushed past its own
+    /// end shows blank space that reads as an empty list.
+    pub fn scroll_by(&mut self, rows: i16, height: u16) {
+        let target = i32::from(self.scroll) + i32::from(rows);
+        self.scroll = target.clamp(0, i32::from(self.reach(height))) as u16;
+    }
+
+    pub fn scroll_to(&mut self, row: u16, height: u16) {
+        self.scroll = row.min(self.reach(height));
+    }
+
+    fn reach(&self, height: u16) -> u16 {
+        u16::try_from(self.row_count())
+            .unwrap_or(u16::MAX)
+            .saturating_sub(height)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }
 

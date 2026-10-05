@@ -36,6 +36,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     // The diff view draws over the transcript like the palette does, and
     // after it: two overlays at once is a driver decision, and when both
     // are open the diff is the one that answers "what would change".
+    draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
     draw_palette(frame, view, areas.transcript);
 }
@@ -73,7 +74,7 @@ fn draw_diff(frame: &mut Frame, view: &SessionView, area: Rect) {
     let scroll = usize::from(diff.scroll());
     // The two border rows belong to the frame, not the body, so the body
     // knows its own height and the window is a page rather than a guess.
-    let body_height = usize::from(area.height.saturating_sub(2));
+    let body_height = usize::from(crate::layout::overlay_body_height(area.height));
 
     let mut block: Vec<Line<'static>> = vec![Line::from(vec![
         Span::styled(
@@ -153,6 +154,157 @@ fn help_label(height: usize, total: usize) -> String {
     }
     "up/down scrolls · esc closes".to_string()
 }
+
+/// The command reference: every command, grouped by category, coloured by
+/// what each field means.
+///
+/// The panel reads [`eve_web::view::HelpEntry`] fields directly — name,
+/// argument, summary, markers — rather than a formatted line. The registry
+/// knows all four separately, and a panel that recovered them by parsing
+/// the text `eve help` prints would be a second reader of a format that
+/// has one author.
+///
+/// Category headings are drawn wherever the category changes rather than
+/// stored as rows: the registry hands the entries over already grouped and
+/// sorted, so the heading is a property of the *order* and re-deriving it
+/// per frame costs nothing and cannot disagree with the list it heads.
+fn draw_help(frame: &mut Frame, view: &SessionView, area: Rect) {
+    if !view.help_is_open() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    if area.width < MIN_HELP_WIDTH || area.height < 4 {
+        // Same rule as the diff: a panel too narrow to say what it is is
+        // worse than no panel, and the view stays open so a wider terminal
+        // brings it back.
+        return;
+    }
+    let help = view.help();
+    let entries = help.entries();
+    if entries.is_empty() {
+        return;
+    }
+    let body_height = usize::from(area.height.saturating_sub(2));
+
+    // Every row of the panel, then the window into them.
+    //
+    // The scroll offset is a **row** offset — `HelpView::row_count`
+    // counts rows, headings and separators included — so the window has
+    // to be taken out of a row list rather than out of the entries.
+    // Skipping entries instead would make the two measures disagree by
+    // exactly the headings and blank lines, which is the same row-count
+    // drift that made the transcript's scroll bound lie.
+    //
+    // The whole list is built each frame. It is a fixed set of commands,
+    // not a transcript, so there is nothing here that grows with the
+    // session.
+    let mut all: Vec<Line<'static>> = Vec::with_capacity(entries.len() + 8);
+    let mut category: Option<&str> = None;
+    for (shown, entry) in entries.iter().enumerate() {
+        if category != Some(entry.category.as_str()) {
+            category = Some(entry.category.as_str());
+            if shown > 0 {
+                // A blank line between groups, so a long list is
+                // navigable by eye rather than by counting.
+                all.push(Line::default());
+            }
+            all.push(Line::from(Span::styled(
+                format!("{} commands", entry.category),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        // The name carries the destructive cue as well as the markers do.
+        // An operator scanning a reference list reads the names, not the
+        // bracketed metadata at the end of each line, so a warning that
+        // only colours the part nobody scans is a warning that is not
+        // seen.
+        let mut spans = vec![Span::styled(
+            format!("  /{}", entry.name),
+            Style::default()
+                .fg(if entry.destructive {
+                    Color::Red
+                } else {
+                    Color::Cyan
+                })
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !entry.argument.is_empty() {
+            spans.push(Span::styled(
+                format!(" {}", entry.argument),
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
+        spans.push(Span::raw(format!(" — {}", entry.summary)));
+        // The markers are dropped whole rather than clipped. A row that
+        // fits but whose `trust=` is cut off mid-word reads as a command
+        // with no trust level, which is the one reading the marker exists
+        // to prevent — and a half-written marker is worse than none,
+        // because `surface=session; trust` looks complete enough to be
+        // believed.
+        let markers = format!(" [{}]", entry.markers());
+        let room = usize::from(area.width.saturating_sub(2));
+        let used: usize = spans
+            .iter()
+            .map(|span| display_width(span.content.as_ref()))
+            .sum();
+        if used + display_width(markers.as_str()) <= room {
+            spans.push(Span::styled(
+                markers,
+                if entry.destructive {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().add_modifier(Modifier::DIM)
+                },
+            ));
+        }
+        all.push(Line::from(spans));
+    }
+    let total = all.len();
+    debug_assert_eq!(
+        total,
+        help.row_count(),
+        "the panel draws exactly the rows the view counts, or the scroll offset means one thing and the label another"
+    );
+    // Clamped here as well as in the view, and deliberately: the caller
+    // knows the region's height, but the body is that height less the two
+    // border rows, so a bound computed against the region cannot reach
+    // the last page. The panel is the only thing that knows its own
+    // geometry, so it is the authority, and an offset that arrived too
+    // large is corrected rather than honoured.
+    let scroll = usize::from(help.scroll()).min(total.saturating_sub(body_height));
+    let mut rows: Vec<Line<'static>> = all.into_iter().skip(scroll).take(body_height).collect();
+    // A short list leaves the body short, and a box with a hole in it
+    // reads as a truncated reference.
+    while rows.len() < body_height {
+        rows.push(Line::default());
+    }
+    let title = vec![
+        Span::styled(
+            " help ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", position_label(scroll, body_height, total)),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+        Span::styled(
+            format!("  {}", help_label(body_height, total)),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    ];
+    frame.render_widget(Clear, area);
+    let titled = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(title));
+    frame.render_widget(Paragraph::new(rows).block(titled), area);
+}
+
+/// The narrowest width at which a help row still says something.
+const MIN_HELP_WIDTH: u16 = 40;
 
 /// The command palette: a modal overlay centred on the transcript.
 ///
@@ -752,7 +904,9 @@ fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
-    use eve_web::view::{CommandPalette, InputKey, PaletteAction, PaletteCommand, ToolStatus};
+    use eve_web::view::{
+        CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand, ToolStatus,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::Terminal;
@@ -3290,5 +3444,142 @@ mod tests {
             !has_colour(header, Color::Red) && !has_colour(header, Color::Green),
             "a header is neither a removal nor an addition:\n{text}"
         );
+    }
+
+    /// The help panel shows the view's entries, grouped, coloured, and
+    /// scrollable — and stops at the end rather than past it.
+    #[test]
+    fn the_help_panel_groups_the_entries_it_is_given_and_stops_at_the_end() {
+        let mut view = SessionView::new();
+        view.show_help(many_commands());
+        assert!(view.help_is_open(), "showing help opens it");
+
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(text.contains("Navigation commands"), "a heading:\n{text}");
+        assert!(text.contains("  /nav0"), "and a command:\n{text}");
+        assert!(
+            text.contains("[surface=session; trust=builtin]"),
+            "and its markers while they fit:\n{text}"
+        );
+
+        // Headings are drawn where the category changes, so the first
+        // heading follows the first entry and the panel is never headed by
+        // a category with nothing under it.
+        let rows_with = |needle: &str| {
+            (0..buffer.area.height)
+                .find(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{text}"))
+        };
+        let first_command = rows_with("  /nav0");
+        assert!(
+            first_command > rows_with("Navigation commands"),
+            "a heading is drawn above the entries it heads:\n{text}"
+        );
+
+        // A destructive command's markers are red; an ordinary one's dim.
+        let destructive = rows_with("  /diff");
+        let ordinary = rows_with("  /nav0");
+        assert_ne!(
+            buffer[(3, destructive)].style().fg,
+            buffer[(3, ordinary)].style().fg,
+            "a destructive command's name is coloured differently:\n{text}"
+        );
+
+        // And the window is clamped, so scrolling to the end still shows
+        // the last commands rather than blank space.
+        let total = view.help().row_count();
+        // The same number the driver computes, so the fixture is bound by
+        // the rule the real key path uses rather than by a literal.
+        let body = crate::layout::overlay_body_height(transcript_height(&view));
+        assert!(
+            total > usize::from(body),
+            "the fixture needs more rows than the window"
+        );
+        view.help_mut().scroll_by(i16::MAX, body);
+        assert_eq!(
+            view.help().scroll(),
+            u16::try_from(total)
+                .unwrap_or(u16::MAX)
+                .saturating_sub(body),
+            "scrolling past the end stops at the end"
+        );
+        let end = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            end.contains("/edit"),
+            "the last command is on screen at the end, and nothing is blank:\n{end}"
+        );
+        assert!(
+            end.contains("TrustPolicy commands"),
+            "and so is the category that heads it:\n{end}"
+        );
+
+        // Closing takes it off the screen entirely.
+        view.close_help();
+        assert!(!view.help_is_open());
+        let closed = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !closed.contains("Navigation commands"),
+            "a closed help panel draws nothing:\n{closed}"
+        );
+    }
+
+    /// A row whose markers do not fit drops them whole.
+    ///
+    /// A clipped `[surface=session; trust` reads as a command with no
+    /// trust level, which is exactly the reading the marker exists to
+    /// prevent — and it is a *plausible* reading, so nothing downstream
+    /// would catch it.
+    #[test]
+    fn a_help_row_that_does_not_fit_drops_its_markers_whole() {
+        let mut view = SessionView::new();
+        view.show_help(vec![HelpEntry {
+            category: "TrustPolicy".into(),
+            name: "edit".into(),
+            argument: "<path> :: <old> :: <new>".into(),
+            summary: "propose a file edit".into(),
+            surface: "session".into(),
+            trust: "approval".into(),
+            destructive: true,
+        }]);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("propose a file edit"),
+            "the command itself is on screen:\n{text}"
+        );
+        assert!(
+            !text.contains("trust"),
+            "and the markers are dropped rather than clipped mid-word:\n{text}"
+        );
+        assert!(
+            !text.contains("surface=session;"),
+            "no half-written marker block either:\n{text}"
+        );
+    }
+
+    /// Enough commands to scroll, across three categories.
+    fn many_commands() -> Vec<HelpEntry> {
+        let one = |category: &str, name: &str, trust: &str, destructive: bool| HelpEntry {
+            category: category.into(),
+            name: name.into(),
+            argument: String::new(),
+            summary: format!("run {name}"),
+            surface: "session".into(),
+            trust: trust.into(),
+            destructive,
+        };
+        // A destructive command first, so it is above the fold at scroll
+        // zero and the colouring can be compared without scrolling.
+        vec![one("Navigation", "diff", "approval", true)]
+            .into_iter()
+            .chain((0..12).map(|n| one("Navigation", &format!("nav{n}"), "builtin", false)))
+            .chain((0..6).map(|n| one("Tools", &format!("tool{n}"), "builtin", false)))
+            .chain([one("TrustPolicy", "edit", "approval", true)])
+            .collect()
     }
 }

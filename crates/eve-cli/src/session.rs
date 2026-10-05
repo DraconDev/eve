@@ -3184,10 +3184,37 @@ impl ChatSession {
         // It is checked before the palette because a diff opened from the
         // palette is the thing on top of the palette, and Esc has to
         // close the top one first.
+        // Help first: it is the one overlay a key opens directly, so it
+        // is the one most likely to be on top, and Esc has to close the
+        // top overlay rather than one underneath it.
+        if self.view.help_is_open() {
+            // The panel's *body*, not the region it covers: an overlay
+            // draws a border, and a scroll bound computed against the
+            // region cannot reach the last page.
+            let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
+            match key {
+                InputKey::Esc | InputKey::Enter => self.view.close_help(),
+                InputKey::Up => self.view.help_mut().scroll_by(-1, height),
+                InputKey::Down => self.view.help_mut().scroll_by(1, height),
+                InputKey::PageUp => {
+                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                    self.view.help_mut().scroll_by(-page, height);
+                }
+                InputKey::PageDown => {
+                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                    self.view.help_mut().scroll_by(page, height);
+                }
+                InputKey::Home => self.view.help_mut().scroll_to(0, height),
+                InputKey::End => self.view.help_mut().scroll_to(u16::MAX, height),
+                _ => {}
+            }
+            return KeyResult::redraw();
+        }
         if self.view.diff_is_open() {
-            // The transcript height is the page, and `fit_scroll` already
-            // told the view what it is before any key is read.
-            let height = self.view.viewport_height();
+            // The panel's body, for the same reason as the help overlay
+            // above: the region is two rows taller than the rows a
+            // scrolling panel can actually reach.
+            let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
             match key {
                 InputKey::Esc | InputKey::Enter => self.view.close_diff(),
                 InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
@@ -4291,7 +4318,20 @@ impl ChatSession {
             CommandId::Help => {
                 // Help is projected from the same metadata used for
                 // resolution, so a newly registered command cannot be
-                // silently absent from discovery.
+                // silently absent from discovery. The overlay takes the
+                // structure rather than the formatted text: the registry
+                // already knows each command's category, surface, trust
+                // and destructive markers, and a panel that recovered them
+                // from a formatted line would be parsing a string to
+                // recover what was known already.
+                self.view.show_help(self.commands.help_entries());
+                // The overlay is what the operator reads; this line is what
+                // survives the overlay closing, what `copy_text` exports,
+                // and what a headless turn returns — none of which the
+                // overlay can answer for, because there is no overlay
+                // outside a terminal. Both, not either: the panel is a way
+                // of reading the reference, and the transcript is the fact
+                // that it was asked for.
                 self.view.push_system(self.commands.help().trim_end());
             }
             CommandId::Model => {
@@ -7437,17 +7477,24 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/");
-        let systems = system_lines(&session);
-        let listing = systems
-            .iter()
-            .find(|line| line.contains("eve commands:"))
-            .expect("/help lists commands");
-
-        let entries: Vec<&str> = listing
-            .lines()
-            .map(str::trim_start)
-            .filter(|line| line.starts_with('/'))
+        // Rendered from the structure through the *same* `markers()`
+        // formatter the plain-text help uses, so this fixture pins the
+        // markers the operator reads rather than a reconstruction of them.
+        // A fixture that rebuilt the line here would be testing its own
+        // format string, and would keep passing if the real one changed.
+        let entries: Vec<String> = help_listing(&session)
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "/{} {} — {} [{}]",
+                    entry.name,
+                    entry.argument,
+                    entry.summary,
+                    entry.markers()
+                )
+            })
             .collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         assert!(
             entries.len() > 20,
             "the listing really does cover the registry, got {}",
@@ -7597,6 +7644,18 @@ mod tests {
         server.join().expect("server drains");
     }
 
+    /// The commands `/help` is showing, as the structure it now carries.
+    ///
+    /// The three listing fixtures below used to parse the rendered help
+    /// text out of the transcript, which meant each of them re-implemented
+    /// the registry's line format: a change to that format would break
+    /// three assertions that were about discoverability rather than about
+    /// formatting, and a command whose markers were wrong would still pass
+    /// as long as the parsing found them.
+    fn help_listing(session: &ChatSession) -> Vec<eve_web::view::HelpEntry> {
+        session.view.help().entries().to_vec()
+    }
+
     /// The destructive set is exactly the seven commands the table marks,
     /// and `/edit` is one of them.
     ///
@@ -7618,21 +7677,15 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/");
-        let listing = system_lines(&session)
+        // Read from the flag rather than from the rendered marker: the
+        // marker is *rendered from* this flag, and a fixture that read the
+        // rendering back would pass if the renderer and the flag drifted
+        // together — which is the case where the warning is on the wrong
+        // command and both sources agree on being wrong.
+        let destructive: Vec<String> = help_listing(&session)
             .into_iter()
-            .find(|line| line.contains("eve commands:"))
-            .expect("/help lists commands");
-        let destructive: Vec<String> = listing
-            .lines()
-            .map(str::trim_start)
-            .filter(|line| line.contains("; destructive"))
-            .map(|line| {
-                line.trim_start_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .expect("an entry names its command")
-                    .to_string()
-            })
+            .filter(|entry| entry.destructive)
+            .map(|entry| entry.name)
             .collect();
         // Compared as a set: the listing is grouped by category, so its
         // order is presentation. The *membership* is the claim, and
@@ -7673,33 +7726,11 @@ mod tests {
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/");
-        let listing = system_lines(&session)
+        let mut levels: Vec<(String, String)> = help_listing(&session)
             .into_iter()
-            .find(|line| line.contains("eve commands:"))
-            .expect("/help lists commands");
-
-        let mut levels: Vec<(String, String)> = Vec::new();
-        for line in listing.lines().map(str::trim_start) {
-            let Some(rest) = line.strip_prefix('/') else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let (Some(name), Some(trust)) = (
-                fields.next(),
-                fields.find_map(|field| field.strip_prefix("trust=")),
-            ) else {
-                continue;
-            };
-            // `trust=approval;` carries the separator; the level ends at
-            // the next `;` or the closing bracket.
-            let level = trust
-                .trim_end_matches(';')
-                .trim_end_matches(']')
-                .to_string();
-            if level != "builtin" {
-                levels.push((name.to_string(), level));
-            }
-        }
+            .filter(|entry| entry.trust != "builtin")
+            .map(|entry| (entry.name, entry.trust))
+            .collect();
         levels.sort();
         assert_eq!(
             levels,

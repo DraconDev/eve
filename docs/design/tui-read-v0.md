@@ -479,6 +479,59 @@ and `the_diff_view_draws_the_views_own_rows_in_order`.
 asserts that **nothing** is drawn: a one-column body is a column of
 characters, and a misleading fragment is worse than none.
 
+**Shipped:** the help overlay, the third of the modals. `/help` opens a
+panel over the transcript listing every command grouped by category — the
+heading in yellow, the name in cyan, the argument hint dim, the summary
+plain, and the `surface=…; trust=…` markers dim, or **red on a destructive
+command's name as well as its markers**, because an operator scanning a
+reference list reads the names and not the bracketed metadata at the end
+of each line.
+
+It renders from view state, and the state is the registry's *structure*.
+`eve_web::view::HelpEntry` carries category, name, argument, summary,
+surface, trust and destructive as fields, and `HelpView` holds the sorted
+list. The panel reads those fields directly rather than a formatted line,
+for the same reason the diff panel reads `DiffLine`: the registry knows
+all seven separately, and recovering them from the text `eve help` prints
+would be a second reader of a format with one author.
+
+`CommandRegistry::help_entries()` produces that structure, and `help()` is
+now **derived from it** rather than walking the specs a second time — so
+the overlay and `eve help` on a pipe describe the same list, in the same
+order, with the same markers. The registry's own fixtures pin that text
+and were run against the derived version unchanged.
+
+`/help` still pushes the text into the transcript, because the overlay
+cannot answer three questions the transcript can: what survives the
+overlay closing, what `copy_text` exports, and what a **headless** turn
+returns — there is no overlay outside a terminal. Both, not either.
+
+Two row-count traps, both the shape of the transcript's, both found by the
+fixtures rather than by reading:
+
+`HelpView::row_count` counts *rows* — commands, category headings, and the
+blank separator between groups. A panel that skipped *entries* by that
+offset would be short by exactly the headings and blanks, which is why
+`draw_help` builds the whole row list and slices it. A `debug_assert_eq!`
+against `row_count()` keeps the two from drifting again.
+
+And the **scroll bound** needs the panel's body height, not the region's.
+An overlay draws a border, so its body is two rows shorter; a bound
+computed against the region cannot reach the last page, and a long
+reference stops two rows short of its own end. `layout::overlay_body_height`
+is the one place that rule lives, used by the driver, by the panel, and
+by the fixtures.
+
+Snapshot coverage is its own: `help`, `help-narrow` (30 columns, below
+the panel's width floor, asserting **nothing** is drawn) and
+`help-scrolled`, which uses a 28-row reference and really is scrolled —
+its title reads `9-27/28`, so a "scrolled" golden that did not scroll
+could not pass under that name. Plus `the_help_panel_groups_the_entries_it_is_given_and_stops_at_the_end`
+and `a_help_row_that_does_not_fit_drops_its_markers_whole`: a row too wide
+for its markers drops them **whole**, because a clipped
+`[surface=session; trust` reads as a command with no trust level — a
+plausible reading, which is why nothing downstream would catch it.
+
 **Not yet gated, so not claimed:** mouse capture
 and wheel mapping. `CommandPalette` exists in the shared view model; what
 is missing is the TUI-side assertion that the pixels agree with it.

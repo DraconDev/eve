@@ -668,6 +668,24 @@ pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     regions
 }
 
+/// The body height of an overlay panel drawn in a region `height` rows tall.
+///
+/// An overlay draws a border, so its body is two rows shorter than the
+/// region it covers.
+///
+/// This exists because two things need the number and must agree on it:
+/// the driver, which bounds a scrolling overlay's offset, and the panel,
+/// which draws the rows. When they disagree by the two border rows the
+/// bound is computed against a taller window than the one being filled,
+/// and the last page of a long list is unreachable — the overlay scrolls
+/// as far as the driver allows and stops two rows short of its own end.
+///
+/// One function rather than the rule written twice, which is the same
+/// lesson the transcript's row count taught.
+pub const fn overlay_body_height(height: u16) -> u16 {
+    height.saturating_sub(2)
+}
+
 /// Splits the frame bottom-up: input first, then the permission hint,
 /// then the banner, then the tool strip, and the transcript takes what
 /// is left over.

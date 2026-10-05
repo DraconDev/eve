@@ -5,6 +5,8 @@
 //! and positional syntax. That keeps the registry small while making
 //! unknown, unavailable, and colliding commands deterministic.
 
+use eve_web::view::HelpEntry;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -445,35 +447,46 @@ impl CommandRegistry {
     }
 
     /// Render all commands in one category, sorted by canonical name.
-    pub fn help_for(&self, category: CommandCategory) -> String {
+    /// One category's commands, sorted by name, as structure.
+    ///
+    /// The registry is the only thing that knows the categories or the
+    /// order within one, so it is the only place this can be answered
+    /// without a second ordering to disagree with this one.
+    pub fn entries_for(&self, category: CommandCategory) -> Vec<HelpEntry> {
         let mut lines: Vec<&CommandSpec> = self
             .specs
             .values()
             .filter(|spec| spec.category == category)
             .collect();
         lines.sort_by_key(|spec| spec.canonical);
-        let mut out = format!("{} commands:\n", category.as_str());
-        for spec in lines {
-            out.push_str(&format!(
-                "  /{} {} — {} [surface={}; trust={}{}]\n",
-                spec.canonical,
-                spec.argument_hint,
-                spec.summary,
-                spec.surface.as_str(),
-                spec.trust.as_str(),
-                if spec.destructive {
-                    "; destructive"
-                } else {
-                    ""
-                }
-            ));
-        }
-        out
+        lines
+            .into_iter()
+            .map(|spec| HelpEntry {
+                category: category.as_str().to_string(),
+                name: spec.canonical.to_string(),
+                argument: spec.argument_hint.to_string(),
+                summary: spec.summary.to_string(),
+                surface: spec.surface.as_str().to_string(),
+                trust: spec.trust.as_str().to_string(),
+                destructive: spec.destructive,
+            })
+            .collect()
     }
 
-    /// Full built-in help, grouped by category.
-    pub fn help(&self) -> String {
-        let mut categories = [
+    /// Every command, grouped by category then sorted by name.
+    ///
+    /// One walk, in the order the plain-text `help()` uses, so the overlay
+    /// and `eve help` on a pipe describe the same list in the same order.
+    pub fn help_entries(&self) -> Vec<HelpEntry> {
+        Self::help_categories()
+            .into_iter()
+            .flat_map(|category| self.entries_for(category))
+            .collect()
+    }
+
+    /// The category headings, in the order help lists them.
+    fn help_categories() -> Vec<CommandCategory> {
+        let mut categories = vec![
             CommandCategory::Session,
             CommandCategory::Provider,
             CommandCategory::Loadout,
@@ -483,8 +496,33 @@ impl CommandRegistry {
             CommandCategory::Coding,
         ];
         categories.sort_by_key(|category| category.as_str());
+        categories
+    }
+
+    /// One category's commands as plain text.
+    ///
+    /// Formatted from [`Self::entries_for`] rather than from the specs a
+    /// second time: a command whose markers were formatted two ways would
+    /// be one command described two ways, and the difference would only
+    /// show up to a reader comparing the two.
+    pub fn help_for(&self, category: CommandCategory) -> String {
+        let mut out = format!("{} commands:\n", category.as_str());
+        for entry in self.entries_for(category) {
+            out.push_str(&format!(
+                "  /{} {} — {} [{}]\n",
+                entry.name,
+                entry.argument,
+                entry.summary,
+                entry.markers()
+            ));
+        }
+        out
+    }
+
+    /// Full built-in help, grouped by category.
+    pub fn help(&self) -> String {
         let mut out = String::from("eve commands:\n");
-        for category in categories {
+        for category in Self::help_categories() {
             out.push_str(&self.help_for(category));
         }
         out

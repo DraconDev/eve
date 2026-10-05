@@ -30,12 +30,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eve_web::view::{PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
+use eve_web::view::{HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Terminal;
 
+use eve_tui::layout::overlay_body_height;
 use eve_tui::render::draw_in;
 
 /// The size every golden is rendered at. Fixed, because a golden at a
@@ -143,6 +144,41 @@ fn states() -> Vec<State> {
             width: None,
         },
         State {
+            name: "help",
+            intent: "the help overlay: category headings, commands, markers",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("what can I do here?");
+                view.show_help(sample_help());
+                view
+            },
+            width: None,
+        },
+        State {
+            name: "help-narrow",
+            intent: "the same reference below the panel's width floor: nothing at all",
+            build: || {
+                let mut view = SessionView::new();
+                view.show_help(sample_help());
+                view
+            },
+            width: Some(30),
+        },
+        State {
+            name: "help-scrolled",
+            intent: "the same reference scrolled into its middle",
+            build: || {
+                let mut view = SessionView::new();
+                view.show_help(long_help());
+                // Scrolled by the rule the driver uses, and by more than
+                // zero: a "scrolled" golden that did not scroll would pin
+                // the unscrolled frame under a misleading name.
+                view.help_mut().scroll_by(8, overlay_body_height(21));
+                view
+            },
+            width: None,
+        },
+        State {
             name: "diff",
             intent: "the diff view: headers, context, removals, additions",
             build: || {
@@ -203,6 +239,62 @@ fn states() -> Vec<State> {
             width: None,
         },
     ]
+}
+
+/// A small command reference with the shapes that matter: a heading
+/// change, an empty argument slot, and a destructive command whose
+/// markers are red rather than dim.
+fn sample_help() -> Vec<HelpEntry> {
+    vec![
+        HelpEntry {
+            category: "Navigation".into(),
+            name: "diff".into(),
+            argument: String::new(),
+            summary: "show view versus journal state".into(),
+            surface: "session".into(),
+            trust: "builtin".into(),
+            destructive: false,
+        },
+        HelpEntry {
+            category: "Navigation".into(),
+            name: "help".into(),
+            argument: String::new(),
+            summary: "list commands".into(),
+            surface: "session".into(),
+            trust: "builtin".into(),
+            destructive: false,
+        },
+        HelpEntry {
+            category: "TrustPolicy".into(),
+            name: "edit".into(),
+            argument: "<path> :: <old> :: <new>".into(),
+            summary: "propose a file edit".into(),
+            surface: "session".into(),
+            trust: "approval".into(),
+            destructive: true,
+        },
+    ]
+}
+
+/// A reference long enough to scroll, so the scrolled golden shows a
+/// window part-way down rather than the whole list under a misleading
+/// name.
+fn long_help() -> Vec<HelpEntry> {
+    let one = |category: &str, name: &str, trust: &str, destructive: bool| HelpEntry {
+        category: category.into(),
+        name: name.into(),
+        argument: String::new(),
+        summary: format!("run {name}"),
+        surface: "session".into(),
+        trust: trust.into(),
+        destructive,
+    };
+    let mut entries: Vec<HelpEntry> = (0..14)
+        .map(|n| one("Navigation", &format!("nav{n}"), "builtin", false))
+        .collect();
+    entries.extend((0..8).map(|n| one("Tools", &format!("tool{n}"), "builtin", false)));
+    entries.push(one("TrustPolicy", "edit", "approval", true));
+    entries
 }
 
 /// Built-in commands with a deliberate spread of shapes: one with a key

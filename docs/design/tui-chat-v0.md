@@ -64,9 +64,14 @@
 > line's own kind rather than by re-reading the formatted text. Details
 > are in `tui-read-v0.md`.
 >
+> **Shipped:** the help overlay — `/help` opens a panel listing every
+> command grouped by category, rendered from the registry's structure
+> rather than from formatted text, and `/help` still records the text so
+> a headless turn and the export can answer for it. Details are in
+> `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> the help overlay,
-> and mouse capture and wheel scrolling. The driver
+> mouse capture and wheel scrolling. The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is
 > what makes an Ask-gated tool call answerable: `y` and `n` reach the
