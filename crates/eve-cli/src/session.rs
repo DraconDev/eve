@@ -6672,6 +6672,100 @@ mod tests {
         );
     }
 
+    /// The wheel moves the transcript three rows a notch, and nothing
+    /// else a mouse can do moves anything.
+    ///
+    /// Asserted as **row deltas** rather than "it scrolled", because a
+    /// wheel that moved one row would satisfy the latter: the number is
+    /// the contract, and three is what makes reading back through an
+    /// answer take notches instead of dozens of key presses.
+    ///
+    /// The no-op half matters as much. With capture on, a terminal
+    /// reports clicks, drags and motion too, and every one of them
+    /// arriving as a scroll would make the transcript drift under the
+    /// operator's cursor.
+    #[test]
+    fn the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use eve_web::view::{InputKey, WHEEL_ROWS};
+        assert_eq!(WHEEL_ROWS, 3, "the contract's number, stated once");
+
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 10,
+            row: 4,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+
+        // The mapping: a notch becomes a direction and nothing else.
+        assert_eq!(
+            crate::tui_mouse_input(mouse(MouseEventKind::ScrollUp)),
+            Some(InputKey::WheelUp)
+        );
+        assert_eq!(
+            crate::tui_mouse_input(mouse(MouseEventKind::ScrollDown)),
+            Some(InputKey::WheelDown)
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Moved,
+            MouseEventKind::ScrollLeft,
+            MouseEventKind::ScrollRight,
+        ] {
+            assert_eq!(
+                crate::tui_mouse_input(mouse(kind)),
+                None,
+                "{kind:?} is not something this surface acts on"
+            );
+        }
+
+        // And the deltas, driven through the real key path on a session
+        // with more history than the window.
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for index in 0..80 {
+            session.view.push_user(&format!("line {index}"));
+        }
+        let mut draw = |_: &ChatView| {};
+        eve_tui::layout::fit_scroll(&mut session.view, ratatui::layout::Rect::new(0, 0, 80, 24));
+        assert_eq!(session.view.scroll_offset(), 0, "stuck to the newest rows");
+
+        session.handle_key(InputKey::WheelUp, &mut draw);
+        assert_eq!(
+            session.view.scroll_offset(),
+            WHEEL_ROWS,
+            "one notch up is three rows of history"
+        );
+        session.handle_key(InputKey::WheelUp, &mut draw);
+        assert_eq!(
+            session.view.scroll_offset(),
+            WHEEL_ROWS * 2,
+            "two notches are six, not three-with-a-rounding-error"
+        );
+        session.handle_key(InputKey::WheelDown, &mut draw);
+        assert_eq!(
+            session.view.scroll_offset(),
+            WHEEL_ROWS,
+            "one notch down is three rows back, and the same three"
+        );
+        session.handle_key(InputKey::WheelDown, &mut draw);
+        session.handle_key(InputKey::WheelDown, &mut draw);
+        assert_eq!(
+            session.view.scroll_offset(),
+            0,
+            "and down past the newest row sticks to the bottom rather than              going negative"
+        );
+
+        // An unmapped mouse event reaches nothing, and costs no redraw.
+        assert_eq!(
+            crate::tui_mouse_input(mouse(MouseEventKind::Down(MouseButton::Left))),
+            None,
+            "a click is dropped before the session, so it cannot even force a frame"
+        );
+    }
+
     /// Esc leaves the terminal surface, unless something modal is up.
     ///
     /// The surface needs a way out that is not a chord, and Esc is the

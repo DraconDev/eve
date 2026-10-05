@@ -2085,10 +2085,30 @@ fn run_tui(root: &Path) {
                 std::process::exit(1);
             }
         };
-        let Event::Key(key) = event else {
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Mouse(mouse) => {
+                // A mouse event the surface does not name is dropped, and
+                // dropping it changes nothing to draw — a click over the
+                // transcript costs no redraw rather than one that
+                // repaints an identical frame.
+                let Some(input) = tui_mouse_input(mouse) else {
+                    continue;
+                };
+                // Straight to the session, not through `tui_step`: that
+                // function's one extra decision is whether `Esc` leaves
+                // the surface, and a mouse event is never `Esc`. Routing
+                // it through anyway would put a key path in front of a
+                // gesture that has no key.
+                let mut draw = |view: &SessionView| redraw(&mut terminal, view);
+                needs_redraw = chat.handle_key(input, &mut draw).redraw;
+                continue;
+            }
             // A resize is not a key: the next loop draws at the new size.
-            needs_redraw = true;
-            continue;
+            _ => {
+                needs_redraw = true;
+                continue;
+            }
         };
         if key.kind != KeyEventKind::Press {
             continue;
@@ -2145,6 +2165,41 @@ pub(crate) fn tui_step(
         return session::KeyResult::QUIT;
     }
     chat.handle_key(input, draw)
+}
+
+/// One crossterm mouse event as the view model's `InputKey`.
+///
+/// **Only the wheel maps.** A click, a drag, a release and a motion are
+/// all `None` — the surface has nothing for them, and inventing a meaning
+/// would be the same mistake as inventing one for an unnamed function
+/// key. The wheel is the one mouse gesture a transcript genuinely wants,
+/// and the three rows it moves are the view's decision, not the driver's:
+/// this function says *which way*, and `SessionView` says *how far*.
+///
+/// The buttons a terminal reports when capture is on are not noise — a
+/// `Down` is a real click — but they are a selection an operator did not
+/// ask for, because capture is what took the terminal's own selection
+/// away. Making a click mean something here would give back less than
+/// capture took.
+pub(crate) fn tui_mouse_input(
+    mouse: crossterm::event::MouseEvent,
+) -> Option<eve_web::view::InputKey> {
+    use crossterm::event::MouseEventKind;
+    use eve_web::view::InputKey;
+    match mouse.kind {
+        MouseEventKind::ScrollUp => Some(InputKey::WheelUp),
+        MouseEventKind::ScrollDown => Some(InputKey::WheelDown),
+        MouseEventKind::Down(_)
+        | MouseEventKind::Up(_)
+        | MouseEventKind::Drag(_)
+        | MouseEventKind::Moved
+        // Horizontal notches exist and mean nothing here. A transcript
+        // has no horizontal extent to scroll, and mapping one to a
+        // vertical move would turn a stray trackpad swipe into a jump
+        // through history.
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight => None,
+    }
 }
 
 /// One crossterm keystroke as the view model's `InputKey`.

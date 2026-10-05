@@ -18,11 +18,30 @@ pub enum InputKey {
     Right,
     PageUp,
     PageDown,
+    /// The wheel scrolled up: three rows of history, whatever one row of
+    /// a key press is.
+    WheelUp,
+    /// The wheel scrolled down: three rows toward the newest output.
+    WheelDown,
     Home,
     End,
     ControlC,
     ControlD,
 }
+
+/// How many rows one wheel notch moves the transcript.
+///
+/// Three, and not one. A wheel notch is a much larger gesture than a key
+/// press — the hand moves rather than the finger — and a three-line jump
+/// per notch is about what it takes to cross a screenful of a typical
+/// answer in three or four notches. One row per notch turns reading back
+/// through a long answer into dozens of presses, which is the outcome
+/// the wheel exists to avoid.
+///
+/// The same number for both directions, and named here rather than
+/// written at the call site, so "three rows" is one fact rather than two
+/// literals that can disagree.
+pub const WHEEL_ROWS: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCommand {
@@ -190,6 +209,13 @@ impl CommandPalette {
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
+            // The wheel is the transcript's, and the palette has nothing
+            // scrollable to give it: the match list is clipped to the box
+            // rather than paged, so a notch has nowhere to land and the
+            // honest answer is to do nothing at all. `Ignored` rather than
+            // `Updated`, so a notch over an open palette does not even
+            // cost a redraw.
+            InputKey::WheelUp | InputKey::WheelDown => PaletteAction::Ignored,
         }
     }
 
@@ -808,6 +834,18 @@ impl SessionView {
             InputKey::Down => {
                 self.pending = None;
                 self.scroll_down(1);
+            }
+            InputKey::WheelUp => {
+                // The wheel is the view's, not the driver's: the browser
+                // surface drives this same key through this same path, and
+                // a driver that turned it into a scroll of its own would
+                // be a second implementation of what is already here.
+                self.pending = None;
+                self.scroll_up(WHEEL_ROWS);
+            }
+            InputKey::WheelDown => {
+                self.pending = None;
+                self.scroll_down(WHEEL_ROWS);
             }
             InputKey::PageUp => {
                 self.pending = None;

@@ -70,8 +70,14 @@
 > a headless turn and the export can answer for it. Details are in
 > `tui-read-v0.md`.
 >
+> **Shipped:** mouse capture and the wheel — capture asked for on
+> entry and released first on teardown, and a notch moves the transcript
+> three rows in either direction while every other mouse event does
+> nothing. Details are in `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> mouse capture and wheel scrolling. The driver
+> clicking a palette row, and clicking inside the help or diff panels.
+> The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is
 > what makes an Ask-gated tool call answerable: `y` and `n` reach the

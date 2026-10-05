@@ -538,9 +538,68 @@ for its markers drops them **whole**, because a clipped
 `[surface=session; trust` reads as a command with no trust level — a
 plausible reading, which is why nothing downstream would catch it.
 
-**Not yet gated, so not claimed:** mouse capture
-and wheel mapping. `CommandPalette` exists in the shared view model; what
-is missing is the TUI-side assertion that the pixels agree with it.
+**Shipped:** mouse capture and the wheel. The surface asks for capture on
+entry and releases it on teardown, and a wheel notch moves the transcript
+**three rows** in either direction. Nothing else a mouse can do moves
+anything: a click, a drag, a motion and a horizontal notch all map to
+nothing and cost no redraw.
+
+Three is `eve_web::view::WHEEL_ROWS`, a named constant rather than a
+literal at the call site, because "three rows" is one fact and two
+literals can disagree. A notch is a much larger gesture than a key press
+— the hand moves rather than the finger — and one row per notch turns
+reading back through a long answer into dozens of presses, which is the
+outcome the wheel exists to avoid.
+
+The wheel is the **view's** decision, not the driver's.
+`crossterm::event::MouseEvent` becomes `InputKey::WheelUp`/`WheelDown`
+in one mapping beside `tui_input_key`, and `SessionView` says how far.
+A driver that turned a notch into a scroll of its own would be a second
+implementation of what the browser surface already drives through the same
+key. The mapping is also why a click is inert: capture is what took the
+terminal's own text selection away, and giving a click a meaning would
+give back less than capture took.
+
+With an overlay open the wheel is ignored, and the palette says so
+explicitly: its match list is clipped rather than paged, so a notch has
+nowhere to land, and `PaletteAction::Ignored` means it does not even cost
+a frame.
+
+**Capture is released first on the way out**, before the alternate screen
+and before the mode. Capture is what makes a terminal report clicks and
+wheels instead of selecting text, so a capture that outliving the surface
+leaves an operator with a shell whose selection has silently stopped
+working. `term.rs` states its lifecycle as two named, ordered step lists
+rather than three calls in a row, because the mirror of one is what
+restores the terminal and the two have to stay symmetric — that symmetry
+is what prevents the failure this module exists to prevent.
+
+Pinned without a terminal, which is the point:
+`the_teardown_releases_mouse_capture_first` pins the **order** (capture,
+screen, mode) and the pairing, not merely that capture is released — a
+teardown that released it last would pass a test that only asked whether
+it was released. `the_teardown_runs_once_even_when_restored_before_the_drop`
+runs the real step list through a recording guard and asserts `restore()`
+followed by `drop()` runs each step exactly once, because "restore, then
+drop" is the driver's ordinary path rather than an odd one. A setup that
+fails halfway undoes the steps it applied by running that same leave list,
+so "undid everything except the thing added last" cannot happen.
+
+Checked on a real terminal as well, since the step list cannot prove that
+a syscall reached a pty: tmux 3.6a reports whether an application has
+mouse reporting on, and the binary run twice in one pane reads `mouse_on`
+while up and `mouse_off` after each exit, both runs exiting 0.
+
+The mapping fixture is `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
+in `eve-cli`, and it asserts **row deltas** — 3, then 6, then 3, then 0 —
+rather than "it scrolled", because a wheel that moved one row would satisfy
+the latter.
+
+**Not yet gated, so not claimed:** nothing in this module's list. The
+remaining ungated surface is the help overlay's and diff panel's mouse
+behaviour specifically — a click on a palette row selects it, and a click
+in a diff does nothing — which is a separate item from the wheel and
+capture this contract names.
 
 Navigation *is* gated now, at both ends: the key mapping, its redraw
 answers and the untyped-key no-op in the shared view model
