@@ -160,12 +160,13 @@ fragment is no longer within a few lines of its anchor.
   held the number that matters: that a streamed chunk re-counts one
   line. Dropped the wall-clock number and kept the structural claim with
   the counters behind it: 50 chunks re-count 50 lines, corrected: "one per chunk (`a_streamed_chunk_recounts_only_the_line_it_changed`)"
-- [ ] `docs/design/tui-read-v0.md:537` — "argument from the code rather
+- [x] `docs/design/tui-read-v0.md:537` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
-  fields, and names that as an argument rather than a gate. Assert it:
-  render the overlay's rows from `HelpView` and compare them with
-  `CommandRegistry::help()` for the same registry.
+  fields, and names that as an argument rather than a gate. Rendered the
+  overlay's rows from `HelpView` and compared them with
+  `CommandRegistry::help()` for the same registry, closed by
+  `the_help_overlay_draws_what_eve_help_prints`
 - [ ] `docs/design/tui-read-v0.md:626` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the

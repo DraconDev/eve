@@ -534,8 +534,10 @@ the markers each of its named commands carries, and the session's
 both were run against the derived version unchanged. Neither is a
 byte-for-byte snapshot of the whole listing — what holds the text exactly
 is that the old and new formatters are the same two `format!` strings
-re-fed the same fields, which is an argument from the code rather than a
-gate.
+re-fed the same fields, which was an argument from the code rather than a
+gate until `the_help_overlay_draws_what_eve_help_prints` rendered the overlay
+from `HelpView` and compared it with `CommandRegistry::help()` for the same
+registry, failing when any summary, category or marker differs.
 
 `/help` still pushes the text into the transcript, because the overlay
 cannot answer three questions the transcript can: what survives the

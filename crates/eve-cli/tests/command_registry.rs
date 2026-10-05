@@ -311,3 +311,181 @@ fn the_state_alias_resolves_on_the_session_surface_only() {
          not an alias rule"
     );
 }
+
+/// The help overlay draws what `eve help` prints.
+///
+/// `help()` is derived from `help_entries()` and the overlay reads the same
+/// `HelpView` structure, but "same fields, same two `format!`s" is an
+/// argument, not a gate: either formatter can drift to different summaries,
+/// categories or markers while the other stays. So both renderings are driven
+/// from one builtins registry and compared field by field — a summary reworded
+/// on one side, a command moved to another category, or a marker changed on
+/// one side fails here instead of reaching two readers as two facts.
+#[test]
+fn the_help_overlay_draws_what_eve_help_prints() {
+    use eve_frontend::view::SessionView;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let registry = CommandRegistry::builtins().expect("built-in registry");
+    let help_text = registry.help();
+    let entries = registry.help_entries();
+    assert!(
+        !entries.is_empty(),
+        "the builtins carry commands to compare"
+    );
+
+    // The overlay at a width where markers always fit, so a missing marker is
+    // a drift rather than the narrow-window rule that drops them whole.
+    let mut view = SessionView::new();
+    view.show_help(entries);
+    let (width, height) = (200u16, 60u16);
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| eve_tui::render::draw_in(frame, &view, frame.area()))
+        .expect("frame draws");
+    let buffer = terminal.backend().buffer().clone();
+    let drawn: Vec<String> = (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+
+    /// One command row as both renderings carry it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Row {
+        category: String,
+        name: String,
+        argument: String,
+        summary: String,
+        markers: String,
+    }
+
+    /// `  /name arg \u{2014} summary [markers]` with its heading's colon and its
+    /// empty-argument double space normalized away: both are formatting, and
+    /// what must not differ is the category, summary and markers (plus the
+    /// name and argument that select the row).
+    fn parse_row(category: &str, line: &str) -> Row {
+        let rest = line
+            .trim()
+            .strip_prefix('/')
+            .unwrap_or_else(|| panic!("a command row starts with `/`: {line:?}"));
+        let (left, right) = rest.split_once(" \u{2014} ").unwrap_or_else(|| {
+            panic!("a command row carries ` \u{2014} ` between name and summary: {line:?}")
+        });
+        let mut words = left.split_whitespace();
+        let name = words
+            .next()
+            .unwrap_or_else(|| panic!("a command row names a command: {line:?}"));
+        let argument = words.collect::<Vec<_>>().join(" ");
+        let marker_at = right
+            .rfind(" [")
+            .unwrap_or_else(|| panic!("a command row carries ` [markers]`: {line:?}"));
+        let summary = right[..marker_at].to_string();
+        let markers = right[marker_at + 2..]
+            .strip_suffix(']')
+            .unwrap_or_else(|| panic!("a command row closes its markers: {line:?}"))
+            .to_string();
+        Row {
+            category: category.to_string(),
+            name: name.to_string(),
+            argument,
+            summary,
+            markers,
+        }
+    }
+
+    /// `help()` as rows: `eve commands:` skipped, `X commands:` headings set
+    /// the category, `  /name ...` lines parsed under it.
+    fn parse_help(text: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut category = String::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line == "eve commands:" {
+                continue;
+            }
+            if let Some(heading) = line.strip_suffix(" commands:") {
+                category = heading.to_string();
+                continue;
+            }
+            if line.starts_with('/') {
+                assert!(
+                    !category.is_empty(),
+                    "a command row follows its heading: {line:?}"
+                );
+                rows.push(parse_row(&category, line));
+            } else {
+                panic!("help() holds headings and command rows, not {line:?}");
+            }
+        }
+        rows
+    }
+
+    /// The drawn overlay as rows: border cells stripped, `X commands` headings
+    /// set the category, `  /name ...` lines parsed under it. The title row,
+    /// the blank separators and the composer box hold no command rows.
+    fn parse_overlay(drawn: &[String]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut category = String::new();
+        for line in drawn {
+            let inner = line.replace('\u{2502}', " ").trim().to_string();
+            if inner.is_empty() {
+                continue;
+            }
+            if let Some(at) = line.find("  /") {
+                let tail = line[at..]
+                    .trim_end()
+                    .trim_end_matches('\u{2502}')
+                    .trim_end();
+                assert!(
+                    !category.is_empty(),
+                    "a drawn command row follows its heading: {tail:?}"
+                );
+                rows.push(parse_row(&category, tail));
+            } else if let Some(heading) = inner.strip_suffix(" commands") {
+                category = heading.to_string();
+            }
+        }
+        rows
+    }
+
+    let printed = parse_help(&help_text);
+    let overlay = parse_overlay(&drawn);
+    assert_eq!(
+        overlay.len(),
+        printed.len(),
+        "the overlay draws every command `eve help` prints: {} drawn against {} printed",
+        overlay.len(),
+        printed.len()
+    );
+    for (position, (drawn_row, printed_row)) in overlay.iter().zip(printed.iter()).enumerate() {
+        assert_eq!(
+            drawn_row.name, printed_row.name,
+            "row {position}: the overlay and `eve help` name the same command"
+        );
+        assert_eq!(
+            drawn_row.category, printed_row.category,
+            "/{}: the overlay and `eve help` file it under the same category",
+            drawn_row.name
+        );
+        assert_eq!(
+            drawn_row.argument, printed_row.argument,
+            "/{}: the overlay and `eve help` show the same argument hint",
+            drawn_row.name
+        );
+        assert_eq!(
+            drawn_row.summary, printed_row.summary,
+            "/{}: the overlay and `eve help` print the same summary",
+            drawn_row.name
+        );
+        assert_eq!(
+            drawn_row.markers, printed_row.markers,
+            "/{}: the overlay and `eve help` carry the same markers",
+            drawn_row.name
+        );
+    }
+}
