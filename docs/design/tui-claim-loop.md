@@ -112,44 +112,46 @@ file and line it comes from and quotes the words it is about, so an entry
 cannot outlive the line it describes: the gate fails when a quoted
 fragment is no longer within a few lines of its anchor.
 
-- [ ] `docs/design/tui-read-v0.md:5` — "crate is not in the tree" — the
-  status block still says the crate is absent and the file titles itself
-  "not yet implemented". `crates/eve-tui` exists and most of what
-  follows is marked shipped below. Restate the status to say what the
-  tree holds; no test bites a status paragraph, so this entry closes on
-  the correction and the reason recorded in the doc.
-- [ ] `docs/design/tui-read-v0.md:82` — "mouse capture is not enabled
+- [x] `docs/design/tui-read-v0.md:5` — "crate is not in the tree" — the
+  status block said the crate is absent and the file titled itself "not
+  yet implemented". `crates/eve-tui` exists and most of what follows is
+  marked shipped below. Restated both to what the tree holds — the crate
+  in the tree with 72 tests and 14 golden frames, `eve tui` a command
+  that runs it, every section marking its own claim — and recorded in the
+  status itself that the header was written before the crate landed and
+  not revisited with it, corrected: "`eve-tui` crate is in the tree and carries this contract"
+- [ ] `docs/design/tui-read-v0.md:92` — "mouse capture is not enabled
   yet" — the Navigation section says the wheel is unmapped because
   capture costs scrollback selection, while the Shipped section at line
   550 says capture is asked for on entry and released first on teardown,
   and `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
   maps it. One of the two is false. Correct the section and put the
   wheel line back in the table it was removed from.
-- [ ] `docs/design/tui-read-v0.md:106` — "drawn by this surface yet" —
+- [ ] `docs/design/tui-read-v0.md:116` — "drawn by this surface yet" —
   the same section says the palette is not drawn and that `tui-chat-v0.md`
   lists it as not claimed. The palette shipped; what that file lists as
   not claimed is *clicking* a palette row, not the palette. Correct the
   two sentences.
-- [ ] `docs/design/tui-read-v0.md:288` — "The live half is" — the doc
+- [ ] `docs/design/tui-read-v0.md:298` — "The live half is" — the doc
   says `scripts/resize-matrix.sh` resizes through the named sizes. The
   script carries 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
   says in a comment that they are "kept in step with it by hand"; the
   four missing ones include every zero-width case the doc says the script
   survives. `tui-chat-v0.md:288` repeats the claim. Either derive the
   list from one source or add a fixture that fails when they drift.
-- [ ] `docs/design/tui-read-v0.md:360` — "cost 449 µs in total" — a
+- [ ] `docs/design/tui-read-v0.md:370` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   holds the number that matters: that a streamed chunk re-counts one
   line. Pin the rework per chunk with the counters, or drop the number
   and keep the structural claim.
-- [ ] `docs/design/tui-read-v0.md:516` — "argument from the code rather
+- [ ] `docs/design/tui-read-v0.md:526` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
   fields, and names that as an argument rather than a gate. Assert it:
   render the overlay's rows from `HelpView` and compare them with
   `CommandRegistry::help()` for the same registry.
-- [ ] `docs/design/tui-read-v0.md:605` — "Checked on a real terminal as
+- [ ] `docs/design/tui-read-v0.md:615` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the
   check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
@@ -200,7 +202,7 @@ closes the entry without touching the doc is a fiction the gate refuses.
 
 A claim the tree contradicts cannot be closed by writing a test for the
 sentence as it stands: that test would pin the falsehood, and the loop's
-own rule is to correct the claim rather than invent behaviour. Three of
+own rule is to correct the claim rather than invent behaviour. Two of
 the entries below are exactly that case.
 
 That convention is what lets the gate check the queue instead of trusting

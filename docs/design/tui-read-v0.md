@@ -1,12 +1,22 @@
-# TUI read path v0 — accepted contract, not yet implemented
+# TUI read path v0 — what `eve-tui` ships, and what is still open
 
 > **Status:** the read path returns to the TUI with the chat surface
 > (`tui-chat-v0.md`), under the same pivot and the same honesty: the
-> `eve-tui` crate is not in the tree, so what follows is the contract
-> to build and assert, not a description of what runs today. The
-> web/RPC projection and headless replay are the shipped read path in
-> the meantime, and they stay the parity reference this surface must
-> match.
+> `eve-tui` crate is in the tree and carries this contract — 72 tests and
+> 14 golden frames — and `eve tui` is a command that runs it. Sections
+> below mark a claim `Shipped` where this surface carries it and name the
+> functions that carry the rest; claimed-and-open work is queued in
+> `tui-claim-loop.md`, and what is deliberately left unclaimed is labelled
+> as such. The web/RPC projection and headless replay stay the parity
+> reference this surface must match.
+>
+> The status above once contradicted the tree. `crates/eve-tui` landed
+> after this header was written, the sections below were marked and gated
+> as each claim landed, and the header was not revisited with them — so
+> the one sentence every reader meets first described a crate and a
+> surface that were already here. It is rewritten rather than appended
+> to, because correcting a claim the tree contradicts is what this loop
+> is for, and the record of the correction belongs beside the claim.
 
 Readable sessions: bounded markdown, windowed transcript, keyboard/mouse
 navigation, copy-friendly export, explicit permission/error states. Pixels
