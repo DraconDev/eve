@@ -6,7 +6,8 @@
 # open and how many are left. It reads the spec and nothing else: the
 # queue is the work list, and `crates/eve-community/tests/claim_loop.rs`
 # is what holds that list honest — every entry still points at the words
-# it is about, and a closed entry names a test that exists.
+# it is about, and a closed entry either names a test that exists or
+# records the correction that took its claim out of the doc.
 #
 # Usage: bash scripts/tui-claim-queue.sh [spec-path]
 # Exit:  0 a claim was printed; 1 the spec is missing or the queue is empty.

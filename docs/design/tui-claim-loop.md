@@ -88,12 +88,13 @@ The target says it; this is the shape a turn actually takes.
 3. Write the test in the crate that owns the behaviour — fixtures in
    `crates/eve-tui/tests/`, assertions in the module's own `#[cfg(test)]`
    block, driver-level fixtures in `crates/eve-cli/tests/`. When the code
-   does not support the claim, correct the doc instead and close the entry
-   in the correction form below; do not invent a test to have something to
-   cite.
+   does not support the claim, correct the doc instead: rewrite the
+   sentence first, then close the entry in the correction form quoting
+   what it now says. Do not invent a test to have something to cite.
 4. Mark the entry `- [x]` and close it one of the two ways below: `closed
    by \`the_test\`` when a fixture bites, or `corrected: "the words now in
-   the doc"` when the claim was false.
+   the doc"` when the claim was false — for which those words must be in
+   the doc and the words it quoted must no longer be.
 5. Cite that test in the doc next to the claim, or make the correction say
    what it changed.
 6. `bash scripts/verify.sh && bash scripts/test-gates.sh`.
@@ -101,7 +102,8 @@ The target says it; this is the shape a turn actually takes.
 An entry is only done when the test **bites**: break the behaviour on
 purpose, watch the gate fail, put it back. A test that passes either way
 is not an assertion and does not close an entry. A correction is done when
-the doc says what the tree says, and quotes what it now says.
+the doc says what the tree says, the entry quotes what it now says, and
+the words the entry quoted are gone.
 
 ## The queue
 
@@ -178,15 +180,23 @@ and ends in **one of two forms**:
 
 - `… closed by \`the_test\`` — the fixture that bites. That `fn` has to
   exist under `crates/`, so an entry cannot be closed by a test nobody
-  wrote.
+  wrote. The claim it is about stays in the doc, because the fixture is
+  what now pins it.
 - `… corrected: "the words now in the doc"` — the code contradicts the
-  claim, so the doc was corrected instead. Those quoted words have to be
-  in the doc the entry anchors, which is what makes a correction
-  evidence rather than an assertion that something was fixed.
+  claim, so the doc was corrected instead. A correction is the claim
+  **leaving** the doc, and both halves are checked: the words the entry
+  quoted must no longer be in the doc it anchors, and the words it quotes
+  must be. Quoting new words while the false sentence still stands
+  corrects nothing, so that is refused too.
 
 The two are mutually exclusive. An entry that names a test *and* records a
 correction has not said what it did, and a silent preference for either
 reading would let a correction hide behind a test that was never run.
+
+A correction is done in one order: **rewrite the sentence first, then close
+the entry with the words it now carries.** A turn that corrects the doc and
+leaves the entry open is a stale entry until it is closed; a turn that
+closes the entry without touching the doc is a fiction the gate refuses.
 
 A claim the tree contradicts cannot be closed by writing a test for the
 sentence as it stands: that test would pin the falsehood, and the loop's
@@ -196,11 +206,13 @@ the entries below are exactly that case.
 That convention is what lets the gate check the queue instead of trusting
 it:
 
-- every entry, checked or not, must anchor a line that still contains
-  its quoted words;
+- every open entry, and every entry closed by a test, must anchor a line
+  that still contains its quoted words;
+- every entry closed as a correction must have those words gone from that
+  line and its own quoted words present there;
 - every checked entry must close in one of the two forms above, and the
-  evidence each form names — a real `fn`, or words present in the
-  anchored doc — must be there;
+  evidence each form names — a real `fn`, or the correction the anchor
+  holds — must be there;
 - the queue must name no document other than the two TUI contracts.
 
 Claims that are honestly labelled **not** shipped are not queue entries.
@@ -215,9 +227,10 @@ correct thing for the loop to do about those sentences is leave them.
 a target that does not name both contracts, a metric block that is not
 the recorded command byte for byte, an entry whose quoted words have left
 its anchor line, a checked entry that says neither which test bites nor
-why it was corrected, a correction whose quoted words are not in the doc
-it anchors, a checked entry naming both a test and a correction, or a
-queue that grew a document the loop was not pointed at.
+why it was corrected, a checked entry naming both a test and a correction,
+a correction whose quoted words are not in the doc it anchors, a
+correction whose claim is still in that doc, or a queue that grew a
+document the loop was not pointed at.
 
 A convention in a document is a claim about a future turn that nothing
 checks. This one is checked.

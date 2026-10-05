@@ -146,7 +146,8 @@ next one, and `crates/eve-community/tests/claim_loop.rs` fails when the
 spec stops naming both contracts, when the metric block drifts from the
 recorded command, when an entry no longer points at the words it is
 about, or when a checked entry neither names a test that exists nor
-quotes the correction it made.
+closes as a correction that removed its claim and left the words it
+quotes in the doc.
 
 ## CI and platform coverage
 

@@ -16,8 +16,9 @@
 //!   - a metric block that is not the recorded command byte for byte,
 //!   - an entry whose quoted words have left the line it anchors,
 //!   - a closed entry that says neither which test bites nor why the
-//!     claim was corrected to match the code, or a correction whose
-//!     quoted words are not in the doc it anchors,
+//!     claim was corrected to match the code,
+//!   - a correction that quoted new words while the claim it was closing
+//!     still stands, or quoted words the doc never got,
 //!   - a queue that grew a document the loop was not pointed at.
 //!
 //! The same move as `crates/eve-web/tests/view_home.rs`: re-pointing
@@ -207,6 +208,83 @@ fn closure(rest: &str) -> Option<Closure<'_>> {
     }
 }
 
+/// What a correction-closed entry's anchor has to hold for the correction
+/// to count.
+///
+/// A correction is the claim **leaving** the doc: the entry quotes the
+/// words the sentence carries now, those words are there, and the words
+/// the entry quoted are gone. Either half alone is theatre — quoting new
+/// words while the false sentence still stands corrects nothing, and
+/// deleting the sentence without quoting its replacement leaves no
+/// evidence of what the doc says instead.
+fn correction_fault(entry: &Entry, words: &str, window: &str) -> Option<String> {
+    if window.contains(&entry.quote) {
+        return Some(format!(
+            "{}:{} was closed as a correction quoting {words:?}, but {:?} is still in \
+             the doc it anchors. Quoting new words while the claim stands corrects \
+             nothing, and the sentence the entry was about is still there to mislead \
+             the next turn. Rewrite the claim, then close the entry with the words \
+             it now carries. Entry: {}",
+            entry.anchor, entry.line, entry.quote, entry.rest
+        ));
+    }
+    if !window.contains(words) {
+        return Some(format!(
+            "{}:{} was closed as a correction quoting {words:?}, and those words are \
+             not in the doc next to the anchor. A correction's evidence is what it \
+             put in the doc: an entry cannot close by saying it was corrected. \
+             Entry: {}",
+            entry.anchor, entry.line, entry.rest
+        ));
+    }
+    None
+}
+
+/// What the doc an entry anchors has to say, given how the entry closed.
+///
+/// An entry that is open, or closed by a test, is about a claim that
+/// still stands, so its quoted words must still be there. An entry closed
+/// as a correction is the one case where they must not be.
+fn anchor_fault(entry: &Entry, window: &str) -> Option<String> {
+    if entry.done {
+        if let Some(Closure::Corrected(words)) = closure(&entry.rest) {
+            return correction_fault(entry, words, window);
+        }
+    }
+    (!window.contains(&entry.quote)).then(|| {
+        format!(
+            "{}:{} no longer holds {:?} within {ANCHOR_WINDOW} lines. The claim this \
+             entry is about moved, so re-anchor it; or, if the tree contradicts the \
+             sentence and the doc was corrected in place, close the entry as a \
+             correction, which is the one form that expects those words to be gone. \
+             Entry: {}",
+            entry.anchor, entry.line, entry.quote, entry.rest
+        )
+    })
+}
+
+/// What a checked entry has to name, given the functions that exist and
+/// the words its anchor holds.
+fn closed_entry_fault(entry: &Entry, defined: &[String], window: &str) -> Option<String> {
+    match closure(&entry.rest) {
+        Some(Closure::Test(test)) => (!defined.iter().any(|name| name == test)).then(|| {
+            format!(
+                "a closed entry names the test that bites, so `fn {test}` has to exist \
+                 under crates/. An entry closed with a name that resolves to nothing is \
+                 a claim with no assertion behind it: {}",
+                entry.rest
+            )
+        }),
+        Some(Closure::Corrected(words)) => correction_fault(entry, words, window),
+        None => Some(format!(
+            "a closed entry says how it closed: `closed by `the_test`` for a claim a \
+             fixture bites, or `corrected: \"the words now in the doc\"` for one the \
+             tree contradicts. This one says neither: {}",
+            entry.rest
+        )),
+    }
+}
+
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -279,7 +357,7 @@ fn the_metric_is_the_command_the_loop_ran_with() {
 }
 
 #[test]
-fn every_queue_entry_still_points_at_the_words_it_is_about() {
+fn every_entry_matches_the_words_its_anchor_holds() {
     let text = spec();
     let entries = queue_entries(&text);
     assert!(
@@ -289,15 +367,9 @@ fn every_queue_entry_still_points_at_the_words_it_is_about() {
         entries.len()
     );
     for entry in &entries {
-        assert!(
-            window_around(entry).contains(&entry.quote),
-            "{}:{} no longer holds {:?} within {ANCHOR_WINDOW} lines. The claim \
-             this entry is about moved or was corrected, so close or re-anchor \
-             the entry rather than leaving it to describe a claim that is gone.",
-            entry.anchor,
-            entry.line,
-            entry.quote
-        );
+        if let Some(fault) = anchor_fault(entry, &window_around(entry)) {
+            panic!("{fault}");
+        }
     }
 }
 
@@ -367,40 +439,114 @@ fn an_entry_that_names_a_test_and_a_correction_is_refused() {
 fn a_closed_entry_states_how_it_closed() {
     let text = spec();
     let defined = defined_functions();
-    let mut closed = 0;
     for entry in queue_entries(&text) {
         if !entry.done {
             continue;
         }
-        closed += 1;
-        match closure(&entry.rest) {
-            Some(Closure::Test(test)) => assert!(
-                defined.contains(&test.to_string()),
-                "a closed entry names the test that bites, so `fn {test}` has to \
-                 exist under crates/. An entry closed with a name that resolves \
-                 to nothing is a claim with no assertion behind it: {}",
-                entry.rest
-            ),
-            Some(Closure::Corrected(words)) => assert!(
-                window_around(&entry).contains(words),
-                "{}:{} was closed as a correction quoting {:?}, and those words \
-                 are not in the doc next to the anchor. A correction's evidence \
-                 is what it put in the doc: a claim cannot be closed by saying it \
-                 was corrected. Entry: {}",
-                entry.anchor,
-                entry.line,
-                words,
-                entry.rest
-            ),
-            None => panic!(
-                "a closed entry says how it closed: `closed by `the_test`` for a \
-                 claim a fixture bites, or `corrected: \"the words now in the \
-                 doc\"` for one the tree contradicts. This one says neither: {}",
-                entry.rest
-            ),
+        if let Some(fault) = closed_entry_fault(&entry, &defined, &window_around(&entry)) {
+            panic!("{fault}");
         }
     }
-    let _ = closed;
+}
+
+/// One entry anchored at a line that exists, with a body this file
+/// controls. The queue holds no closed entry until the loop takes a turn,
+/// so the closure rules are proven here against text this file owns —
+/// every case in the loop's verification contract is one of them, and
+/// none of them needs a hand-edit of the spec to run.
+fn entry_with(done: bool, body: &str) -> Entry {
+    parse_entry(done, &format!("`docs/design/tui-read-v0.md:5` — {body}"))
+}
+
+/// The claim three of the queue's entries are about, and what the doc
+/// says about it once the sentence is honest.
+const CLAIM: &str = "the crate is not in the tree";
+const NOW: &str = "the crate is in the tree and ships five suites";
+
+#[test]
+fn a_closure_is_held_to_the_text_it_claims() {
+    let exists = ["a_fixture_that_bites".to_string()];
+    let still_false = format!("the status still says {CLAIM}");
+    let corrected = format!("the status now says {NOW}");
+
+    let by_test = entry_with(
+        true,
+        &format!("\"{CLAIM}\" — held, closed by `a_fixture_that_bites`"),
+    );
+    assert_eq!(
+        anchor_fault(&by_test, &still_false),
+        None,
+        "an entry closed by a test is about a claim that still stands, so its \
+         words are what the doc holds"
+    );
+    assert_eq!(
+        closed_entry_fault(&by_test, &exists, &still_false),
+        None,
+        "a closed entry naming a fixture that exists passes. Getting this \
+         backwards refuses every correctly closed entry"
+    );
+
+    let invented = entry_with(
+        true,
+        &format!("\"{CLAIM}\" — closed by `a_fixture_nobody_wrote`"),
+    );
+    let fault = closed_entry_fault(&invented, &exists, &still_false)
+        .expect("a name that resolves to nothing is not a closure");
+    assert!(
+        fault.contains("has to exist under crates/"),
+        "an invented fixture name fails on the existence assert, not on the \
+         anchor: {fault}"
+    );
+
+    let correction = entry_with(
+        true,
+        &format!("\"{CLAIM}\" — restated to match the tree, corrected: \"{NOW}\""),
+    );
+    assert_eq!(
+        anchor_fault(&correction, &corrected),
+        None,
+        "a correction closes an entry by putting new words where the claim was, \
+         so the claim's absence and the correction's presence are both required"
+    );
+    assert_eq!(
+        closed_entry_fault(&correction, &[], &corrected),
+        None,
+        "the closure rule reads the anchor for the same two things the drift \
+         rule does, and does not disagree with it"
+    );
+
+    let fault = anchor_fault(&correction, &still_false)
+        .expect("quoting new words while the claim stands corrects nothing");
+    assert!(
+        fault.contains("corrects nothing"),
+        "a correction is the claim leaving the doc, and the gate holds it to that: \
+         {fault}"
+    );
+
+    let fault = closed_entry_fault(&correction, &[], &corrected.replace(NOW, "something else"))
+        .expect("a correction quoting words the doc never got is not evidence");
+    assert!(
+        fault.contains("not in the doc next to the anchor"),
+        "the quoted words are what the correction is evidence of: {fault}"
+    );
+
+    let open = entry_with(false, &format!("\"{CLAIM}\" — what closing it takes"));
+    assert_eq!(
+        anchor_fault(&open, &still_false),
+        None,
+        "an open entry points at a claim that is still in the doc"
+    );
+    let fault = anchor_fault(&open, &corrected)
+        .expect("the claim left the doc and the entry still describes it");
+    assert!(
+        fault.contains("close the entry as a correction"),
+        "the failure says how to clear it, and clearing it as a correction is \
+         the honest way once the sentence is rewritten: {fault}"
+    );
+
+    let neither = entry_with(true, &format!("\"{CLAIM}\" — and that is the shape of it"));
+    let fault = closed_entry_fault(&neither, &[], &still_false).expect("no closure at all");
+    assert!(fault.contains("says neither"), "{fault}");
 }
 
 #[test]
