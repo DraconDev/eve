@@ -183,7 +183,10 @@ fn draw_help(frame: &mut Frame, view: &SessionView, area: Rect) {
     if entries.is_empty() {
         return;
     }
-    let body_height = usize::from(area.height.saturating_sub(2));
+    // The shared rule, not the arithmetic: the driver's scroll bound and
+    // this panel's geometry have to be the same number, and the driver
+    // gets it from `overlay_body_height` too.
+    let body_height = usize::from(crate::layout::overlay_body_height(area.height));
 
     // Every row of the panel, then the window into them.
     //

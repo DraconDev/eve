@@ -6610,6 +6610,68 @@ mod tests {
         );
     }
 
+    /// Esc closes an open overlay instead of leaving the surface.
+    ///
+    /// Both panels *say* "esc closes" in their own title, so Esc has to
+    /// do that. It did not: the driver's pre-session guard consulted only
+    /// the permission and the palette, so with the help overlay up — or
+    /// the diff panel, which has the same shape — Esc returned `QUIT` and
+    /// tore down the terminal session under a panel promising otherwise.
+    ///
+    /// The test is a test of the *driver*, not of `handle_key`, because
+    /// the bug was above `handle_key`: the key never reached it. Both
+    /// overlays are checked, since a guard that names one of them and not
+    /// the other is exactly the shape of the original mistake.
+    #[test]
+    fn escape_closes_an_open_overlay_rather_than_leaving_the_surface() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+
+        // The help overlay, opened the way an operator opens it.
+        // `type_line` submits, so there is no Enter to add: sending one
+        // would open the palette on top and this would be testing the
+        // palette's Esc rather than the help overlay's.
+        type_line(&mut session, "/help");
+        assert!(
+            session.view.help_is_open(),
+            "`/help` opens the overlay, so the key it advertises has to work"
+        );
+        assert!(
+            !crate::tui_step(&mut session, escape(), &mut draw).quit,
+            "Esc with the help overlay open closes it rather than leaving"
+        );
+        assert!(
+            !session.view.help_is_open(),
+            "and the overlay is dismissed, not stranded"
+        );
+
+        // The diff panel, the same shape and the same hole.
+        session.view.show_diff("a.txt", "one\n", "two\n");
+        assert!(
+            session.view.diff_is_open(),
+            "recording an edit opens the diff"
+        );
+        assert!(
+            !crate::tui_step(&mut session, escape(), &mut draw).quit,
+            "Esc with the diff panel open closes it rather than leaving"
+        );
+        assert!(
+            !session.view.diff_is_open(),
+            "and the panel is dismissed, not stranded"
+        );
+
+        // With every overlay closed, Esc still leaves — otherwise the fix
+        // would have turned the way out of the surface off.
+        assert!(
+            crate::tui_step(&mut session, escape(), &mut draw).quit,
+            "an idle surface still leaves on Esc"
+        );
+    }
+
     /// Esc leaves the terminal surface, unless something modal is up.
     ///
     /// The surface needs a way out that is not a chord, and Esc is the

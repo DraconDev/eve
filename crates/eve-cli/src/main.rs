@@ -2126,10 +2126,22 @@ pub(crate) fn tui_step(
         return session::KeyResult::NOTHING;
     };
     // Esc leaves the surface, but only when nothing modal is up: with an
-    // approval pending or the palette open, Esc is how the operator
-    // cancels *that*, and swallowing it into a quit would throw away the
-    // prompt instead of dismissing it. Ctrl-C and Ctrl-D always quit.
-    if input == InputKey::Esc && chat.view.permission().is_none() && !chat.view.palette_is_open() {
+    // approval pending, the palette, the help overlay or the diff panel
+    // open, Esc is how the operator cancels *that*, and swallowing it into
+    // a quit would throw away the prompt instead of dismissing it, or
+    // tear down the session under a panel that says "esc closes".
+    // Ctrl-C and Ctrl-D always quit.
+    //
+    // Every overlay has to be named here. The view already knows which
+    // are up, and the session already routes the key to them; this guard
+    // is the one place that decides whether Esc leaves at all, so an
+    // overlay that is not listed does not merely fail to close — it
+    // advertises a key that quits.
+    let modal_is_up = chat.view.permission().is_some()
+        || chat.view.palette_is_open()
+        || chat.view.help_is_open()
+        || chat.view.diff_is_open();
+    if input == InputKey::Esc && !modal_is_up {
         return session::KeyResult::QUIT;
     }
     chat.handle_key(input, draw)

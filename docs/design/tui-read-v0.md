@@ -498,8 +498,14 @@ would be a second reader of a format with one author.
 `CommandRegistry::help_entries()` produces that structure, and `help()` is
 now **derived from it** rather than walking the specs a second time — so
 the overlay and `eve help` on a pipe describe the same list, in the same
-order, with the same markers. The registry's own fixtures pin that text
-and were run against the derived version unchanged.
+order, with the same markers. The registry's existing help fixture pins
+the markers each of its named commands carries, and the session's
+`exec_turn("/help")` fixture pins the projection a headless turn returns;
+both were run against the derived version unchanged. Neither is a
+byte-for-byte snapshot of the whole listing — what holds the text exactly
+is that the old and new formatters are the same two `format!` strings
+re-fed the same fields, which is an argument from the code rather than a
+gate.
 
 `/help` still pushes the text into the transcript, because the overlay
 cannot answer three questions the transcript can: what survives the
