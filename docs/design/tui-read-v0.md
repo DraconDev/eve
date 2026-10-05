@@ -279,12 +279,33 @@ every line in the session, on every frame. `view::RowCounts` holds
 `rows: Vec<u16>` indexed as the transcript's lines are, so the walk is
 arithmetic and only the lines the window actually shows are touched.
 
-The cache is keyed on a **revision, not a line count**. A streamed answer grows
-its last assistant line in place, so the line count standing still is not
-evidence that the count still holds. The view bumps a revision and records the
-lowest line index that changed, so a chunk re-counts one line rather than the
-session — a cache that dropped to zero on each chunk would re-wrap the whole
-history once per chunk, which is the cost the cache exists to remove.
+The cache is keyed on **what changed, not on a line count**. A streamed answer
+grows its last assistant line in place, so the line count standing still is not
+evidence that the count still holds. Every transcript mutation marks each cached
+width with the lowest line index that changed, so a chunk re-counts one line
+rather than the session — a cache that dropped to zero on each chunk would
+re-wrap the whole history once per chunk, which is the cost the cache exists to
+remove. Measured: 50 chunks over a 2,000-line session cost 449 µs in total, ~9 µs
+each.
+
+That watermark has to be **per width, and it was not, at first**. Re-counting one
+width absorbs only that width's pending changes, so a single watermark held on
+the view was consumed by whichever width was asked first: the second width read
+"nothing has changed", kept its stale prefix, and re-stamped it as current. The
+count still came back, the bound was still set, the frame still drew — and the
+session carried a scroll bound from counts that had stopped describing it, one
+row more wrong with every chunk. The fixture that existed could not see it,
+because it re-fit the first width straight after the chunk, so the interleaving
+that breaks it never happened. `the_counts_of_every_width_survive_each_other`
+now fits both widths, mutates, and refreshes the *other* one first;
+`the_window_is_still_exact_after_the_widths_interleave` asserts the drawing too,
+since a stale count is invisible in a number and visible as a window one row out
+of place. Both fail if the watermark is shared again.
+
+A `Vec<u16>` per width is kept for a bounded number of widths, least recently
+used first: a drag-resize can visit more widths than any terminal really uses,
+and each entry costs a vector as long as the transcript. Eight are kept, and a
+width evicted this way simply re-counts when it next appears.
 
 An entry that ends above the window is skipped on its **count**, never on its
 rows. Building styled rows for each of them — an owned `String` per wrapped row

@@ -338,16 +338,6 @@ pub struct SessionView {
     max_scroll: u16,
     /// A navigation letter waiting to find out whether it is repeated.
     pending: Option<char>,
-    /// Bumped whenever a transcript line's text changes, in place or by
-    /// append, along with the lowest line index that changed.
-    ///
-    /// The wrap-count cache is keyed on this, and it cannot be keyed on
-    /// the number of lines: a streamed answer grows the *last* assistant
-    /// line in place, so a session can change what its rows wrap to while
-    /// its line count stands still. `changed_from` is what lets a stream
-    /// of chunks re-count one line rather than the whole session.
-    revision: u64,
-    changed_from: usize,
     /// How many rows each transcript line occupies, per width.
     row_counts: RowCounts,
 }
@@ -368,10 +358,18 @@ pub struct SessionView {
 /// in the session, on every frame. With the counts here, the walk is
 /// arithmetic and the only lines whose text is touched are the ones the
 /// window actually shows.
+///
+/// Each entry also keeps **its own** watermark: the lowest line index
+/// whose change it has not yet absorbed. That has to be per entry and not
+/// one number on the view, because re-counting a width absorbs only that
+/// width's pending changes. A single shared watermark is consumed by
+/// whichever width revalidates first, and every other width then reads
+/// "nothing changed" and re-stamps its stale counts as fresh — a scroll
+/// bound that silently stops describing the session.
 #[derive(Debug, Default)]
 pub struct RowCounts {
-    /// One entry per width seen. A terminal has one width and a
-    /// drag-resize produces a bounded handful of others.
+    /// One entry per width seen, least recently used last. A terminal has
+    /// one width; a drag-resize produces a bounded handful of others.
     entries: Vec<RowCount>,
 }
 
@@ -379,8 +377,6 @@ pub struct RowCounts {
 #[derive(Debug)]
 struct RowCount {
     width: u16,
-    /// The view revision these counts were taken at.
-    revision: u64,
     /// Rows per line, indexed as the transcript's lines are. `rows[i]` is
     /// meaningful only for `i < valid`.
     rows: Vec<u16>,
@@ -388,26 +384,44 @@ struct RowCount {
     /// only its last line, so this tracks the counts as the answer grows
     /// instead of dropping to zero on every chunk.
     valid: usize,
+    /// The lowest line index changed since this entry last absorbed the
+    /// changes, or `usize::MAX` when it has absorbed them all — which is
+    /// exactly the condition under which the entry is entirely fresh.
+    pending: usize,
+    /// Bumped when the entry is read or written, so the least recently
+    /// used one can be the one evicted.
+    used: u64,
 }
 
 impl RowCounts {
+    /// Records that line `from` changed, for every width that has not yet
+    /// absorbed it.
+    ///
+    /// Called at the point the transcript is mutated rather than being
+    /// read back later, because the information is about which lines
+    /// moved — not about when anyone looked.
+    pub(crate) fn note_changed(&mut self, from: usize) {
+        for entry in &mut self.entries {
+            entry.pending = entry.pending.min(from);
+        }
+    }
+
     /// The counts for `width`, if any were taken.
-    pub fn for_width(&self, width: u16) -> Option<(u64, &[u16], usize)> {
+    pub fn for_width(&self, width: u16) -> Option<(usize, &[u16], usize)> {
         self.entries
             .iter()
             .find(|entry| entry.width == width)
-            .map(|entry| (entry.revision, entry.rows.as_slice(), entry.valid))
+            .map(|entry| (entry.valid, entry.rows.as_slice(), entry.pending))
     }
 
-    /// The total rows for `width`, but only if they were counted at
-    /// `revision`.
+    /// The total rows for `width`, but only if nothing is pending.
     ///
-    /// The revision is checked on read rather than cleared on write
-    /// because a streamed answer changes the transcript without the
-    /// renderer being asked to count anything.
-    pub fn total(&self, width: u16, revision: u64) -> Option<u16> {
+    /// "Nothing pending" is the whole freshness test. There is no separate
+    /// revision to keep in step: an entry is stale exactly when some line
+    /// has changed since it last absorbed them.
+    pub fn total(&self, width: u16) -> Option<u16> {
         let entry = self.entries.iter().find(|entry| entry.width == width)?;
-        (entry.revision == revision).then(|| saturating_sum(&entry.rows))
+        (entry.pending == usize::MAX).then(|| saturating_sum(&entry.rows))
     }
 
     /// Moves the counts for `width` out, for a caller that has to hold
@@ -415,21 +429,46 @@ impl RowCounts {
     ///
     /// The view cannot lend out its counts and its lines at once, and a
     /// caller that re-counts needs both.
-    pub fn take(&mut self, width: u16) -> Option<(u64, Vec<u16>, usize)> {
+    pub fn take(&mut self, width: u16) -> Option<(usize, Vec<u16>, usize)> {
         let index = self.entries.iter().position(|entry| entry.width == width)?;
         let entry = self.entries.remove(index);
-        Some((entry.revision, entry.rows, entry.valid))
+        Some((entry.valid, entry.rows, entry.pending))
     }
 
-    /// Records counts for `width`, replacing any it held.
-    pub fn set(&mut self, width: u16, revision: u64, rows: Vec<u16>, valid: usize) {
+    /// Records counts for `width`, which by construction have absorbed
+    /// every change noted so far.
+    pub fn set(&mut self, width: u16, rows: Vec<u16>, valid: usize) {
+        // The stamp is one past the highest in use, so it is derived
+        // rather than kept as a field that could drift from the entries.
+        let used = self
+            .entries
+            .iter()
+            .map(|entry| entry.used)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         self.entries.retain(|entry| entry.width != width);
         self.entries.push(RowCount {
             width,
-            revision,
             rows,
             valid,
+            pending: usize::MAX,
+            used,
         });
+        // A drag-resize can visit more widths than any terminal is
+        // really using, and each entry costs a vector as long as the
+        // transcript. Bounded, least recently used first.
+        const WIDTHS_KEPT: usize = 8;
+        while self.entries.len() > WIDTHS_KEPT {
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.used)
+                .map(|(index, _)| index)
+                .expect("a non-empty vector has a minimum");
+            self.entries.remove(oldest);
+        }
     }
 
     /// How many widths are held.
@@ -466,12 +505,6 @@ impl Default for SessionView {
             viewport: 0,
             max_scroll: 0,
             pending: None,
-            revision: 0,
-            // Nothing has changed yet, so there is no line whose count
-            // needs re-taking. `0` would mean "every line is stale" and
-            // would make an empty view re-count on its first frame for no
-            // reason.
-            changed_from: usize::MAX,
             row_counts: RowCounts::default(),
         }
     }
@@ -785,24 +818,6 @@ impl SessionView {
         &self.lines
     }
 
-    /// The transcript's revision: bumped by anything that changes what
-    /// its lines wrap to.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    /// The lowest line index whose text changed since the counts were
-    /// last taken. Counts below it are still good.
-    pub fn changed_from(&self) -> usize {
-        self.changed_from
-    }
-
-    /// Records that the row counts now cover the whole transcript, so the
-    /// renderer does not have to assume it.
-    pub fn clear_changed_from(&mut self) {
-        self.changed_from = usize::MAX;
-    }
-
     /// The renderer's width-keyed row counts, for reading and writing.
     pub fn row_counts(&self) -> &RowCounts {
         &self.row_counts
@@ -941,21 +956,20 @@ impl SessionView {
         true
     }
 
-    /// Marks the transcript as changed from `line` onwards, so a cached
-    /// row count taken before this point is known to be stale.
+    /// Marks the transcript as changed from `line` onwards, so that a
+    /// cached row count is known to be stale below that index.
     ///
-    /// The line index is kept rather than only the counter so that a
-    /// stream of chunks re-counts one line instead of the session: every
-    /// chunk appends to the last assistant line, and a cache that had to
-    /// drop to zero on each of them would re-wrap the whole history once
-    /// per chunk, which is the cost this cache exists to remove.
+    /// The line index is kept rather than only a counter so that a stream
+    /// of chunks re-counts one line instead of the session: every chunk
+    /// appends to the last assistant line, and a cache that had to drop
+    /// to zero on each of them would re-wrap the whole history once per
+    /// chunk, which is the cost this cache exists to remove.
     ///
-    /// Saturating rather than wrapping: a u64 of streamed chunks is not
-    /// reachable, and a wrapped counter would silently re-validate a
-    /// stale count as if it were fresh.
+    /// Every cached width is marked, not just one, because the renderer
+    /// asks for one width at a time and a width that was not asked for
+    /// still has to learn that it went stale.
     fn bump_revision(&mut self, line: usize) {
-        self.revision = self.revision.saturating_add(1);
-        self.changed_from = self.changed_from.min(line);
+        self.row_counts.note_changed(line);
     }
 
     pub fn copy_text(&self) -> String {

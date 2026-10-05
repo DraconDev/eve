@@ -41,13 +41,6 @@ pub(crate) mod test_counting {
         }
     }
 
-    /// One styled row was built by the renderer.
-    pub(crate) fn note_row() {
-        if ARMED.with(|armed| armed.get()) {
-            ROWS_BUILT.with(|rows| rows.set(rows.get() + 1));
-        }
-    }
-
     /// One line was wrapped to find out how many rows it occupies.
     pub(crate) fn note_count() {
         if ARMED.with(|armed| armed.get()) {

@@ -191,14 +191,14 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
     let history = usize::from(transcript_rows_readonly(view, area.width));
     let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
     let mut skipped = view.scroll_offset().min(reachable);
-    // The per-line counts, when the cache is fresh. Walking the session
-    // to find the window is arithmetic against these; without them it
-    // would wrap — and clean a copy of — every line it passes, which is
-    // the whole cost this removes.
+    // The per-line counts, when this width's entry has absorbed every
+    // change. Walking the session to find the window is arithmetic
+    // against these; without them it would wrap — and clean a copy of —
+    // every line it passes, which is the whole cost this removes.
     let counts = view
         .row_counts()
         .for_width(area.width)
-        .filter(|(at, _, _)| *at == view.revision())
+        .filter(|&(_, _, pending)| pending == usize::MAX)
         .map(|(_, rows, _)| rows);
     for (index, entry) in lines.iter().enumerate().rev() {
         if budget_left == 0 {
@@ -678,6 +678,20 @@ mod tests {
     /// care about; styles are asserted through the rendered buffer.
     fn joined(spans: &[Span<'_>]) -> String {
         spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    /// The rows of one rectangle, trimmed, which is what a region-scoped
+    /// fixture needs: the transcript does not start at row 0.
+    fn text_in(buffer: &Buffer, region: Rect) -> Vec<String> {
+        (0..region.height)
+            .map(|row| {
+                (0..region.width)
+                    .map(|column| buffer[(region.x + column, region.y + row)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     fn text_of(buffer: &Buffer) -> String {
@@ -2304,13 +2318,6 @@ mod tests {
         );
     }
 
-    /// Whether any cell in a row carries a colour, for the code run —
-    /// the table says "distinct color", and a run differing only by
-    /// emphasis would not be scannable in a terminal.
-    fn row_has_color(buffer: &Buffer, y: u16) -> bool {
-        (0..buffer.area.width).any(|x| buffer[(x, y)].style().fg.is_some())
-    }
-
     /// The column a needle starts at in a row, so a style can be asserted
     /// on the characters themselves.
     ///
@@ -2909,5 +2916,118 @@ mod tests {
         )
         .transcript
         .height
+    }
+
+    /// Every cached width survives every other width's re-counting.
+    ///
+    /// The watermark that says "this width's counts are stale below here"
+    /// has to belong to the width, not to the view. A shared one is
+    /// consumed by whichever width is asked first: the second width reads
+    /// "nothing has changed", keeps its stale prefix, and re-stamps it as
+    /// fresh. Nothing looks wrong afterwards — the count is returned, the
+    /// scroll bound is set, the frame draws — and the session carries a
+    /// bound computed from counts that stopped describing it, one row more
+    /// wrong with every chunk.
+    ///
+    /// The fixture that already existed could not see this: it re-fits the
+    /// first width straight after the chunk, so that width is refreshed
+    /// before the second one recounts, and the interleaving that breaks it
+    /// never happens. So both widths are fitted, the transcript moves, and
+    /// the *other* width is refreshed first.
+    #[test]
+    fn the_counts_of_every_width_survive_each_other() {
+        let (first, second) = (80u16, 61u16);
+
+        /// The cached count for `width`, and the count of the truth.
+        fn check(view: &mut SessionView, width: u16, round: usize, order: &str) {
+            let cached = crate::layout::transcript_rows(view, width);
+            let truth = crate::layout::count_transcript_rows(view, width);
+            assert_eq!(
+                cached, truth,
+                "round {round}, {order}: the cached count at {width} is the count"
+            );
+        }
+
+        for order in ["the other width first", "the same width twice"] {
+            let mut view = long_session(20);
+            // Both widths fitted, so both hold entries.
+            crate::layout::transcript_rows(&mut view, first);
+            crate::layout::transcript_rows(&mut view, second);
+
+            for round in 0..4 {
+                // A streamed chunk, which is the change that makes a
+                // width stale without changing how many lines there are.
+                view.append_chunk(
+                    " and a great deal more text arrives, long enough that \
+                     this one line is now several rows rather than one",
+                );
+                if order == "the other width first" {
+                    crate::layout::transcript_rows(&mut view, second);
+                    check(&mut view, first, round, order);
+                } else {
+                    crate::layout::transcript_rows(&mut view, first);
+                    check(&mut view, first, round, order);
+                }
+                check(&mut view, second, round, order);
+            }
+        }
+    }
+
+    /// The drawn window is still the transcript's slice after the widths
+    /// have been interleaved.
+    ///
+    /// The cache defect above is invisible in a count: it returns a number
+    /// and the frame draws. It shows as a window one row out of place, so
+    /// this asserts the drawing, not the count — at an offset chosen so
+    /// the error cannot land on a row boundary and look right.
+    #[test]
+    fn the_window_is_still_exact_after_the_widths_interleave() {
+        let (first, second) = (80u16, 61u16);
+        let (width, height) = (80u16, 24u16);
+        let mut view = long_session(20);
+        crate::layout::transcript_rows(&mut view, first);
+        crate::layout::transcript_rows(&mut view, second);
+
+        for round in 0..3 {
+            view.append_chunk(
+                " and a great deal more text arrives, long enough that this \
+                 one line is now several rows rather than one",
+            );
+            // Refresh the width the frame is not drawn at, first.
+            crate::layout::transcript_rows(&mut view, second);
+            fitted(&mut view, width, height);
+
+            let all_rows: Vec<String> = view
+                .lines()
+                .iter()
+                .flat_map(|line| entry_rows(line, width))
+                .map(|row| joined(&row.spans).trim_end().to_string())
+                .collect();
+            let offset = view.max_scroll() / 2;
+            view.scroll_up(offset);
+            // Read the transcript's own rectangle out of the frame rather
+            // than its first N rows: the region does not start at row 0,
+            // and a fixture that assumes it does compares against the
+            // composer box and fails for the wrong reason.
+            let region = crate::layout::regions(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                &view,
+            )
+            .transcript;
+            let drawn = text_in(&draw_view(&view, width, height), region);
+            let end = all_rows.len() - usize::from(offset);
+            let start = end.saturating_sub(usize::from(region.height));
+            assert_eq!(
+                drawn,
+                all_rows[start..end],
+                "round {round}: the window must be the transcript's rows {start}..{end}"
+            );
+            view.scroll_down(offset);
+        }
     }
 }

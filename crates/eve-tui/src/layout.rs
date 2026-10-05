@@ -581,52 +581,54 @@ fn saturating_total(rows: &[u16]) -> u16 {
         .max(1)
 }
 
-/// Every row the transcript occupies at `width`, counted once and then
-/// remembered until the transcript changes.
+/// [`count_transcript_rows`], remembered per width until the transcript
+/// changes.
 ///
 /// Width-keyed because the count is the only input, and remembered
 /// because the transcript changes on every streamed chunk while the
-/// terminal's width does not. The revision is part of the key: an answer
-/// still arriving grows its last line in place, so the line count
-/// standing still is not evidence that the count still holds.
+/// terminal's width does not.
 ///
 /// Only the tail is re-counted. A stream of chunks appends to the last
-/// line, so `changed_from` names one line and the counts for everything
-/// before it survive — a cache that dropped to zero on each chunk would
-/// re-wrap the whole history once per chunk, which is the cost this
-/// exists to remove.
+/// line, so the lowest changed line names one line and the counts for
+/// everything before it survive — a cache that dropped to zero on each
+/// chunk would re-wrap the whole history once per chunk, which is the
+/// cost this exists to remove.
+///
+/// The watermark comes from **this width's own** cache entry, not from
+/// the view. Re-counting one width absorbs only that width's pending
+/// changes, so a shared watermark would let whichever width revalidates
+/// first erase the record for every other: the next width would read
+/// "nothing has changed", keep its stale prefix, and re-stamp it as
+/// fresh. The session would then carry a scroll bound computed from
+/// counts that stopped describing it, growing more wrong with every
+/// chunk — the defect `the_counts_of_every_width_survive_each_other`
+/// pins.
 pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
-    let revision = view.revision();
-    if let Some(total) = view.row_counts().total(width, revision) {
+    if let Some(total) = view.row_counts().total(width) {
         return total;
     }
-    let changed_from = view.changed_from();
     let lines = view.lines().len();
     // The counts are moved out rather than read in place: the view
     // cannot lend its counts and its transcript at the same time, and
     // filling the tail needs both.
-    let mut rows =
-        view.row_counts_mut()
-            .take(width)
-            .map_or_else(Vec::new, |(_, mut rows, valid)| {
-                rows.truncate(valid.min(lines));
-                rows
-            });
-    if changed_from < rows.len() {
-        rows.truncate(changed_from);
-    }
+    let (valid, mut rows, pending) = view
+        .row_counts_mut()
+        .take(width)
+        .map_or((0, Vec::new(), 0), |(valid, rows, pending)| {
+            (valid, rows, pending)
+        });
+    // Good as far as the entry knew, and no further than what has since
+    // changed: below either boundary the counts are stale.
+    rows.truncate(valid.min(lines).min(pending));
     let width = usize::from(width);
     rows.reserve(lines.saturating_sub(rows.len()));
     for index in rows.len()..lines {
         rows.push(entry_row_count(&view.lines()[index], width));
     }
     let total = saturating_total(&rows);
-    view.clear_changed_from();
-    view.row_counts_mut()
-        .set(width as u16, revision, rows, lines);
+    view.row_counts_mut().set(width as u16, rows, lines);
     total
 }
-
 /// The rows at `width`, from the cache when it is fresh and counted when
 /// it is not, without taking a mutable borrow.
 ///
@@ -637,7 +639,7 @@ pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
 /// do — is still correct, only not faster.
 pub(crate) fn transcript_rows_readonly(view: &SessionView, width: u16) -> u16 {
     view.row_counts()
-        .total(width, view.revision())
+        .total(width)
         .unwrap_or_else(|| count_transcript_rows(view, width))
 }
 
