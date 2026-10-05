@@ -141,25 +141,64 @@ pub fn leave_steps() -> Vec<TerminalStep> {
 
 /// Enters raw mode, the alternate screen, and mouse capture on stdout.
 ///
-/// On failure it undoes what it applied, by running the *leave* steps it
-/// has not yet outgrown — the same list the teardown runs, in the same
-/// order — so a half-set-up terminal is undone the same way a fully set
-/// one is. The alternate screen is left before raw mode is disabled, so
-/// an operator who hits an error here gets a usable shell rather than a
-/// shell echoing at them invisibly.
+/// On failure it undoes what it applied, by running the **tail** of the
+/// leave list that matches the steps it got through — newest applied
+/// first. The two lists are mirror images rather than the same list,
+/// because a teardown unwinds the setup, so undoing enter steps `0..=i`
+/// is the tail of `leave_steps` and not its head; [`rollback_steps`] is
+/// where that selection lives and why getting it wrong would leave an
+/// operator in raw mode on every failure path. The alternate screen is
+/// always left before raw mode is disabled, so an operator who hits an
+/// error here gets a usable shell rather than one echoing at them
+/// invisibly.
 pub fn enter_stdout() -> Result<(), String> {
     let steps = enter_steps();
-    for (index, (name, step)) in steps.iter().enumerate() {
+    for (index, (_name, step)) in steps.iter().enumerate() {
         if let Err(error) = step() {
             // Undo this step and everything before it, newest first.
-            for (_, undo) in leave_steps().into_iter().take(index + 1).rev() {
+            for (_, undo) in rollback_steps(index) {
                 let _ = undo();
             }
             return Err(error);
         }
-        let _ = name;
     }
     Ok(())
+}
+
+/// The leave steps that undo enter steps `0..=index`, newest first.
+///
+/// **The two lists are mirror images, not the same list.** `leave_steps`
+/// is `enter_steps` reversed, because a teardown unwinds the setup: the
+/// step applied last is undone first. So undoing enter steps `0..=index`
+/// is the *tail* of `leave_steps`, not its head.
+///
+/// Getting that wrong is not a cosmetic slip. Taking the head instead
+/// leaves [`enter_stdout`] failing to undo raw mode — an operator on a
+/// server they do not own, left with a terminal echoing at them, which is
+/// the single failure this module exists to prevent. So the selection is
+/// its own named function rather than a slice expression buried in the
+/// error path, and it is asserted by name for every failing index.
+///
+/// `index` is the index of the step that *failed*; it may be as large as
+/// `enter_steps().len() - 1`, and anything past that is treated as the
+/// last step rather than panicking, because a rollback that panics leaves
+/// the terminal in exactly the state it was meant to escape.
+pub fn rollback_steps(index: usize) -> Vec<TerminalStep> {
+    let leave = leave_steps();
+    if leave.is_empty() {
+        return leave;
+    }
+    let applied = index
+        .saturating_add(1)
+        .min(enter_steps().len())
+        .min(leave.len());
+    // The tail `applied` steps, in the order `leave_steps` already lists
+    // them — which is newest-applied first. No `.rev()` here: the tail is
+    // already the right sequence, and reversing it would undo cooked
+    // mode *before* leaving the alternate screen, which is precisely the
+    // order the lifecycle is written to avoid.
+    let skip = leave.len() - applied;
+    leave.into_iter().skip(skip).take(applied).collect()
 }
 
 /// Leaves mouse capture, the alternate screen, and raw mode. Idempotent:
@@ -389,31 +428,64 @@ mod tests {
 
     /// A setup that fails halfway undoes exactly what it applied.
     ///
-    /// The undo list is the *leave* list rather than a hand-written
-    /// subset, so a step added to the teardown is undone by the same code
-    /// that a successful run would use — which is what stops "undid
-    /// everything except the thing added last" from being possible.
+    /// Asserted **by step name, for every failing index**, because the
+    /// bug this pins is a wrong slice rather than a missing step: an
+    /// earlier version took the *head* of the leave list where it needed
+    /// the tail, so a failure at any index ran "mouse capture" and never
+    /// ran "cooked mode" — leaving the terminal in raw mode on every
+    /// failure path, which is the single thing this module exists to
+    /// prevent and which the name-order test above cannot see.
+    ///
+    /// The counter version of this fixture was worse than nothing: it
+    /// built a log that no step ever wrote to and asserted on it, so it
+    /// could not fail. Names come from the same [`rollback_steps`] the
+    /// real error path calls, so the test and the rollback cannot drift.
     #[test]
-    fn a_setup_that_fails_undoes_the_steps_it_managed_to_apply() {
-        let log = Arc::new(AtomicUsize::new(0));
+    fn a_failed_setup_undoes_every_step_it_applied_newest_first() {
+        let expected: [&[&str]; 3] = [
+            &["cooked mode"],
+            &["alternate screen", "cooked mode"],
+            &["mouse capture", "alternate screen", "cooked mode"],
+        ];
+        for (index, want) in expected.iter().enumerate() {
+            let got: Vec<&str> = rollback_steps(index)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(
+                got, *want,
+                "failing at enter step {index}: the rollback is the tail of the \
+                 leave list, newest first, and never the head"
+            );
+        }
+
+        // And every failing index names raw mode's undo. This is the
+        // assertion the earlier fixture could not make, and it is the one
+        // that matters: raw mode is what must never be left on.
         let enter = enter_steps();
-        let fail_at = 2usize;
-        let mut applied = 0usize;
-        for (_, step) in enter.iter() {
-            let result = step();
-            let _ = result;
-            applied += 1;
-            if applied == fail_at + 1 {
-                break;
-            }
+        for index in 0..enter.len() {
+            let names: Vec<&str> = rollback_steps(index)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert!(
+                names.contains(&"cooked mode"),
+                "failing at enter step {index} ({}) still leaves raw mode on: {names:?}",
+                enter[index].0
+            );
         }
-        // The real setup's own undo, run the way `enter_stdout` runs it.
-        for (_, undo) in leave_steps().into_iter().take(fail_at + 1).rev() {
-            let _ = undo();
-        }
-        assert!(
-            log.load(Ordering::SeqCst) <= 1,
-            "a rollback on a host with no tty touches stdout at most once"
+
+        // An index past the end rolls the whole thing back rather than
+        // panicking: a rollback that panics is the state it was meant to
+        // escape.
+        let all: Vec<&str> = rollback_steps(usize::MAX)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            all,
+            vec!["mouse capture", "alternate screen", "cooked mode"],
+            "an out-of-range index undoes everything rather than panicking"
         );
     }
 }

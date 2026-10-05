@@ -582,8 +582,16 @@ it was released. `the_teardown_runs_once_even_when_restored_before_the_drop`
 runs the real step list through a recording guard and asserts `restore()`
 followed by `drop()` runs each step exactly once, because "restore, then
 drop" is the driver's ordinary path rather than an odd one. A setup that
-fails halfway undoes the steps it applied by running that same leave list,
-so "undid everything except the thing added last" cannot happen.
+fails halfway undoes the steps it applied, by running the **tail** of that
+same leave list — the two are mirror images rather than the same list,
+because a teardown unwinds the setup, so undoing enter steps `0..=i` is the
+tail of `leave_steps` and not its head. `rollback_steps` is that selection,
+named and separate from the error path precisely because getting it wrong
+leaves raw mode on: an earlier version took the head, undid `mouse
+capture` where it needed `cooked mode`, and left an operator in the state
+this module exists to prevent on every failure path. It is asserted by step
+name for every failing index — the assertion a name-order test cannot make,
+and one a counter wired to nothing cannot make at all.
 
 Checked on a real terminal as well, since the step list cannot prove that
 a syscall reached a pty: tmux 3.6a reports whether an application has
