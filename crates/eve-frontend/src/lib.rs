@@ -17,6 +17,20 @@ use eve_core::segments::replay_session_dir;
 pub mod contrib;
 pub mod headless;
 
+/// The shared presentation-neutral view model: the session state every
+/// surface draws from, and the state machine behind it.
+///
+/// It lives here rather than in a web crate because it is not a web
+/// thing. The browser workbench was the first consumer and gave the
+/// module its name, and then the terminal and the CLI started depending
+/// on a crate called `eve-web` for a model that has no transport, no
+/// socket and no markup in it — so a terminal binary's dependency graph
+/// claimed to reach the web. The frontend host contract is where
+/// transport-independent state belongs: `eve-frontend` already promises
+/// "frontends are readers", and the view model is what every reader
+/// projects into.
+pub mod view;
+
 /// Contract parameter types re-exported so independent frontends
 /// depend on `eve-frontend` alone: nothing here requires naming
 /// `eve-core` (or any rendering internals) to drive the contract.

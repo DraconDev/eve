@@ -7,10 +7,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-# Pixels-only rule: the view model is borrowed from the surface that
-# already owns it. No journal, lock, quota, provider or dispatch state
-# is reachable from this crate — those stay behind `eve_frontend`.
-eve-web = { path = "../eve-web" }
+# Pixels-only rule: the view model is borrowed from the crate that owns
+# it, and that crate is not a web surface. No journal, lock, quota,
+# provider or dispatch state is reachable from here — those stay behind
+# `eve-core` — and no web workbench is in the dependency graph at all,
+# so a terminal binary does not claim to depend on the web.
+eve-frontend = { path = "../eve-frontend" }
 ratatui = "0.29"
 crossterm = "0.28.1"
 # Display widths, so the cursor and the height count agree with what is

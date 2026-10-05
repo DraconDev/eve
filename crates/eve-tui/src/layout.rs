@@ -7,7 +7,7 @@
 //! the permission hint survives a narrow window) are exactly the ones
 //! that are painful to check by eye over ssh.
 
-use eve_web::view::{ChatLine, Role, SessionView};
+use eve_frontend::view::{ChatLine, Role, SessionView};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
@@ -786,7 +786,7 @@ pub(crate) fn shares_a_cell(one: Rect, other: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eve_web::view::ToolStatus;
+    use eve_frontend::view::ToolStatus;
 
     fn area(height: u16) -> Rect {
         Rect {

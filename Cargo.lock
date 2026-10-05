@@ -771,7 +771,7 @@ name = "eve-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "eve-web",
+ "eve-frontend",
  "ratatui",
  "unicode-width 0.2.0",
 ]

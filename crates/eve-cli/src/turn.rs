@@ -1034,7 +1034,7 @@ mod tests {
         use eve_core::journal::ReplayItem;
         use eve_core::segments::SegmentConfig;
         use eve_core::{BranchId, EventKind, SessionId};
-        use eve_web::view::SessionView as ChatView;
+        use eve_frontend::view::SessionView as ChatView;
 
         let hits = Arc::new(AtomicUsize::new(0));
         let base = serve_multi(2, Arc::clone(&hits), |n, stream| {

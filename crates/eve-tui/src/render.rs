@@ -11,7 +11,7 @@ use crate::layout::{
     display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
-use eve_web::view::{ChatLine, DiffLine, Role, SessionView};
+use eve_frontend::view::{ChatLine, DiffLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -44,7 +44,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
 /// The diff view: every applied edit, one row per diff line, coloured by
 /// kind.
 ///
-/// Colours come from [`eve_web::view::DiffLine`] rather than from the
+/// Colours come from [`eve_frontend::view::DiffLine`] rather than from the
 /// first character of a formatted line. A renderer that reads the text to
 /// decide what to colour is parsing a string to recover what the diff
 /// already knew, and the two answers drift: the formatter's idea of a
@@ -158,7 +158,7 @@ fn help_label(height: usize, total: usize) -> String {
 /// The command reference: every command, grouped by category, coloured by
 /// what each field means.
 ///
-/// The panel reads [`eve_web::view::HelpEntry`] fields directly — name,
+/// The panel reads [`eve_frontend::view::HelpEntry`] fields directly — name,
 /// argument, summary, markers — rather than a formatted line. The registry
 /// knows all four separately, and a panel that recovered them by parsing
 /// the text `eve help` prints would be a second reader of a format that
@@ -755,8 +755,8 @@ fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect) {
         return;
     };
     let (prefix, text) = match banner {
-        eve_web::view::Banner::Error(text) => ("error: ", text),
-        eve_web::view::Banner::Cancelled(text) => ("cancelled ", text),
+        eve_frontend::view::Banner::Error(text) => ("error: ", text),
+        eve_frontend::view::Banner::Cancelled(text) => ("cancelled ", text),
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -907,7 +907,7 @@ fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
-    use eve_web::view::{
+    use eve_frontend::view::{
         CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand, ToolStatus,
     };
     use ratatui::backend::TestBackend;

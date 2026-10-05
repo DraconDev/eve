@@ -4,7 +4,7 @@
 //! types. It is the small state contract that a daemon can serialize and
 //! multiple frontends can consume without owning runtime effects.
 
-use eve_frontend::FrontendEvent;
+use crate::FrontendEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKey {

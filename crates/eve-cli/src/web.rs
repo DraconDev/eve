@@ -6,10 +6,11 @@
 
 use crate::session::{valid_checkpoint_name, ChatSession, LiveProvider};
 use crate::summarize_usage;
+use eve_frontend::view::Role;
 use eve_web::{
-    view::Role, CheckpointList, CommandEntry, CommandList, CommandReceipt, DiffReport,
-    DivergentPair, PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService,
-    SessionState, SessionSummary, ToolState, TranscriptLine, UsageSummary, WorkerReport, WorkerRow,
+    CheckpointList, CommandEntry, CommandList, CommandReceipt, DiffReport, DivergentPair,
+    PendingApproval, ReplayPage, ServiceError, SessionEvent, SessionService, SessionState,
+    SessionSummary, ToolState, TranscriptLine, UsageSummary, WorkerReport, WorkerRow,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1554,8 +1555,8 @@ mod tests {
             "a cancelled turn journaled no user line: {lines:?}"
         );
         let banner = session.view.banner().map(|banner| match banner {
-            eve_web::view::Banner::Cancelled(text) => format!("cancelled: {text}"),
-            eve_web::view::Banner::Error(text) => format!("error: {text}"),
+            eve_frontend::view::Banner::Cancelled(text) => format!("cancelled: {text}"),
+            eve_frontend::view::Banner::Error(text) => format!("error: {text}"),
         });
         match &banner {
             Some(banner) if banner.starts_with("cancelled") => {}

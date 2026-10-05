@@ -5,7 +5,7 @@
 //! and positional syntax. That keeps the registry small while making
 //! unknown, unavailable, and colliding commands deterministic.
 
-use eve_web::view::HelpEntry;
+use eve_frontend::view::HelpEntry;
 
 use std::collections::BTreeMap;
 use std::fmt;

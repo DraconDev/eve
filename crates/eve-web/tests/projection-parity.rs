@@ -23,7 +23,7 @@
 use eve_core::resync::ResyncReducer;
 use eve_core::{BranchId, EventEnvelope, EventKind, SchemaVersion, SessionId};
 use eve_frontend::headless::{HeadlessRunner, TranscriptReducer};
-use eve_web::view::{Role, SessionView, ToolStatus};
+use eve_frontend::view::{Role, SessionView, ToolStatus};
 
 /// What a consumer is holding, as ordered facts: the transcript lines in
 /// order, then the tool rows in order.

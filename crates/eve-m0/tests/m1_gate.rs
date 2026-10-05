@@ -871,7 +871,7 @@ fn cancel_settles_durable_unknown() {
 #[test]
 fn headless_and_web_agree() {
     let _serial = gate_guard();
-    use eve_web::view::{SessionView as ChatView, ToolStatus};
+    use eve_frontend::view::{SessionView as ChatView, ToolStatus};
     let base = scratch("parity");
     let git = git_binary();
     let repo = init_repo(&git, &base);

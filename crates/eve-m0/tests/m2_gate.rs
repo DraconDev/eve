@@ -362,7 +362,7 @@ fn mocked_session_calls_mcp_tool_and_resumes() {
 #[test]
 fn headless_and_web_agree_on_alpha_session() {
     let _serial = gate_guard();
-    use eve_web::view::{SessionView as ChatView, ToolStatus};
+    use eve_frontend::view::{SessionView as ChatView, ToolStatus};
     let root = profile("parity");
     let set_dir = root.join("sessions/run.segments");
     let session = SessionId::new("s-m2-parity").unwrap();

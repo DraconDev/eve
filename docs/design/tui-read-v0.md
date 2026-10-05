@@ -444,7 +444,7 @@ removal, green for an addition, bold for a `---`/`+++`/`@@` header, dim
 for context.
 
 It renders from **view state**, and the state is the diff's *structure*
-rather than its text. `eve_web::view::diff_lines` produces
+rather than its text. `eve_frontend::view::diff_lines` produces
 `Vec<DiffLine>` — `Header`, `Context`, `Removed`, `Added`, `Truncated`,
 `NoChanges` — and both surfaces read it: `render_unified_diff` formats it
 for the approval prompt and the web projection, and the TUI colours it. A
@@ -488,7 +488,7 @@ reference list reads the names and not the bracketed metadata at the end
 of each line.
 
 It renders from view state, and the state is the registry's *structure*.
-`eve_web::view::HelpEntry` carries category, name, argument, summary,
+`eve_frontend::view::HelpEntry` carries category, name, argument, summary,
 surface, trust and destructive as fields, and `HelpView` holds the sorted
 list. The panel reads those fields directly rather than a formatted line,
 for the same reason the diff panel reads `DiffLine`: the registry knows
@@ -544,7 +544,7 @@ entry and releases it on teardown, and a wheel notch moves the transcript
 anything: a click, a drag, a motion and a horizontal notch all map to
 nothing and cost no redraw.
 
-Three is `eve_web::view::WHEEL_ROWS`, a named constant rather than a
+Three is `eve_frontend::view::WHEEL_ROWS`, a named constant rather than a
 literal at the call site, because "three rows" is one fact and two
 literals can disagree. A notch is a much larger gesture than a key press
 — the hand moves rather than the finger — and one row per notch turns
@@ -606,6 +606,29 @@ the latter.
 **Not yet gated, so not claimed:** clicking a palette row, and clicking
 inside the help or diff panels — a separate item from the wheel and
 capture this contract names.
+
+## Where the view model lives
+
+The shared view model — `SessionView`, the palette, the diff view, the help
+view, the transcript — lives in **`eve_frontend::view`**. It used to live
+in `eve_web::view`, because the browser workbench drew it first and the
+module took the host crate's name.
+
+That was wrong in a way the dependency graph made visible: `eve-tui` and
+`eve-cli` depended on a crate called `eve-web` for a model with no
+transport, no socket and no markup in it, so a terminal binary claimed
+to reach the web. The model is transport-independent state that every
+reader projects into, and that is exactly what `eve-frontend` already
+promises to be — "frontends are readers" — so it now lives there.
+`eve-web` keeps the service layer and nothing of the model, and
+`cargo tree -p eve-tui` has no path to it at all.
+
+**Held by a gate, not a comment.**
+`crates/eve-web/tests/view_home.rs` walks the tree and fails on the first
+`eve_web::view` outside `eve-web`, and fails if a terminal crate declares
+an `eve-web` dependency at all. Re-pointing every import once does not
+hold the move: the next crate to need a role tag reaches for the path it
+can see, and the dependency comes back without anyone deciding to add it.
 
 ## The pty smoke gate
 

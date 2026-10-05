@@ -595,7 +595,7 @@ local manifest catalog is the only discovery mechanism in this slice.
 |---|---|
 | One typed argv/session vocabulary and stable errors | `crates/eve-cli/tests/command_registry.rs`; unit tests in `crates/eve-cli/src/command_registry.rs` |
 | Session/headless help metadata parity | `headless_and_palette_help_share_typed_metadata` in `crates/eve-cli/src/session.rs` |
-| Palette state and exact-first-token filtering | `crates/eve-web/src/view.rs` and CLI/session tests |
+| Palette state and exact-first-token filtering | `crates/eve-frontend/src/view.rs` and CLI/session tests |
 | Approval owns keyboard priority | `pending_approval_keeps_keyboard_priority_over_an_open_palette` in `crates/eve-cli/src/session.rs` |
 | Web projection and durable replay | `crates/eve-web` tests and `crates/eve-cli` web adapter |
 | Inert discovery, allowlisting, ABI-v0 validation, shared activation, rollback | `crates/eve-cli/tests/local_plugins.rs` and `crates/eve-install/tests/install.rs` |

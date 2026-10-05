@@ -11,7 +11,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-pub mod view;
+// The shared view model now lives in `eve-frontend`, where the other
+// transport-independent frontend state lives. It was never this crate's:
+// it has no transport, no markup and no service, and hosting it here
+// made every terminal crate depend on a crate named `eve-web` for a
+// model the web merely happened to draw first. See `eve_frontend::view`.
 
 pub const FRONTEND_NAME: &str = "eve-web";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;

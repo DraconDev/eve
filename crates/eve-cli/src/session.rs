@@ -8,12 +8,12 @@
 
 use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
-use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
-use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
-use eve_web::view::{
+use eve_frontend::view::{
     Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView, StatusSnapshot,
     ToolStatus,
 };
+use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
+use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -713,7 +713,7 @@ fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     let updated = current.replacen(&edit.old, &edit.new, 1);
     std::fs::write(&edit.path, updated.as_bytes())
         .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
-    let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
+    let mut diff = eve_frontend::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
         // The cap is a byte count, so the cut can land in the middle of a
         // multibyte character, and `String::truncate` panics there. Take
@@ -1581,7 +1581,7 @@ fn preview_edit(edit: &Edit) -> Result<String, String> {
         }
     }
     let updated = current.replacen(&edit.old, &edit.new, 1);
-    let mut diff = eve_web::view::render_unified_diff(&edit.path, &current, &updated);
+    let mut diff = eve_frontend::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
         // The cap is a byte count, so the cut can land in the middle of a
         // multibyte character, and `String::truncate` panics there. Take
@@ -6687,7 +6687,7 @@ mod tests {
     #[test]
     fn the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-        use eve_web::view::{InputKey, WHEEL_ROWS};
+        use eve_frontend::view::{InputKey, WHEEL_ROWS};
         assert_eq!(WHEEL_ROWS, 3, "the contract's number, stated once");
 
         let mouse = |kind| MouseEvent {
@@ -7808,7 +7808,7 @@ mod tests {
     /// three assertions that were about discoverability rather than about
     /// formatting, and a command whose markers were wrong would still pass
     /// as long as the parsing found them.
-    fn help_listing(session: &ChatSession) -> Vec<eve_web::view::HelpEntry> {
+    fn help_listing(session: &ChatSession) -> Vec<eve_frontend::view::HelpEntry> {
         session.view.help().entries().to_vec()
     }
 
@@ -11787,9 +11787,8 @@ mod tests {
                 &format!("/edit {} :: {} :: {}", path.display(), old, new),
             );
             let banner = session.view.banner().map(|banner| match banner {
-                eve_web::view::Banner::Error(text) | eve_web::view::Banner::Cancelled(text) => {
-                    text.clone()
-                }
+                eve_frontend::view::Banner::Error(text)
+                | eve_frontend::view::Banner::Cancelled(text) => text.clone(),
             });
             match banner {
                 Some(text) => {

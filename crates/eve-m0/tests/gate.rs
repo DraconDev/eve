@@ -11,6 +11,7 @@ use eve_core::segments::{AdmissionConfig, LockedSegmentWriter, SegmentConfig};
 use eve_core::snapshots::{CoreResumeState, PublishOutcome, SnapshotConfig, SnapshotStore};
 use eve_core::writer::WriteMode;
 use eve_core::{BranchId, SessionId};
+use eve_frontend::view::{SessionView as ChatView, ToolStatus};
 use eve_loop::{
     AgentLoop, ExecutorCtx, LoopConfig, Provider, ProviderEvent, RunOutcome, ToolError,
     ToolExecutor,
@@ -19,7 +20,6 @@ use eve_plugin_api::approval::{
     ApprovalPolicy, ParamField, ParamKind, ParamSchema, PolicyRule, ToolCatalog, ToolDescriptor,
 };
 use eve_plugin_api::registry::{Activator, Contribution, ContributionKind, Disposable, Registry};
-use eve_web::view::{SessionView as ChatView, ToolStatus};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 

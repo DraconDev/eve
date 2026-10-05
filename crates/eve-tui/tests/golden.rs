@@ -30,7 +30,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eve_web::view::{HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
+use eve_frontend::view::{HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};

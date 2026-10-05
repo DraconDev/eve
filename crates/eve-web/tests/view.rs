@@ -1,7 +1,7 @@
 //! Palette filtering: the projection `/help` and the interactive palette
 //! share. Commands are built directly and the query is typed through
 //! `handle_key`, the real input path, since the query is not settable.
-use eve_web::view::{CommandPalette, InputKey, PaletteCommand};
+use eve_frontend::view::{CommandPalette, InputKey, PaletteCommand};
 
 fn command(name: &str, summary: &str, category: &str) -> PaletteCommand {
     PaletteCommand {
@@ -134,7 +134,7 @@ fn palette_filter_is_case_insensitive_and_an_exact_name_outranks_a_mention() {
 /// count of presses distinguishes the two implementations exactly.
 #[test]
 fn enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps() {
-    use eve_web::view::PaletteAction;
+    use eve_frontend::view::PaletteAction;
     let cmd = |name: &str| command(name, "", "");
     let build = || CommandPalette::new(vec![cmd("alpha"), cmd("beta"), command("policy", "", "")]);
 
@@ -249,7 +249,7 @@ fn enter_preserves_or_canonicalizes_by_whats_typed_and_selection_wraps() {
 /// stale text into the next use.
 #[test]
 fn a_closed_palette_swallows_keys_and_opening_clears_what_was_there() {
-    use eve_web::view::PaletteAction;
+    use eve_frontend::view::PaletteAction;
     let mut palette = CommandPalette::new(vec![command("alpha", "", ""), command("beta", "", "")]);
     assert!(!palette.is_open(), "a palette is closed by default");
 
@@ -945,7 +945,7 @@ fn health_needs_no_session_and_cancel_is_accepted_asynchronously() {
 /// carry both notices, and they are not the same limit.
 #[test]
 fn the_unified_diff_is_bounded_and_frames_the_change() {
-    use eve_web::view::render_unified_diff;
+    use eve_frontend::view::render_unified_diff;
 
     // Identical inputs are reported as no change rather than as a diff
     // with every line marked, which is what an empty prefix and suffix
@@ -1029,7 +1029,7 @@ fn the_unified_diff_is_bounded_and_frames_the_change() {
 /// view rather than inferred from a diff report.
 #[test]
 fn undo_removes_only_the_last_exchange() {
-    use eve_web::view::ChatView;
+    use eve_frontend::view::ChatView;
 
     let mut view = ChatView::new();
     // Three exchanges, each a user line followed by an assistant reply.
@@ -1110,7 +1110,7 @@ fn undo_removes_only_the_last_exchange() {
 /// because a file whose change is on line two has no line one to show.
 #[test]
 fn the_hunk_carries_exactly_three_lines_of_context() {
-    use eve_web::view::render_unified_diff;
+    use eve_frontend::view::render_unified_diff;
 
     let numbered = |lines: usize| -> String {
         (1..=lines)
@@ -1221,7 +1221,7 @@ fn the_hunk_carries_exactly_three_lines_of_context() {
 /// would report "(no changes)" for a file that did change.
 #[test]
 fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
-    use eve_web::view::render_unified_diff;
+    use eve_frontend::view::render_unified_diff;
 
     let changed = |diff: &str| -> Vec<String> {
         diff.lines()
@@ -1331,7 +1331,7 @@ fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
 /// it, so the fixture pins the rendered string rather than the set.
 #[test]
 fn the_status_line_is_dense_and_puts_hints_last() {
-    use eve_web::view::StatusSnapshot;
+    use eve_frontend::view::StatusSnapshot;
 
     let full = StatusSnapshot {
         loadout: "default".to_string(),
@@ -1411,7 +1411,7 @@ fn the_status_line_is_dense_and_puts_hints_last() {
 /// composer would build a line nobody is going to submit.
 #[test]
 fn a_slash_opens_the_palette_only_when_no_approval_owns_the_keyboard() {
-    use eve_web::view::{InputKey, SessionView};
+    use eve_frontend::view::{InputKey, SessionView};
 
     let mut view = SessionView::new();
     assert!(!view.palette_is_open(), "the palette starts closed");
@@ -1494,7 +1494,7 @@ struct NavigationCase {
 const HISTORY_ROWS: u16 = 24;
 
 fn navigation_case(case: NavigationCase) {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.push_user("the first question");
     view.push_user("the second question");
@@ -1754,7 +1754,7 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
 /// the draft in full — with the letter that disarmed it.
 #[test]
 fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first question");
@@ -1775,7 +1775,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
 
     // The same for the other claimed letters, as words.
     for word in ["kill the port", "just once", "Go north"] {
-        let mut view = eve_web::view::SessionView::new();
+        let mut view = eve_frontend::view::SessionView::new();
         view.set_viewport_height(10);
         view.set_max_scroll(HISTORY_ROWS);
         view.push_user("first question");
@@ -1788,7 +1788,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
 
     // The first press is typed, so the operator sees it; the repeat
     // takes it back and moves the view.
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first question");
@@ -1830,7 +1830,7 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
 /// explain it.
 #[test]
 fn a_submitted_letter_does_not_arm_the_next_word() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first question");
@@ -1860,7 +1860,7 @@ fn a_submitted_letter_does_not_arm_the_next_word() {
     // first character of the next word would land at the same index as
     // before, and the redraw answer — which is what the driver spends a
     // frame on — would have nothing to compare.
-    let mut caret = eve_web::view::SessionView::new();
+    let mut caret = eve_frontend::view::SessionView::new();
     for character in "abc".chars() {
         caret.handle_key(InputKey::Char(character));
     }
@@ -1875,7 +1875,7 @@ fn a_submitted_letter_does_not_arm_the_next_word() {
 
 #[test]
 fn an_unmapped_key_changes_nothing_and_says_so() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.set_max_scroll(HISTORY_ROWS);
     view.scroll_up(2);
@@ -1903,7 +1903,7 @@ fn an_unmapped_key_changes_nothing_and_says_so() {
     ] {
         assert_eq!(
             view.handle_palette_key(key),
-            eve_web::view::PaletteAction::Ignored,
+            eve_frontend::view::PaletteAction::Ignored,
             "the palette ignores {key:?} rather than inventing a meaning"
         );
         assert!(
@@ -1919,7 +1919,7 @@ fn an_unmapped_key_changes_nothing_and_says_so() {
 /// operator is reading history puts them back at the newest row.
 #[test]
 fn arriving_output_re_sticks_the_transcript() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(10);
     view.set_max_scroll(HISTORY_ROWS);
     view.push_user("first");
@@ -1941,7 +1941,7 @@ fn arriving_output_re_sticks_the_transcript() {
 /// rather than making the key a dead press.
 #[test]
 fn a_page_is_the_viewport_and_never_zero() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
     view.set_viewport_height(24);
     view.set_max_scroll(40);
     view.push_user("first");
@@ -1971,7 +1971,7 @@ fn a_page_is_the_viewport_and_never_zero() {
 /// keystroke that depends on it.
 #[test]
 fn opening_the_palette_reports_a_frame_change() {
-    let mut view = eve_web::view::SessionView::new();
+    let mut view = eve_frontend::view::SessionView::new();
 
     // A slash on an empty composer opens the palette and takes the key,
     // so the composer is untouched — and the frame is not.
@@ -1987,7 +1987,7 @@ fn opening_the_palette_reports_a_frame_change() {
 
     // The same key on a non-empty composer is text, and already reported
     // a change — the rule does not double-count or regress it.
-    let mut typed = eve_web::view::SessionView::new();
+    let mut typed = eve_frontend::view::SessionView::new();
     typed.handle_key(InputKey::Char('g'));
     typed.handle_key(InputKey::Char('i'));
     assert!(

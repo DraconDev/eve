@@ -2010,7 +2010,7 @@ fn discover_live() -> Result<Option<session::LiveProvider>, String> {
 /// clean return, an early exit and an unwind alike.
 fn run_tui(root: &Path) {
     use crossterm::event::{self, Event, KeyEventKind};
-    use eve_web::view::SessionView;
+    use eve_frontend::view::SessionView;
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
     use ratatui::Terminal;
@@ -2137,9 +2137,9 @@ fn run_tui(root: &Path) {
 pub(crate) fn tui_step(
     chat: &mut session::ChatSession,
     key: crossterm::event::KeyEvent,
-    draw: &mut dyn FnMut(&eve_web::view::SessionView),
+    draw: &mut dyn FnMut(&eve_frontend::view::SessionView),
 ) -> session::KeyResult {
-    use eve_web::view::InputKey;
+    use eve_frontend::view::InputKey;
     let Some(input) = tui_input_key(key) else {
         // A key the surface does not name is dropped, and dropping it
         // changes nothing to draw.
@@ -2183,9 +2183,9 @@ pub(crate) fn tui_step(
 /// capture took.
 pub(crate) fn tui_mouse_input(
     mouse: crossterm::event::MouseEvent,
-) -> Option<eve_web::view::InputKey> {
+) -> Option<eve_frontend::view::InputKey> {
     use crossterm::event::MouseEventKind;
-    use eve_web::view::InputKey;
+    use eve_frontend::view::InputKey;
     match mouse.kind {
         MouseEventKind::ScrollUp => Some(InputKey::WheelUp),
         MouseEventKind::ScrollDown => Some(InputKey::WheelDown),
@@ -2211,9 +2211,11 @@ pub(crate) fn tui_mouse_input(
 /// the surface from anywhere, modal or not: an operator reaching for the
 /// EOF they have typed into a shell for twenty years must not have to
 /// learn that this surface is the exception.
-pub(crate) fn tui_input_key(key: crossterm::event::KeyEvent) -> Option<eve_web::view::InputKey> {
+pub(crate) fn tui_input_key(
+    key: crossterm::event::KeyEvent,
+) -> Option<eve_frontend::view::InputKey> {
     use crossterm::event::{KeyCode, KeyModifiers};
-    use eve_web::view::InputKey;
+    use eve_frontend::view::InputKey;
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('c') => Some(InputKey::ControlC),
