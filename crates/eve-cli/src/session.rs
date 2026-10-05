@@ -345,6 +345,14 @@ pub(crate) struct ChatExecutor {
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     limits: Rc<RefCell<ShellLimits>>,
     last_output: Rc<RefCell<Vec<u8>>>,
+    /// The edits this executor applied, so the session can record them in
+    /// the view and `/diff` has something to show.
+    ///
+    /// Shared the same way `last_output` is, because the executor has no
+    /// view and the session has no executor: the `Rc` is how the two
+    /// halves of one turn talk, and adding a third channel for this would
+    /// be the same pattern with a worse name.
+    applied_edits: AppliedEdits,
     sandbox: Rc<RefCell<Sandbox>>,
     loadout_catalog: ToolCatalog,
     loadout: Option<ActiveLoadout>,
@@ -361,6 +369,7 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         // `last_output` only on grant, and a failed execution must
         // never present the previous turn's text.
         self.last_output.borrow_mut().clear();
+        self.applied_edits.borrow_mut().clear();
         if name != SHELL_TOOL && name != EDIT_TOOL && self.loadout_catalog.get(name).is_none() {
             self.calls.borrow_mut().push((name.to_string(), false));
             return Err(eve_loop::ToolError::Unavailable(
@@ -431,7 +440,17 @@ impl eve_loop::ToolExecutor for ChatExecutor {
                         return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
                     }
                     Ok(checked) => match apply_edit(&checked) {
-                        Ok(diff) => diff,
+                        Ok(applied) => {
+                            // Stashed at the call that actually edited
+                            // the file: a diff of an edit that did not
+                            // land would be worse than no diff.
+                            self.applied_edits.borrow_mut().push((
+                                checked.path.clone(),
+                                applied.before,
+                                applied.after,
+                            ));
+                            applied.diff
+                        }
                         Err(reason) => {
                             self.calls.borrow_mut().push((name.to_string(), false));
                             return Err(eve_loop::ToolError::Failed(reason.into_bytes()));
@@ -642,7 +661,13 @@ fn decode_edit(args: &[u8]) -> Result<Edit, &'static str> {
 /// (capped). Every refusal names its cause for the journaled
 /// failure frame — nothing half-applied, ever: the write happens
 /// only after all checks pass.
-fn apply_edit(edit: &Edit) -> Result<String, String> {
+///
+/// The before and after travel back with the diff so the caller can
+/// record what changed. `apply_edit` is file IO and stays free of the
+/// view: a helper that also decided what the screen should show would be
+/// two responsibilities, and the one thing the diff must never be is a
+/// diff of an edit that did not land.
+fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     if edit.old.is_empty() {
         return Err(format!(
             "tool/edit {}: empty anchor matches everywhere",
@@ -698,7 +723,26 @@ fn apply_edit(edit: &Edit) -> Result<String, String> {
         diff.truncate(keep);
         diff.push_str(&format!("\n[…diff truncated at {EDIT_DIFF_MAX} bytes]"));
     }
-    Ok(diff)
+    Ok(AppliedEdit {
+        diff,
+        before: current,
+        after: updated,
+    })
+}
+
+/// The edits an executor applied this turn, shared with the session that
+/// owns the view, as `(path, before, after)`.
+///
+/// A named alias because three `String`s in a row inside an `Rc<RefCell>`
+/// is a type a reader has to decode at every signature it appears in, and
+/// this one appears in six.
+type AppliedEdits = Rc<RefCell<Vec<(String, String, String)>>>;
+
+/// What an applied edit changed, and the capped diff to show for it.
+struct AppliedEdit {
+    diff: String,
+    before: String,
+    after: String,
 }
 
 /// Decodes the executor-side mirror of [`encode_command`]: strict
@@ -2057,6 +2101,9 @@ pub(crate) struct ChatSession {
     shell_limits: Rc<RefCell<ShellLimits>>,
     /// Rendered output of the last granted escape, for display.
     shell_output: Rc<RefCell<Vec<u8>>>,
+    /// Edits the executor applied, drained into the view so `/diff` can
+    /// show them. See the executor's field of the same name.
+    applied_edits: AppliedEdits,
     /// Tool call awaiting an Ask answer: queued only after `y`.
     pending_tool: Option<PendingTool>,
     /// Monotonic call counter: journaled call ids stay unique.
@@ -2151,6 +2198,7 @@ impl ChatSession {
             cap: SHELL_OUTPUT_MAX,
         }));
         let shell_output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        let applied_edits: AppliedEdits = Rc::new(RefCell::new(Vec::new()));
         // Project docs resolve against the working dir the user
         // launched from — never the session root, which holds the
         // journal the loop writer guards against foreign files.
@@ -2205,6 +2253,7 @@ impl ChatSession {
             &calls,
             &shell_limits,
             &shell_output,
+            &applied_edits,
             &sandbox,
             destructive_ask,
             active_loadout,
@@ -2243,6 +2292,7 @@ impl ChatSession {
             sandbox,
             shell_limits,
             shell_output,
+            applied_edits: Rc::clone(&applied_edits),
             pending_tool: None,
             next_call: 1,
             pending_model_calls: VecDeque::new(),
@@ -2772,6 +2822,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
@@ -2782,6 +2833,7 @@ impl ChatSession {
             calls,
             shell_limits,
             shell_output,
+            applied_edits,
             sandbox,
             destructive_ask,
             loadout,
@@ -2802,6 +2854,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout_root: Option<&Path>,
@@ -2833,6 +2886,7 @@ impl ChatSession {
                 calls,
                 shell_limits,
                 shell_output,
+                applied_edits,
                 sandbox,
                 destructive_ask,
                 loadout,
@@ -2865,6 +2919,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
@@ -3013,6 +3068,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
@@ -3032,6 +3088,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
@@ -3082,6 +3139,7 @@ impl ChatSession {
                 calls: Rc::clone(calls),
                 limits: Rc::clone(shell_limits),
                 last_output: Rc::clone(shell_output),
+                applied_edits: Rc::clone(applied_edits),
                 sandbox: Rc::clone(sandbox),
                 loadout_catalog: loadout_catalog.clone(),
                 loadout,
@@ -3121,6 +3179,34 @@ impl ChatSession {
         }
         if matches!(key, InputKey::ControlC | InputKey::ControlD) {
             return KeyResult::QUIT;
+        }
+        // The diff view answers scrolling keys and Esc, and nothing else.
+        // It is checked before the palette because a diff opened from the
+        // palette is the thing on top of the palette, and Esc has to
+        // close the top one first.
+        if self.view.diff_is_open() {
+            // The transcript height is the page, and `fit_scroll` already
+            // told the view what it is before any key is read.
+            let height = self.view.viewport_height();
+            match key {
+                InputKey::Esc | InputKey::Enter => self.view.close_diff(),
+                InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
+                InputKey::Down => self.view.diff_mut().scroll_by(1, height),
+                InputKey::PageUp => {
+                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                    self.view.diff_mut().scroll_by(-page, height);
+                }
+                InputKey::PageDown => {
+                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                    self.view.diff_mut().scroll_by(page, height);
+                }
+                InputKey::Home => self.view.diff_mut().scroll_to(0, height),
+                InputKey::End => self.view.diff_mut().scroll_to(u16::MAX, height),
+                // Anything else is the composer's, and a diff that ate it
+                // would be a diff the reader could not type past.
+                _ => {}
+            }
+            return KeyResult::redraw();
         }
         if self.view.palette_is_open() {
             let redraw = match self.view.handle_palette_key(key) {
@@ -3963,6 +4049,13 @@ impl ChatSession {
             return false;
         }
         let verdict = self.calls.borrow().get(calls_start).cloned();
+        // Any edit this call applied goes into the view's diff, so
+        // `/diff` shows what actually changed rather than what was
+        // proposed. Drained here because this is where the session learns
+        // a call was granted and what it produced.
+        for (path, before, after) in self.applied_edits.borrow_mut().drain(..) {
+            self.view.show_diff(&path, before.as_str(), after.as_str());
+        }
         let output = self.shell_output.borrow().clone();
         let record = self.agent_loop.approval_log().get(approvals_start).cloned();
         let (success, text) = Self::plan_result(name, &output, verdict, record);
@@ -4830,6 +4923,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
             None,
@@ -5055,7 +5149,25 @@ impl ChatSession {
     /// order. Converged after `/resume`; divergent after `/undo`
     /// (which drops view lines the journal keeps) or a crash that
     /// painted lines never committed.
+    /// Opens the diff view on what this session has changed.
+    ///
+    /// The view is the answer; the view-versus-journal check below is a
+    /// different question — whether the screen is telling the truth about
+    /// the journal — and it stays where it was, because a reader who
+    /// asked for a diff of their edits should not be answered with a
+    /// report about the session's internals.
+    fn cmd_show_diff(&mut self) {
+        if self.view.diff().is_empty() {
+            self.view
+                .show_error("no edits in this session yet; `/diff` shows what they changed");
+            return;
+        }
+        self.view.diff_mut().open();
+    }
+
+    /// The view-versus-journal consistency check `/diff` used to be.
     fn cmd_diff(&mut self) {
+        self.cmd_show_diff();
         let report = match self.diff_report() {
             Ok(report) => report,
             Err(error) => {
@@ -8772,6 +8884,7 @@ mod tests {
                 cap: 64,
             })),
             last_output: Rc::clone(&output),
+            applied_edits: Rc::new(RefCell::new(Vec::new())),
             sandbox: Rc::new(RefCell::new(Sandbox {
                 level: SandboxLevel::Off,
                 root: dir.to_path_buf(),
@@ -11370,10 +11483,11 @@ mod tests {
                 new: updated.clone(),
             };
             let capped = match label {
-                "apply_edit" => apply_edit(&edit),
-                _ => preview_edit(&edit),
-            }
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
+                "apply_edit" => apply_edit(&edit)
+                    .map(|applied| applied.diff)
+                    .unwrap_or_else(|error| panic!("{label}: {error}")),
+                _ => preview_edit(&edit).unwrap_or_else(|error| panic!("{label}: {error}")),
+            };
             assert!(
                 capped.len() <= super::EDIT_DIFF_MAX + marker.len(),
                 "{label}: the capped diff stays inside the bound plus its \

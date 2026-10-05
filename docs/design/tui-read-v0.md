@@ -436,6 +436,49 @@ before regenerating.
 No TTY is involved: `TestBackend` is an in-memory grid, so this runs
 headless and needs no terminal to restore.
 
+**Shipped:** the diff view — the feature the deleted crate had and the
+re-opened contracts never covered. `/diff` opens a panel over the
+transcript showing every file edit this session has applied, one row per
+diff line with its line number, its sign, and its colour: red for a
+removal, green for an addition, bold for a `---`/`+++`/`@@` header, dim
+for context.
+
+It renders from **view state**, and the state is the diff's *structure*
+rather than its text. `eve_web::view::diff_lines` produces
+`Vec<DiffLine>` — `Header`, `Context`, `Removed`, `Added`, `Truncated`,
+`NoChanges` — and both surfaces read it: `render_unified_diff` formats it
+for the approval prompt and the web projection, and the TUI colours it. A
+renderer that decided a removal by reading the first character of a
+formatted line would be parsing a string to recover what the diff already
+knew, and the formatter's idea of a removal and the renderer's would be
+free to disagree — invisibly, until someone looked at a frame. Making
+`render_unified_diff` derive from `diff_lines` is what makes that
+impossible rather than unlikely; its existing twenty-odd fixtures pin the
+text byte for byte, and they were run against the derived implementation
+unchanged.
+
+The rows are computed once, when an edit is applied, and stored. A view
+that re-diffed on every frame would do the most expensive thing in the
+surface sixty times a second to draw the same twenty lines — the reason the
+transcript's own row-count cache exists.
+
+Keys are the view's while it is open: `Up`/`Down`, `PageUp`/`PageDown`,
+`Home`/`End` and `Esc`, and anything else is left alone rather than
+swallowed. The window is clamped to the rows by both `scroll_by` and
+`scroll_to`, so it cannot be pushed past its own end and show blank space
+where there are no more changes — the fixture drives both paths, because a
+fixture that drove only one would leave the other free to run off the end.
+
+It is bounded at `MAX_DIFF_ROWS` across the whole session, and says so with
+the truncation marker rather than simply ending.
+
+Snapshot coverage is its own: `diff`, `diff-narrow` and `diff-unchanged`
+alongside the other eight states, plus `the_diff_view_scrolls_over_its_rows_and_stops_at_the_end`
+and `the_diff_view_draws_the_views_own_rows_in_order`.
+`diff-narrow` is drawn at 24 columns, below the panel's own floor, and
+asserts that **nothing** is drawn: a one-column body is a column of
+characters, and a misleading fragment is worse than none.
+
 **Not yet gated, so not claimed:** mouse capture
 and wheel mapping. `CommandPalette` exists in the shared view model; what
 is missing is the TUI-side assertion that the pixels agree with it.

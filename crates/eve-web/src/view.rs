@@ -340,6 +340,8 @@ pub struct SessionView {
     pending: Option<char>,
     /// How many rows each transcript line occupies, per width.
     row_counts: RowCounts,
+    /// The diff of the edits this session has proposed, if it is open.
+    diff: DiffView,
 }
 
 /// How many rows the transcript's lines occupy, per width.
@@ -629,6 +631,7 @@ impl Default for SessionView {
             max_scroll: 0,
             pending: None,
             row_counts: RowCounts::default(),
+            diff: DiffView::default(),
         }
     }
 }
@@ -950,6 +953,27 @@ impl SessionView {
         &mut self.row_counts
     }
 
+    /// Records a proposed edit and opens the diff view on it.
+    pub fn show_diff(&mut self, path: &str, old: &str, new: &str) {
+        self.diff.show(path, old, new);
+    }
+
+    pub fn close_diff(&mut self) {
+        self.diff.close();
+    }
+
+    pub fn diff_is_open(&self) -> bool {
+        self.diff.is_open()
+    }
+
+    pub fn diff(&self) -> &DiffView {
+        &self.diff
+    }
+
+    pub fn diff_mut(&mut self) -> &mut DiffView {
+        &mut self.diff
+    }
+
     pub fn tools(&self) -> &[ToolRow] {
         &self.tools
     }
@@ -1142,11 +1166,169 @@ impl SessionView {
     }
 }
 
-/// Render a bounded, transport-neutral unified diff for approval and
-/// transcript projections. The web and CLI surfaces consume the same
-/// text; neither owns a terminal renderer.
-pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
-    const MAX_DIFF_LINES: usize = 200;
+/// One line of a unified diff, as a *kind* rather than as text.
+///
+/// The kind is the whole point. A surface that has to re-read the first
+/// character of a formatted line to decide whether to draw it green or
+/// red is parsing a string to recover information the diff already knew
+/// and threw away, and the two answers then drift: the formatter's idea of
+/// a removal and the renderer's can disagree, and the disagreement is
+/// invisible until someone looks at a frame.
+///
+/// So the structure is produced once and both surfaces read it: the
+/// transport-neutral text for the approval prompt and the web projection,
+/// and the per-line kind for a terminal that wants to colour them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLine {
+    /// A `---`, `+++` or `@@` header, already formatted.
+    Header(String),
+    /// An unchanged line, shown for context.
+    Context(String),
+    /// A line only the old side has.
+    Removed(String),
+    /// A line only the new side has.
+    Added(String),
+    /// The bound marker, standing in for the rest of a cut-short diff.
+    Truncated,
+    /// The inputs were identical, so there is nothing to show.
+    NoChanges,
+}
+
+impl DiffLine {
+    /// The line's text without its marker.
+    ///
+    /// The marker is not part of the content: a removal of `foo` reads
+    /// `-foo` in a unified diff and `foo` everywhere else, and a caller
+    /// that wants to show the text without the colour has to strip the
+    /// marker exactly once rather than every time it redraws.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Header(line) | Self::Context(line) | Self::Removed(line) | Self::Added(line) => {
+                line
+            }
+            Self::Truncated => TRUNCATION_MARKER,
+            Self::NoChanges => NO_CHANGES,
+        }
+    }
+}
+
+/// The rows a diff view shows, and where it is scrolled to.
+///
+/// Owned rows rather than the two texts they came from. The rows are
+/// computed once when an edit is proposed, because a view that re-diffed
+/// on every frame would be doing the most expensive thing in the surface
+/// sixty times a second to draw the same twenty lines — and the
+/// transcript's own row-count cache exists for exactly that reason.
+#[derive(Debug, Default)]
+pub struct DiffView {
+    rows: Vec<DiffLine>,
+    open: bool,
+    scroll: u16,
+}
+
+/// The most rows a diff view will hold across every edit proposed in a
+/// session.
+///
+/// A bound because the view accumulates: four files edited in a session
+/// is four diffs, and a view that grew without one would eventually be a
+/// frame nobody can scroll. The marker says where it stopped rather than
+/// the rows simply ending, which is the difference between a reader who
+/// knows and a reader who assumes.
+pub const MAX_DIFF_ROWS: usize = 800;
+
+impl DiffView {
+    /// Appends one file's diff, opening the view.
+    pub fn show(&mut self, path: &str, old: &str, new: &str) {
+        for line in diff_lines(path, old, new) {
+            if self.rows.len() >= MAX_DIFF_ROWS {
+                break;
+            }
+            self.rows.push(line);
+        }
+        if self.rows.len() >= MAX_DIFF_ROWS {
+            self.rows.truncate(MAX_DIFF_ROWS.saturating_sub(1));
+            self.rows.push(DiffLine::Truncated);
+        }
+        self.open = true;
+        self.scroll = 0;
+    }
+
+    /// Opens the view on what it already holds.
+    ///
+    /// Separate from [`Self::show`] because `/diff` is asked for after the
+    /// fact: the edits were recorded when they happened, and the command
+    /// only decides whether anyone is looking at them now.
+    pub fn open(&mut self) {
+        if !self.rows.is_empty() {
+            self.open = true;
+            self.scroll = 0;
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.scroll = 0;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn rows(&self) -> &[DiffLine] {
+        &self.rows
+    }
+
+    pub fn scroll(&self) -> u16 {
+        self.scroll
+    }
+
+    /// Moves the window, clamped to what the rows can actually scroll —
+    /// a window that can be pushed past its own end shows blank space,
+    /// which reads as an empty diff rather than as the end of one.
+    pub fn scroll_by(&mut self, rows: i16, height: u16) {
+        let target = i32::from(self.scroll) + i32::from(rows);
+        self.scroll = target.clamp(0, i32::from(self.reach(height))) as u16;
+    }
+
+    pub fn scroll_to(&mut self, row: u16, height: u16) {
+        self.scroll = row.min(self.reach(height));
+    }
+
+    fn reach(&self, height: u16) -> u16 {
+        u16::try_from(self.rows.len())
+            .unwrap_or(u16::MAX)
+            .saturating_sub(height)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// The bound a diff body is cut to.
+///
+/// Named rather than left as a literal so the limit and the marker that
+/// reports it cannot drift apart, and so a surface showing the marker can
+/// recognise what it is looking at.
+pub const MAX_DIFF_LINES: usize = 200;
+
+/// The marker standing in for the tail of a cut-short diff.
+pub const TRUNCATION_MARKER: &str = "[…diff truncated at 200 lines]";
+
+/// What an identical pair of inputs reports instead of a whole-file diff.
+pub const NO_CHANGES: &str = "(no changes)";
+
+/// A bounded unified diff of two texts, as structure.
+///
+/// Bounded at [`MAX_DIFF_LINES`] body lines with three lines of context,
+/// and it says so when it is cut short rather than leaving a reader with a
+/// silently partial hunk.
+///
+/// Exact for one contiguous changed region, which is the edit case, and
+/// degrading to one wide hunk for changes far apart — stated rather than
+/// hidden, and the same behaviour `render_unified_diff` has always had.
+/// Line-based, so no newline-at-EOF tracking.
+pub fn diff_lines(name: &str, old: &str, new: &str) -> Vec<DiffLine> {
     const CONTEXT: usize = 3;
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
@@ -1165,7 +1347,7 @@ pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
         suffix += 1;
     }
     if prefix == old_lines.len() && prefix == new_lines.len() {
-        return "(no changes)".to_string();
+        return vec![DiffLine::NoChanges];
     }
     let context_prefix = prefix.min(CONTEXT);
     let context_suffix = suffix.min(CONTEXT);
@@ -1173,36 +1355,98 @@ pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
     let new_start = prefix - context_prefix + 1;
     let old_count = context_prefix + (old_lines.len() - prefix - suffix) + context_suffix;
     let new_count = context_prefix + (new_lines.len() - prefix - suffix) + context_suffix;
-    let mut out = format!(
-        "--- {name}\n+++ {name}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
-    );
-    let mut body = 0;
-    let mut truncated = false;
-    let push =
-        |marker: char, line: &str, out: &mut String, body: &mut usize, truncated: &mut bool| {
-            if *body >= MAX_DIFF_LINES {
-                *truncated = true;
+    let mut out = vec![
+        DiffLine::Header(format!("--- {name}")),
+        DiffLine::Header(format!("+++ {name}")),
+        DiffLine::Header(format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        )),
+    ];
+    let context_tail = &new_lines[new_lines.len() - suffix..];
+    let body = (prefix - context_prefix)
+        + (old_lines.len() - prefix - suffix)
+        + (new_lines.len() - prefix - suffix)
+        + context_tail.len().min(context_suffix);
+    // The bound counts body lines only: the three headers are always
+    // shown, so a diff cut short still says which file it is about.
+    if body > MAX_DIFF_LINES {
+        let mut used = 0usize;
+        let take = |line: &str,
+                    kind: fn(String) -> DiffLine,
+                    out: &mut Vec<DiffLine>,
+                    used: &mut usize| {
+            if *used >= MAX_DIFF_LINES {
                 return;
             }
-            out.push(marker);
-            out.push_str(line);
-            out.push('\n');
-            *body += 1;
+            out.push(kind(line.to_string()));
+            *used += 1;
         };
+        for line in &old_lines[prefix - context_prefix..prefix] {
+            take(line, DiffLine::Context, &mut out, &mut used);
+        }
+        for line in &old_lines[prefix..old_lines.len() - suffix] {
+            take(line, DiffLine::Removed, &mut out, &mut used);
+        }
+        for line in &new_lines[prefix..new_lines.len() - suffix] {
+            take(line, DiffLine::Added, &mut out, &mut used);
+        }
+        for line in context_tail.iter().take(context_suffix) {
+            take(line, DiffLine::Context, &mut out, &mut used);
+        }
+        out.push(DiffLine::Truncated);
+        return out;
+    }
     for line in &old_lines[prefix - context_prefix..prefix] {
-        push(' ', line, &mut out, &mut body, &mut truncated);
+        out.push(DiffLine::Context((*line).to_string()));
     }
     for line in &old_lines[prefix..old_lines.len() - suffix] {
-        push('-', line, &mut out, &mut body, &mut truncated);
+        out.push(DiffLine::Removed((*line).to_string()));
     }
     for line in &new_lines[prefix..new_lines.len() - suffix] {
-        push('+', line, &mut out, &mut body, &mut truncated);
+        out.push(DiffLine::Added((*line).to_string()));
     }
-    for line in &new_lines[new_lines.len() - suffix..new_lines.len() - suffix + context_suffix] {
-        push(' ', line, &mut out, &mut body, &mut truncated);
+    for line in context_tail.iter().take(context_suffix) {
+        out.push(DiffLine::Context((*line).to_string()));
     }
-    if truncated {
-        out.push_str(&format!("[…diff truncated at {MAX_DIFF_LINES} lines]"));
+    out
+}
+
+/// Render a bounded, transport-neutral unified diff for approval and
+/// transcript projections. The web and CLI surfaces consume the same
+/// text; neither owns a terminal renderer.
+///
+/// Derived from [`diff_lines`] rather than computing its own, so the text a
+/// surface pastes and the structure a surface draws are the same diff.
+pub fn render_unified_diff(name: &str, old: &str, new: &str) -> String {
+    let mut out = String::new();
+    for line in diff_lines(name, old, new) {
+        match &line {
+            DiffLine::Header(text) => out.push_str(text),
+            DiffLine::Context(text) => {
+                out.push(' ');
+                out.push_str(text);
+            }
+            DiffLine::Removed(text) => {
+                out.push('-');
+                out.push_str(text);
+            }
+            DiffLine::Added(text) => {
+                out.push('+');
+                out.push_str(text);
+            }
+            // The marker is the last thing in a cut-short diff and the
+            // only one without a trailing newline: a reader is looking at
+            // it directly, not parsing a file.
+            DiffLine::Truncated => {
+                out.push_str(TRUNCATION_MARKER);
+                continue;
+            }
+            DiffLine::NoChanges => {
+                out.push_str(line.text());
+                continue;
+            }
+        }
+        out.push('\n');
     }
     out
 }

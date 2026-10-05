@@ -52,6 +52,9 @@ struct State {
     /// without opening the file.
     intent: &'static str,
     build: fn() -> SessionView,
+    /// The width to draw at, when the state is about a size rather than
+    /// about a view. `None` is the golden size.
+    width: Option<u16>,
 }
 
 fn states() -> Vec<State> {
@@ -63,6 +66,7 @@ fn states() -> Vec<State> {
                 let view = SessionView::new();
                 view
             },
+            width: None,
         },
         State {
             name: "streaming",
@@ -74,6 +78,7 @@ fn states() -> Vec<State> {
                 view.append_chunk("it counts them from the cached row ");
                 view
             },
+            width: None,
         },
         State {
             name: "tool",
@@ -86,6 +91,7 @@ fn states() -> Vec<State> {
                 view.set_tool("write", ToolStatus::Failed);
                 view
             },
+            width: None,
         },
         State {
             name: "error",
@@ -98,6 +104,7 @@ fn states() -> Vec<State> {
                 view.show_error("shell exited 2");
                 view
             },
+            width: None,
         },
         State {
             name: "approval",
@@ -108,6 +115,7 @@ fn states() -> Vec<State> {
                 view.show_permission("shell", "rm -rf /tmp/eve-scratch");
                 view
             },
+            width: None,
         },
         State {
             name: "palette",
@@ -119,6 +127,7 @@ fn states() -> Vec<State> {
                 view.open_palette();
                 view
             },
+            width: None,
         },
         State {
             name: "markdown",
@@ -131,6 +140,42 @@ fn states() -> Vec<State> {
                 );
                 view
             },
+            width: None,
+        },
+        State {
+            name: "diff",
+            intent: "the diff view: headers, context, removals, additions",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("rename the helper");
+                view.show_diff(
+                    "src/registry.rs",
+                    "fn stage(plugin) {\n    plugin.load();\n    plugin.check();\n}\n",
+                    "fn stage(plugin) -> Result<()> {\n    plugin.load();\n    plugin.check();\n    Ok(())\n}\n",
+                );
+                view
+            },
+            width: None,
+        },
+        State {
+            name: "diff-narrow",
+            intent: "the same diff in a window too narrow to draw it: nothing at all",
+            build: || {
+                let mut view = SessionView::new();
+                view.show_diff("a.txt", "one\n", "two\n");
+                view
+            },
+            width: Some(24),
+        },
+        State {
+            name: "diff-unchanged",
+            intent: "an identical pair of inputs reports no change rather than a whole-file diff",
+            build: || {
+                let mut view = SessionView::new();
+                view.show_diff("a.txt", "one\ntwo\n", "one\ntwo\n");
+                view
+            },
+            width: None,
         },
         State {
             name: "status",
@@ -155,6 +200,7 @@ fn states() -> Vec<State> {
                 });
                 view
             },
+            width: None,
         },
     ]
 }
@@ -205,7 +251,11 @@ fn golden_path(name: &str) -> PathBuf {
 
 /// Draw a view at the golden size, with no terminal anywhere.
 fn draw(view: &SessionView) -> Buffer {
-    let backend = TestBackend::new(WIDTH, HEIGHT);
+    draw_at(view, WIDTH, HEIGHT)
+}
+
+fn draw_at(view: &SessionView, width: u16, height: u16) -> Buffer {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
         .draw(|frame| draw_in(frame, view, frame.area()))
@@ -300,7 +350,7 @@ fn escape(text: &str) -> String {
 /// identical glyph in an identical run — which is not a change a reader
 /// could see either.
 fn encode(buffer: &Buffer) -> String {
-    let mut out = String::new();
+    let mut out = format!("# {}x{}\n", buffer.area.width, buffer.area.height);
     for y in 0..buffer.area.height {
         out.push_str(&format!("row {y:02} | "));
         let mut run: Option<(String, String)> = None;
@@ -368,7 +418,8 @@ fn every_named_state_matches_its_golden() {
     let updating = std::env::var_os("EVE_UPDATE_GOLDENS").is_some();
     let mut failures = Vec::new();
     for state in states() {
-        let drawn = encode(&draw(&(state.build)()));
+        let (width, height) = (state.width.unwrap_or(WIDTH), HEIGHT);
+        let drawn = encode(&draw_at(&(state.build)(), width, height));
         let path = golden_path(state.name);
         if updating {
             fs::create_dir_all(golden_dir()).expect("the golden directory is created");

@@ -59,8 +59,13 @@
 > snapshots through `TestBackend`, with no TTY anywhere. Details are in
 > `tui-read-v0.md`.
 >
+> **Shipped:** the diff view — `/diff` opens a panel over the
+> transcript showing every edit this session applied, coloured by the diff
+> line's own kind rather than by re-reading the formatted text. Details
+> are in `tui-read-v0.md`.
+>
 > **Not yet, and therefore not claimed:**
-> the diff and help overlays,
+> the help overlay,
 > and mouse capture and wheel scrolling. The driver
 routes every keystroke through one
 > translation (`tui_input_key`) into the session's key path, which is

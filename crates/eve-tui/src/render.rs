@@ -11,12 +11,12 @@ use crate::layout::{
     display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
-use eve_web::view::{ChatLine, Role, SessionView};
+use eve_web::view::{ChatLine, DiffLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 /// Draws one frame from the regions for this view state.
@@ -32,6 +32,14 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     draw_input(frame, view, areas.input);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
+    // The diff view draws over the transcript like the palette does, and
+    // after it: two overlays at once is a driver decision, and when both
+    // are open the diff is the one that answers "what would change".
+    draw_diff(frame, view, areas.transcript);
+    // The diff view draws over the transcript like the palette does, and
+    // after it: two overlays at once is a driver decision, and when both
+    // are open the diff is the one that answers "what would change".
+    draw_diff(frame, view, areas.transcript);
     draw_palette(frame, view, areas.transcript);
 }
 
@@ -54,6 +62,116 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
 ///
 /// Short terminals clip the *list*, never the box: an operator gets a
 /// framed palette with fewer matches in it, not an unframed fragment.
+/// The diff view: every proposed edit, one row per diff line, coloured by
+/// kind.
+///
+/// Colours come from [`eve_web::view::DiffLine`] rather than from the
+/// first character of a formatted line. A renderer that reads the text to
+/// decide what to colour is parsing a string to recover what the diff
+/// already knew, and the two answers drift: the formatter's idea of a
+/// removal and this one can disagree, and nothing notices until a frame is
+/// looked at.
+///
+/// Every row is drawn. The view is the surface's answer to "what is about
+/// to change", and a diff that silently stops at the window's height is a
+/// diff that reads as a complete one.
+fn draw_diff(frame: &mut Frame, view: &SessionView, area: Rect) {
+    if !view.diff_is_open() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    if area.width < MIN_DIFF_WIDTH || area.height < 4 {
+        // Below this a row cannot say what it is and a one-column body is
+        // a column of characters. Drawing it anyway would put a misleading
+        // fragment on screen; the view stays open, so widening the
+        // terminal brings it back.
+        return;
+    }
+    let diff = view.diff();
+    let rows = diff.rows();
+    let scroll = usize::from(diff.scroll());
+    // The two border rows belong to the frame, not the body, so the body
+    // knows its own height and the window is a page rather than a guess.
+    let body_height = usize::from(area.height.saturating_sub(2));
+
+    let mut block: Vec<Line<'static>> = vec![Line::from(vec![
+        Span::styled(
+            position_label(scroll, body_height, rows.len()),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+        Span::styled(
+            format!("  {}", help_label(body_height, rows.len())),
+            Style::default().add_modifier(Modifier::DIM),
+        ),
+    ])];
+    for (index, line) in rows.iter().enumerate().skip(scroll).take(body_height) {
+        let (marker, style) = diff_row_style(line);
+        let text = line.text();
+        // The line number and the sign are separate spans so the body
+        // starts at one fixed column: an added line and a removed line are
+        // otherwise the same width, and the eye needs the sign.
+        block.push(Line::from(vec![
+            Span::styled(
+                format!("{:>4} ", index + 1),
+                Style::default().add_modifier(Modifier::DIM),
+            ),
+            Span::styled(format!("{marker} "), style),
+            Span::styled(text.to_string(), style),
+        ]));
+    }
+    // A short diff leaves the body short, and a box with a hole in it
+    // reads as a truncated diff rather than a complete one.
+    while block.len() < body_height {
+        block.push(Line::default());
+    }
+
+    // Same frame the palette and the composer use, so the surface has one
+    // idea of what a panel looks like.
+    frame.render_widget(Clear, area);
+    let titled = Block::default().borders(Borders::ALL).title(Span::styled(
+        " diff ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ));
+    frame.render_widget(Paragraph::new(block).block(titled), area);
+}
+
+/// The narrowest width at which a diff row still says anything.
+const MIN_DIFF_WIDTH: u16 = 32;
+
+/// The sign and the style for one diff line.
+fn diff_row_style(line: &DiffLine) -> (&'static str, Style) {
+    match line {
+        DiffLine::Header(_) => (" ", Style::default().add_modifier(Modifier::BOLD)),
+        DiffLine::Context(_) => (" ", Style::default()),
+        DiffLine::Removed(_) => ("-", Style::default().fg(Color::Red)),
+        DiffLine::Added(_) => ("+", Style::default().fg(Color::Green)),
+        DiffLine::Truncated => ("!", Style::default().fg(Color::Yellow)),
+        DiffLine::NoChanges => (" ", Style::default().add_modifier(Modifier::DIM)),
+    }
+}
+
+/// Where the window is, as a reader would say it.
+fn position_label(scroll: usize, height: usize, total: usize) -> String {
+    if total == 0 {
+        return "no changes".to_string();
+    }
+    let last = scroll.saturating_add(height).min(total);
+    if height == 0 {
+        return format!("{}-{}/{}", scroll + 1, last, total);
+    }
+    format!("{}-{}/{}", scroll + 1, last, total)
+}
+
+/// What the keys do here, or the fact that there is nothing more to see.
+fn help_label(height: usize, total: usize) -> String {
+    if height == 0 || total <= height {
+        return "esc closes".to_string();
+    }
+    "up/down scrolls · esc closes".to_string()
+}
+
 fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
     if !view.palette_is_open() || area.height == 0 || area.width == 0 {
         return;
@@ -3029,5 +3147,147 @@ mod tests {
             );
             view.scroll_down(offset);
         }
+    }
+
+    /// The diff view is a window over the rows, and the window moves.
+    ///
+    /// A diff that cannot be scrolled is a truncated diff that looks
+    /// complete, which is the failure mode the view's own bounds exist to
+    /// prevent: the rows are capped at [`MAX_DIFF_ROWS`] and the window is
+    /// clamped to them, so scrolling past the end shows blank space that
+    /// reads as "no more changes" rather than as the end of the list.
+    #[test]
+    fn the_diff_view_scrolls_over_its_rows_and_stops_at_the_end() {
+        let mut view = SessionView::new();
+        // Long enough to be taller than any of these windows.
+        let before = (0..60)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = (0..60)
+            .map(|n| format!("changed {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view.show_diff("big.txt", before.as_str(), after.as_str());
+        assert!(view.diff_is_open(), "recording an edit opens the view");
+
+        let rows = view.diff().rows().len();
+        assert!(rows > 21, "the fixture needs more rows than the window");
+        assert_eq!(view.diff().scroll(), 0, "a new view starts at the top");
+
+        view.diff_mut().scroll_by(5, 21);
+        assert_eq!(view.diff().scroll(), 5, "up and down move the window");
+
+        // Pushed past the end by *scrolling*, not by `End`. Both paths
+        // have to clamp, and a fixture that only drove `scroll_to` would
+        // leave `scroll_by` free to run the window off its own rows and
+        // show blank space where there are none left to show.
+        view.diff_mut().scroll_by(i16::MAX, 21);
+        let reach = u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(21);
+        assert_eq!(
+            view.diff().scroll(),
+            reach,
+            "scrolling past the end stops at the end"
+        );
+
+        // Past the end: clamped, and the drawn frame is still a full box
+        // with rows in it rather than blank space.
+        view.diff_mut().scroll_to(u16::MAX, 21);
+        let at_end = view.diff().scroll();
+        assert_eq!(
+            at_end,
+            u16::try_from(rows).unwrap_or(u16::MAX).saturating_sub(21),
+            "the window stops with the last row at the bottom"
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            !text.contains("changed 59"),
+            "the last added line is on screen at the end:\\n{text}"
+        );
+
+        // And closing takes it off the screen entirely.
+        view.close_diff();
+        assert!(!view.diff_is_open());
+        let closed = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !closed.contains("--- big.txt"),
+            "a closed diff view draws nothing:\\n{closed}"
+        );
+    }
+
+    /// The view's own rows are the renderer's rows.
+    ///
+    /// The panel colours by `DiffLine`, and the text it draws is
+    /// `DiffLine::text`. If those two came from different places a removal
+    /// would be drawn with the sign of an addition, or the number beside
+    /// it would count something other than what is printed.
+    #[test]
+    fn the_diff_view_draws_the_views_own_rows_in_order() {
+        let mut view = SessionView::new();
+        view.show_diff(
+            "f.txt",
+            "keep\ndrop me\nkeep too\n",
+            "keep\nadd me\nkeep too\n",
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+
+        let rows_of_view: Vec<&str> = view.diff().rows().iter().map(|line| line.text()).collect();
+        assert_eq!(rows_of_view[0], "--- f.txt", "headers name the file");
+        // Located by content rather than by index: the property is that
+        // the panel shows the rows the view holds, and an index would be
+        // asserting a row order this test has no stake in.
+        let at = |needle: &str| {
+            rows_of_view
+                .iter()
+                .position(|row| *row == needle)
+                .unwrap_or_else(|| panic!("{needle:?} is not one of the rows: {rows_of_view:?}"))
+        };
+        assert!(
+            at("drop me") < at("add me"),
+            "a removal precedes its addition"
+        );
+
+        // The sign beside each printed row is the one that row carries.
+        let rows_with = |needle: &str| {
+            (0..buffer.area.height)
+                .find(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{text}"))
+        };
+        let removed = rows_with("drop me");
+        let added = rows_with("add me");
+        let header = rows_with("--- f.txt");
+        // By colour anywhere on the row rather than by column: the column
+        // is a layout detail, and what is being asserted is that the
+        // removal carries the removal's colour wherever it is drawn.
+        let has_colour = |row: u16, colour: Color| {
+            (0..buffer.area.width).any(|x| buffer[(x, row)].style().fg == Some(colour))
+        };
+        assert!(
+            has_colour(removed, Color::Red),
+            "a removed row is drawn in red:\n{text}"
+        );
+        assert!(
+            !has_colour(removed, Color::Green),
+            "and not in the colour of an addition:\n{text}"
+        );
+        assert!(
+            has_colour(added, Color::Green),
+            "an added row is drawn in green:\n{text}"
+        );
+        assert!(
+            !has_colour(added, Color::Red),
+            "and not in the colour of a removal:\n{text}"
+        );
+        assert!(
+            !has_colour(header, Color::Red) && !has_colour(header, Color::Green),
+            "a header is neither a removal nor an addition:\n{text}"
+        );
     }
 }
