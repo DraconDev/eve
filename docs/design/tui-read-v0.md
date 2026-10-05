@@ -85,15 +85,16 @@ neither the driver nor a test re-derives either by hand.
 - `PageUp` / `PageDown` → `view_height` rows
 - `Home` / `g` → top (`scroll_to_top()`, as many rows up as the history
   reaches); `End` / `G` → re-stick
+- Mouse wheel up/down → 3 rows (`WHEEL_ROWS`), while capture is on
 - Any key not named above → no-op (`false`)
 - Any `push_*` / `append_chunk` / `apply_event` re-sticks (unchanged)
 
-The wheel rows this contract once listed (mouse wheel up/down → 3 rows)
-are **not** mapped: mouse capture is not enabled yet. Capturing the
-mouse costs the operator native scrollback selection, which is a
-terminal-level trade-off this surface has not settled, so the wheel
-line lives under the deviation and not in the table above. The keys
-above are unaffected.
+The wheel row is in the table because capture is on:
+`the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
+(`eve-cli`) asserts the row deltas — 3, then 6, then 3, then 0 — and that
+a click, a drag, a motion and a horizontal notch are no-ops. What capture
+costs the operator, and why teardown releases it first, is argued under
+**Shipped** further down rather than here.
 
 The letter gestures need to be **repeated** (`kk`, `jj`, `gg`, `GG`).
 `k`, `j`, `g` and `G` are the first letters of ordinary words, and a

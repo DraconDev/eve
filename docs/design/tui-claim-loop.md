@@ -120,38 +120,41 @@ fragment is no longer within a few lines of its anchor.
   that runs it, every section marking its own claim — and recorded in the
   status itself that the header was written before the crate landed and
   not revisited with it, corrected: "`eve-tui` crate is in the tree and carries this contract"
-- [ ] `docs/design/tui-read-v0.md:92` — "mouse capture is not enabled
-  yet" — the Navigation section says the wheel is unmapped because
+- [x] `docs/design/tui-read-v0.md:92` — "mouse capture is not enabled
+  yet" — the Navigation section said the wheel was unmapped because
   capture costs scrollback selection, while the Shipped section at line
-  550 says capture is asked for on entry and released first on teardown,
+  561 says capture is asked for on entry and released first on teardown,
   and `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
-  maps it. One of the two is false. Correct the section and put the
-  wheel line back in the table it was removed from.
-- [ ] `docs/design/tui-read-v0.md:116` — "drawn by this surface yet" —
+  maps it. One of the two was false. Deleted the deviation, put the wheel
+  row back in the key table (`WHEEL_ROWS`, three rows, capture on), and
+  cited the fixture by the row so the claim has an assertion behind it
+  rather than the trade-off argument that is argued under **Shipped**,
+  corrected: "wheel row is in the table because capture is on"
+- [ ] `docs/design/tui-read-v0.md:117` — "drawn by this surface yet" —
   the same section says the palette is not drawn and that `tui-chat-v0.md`
   lists it as not claimed. The palette shipped; what that file lists as
   not claimed is *clicking* a palette row, not the palette. Correct the
   two sentences.
-- [ ] `docs/design/tui-read-v0.md:298` — "The live half is" — the doc
+- [ ] `docs/design/tui-read-v0.md:299` — "The live half is" — the doc
   says `scripts/resize-matrix.sh` resizes through the named sizes. The
   script carries 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
   says in a comment that they are "kept in step with it by hand"; the
   four missing ones include every zero-width case the doc says the script
   survives. `tui-chat-v0.md:288` repeats the claim. Either derive the
   list from one source or add a fixture that fails when they drift.
-- [ ] `docs/design/tui-read-v0.md:370` — "cost 449 µs in total" — a
+- [ ] `docs/design/tui-read-v0.md:371` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   holds the number that matters: that a streamed chunk re-counts one
   line. Pin the rework per chunk with the counters, or drop the number
   and keep the structural claim.
-- [ ] `docs/design/tui-read-v0.md:526` — "argument from the code rather
+- [ ] `docs/design/tui-read-v0.md:527` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
   fields, and names that as an argument rather than a gate. Assert it:
   render the overlay's rows from `HelpView` and compare them with
   `CommandRegistry::help()` for the same registry.
-- [ ] `docs/design/tui-read-v0.md:615` — "Checked on a real terminal as
+- [ ] `docs/design/tui-read-v0.md:616` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the
   check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
@@ -202,8 +205,8 @@ closes the entry without touching the doc is a fiction the gate refuses.
 
 A claim the tree contradicts cannot be closed by writing a test for the
 sentence as it stands: that test would pin the falsehood, and the loop's
-own rule is to correct the claim rather than invent behaviour. Two of
-the entries below are exactly that case.
+own rule is to correct the claim rather than invent behaviour. One of
+the entries below is exactly that case.
 
 That convention is what lets the gate check the queue instead of trusting
 it:
