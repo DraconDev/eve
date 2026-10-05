@@ -300,6 +300,13 @@ history drawn over the composer.
 The live half is `scripts/resize-matrix.sh`: it resizes a real `eve tui`
 through the named sizes under tmux, prints each frame, and checks the
 process survives the degenerate sizes and still exits 0 on `Ctrl-D`. The
+two are one list — the script's array is compared with
+`NAMED_TERMINAL_SIZES` by `the_live_resize_matrix_walks_every_named_size`,
+so a size added to one and not the other fails instead of quietly leaving
+the live half walking fewer sizes than the buffer suite proves. The
+degenerate sizes are walked deliberately: tmux refuses to shrink a window
+past its own minimum and exits 0, so what the visit proves is that the
+process is alive at them, not that a pane reached zero columns. The
 buffer suite proves the layout without a terminal; that script proves the
 terminal agrees.
 

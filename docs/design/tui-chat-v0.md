@@ -285,8 +285,9 @@ Init/restore are the only crossterm calls outside event polling.
   draws the same cells both times
   (`resizing_through_the_matrix_re_derives_every_frame`,
   `the_bottom_and_the_top_survive_a_resize`; the sizes live in
-  `eve-tui::layout::NAMED_TERMINAL_SIZES`, and `scripts/resize-matrix.sh`
-  resizes a real terminal through them). Also exercised: Unicode
+  `eve-tui`'s `NAMED_TERMINAL_SIZES`, and `scripts/resize-matrix.sh`
+  resizes a real terminal through them, one list held together by
+  `the_live_resize_matrix_walks_every_named_size`). Also exercised: Unicode
   widths, the composer's caret at every index of a draft with wide,
   combining and ASCII characters, empty transcript, error/cancel banners,
   and guard restoration via injectable setup/teardown — restoration is

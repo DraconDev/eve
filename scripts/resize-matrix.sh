@@ -30,9 +30,14 @@ if [[ ! -x "$eve_bin" ]]; then
   exit 1
 fi
 
-# The same sizes `eve-tui`'s NAMED_TERMINAL_SIZES names. Kept in step
-# with it by hand; a size added there belongs here too.
-sizes=(80x24 60x14 40x10 20x5 13x7 3x3 2x3 1x1)
+# The same sizes `eve-tui`'s NAMED_TERMINAL_SIZES names — one list, not two
+# that a person keeps in step: `the_live_resize_matrix_walks_every_named_size`
+# in `crates/eve-tui/src/layout.rs` reads this array and fails when a size is
+# added there and not here, or the other way round. The degenerate sizes are
+# here because the contract says this script survives them; tmux refuses to
+# shrink a window past its own minimum and exits 0, so the visit proves the
+# process is alive, not that the pane reached zero columns.
+sizes=(80x24 60x14 40x10 20x5 13x7 3x3 2x3 1x1 1x0 0x24 0x0 200x60)
 session="eve-resize-$$"
 workdir="$(mktemp -d)"
 trap 'tmux kill-session -t "$session" 2>/dev/null || true; rm -rf "$workdir"' EXIT

@@ -139,26 +139,34 @@ fragment is no longer within a few lines of its anchor.
   a palette row, not the palette — the overlay is keys-only, which is also
   what this file's own not-claimed list says. Corrected both sentences and
   cited the fixture beside the claim, corrected: "palette is drawn"
-- [ ] `docs/design/tui-read-v0.md:300` — "The live half is" — the doc
+- [x] `docs/design/tui-read-v0.md:300` — "The live half is" — the doc
   says `scripts/resize-matrix.sh` resizes through the named sizes. The
-  script carries 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
-  says in a comment that they are "kept in step with it by hand"; the
-  four missing ones include every zero-width case the doc says the script
-  survives. `tui-chat-v0.md:288` repeats the claim. Either derive the
-  list from one source or add a fixture that fails when they drift.
-- [ ] `docs/design/tui-read-v0.md:372` — "cost 449 µs in total" — a
+  script carried 8 of the 12 in `eve-tui`'s `NAMED_TERMINAL_SIZES` and
+  said in a comment that they were "kept in step with it by hand"; the four
+  it left out were `1x0`, `0x24`, `0x0` and `200x60` — every degenerate
+  case the doc says the script survives, and the wide one.
+  `tui-chat-v0.md:288` repeats the claim. Chose the fixture over a
+  generator: the script cannot read a Rust `#[cfg(test)]` const, so the
+  lists are one list only if something compares them, and
+  `the_live_resize_matrix_walks_every_named_size` in
+  `crates/eve-tui/src/layout.rs` now parses the script's array and fails on
+  either side drifting. The script carries all twelve, and both docs say
+  what the walk proves — that the process is alive at the degenerate sizes,
+  not that a pane reached zero columns, which is tmux's clamp, closed by
+  `the_live_resize_matrix_walks_every_named_size`
+- [ ] `docs/design/tui-read-v0.md:379` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   holds the number that matters: that a streamed chunk re-counts one
   line. Pin the rework per chunk with the counters, or drop the number
   and keep the structural claim.
-- [ ] `docs/design/tui-read-v0.md:528` — "argument from the code rather
+- [ ] `docs/design/tui-read-v0.md:535` — "argument from the code rather
   than a" — the help section says the overlay's text matches `eve help`
   because both are the same two `format!` strings re-fed the same
   fields, and names that as an argument rather than a gate. Assert it:
   render the overlay's rows from `HelpView` and compare them with
   `CommandRegistry::help()` for the same registry.
-- [ ] `docs/design/tui-read-v0.md:617` — "Checked on a real terminal as
+- [ ] `docs/design/tui-read-v0.md:624` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree runs it, so the claim is a memory. Put the
   check in `crates/eve-cli/tests/pty_surface.rs`, which already owns a

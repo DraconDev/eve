@@ -1486,4 +1486,82 @@ mod tests {
             }
         }
     }
+
+    /// The sizes `scripts/resize-matrix.sh` walks, read out of the
+    /// script's own array.
+    ///
+    /// The script's comment used to say the two lists are "kept in step
+    /// with it by hand; a size added there belongs here too" — a promise
+    /// nothing checked, and the lists had already drifted: the script
+    /// carried eight of the twelve, and the four it left out were the
+    /// degenerate ones the contract says the script survives. So the
+    /// script's array is parsed here, the way the shell would read it,
+    /// and a size that is added to one list and not the other fails this
+    /// rather than the person who reads the doc.
+    ///
+    /// A script that stops carrying a `sizes=(…)` line this can read is
+    /// not a pass: the fixture has to be held to whatever shape takes its
+    /// place, or the two lists go on drifting apart silently.
+    fn sizes_the_live_matrix_walks() -> Vec<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/resize-matrix.sh"
+        );
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{} is readable: {error}", path));
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("sizes=("))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} carries no `sizes=(...)` line this fixture can read. If the \
+                     script changed shape, hold the new shape here — a fixture that \
+                     cannot see the list cannot hold it",
+                    path
+                )
+            });
+        let inside = line
+            .trim_start()
+            .trim_start_matches("sizes=(")
+            .trim_end()
+            .trim_end_matches(')');
+        let sizes: Vec<String> = inside
+            .split_whitespace()
+            .map(|size| size.to_string())
+            .collect();
+        assert!(
+            !sizes.is_empty(),
+            "the script's size line is empty, so the live matrix walks nothing"
+        );
+        for size in &sizes {
+            assert!(
+                size.split_once('x').is_some_and(|(w, h)| {
+                    !w.is_empty()
+                        && !h.is_empty()
+                        && w.chars().all(|c| c.is_ascii_digit())
+                        && h.chars().all(|c| c.is_ascii_digit())
+                }),
+                "the script lists {size:?}, which is not a WxH size this fixture can \
+                 compare with the Rust list; hold the new shape here rather than \
+                 letting the comparison go quiet"
+            );
+        }
+        sizes
+    }
+
+    #[test]
+    fn the_live_resize_matrix_walks_every_named_size() {
+        let named: Vec<String> = NAMED_TERMINAL_SIZES
+            .iter()
+            .map(|(width, height)| format!("{width}x{height}"))
+            .collect();
+        let live = sizes_the_live_matrix_walks();
+        assert_eq!(
+            live, named,
+            "`scripts/resize-matrix.sh` and NAMED_TERMINAL_SIZES are one list, and \
+             the contract doc says the script resizes a real terminal through the \
+             named sizes. A size in one and not the other makes the doc a claim \
+             nothing walks"
+        );
+    }
 }
