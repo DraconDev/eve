@@ -7,8 +7,9 @@
 //! isolated credentials file, so every turn is the local echo and nothing
 //! needs a provider, a network, or a secret.
 
-use eve_core::SessionId;
+use eve_core::{BranchId, SessionId};
 use eve_fanout::{read_workers, Brief, WorkerState, RUN_METHOD};
+use eve_subagents::{HandoffJournal, HandoffRecord};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,10 +286,15 @@ fn a_worker_answers_one_bounded_brief_and_refuses_a_malformed_one() {
         Payload::Result { outcome, .. } => {
             let reply = outcome.expect("the worker answered");
             let text = String::from_utf8_lossy(&reply);
+            let context = text
+                .find("the only facts this worker gets")
+                .expect("the worker got the fresh context");
+            let task = text
+                .find("summarize the readme")
+                .expect("the worker got the task");
             assert!(
-                text.contains("echo: the only facts this worker gets")
-                    && text.contains("summarize the readme"),
-                "the worker got the fresh context and the task, in that order: {text}"
+                context < task,
+                "the fresh context comes ahead of the task: {text}"
             );
         }
         other => panic!("expected a result frame, got {other:?}"),
@@ -369,6 +375,42 @@ fn a_session_runs_a_fan_out_with_real_workers_and_journals_each_one() {
             "each worker's own answer is recorded: {row:?}"
         );
     }
+    // The projection proves the outcome; the raw journal proves the ledger
+    // shape: exactly two spawns and exactly one completion terminal apiece.
+    let mut journal = HandoffJournal::open(
+        &root.join("handoffs"),
+        SessionId::new("chat").expect("static id"),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("the handoff journal reopens");
+    let records = journal.records().expect("records replay");
+    let mut spawned = Vec::new();
+    let mut completed = Vec::new();
+    for record in &records {
+        match record {
+            HandoffRecord::Spawned { child_session, .. } => {
+                spawned.push(child_session.as_str());
+            }
+            HandoffRecord::ChildCompleted { child_session, .. } => {
+                completed.push(child_session.as_str());
+            }
+            record => panic!("a completed fan-out journals no other fact: {record:?}"),
+        }
+    }
+    spawned.sort_unstable();
+    completed.sort_unstable();
+    assert_eq!(
+        spawned,
+        ["worker-w1-1", "worker-w2-2"],
+        "both workers were promised: {records:?}"
+    );
+    assert_eq!(
+        completed,
+        ["worker-w1-1", "worker-w2-2"],
+        "each worker has exactly one terminal: {records:?}"
+    );
+    drop(journal);
     // The session's own turn loop is untouched by the fan-out: the workers
     // are a separate set of processes with their own session roots.
     assert!(root.join("segments").is_dir(), "the session journal exists");
