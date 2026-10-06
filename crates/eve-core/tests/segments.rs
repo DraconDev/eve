@@ -569,6 +569,116 @@ fn settle_failure_keeps_cursors_truthful_and_refuses_retry() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A settle failure after a durable *charged* append reports Err but
+/// leaves truthful cursors, mirroring the plain `append` path: the
+/// frame stays committed, the head summary counts it, the call is
+/// marked unknown, and the next admission continues at the following
+/// sequence instead of demanding the failed one again.
+#[test]
+#[cfg(unix)]
+fn charged_settle_failure_keeps_cursors_truthful() {
+    use eve_core::segments::AdmissionConfig;
+    use eve_core::CallId;
+
+    fn charged(seq: u64, kind: EventKind, call: &CallId, payload: Vec<u8>) -> Vec<u8> {
+        let event = EventEnvelope {
+            session: session(),
+            branch: BranchId::new("b").unwrap(),
+            sequence: Sequence::new(seq).unwrap(),
+            parent: None,
+            kind,
+            call: Some(call.clone()),
+            plugin: None,
+            schema: SchemaVersion::V0,
+            payload,
+        };
+        encode_envelope(&event).into_bytes()
+    }
+
+    let root = dir("settle-charged");
+    let set_dir = root.join("set.segments");
+    let roomy = SegmentConfig {
+        max_segment_bytes: 1 << 20,
+    };
+    let (mut writer, _) =
+        LockedSegmentWriter::create_or_recover(&set_dir, session(), WriteMode::Strict, roomy)
+            .unwrap();
+    let call = CallId::new("c-charged").unwrap();
+    let token = writer
+        .admit_call(
+            call.clone(),
+            BranchId::new("b").unwrap(),
+            200,
+            AdmissionConfig {
+                max_output_bytes: 128,
+            },
+        )
+        .unwrap();
+    writer
+        .dispatch_intent(
+            &token,
+            &charged(1, EventKind::CallAdmitted, &call, vec![1; 16]),
+        )
+        .unwrap();
+    // A symlink under the quota root makes the settle rescan fail
+    // deterministically after the frame is already durable.
+    std::os::unix::fs::symlink(root.join("set.segments"), root.join("foreign")).unwrap();
+    let error = writer
+        .settle_output(&token, &charged(2, EventKind::Message, &call, vec![2; 32]))
+        .expect_err("settle must fail");
+    assert!(
+        format!("{error:?}").contains("foreign file"),
+        "unexpected error: {error:?}"
+    );
+    let mut seqs = Vec::new();
+    writer
+        .replay(|item| {
+            if let ReplayItem::Record(record) = item {
+                seqs.push((record.event().sequence.get(), record.event().kind));
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        seqs,
+        vec![
+            (1, EventKind::CallAdmitted),
+            (2, EventKind::Message),
+            (3, EventKind::CallSettled),
+        ],
+        "the committed frames stay visible, ending in the durable unknown trace"
+    );
+    let head = writer.summaries().last().expect("head summary");
+    assert_eq!(head.count, 3, "the summary counts every committed frame");
+    let unknown: Vec<String> = writer
+        .unknown_calls()
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect();
+    assert_eq!(unknown, vec!["c-charged"], "the call is marked unknown");
+    // With the fault gone the next admission must continue after the
+    // unknown trace: stale cursors would demand an older sequence again.
+    std::fs::remove_file(root.join("foreign")).unwrap();
+    let next = CallId::new("c-next").unwrap();
+    let token = writer
+        .admit_call(
+            next.clone(),
+            BranchId::new("b").unwrap(),
+            200,
+            AdmissionConfig {
+                max_output_bytes: 128,
+            },
+        )
+        .unwrap();
+    writer
+        .dispatch_intent(
+            &token,
+            &charged(4, EventKind::CallAdmitted, &next, vec![3; 16]),
+        )
+        .expect("writer advances after charged settle failure");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// "A set whose segments disagree on format version or writer metadata
 /// refuses to open even if each segment is individually well-formed" was
 /// asserted for the format-version half only. `incompatible_versions_fail_visibly`

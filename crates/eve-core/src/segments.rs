@@ -1088,15 +1088,10 @@ impl SegmentSet {
             self.rollover()?;
         }
         let ack = self.active.append(raw)?;
-        if let Err(error) = self.ledger.settle(earmark) {
-            // Settle observed ledger corruption: fail closed with the scan
-            // error after releasing the earmark from both the ledger and
-            // this call's remainder (spec: never re-reserved silently).
-            self.ledger.release(earmark);
-            self.consume_earmark(id, earmark);
-            return Err(error);
-        }
-        self.consume_earmark(id, earmark);
+        // The frame is durable now: advance the in-memory cursors
+        // before settling accounting, so a settle failure reports
+        // Err against truthful sequencing instead of leaving stale
+        // cursors and summaries (mirrors `append`).
         self.written_high = Some(event.sequence);
         match &ack {
             Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
@@ -1112,6 +1107,15 @@ impl SegmentSet {
         if head.base_sequence.is_none() {
             head.base_sequence = Some(event.sequence);
         }
+        if let Err(error) = self.ledger.settle(earmark) {
+            // Settle observed ledger corruption: fail closed with the scan
+            // error after releasing the earmark from both the ledger and
+            // this call's remainder (spec: never re-reserved silently).
+            self.ledger.release(earmark);
+            self.consume_earmark(id, earmark);
+            return Err(error);
+        }
+        self.consume_earmark(id, earmark);
         Ok(ack)
     }
 }
