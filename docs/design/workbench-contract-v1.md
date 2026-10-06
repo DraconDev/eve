@@ -38,7 +38,7 @@ keeps the existing durable runtime as the single source of truth
   `an_unterminated_line_never_grows_past_the_cap`,
   `http_versions_are_checked_and_garbage_is_rejected`.)
 - The three writes refuse cross-site callers before touching
-  the service: `POST /api/v1/prompt`, `/api/v1/approval`, and
+  the service, streamed or plain: `POST /api/v1/prompt`, `/api/v1/approval`, and
   `/api/v1/cancel` answer `403` when `Host` is not loopback (a
   rebound DNS name) or when `Origin` (else `Referer`) names any
   other host (a blind write from a malicious site). Requests with

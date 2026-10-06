@@ -426,6 +426,14 @@ fn handle_connection<S: SessionService>(mut stream: TcpStream, service: &S) -> i
         }
     };
     if is_event_stream_prompt(&request) {
+        // The streamed write is the same state change as the JSON
+        // route, so it gets the same origin check before any service
+        // contact: without this, a cross-site client could dodge the
+        // gate in `route` by naming `text/event-stream`.
+        if let Some(refusal) = refuse_foreign_write(&request) {
+            write_response(&mut stream, &refusal)?;
+            return Ok(());
+        }
         return stream_turn(&mut stream, &request, service);
     }
     let response = route(&request, service);
@@ -2660,6 +2668,33 @@ OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel
             "a foreign origin is forbidden: {raw:?}"
         );
         assert!(raw.contains("foreign origin"), "{raw:?}");
+        // The streamed variants are the same state change, so they
+        // get the same refusal: naming `text/event-stream` must not
+        // dodge the gate into an executed turn.
+        for (target, body) in [
+            ("/api/v1/prompt", "session=chat&text=hi"),
+            (
+                "/api/v1/approval?session=chat",
+                "session=chat&decision=allow",
+            ),
+        ] {
+            let streamed = round_trip(
+                port,
+                &format!(
+                    "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nAccept: text/event-stream\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(
+                streamed.starts_with("HTTP/1.1 403 Forbidden"),
+                "a foreign streamed write is forbidden: {streamed:?}"
+            );
+            assert!(streamed.contains("foreign origin"), "{streamed:?}");
+            assert!(
+                !streamed.contains("text/event-stream"),
+                "no stream opens for a refused write: {streamed:?}"
+            );
+        }
     }
 
     fn serve_fake() -> u16 {
