@@ -13157,6 +13157,80 @@ mod tests {
         );
     }
 
+    /// A headless run completes the whole chain, not just round 0.
+    ///
+    /// The interactive path types a line and watches two rounds stream
+    /// by; `exec_turn` has no watcher, so this drives the same scripted
+    /// server through `exec_turn` and asserts the follow-up round
+    /// happened: the reply is round 2's text, both rounds billed, and a
+    /// journal replay over the session dir shows both text turns plus
+    /// the settled tool result. A headless run that stopped after
+    /// executing the plan would answer round 0's text with the result
+    /// never sent back, and the replay would hold one text turn.
+    #[test]
+    fn exec_turn_completes_a_two_turn_chain_and_replays_both() {
+        let dir = scratch();
+        let (base_url, bodies, server) = script_server(vec![
+            sse_tool_turn("on it", "call_1", SHELL_TOOL, "{\"command\":\"printf hi\"}"),
+            sse_text_turn("done: hi"),
+        ]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.destructive_ask = false;
+        live.apply_policy_rule(PolicyRule::Allow);
+        let reply = live
+            .exec_turn("run it")
+            .expect("the headless chain completes");
+        assert!(
+            reply.contains("done: hi"),
+            "the reply is round 2's text, not round 0's plan: {reply:?}"
+        );
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 2, "initial plus one follow-up round");
+        assert!(
+            bodies[1].contains("\"tool_call_id\":\"call_1\""),
+            "the follow-up carries the settled result for the plan: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("hi[exit 0]"),
+            "the result body is the tool's output: {}",
+            bodies[1]
+        );
+        assert_eq!(journaled_usage_count(&dir), 2, "one usage record per round");
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let segdir = (*dir).join("segments");
+        let mut texts = Vec::new();
+        let mut settled = 0usize;
+        let mut usage = 0usize;
+        eve_core::segments::replay_session_dir(&segdir, &session_id, |item| {
+            let eve_core::journal::ReplayItem::Record(record) = item else {
+                return true;
+            };
+            match record.event().kind {
+                eve_core::envelope::EventKind::Message => {
+                    texts.push(String::from_utf8_lossy(&record.event().payload).into_owned());
+                }
+                eve_core::envelope::EventKind::CallSettled => settled += 1,
+                eve_core::envelope::EventKind::Usage => usage += 1,
+                _ => {}
+            }
+            true
+        })
+        .expect("the journal replays");
+        assert!(
+            texts.iter().any(|text| text.contains("on it")),
+            "replay shows round 0's text: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("done: hi")),
+            "replay shows round 1's text: {texts:?}"
+        );
+        assert_eq!(settled, 1, "replay shows the settled tool result");
+        assert_eq!(usage, 2, "replay shows both rounds billed");
+    }
+
     /// A denied plan surfaces `success: false` with the reason:
     /// the follow-up carries the denial text, and the ask that
     /// paused the chain resumes it on answer.
