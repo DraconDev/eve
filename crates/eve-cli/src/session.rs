@@ -4703,6 +4703,9 @@ impl ChatSession {
             return;
         }
         let from = std::mem::replace(&mut live.model, id.to_string());
+        // A mid-session switch is also the project's new default:
+        // next startup offers this model first.
+        remember_model(&self.root, &live.name, id);
         // The switch journals as its own turn (shown back verbatim,
         // so view and journal converge): the next provider call
         // reads the new id, and the journal proves when it changed.
@@ -5429,17 +5432,42 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
     Ok(stats)
 }
 
-/// Catalog cache: last-known model ids per provider, written by
-/// `eve models`, read by the web greeting and `/model`.
-pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
+/// Directory holding the catalog cache and its sidecars (pricing
+/// overlay, fetch meta, last-model memory): the credentials parent,
+/// or the working directory when that is unavailable. Everything
+/// here lives outside the session root, which the loop writer
+/// guards against foreign files.
+fn catalog_dir() -> std::path::PathBuf {
     let creds = eve_config::credentials::default_path()
         .unwrap_or_else(|_| std::path::PathBuf::from("credentials.env"));
-    let dir = creds
+    creds
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    dir.join(format!("catalog-{provider}.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Catalog cache: last-known model ids per provider, written by
+/// `eve models`, read by the web greeting and `/model`.
+pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
+    catalog_dir().join(format!("catalog-{provider}.json"))
+}
+
+/// Per-project tag for the last-model memory file: the alphanumeric
+/// tail of the session root plus its length, so distinct projects
+/// land on distinct files without depending on hashing crates.
+/// Best-effort identity only — a collision offers the wrong model
+/// first, which single-key confirm then overrides.
+fn project_tag(root: &std::path::Path) -> String {
+    let abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let text = abs.to_string_lossy();
+    let kept: String = text.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let tail = if kept.len() > 56 {
+        kept[kept.len() - 56..].to_string()
+    } else {
+        kept
+    };
+    format!("{tail}-{}", text.len())
 }
 
 pub(crate) fn read_catalog(provider: &str) -> Vec<String> {
@@ -5539,6 +5567,101 @@ pub(crate) fn write_catalog_meta(provider: &str, fetched_at: u64, source: &str) 
     if std::fs::write(&path, body).is_err() {
         eprintln!("warning: catalog meta write failed for {provider}");
     }
+}
+
+/// Last-model memory: the model a project last used, so session
+/// startup can offer it first with single-key confirm. Lives beside
+/// the catalog cache (never in the session root, which refuses
+/// foreign files), one file per project, read fully offline; a
+/// missing or corrupt file reads as no memory, never an error.
+pub(crate) fn last_model_path(root: &std::path::Path) -> std::path::PathBuf {
+    catalog_dir().join(format!("last-model--{}.json", project_tag(root)))
+}
+
+/// `(provider, model)` the project last used, or `None` when the
+/// project has no memory yet (or the file is corrupt).
+pub(crate) fn recall_model(root: &std::path::Path) -> Option<(String, String)> {
+    let bytes = std::fs::read(last_model_path(root)).ok()?;
+    let doc = eve_provider::parse_json(&bytes).ok()?;
+    let provider = doc.get("provider")?.as_str()?.to_string();
+    let model = doc.get("model")?.as_str()?.to_string();
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    Some((provider, model))
+}
+
+/// Persists the project's model choice. Best effort like
+/// `write_catalog_meta`, but atomic (temp + rename): a torn write
+/// must read back as no memory, never as a half id. Never creates
+/// directories: the catalog dir exists once credentials do, and a
+/// missing parent means skip silently (never pollute).
+pub(crate) fn remember_model(root: &std::path::Path, provider: &str, model: &str) {
+    let path = last_model_path(root);
+    if path.parent().is_none_or(|dir| !dir.exists()) {
+        return;
+    }
+    let body = format!(
+        "{{\"provider\":{},\"model\":{}}}",
+        eve_provider::esc(provider),
+        eve_provider::esc(model)
+    );
+    let tmp = path.with_extension("json.tmp");
+    let wrote = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(body.as_bytes())
+                .and_then(|()| file.sync_all())
+        });
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// How a startup model pick resolved, for the one-line notice.
+pub(crate) enum StartupNote {
+    /// Remembered or typed id verified against the cached catalog.
+    Verified,
+    /// No catalog to check against (mirrors `/model`'s unverified path).
+    Unverified,
+    /// Remembered/typed id rejected by a non-empty catalog; today's
+    /// first-cached default applies instead.
+    FellBackToFirstCached,
+}
+
+/// Pure startup-model choice: `typed` (empty = confirm remembered),
+/// else `remembered`, else the first cached id — validated against
+/// the cached catalog, fully offline. `None` only when there is no
+/// remembered id, no typed id, and an empty catalog (the caller
+/// keeps today's "run `eve models`" error).
+pub(crate) fn pick_startup_model(
+    cached: &[String],
+    remembered: Option<&str>,
+    typed: &str,
+) -> Option<(String, StartupNote)> {
+    let choice = if !typed.is_empty() {
+        typed
+    } else if let Some(memory) = remembered {
+        memory
+    } else {
+        cached.first()?
+    };
+    if cached.is_empty() {
+        return Some((choice.to_string(), StartupNote::Unverified));
+    }
+    if cached.iter().any(|known| known == choice) {
+        return Some((choice.to_string(), StartupNote::Verified));
+    }
+    cached
+        .first()
+        .map(|first| (first.clone(), StartupNote::FellBackToFirstCached))
 }
 
 /// Wall cap for one `!` shell escape: the child is killed past
@@ -14092,5 +14215,109 @@ mod tests {
                 "{name} is present: {prefix:?}"
             );
         }
+    }
+
+    fn startup_memory_root(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "eve-startup-memory-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("startup memory scratch root");
+        root
+    }
+
+    /// Memory lives beside the catalog cache (never in the session
+    /// root, which refuses foreign files): point credentials at
+    /// scratch, like the `/model` tests do.
+    fn startup_memory_home(tag: &str) -> std::path::PathBuf {
+        let home = startup_memory_root(tag);
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        home
+    }
+
+    /// The project remembers its model and reads it back; a second
+    /// project keeps independent memory (per-project scope).
+    #[test]
+    fn startup_model_memory_roundtrips_per_project() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = startup_memory_home("home");
+        let first = startup_memory_root("a");
+        let second = startup_memory_root("b");
+        assert!(recall_model(&first).is_none(), "no memory yet");
+        remember_model(&first, "acme", "acme-large");
+        assert_eq!(
+            recall_model(&first),
+            Some(("acme".to_string(), "acme-large".to_string()))
+        );
+        assert!(
+            recall_model(&second).is_none(),
+            "projects do not share memory"
+        );
+        remember_model(&second, "acme", "acme-small");
+        assert_eq!(
+            recall_model(&first),
+            Some(("acme".to_string(), "acme-large".to_string())),
+            "second write leaves the first project alone"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    /// Corrupt, empty, or half-written memory reads as no memory —
+    /// startup must never offer a torn id.
+    #[test]
+    fn startup_model_recall_rejects_corrupt_or_empty() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = startup_memory_home("corrupt-home");
+        let root = startup_memory_root("corrupt");
+        std::fs::write(last_model_path(&root), b"not json{{{").expect("scratch corrupt memory");
+        assert!(recall_model(&root).is_none(), "garbage is no memory");
+        std::fs::write(
+            last_model_path(&root),
+            b"{\"provider\":\"acme\",\"model\":\"\"}",
+        )
+        .expect("scratch empty-model memory");
+        assert!(recall_model(&root).is_none(), "empty id is no memory");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The pure startup choice: remembered-first with single-key
+    /// confirm semantics, validated offline against the catalog.
+    #[test]
+    fn pick_startup_model_prefers_remembered_then_validates() {
+        let cached = vec!["acme-large".to_string(), "acme-small".to_string()];
+        let (id, note) = pick_startup_model(&cached, Some("acme-small"), "")
+            .expect("remembered valid id resolves");
+        assert_eq!(id, "acme-small");
+        assert!(matches!(note, StartupNote::Verified));
+        let (id, note) = pick_startup_model(&cached, Some("acme-gone"), "")
+            .expect("stale memory still resolves");
+        assert_eq!(id, "acme-large", "stale memory falls back to first cached");
+        assert!(matches!(note, StartupNote::FellBackToFirstCached));
+        let (id, _) =
+            pick_startup_model(&cached, None, "").expect("no memory resolves to the default");
+        assert_eq!(id, "acme-large");
+        let (id, note) =
+            pick_startup_model(&cached, None, "acme-small").expect("typed valid id resolves");
+        assert_eq!(id, "acme-small");
+        assert!(matches!(note, StartupNote::Verified));
+        let empty: Vec<String> = Vec::new();
+        let (id, note) = pick_startup_model(&empty, Some("acme-large"), "")
+            .expect("memory without a catalog applies unverified");
+        assert_eq!(id, "acme-large");
+        assert!(matches!(note, StartupNote::Unverified));
+        assert!(
+            pick_startup_model(&empty, None, "").is_none(),
+            "nothing remembered, nothing typed, nothing cached: no pick"
+        );
     }
 }

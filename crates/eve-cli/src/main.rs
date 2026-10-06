@@ -87,7 +87,7 @@ fn main() {
                 eprintln!("{error}");
                 std::process::exit(2);
             });
-            let live = discover_live().unwrap_or_else(|error| {
+            let live = discover_live(None).unwrap_or_else(|error| {
                 eprintln!("{error}");
                 std::process::exit(1);
             });
@@ -411,7 +411,7 @@ fn run_worker(args: &[String]) {
         );
         std::process::exit(2);
     }
-    let live = discover_live().unwrap_or_else(|error| {
+    let live = discover_live(None).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
@@ -1932,10 +1932,62 @@ fn select_live_provider(
     Ok(None)
 }
 
+/// Offers the project's remembered model first (single-key confirm),
+/// validated against the cached catalog, fully offline. A remembered
+/// id missing from a non-empty catalog falls back to the discovered
+/// default; with no catalog the remembered id applies unverified.
+/// First runs and already-current memories persist silently.
+fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
+    let cached = session::read_catalog(&live.name);
+    let remembered = session::recall_model(root)
+        .filter(|(provider, _)| provider == &live.name)
+        .map(|(_, model)| model);
+    if remembered
+        .as_deref()
+        .is_some_and(|memory| memory == live.model)
+    {
+        return;
+    }
+    let Some(memory) = remembered else {
+        // No memory yet: bootstrap it silently from today's default.
+        session::remember_model(root, &live.name, &live.model);
+        return;
+    };
+    print!(
+        "project model: {memory} (session default {}) — Enter to use, or type a cached id: ",
+        live.model
+    );
+    use std::io::Write as _;
+    if std::io::stdout().flush().is_err() {
+        return;
+    }
+    let mut typed = String::new();
+    if std::io::stdin().read_line(&mut typed).is_err() {
+        return;
+    }
+    let Some((id, note)) = session::pick_startup_model(&cached, Some(&memory), typed.trim()) else {
+        return;
+    };
+    match note {
+        session::StartupNote::Verified => {}
+        session::StartupNote::Unverified => {
+            println!("no cached catalog: using {id} unverified");
+        }
+        session::StartupNote::FellBackToFirstCached => {
+            println!("{memory} is not in the cached catalog: using {id}");
+        }
+    }
+    live.model = id;
+    session::remember_model(root, &live.name, &live.model);
+}
+
 /// Discover the single configured live provider for either the web
 /// workbench or one-shot CLI execution. The session runtime remains
 /// owned by `ChatSession`; the web transport is only a projection.
-fn discover_live() -> Result<Option<session::LiveProvider>, String> {
+/// `remember_root` (the interactive session root, if any) lets a
+/// remembered project model rescue a provider whose catalog cache is
+/// missing — applied unverified, like `/model` without a cache.
+fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LiveProvider>, String> {
     let path = eve_config::credentials::default_path()
         .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
     let entries = eve_config::credentials::load_file(&path)
@@ -1979,9 +2031,24 @@ fn discover_live() -> Result<Option<session::LiveProvider>, String> {
             }
         };
         let Some(model) = session::read_catalog(&name).into_iter().next() else {
-            failures.push(format!(
-                "{name}: credentials selected but no cached model; run `eve models {name}`"
-            ));
+            // No cached catalog: a remembered project model still
+            // applies (unverified) when this discovery runs for an
+            // interactive session root; otherwise today's error stands.
+            let rescued = remember_root
+                .and_then(session::recall_model)
+                .filter(|(provider, _)| provider == &name)
+                .map(|(_, model)| model);
+            let Some(model) = rescued else {
+                failures.push(format!(
+                    "{name}: credentials selected but no cached model; run `eve models {name}`"
+                ));
+                continue;
+            };
+            ready.push(session::LiveProvider {
+                name,
+                model,
+                adapter,
+            });
             continue;
         };
         ready.push(session::LiveProvider {
@@ -2032,10 +2099,17 @@ fn run_tui(root: &Path) {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let live = discover_live().unwrap_or_else(|error| {
+    let mut live = discover_live(Some(root)).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
+    // Startup model selector: the project's remembered model is
+    // offered first with single-key confirm, fully offline. Silent
+    // unless there is an actual choice to confirm — first runs just
+    // bootstrap the memory.
+    if let Some(ref mut live) = live {
+        apply_startup_model(root, live);
+    }
     let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
@@ -2245,7 +2319,7 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let live = discover_live().unwrap_or_else(|error| {
+    let live = discover_live(None).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
