@@ -47,8 +47,9 @@ driver over the existing adapter, journal, and approval seams.
    `ChatMessage` gains `tool_call_id: Option<String>` for tool
    role and `tool_calls: Vec<WireToolCall>` for assistant role;
    the OpenAI renderer emits `tool_call_id` and the assistant
-   `tool_calls` array. Anthropic/Gemini renderers ignore the new
-   fields (they never see tool history — see non-goals).
+   `tool_calls` array. Anthropic/Gemini renderers reject the new
+   fields: they never see tool history — a follow-up carrying any
+   to either shape fails loudly before any byte is sent (see non-goals).
 4. **Bounds.** `MAX_FOLLOWUP_ROUNDS = 8` per submitted line; the
    per-model context budget (`turn::context_budget`) applies to
    the whole assembled history each round, and a round that
