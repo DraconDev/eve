@@ -37,9 +37,19 @@ keeps the existing durable runtime as the single source of truth
   (`request_shapes_fail_closed_instead_of_being_absorbed`,
   `an_unterminated_line_never_grows_past_the_cap`,
   `http_versions_are_checked_and_garbage_is_rejected`.)
+- The three writes refuse cross-site callers before touching
+  the service: `POST /api/v1/prompt`, `/api/v1/approval`, and
+  `/api/v1/cancel` answer `403` when `Host` is not loopback (a
+  rebound DNS name) or when `Origin` (else `Referer`) names any
+  other host (a blind write from a malicious site). Requests with
+  neither header are non-browser clients and stay allowed; the
+  page's own same-origin POSTs already carry a matching origin.
+  No auth, no sessions, no tokens — the browser's headers are the
+  check. (`cross_site_posts_are_refused_before_touching_the_service`,
+  `a_cross_site_prompt_is_refused_over_the_socket`.)
 - Statuses the routes emit all have their own reason phrase, so a
   503 answering "busy" never announces "Internal Server Error":
-  200 OK, 202 Accepted, 400 Bad Request, 404 Not Found, 409
+  200 OK, 202 Accepted, 400 Bad Request, 403 Forbidden, 404 Not Found, 409
   Conflict, 500 Internal Server Error, 503 Service Unavailable.
   (`reason_phrase`; `error_codes_map_to_their_status`.)
 
@@ -65,9 +75,9 @@ is touched — the six reads, the worker projection, and cancel alike.
 | GET | `/api/v1/commands` | `200 {"commands":[{"name","argument_hint","summary","category","surface","trust","destructive"}]}`; argv-only commands absent | `read_view_routes_render_byte_exact_json`, `commands_match_session_specs_without_argv_only` |
 | GET | `/api/v1/workers` | `200 {"workers":[{"child_session","state","summary","reason","output_bytes"}]}`, one row per worker of the session's fan-out; a spawn with no terminal reads `running` | `the_workers_route_serves_one_row_per_worker`, `the_workers_route_refuses_what_it_cannot_answer`, `the_workers_route_projects_the_session_handoff_journal`, `the_workers_route_answers_busy_for_a_session_a_fan_out_owns` |
 | GET | `/api/v1/usage` | `200 {"turns","prompt_tokens","completion_tokens","total_tokens","cost_usd_micro","unpriced_turns","attempts","latency_ms","pricing_version","skipped"}`; cost is null when no priced row exists, never zero-as-success; an unreadable journal is `history-unavailable`, never zeros | `read_view_routes_render_byte_exact_json`, `usage_sums_billed_turns_and_marks_unpriced` |
-| POST | `/api/v1/prompt` | form `session`+`text`; `202 {"accepted":true,"message":"queued","high_water"}`; missing fields are 400s before the service | `prompt_reaches_service_and_receipt_is_accepted`, `prompt_and_approval_refuse_missing_fields_before_touching_the_service`, `submit_failed_maps_to_server_error`, `submit_reports_failure_and_clears_stale_banners` |
-| POST | `/api/v1/approval` | form `session`+`decision`; `202` receipt with `"answered"`; missing fields are 400s; a decision outside allow/deny/cancel is `invalid-request` emitting nothing | `prompt_and_approval_refuse_missing_fields_before_touching_the_service`, `an_unknown_decision_is_an_invalid_request`, `an_answer_does_not_report_an_earlier_refusal` |
-| POST | `/api/v1/cancel` | `202` receipt; see §6 for what it can reach | `read_and_cancel_routes_answer_busy_instead_of_waiting`, `the_page_cancels_by_closing_the_stream_it_is_watching`, `a_cancel_reaches_a_running_fan_out_through_its_stop_handle` |
+| POST | `/api/v1/prompt` | form `session`+`text`; `202 {"accepted":true,"message":"queued","high_water"}`; missing fields are 400s before the service; a foreign origin is 403 before the service | `prompt_reaches_service_and_receipt_is_accepted`, `prompt_and_approval_refuse_missing_fields_before_touching_the_service`, `submit_failed_maps_to_server_error`, `submit_reports_failure_and_clears_stale_banners`, `cross_site_posts_are_refused_before_touching_the_service`, `a_cross_site_prompt_is_refused_over_the_socket` |
+| POST | `/api/v1/approval` | form `session`+`decision`; `202` receipt with `"answered"`; missing fields are 400s; a decision outside allow/deny/cancel is `invalid-request` emitting nothing; a foreign origin is 403 before the service | `prompt_and_approval_refuse_missing_fields_before_touching_the_service`, `an_unknown_decision_is_an_invalid_request`, `an_answer_does_not_report_an_earlier_refusal`, `cross_site_posts_are_refused_before_touching_the_service` |
+| POST | `/api/v1/cancel` | `202` receipt; a foreign origin is 403 before the service; see §6 for what it can reach | `read_and_cancel_routes_answer_busy_instead_of_waiting`, `the_page_cancels_by_closing_the_stream_it_is_watching`, `a_cancel_reaches_a_running_fan_out_through_its_stop_handle`, `cross_site_posts_are_refused_before_touching_the_service` |
 
 Anything else is `404 {"error":"not found"}` without touching the
 service — including the stale `/api/v1/replay` name, which was never
@@ -332,7 +342,10 @@ add or remove. (`sessions_directory_discovers_valid_ids_only`,
 - No PTY or command attachment: a new ambient-authority surface
   that needs its own threat design.
 - No hot session add/remove, no auth, no multi-user: loopback,
-  single operator, fixed set at bind.
+  single operator, fixed set at bind. "No auth" does not mean
+  open writes: the three POST routes refuse cross-site callers by
+  origin (§1), so only the served page and local non-browser
+  clients can change state.
 - No checkpoint bytes over the wire and no new write routes:
   restore stays a slash line through `/api/v1/prompt`.
 - No sandbox: worker and turn processes run with the operator's

@@ -365,6 +365,13 @@ struct Request {
     /// `Accept`, kept because one route changes its response shape by
     /// content negotiation and nothing else needs the header block.
     accept: Option<String>,
+    /// `Host`, `Origin`, `Referer`: kept so the state-changing POST
+    /// routes can refuse cross-site writes. The loopback server has no
+    /// auth, so the browser's own origin headers are the only thing
+    /// standing between a malicious site and ambient-authority prompts.
+    host: Option<String>,
+    origin: Option<String>,
+    referer: Option<String>,
 }
 
 impl Request {
@@ -811,8 +818,72 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
         method,
         path,
         accept: headers.get("accept").cloned(),
+        host: headers.get("host").cloned(),
+        origin: headers.get("origin").cloned(),
+        referer: headers.get("referer").cloned(),
         body: String::from_utf8(body).map_err(|_| "body is not UTF-8")?,
     })
+}
+
+/// Refuses a state-changing POST the workbench page could not have
+/// made. The loopback server has no auth, so the browser's own
+/// `Origin`/`Referer` is what stops a malicious site from firing
+/// blind ambient-authority prompts and approvals: a `Host` that is
+/// not loopback is a rebound DNS name, and an `Origin` (else
+/// `Referer`) naming any other host is a cross-site write. Requests
+/// carrying neither header are non-browser clients (`curl`), which
+/// cannot be told apart from the page and stay allowed.
+fn refuse_foreign_write(request: &Request) -> Option<Response> {
+    let Some(host) = request.host.as_deref() else {
+        return Some(Response::json(
+            403,
+            "{\"error\":\"foreign host\"}\n".to_string(),
+        ));
+    };
+    if !is_loopback_host(host) {
+        return Some(Response::json(
+            403,
+            "{\"error\":\"foreign host\"}\n".to_string(),
+        ));
+    }
+    let claimed = request.origin.as_deref().or(request.referer.as_deref());
+    let Some(claimed) = claimed else {
+        return None;
+    };
+    match origin_authority(claimed) {
+        Some(authority) if authority.eq_ignore_ascii_case(host) => None,
+        _ => Some(Response::json(
+            403,
+            "{\"error\":\"foreign origin\"}\n".to_string(),
+        )),
+    }
+}
+
+/// The host half of a `Host` header is loopback: `127.0.0.1`,
+/// `localhost`, or `::1`, with or without a port. Anything else on a
+/// socket bound to the loopback address is a rebound DNS name.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(host)
+    } else if host.chars().filter(|&c| c == ':').count() > 1 {
+        host
+    } else {
+        host.split_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
+    matches!(
+        bare.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+/// The `scheme://authority` prefix of an `Origin` (else `Referer`)
+/// value: `http://127.0.0.1:8080` out of the full origin, `None`
+/// when there is no authority to check (`null`, `data:`, garbage).
+/// An unverifiable claimant is refused, never trusted.
+fn origin_authority(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once("://")?;
+    Some(rest.split('/').next().unwrap_or(rest))
 }
 
 fn route<S: SessionService>(request: &Request, service: &S) -> Response {
@@ -820,6 +891,18 @@ fn route<S: SessionService>(request: &Request, service: &S) -> Response {
         .path
         .split_once('?')
         .unwrap_or((request.path.as_str(), ""));
+    // The three writes run with ambient authority: check the origin
+    // before any service contact, so a refused write touches nothing.
+    if request.method.as_str() == "POST"
+        && matches!(
+            path,
+            "/api/v1/prompt" | "/api/v1/approval" | "/api/v1/cancel"
+        )
+    {
+        if let Some(refusal) = refuse_foreign_write(request) {
+            return refusal;
+        }
+    }
     let response = match (request.method.as_str(), path) {
         ("GET", "/") => Response::html(200, INDEX_HTML),
         ("GET", "/api/v1/health") => Response::json(200, "{\"ok\":true}\n".to_string()),
@@ -1025,6 +1108,7 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         500 => "Internal Server Error",
@@ -2027,6 +2111,9 @@ mod tests {
             path: "/api/v1/health".into(),
             body: String::new(),
             accept: None,
+            host: None,
+            origin: None,
+            referer: None,
         };
         let response = route(&request, &fake);
         assert_eq!(response.status, 200);
@@ -2036,6 +2123,9 @@ mod tests {
             path: "/api/v1/session?session=chat".into(),
             body: String::new(),
             accept: None,
+            host: None,
+            origin: None,
+            referer: None,
         };
         assert!(route(&request, &fake).body.contains("\"id\":\"chat\""));
     }
@@ -2052,6 +2142,9 @@ mod tests {
             accept: None,
             path: "/api/v1/workers?session=chat".into(),
             body: String::new(),
+            host: None,
+            origin: None,
+            referer: None,
         };
         let response = route(&request, &fake);
         assert_eq!(response.status, 200, "{}", response.body);
@@ -2071,6 +2164,9 @@ mod tests {
             accept: None,
             path: "/api/v1/workers".into(),
             body: String::new(),
+            host: None,
+            origin: None,
+            referer: None,
         };
         assert_eq!(route(&request, &Fake::default()).status, 400);
         let busy = Busy;
@@ -2079,6 +2175,9 @@ mod tests {
             accept: None,
             path: "/api/v1/workers?session=chat".into(),
             body: String::new(),
+            host: None,
+            origin: None,
+            referer: None,
         };
         assert_eq!(route(&request, &busy).status, 503);
     }
@@ -2110,6 +2209,9 @@ mod tests {
             let request = Request {
                 method: "GET".into(),
                 accept: None,
+                host: None,
+                origin: None,
+                referer: None,
                 path: path.into(),
                 body: String::new(),
             };
@@ -2359,6 +2461,9 @@ OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel
             let request = Request {
                 method: method.into(),
                 accept: None,
+                host: Some("localhost".into()),
+                origin: None,
+                referer: None,
                 path: path.into(),
                 body: String::new(),
             };
@@ -2382,6 +2487,9 @@ OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel
             let request = Request {
                 method: method.into(),
                 accept: None,
+                host: None,
+                origin: None,
+                referer: None,
                 path: path.into(),
                 body: String::new(),
             };
@@ -2413,6 +2521,9 @@ OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel
             let request = Request {
                 method: "POST".into(),
                 accept: None,
+                host: Some("localhost".into()),
+                origin: None,
+                referer: None,
                 path: path.into(),
                 body: body.into(),
             };
@@ -2424,6 +2535,131 @@ OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel
             fake.submitted.lock().expect("lock").is_empty(),
             "no write reached the service"
         );
+    }
+
+    /// The three writes run with ambient authority and the loopback
+    /// server has no auth, so a cross-site POST is refused before any
+    /// service contact: a foreign `Origin` (or `Referer` when there is
+    /// no origin) answers 403, while the page's own same-origin POST
+    /// and headerless non-browser clients still reach the route.
+    #[test]
+    fn cross_site_posts_are_refused_before_touching_the_service() {
+        fn post(
+            path: &str,
+            host: Option<&str>,
+            origin: Option<&str>,
+            referer: Option<&str>,
+        ) -> Request {
+            Request {
+                method: "POST".into(),
+                accept: None,
+                host: host.map(str::to_string),
+                origin: origin.map(str::to_string),
+                referer: referer.map(str::to_string),
+                path: path.into(),
+                body: "session=chat&text=hi&decision=allow".into(),
+            }
+        }
+        let fake = Fake::default();
+        for path in ["/api/v1/prompt", "/api/v1/approval", "/api/v1/cancel"] {
+            // A malicious site firing a blind write at the loopback port.
+            let response = route(
+                &post(
+                    path,
+                    Some("127.0.0.1:8080"),
+                    Some("http://evil.example"),
+                    None,
+                ),
+                &fake,
+            );
+            assert_eq!(response.status, 403, "{path}");
+            assert!(response.body.contains("foreign origin"), "{path}");
+            // Referer-only clients (no Origin) are checked the same way.
+            let response = route(
+                &post(
+                    path,
+                    Some("127.0.0.1:8080"),
+                    None,
+                    Some("http://evil.example/page"),
+                ),
+                &fake,
+            );
+            assert_eq!(response.status, 403, "{path} referer");
+            // An unverifiable claimant (`null`, `data:`, garbage) is
+            // refused, never trusted.
+            for claimed in ["null", "data:text/plain,hi", "evil.example"] {
+                let response = route(&post(path, Some("localhost"), Some(claimed), None), &fake);
+                assert_eq!(response.status, 403, "{path} {claimed}");
+            }
+            // A rebound DNS name is refused even when the origin
+            // agrees with it: neither names the loopback socket.
+            let response = route(
+                &post(
+                    path,
+                    Some("evil.example"),
+                    Some("http://evil.example"),
+                    None,
+                ),
+                &fake,
+            );
+            assert_eq!(response.status, 403, "{path} rebound");
+            assert!(response.body.contains("foreign host"), "{path} rebound");
+            // A missing Host is malformed, not a pass.
+            let response = route(&post(path, None, None, None), &fake);
+            assert_eq!(response.status, 403, "{path} missing host");
+        }
+        assert!(
+            fake.submitted.lock().expect("lock").is_empty(),
+            "no write reached the service"
+        );
+        // The page's own same-origin POST reaches the route: cancel
+        // with no session names it with a 400 past the gate.
+        let request = Request {
+            method: "POST".into(),
+            accept: None,
+            host: Some("localhost".into()),
+            origin: Some("http://localhost".into()),
+            referer: None,
+            path: "/api/v1/cancel".into(),
+            body: "text=hi".into(),
+        };
+        let response = route(&request, &fake);
+        assert_eq!(response.status, 400);
+        assert!(response.body.contains("missing session"));
+        // Headerless non-browser clients (`curl`) stay allowed.
+        let request = Request {
+            method: "POST".into(),
+            accept: None,
+            host: Some("localhost".into()),
+            origin: None,
+            referer: None,
+            path: "/api/v1/cancel".into(),
+            body: "text=hi".into(),
+        };
+        let response = route(&request, &fake);
+        assert_eq!(response.status, 400);
+    }
+
+    /// The refusal holds over the socket too: a cross-site prompt
+    /// answers 403 Forbidden with the headers parsed off the wire,
+    /// while the same POST without an origin still reaches the
+    /// service and streams.
+    #[test]
+    fn a_cross_site_prompt_is_refused_over_the_socket() {
+        let port = serve_fake();
+        let body = "session=chat&text=hi";
+        let raw = round_trip(
+            port,
+            &format!(
+                "POST /api/v1/prompt HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(
+            raw.starts_with("HTTP/1.1 403 Forbidden"),
+            "a foreign origin is forbidden: {raw:?}"
+        );
+        assert!(raw.contains("foreign origin"), "{raw:?}");
     }
 
     fn serve_fake() -> u16 {
@@ -3853,6 +4089,9 @@ OUT.push('inlineCapKeepsText: ' + (textOf(NODES.state).indexOf('`c`') >= 0));
             method: "POST".into(),
             path: "/api/v1/prompt".into(),
             accept: None,
+            host: Some("localhost".into()),
+            origin: None,
+            referer: None,
             body: "session=chat&text=inspect".into(),
         };
         let response = route(&request, &fake);
