@@ -854,10 +854,7 @@ fn refuse_foreign_write(request: &Request) -> Option<Response> {
             "{\"error\":\"foreign host\"}\n".to_string(),
         ));
     }
-    let claimed = request.origin.as_deref().or(request.referer.as_deref());
-    let Some(claimed) = claimed else {
-        return None;
-    };
+    let claimed = request.origin.as_deref().or(request.referer.as_deref())?;
     match origin_authority(claimed) {
         Some(authority) if authority.eq_ignore_ascii_case(host) => None,
         _ => Some(Response::json(
