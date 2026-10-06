@@ -1759,7 +1759,10 @@ async function streamPost(path, body, sid){
   try { res = await fetch(path, {method:'POST', headers:{'content-type':'application/x-www-form-urlencoded','accept':'text/event-stream'}, body: body||'', signal:turnController.signal}); }
   catch(e){ turnRunning=false; return {status:0, body:'', aborted:true}; }
   const type = res.headers.get('content-type')||'';
-  if (type.indexOf('text/event-stream')<0) return {status:res.status, body:await res.text()};
+  // A refused submit (or any other plain answer) is not a turn: drop the
+  // flag before returning, or a later Cancel mistakes the idle session
+  // for a running turn and polls instead of posting the cancel route.
+  if (type.indexOf('text/event-stream')<0){ turnRunning=false; return {status:res.status, body:await res.text()}; }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer='';
@@ -2185,6 +2188,45 @@ mod tests {
         assert!(
             INDEX_HTML.contains("id=\"turn\""),
             "the streamed turn has somewhere to render"
+        );
+    }
+
+    /// A non-stream answer is not a turn: after one, the page must not
+    /// think a turn is running, so Cancel posts the cancel route instead
+    /// of aborting a stale controller and polling the session. A refused
+    /// submit that left the flag set sent every later Cancel down the
+    /// bounded session-poll path on an idle session.
+    #[test]
+    fn cancel_after_a_non_stream_answer_takes_the_cancel_route() {
+        let out = run_page_script(
+            r#"
+await loadSessions();
+const seen = [];
+const baseFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => { seen.push(((opts && opts.method) || 'GET') + ' ' + String(url)); return baseFetch(url, opts); };
+await streamPost('/api/v1/prompt', 'session=alpha&text=hi', 'alpha');
+OUT.push('turnRunning after non-stream answer: ' + turnRunning);
+await cancel();
+OUT.push('cancel took route: ' + seen.some((u) => u.indexOf('POST /api/v1/cancel') === 0));
+"#,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "the served page script must evaluate clean:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !stdout.contains("THROWN"),
+            "no call on the page may throw:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("turnRunning after non-stream answer: false"),
+            "a plain answer leaves no turn running:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("cancel took route: true"),
+            "cancel on an idle session posts the cancel route:\n{stdout}"
         );
     }
 
