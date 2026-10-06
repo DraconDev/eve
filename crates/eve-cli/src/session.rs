@@ -7521,6 +7521,25 @@ mod tests {
         }
     }
 
+    /// A live provider speaking one matrix shape: the session path
+    /// under test, not just the adapter (matrix.rs pins the wire
+    /// in isolation; these fixtures prove a turn runs through it).
+    fn mock_live_shaped(
+        model: &str,
+        base_url: &str,
+        shape: eve_provider::ApiShape,
+    ) -> LiveProvider {
+        LiveProvider {
+            name: "mock".to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::with_shape(
+                &eve_provider::ProviderConfig::new(base_url, "k", "mock"),
+                shape,
+            )
+            .expect("mock config"),
+        }
+    }
+
     /// Canned SSE turn the capture server serves: one content
     /// fragment, a `stop` finish, then `[DONE]`.
     const MOCK_SSE: &str = concat!(
@@ -8412,6 +8431,32 @@ mod tests {
         assert!(session.view.banner().is_some(), "refusal shows in banner");
         type_line(&mut session, "/model m2");
         assert_eq!(session.live.as_ref().expect("live").model, "m2");
+    }
+
+    /// What `eve models` writes is what the session reads: the cache
+    /// round-trips through both catalog paths, so a listed model is a
+    /// switchable one. The double-quoting bug this guards once wrote
+    /// `""id""`, which `read_catalog` rejects and `discover_live`
+    /// silently drops — echo fallback forever, with a cache file sitting
+    /// right there claiming otherwise.
+    #[test]
+    fn model_cache_written_by_eve_models_reads_back_in_session() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.as_path().join("credentials.env"),
+        );
+        let ids = vec![
+            "m1".to_string(),
+            "model with spaces & \"quotes\"".to_string(),
+        ];
+        crate::write_model_cache("mock", &ids);
+        assert_eq!(
+            read_catalog("mock"),
+            ids,
+            "the cache bytes survive the round trip"
+        );
     }
 
     /// Switching journals the switch as its own turn and converges
@@ -12998,6 +13043,33 @@ mod tests {
         out
     }
 
+    /// One Anthropic text turn: typed events ending in
+    /// `message_stop`, usage on `message_delta` (no total — the
+    /// adapter maps it 0, never recomputed).
+    fn sse_anthropic_text_turn(text: &str, input_tokens: u64, output_tokens: u64) -> String {
+        format!(
+            "event: message_start\n\
+             data: {{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}\n\n\
+             event: content_block_delta\n\
+             data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n\
+             event: message_delta\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":{output_tokens}}}}}\n\n\
+             event: message_stop\n\
+             data: {{\"type\":\"message_stop\"}}\n\n",
+            eve_provider::esc(text),
+        )
+    }
+
+    /// One Gemini text turn: `data:` candidates ending in a
+    /// `finishReason`, no `[DONE]` — the server close ends it.
+    fn sse_gemini_text_turn(text: &str, prompt_tokens: u64, candidate_tokens: u64) -> String {
+        format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":{}}}],\"role\":\"model\"}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":{prompt_tokens},\"candidatesTokenCount\":{candidate_tokens},\"totalTokenCount\":{}}}}}\n\n",
+            eve_provider::esc(text),
+            prompt_tokens + candidate_tokens,
+        )
+    }
+
     /// Optional text plus one complete tool call, then a
     /// `tool_calls` finish and `[DONE]`.
     fn sse_tool_turn(text: &str, id: &str, name: &str, args: &str) -> String {
@@ -13229,6 +13301,93 @@ mod tests {
         );
         assert_eq!(settled, 1, "replay shows the settled tool result");
         assert_eq!(usage, 2, "replay shows both rounds billed");
+    }
+
+    /// A turn over the Anthropic shape runs through the real session
+    /// path, not just the adapter: the Messages body renders from
+    /// session context, typed SSE parses into fragments, and usage
+    /// journals.
+    ///
+    /// v0 text-turn scope: tools on this shape are a loud `Protocol`
+    /// error (pinned in matrix.rs), so the shaped turn runs with an
+    /// empty catalog — what the fixture proves is the shaped
+    /// request, the shaped parse, and the journaled round.
+    #[test]
+    fn exec_turn_over_the_anthropic_shape_answers_and_bills() {
+        let dir = scratch();
+        let (base_url, bodies, server) =
+            script_server(vec![sse_anthropic_text_turn("shaped hi", 3, 5)]);
+        let mut live = session(
+            &dir,
+            Some(mock_live_shaped(
+                "m1",
+                &base_url,
+                eve_provider::ApiShape::Anthropic,
+            )),
+        );
+        let _project = bare_project(&mut live);
+        live.tool_defs.clear();
+        let reply = live.exec_turn("hello").expect("shaped turn answers");
+        assert!(
+            reply.contains("shaped hi"),
+            "the reply is the shaped turn's text: {reply:?}"
+        );
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 1, "one shaped round");
+        assert!(
+            bodies[0].contains("\"max_tokens\":4096"),
+            "the Messages body carries the documented cap: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]"),
+            "the user turn renders as a Messages message: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "the shaped round bills one usage record"
+        );
+    }
+
+    /// The Gemini shape through the same session path:
+    /// `streamGenerateContent` body, close-ended stream, usage mapped.
+    #[test]
+    fn exec_turn_over_the_gemini_shape_answers_and_bills() {
+        let dir = scratch();
+        let (base_url, bodies, server) =
+            script_server(vec![sse_gemini_text_turn("shaped hi", 3, 5)]);
+        let mut live = session(
+            &dir,
+            Some(mock_live_shaped(
+                "m1",
+                &base_url,
+                eve_provider::ApiShape::Gemini,
+            )),
+        );
+        let _project = bare_project(&mut live);
+        live.tool_defs.clear();
+        let reply = live.exec_turn("hello").expect("shaped turn answers");
+        assert!(
+            reply.contains("shaped hi"),
+            "the reply is the shaped turn's text: {reply:?}"
+        );
+        server.join().expect("server drains");
+        let bodies = bodies.lock().expect("reads");
+        assert_eq!(bodies.len(), 1, "one shaped round");
+        assert!(
+            bodies[0]
+                .contains("\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hello\"}]}]"),
+            "the user turn renders as Gemini contents: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            journaled_usage_count(&dir),
+            1,
+            "the shaped round bills one usage record"
+        );
     }
 
     /// A denied plan surfaces `success: false` with the reason:
