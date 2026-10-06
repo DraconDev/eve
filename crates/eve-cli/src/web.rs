@@ -143,9 +143,21 @@ impl CliWebService {
     /// Hands the session a fresh fan-out stop handle and keeps a copy for
     /// the cancel route, so a cancel that arrives during a fan-out can
     /// reach a run that owns the session lock for its whole length.
+    /// Only called around fan-out submits (see `arm_if_fanout`): an
+    /// ordinary prompt turn publishes nothing.
     fn arm(&self, session: &mut ChatSession) {
         let stop = session.set_fanout_stop(eve_fanout::StopFlag::new());
         self.arm_fanout_stop(&stop);
+    }
+
+    /// Arms the cancel-route stop handle only around a submit that will
+    /// start a fan-out run. An ordinary prompt turn publishes nothing,
+    /// so a cancel that cannot lock the session answers `session-busy`
+    /// instead of reporting a fan-out stop that is not happening.
+    fn arm_if_fanout(&self, session: &mut ChatSession, text: &str) {
+        if session.submits_fanout(text) {
+            self.arm(session);
+        }
     }
 
     /// Forgets the stop handle of a run that has finished, so a later cancel
@@ -385,7 +397,7 @@ impl SessionService for CliWebService {
     /// the routes that merely observe a session answer busy.
     fn submit(&self, session: &str, text: &str) -> Result<CommandReceipt, ServiceError> {
         let mut locked = self.lock(session)?;
-        self.arm(&mut locked);
+        self.arm_if_fanout(&mut locked, text);
         let outcome = locked
             .submit_web(text)
             .map_err(|failure| ServiceError::new(failure.code(), failure.detail()));
@@ -423,7 +435,7 @@ impl SessionService for CliWebService {
             }
             result
         };
-        self.arm(&mut locked);
+        self.arm_if_fanout(&mut locked, text);
         let outcome = locked.submit_web_stream(text, &mut guarded);
         self.disarm();
         outcome.map_err(|failure| ServiceError::new(failure.code(), failure.detail()))?;
@@ -504,8 +516,11 @@ impl SessionService for CliWebService {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        // A published handle means a fan-out is running (or just finished);
-        // raising it is this cancel's whole job for that run.
+        // A published handle means a fan-out submit armed one: ordinary
+        // prompts publish nothing (see `arm_if_fanout`), so taking a
+        // handle here means a fan-out run is holding the session (or
+        // just finished); raising it is this cancel's whole job for
+        // that run.
         let stopping = stop.is_some();
         if let Some(stop) = &stop {
             stop.raise();
@@ -852,6 +867,68 @@ mod tests {
         // idle-session cancel, not a second fan-out stop.
         let idle = service.cancel("chat").expect("an idle session cancels");
         assert_eq!(idle.message, "no turn was running", "{idle:?}");
+    }
+
+    /// Only a fan-out submit arms the cancel-route stop handle: an
+    /// ordinary prompt publishes nothing, so the handle slot stays
+    /// empty around it, while a `/fanout` line publishes one.
+    #[test]
+    fn only_a_fan_out_submit_arms_the_stop_handle() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        let mut session = service
+            .sessions
+            .get("chat")
+            .expect("root session")
+            .lock()
+            .expect("locks");
+        let published = || {
+            service
+                .fanout_stop
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_some()
+        };
+        for line in [
+            "hello",
+            "/status",
+            "/fanoutry 2 task",
+            "  /fanout 2 task",
+            "",
+            "/",
+        ] {
+            assert!(
+                !session.submits_fanout(line),
+                "{line:?} is no fan-out submit"
+            );
+            service.arm_if_fanout(&mut session, line);
+            assert!(!published(), "{line:?} publishes no handle");
+        }
+        for line in ["/fanout 2 read the readme", "/fanout"] {
+            assert!(session.submits_fanout(line), "{line:?} is a fan-out submit");
+            service.arm_if_fanout(&mut session, line);
+            assert!(published(), "{line:?} publishes a handle");
+            service.disarm();
+        }
+    }
+
+    /// A cancel that lands during an ordinary turn answers busy: with
+    /// no handle published, there is nothing to mistake for a running
+    /// fan-out, so the receipt never claims a stop that is not happening.
+    #[test]
+    fn cancel_during_an_ordinary_turn_answers_busy() {
+        let root = root();
+        let service = CliWebService::open(&root, None).expect("web service opens");
+        // Held the way a running ordinary turn holds it — and an
+        // ordinary submit arms nothing, so no handle is published.
+        let _held = service
+            .sessions
+            .get("chat")
+            .expect("root session")
+            .lock()
+            .expect("locks");
+        let busy = service.cancel("chat").expect_err("a held session is busy");
+        assert_eq!(busy.code, "session-busy", "{busy:?}");
     }
 
     #[test]

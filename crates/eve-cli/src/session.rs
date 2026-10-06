@@ -1877,6 +1877,25 @@ impl ChatSession {
         stop
     }
 
+    /// Whether a submit line will start a fan-out run. The workbench
+    /// adapter arms the cancel-route stop handle only around those
+    /// submits, so an ordinary prompt turn never publishes a handle
+    /// its cancel could mistake for a running fan-out. This mirrors
+    /// the routing in `submit_web`/`run_slash` with the same resolver:
+    /// a line that is not slash-routed, or that resolves to any other
+    /// command (or to no command), is not a fan-out submit.
+    pub(crate) fn submits_fanout(&self, text: &str) -> bool {
+        if !text.starts_with('/') {
+            return false;
+        }
+        matches!(
+            self.commands
+                .resolve_session(text)
+                .map(|invocation| invocation.id),
+            Ok(CommandId::Fanout)
+        )
+    }
+
     /// Clears the cancels the previous turn already accounted for.
     ///
     /// Both flags are latches with no expiry, and a session that was
