@@ -267,6 +267,46 @@ fn stdio_timeout_settles_unknown_and_never_replays() {
     std::fs::remove_file(&receipt).ok();
 }
 
+/// A server that stops draining stdin cannot hang the call past the
+/// operation deadline: the request write runs inside the same budget
+/// as the wait, and the timeout kills the child instead of hanging
+/// the host thread. The payload exceeds the OS pipe buffer, so the
+/// write blocks while the parked server reads nothing.
+#[test]
+fn a_stalled_stdin_fails_the_call_inside_the_deadline() {
+    let bin = sibling_bin("fixture-mcp");
+    let mut client = McpClient::spawn_stdio(
+        "fx",
+        bin.to_str().unwrap(),
+        &["stall-stdin"],
+        McpConfig {
+            handshake_deadline: Duration::from_secs(5),
+            op_deadline: Duration::from_secs(2),
+        },
+    )
+    .expect("fixture spawns");
+    client
+        .negotiate()
+        .expect("handshake answers before the stall");
+    let big = "x".repeat(128 * 1024);
+    let args = format!("{{\"text\":\"{big}\"}}");
+    let start = std::time::Instant::now();
+    let error = client
+        .call_tool("echo", &args)
+        .expect_err("a stalled write must fail");
+    assert!(
+        matches!(error, McpError::Timeout(_)),
+        "a bounded write times out, never hangs: {error}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "the deadline bounds the whole call"
+    );
+    // The timed-out transport stays dead: no retry, no reconnect.
+    let error = client.call_tool("echo", "{\"text\":\"hi\"}").unwrap_err();
+    assert!(matches!(error, McpError::Transport(_)), "{error}");
+}
+
 #[test]
 fn stdio_crash_mid_session_is_transport_death() {
     // Two requests served (initialize + tools/list), then exit(1).

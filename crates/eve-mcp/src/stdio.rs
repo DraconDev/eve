@@ -53,6 +53,19 @@ pub struct StdioConn {
     pid: u32,
 }
 
+/// Outcome of a deadline-bounded request write: done inside the
+/// budget, failed fast (closed stdin, dead child), or still blocked
+/// when the budget ran out (the server stopped draining stdin).
+///
+/// Kept beside its only consumer: `notify` stays best-effort and
+/// unbounded (a tiny handshake line that never waits on a full
+/// pipe), while every measured `call` goes through the bound.
+enum BoundedWrite {
+    Done,
+    Failed(String),
+    TimedOut,
+}
+
 impl StdioConn {
     /// Spawn `binary` (must be absolute) with `args`, piped stdio,
     /// as a Unix group leader so cleanup kills descendants too.
@@ -181,9 +194,51 @@ impl StdioConn {
         guard.flush().map_err(|e| e.to_string())
     }
 
+    /// Deadline-bounded `write_line`: a server that stops draining
+    /// stdin would otherwise hang this thread past the operation
+    /// deadline with no kill. Mirrors the supervisor's writer thread:
+    /// the blocking write runs on a dedicated thread joined by
+    /// timeout; the caller kills the child on timeout, which closes
+    /// the pipe and lets the thread finish instead of lingering on a
+    /// half-framed connection.
+    fn write_line_deadline(&self, line: &str, deadline: Duration) -> BoundedWrite {
+        let stdin = match &self.stdin {
+            Some(stdin) => Arc::clone(stdin),
+            None => return BoundedWrite::Failed("stdin closed".to_string()),
+        };
+        let bytes = format!("{line}\n").into_bytes();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("eve-mcp-request-writer".to_string())
+            .spawn(move || {
+                let result = {
+                    let mut guard = stdin.lock().expect("mcp stdin lock");
+                    guard
+                        .write_all(&bytes)
+                        .and_then(|()| guard.flush())
+                        .map_err(|error| error.to_string())
+                };
+                let _ = tx.send(result);
+            });
+        if spawned.is_err() {
+            return BoundedWrite::Failed("request writer thread could not start".to_string());
+        }
+        match rx.recv_timeout(deadline) {
+            Ok(Ok(())) => BoundedWrite::Done,
+            Ok(Err(error)) => BoundedWrite::Failed(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => BoundedWrite::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                BoundedWrite::Failed("request writer thread disconnected".to_string())
+            }
+        }
+    }
+
     /// One request/response round trip. The request bytes go out at
-    /// most once; anything after the write starts settles failed
-    /// with outcome unknown — never retried (no replay).
+    /// most once, and the write itself runs inside the deadline: a
+    /// server that stops draining stdin times out (and is killed)
+    /// instead of hanging this thread. Anything after the write
+    /// starts settles failed with outcome unknown — never retried
+    /// (no replay).
     pub fn call(
         &mut self,
         server: &str,
@@ -192,14 +247,28 @@ impl StdioConn {
         deadline: Duration,
     ) -> Result<JVal, McpError> {
         self.check_dead("call")?;
-        if self.write_line(line).is_err() {
-            let tail = self.stderr_head();
-            self.kill(&format!("request write failed{tail}"));
-            return Err(McpError::Transport(format!(
-                "stdio {server}: request write failed (child gone?)"
-            )));
-        }
+        // The deadline covers the write and the wait together: the
+        // clock starts before the first byte, so a slow drain eats
+        // the same budget as a slow answer.
         let start = Instant::now();
+        match self.write_line_deadline(line, deadline) {
+            BoundedWrite::Done => {}
+            BoundedWrite::Failed(error) => {
+                let tail = self.stderr_head();
+                self.kill(&format!("request write failed: {error}{tail}"));
+                return Err(McpError::Transport(format!(
+                    "stdio {server}: request write failed (child gone?)"
+                )));
+            }
+            BoundedWrite::TimedOut => {
+                let tail = self.stderr_head();
+                self.kill(&format!("request write timed out{tail}"));
+                return Err(McpError::Timeout(format!(
+                    "stdio {server}: request write timed out after {}ms",
+                    deadline.as_millis()
+                )));
+            }
+        }
         let want = format!("{id}");
         loop {
             let remaining = deadline.saturating_sub(start.elapsed());

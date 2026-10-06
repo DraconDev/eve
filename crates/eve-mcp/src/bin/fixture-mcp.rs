@@ -3,7 +3,7 @@
 //! deadline always fires first; the client SIGKILLs the group).
 //!
 //! Usage: `fixture-mcp <mode> [--receipt <path>]`
-//! Modes: good | hang | slow | die-after=N | bad-version |
+//! Modes: good | hang | slow | stall-stdin | die-after=N | bad-version |
 //!        garbage | oversize | probe
 
 use std::fs::OpenOptions;
@@ -143,6 +143,13 @@ fn main() {
         writeln!(stdout, "{reply}").ok();
         stdout.flush().ok();
 
+        if mode == "stall-stdin" && requests >= 1 {
+            // Answered the handshake: stop draining stdin without
+            // exiting, so the client's next write blocks once the OS
+            // pipe fills. The client must bound that write by its
+            // operation deadline and kill the group (as with `slow`).
+            std::thread::park();
+        }
         if let Some(n) = die_after {
             if requests >= n {
                 // Observe the next inbound line, then die WITHOUT
