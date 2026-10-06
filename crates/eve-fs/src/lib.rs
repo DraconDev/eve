@@ -83,7 +83,10 @@ fn wrong_type(what: impl Into<String>) -> RpcError {
 }
 
 fn io(error: std::io::Error) -> RpcError {
-    err(-32015, format!("io: {error}"))
+    err(
+        -32015,
+        format!("io: {}", token_clean(&error.to_string(), 200)),
+    )
 }
 
 fn malformed(what: impl Into<String>) -> RpcError {
@@ -816,4 +819,42 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             },
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An OS error carrying hostile bytes stays a correlated `-32015`:
+    /// `io` folds the message through `token_clean` like every other
+    /// diagnostic, so a quote, a backslash, a control byte, or
+    /// non-ASCII in the error text cannot flip the reply into an
+    /// uncorrelated `-32603` that loses the code with the message.
+    #[test]
+    fn a_hostile_os_error_stays_a_correlated_io_refusal() {
+        fn encodes_as_a_token(message: &str) -> bool {
+            !message.is_empty()
+                && message.len() <= 1024
+                && message
+                    .bytes()
+                    .all(|b| (32..=126).contains(&b) && b != b'"' && b != b'\\')
+        }
+
+        let hostile = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "qu\"ote back\\slash \u{7} caf\u{e9}",
+        );
+        let reply = io(hostile);
+        assert_eq!(reply.code, -32015, "still io, not a downgrade");
+        assert!(
+            encodes_as_a_token(&reply.message),
+            "the message survives Frame::validate: {}",
+            reply.message
+        );
+        assert!(
+            reply.message.starts_with("io: "),
+            "the code prefix is kept: {}",
+            reply.message
+        );
+    }
 }
