@@ -1680,6 +1680,36 @@ impl KeyResult {
     }
 }
 
+/// Input source a turn execution pumps while a provider stream is in
+/// flight.
+///
+/// The terminal driver used to block in `event::read` until the whole
+/// turn — stream, tool rounds, follow-ups — finished, so no key could
+/// reach a running turn and Escape could not abort one. The turn now
+/// drains this pump after every streamed fragment instead: input and
+/// render processing stay live while the single durable writer still
+/// owns settlement. The pump never blocks; `None` means the OS queue
+/// is empty. See `drain_turn_pump` for what the session does with a
+/// drained key.
+///
+/// `NullPump` (always empty) preserves the old behavior for headless
+/// and test callers that have no terminal to drain. Drained keys reach
+/// the session through [`ChatSession::drain_turn_pump`].
+pub(crate) trait TurnPump {
+    /// One pending input key, if any. Never blocks.
+    fn poll_turn_key(&mut self) -> Option<InputKey>;
+}
+
+/// A [`TurnPump`] with no input behind it: the turn runs to settlement
+/// exactly as it did before the pump existed.
+pub(crate) struct NullPump;
+
+impl TurnPump for NullPump {
+    fn poll_turn_key(&mut self) -> Option<InputKey> {
+        None
+    }
+}
+
 impl ChatSession {
     pub(crate) fn high_water(&self) -> Option<u64> {
         self.agent_loop.high_water().map(|sequence| sequence.get())
@@ -1740,6 +1770,59 @@ impl ChatSession {
     fn begin_turn(&mut self) {
         self.turn_cancel.reset();
         self.agent_loop.reset_cancel();
+    }
+
+    /// Drain one round of pending input keys from the turn pump.
+    ///
+    /// Called after every streamed fragment (and every retry), so input
+    /// stays live while the provider holds the turn. `Esc` aborts the
+    /// in-flight stream: it sets the `turn_cancel` latch the adapter
+    /// checks between reads, and the read blocked behind a silent server
+    /// times out on the idle deadline and settles through the existing
+    /// cancelled path (`cancel_wins`), exactly as if the flag had been
+    /// set before the turn started. Every other key is stashed in
+    /// `turn_buffer` for post-turn replay — dropping type-ahead would
+    /// regress the OS-buffered behavior the pump replaced, and queuing
+    /// it as steering is T14 work, not this seam's.
+    ///
+    /// Split out as an associated function (rather than a `&mut self`
+    /// method) so the streaming callbacks — which already hold `&mut`
+    /// borrows on the view and the draw closure — can pump without
+    /// borrowing the whole session a second time.
+    fn drain_turn_pump(
+        turn_cancel: &std::rc::Rc<eve_provider::CancelFlag>,
+        turn_buffer: &mut Vec<InputKey>,
+        pump: &mut dyn TurnPump,
+    ) {
+        while let Some(key) = pump.poll_turn_key() {
+            if key == InputKey::Esc {
+                turn_cancel.cancel();
+            } else {
+                turn_buffer.push(key);
+            }
+        }
+    }
+
+    /// Replay keys stashed by [`Self::drain_turn_pump`] while a turn
+    /// streamed, in order, through the normal key path. Runs once the
+    /// turn settles: a stashed `Enter` can start the next turn (with
+    /// the same pump, so it stays cancellable), a stashed `ControlC`
+    /// quits exactly as it would have had the turn returned first.
+    /// Idempotent: a second call with an empty buffer changes nothing.
+    /// Returns true when a replayed key quit, so the quit survives the
+    /// turn it waited behind.
+    fn replay_turn_buffer(
+        &mut self,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> bool {
+        let buffered: Vec<InputKey> = std::mem::take(&mut self.turn_buffer);
+        for key in buffered {
+            if self.handle_input_with_pump(key, draw, pump).quit {
+                return true;
+            }
+        }
+        false
     }
 
     fn update_status(&mut self, phase: &str, status: &str) {
@@ -1850,6 +1933,15 @@ pub(crate) struct ChatSession {
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
     followup: Option<FollowupChain>,
+    /// Keys drained from the [`TurnPump`] while a turn streams, in order.
+    /// The terminal used to queue type-ahead in the OS buffer while a
+    /// turn blocked `event::read`; now the pump drains it, so the
+    /// session holds it instead. Replayed through `handle_input` once
+    /// the turn settles (see `replay_turn_buffer`): what the operator
+    /// typed during a stream lands exactly where it would have landed
+    /// had the turn returned first. Queued steering is later work
+    /// (pi-terminal-parity T14); this is preservation, not a queue.
+    turn_buffer: Vec<InputKey>,
     /// Provider cancel for the turn in flight, set by a cancel (the CLI
     /// cancel path and Ctrl-C both land there). A turn used to build its
     /// own flag, so a cancel could not reach an in-flight stream: one
@@ -1995,6 +2087,7 @@ impl ChatSession {
             loadout_status,
             tool_defs,
             followup: None,
+            turn_buffer: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
             #[cfg(test)]
@@ -2854,11 +2947,27 @@ impl ChatSession {
         key: InputKey,
         draw: &mut dyn FnMut(&ChatView),
     ) -> KeyResult {
+        self.handle_input_with_pump(key, draw, &mut NullPump)
+    }
+
+    /// [`Self::handle_input`] with an explicit input source for any turn
+    /// the key may start: the driver passes the terminal pump so Escape
+    /// aborts a streaming turn; every other caller passes [`NullPump`].
+    /// Stashed type-ahead replays after a turn settles (see
+    /// [`Self::replay_turn_buffer`]), and a replayed quit propagates.
+    pub(crate) fn handle_input_with_pump(
+        &mut self,
+        key: InputKey,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> KeyResult {
         if self.pending_tool.is_some() {
             if matches!(key, InputKey::ControlC | InputKey::ControlD) {
                 return KeyResult::QUIT;
             }
-            self.answer_pending(key, draw);
+            if self.answer_pending_with_pump(key, draw, pump) {
+                return KeyResult::QUIT;
+            }
             draw(&self.view);
             // A pending call owns the keyboard, so only an answer (or a
             // chord that leaves) changes anything; every other key is
@@ -2945,7 +3054,10 @@ impl ChatSession {
             if text.starts_with('/') {
                 self.run_slash(&text);
             } else {
-                self.submit(&text, draw);
+                self.submit_with_pump(&text, draw, pump);
+            }
+            if self.replay_turn_buffer(draw, pump) {
+                return KeyResult::QUIT;
             }
             return KeyResult::redraw();
         }
@@ -2972,6 +3084,18 @@ impl ChatSession {
         self.handle_input(key, draw)
     }
 
+    /// [`Self::handle_key`] with an explicit input source for any turn
+    /// the key may start. The driver passes the terminal pump;
+    /// [`Self::handle_key`] passes [`NullPump`].
+    pub(crate) fn handle_key_with_pump(
+        &mut self,
+        key: InputKey,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> KeyResult {
+        self.handle_input_with_pump(key, draw, pump)
+    }
+
     /// One submitted user line: `!` escapes run locally and journal
     /// their bounded output; `@path` mentions expand into context
     /// under budget; otherwise live turns stream visible tokens and
@@ -2992,6 +3116,20 @@ impl ChatSession {
     }
 
     pub(crate) fn submit(&mut self, text: &str, draw: &mut dyn FnMut(&ChatView)) {
+        self.submit_with_pump(text, draw, &mut NullPump);
+    }
+
+    /// One submitted user line with an explicit input source for the
+    /// turn it may start: while the provider streams, `pump` is drained
+    /// after every fragment (see [`Self::drain_turn_pump`]), so Escape
+    /// aborts the stream and type-ahead survives in `turn_buffer` for
+    /// post-turn replay. [`Self::submit`] passes [`NullPump`].
+    pub(crate) fn submit_with_pump(
+        &mut self,
+        text: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         // The keyboard path routes every key to a pending approval until it
         // settles (`handle_input`), but a direct `submit` call must refuse
         // too: a prompt submitted while a model plan awaits approval would
@@ -3061,6 +3199,12 @@ impl ChatSession {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
                             draw(&self.view);
+                            // Input stays live while the stream holds
+                            // the turn: Escape sets the cancel latch
+                            // the adapter checks between reads, and any
+                            // other key waits in `turn_buffer` for
+                            // post-turn replay.
+                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                         }
                         super::turn::TurnEvent::Retry => {
                             // Failed attempt painted partial tokens;
@@ -3068,6 +3212,7 @@ impl ChatSession {
                             // clean instead of duplicating them.
                             self.view.restart_assistant();
                             draw(&self.view);
+                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                         }
                     },
                 ) {
@@ -3210,7 +3355,7 @@ impl ChatSession {
             // follow-ups for unsettled plans.
             self.end_chain();
         } else {
-            self.maybe_follow_up(draw);
+            self.maybe_follow_up_with_pump(draw, pump);
         }
         self.persist_ui_state();
     }
@@ -3469,7 +3614,20 @@ impl ChatSession {
     /// one refusal and dispatches so the denial records, `Esc`
     /// backs out with nothing journaled. Any other key is swallowed
     /// — the modal owns the keyboard until it settles.
-    fn answer_pending(&mut self, key: InputKey, draw: &mut dyn FnMut(&ChatView)) {
+    ///
+    /// Takes an explicit input source because an answer can unblock a
+    /// follow-up chain whose rounds stream: [`Self::handle_input_with_pump`]
+    /// passes its pump through so the same pump drains while they run.
+    /// Test and headless callers pass [`NullPump`]. Returns true when a
+    /// replayed key quit (see [`Self::replay_turn_buffer`]).
+    /// Replays [`Self::turn_buffer`] before returning, so type-ahead
+    /// drained mid-chain lands after the chain settles.
+    fn answer_pending_with_pump(
+        &mut self,
+        key: InputKey,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> bool {
         match key {
             InputKey::Char('y') => {
                 if let Some(pending) = self.pending_tool.take() {
@@ -3552,10 +3710,14 @@ impl ChatSession {
         // A settled model queue resumes its chain here: approvals
         // pause follow-ups, and the answer that drains the queue
         // queues the next round. No-op without a settled chain.
-        self.maybe_follow_up(draw);
+        self.maybe_follow_up_with_pump(draw, pump);
         // A `y` answer banks a session grant: persist it now, while
         // `n`/Esc persist idempotently.
         self.persist_ui_state();
+        // Type-ahead drained while the unblocked chain streamed lands
+        // now that the chain settles; a replayed quit propagates so a
+        // chord typed during the chain still leaves the surface.
+        self.replay_turn_buffer(draw, pump)
     }
 
     /// Dispatches one tool call as a `ToolCall` turn and presents the
@@ -3815,7 +3977,16 @@ impl ChatSession {
     /// calls ends the chain; a chain still emitting past
     /// [`MAX_FOLLOWUP_ROUNDS`] ends with a visible error.
     /// [`Self::end_chain`] only drops the chain now — it bills nothing.
-    fn maybe_follow_up(&mut self, draw: &mut dyn FnMut(&ChatView)) {
+    /// Follow-up rounds with an explicit input source: rounds stream like
+    /// the opening round, so the same pump drains while they run and the
+    /// same cancel latch aborts them. [`Self::submit_with_pump`] and
+    /// [`Self::answer_pending_with_pump`] pass their pump through; test
+    /// and headless callers pass [`NullPump`].
+    fn maybe_follow_up_with_pump(
+        &mut self,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         loop {
             let Some(chain) = self.followup.as_ref() else {
                 return;
@@ -3869,10 +4040,12 @@ impl ChatSession {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
                         draw(&self.view);
+                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                     super::turn::TurnEvent::Retry => {
                         self.view.restart_assistant();
                         draw(&self.view);
+                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                 },
             );
@@ -6375,7 +6548,13 @@ mod tests {
         );
 
         assert!(
-            !crate::tui_step(&mut denied, keystroke(KeyCode::Char('n')), &mut draw).quit,
+            !crate::tui_step(
+                &mut denied,
+                keystroke(KeyCode::Char('n')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
             "deny is an answer, not a quit"
         );
         assert!(
@@ -6408,7 +6587,13 @@ mod tests {
             "and it asks again for the second session"
         );
         assert!(
-            !crate::tui_step(&mut allowed, keystroke(KeyCode::Char('y')), &mut draw).quit,
+            !crate::tui_step(
+                &mut allowed,
+                keystroke(KeyCode::Char('y')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
             "allow is an answer, not a quit"
         );
         assert!(
@@ -6490,7 +6675,7 @@ mod tests {
             "`/help` opens the overlay, so the key it advertises has to work"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw).quit,
+            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
             "Esc with the help overlay open closes it rather than leaving"
         );
         assert!(
@@ -6505,7 +6690,7 @@ mod tests {
             "recording an edit opens the diff"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw).quit,
+            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
             "Esc with the diff panel open closes it rather than leaving"
         );
         assert!(
@@ -6516,7 +6701,7 @@ mod tests {
         // With every overlay closed, Esc still leaves — otherwise the fix
         // would have turned the way out of the surface off.
         assert!(
-            crate::tui_step(&mut session, escape(), &mut draw).quit,
+            crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
             "an idle surface still leaves on Esc"
         );
     }
@@ -6631,7 +6816,7 @@ mod tests {
         let dir = scratch();
         let mut idle = session(&dir, None);
         assert!(
-            crate::tui_step(&mut idle, escape(), &mut draw).quit,
+            crate::tui_step(&mut idle, escape(), &mut draw, &mut NullPump).quit,
             "an idle surface leaves on Esc"
         );
 
@@ -6652,7 +6837,7 @@ mod tests {
             "the Ask default leaves an approval on screen"
         );
         assert!(
-            !crate::tui_step(&mut pending, escape(), &mut draw).quit,
+            !crate::tui_step(&mut pending, escape(), &mut draw, &mut NullPump).quit,
             "Esc with a prompt on screen cancels the call rather than leaving"
         );
         assert!(
@@ -6703,7 +6888,7 @@ mod tests {
                 "the Ask default leaves an approval on screen"
             );
             assert!(
-                crate::tui_step(&mut pending, chord(code), &mut draw).quit,
+                crate::tui_step(&mut pending, chord(code), &mut draw, &mut NullPump).quit,
                 "chord {index} leaves the surface even with a prompt up"
             );
             server.join().expect("server drains");
@@ -6775,46 +6960,86 @@ mod tests {
             "and the history is taller than it: {history}"
         );
 
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw);
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
         assert!(!step.quit && step.redraw, "one row up: {step:?}");
         assert_eq!(chat.view.scroll_offset(), 1, "the offset moved");
 
         // `kk` is the same gesture: the letter is typed on the first
         // press, so it is visible, and the repeat hands it back and
         // scrolls.
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('k')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "the first `k` is typed: {step:?}");
         assert_eq!(chat.view.input(), "k", "and visible in the composer");
         assert_eq!(chat.view.scroll_offset(), 1, "without scrolling yet");
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('k')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "the repeat scrolls: {step:?}");
         assert_eq!(chat.view.input(), "", "and hands the letter back");
         assert_eq!(chat.view.scroll_offset(), 2);
 
         // A word that starts with a claimed letter is typable: "git".
         for character in "git status".chars() {
-            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+            crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char(character)),
+                &mut draw,
+                &mut NullPump,
+            );
         }
         assert_eq!(chat.view.input(), "git status", "typed in full");
         assert_eq!(chat.view.scroll_offset(), 2, "and nothing scrolled");
-        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Enter),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(chat.view.input(), "", "submitted");
 
         // An arm belongs to the draft it was typed in. Submitting
         // disarms it, so the next word's first letter is text again even
         // when it is the letter that armed: "k", Enter, "keep".
-        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('k')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(chat.view.input(), "k", "the arming letter is visible");
-        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Enter),
+            &mut draw,
+            &mut NullPump,
+        );
         for character in "keep".chars() {
-            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+            crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char(character)),
+                &mut draw,
+                &mut NullPump,
+            );
         }
         assert_eq!(
             chat.view.input(),
             "keep",
             "a submitted letter does not arm the next word"
         );
-        crate::tui_step(&mut chat, keystroke(KeyCode::Enter), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Enter),
+            &mut draw,
+            &mut NullPump,
+        );
 
         // Submitting re-sticks: new output wins over scrollback.
         assert_eq!(
@@ -6823,8 +7048,18 @@ mod tests {
             "the submitted line pulled it back"
         );
 
-        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
-        crate::tui_step(&mut chat, keystroke(KeyCode::Char('k')), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('k')),
+            &mut draw,
+            &mut NullPump,
+        );
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('k')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(
             chat.view.scroll_offset(),
             1,
@@ -6832,7 +7067,12 @@ mod tests {
         );
 
         let before_page = chat.view.scroll_offset();
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageUp), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::PageUp),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "a page up: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
@@ -6847,7 +7087,12 @@ mod tests {
         // press claimed a frame.
         let top = chat.view.max_scroll();
         assert!(top > 0, "this transcript reaches back {top} rows");
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageDown), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::PageDown),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "a page down: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
@@ -6855,11 +7100,21 @@ mod tests {
             "and it lands where the page below that window is"
         );
 
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Home), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Home),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(chat.view.scroll_offset(), top, "Home is the top of it");
         assert!(step.redraw, "and it needs a frame: {step:?}");
 
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Down),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "one row back down: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
@@ -6867,7 +7122,12 @@ mod tests {
             "from the top, `Down` is one row down"
         );
 
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::PageDown), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::PageDown),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(step.redraw, "and a page down from there: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
@@ -6875,17 +7135,27 @@ mod tests {
             "is a viewport closer to the newest row"
         );
 
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::End), &mut draw);
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::End), &mut draw, &mut NullPump);
         assert!(step.redraw, "End re-sticks: {step:?}");
         assert_eq!(chat.view.scroll_offset(), 0, "and lands on the newest row");
 
         // Already at the newest row: nothing moved, so nothing to draw.
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Down),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(step, KeyResult::NOTHING, "a scroll that cannot move");
 
         // A key the surface does not name is dropped, not guessed at,
         // and it costs no frame.
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::F(5)), &mut draw);
+        let step = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::F(5)),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(step, KeyResult::NOTHING, "an unnamed key is a no-op");
     }
 
@@ -6912,6 +7182,7 @@ mod tests {
             &mut chat,
             KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
             &mut draw,
+            &mut NullPump,
         );
         assert!(step.redraw, "a page up draws: {step:?}");
         assert!(chat.view.is_scrolled(), "the operator is reading back");
@@ -7227,6 +7498,225 @@ mod tests {
             chat.view.banner().is_none(),
             "a plain line submits again: {banner:?}",
             banner = chat.view.banner()
+        );
+    }
+
+    /// A [`TurnPump`] with scripted keys: the deterministic stand-in for
+    /// the terminal driver. Drain round one yields type-ahead, round two
+    /// yields `Esc`, later rounds are empty — so the turn pumps across
+    /// at least two fragments before the abort lands. Rounds advance
+    /// only on the `None` that ends them (the drain loop polls until
+    /// empty within a round), never on poll count. `polls` counts raw
+    /// polls so the test can prove the turn actually pumped while
+    /// streaming.
+    struct ScriptPump {
+        polls: usize,
+        round: usize,
+        x_given: bool,
+        esc_given: bool,
+    }
+
+    impl TurnPump for ScriptPump {
+        fn poll_turn_key(&mut self) -> Option<InputKey> {
+            self.polls += 1;
+            if self.round == 0 {
+                self.round = 1;
+            }
+            match self.round {
+                1 => {
+                    if !self.x_given {
+                        self.x_given = true;
+                        Some(InputKey::Char('x'))
+                    } else {
+                        self.round = 2;
+                        None
+                    }
+                }
+                2 => {
+                    if !self.esc_given {
+                        self.esc_given = true;
+                        Some(InputKey::Esc)
+                    } else {
+                        self.round = 3;
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// A live provider whose idle-read deadline is short enough for a
+    /// test but far above loopback latency, so a silent server always
+    /// trips the deadline deterministically.
+    fn mock_live_idle(model: &str, base_url: &str, idle_ms: u64) -> LiveProvider {
+        LiveProvider {
+            name: "mock".to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig {
+                idle_timeout: std::time::Duration::from_millis(idle_ms),
+                ..eve_provider::ProviderConfig::new(base_url, "k", "mock")
+            })
+            .expect("mock config"),
+        }
+    }
+
+    /// Serves one stalled SSE turn: two text fragments flushed
+    /// back-to-back, then silence. The client renders both fragments
+    /// while the pump drains; the silence trips the idle deadline so a
+    /// set cancel settles as cancelled instead of hanging on the
+    /// socket. Defensive I/O throughout and no join: the client may be
+    /// gone by the time the server writes, and the detached thread
+    /// exits on its own after its bounded sleep, so a test failure
+    /// cannot hang the suite. The latch-hygiene turn that follows
+    /// uses a separate quick server (`capture_server`), because one
+    /// thread cannot serve a second connection until its sleep ends.
+    fn stall_server() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|index| index + 4)
+                    .unwrap_or(raw.len());
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + content_len {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                // No Content-Length and no close: the client keeps
+                // reading fragments until the idle deadline fires.
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                let _ = stream.write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"frag-one\"},\"finish_reason\":null}]}\n\n",
+                );
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = stream.write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"frag-two\"},\"finish_reason\":null}]}\n\n",
+                );
+                let _ = stream.flush();
+                // Silence: 20x the client's 100ms idle deadline, so
+                // the deadline — not scheduling luck — ends the read.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
+        base_url
+    }
+
+    /// T03 acceptance: input reaches a streaming turn. The server sends
+    /// two fragments then goes silent; the pump holds type-ahead plus
+    /// `Esc`. The fragments must render, `Esc` must abort the stalled
+    /// read through the cancel latch (not hang on the socket), the
+    /// settlement must be exactly one cancelled turn with nothing
+    /// billed, the type-ahead must survive in `turn_buffer`, and the
+    /// next turn must run clean (latch hygiene).
+    #[test]
+    fn input_aborts_a_stalled_stream_while_fragments_render() {
+        let dir = scratch();
+        let base_url = stall_server();
+        let mut chat = session(&dir, Some(mock_live_idle("m1", &base_url, 100)));
+        let mut pump = ScriptPump {
+            polls: 0,
+            round: 0,
+            x_given: false,
+            esc_given: false,
+        };
+        chat.submit_with_pump("hi", &mut |_| {}, &mut pump);
+        assert!(
+            pump.polls >= 2,
+            "the turn pumped while streaming, not just at the edges: {}",
+            pump.polls
+        );
+        assert!(
+            matches!(
+                chat.view.banner(),
+                Some(eve_frontend::view::Banner::Cancelled(_))
+            ),
+            "a stalled stream with Esc pending settles cancelled, not hung or failed: {banner:?}",
+            banner = chat.view.banner()
+        );
+        let shown: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            shown.contains("frag-one") && shown.contains("frag-two"),
+            "both fragments rendered while the pump drained: {shown:?}"
+        );
+        assert_eq!(
+            chat.turn_buffer,
+            vec![InputKey::Char('x')],
+            "Esc was consumed as the abort; type-ahead survives for replay"
+        );
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(
+            billed.turns, 0,
+            "a cancelled turn bills nothing: {} turn(s)",
+            billed.turns
+        );
+        // Latch hygiene: the cancel belonged to the aborted turn, so the
+        // next turn — drained by an empty pump against a quick server —
+        // runs to completion.
+        let (quick_url, _quick_bodies, quick) = capture_server(1);
+        chat.live = Some(mock_live_on("m1", &quick_url));
+        // The cancelled banner persists until cleared — banner lifecycle
+        // is orthogonal to the latch, and this phase proves the latch:
+        // the aborted turn's cancel must not leak into the next turn.
+        chat.view.clear_banner();
+        let mut empty = NullPump;
+        chat.submit_with_pump("again", &mut |_| {}, &mut empty);
+        quick.join().expect("quick server drains");
+        assert!(
+            chat.view.banner().is_none(),
+            "the next turn is admitted: {banner:?}",
+            banner = chat.view.banner()
+        );
+        // The canned turn has no usage payload, so billing still reads
+        // zero — completion is proven by the rendered reply instead.
+        let shown: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            shown.contains("ok"),
+            "the next turn ran to completion after the abort: {shown:?}"
+        );
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(
+            billed.turns, 1,
+            "exactly one settlement journaled usage — the aborted turn billed nothing, the completed turn billed once: {} turn(s)",
+            billed.turns
         );
     }
 
@@ -8025,9 +8515,19 @@ mod tests {
 
         // After text, `/` is a path or a sentence, not a trigger.
         for character in "git status".chars() {
-            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+            crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char(character)),
+                &mut draw,
+                &mut NullPump,
+            );
         }
-        crate::tui_step(&mut chat, keystroke(KeyCode::Char('/')), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('/')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(
             !chat.view.palette_is_open(),
             "a slash after text does not open the palette through the TUI either"
@@ -8037,10 +8537,20 @@ mod tests {
         // Back to empty, the same keystroke opens it — through the real
         // event translation, not a hand-built enum value.
         for _ in 0.."git status/".len() {
-            crate::tui_step(&mut chat, keystroke(KeyCode::Backspace), &mut draw);
+            crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Backspace),
+                &mut draw,
+                &mut NullPump,
+            );
         }
         assert_eq!(chat.view.input(), "", "the composer is empty again");
-        crate::tui_step(&mut chat, keystroke(KeyCode::Char('/')), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Char('/')),
+            &mut draw,
+            &mut NullPump,
+        );
         assert!(
             chat.view.palette_is_open(),
             "and the TUI driver opens the palette on an empty composer"
@@ -8059,7 +8569,12 @@ mod tests {
 
         // Filter, select, close — each step visible on the surface.
         for character in "nav".chars() {
-            crate::tui_step(&mut chat, keystroke(KeyCode::Char(character)), &mut draw);
+            crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char(character)),
+                &mut draw,
+                &mut NullPump,
+            );
         }
         assert_eq!(
             chat.view
@@ -8078,14 +8593,19 @@ mod tests {
             "and the command the query excludes is not on screen: {screen}"
         );
 
-        crate::tui_step(&mut chat, keystroke(KeyCode::Down), &mut draw);
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Down),
+            &mut draw,
+            &mut NullPump,
+        );
         assert_eq!(
             chat.view.palette().selected_index(),
             1,
             "Down moved the shared selection"
         );
 
-        crate::tui_step(&mut chat, keystroke(KeyCode::Esc), &mut draw);
+        crate::tui_step(&mut chat, keystroke(KeyCode::Esc), &mut draw, &mut NullPump);
         assert!(
             !chat.view.palette_is_open(),
             "Esc closes the palette rather than leaving the surface"
@@ -10888,7 +11408,7 @@ mod tests {
             EDIT_TOOL
         );
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Char('y')), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
         assert_eq!(
             session
                 .view
@@ -10898,7 +11418,7 @@ mod tests {
             EDIT_TOOL
         );
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Char('y')), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
@@ -10983,7 +11503,7 @@ mod tests {
         let prompt = session.view.permission().expect("model Ask prompts");
         assert_eq!(prompt.tool, SHELL_TOOL);
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Char('y')), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
         assert!(session.view.permission().is_none());
         assert!(session
             .view
@@ -11015,7 +11535,7 @@ mod tests {
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Char('n')), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Char('n')), &mut noop, &mut NullPump);
         assert!(session.view.permission().is_none());
         assert!(!session
             .view
@@ -11048,13 +11568,13 @@ mod tests {
         session.process_next_model_call();
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Esc), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Esc), &mut noop, &mut NullPump);
         assert!(
             session.view.permission().is_some(),
             "the next Ask is still pending"
         );
         let mut noop = |_: &ChatView| {};
-        session.answer_pending(special(InputKey::Char('y')), &mut noop);
+        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
         assert!(session.view.permission().is_none());
         let text: Vec<&str> = session
             .view

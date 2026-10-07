@@ -2168,7 +2168,8 @@ fn run_tui(root: &Path) {
             continue;
         }
         let mut draw = |view: &SessionView| redraw(&mut terminal, view);
-        let step = tui_step(&mut chat, key, &mut draw);
+        let mut pump = CrosstermPump;
+        let step = tui_step(&mut chat, key, &mut draw, &mut pump);
         if step.quit {
             break;
         }
@@ -2188,10 +2189,39 @@ fn run_tui(root: &Path) {
 /// for itself, or skipped that path, would strand the operator on a
 /// paused chain with the prompt still drawn and no way out, and nothing
 /// else in the binary would notice.
+/// The terminal input source for a streaming turn: non-blocking drain
+/// of the driver's own event queue.
+///
+/// The driver owns the terminal handle, so the poll lives here, not in
+/// the session. `None` covers an empty queue, a poll failure, and any
+/// event the surface does not name (releases, function keys, mouse and
+/// resize reports are consumed and ignored — a release is not a press,
+/// and a scroll report is not a turn key). Press keys translate through
+/// the same `tui_input_key` the outer loop uses, so the pump and the
+/// loop never disagree about what a keystroke means.
+struct CrosstermPump;
+
+impl session::TurnPump for CrosstermPump {
+    fn poll_turn_key(&mut self) -> Option<eve_frontend::view::InputKey> {
+        use crossterm::event::{self, Event, KeyEventKind};
+        if !event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+            return None;
+        }
+        let Event::Key(key) = event::read().unwrap_or(Event::Resize(0, 0)) else {
+            return None;
+        };
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        tui_input_key(key)
+    }
+}
+
 pub(crate) fn tui_step(
     chat: &mut session::ChatSession,
     key: crossterm::event::KeyEvent,
     draw: &mut dyn FnMut(&eve_frontend::view::SessionView),
+    pump: &mut dyn session::TurnPump,
 ) -> session::KeyResult {
     use eve_frontend::view::InputKey;
     let Some(input) = tui_input_key(key) else {
@@ -2218,7 +2248,7 @@ pub(crate) fn tui_step(
     if input == InputKey::Esc && !modal_is_up {
         return session::KeyResult::QUIT;
     }
-    chat.handle_key(input, draw)
+    chat.handle_key_with_pump(input, draw, pump)
 }
 
 /// One crossterm mouse event as the view model's `InputKey`.
@@ -2988,8 +3018,8 @@ fn write_model_cache(provider: &str, ids: &[String]) {
 }
 
 /// Accumulated usage ledger for one session root, as data.
-/// Shared by `eve usage` and the web `/api/v1/usage` route so
-/// both report the same sums.
+/// Reported by `eve usage` (the retired workbench's `/api/v1/usage`
+/// route reported the same sums before `docs/design/web-retirement.md`).
 pub(crate) struct UsageLedger {
     pub turns: u64,
     pub prompt: u64,
