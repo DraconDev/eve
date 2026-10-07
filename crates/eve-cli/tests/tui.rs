@@ -52,7 +52,7 @@ fn tui_without_a_tty_refuses_and_writes_no_escape_sequences() {
         stderr.contains("needs a terminal"),
         "and it says why: {stderr:?}"
     );
-    for alternative in ["eve exec", "eve web"] {
+    for alternative in ["eve exec"] {
         assert!(
             stderr.contains(alternative),
             "naming {alternative} as the way to run headlessly: {stderr:?}"

@@ -205,14 +205,14 @@ fn bare_eve_with_a_terminal_opens_the_terminal_surface() {
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
-/// Bare `eve` in a pipe refuses, exits non-zero, and names `eve web`.
-///
-/// This is the failure the flip is *for*: the workbench needed a port and
-/// a browser, and on a machine with neither it failed like a broken
-/// install. The terminal surface needs a terminal, and says which
-/// surfaces do not.
+/// Bare `eve` in a pipe refuses, exits non-zero, and points at
+/// `eve exec` — the only headless fallback left after the workbench
+/// was retired (`docs/design/web-retirement.md`). The terminal
+/// surface still needs a terminal, and says so; the older
+/// `eve web` mention in this guidance is gone because the workbench
+/// itself is gone.
 #[test]
-fn a_piped_bare_eve_refuses_and_names_the_web_workbench() {
+fn a_piped_bare_eve_refuses_and_points_at_eve_exec() {
     let dir = Scratch::new();
     let output = Command::new(eve())
         .current_dir(dir.path())
@@ -229,8 +229,12 @@ fn a_piped_bare_eve_refuses_and_names_the_web_workbench() {
         "and says why: {stderr:?}"
     );
     assert!(
-        stderr.contains("eve web"),
-        "naming the workbench as the way to run without one: {stderr:?}"
+        stderr.contains("eve exec"),
+        "naming `eve exec` as the way to run without one: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("eve web"),
+        "no longer names the retired workbench: {stderr:?}"
     );
     assert!(
         !output.stderr.contains(&0x1b) && !output.stdout.contains(&0x1b),
@@ -238,12 +242,15 @@ fn a_piped_bare_eve_refuses_and_names_the_web_workbench() {
     );
 }
 
-/// `eve web` still serves: the default moved, the command did not.
+/// `eve web` is retired: the argv handler must print the notice and
+/// exit non-zero without ever starting a listener. The fixture
+/// probes a free port, hands it to the workbench parser, and then
+/// checks that the port is still free after the child exits — the
+/// contract is that no socket was ever bound, not just that the
+/// binary returned quickly.
 #[test]
-fn eve_web_still_serves_the_workbench() {
+fn eve_web_exits_non_zero_without_binding_a_listener() {
     let dir = Scratch::new();
-    // `--port 0` is refused by the parser on purpose (a port of zero is
-    // not a port), so the fixture finds a free one and hands it over.
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = probe.local_addr().expect("its address").port();
@@ -251,38 +258,67 @@ fn eve_web_still_serves_the_workbench() {
         port
     };
     let port = port.to_string();
-    // The session root comes first and the option after it, which is the
-    // order `eve web [session-root] [--port <port>]` documents, and it
-    // has to exist: the workbench opens the loop's journal writer under
-    // it rather than creating the tree itself.
     let root = dir.path().join("sess");
     std::fs::create_dir_all(&root).expect("session root");
-    let mut child = Command::new(eve())
+    let output = Command::new(eve())
         .args(["web", root.to_str().expect("path"), "--port", &port])
         .current_dir(dir.path())
         .env(
             "EVE_CREDENTIALS_FILE",
             dir.path().join("no-credentials.env"),
         )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the workbench starts");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut seen = String::new();
-    let mut buffer = [0u8; 1024];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while std::time::Instant::now() < deadline && !seen.contains("http://127.0.0.1:") {
-        match stdout.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => seen.push_str(&String::from_utf8_lossy(&buffer[..count])),
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+        .output()
+        .expect("eve runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "`eve web` exits non-zero, never returns 0: stderr={stderr:?} stdout={stdout:?}"
+    );
     assert!(
-        seen.contains("Eve web workbench: http://127.0.0.1:"),
-        "`eve web` binds and says where: {seen:?}"
+        stderr.contains("retired"),
+        "the argv handler prints the retirement notice: {stderr:?}"
+    );
+    // The port is free again: nothing bound it. Re-binding is the
+    // concrete proof the listener was never started, and works
+    // whether the OS released the port cleanly or the binary never
+    // touched it.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port.parse().expect("port")))
+        .expect("the port is still free; the workbench never bound it");
+    drop(listener);
+}
+
+/// The supported help surface no longer advertises `eve web` as a
+/// runnable command. The `CommandSpec::summary` and the canonical
+/// `usage()` text are the two surfaces a discoverer reads; both
+/// must mark the variant retired, and the registry must still
+/// resolve the name so the argv handler's notice reaches the
+/// operator who types it.
+#[test]
+fn supported_help_no_longer_advertises_eve_web() {
+    let dir = Scratch::new();
+    let registry = eve_cli::command_registry::CommandRegistry::builtins().expect("registry loads");
+    let spec = registry
+        .spec(eve_cli::command_registry::CommandId::Web)
+        .expect("the variant still resolves so the argv notice runs");
+    assert!(
+        spec.summary.contains("retired"),
+        "the summary marks the command retired: {spec:?}"
+    );
+    assert!(
+        spec.usage.contains("retired"),
+        "the usage line marks the command retired: {spec:?}"
+    );
+    let help = Command::new(eve())
+        .arg("--help")
+        .current_dir(dir.path())
+        .output()
+        .expect("eve --help runs");
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        text.contains("retired"),
+        "`eve --help` mentions the retirement: {text}"
     );
 }
 

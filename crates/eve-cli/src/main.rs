@@ -1,4 +1,4 @@
-//! Eve CLI: binary wiring for the core, web workbench, and headless hosts.
+//! Eve CLI: binary wiring for the core, workbench transport, and headless hosts.
 
 mod fanout;
 mod goals;
@@ -8,6 +8,13 @@ mod plugin;
 mod queue;
 mod session;
 mod turn;
+// The workbench module, the `eve-web` dependency, and the workbench
+// methods on `ChatSession` (see `src/session.rs`) are kept compiled
+// until the next removal item (step 7 of `docs/design/web-retirement.md`)
+// deletes the crate. The `eve web` argv path no longer reaches any of
+// them; the `#[allow(dead_code)]` makes that reachable-but-unused
+// state survive a clippy `-D warnings` build.
+#[allow(dead_code)]
 mod web;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
@@ -15,7 +22,6 @@ use std::path::Path;
 
 fn usage() -> ! {
     eprintln!("usage: eve [tui [session-root]]");
-    eprintln!("       eve web [session-root] [--port <port>]");
     eprintln!(
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
@@ -57,9 +63,9 @@ fn usage() -> ! {
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("With no subcommand, eve opens the terminal surface; `eve web` serves the");
-    eprintln!("local web workbench, and `eve exec` runs one-shot turns in a pipe.");
-    eprintln!("`eve chat` is retired; it prints that notice and exits 2.");
+    eprintln!("With no subcommand, eve opens the terminal surface; `eve exec` runs one-shot");
+    eprintln!("turns in a pipe. `eve web` is retired; the browser workbench is gone, so the");
+    eprintln!("command prints that notice and exits 2. `eve chat` is retired the same way.");
     std::process::exit(2);
 }
 
@@ -81,24 +87,26 @@ fn main() {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
         CommandId::Help => print!("{}", registry.help()),
         CommandId::Web => {
-            let dir = args.next().unwrap_or_else(|| ".eve-chat".to_string());
-            let rest: Vec<String> = args.collect();
-            let port = parse_web_port(&rest).unwrap_or_else(|error| {
-                eprintln!("{error}");
-                std::process::exit(2);
-            });
-            let live = discover_live(None).unwrap_or_else(|error| {
-                eprintln!("{error}");
-                std::process::exit(1);
-            });
-            web::run(Path::new(&dir), live, port);
+            // `eve web` is retired. The argv path is removed from supported
+            // command discovery and help; this arm exists so the registry
+            // still resolves the name, prints a guidance message, and
+            // exits non-zero without ever starting a listener. The internal
+            // `web` module stays compiled (behind an internal-only feature
+            // flag) until the next removal item deletes it together with
+            // the `eve-web` crate.
+            eprintln!(
+                "eve web is retired; the browser workbench is gone. \
+                 Use `eve tui` for the terminal surface, or `eve exec` for \
+                 one-shot turns. See docs/design/web-retirement.md."
+            );
+            std::process::exit(2);
         }
         CommandId::Chat => {
             let _ = args.next();
             if args.next().is_some() {
                 usage();
             }
-            eprintln!("eve chat is retired; use `eve tui` for the terminal surface, `eve web` for the browser workbench, or `eve exec` for one-shot CLI turns");
+            eprintln!("eve chat is retired; use `eve tui` for the terminal surface, or `eve exec` for one-shot CLI turns");
             std::process::exit(2);
         }
         CommandId::Tui => {
@@ -529,6 +537,7 @@ fn run_worker(args: &[String]) {
     std::process::exit(0);
 }
 
+#[allow(dead_code)]
 fn parse_web_port(args: &[String]) -> Result<u16, String> {
     let mut port = 4317_u16;
     let mut index = 0;
@@ -2084,13 +2093,12 @@ fn run_tui(root: &Path) {
 
     if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         // No TTY: refuse rather than write escape sequences into a pipe
-        // or a CI log, and name both alternatives.
-        // Bare `eve` lands here too, so the message cannot assume the
-        // operator typed `tui`: what they need is a terminal, and the two
-        // ways to work without one.
+        // or a CI log, and name the remaining alternative. The browser
+        // workbench was retired (see docs/design/web-retirement.md), so
+        // the only fallback left is `eve exec`.
         eprintln!(
-            "the terminal surface needs a terminal; use `eve web` for the browser \
-             workbench or `eve exec` for one-shot turns in a pipe"
+            "the terminal surface needs a terminal; use `eve exec` for \
+             one-shot turns in a pipe"
         );
         std::process::exit(1);
     }

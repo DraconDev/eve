@@ -1657,6 +1657,11 @@ struct StreamCursor {
     sent: usize,
 }
 
+// Workbench-only stream cursor: deleted in step 7 of
+// `docs/design/web-retirement.md`. The `#[allow(dead_code)]` keeps the
+// item reachable-but-unused across clippy `-D warnings` while the
+// crate and its `web` module are still in the tree.
+#[allow(dead_code)]
 impl StreamCursor {
     /// Starts at the view's current tail: a turn streams the lines it
     /// produces, not the transcript that was already on screen.
@@ -1736,6 +1741,8 @@ impl StreamCursor {
     }
 }
 
+// Workbench-only helper: deleted with the workbench in step 7.
+#[allow(dead_code)]
 fn stream_role(role: Role) -> &'static str {
     match role {
         Role::User => "user",
@@ -1752,6 +1759,8 @@ fn stream_role(role: Role) -> &'static str {
 /// pressed stop that the provider had failed, so the kind travels with
 /// the detail instead of being flattened into one string.
 #[derive(Debug)]
+// Workbench-only error type: deleted with the workbench in step 7.
+#[allow(dead_code)]
 pub(crate) enum WebTurnError {
     Refused(String),
     Failed(String),
@@ -1764,6 +1773,8 @@ impl std::fmt::Display for WebTurnError {
     }
 }
 
+// Workbench-only error impl: deleted with the workbench in step 7.
+#[allow(dead_code)]
 impl WebTurnError {
     pub(crate) fn detail(&self) -> &str {
         match self {
@@ -1845,10 +1856,17 @@ impl ChatSession {
     }
 
     #[cfg(test)]
+    // Workbench-only methods on `ChatSession`: deleted in step 7 of
+    // `docs/design/web-retirement.md`. The `#[allow(dead_code)]`
+    // attributes keep these items reachable-but-unused across clippy
+    // `-D warnings` while the workbench crate and its `web` module
+    // are still in the tree.
+    #[allow(dead_code)]
     pub(crate) fn force_restore_open_failures(&mut self, count: usize) {
         self.restore_open_failures = count;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
         // The provider round in flight is cancelled by the same action: the
@@ -1864,6 +1882,7 @@ impl ChatSession {
     /// A handle to the running turn's provider cancel, for a holder that
     /// cannot borrow the session: the web transport cancels from inside the
     /// turn's own emit callback, and the flag is what that call sets.
+    #[allow(dead_code)]
     pub(crate) fn turn_cancel_handle(&self) -> std::rc::Rc<eve_provider::CancelFlag> {
         self.turn_cancel.clone()
     }
@@ -1872,6 +1891,7 @@ impl ChatSession {
     /// handle to it. A host that cannot borrow the session for the length
     /// of a fan-out -- the workbench, whose transport answers one request
     /// at a time -- keeps the handle and raises it from its cancel route.
+    #[allow(dead_code)]
     pub(crate) fn set_fanout_stop(&mut self, stop: eve_fanout::StopFlag) -> eve_fanout::StopFlag {
         self.fanout_stop = stop.clone();
         stop
@@ -1912,6 +1932,7 @@ impl ChatSession {
 
     /// Named journal snapshots, sorted ascending (names only —
     /// the web checkpoints route never ships snapshot bytes).
+    #[allow(dead_code)]
     pub(crate) fn checkpoint_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.checkpoints.keys().cloned().collect();
         names.sort();
@@ -1921,6 +1942,7 @@ impl ChatSession {
     /// Session-visible command catalog, canonically ordered
     /// (same specs `/help` and the palette render; argv-only
     /// commands absent).
+    #[allow(dead_code)]
     pub(crate) fn session_command_specs(&self) -> Vec<&eve_cli::command_registry::CommandSpec> {
         self.commands.session_specs()
     }
@@ -1932,6 +1954,7 @@ impl ChatSession {
     /// cleared first so a stale error from an earlier submit cannot
     /// fail this one; the web surface owns this session and never
     /// projects the banner elsewhere.
+    #[allow(dead_code)]
     pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), WebTurnError> {
         let mut draw = |_: &ChatView| {};
         self.view.clear_banner();
@@ -1984,6 +2007,7 @@ impl ChatSession {
     /// The stream carries the view's projection, not a second journal read:
     /// the journal stays authoritative and the receipt's high-water mark is
     /// what says what is durable.
+    #[allow(dead_code)]
     pub(crate) fn submit_web_stream(
         &mut self,
         text: &str,
@@ -2016,6 +2040,7 @@ impl ChatSession {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn answer_web(&mut self, decision: &str) {
         let key = Self::answer_key(decision);
         let mut draw = |_: &ChatView| {};
@@ -2030,6 +2055,7 @@ impl ChatSession {
     /// streamed surface reports the tool result and the chain's text as they
     /// are produced, and a client that goes away stops the chain exactly as
     /// it stops a turn.
+    #[allow(dead_code)]
     pub(crate) fn answer_web_stream(
         &mut self,
         decision: &str,
@@ -2063,6 +2089,7 @@ impl ChatSession {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn answer_key(decision: &str) -> InputKey {
         match decision {
             "allow" => InputKey::Char('y'),

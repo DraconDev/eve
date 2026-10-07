@@ -68,6 +68,11 @@ impl CommandSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CommandId {
     Chat,
+    // `eve web` is retired: the browser workbench is gone (see
+    // `docs/design/web-retirement.md`). The variant stays so the
+    // registry still resolves the name and the argv handler can
+    // print the retirement notice, until the next removal item
+    // deletes the variant itself.
     Web,
     Tui,
     Exec,
@@ -579,8 +584,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "serve the local web workbench",
-            "eve web [session-root] [--port <port>]",
+            "retired: the browser workbench is gone (use `eve tui` or `eve exec`)",
+            "eve web [session-root] [--port <port>]  → retired, prints notice and exits 2",
         ),
         spec(
             CommandId::Tui,
