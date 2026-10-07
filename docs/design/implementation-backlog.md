@@ -3,7 +3,10 @@
 > **Current implementation note:** rows that mention the terminal surface
 > are historical planning records. That surface is supported and is what
 > a bare `eve` opens; current frontend acceptance is
-> terminal/web/headless projection and durable replay.
+> terminal/headless projection and durable replay. (Rows that name a
+> web/RPC surface below are historical: the workbench was retired on
+> 2026-Q? per `docs/design/web-retirement.md`; the headless/terminal
+> half of each gate survives.)
 
 Status: execution roadmap for the 51 queued EVE items, 2026-09-17. This document is planning, not evidence that the implementation gates have passed. EVE-01 changes documentation only.
 
@@ -29,7 +32,7 @@ Initial development and local alpha validation target Linux on the available hos
 | File locks, fsync/directory sync, atomic replacement and allocation accounting | EVE-09–EVE-13 | EVE-22, EVE-50, EVE-51 | Native filesystem crash/locking/quota tests; disclose unsupported guarantees |
 | Process trees, shell argv and termination | EVE-16–EVE-17, EVE-24 | EVE-22, EVE-30, EVE-51 | Native descendant cleanup and cancel-ignored tests; no SIGKILL assumption in portable API |
 | Paths, symlinks and filesystem case behavior | EVE-23, EVE-33 | EVE-30, EVE-38, EVE-44 | Temporary-directory path/conflict/install rollback tests on each claimed OS |
-| CLI/web viewport, Unicode, resize and input | EVE-34 | EVE-38, EVE-46, EVE-51 | Projection tests plus supported CLI/web input evidence; terminal input evidence is historical |
+| CLI viewport, Unicode, resize and input (the "web" half retired with the workbench) | EVE-34 | EVE-38, EVE-46, EVE-51 | Projection tests plus supported CLI input evidence; workbench input evidence is historical per `docs/design/web-retirement.md` |
 | WASM toolchain and host import support | EVE-40–EVE-42 | EVE-43, EVE-51 | Supported guest SDK/host-target matrix and native fixture conformance |
 | Process-tree RSS/CPU/FD metrics | EVE-49 | EVE-50, EVE-51 | Attributable native measurements; unavailable metrics explicitly unverified |
 
@@ -61,7 +64,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-18 | Public tool registry and approval policy | EVE-17 | M0 | Denial and unavailable approval prevent dispatch |
 | EVE-19 | Fake-provider core agent loop | EVE-18 | M0 | Deterministic turn/tool/cancel/restart behaviors |
 | EVE-20 | Library-independent frontend host contract | EVE-19 | M0 | Headless reference consumer and capabilities |
-| EVE-21 | Terminal interface (shipped; historical planning row) | EVE-20 | M0 (shipped) | Superseded by terminal/web/headless projection gates |
+| EVE-21 | Terminal interface (shipped; historical planning row) | EVE-20 | M0 (shipped) | Superseded by terminal/headless projection gates (the "web" half retired with the workbench) |
 | EVE-22 | M0 integrated exit gate | EVE-21 | M0 exit | All M0 (a–l) and quality gates pass |
 | EVE-23 | Filesystem subprocess plugin | EVE-22 | M1 | Temporary-workspace edits, conflicts, paths and limits |
 | EVE-24 | Shell subprocess plugin | EVE-23 | M1 | Harmless command, exit, saturation and cancellation tests |
@@ -74,7 +77,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-31 | Configuration precedence and secret handling | EVE-30 | M2 | Invalid/missing config and redaction fixtures |
 | EVE-32 | MCP stdio/HTTP adapter | EVE-31 | M2 | Negotiation, permission, timeout and no replay on death |
 | EVE-33 | Local/pinned-source plugin installation lifecycle | EVE-32 | M2 | Locking, checksum, approval and atomic rollback |
-| EVE-34 | Markdown, viewport and input usability (CLI/web projection) | EVE-33 | M2 | Long-transcript/Unicode/parity tests |
+| EVE-34 | Markdown, viewport and input usability (CLI projection; the "web" half retired with the workbench) | EVE-33 | M2 | Long-transcript/Unicode/parity tests |
 | EVE-35 | Declarative commands/prompts and session navigation | EVE-34 | M2 | Discovery/collision/resume and branch semantics |
 | EVE-36 | Bounded model context and compaction hooks | EVE-35 | M2 | Context reduction preserves journal provenance |
 | EVE-37 | Optional orchestration contract design only | EVE-36 | M2 | Ownership/budget/cancel design; no recursive runtime |
@@ -85,7 +88,7 @@ Every dependency is an EVE identifier. Milestone labels describe where the item'
 | EVE-42 | WASM host-call and resource failure verification | EVE-41 | M3 exit | Blocked-call cancellation and repeat reclamation |
 | EVE-43 | Local release artifact pipelines | EVE-42 | M4 | Artifact/checksum/notices/supported-target smoke tests |
 | EVE-44 | Distribution upgrade and rollback verification | EVE-43 | M4 exit | Channel/version/checksum/interruption tests |
-| EVE-45 | Declarative UI contributions (RPC/web + headless contract) | EVE-44 | M5 | Ownership, quota, updates, disposal and mode fixtures |
+| EVE-45 | Declarative UI contributions (RPC + headless contract; the "web" host half retired with the workbench) | EVE-44 | M5 | Ownership, quota, updates, disposal and mode fixtures |
 | EVE-46 | Independent fixture frontend (headless/RPC) | EVE-45 | M5 | Public-only control/approval/cancel/resync conformance |
 | EVE-47 | Rust/TS/Python plugin starter templates | EVE-46 | M5 | Clean-directory applicable conformance in all three |
 | EVE-48 | Community, compatibility and catalog guides | EVE-47 | M5 exit | Implemented-contract examples; no hosted registry |
@@ -106,7 +109,7 @@ All code-changing items inherit bounded `cargo fmt --check`, `cargo check --work
 | M0 (a) | EVE-05, EVE-19 | Scripted model drives deterministic multi-turn tool behavior |
 | M0 (b) | EVE-04, EVE-08–EVE-10 | Crash/resume, torn tail, version and branch/parent fields preserve durable prefix |
 | M0 (c) | EVE-06, EVE-16–EVE-17 | Handshake/invocation/cancel/crash plus cancel-ignored escalation and outcome-unknown |
-| M0 (d) | EVE-20–EVE-21 | Web/RPC and headless exercise the identical frontend contract; the terminal gate is superseded |
+| M0 (d) | EVE-20–EVE-21 | RPC and headless exercise the identical frontend contract (the retired web workbench did too before `docs/design/web-retirement.md`); the terminal gate is superseded |
 | M0 (e) | EVE-06–EVE-07 | Bounded queues, lag markers, frame-size and output-byte caps |
 | M0 (f) | EVE-09, EVE-15–EVE-17 | Startup cancellation drops stalled contributor and leaves writer reopenable |
 | M0 (g) | EVE-09, EVE-17, EVE-19 | Shutdown drains durably in both persistence/loop mount orders |
@@ -123,16 +126,16 @@ All code-changing items inherit bounded `cargo fmt --check`, `cargo check --work
 | Milestone / exit owner | Requirements and responsible items |
 |---|---|
 | M1 / EVE-30 | Carry M0 checks onto new code (EVE-23–EVE-29); filesystem/shell/Git conformance (EVE-23–EVE-25, EVE-29); real permission denial/logging/session allowlists (EVE-18, EVE-23–EVE-24); external provider streaming, mid-stream cancellation, outcome-unknown, finish/usage and byte pressure (EVE-26–EVE-27); loop-policy interposition and per-hook failure table (EVE-28); common conformance harness for all first-party plugins (EVE-29) |
-| M2 / EVE-38 | MCP tools/resources/prompts negotiation, timeout, crash, continued session and no non-idempotent replay (EVE-32); local manifest/checksum/enable/disable/remove, locking, install/uninstall idempotency, approval and rollback (EVE-33); config/keys with secret redaction (EVE-31); commands, markdown, scrollback and resume (EVE-34–EVE-35); bounded context with lossless history (EVE-36); scripted headless end-to-end clean-profile CI fixtures and web/headless projection parity (EVE-38); optional orchestration design only (EVE-37) |
+| M2 / EVE-38 | MCP tools/resources/prompts negotiation, timeout, crash, continued session and no non-idempotent replay (EVE-32); local manifest/checksum/enable/disable/remove, locking, install/uninstall idempotency, approval and rollback (EVE-33); config/keys with secret redaction (EVE-31); commands, markdown, scrollback and resume (EVE-34–EVE-35); bounded context with lossless history (EVE-36); scripted headless end-to-end clean-profile CI fixtures and headless projection parity (the "web" half retired with the workbench; EVE-38); optional orchestration design only (EVE-37) |
 | M3 / EVE-42 | Freeze v1 only after subprocess evidence; v0/v1 current/previous matrix and migration notes (EVE-39); explicit WIT/components versus Extism decision and SDK feasibility (EVE-40); Rust guest and host conformance, fs/net grant denial, fuel/epoch limits, store reclaim (EVE-41); blocked-host-call cancellation, malformed guests and memory limits (EVE-42). TS componentization is conditional on EVE-40 evidence; a documented unsupported guest path is not a passing TS WASM claim. TS subprocess authoring remains available through EVE-47 |
 | M4 / EVE-44 | Local native/WASM artifacts, checksums, license notices, Cargo host installation path and JS/Python packaging guides with pinned managed environments and build-script review (EVE-43); per-channel install/uninstall/upgrade, old/new version compatibility, checksum mismatch and interruption rollback in controlled environments (EVE-44). No publication is needed to pass local packaging gates |
-| M5 / EVE-48 | Host-owned declarative UI schemas, typed updates, disposal and per-plugin byte/item validation (EVE-45); explicit web/RPC-dialog/headless-null mode tests (EVE-45–EVE-46); fixture third-party frontend passes control and lag/resync suite (EVE-46); Rust/TS/Python templates pass applicable conformance (EVE-47); local CI badge configuration/instructions and community/migration/catalog guides aligned to implemented behavior (EVE-48), without claiming an externally awarded badge |
+| M5 / EVE-48 | Host-owned declarative UI schemas, typed updates, disposal and per-plugin byte/item validation (EVE-45); explicit RPC-dialog/headless-null mode tests (the retired workbench's dialog mode is historical; EVE-45–EVE-46); fixture third-party frontend passes control and lag/resync suite (EVE-46); Rust/TS/Python templates pass applicable conformance (EVE-47); local CI badge configuration/instructions and community/migration/catalog guides aligned to implemented behavior (EVE-48), without claiming an externally awarded badge |
 | M6 / EVE-50 | Full owned process-tree RSS/thread/FD/CPU plus all allocated core-managed storage and reservations (EVE-49); two bounded 8h scenarios, single-plugin and multi-plugin/slow-observer (EVE-50); viewport-only memory behavior, lag/resync and M0 (j–l) fault cases rerun under load (EVE-50); declare thresholds before measurement: default RSS growth <10% after hour 1, idle CPU <1% single core, FDs flat, allocated bytes plus reservations ≤ configured Q (EVE-50). Record actual platform, sampling method, accepted/rejected operations, peak scratch space and snapshot sizes. Saturation stops work; do not mask failure by silently changing the workload or thresholds |
 | Closure / EVE-51 | Re-run applicable M0–M6 checks against local bundles, preserve evidence of failed/unsupported targets, state known limits and fix blocking regressions before release-readiness claims. Remote publication remains separately authorized |
 
 ## M2 alpha product contract
 
-**EVE-38 owns the first useful local alpha.** A clean temporary profile can configure the bundled adapter against a local mock endpoint, explicitly activate first-party plugins, start a local web or headless session, read a fixture project, make an approved exact edit, execute a harmless fixture command, inspect Git diff, call a negotiated MCP fixture tool and resume the session. Denial/cancellation/error states are visible, credentials are redacted, session facts survive restart, and web/headless projections agree after lag.
+**EVE-38 owns the first useful local alpha.** A clean temporary profile can configure the bundled adapter against a local mock endpoint, explicitly activate first-party plugins, start a local headless session (the "local web" option retired with the workbench), read a fixture project, make an approved exact edit, execute a harmless fixture command, inspect Git diff, call a negotiated MCP fixture tool and resume the session. Denial/cancellation/error states are visible, credentials are redacted, session facts survive restart, and headless projections agree with the terminal after lag (the "web" half retired with the workbench).
 
 This is a usable integration milestone with an actual adapter, **validated with mocks**. It is not evidence of live-provider reliability or measured coding quality. Using a real account/API requires separate authorization. WASM, polished community widget schemas, external publication, a hosted registry and recursive subagents are not alpha prerequisites. Core storage/quota, bounded output and cancellation safety are prerequisites and cannot be deferred until M6.
 

@@ -21,7 +21,10 @@
 //!     still stands, or quoted words the doc never got,
 //!   - a queue that grew a document the loop was not pointed at.
 //!
-//! The same move as `crates/eve-web/tests/view_home.rs`: re-pointing
+//! The same move as `crates/eve-frontend/tests/view_ownership.rs`
+//! (formerly `crates/eve-web/tests/view_home.rs` until the workbench
+//! retirement in `docs/design/web-retirement.md` step 3 moved it):
+//! re-pointing
 //! something once does not hold it, and the fixture is what holds it.
 
 use std::path::{Path, PathBuf};

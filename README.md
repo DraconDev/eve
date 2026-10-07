@@ -1,16 +1,15 @@
 # Eve
 
-A Rust coding-agent harness with a terminal surface, a local web
-workbench, headless/CLI frontends, extensive community-oriented runtime
-plugin support, and a tiny trusted core.
+A Rust coding-agent harness with a terminal surface, headless/CLI
+frontends, extensive community-oriented runtime plugin support, and a
+tiny trusted core. The local web workbench was retired on 2026-Q?
+(per `docs/design/web-retirement.md`); there is no browser UI.
 
-Bare `eve` opens the terminal surface; `eve web` serves the workbench in a
-browser and `eve exec` runs one-shot turns in a pipe. The TUI was
-retired once and is now a supported product surface again — it is the
-default because a terminal surface fails *legibly* without one (it says
-so and names the surfaces that do not need a terminal), where the
-workbench fails like a broken install on a machine with no port and no
-browser.
+Bare `eve` opens the terminal surface and `eve exec` runs one-shot turns
+in a pipe. The TUI was retired once and is now a supported product
+surface again — it is the default because a terminal surface fails
+*legibly* without one (it says so and names the surfaces that do not
+need a terminal).
 
 This repository currently contains the **bootstrap workspace** (EVE-02) and the
 approved research/design documents. The implementation follows the gated
@@ -24,11 +23,12 @@ with the dependency roadmap in
 |---|---|---|
 | `eve-core` | Trusted kernel contracts (event spine, journal, agent loop) | nothing |
 | `eve-plugin-api` | Public subprocess plugin protocol (v0 framing, byte caps) | nothing |
-| `eve-web` | Localhost web transport and neutral session projection | eve-frontend, eve-core |
-| `eve-cli` | Binary wiring across core, web, and headless contracts | workspace runtime crates |
+| `eve-cli` | Binary wiring across core and headless contracts | workspace runtime crates |
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,
-UI libraries or each other; `eve-cli`/`eve-web` are composition points.
+UI libraries or each other; `eve-cli` is the composition point. The
+view model lives in `eve-frontend::view` (see
+`docs/design/web-retirement.md`); `eve-cli` adapts it to the terminal.
 The dependency graph is checked on every change to these manifests.
 
 ## Toolchain policy

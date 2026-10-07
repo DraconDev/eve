@@ -2,12 +2,16 @@
 
 This file records the original EVE-56 navigation slice. The current
 command taxonomy, `/` palette, argument hints, surface/trust/destructive
-markers, stable unknown/unavailable errors, and shared headless/web/RPC
+markers, stable unknown/unavailable errors, and shared headless/RPC
+(the "web" adapter half retired with the workbench per
+`docs/design/web-retirement.md`)
 contract are canonical in `docs/design/pi-command-platform-v0.md`.
 
 `/` lines in the active frontend dispatch to session commands; anything else submits
 a turn. Commands run through `handle_key`, the same function used by
-headless and web/RPC input adapters. Tests type characters plus Enter with a
+headless and RPC input adapters (the retired workbench's web adapter
+did too before `docs/design/web-retirement.md`). Tests type characters
+plus Enter with a
 no-op painter, while a separate pure-palette suite covers filtering,
 wrapping, Escape, argument tails, exact-name precedence, and approval
 priority.

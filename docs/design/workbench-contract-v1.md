@@ -1,8 +1,10 @@
 # Workbench contract v1
 
-Status: implemented. This is the contract the shipped workbench
-honours: every route, error code, and status below is asserted by the
-test named beside it, and nothing below describes unimplemented
+Status: retired 2026-Q?. The workbench was removed per
+`docs/design/web-retirement.md`; this document remains as a historical
+record of the contract the shipped workbench honoured. Every route, error
+code, and status below was asserted by the test named beside it at the
+time, and nothing below describes unimplemented
 behaviour. It supersedes `web-depth-v0.md`, which is kept as the
 historical record of the R2 design as drafted; where the two disagree,
 this document wins, and the two disagreements found while writing it

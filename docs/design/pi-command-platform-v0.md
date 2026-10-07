@@ -1,10 +1,16 @@
 # CLI + web command platform v0
 
+Status: partially retired 2026-Q?. The local web workbench it described
+was removed per `docs/design/web-retirement.md`; this document remains as
+the historical record of the command vocabulary it specified. The CLI/
+terminal portions survive; the web-specific sections are historical.
+
 ## Status and scope
 
 This document is the contract for Eve's command-first local harness.
-Eve supports a plain CLI, a localhost web workbench, and the terminal
-surface. All three are supported runtime surfaces; a bare `eve` opens
+Eve supported a plain CLI, a localhost web workbench, and the terminal
+surface. The workbench is retired (see `docs/design/web-retirement.md`);
+the CLI and terminal surfaces survive. A bare `eve` opens
 the terminal one. The shared runtime is the existing typed command
 registry, `ChatSession`,
 durable `AgentLoop`, journal/replay path, approval policy, ABI-v0 plugin
@@ -139,8 +145,9 @@ the code remains the final syntax authority.
 built-ins.** It listed `chat` as resolving on both surfaces; the registry
 marks it argv-only — `chat` is no longer a surface of its own and
 survives only as an argv compatibility shim, refusing and naming the
-surfaces that replaced it (`eve chat` points at `eve tui`, `eve web` and
-`eve exec`) — so a chat typed inside a session has nothing to run. More
+surfaces that replaced it (`eve chat` points at `eve tui` and
+`eve exec`; the retired `eve web` is no longer reachable) — so a chat typed
+inside a session has nothing to run. More
 importantly the *direction* that
 costs an operator a command was silent: both resolvers filter on the
 surface, so marking `/resume` or `/exec` session-only would remove them
@@ -326,9 +333,11 @@ so an argument-taking, cross-surface, or potentially destructive command is
 informative before execution. Markers do not auto-approve or auto-deny:
 the existing approval policy remains authoritative.
 
-## Web workbench state model
+## Web workbench state model (retired)
 
-The web client is a projection, not a second dispatcher. The daemon owns
+Historical: the web client was a projection, not a second dispatcher, until
+the workbench retirement removed it (`docs/design/web-retirement.md`).
+The daemon owned
 one `ChatSession` per local session root and serializes commands onto it.
 The session list reads four fields per session *without* building the
 transcript and tool projections — the list route used to clone every line
@@ -381,15 +390,15 @@ and is answered with a status instead. The ordinary request still answers
 on the same listener, so the caps bound hostile input without breaking
 normal use.
 
-The bind address is asserted rather than assumed
-(`the_workbench_listener_binds_loopback_only`): it reads `local_addr` off
-the listener the workbench returned, so it observes the socket that will
-actually serve instead of trusting a constant. Binding `0.0.0.0` would
-expose every local session root and the daemon's whole command surface to
-the network, and from inside the process that is invisible. The port the
-workbench reports is checked against the one bound, since the caller
-keeps the listener and a mismatch would point a browser at a socket
-nothing is serving. Browser state must
+The bind address was asserted rather than assumed (historical test
+`the_workbench_listener_binds_loopback_only`, retired with the workbench).
+It read `local_addr` off the listener the workbench returned, so it
+observed the socket that would actually serve instead of trusting a
+constant. Binding `0.0.0.0` would expose every local session root and the
+daemon's whole command surface to the network, and from inside the process
+that is invisible. The port the workbench reported was checked against the
+one bound, since the caller kept the listener and a mismatch would point a
+browser at a socket nothing was serving. Browser state had to
 converge after reload because the journal and session watermark remain
 authoritative.
 
@@ -597,7 +606,7 @@ local manifest catalog is the only discovery mechanism in this slice.
 | Session/headless help metadata parity | `headless_and_palette_help_share_typed_metadata` in `crates/eve-cli/src/session.rs` |
 | Palette state and exact-first-token filtering | `crates/eve-frontend/src/view.rs` and CLI/session tests |
 | Approval owns keyboard priority | `pending_approval_keeps_keyboard_priority_over_an_open_palette` in `crates/eve-cli/src/session.rs` |
-| Web projection and durable replay | `crates/eve-web` tests and `crates/eve-cli` web adapter |
+| Projection parity and durable replay (the retired web half moved to eve-frontend) | `crates/eve-frontend/tests/projection_parity.rs` and `crates/eve-frontend/tests/palette.rs`; the `crates/eve-web` tests and `crates/eve-cli` web adapter were retired per `docs/design/web-retirement.md` |
 | Inert discovery, allowlisting, ABI-v0 validation, shared activation, rollback | `crates/eve-cli/tests/local_plugins.rs` and `crates/eve-install/tests/install.rs` |
 | Default six-member loadout through the production path | `crates/eve-m0/tests/loadout_gate.rs`, `crates/eve-cli/tests/coding_session.rs`, and `dist/loadout/default.json` |
 | Exact community facts and honest safety wording | `crates/eve-community/tests/guide.rs` and `docs/community/plugin-guide.md` |

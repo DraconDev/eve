@@ -1640,156 +1640,6 @@ fn model_call_detail(args: &[u8]) -> String {
     format!("{}…", utf8_prefix(&detail, PERMISSION_DETAIL_MAX))
 }
 
-/// How far a streamed turn has been delivered to the client.
-///
-/// The view mutates one assistant line in place as fragments arrive, so a
-/// line is delivered twice over: as deltas while it is being written, then
-/// whole once a later line exists. The client keeps the accumulated line and
-/// never re-reads it, so the cursor has to remember which line is open and
-/// how much of it has been sent.
-#[derive(Debug, Clone, Copy)]
-struct StreamCursor {
-    /// Lines the client holds whole.
-    closed: usize,
-    /// The line currently being accumulated by deltas, if any.
-    open: Option<usize>,
-    /// Bytes of the open line already sent.
-    sent: usize,
-}
-
-// Workbench-only stream cursor: deleted in step 7 of
-// `docs/design/web-retirement.md`. The `#[allow(dead_code)]` keeps the
-// item reachable-but-unused across clippy `-D warnings` while the
-// crate and its `web` module are still in the tree.
-#[allow(dead_code)]
-impl StreamCursor {
-    /// Starts at the view's current tail: a turn streams the lines it
-    /// produces, not the transcript that was already on screen.
-    fn at(closed: usize) -> Self {
-        Self {
-            closed,
-            open: None,
-            sent: 0,
-        }
-    }
-
-    fn flush(
-        &mut self,
-        view: &ChatView,
-        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
-    ) {
-        let lines = view.lines();
-        // The open line is complete as soon as a later line exists; the
-        // client already holds its text, so nothing is emitted for it.
-        if let Some(index) = self.open {
-            if index + 1 < lines.len() {
-                self.closed = index + 1;
-                self.open = None;
-                self.sent = 0;
-            }
-        }
-        while self.closed + 1 < lines.len() {
-            let line = &lines[self.closed];
-            let sent = emit(eve_web::StreamEvent::Line {
-                role: stream_role(line.role),
-                text: line.text.clone(),
-            });
-            self.closed += 1;
-            // The client is gone; the caller is told so through the emitter
-            // and stops the turn. Nothing more is emitted either way.
-            if sent.is_err() {
-                return;
-            }
-        }
-        let Some(line) = lines.get(self.closed) else {
-            return;
-        };
-        if self.open != Some(self.closed) {
-            // An empty line frame starts the line the deltas append to, so
-            // one client rule covers every event.
-            if emit(eve_web::StreamEvent::Line {
-                role: stream_role(line.role),
-                text: String::new(),
-            })
-            .is_err()
-            {
-                return;
-            }
-            self.open = Some(self.closed);
-            self.sent = 0;
-        }
-        if line.text.len() < self.sent {
-            // A provider retry cleared the line and repaints it; the client
-            // must drop what it buffered or both copies show.
-            if emit(eve_web::StreamEvent::Reset {
-                role: stream_role(line.role),
-            })
-            .is_err()
-            {
-                return;
-            }
-            self.sent = 0;
-        }
-        if line.text.len() > self.sent {
-            let delta = line.text[self.sent..].to_string();
-            self.sent = line.text.len();
-            let _ = emit(eve_web::StreamEvent::Text {
-                role: stream_role(line.role),
-                delta,
-            });
-        }
-    }
-}
-
-// Workbench-only helper: deleted with the workbench in step 7.
-#[allow(dead_code)]
-fn stream_role(role: Role) -> &'static str {
-    match role {
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::System => "system",
-    }
-}
-
-/// How a web turn ended.
-///
-/// A refusal (bad input, an approval already pending) and a failure are
-/// both errors, but a cancelled turn is neither: it is what the operator
-/// asked for. Reporting it as `submit-failed` told an operator who
-/// pressed stop that the provider had failed, so the kind travels with
-/// the detail instead of being flattened into one string.
-#[derive(Debug)]
-// Workbench-only error type: deleted with the workbench in step 7.
-#[allow(dead_code)]
-pub(crate) enum WebTurnError {
-    Refused(String),
-    Failed(String),
-    Cancelled(String),
-}
-
-impl std::fmt::Display for WebTurnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.detail())
-    }
-}
-
-// Workbench-only error impl: deleted with the workbench in step 7.
-#[allow(dead_code)]
-impl WebTurnError {
-    pub(crate) fn detail(&self) -> &str {
-        match self {
-            Self::Refused(detail) | Self::Failed(detail) | Self::Cancelled(detail) => detail,
-        }
-    }
-
-    pub(crate) fn code(&self) -> &'static str {
-        match self {
-            Self::Refused(_) | Self::Failed(_) => "submit-failed",
-            Self::Cancelled(_) => "turn-cancelled",
-        }
-    }
-}
-
 /// Whether one key left the surface, and whether the frame it left
 /// behind has to be drawn again.
 ///
@@ -1855,17 +1705,6 @@ impl ChatSession {
         &self.root
     }
 
-    #[cfg(test)]
-    // Workbench-only methods on `ChatSession`: deleted in step 7 of
-    // `docs/design/web-retirement.md`. The `#[allow(dead_code)]`
-    // attributes keep these items reachable-but-unused across clippy
-    // `-D warnings` while the workbench crate and its `web` module
-    // are still in the tree.
-    #[allow(dead_code)]
-    pub(crate) fn force_restore_open_failures(&mut self, count: usize) {
-        self.restore_open_failures = count;
-    }
-
     #[allow(dead_code)]
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
@@ -1879,14 +1718,6 @@ impl ChatSession {
         self.fanout_stop.raise();
     }
 
-    /// A handle to the running turn's provider cancel, for a holder that
-    /// cannot borrow the session: the web transport cancels from inside the
-    /// turn's own emit callback, and the flag is what that call sets.
-    #[allow(dead_code)]
-    pub(crate) fn turn_cancel_handle(&self) -> std::rc::Rc<eve_provider::CancelFlag> {
-        self.turn_cancel.clone()
-    }
-
     /// Replaces the fan-out stop signal with a fresh one and hands back a
     /// handle to it. A host that cannot borrow the session for the length
     /// of a fan-out -- the workbench, whose transport answers one request
@@ -1895,25 +1726,6 @@ impl ChatSession {
     pub(crate) fn set_fanout_stop(&mut self, stop: eve_fanout::StopFlag) -> eve_fanout::StopFlag {
         self.fanout_stop = stop.clone();
         stop
-    }
-
-    /// Whether a submit line will start a fan-out run. The workbench
-    /// adapter arms the cancel-route stop handle only around those
-    /// submits, so an ordinary prompt turn never publishes a handle
-    /// its cancel could mistake for a running fan-out. This mirrors
-    /// the routing in `submit_web`/`run_slash` with the same resolver:
-    /// a line that is not slash-routed, or that resolves to any other
-    /// command (or to no command), is not a fan-out submit.
-    pub(crate) fn submits_fanout(&self, text: &str) -> bool {
-        if !text.starts_with('/') {
-            return false;
-        }
-        matches!(
-            self.commands
-                .resolve_session(text)
-                .map(|invocation| invocation.id),
-            Ok(CommandId::Fanout)
-        )
     }
 
     /// Clears the cancels the previous turn already accounted for.
@@ -1928,174 +1740,6 @@ impl ChatSession {
     fn begin_turn(&mut self) {
         self.turn_cancel.reset();
         self.agent_loop.reset_cancel();
-    }
-
-    /// Named journal snapshots, sorted ascending (names only —
-    /// the web checkpoints route never ships snapshot bytes).
-    #[allow(dead_code)]
-    pub(crate) fn checkpoint_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.checkpoints.keys().cloned().collect();
-        names.sort();
-        names
-    }
-
-    /// Session-visible command catalog, canonically ordered
-    /// (same specs `/help` and the palette render; argv-only
-    /// commands absent).
-    #[allow(dead_code)]
-    pub(crate) fn session_command_specs(&self) -> Vec<&eve_cli::command_registry::CommandSpec> {
-        self.commands.session_specs()
-    }
-
-    /// Web prompt submission with a truthful outcome. Failures
-    /// inside `submit`/`run_slash` paint a view banner and return,
-    /// so — like `exec_turn` — observe the banner after dispatch
-    /// and report it instead of claiming success. The banner is
-    /// cleared first so a stale error from an earlier submit cannot
-    /// fail this one; the web surface owns this session and never
-    /// projects the banner elsewhere.
-    #[allow(dead_code)]
-    pub(crate) fn submit_web(&mut self, text: &str) -> Result<(), WebTurnError> {
-        let mut draw = |_: &ChatView| {};
-        self.view.clear_banner();
-        // A slash line never reaches `submit`, so it has to clear the
-        // cancels here too: a dispatch queued by a slash command right
-        // after a stop would otherwise be refused by the loop latch the
-        // stop left set. `submit` repeats this for a text line, which is
-        // harmless -- both happen before the round that could read them.
-        self.begin_turn();
-        // The keyboard path routes every key to a pending approval until it
-        // settles (`handle_input`). The web surface had no such routing, so a
-        // prompt POSTed while a model plan awaited approval started a second
-        // line: `seed_followup` never re-seeds, the new line's plans joined
-        // the *paused* `pending_model_calls`, and the answers pushed their
-        // tool results into the old chain's history with no assistant
-        // `tool_calls` turn announcing those ids — a wire shape the provider
-        // rejects. A `!command` in the same window also replaced the live
-        // `pending_tool`, dropping the plan with nothing journaled. Refuse
-        // instead, and name the route that does settle it.
-        if self.pending_tool.is_some() {
-            let reason =
-                "an approval is pending; answer it before submitting another line".to_string();
-            self.view.show_error(&reason);
-            return Err(WebTurnError::Refused(reason));
-        }
-        if text.starts_with('/') {
-            self.run_slash(text);
-        } else {
-            self.submit(text, &mut draw);
-        }
-        if let Some(banner) = self.view.banner() {
-            return Err(match banner {
-                Banner::Error(text) => WebTurnError::Failed(text.clone()),
-                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
-            });
-        }
-        Ok(())
-    }
-
-    /// The web turn, reported as it happens.
-    ///
-    /// Same refusals and same routing as [`ChatSession::submit_web`] — the
-    /// streaming surface is the same write, watched. The draw callback the
-    /// turn already takes is the seam: it fires per provider fragment, so
-    /// the view's new text is available while the turn is still running, and
-    /// the final flush covers every path that mutates the view without
-    /// drawing (the echo provider, slash commands, the commit-time tool
-    /// strip).
-    ///
-    /// The stream carries the view's projection, not a second journal read:
-    /// the journal stays authoritative and the receipt's high-water mark is
-    /// what says what is durable.
-    #[allow(dead_code)]
-    pub(crate) fn submit_web_stream(
-        &mut self,
-        text: &str,
-        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
-    ) -> Result<(), WebTurnError> {
-        self.view.clear_banner();
-        // As in `submit_web`: a slash line does not reach `submit`, so the
-        // turn's cancels are cleared here.
-        self.begin_turn();
-        if self.pending_tool.is_some() {
-            let reason =
-                "an approval is pending; answer it before submitting another line".to_string();
-            self.view.show_error(&reason);
-            return Err(WebTurnError::Refused(reason));
-        }
-        let mut cursor = StreamCursor::at(self.view.lines().len());
-        if text.starts_with('/') {
-            self.run_slash(text);
-        } else {
-            let mut draw = |view: &ChatView| cursor.flush(view, emit);
-            self.submit(text, &mut draw);
-        }
-        cursor.flush(&self.view, emit);
-        if let Some(banner) = self.view.banner() {
-            return Err(match banner {
-                Banner::Error(text) => WebTurnError::Failed(text.clone()),
-                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
-            });
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn answer_web(&mut self, decision: &str) {
-        let key = Self::answer_key(decision);
-        let mut draw = |_: &ChatView| {};
-        self.handle_key(key, &mut draw);
-    }
-
-    /// The answer, reported as it happens.
-    ///
-    /// Answering an Ask settles the call and then continues whatever
-    /// follow-up chain that call unblocked, so a receipt would arrive
-    /// minutes after the operator pressed Allow with nothing in between. The
-    /// streamed surface reports the tool result and the chain's text as they
-    /// are produced, and a client that goes away stops the chain exactly as
-    /// it stops a turn.
-    #[allow(dead_code)]
-    pub(crate) fn answer_web_stream(
-        &mut self,
-        decision: &str,
-        emit: &mut dyn FnMut(eve_web::StreamEvent) -> Result<(), eve_web::StreamSinkClosed>,
-    ) -> Result<(), WebTurnError> {
-        let key = Self::answer_key(decision);
-        // The banner is this answer's own verdict, so an earlier one is
-        // cleared first — exactly as `submit_web` does. Without this, a
-        // refused prompt submitted while the Ask was pending (the page
-        // leaves its box enabled) left "an approval is pending" on the
-        // banner, and the answer that then ran the approved call reported
-        // that stale refusal as its own failure: the operator was told the
-        // call had failed while their edit sat applied on disk.
-        self.view.clear_banner();
-        // The chain this answer unblocks runs provider rounds, so it gets its
-        // own cancel rather than inheriting a settled one.
-        self.begin_turn();
-        let mut cursor = StreamCursor::at(self.view.lines().len());
-        // The Ask itself is settled by the answer, so the page has to see it
-        // go: the pending line is the first thing the stream reports.
-        cursor.flush(&self.view, emit);
-        let mut draw = |view: &ChatView| cursor.flush(view, emit);
-        self.handle_key(key, &mut draw);
-        cursor.flush(&self.view, emit);
-        if let Some(banner) = self.view.banner() {
-            return Err(match banner {
-                Banner::Error(text) => WebTurnError::Failed(text.clone()),
-                Banner::Cancelled(text) => WebTurnError::Cancelled(text.clone()),
-            });
-        }
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn answer_key(decision: &str) -> InputKey {
-        match decision {
-            "allow" => InputKey::Char('y'),
-            "deny" => InputKey::Char('n'),
-            _ => InputKey::Esc,
-        }
     }
 
     fn update_status(&mut self, phase: &str, status: &str) {
@@ -3350,6 +2994,20 @@ impl ChatSession {
     }
 
     pub(crate) fn submit(&mut self, text: &str, draw: &mut dyn FnMut(&ChatView)) {
+        // The keyboard path routes every key to a pending approval until it
+        // settles (`handle_input`), but a direct `submit` call must refuse
+        // too: a prompt submitted while a model plan awaits approval would
+        // start a second line whose plans join the paused
+        // `pending_model_calls`. Refuse instead, and name the route that
+        // does settle it. (The retired workbench adapter `submit_web`
+        // carried this same check; it moved here with the retirement in
+        // `docs/design/web-retirement.md`.)
+        if self.pending_tool.is_some() {
+            let reason =
+                "an approval is pending; answer it before submitting another line".to_string();
+            self.view.show_error(&reason);
+            return;
+        }
         self.begin_turn();
         if let Some(command) = text.strip_prefix('!') {
             if command.trim().is_empty() {
@@ -4337,6 +3995,18 @@ impl ChatSession {
     }
 
     fn run_slash(&mut self, line: &str) {
+        // A slash line never reaches `submit`, so the pending-approval
+        // refusal lives here too: a dispatch queued by a slash command
+        // while the modal owns the input would otherwise bypass the
+        // gate `submit` enforces. (The retired workbench adapter
+        // `submit_web` carried this same check; it moved here with the
+        // retirement in `docs/design/web-retirement.md`.)
+        if self.pending_tool.is_some() {
+            let reason =
+                "an approval is pending; answer it before submitting another line".to_string();
+            self.view.show_error(&reason);
+            return;
+        }
         // The registry is the only name resolver on this surface.
         // Existing handlers receive their untouched tail, preserving
         // legacy syntax while keeping unknown/unavailable errors stable.
@@ -6230,7 +5900,6 @@ mod tests {
         "eve-eval-",
         "eve-restore-park-",
         "eve-sandbox-start-",
-        "eve-web-restore-",
         "eve-plugin-test-",
     ];
 
@@ -7484,22 +7153,29 @@ mod tests {
     }
 
     #[test]
-    fn web_submit_refuses_while_an_approval_is_pending() {
-        // The web surface has no key routing, so nothing stopped a second
-        // prompt from arriving while a call awaited approval. That started a
-        // second line whose tool results were pushed into the paused chain's
-        // history with no assistant `tool_calls` turn announcing their ids,
-        // and a second destructive call replaced the live prompt, dropping
-        // the queued plan with nothing journaled.
+    fn a_second_submit_is_refused_while_an_approval_is_pending() {
+        // The retired workbench surface had no key routing, so nothing
+        // stopped a second prompt from arriving while a call awaited
+        // approval (`docs/design/web-retirement.md`). The refusal moved
+        // into `submit`/`run_slash` with the retirement: a second line
+        // whose tool results would be pushed into the paused chain's
+        // history with no assistant `tool_calls` turn announcing their
+        // ids, and a second destructive call that would replace the live
+        // prompt, are both refused with the blocker named.
         let dir = scratch();
+        let project = scratch();
         let mut chat = session(&dir, None);
-        chat.submit_web("/policy ask")
-            .expect("ask-first policy applies");
-        let target = dir.join("notes.txt");
+        chat.project_dir = project.clone();
+        chat.run_slash("/policy ask");
+        assert!(
+            chat.view.banner().is_none(),
+            "ask-first policy applies: {banner:?}",
+            banner = chat.view.banner()
+        );
+        let target = project.join("notes.txt");
         std::fs::write(&target, "before\n").expect("fixture file");
 
-        chat.submit_web(&format!("/edit {} :: before :: after", target.display()))
-            .ok();
+        chat.run_slash(&format!("/edit {} :: before :: after", target.display()));
         assert!(
             chat.view.permission().is_some(),
             "the first call is waiting for an approval"
@@ -7507,37 +7183,53 @@ mod tests {
 
         // A second prompt, a second destructive call, and a slash command
         // are all refused while the modal owns the input.
-        let error = chat
-            .submit_web("a second line while a call awaits approval")
-            .expect_err("a second line is refused, not admitted");
+        chat.submit("a second line while a call awaits approval", &mut |_| {});
         assert!(
-            error.detail().contains("approval is pending"),
-            "the reason names the blocker: {error}"
+            chat.view
+                .banner()
+                .is_some_and(|banner| format!("{banner:?}").contains("approval is pending")),
+            "a second line is refused, not admitted, and the reason names the blocker"
         );
-        let error = chat
-            .submit_web(&format!("/edit {} :: before :: later", target.display()))
-            .expect_err("a second destructive call is refused");
+        chat.view.clear_banner();
+        chat.run_slash(&format!("/edit {} :: before :: later", target.display()));
         assert!(
-            error.detail().contains("approval is pending"),
-            "the reason names the blocker: {error}"
+            chat.view
+                .banner()
+                .is_some_and(|banner| format!("{banner:?}").contains("approval is pending")),
+            "a second destructive call is refused, and the reason names the blocker"
         );
-        chat.submit_web("/checkpoint sneaky")
-            .expect_err("slashes are gated too");
+        chat.view.clear_banner();
+        chat.run_slash("/checkpoint sneaky");
+        assert!(
+            chat.view.banner().is_some(),
+            "slashes are gated too while the modal owns the input"
+        );
+        chat.view.clear_banner();
         assert_eq!(
             chat.view.permission().map(|shown| shown.tool.clone()),
             Some("tool/edit".to_string()),
             "the original prompt is still the live one"
         );
         // Answering still works, and the gate leaves the session usable.
-        chat.answer_web("allow");
+        // (The retired `answer_web("allow")` routed through `handle_key`;
+        // the test does the same now that the adapter is gone.)
+        chat.handle_key(InputKey::Char('y'), &mut |_| {});
         assert!(
             chat.view.permission().is_none(),
             "the answer settled the call"
         );
-        chat.submit_web("/policy allow")
-            .expect("the next submit is admitted");
-        chat.submit_web("/checkpoint after")
-            .expect("a plain line submits again");
+        chat.run_slash("/policy allow");
+        assert!(
+            chat.view.banner().is_none(),
+            "the next submit is admitted: {banner:?}",
+            banner = chat.view.banner()
+        );
+        chat.run_slash("/checkpoint after");
+        assert!(
+            chat.view.banner().is_none(),
+            "a plain line submits again: {banner:?}",
+            banner = chat.view.banner()
+        );
     }
 
     #[test]
@@ -12704,14 +12396,19 @@ mod tests {
         chat.project_dir = project.clone();
         let file = project.join("approved.txt");
         std::fs::write(&file, "before\n").expect("fixture");
-        chat.submit_web("/policy ask").expect("policy");
-        let submitted = chat.submit_web(&format!("/edit {} :: before :: after", file.display()));
+        chat.run_slash("/policy ask");
         assert!(
-            submitted.is_ok(),
-            "the edit asked for approval: {submitted:?}"
+            chat.view.banner().is_none(),
+            "policy applies: {banner:?}",
+            banner = chat.view.banner()
+        );
+        chat.run_slash(&format!("/edit {} :: before :: after", file.display()));
+        assert!(
+            chat.view.permission().is_some(),
+            "the edit asked for approval"
         );
         assert!(chat.view.permission().is_some(), "ask pending");
-        chat.answer_web("allow");
+        chat.handle_key(InputKey::Char('y'), &mut |_| {});
         assert!(chat.view.permission().is_none(), "the Ask is settled");
         match chat.view.banner() {
             Some(banner) => panic!("the approved call failed: {banner:?}"),

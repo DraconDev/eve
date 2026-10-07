@@ -11,7 +11,6 @@ eve-core = { path = "../eve-core" }
 eve-plugin-api = { path = "../eve-plugin-api" }
 eve-loop = { path = "../eve-loop" }
 eve-frontend = { path = "../eve-frontend" }
-eve-web = { path = "../eve-web" }
 
 [dev-dependencies]
 eve-conformance = { path = "../eve-conformance" }

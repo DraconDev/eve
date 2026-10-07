@@ -1,8 +1,9 @@
 # Declarative UI contributions v0 (`eve-frontend::contrib`)
 
 > **Current surface note:** the supported production frontends are the
-> terminal surface (the default for a bare `eve`), the local web
-> workbench, and headless consumers. The TUI-specific rendering language
+> terminal surface (the default for a bare `eve`) and headless
+> consumers. The local web workbench was retired on 2026-Q? per
+> `docs/design/web-retirement.md`. The TUI-specific rendering language
 > below is historical; RPC/web rows remain the transport-neutral
 > contract, and headless remains explicit absence.
 

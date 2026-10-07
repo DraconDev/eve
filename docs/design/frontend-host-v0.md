@@ -82,7 +82,8 @@ read.
   notice's sequence 0, and round-trips byte-for-byte
   (`a_payload_cannot_elect_its_own_event_kind`). A projection that read
   the tag out of the payload would let recorded text forge the repair
-  notice a workbench renders.
+  notice the outcome projection renders (the retired workbench
+  rendered it before; see `docs/design/web-retirement.md`).
 - `Session::catch_up(reducer)` (needs `History`) and
   `Session::join_live(reducer, batch)` (needs `LiveEvents`): the
   SAME `ResyncCursor`/`ResyncReducer` paths every consumer drives.

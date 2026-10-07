@@ -243,7 +243,9 @@ word wrap as the renderer draws it
 `tool_status_banner_and_approval_render_where_the_layout_put_them`).
 
 **Projection parity** is asserted, not folklore
-(`eve-web/tests/projection-parity.rs`): one journal on disk, reduced by
+(`eve-frontend/tests/projection_parity.rs`, formerly
+`eve-web/tests/projection-parity.rs` until the workbench retirement
+in `docs/design/web-retirement.md` step 3 moved it): one journal on disk, reduced by
 the headless `TranscriptReducer` and replayed into the shared view model,
 compared **after every event** so a divergence is named at the fact that
 caused it. The expected side is a model written in the test from each
@@ -658,9 +660,14 @@ promises to be — "frontends are readers" — so it now lives there.
 `cargo tree -p eve-tui` has no path to it at all.
 
 **Held by a gate, not a comment.**
-`crates/eve-web/tests/view_home.rs` walks the tree and fails on the first
-`eve_web::view` outside `eve-web`, and fails if a terminal crate declares
-an `eve-web` dependency at all. Re-pointing every import once does not
+`crates/eve-frontend/tests/view_ownership.rs` (formerly
+`crates/eve-web/tests/view_home.rs` until the workbench retirement
+in `docs/design/web-retirement.md` step 3 moved it) walks the tree
+and fails on the first `eve_web::view` outside `eve-web`, fails if a
+terminal crate declares an `eve-web` dependency, and — after the
+crate itself is gone in step 7 — fails if `eve-web/Cargo.toml` ships
+or the workspace `members = [ … ]` still lists `crates/eve-web`.
+Re-pointing every import once does not
 hold the move: the next crate to need a role tag reaches for the path it
 can see, and the dependency comes back without anyone deciding to add it.
 

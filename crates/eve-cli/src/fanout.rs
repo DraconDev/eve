@@ -143,8 +143,12 @@ pub fn report_lines(report: &FanoutReport) -> Vec<String> {
 }
 
 /// Projects the durable worker record of a session root for a reader (the
-/// workbench route). A root that never ran a fan-out reads as empty and
-/// creates nothing.
+/// CLI fan-out status path; the retired workbench route read it before —
+/// see `docs/design/web-retirement.md`). A root that never ran a fan-out
+/// reads as empty and creates nothing. Covered by the session fan-out
+/// tests; the `allow` is for non-test builds where no production caller
+/// names it yet.
+#[allow(dead_code)]
 pub fn worker_rows(root: &Path) -> Result<Vec<eve_fanout::WorkerStatus>, String> {
     let parent =
         eve_core::SessionId::new("chat").map_err(|error| format!("session identity: {error}"))?;

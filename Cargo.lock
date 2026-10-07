@@ -468,7 +468,6 @@ dependencies = [
  "eve-supervise",
  "eve-test-support",
  "eve-tui",
- "eve-web",
  "ratatui",
 ]
 
@@ -552,6 +551,7 @@ name = "eve-frontend"
 version = "0.1.0"
 dependencies = [
  "eve-core",
+ "eve-test-support",
 ]
 
 [[package]]
@@ -635,7 +635,6 @@ dependencies = [
  "eve-provider-host",
  "eve-supervise",
  "eve-test-support",
- "eve-web",
  "sha2",
 ]
 
@@ -775,15 +774,6 @@ dependencies = [
  "eve-frontend",
  "ratatui",
  "unicode-width 0.2.0",
-]
-
-[[package]]
-name = "eve-web"
-version = "0.1.0"
-dependencies = [
- "eve-core",
- "eve-frontend",
- "eve-test-support",
 ]
 
 [[package]]

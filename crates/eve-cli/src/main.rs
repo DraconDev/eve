@@ -1,4 +1,9 @@
-//! Eve CLI: binary wiring for the core, workbench transport, and headless hosts.
+//! Eve CLI: binary wiring for the core, terminal/driver, and headless hosts.
+//!
+//! The local web workbench was retired on 2026-Q? per
+//! `docs/design/web-retirement.md`: `mod web`, `parse_web_port`, the
+//! `CommandId::Web` arm, the `eve-web` dependency, and the workbench-only
+//! methods on `ChatSession` were all removed with the `eve-web` crate.
 
 mod fanout;
 mod goals;
@@ -8,14 +13,6 @@ mod plugin;
 mod queue;
 mod session;
 mod turn;
-// The workbench module, the `eve-web` dependency, and the workbench
-// methods on `ChatSession` (see `src/session.rs`) are kept compiled
-// until the next removal item (step 7 of `docs/design/web-retirement.md`)
-// deletes the crate. The `eve web` argv path no longer reaches any of
-// them; the `#[allow(dead_code)]` makes that reachable-but-unused
-// state survive a clippy `-D warnings` build.
-#[allow(dead_code)]
-mod web;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
 use std::path::Path;
@@ -87,13 +84,11 @@ fn main() {
         CommandId::Version => println!("eve {}", env!("CARGO_PKG_VERSION")),
         CommandId::Help => print!("{}", registry.help()),
         CommandId::Web => {
-            // `eve web` is retired. The argv path is removed from supported
-            // command discovery and help; this arm exists so the registry
-            // still resolves the name, prints a guidance message, and
-            // exits non-zero without ever starting a listener. The internal
-            // `web` module stays compiled (behind an internal-only feature
-            // flag) until the next removal item deletes it together with
-            // the `eve-web` crate.
+            // `eve web` is retired and the workbench crate is gone
+            // (`docs/design/web-retirement.md` step 7). The registry
+            // still resolves the name so the operator who types it
+            // gets guidance, not an "unknown command" wall — then
+            // exits non-zero without ever starting a listener.
             eprintln!(
                 "eve web is retired; the browser workbench is gone. \
                  Use `eve tui` for the terminal surface, or `eve exec` for \
@@ -535,30 +530,6 @@ fn run_worker(args: &[String]) {
     // Reaching here is stdin EOF or a cancel: exit cleanly so the parent's
     // shutdown is a graceful reap rather than a kill.
     std::process::exit(0);
-}
-
-#[allow(dead_code)]
-fn parse_web_port(args: &[String]) -> Result<u16, String> {
-    let mut port = 4317_u16;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--port" => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--port requires a value".to_string())?;
-                port = value
-                    .parse::<u16>()
-                    .map_err(|_| "--port must be a valid TCP port".to_string())?;
-                if port == 0 {
-                    return Err("--port must be between 1 and 65535".to_string());
-                }
-                index += 2;
-            }
-            other => return Err(format!("unknown web option {other:?}")),
-        }
-    }
-    Ok(port)
 }
 
 /// Local, offline skill management. Installation validates a skill, writes

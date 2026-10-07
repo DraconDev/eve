@@ -11,3 +11,7 @@ workspace = true
 
 [dependencies]
 eve-core = { path = "../eve-core" }
+
+[dev-dependencies]
+eve-test-support = { path = "../eve-test-support" }
+eve-core = { path = "../eve-core" }

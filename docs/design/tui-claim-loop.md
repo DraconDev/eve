@@ -167,19 +167,21 @@ fragment is no longer within a few lines of its anchor.
   overlay's rows from `HelpView` and compared them with
   `CommandRegistry::help()` for the same registry, closed by
   `the_help_overlay_draws_what_eve_help_prints`
-- [x] `docs/design/tui-read-v0.md:626` — "Checked on a real terminal as
+- [x] `docs/design/tui-read-v0.md:630` — "Checked on a real terminal as
   well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
   hand. Nothing in the tree ran it, so the claim was a memory. The check
   now runs in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
   tmux harness, closed by `the_surface_takes_and_releases_mouse_reporting`
-- [x] `docs/design/tui-chat-v0.md:275` — "Init/restore are the only
+- [x] `docs/design/tui-chat-v0.md:280` — "Init/restore are the only
   crossterm calls outside event polling" — true today (`eve-tui` reaches
   crossterm only through `term.rs`), and held by nothing: the next
   feature that wants a call adds one. A fixture that walks the sources
   and names the two modules is the same move as
-  `crates/eve-web/tests/view_home.rs`, closed by
+  `crates/eve-frontend/tests/view_ownership.rs` (formerly
+  `crates/eve-web/tests/view_home.rs` until the workbench retirement
+  in `docs/design/web-retirement.md` step 3 moved it), closed by
   `only_term_rs_and_event_polling_touch_crossterm`
-- [x] `docs/design/tui-chat-v0.md:185` — "exposes push-only mutation" —
+- [x] `docs/design/tui-chat-v0.md:190` — "exposes push-only mutation" —
   the state-transition section promises each mutator is O(chars) or
   O(1). The counters measured a *frame*, not a mutation, so nothing
   measured what the sentence promises. `append_chunk`'s re-count is now

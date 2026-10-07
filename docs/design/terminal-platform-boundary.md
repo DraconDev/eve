@@ -16,11 +16,12 @@ migration behavior; **future contract** means an interface/behavior still requir
 independent specification and conformance coverage. Table cells carry these labels
 so intended behavior cannot be mistaken for working support.
 
-**Target:** The user cut the browser workbench from the product direction.
-Retirement is separately authorized later work; this document does not remove it.
-Browser automation may be a plugin capability, independent of a browser-based Eve
-UI. No hosted registry, network distribution, in-process plugin loading,
-TypeScript compatibility layer, or automatic Pi-data conversion is proposed.
+**Target:** The user cut the browser workbench from the product direction
+and it has since been retired (`docs/design/web-retirement.md`).
+Browser automation may be a plugin capability, independent of the
+removed browser-based Eve UI. No hosted registry, network
+distribution, in-process plugin loading, TypeScript compatibility layer,
+or automatic Pi-data conversion is proposed.
 
 ## Ownership rules
 
@@ -143,7 +144,12 @@ scope to [roadmap](../roadmap.md), never `implementation-backlog.md` queue items
 | **Future contract:** Contribution design: command registry, install static ABI metadata, loadout and API registry. | **Target:** Design review specifies namespaces/collisions, surface restrictions, provenance/trust, enable/disable and lifecycle without unsupported wire behavior; inert discovery executes nothing. Conformance precedes implementation. |
 | **Future contract:** Host-tool capability migration proposal: session executor, `eve-fs`, `eve-bash`, loadout manifest. | **Target:** Schema/command compatibility fixtures plus approval, output/path limits, before/after diff/undo and interrupted-call recovery equivalence; refusal never executes. No manifest/tool rename before proof. |
 | **Future contract:** Startup diagnostics and queue/completion state: session/loadout projection and frontend view. | **Target:** Inert fixtures explain enabled/disabled/unavailable resources without secrets; bounded pure queue tests distinguish steering/follow-up and recover drafts; completion invokes no provider/tool. Input separation precedes queue wiring. |
-| **Future contract:** Web retirement inventory/removal: argv web entry and shared frontend/session dependencies. | **Target:** Independently approved retained/removed inventory, staged removal and green gates; retain durable runtime/safety mechanisms; browser automation remains a separate optional capability, not a reason to retain workbench UI. |
+| **Shipped (2026-Q?):** Web retirement inventory/removal: argv web entry
+and shared frontend/session dependencies. Retirement landed per
+`docs/design/web-retirement.md`; argv handler retired, crates and
+tests moved/removed in green-gated steps; durable runtime/safety
+mechanisms retained; browser automation remains a separate optional
+capability, not a reason to retain workbench UI. |
 | **Future contract:** Protocol-version documentation reconciliation only. | **Target:** Quote actual label acceptance and unchanged framing from production conformance tests; no ABI edits or new negotiation. |
 
 ## Verification and evidence limits

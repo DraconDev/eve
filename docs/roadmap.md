@@ -22,12 +22,13 @@ bundle; it is strictly preflighted and transactionally activated, then
 its active catalog feeds the provider schema adapter and the existing
 `AgentLoop` approval/executor/journal/replay/usage path. One typed command
 registry now serves both `eve` argv and interactive slash commands.
-The command palette, web workbench, deterministic projection states, and
-local-only plugin activation bridge are specified in
+The command palette, deterministic projection states, and local-only
+plugin activation bridge are specified in
 `docs/design/pi-command-platform-v0.md` and covered by the
-`eve-web`/`eve-cli` seams rather than a parallel runtime. The terminal
-surface is supported and is what a bare `eve` opens; `eve web` and
-`eve exec` remain reachable by name.
+`eve-cli` seams rather than a parallel runtime. The terminal surface
+is supported and is what a bare `eve` opens; `eve exec` remains
+reachable by name. The local web workbench's `eve web` surface was
+retired on 2026-Q? per `docs/design/web-retirement.md`.
 
 The current slice deliberately ends at a durable provider response plus
 complete, approved tool plans; provider follow-up turns, LSP/DAP, remote
@@ -44,8 +45,9 @@ sandboxed. The next phases are:
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
 4. **UX depth:** refine the shipped command palette, diff/checkpoint/
-   approval views, and sparse status over the same web-neutral model; keep
-   CLI, help, headless, and web contracts stable.
+   approval views, and sparse status over the same terminal-neutral
+   model; keep CLI, help, and headless contracts stable. The web contract
+   is retired with the workbench (`docs/design/web-retirement.md`).
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
@@ -53,11 +55,14 @@ sandboxed. The next phases are:
 
 - **Codex (Rust) — the pace car.** Ahead on everything a daily
 driver touches: multi-provider auth, model switching, streaming
-render, slash commands, approvals UX, `exec` mode for CI,
-project docs, and local web workbenches. Eve's answers: EVE-53–EVE-62
-close the chat gap one contract at a time; Eve's edge to build is
-the durable journal underneath (every turn replayable, every byte
-budgeted) — Codex can't reconstruct what it didn't record.
+render, slash commands, approvals UX, `exec` mode for CI, and
+project docs. Eve's answers: EVE-53–EVE-62 close the chat gap one
+contract at a time — EVE-53's streaming target is the
+headless/terminal projections (the "web" half of the original
+"web/headless" phrasing is retired with the workbench in
+`docs/design/web-retirement.md`); Eve's edge to build is the durable
+journal underneath (every turn replayable, every byte budgeted) —
+Codex can't reconstruct what it didn't record.
 - **Pi (this harness) — the orchestration bar.** Subagents,
 skills, hooks, checkpoints, long-run supervision. Eve's
 plugin protocol + conformance rig is arguably *stricter* than
@@ -82,9 +87,11 @@ closing the chat gap.
   with tight permissions, `eve login/logout/models`, per-provider
   model list on the OpenAI HTTP/SSE bones. Keys never in logs.
 - **EVE-53: real chat completions.** Streaming POST, SSE parsing
-  into the web/headless projections, retries with backoff, timeouts,
-  per-model context budgets. Manual-key first, catalog-driven right
-  after.
+  into the headless projections (the "web side" of the original
+  phrasing is retired with the workbench in
+  `docs/design/web-retirement.md`; headless stays), retries with
+  backoff, timeouts, per-model context budgets. Manual-key first,
+  catalog-driven right after.
 - **EVE-54: provider matrix.** OpenAI-compatible base + Anthropic,
   DeepSeek, xAI (Grok), Gemini mappings. Take: Codex's provider
   table approach — one auth shape, per-provider request shaping.
@@ -112,8 +119,10 @@ closing the chat gap.
   `docs/design/subagent-fanout-v0.md`): `eve-fanout` starts one
   supervised worker process per brief through the existing supervision
   layer, journals one spawn fact and exactly one terminal per worker in
-  the session's own handoff journal, and the workbench renders each
-  outcome over `GET /api/v1/workers`. A killed worker settles as
+  the session's own handoff journal, and the CLI/terminal surface
+  carries each outcome (the retired workbench's
+  `GET /api/v1/workers` route is documented in
+  `docs/design/web-retirement.md`). A killed worker settles as
   `failed`; it is never left open. Depth stamping, parent-ledger budget
   carving, and per-worker brief templating remain open.
 - Headless queue runs over ordered work (see

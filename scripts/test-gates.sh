@@ -95,25 +95,25 @@ ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit
 # both sides -- a bare word is refused, an annotation for a file the commit
 # did change is refused, and a per-file annotation is accepted.
 printf -- '- [x] FIX: MEDIUM: bare marker probe (%s,%s) — fixed in 7e4f67ae (the web side is unchanged context)\n' \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
     > "$work/bare-marker-ledger.md"
 ledger_expect_failure "$work/bare-marker-ledger.md" \
-    'not changed by any cited commit and not annotated per file: crates/eve-web/src/lib.rs'
+    'not changed by any cited commit and not annotated per file: crates/eve-cli/src/queue.rs'
 printf -- '- [x] FIX: MEDIUM: redundant annotation probe (%s,%s) — fixed in 7e4f67ae (unchanged: %s)\n' \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" "crates/eve-cli/src/main.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" "crates/eve-cli/src/main.rs" \
     > "$work/redundant-annotation-ledger.md"
 ledger_expect_failure "$work/redundant-annotation-ledger.md" \
     'annotates file(s) a cited commit changed: crates/eve-cli/src/main.rs'
 printf -- '- [x] FIX: MEDIUM: dangling annotation probe (%s) — fixed in 7e4f67ae (unchanged: %s)\n' \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
     > "$work/dangling-annotation-ledger.md"
 ledger_expect_failure "$work/dangling-annotation-ledger.md" \
-    'annotates file(s) the entry does not cite: crates/eve-web/src/lib.rs'
+    'annotates file(s) the entry does not cite: crates/eve-cli/src/queue.rs'
 printf -- '- [x] FIX: MEDIUM: unproven fix-site probe (%s,%s) — fixed in 7e4f67ae (fix site: %s)\n' \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" "crates/eve-web/src/lib.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" "crates/eve-cli/src/queue.rs" \
     > "$work/unproven-site-ledger.md"
 ledger_expect_failure "$work/unproven-site-ledger.md" \
-    'names a fix site no cited commit changed: crates/eve-web/src/lib.rs'
+    'names a fix site no cited commit changed: crates/eve-cli/src/queue.rs'
 ledger_expect_pass() {
     local fixture=$1 label=$2 status=0
     "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
@@ -126,8 +126,8 @@ ledger_expect_pass() {
     echo "PASS ledger gate: $label"
 }
 printf -- '- [x] FIX: MEDIUM: per-file annotation probe (%s,%s) — fixed in 7e4f67ae (fix site: %s; unchanged: %s)\n' \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
-    "crates/eve-cli/src/main.rs" "crates/eve-web/src/lib.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
     > "$work/annotated-ledger.md"
 ledger_expect_pass "$work/annotated-ledger.md" "a per-file annotation is accepted"
 # A CI job's `timeout-minutes` is a hard kill that applies whatever the

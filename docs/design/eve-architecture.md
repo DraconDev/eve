@@ -1,22 +1,25 @@
 # Eve architecture
 
 > **Current implementation note:** the supported frontend direction is
-> the terminal surface + CLI + localhost web, with a headless/event-log
-> seam. A bare `eve` opens the terminal surface; it renders through the
-> `eve-tui` crate (`crates/eve-tui`), which owns layout, rendering, and
-> the terminal handle and nothing else. Remaining TUI references in this
-> historical architecture document are superseded unless explicitly
-> labelled as future or research context.
+> the terminal surface + CLI, with a headless/event-log seam. The local
+> web workbench was retired on 2026-Q? per
+> `docs/design/web-retirement.md`. A bare `eve` opens the terminal
+> surface; it renders through the `eve-tui` crate (`crates/eve-tui`),
+> which owns layout, rendering, and the terminal handle and nothing else.
+> Remaining TUI and workbench references in this historical architecture
+> document are superseded unless explicitly labelled as future or
+> research context.
 
 Status: research and design complete; Designer checkpoint complete — verdict **proceed-with-changes, no P0 blockers** ([`designer-review.md`](designer-review.md)) — and its findings applied. Contract-rehearsal findings were addressed by the author (not a reviewer-issued passing verdict). Detached audit rounds 1–2 identified replay and storage-policy gaps; this revision adds lossless quota/admission semantics and the corresponding plan gates. The research/design package was approved on 2026-09-17 at 17:30:43 UTC in audit round 3 ([archived record](../../.pi-glla/archive/20260917163205-2fpzgf.md#audit-history)); this is not implementation verification. Execution ownership is mapped in [implementation-backlog.md](implementation-backlog.md).
 
 ## Goal shape
 
 Eve is a Rust coding-agent harness: a terminal surface (the default a
-bare `eve` opens), a local web workbench, and headless/automation modes
-that orchestrate LLM-driven agent sessions with tools. Current priority
-is the terminal/web/headless contract, a tiny trusted core, and bounded
-long-session resource behavior.
+bare `eve` opens) and headless/automation modes that orchestrate
+LLM-driven agent sessions with tools. The local web workbench was
+retired on 2026-Q? per `docs/design/web-retirement.md`. Current
+priority is the terminal/headless contract, a tiny trusted core, and
+bounded long-session resource behavior.
 
 ## Recommended architecture
 
@@ -32,7 +35,9 @@ Only the following, all versioned and auditable:
 4. **Agent loop + provider contract** — the turn engine as the default `AgentDriver` implementation, behind a versioned trait; loop-policy hooks follow DeepSeek's pattern where plugins interpose on turn boundaries without replacing the driver (`dsh-loop-continue` steering on `agent/turn-stopping`, pinned `a4c7a47`); full driver replacement stays possible through the same trait but is not promised at v1 compatibility level.
 5. **Tool registry + permission gate** — capability declarations, approval policy, deny/allow decisions recorded to the session log.
 6. **Plugin host(s)** — loader, manifest validation, lifecycle (install/enable/disable/remove), protocol negotiation, resource quotas.
-7. **Headless host + local web host** — both are consumers of the same public contracts; the browser projection is replaceable (see "Frontend" below).
+7. **Headless host** — a consumer of the same public contracts as the
+   terminal (the retired workbench's local web host was another such
+   consumer; see `docs/design/web-retirement.md`).
 
 Also core-owned: compaction (core-executed operation with policy hooks only), protocol codec and version negotiation. **Frontend-specific types and styling never enter core contracts** (Codex app-server lesson; zerostack's Engine↔frontend import cycle is the counterexample).
 Explicitly **not** in core: specific providers, bash/fs/git tools, MCP client, web search, memory, subagents, UI widgets, skills/prompts, packaging client logic beyond minimal manifest validation.

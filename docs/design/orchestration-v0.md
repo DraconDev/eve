@@ -71,7 +71,9 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
   then the parent. A child cannot outlive its parent: orphaning is a
   contract violation, and the parent's cancellation path must reap
   before it reports cancelled.
-  **Shipped:** one workbench Cancel raises the fan-out's stop signal
+  **Shipped, retired host:** one cancel raised the fan-out's stop
+  signal (the retired workbench's Cancel button did; a headless/CLI
+  cancel does now — see `docs/design/web-retirement.md`)
   (a fan-out owns its session lock, so the stop handle is raised before the
   route tries that lock), which drives `eve_supervise`'s own cancel ladder
   across every worker —

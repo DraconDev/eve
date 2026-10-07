@@ -1,0 +1,125 @@
+# Pi-to-Eve terminal migration essentials
+
+## Status, scope, and evidence baseline
+
+This is a **comparison and target blueprint, not an implementation claim**.
+It covers seven migration-essential workflows, not every Pi feature. Eve
+source baseline: `52172dac` (including the searchable in-session `/model`
+picker). Reference: installed `@earendil-works/pi-coding-agent` **1.0.4**,
+whose `package.json` and documentation were read locally. Pi behavior below
+is **documented behavior**, not a claim that live Pi interactions were tested.
+Eve observations are source-backed, not a new interactive acceptance test.
+
+Product decisions from the user:
+
+- Preserve **Pi habits**, not pixel-perfect appearance or TypeScript internals.
+- Eve is a Rust plugin platform. The host supplies mechanisms; the default
+  loadout supplies capabilities. Today's built-in handlers are not proof that
+  this architectural target has already been reached.
+- Cut `eve web` and the browser workbench. They **still existed at this
+  baseline** (removed later per `docs/design/web-retirement.md`). Browser
+  automation may remain a plugin capability; it does not require a
+  browser-based Eve UI.
+- Preserve the frozen subprocess ABI v0, durable journal, offline-first local
+  builds, explicit trust/allowlisting, and honest ambient-authority wording.
+  No in-process TypeScript compatibility layer, hosted distribution, network
+  plugin registry, or automatic import/rewrite of Pi user data is proposed.
+
+### Source key
+
+Pi references resolve under the installed package documentation root:
+`/home/dracon/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/docs`.
+Section names below make the references usable without that machine path.
+No upstream source or assets were copied.
+
+| Key | Pi documentation and relevant sections |
+|---|---|
+| P1 | `usage.md`: Enter a prompt; Change direction; Change the model or settings; Continue or start over |
+| P2 | `models.md`: Authenticate; Select a model; Troubleshooting |
+| P3 | `keybindings.md`: Input and selection; Application; Sessions; Models and Thinking; Display and Message Queue |
+| P4 | `slash-commands.md`: Models and settings; Sessions and context; Commands added by resources |
+| P5 | `sessions.md`: Continue or switch sessions; Choose how to branch; Control session storage |
+| P6 | `extensions.md`: Choose an integration point; Respect the runtime lifecycle; UI and modes; Errors and cleanup |
+| P7 | `packages.md`: Install and manage packages; Select package resources; Understand scope and identity |
+| P8 | `skills.md`: Understand how skills load; Add it to Pi |
+
+Eve path/line anchors below refer to the stated baseline; named functions and
+sections remain the lookup authority if later edits move line numbers.
+
+## Seven-workflow migration map
+
+Verdicts: **partial** means useful functionality exists but established Pi
+habits fail; **different** means a similarly named feature has materially
+different semantics. None of these verdicts means a proposed fix has shipped.
+
+| Workflow | Pi habit (evidence) | Eve shipped behavior (evidence) | Verdict / migration gap | Target interaction |
+|---|---|---|---|---|
+| Startup | Run `pi` in the project; project context and sessions are scoped by working directory. Provider login and model selection are available in-session (P1, P2, P5). | Bare `eve` enters `run_tui`; default session root is `.eve-chat`. `discover_live` selects exactly one configured provider and refuses ambiguity/partial failure. `apply_startup_model` recalls a project model and sometimes prompts before the TUI; first startup silently remembers the first cached model. See `crates/eve-cli/src/main.rs:1901` (`select_live_provider`), `:1940` (`apply_startup_model`), `:1990` (`discover_live`), `:2078` (`run_tui`). | **Partial.** Familiar terminal entry exists, but multiple configured providers can prevent entry; the pre-TUI typed-ID prompt is not a unified picker. Credential resolution can refresh expired OAuth, so startup as a whole must not be described as network-free. | Enter the terminal with explicit provider/loadout/session status. Reuse one model-selection interaction; do not require deleting another provider's configuration to enter. Keep cached selection usable without catalog refresh. Handle unavailable credentials visibly, never silently switch to an unrelated provider or echo. |
+| Provider/model picking | `/model` or Ctrl+L searches models with usable provider auth. Ctrl+P cycles; Ctrl+S explicitly saves a startup default. Session model changes do not rewrite new-session defaults (P2, P3). `/login` is in-session (P4). | `/model` now opens a searchable arrow/Enter/Esc picker for the **active provider only**. It marks the current model, preserves explicit `/model <id>`, and gives guidance with no cache. Switching also updates project startup memory. `tui_input_key` maps only Ctrl+C/D among control chords, so Ctrl+L/P/S are absent. `login`/`logout` are argv-only in `command_registry.rs`. See `session.rs:4673` (`cmd_model`), `eve-frontend/src/view.rs:105` (`open_models`), `main.rs` (`tui_input_key`). | **Partial.** A real picker shipped, but provider switching, familiar shortcuts, explicit save-versus-session semantics, and in-session auth remain gaps. | One auth-aware cached provider/model catalog; `/model` and Ctrl+L open the same picker. Cancel changes nothing. Distinguish current-session selection from explicit default saving. Provider contributions supply auth/catalog capabilities; the host owns focus, selection state, validation, and lifecycle. |
+| Composer/shortcuts | Enter submits; Shift+Enter adds a line; Ctrl+G external editor; Tab completes; Up/Down edit/history; Ctrl+C first clears and only then exits. Scoped selector keys take precedence (P1, P3). | Character insertion, UTF-8 caret movement, and backspace exist. `tui_input_key` maps Enter without a Shift-specific newline branch; Tab/Ctrl+G are unmapped. `SessionView::handle_key` sends Up/Down to transcript scrolling and Home/End to transcript boundaries. `ChatSession::handle_key` treats Ctrl+C/D as quit. See `main.rs` (`tui_input_key`, `tui_step`), `eve-frontend/src/view.rs:775` (`handle_key`), `session.rs` (`handle_key`). | **Partial.** Basic editing exists, but muscle-memory keys can submit, scroll, or exit instead of editing. Double-letter transcript navigation also shares the composer. | Named, configurable actions with context precedence: approval/modal > editor/application; Shift+Enter newline, history navigation, Tab completion, and external-editor support. Ctrl+C must not unexpectedly exit with a nonempty draft. Preserve drafts when overlays close. |
+| Command discovery | `/` searches built-ins plus extension, prompt-template, and skill commands; menu reflects loaded resources. `/reload` updates resource discovery (P1, P4, P6, P8). | An empty-composer `/` opens a command palette from `CommandRegistry`. Filtering/dispatch use typed built-in metadata. `ChatSession::open` projects the registry's session-visible surface into `PaletteCommand` records via `session_specs()` (`session.rs:2285`); the help overlay reads `help_entries()` separately. The standalone `eve-commands` asset parser has no dependent crate in workspace manifests; its existence does not make template commands reachable. See `command_registry.rs` (`resolve_session`, `session_specs`, `help_entries`), `eve-frontend/src/view.rs:125` (`filtered`). | **Partial.** Built-in discovery works; plugin/resource-contributed command discovery and reload parity are not established. | A single discoverable vocabulary for enabled loadout contributions and minimal host control commands; stable collision diagnostics, hints, and trust markers. Resource discovery is read-only; never execute project content just to list it. Any reload capability needs a lifecycle design, not an assumed ABI-v0 feature. |
+| Streaming/cancel | Streaming transcript remains interactive; Escape aborts. Enter steers after the current response/tool batch, Alt+Enter queues follow-up, and queued messages can return to the editor (P1, P3). | `submit` streams fragments and redraws via a callback (`session.rs:3325`, `stream_turn_with_tools`). The terminal calls it synchronously through `handle_key`; `run_tui` returns to `event::read` only after that call. Transport cancellation tokens exist, but that does not prove terminal Escape can reach them during a blocked submit. Idle Escape outside a modal exits (`main.rs:2211`, `tui_step`). | **Partial, high-impact.** Streaming output works; concurrent terminal input/abort and steering/follow-up habits do not follow from a transport cancel API. | Separate input/render processing from turn execution while keeping one durable runtime writer. Escape cancels active work, Esc in a modal closes it, and idle exit is explicit. Queue steering/follow-up with deterministic consumption and recoverable drafts. Settle cancellation once without replaying unknown side effects. |
+| Session resume | `/resume` searches and switches saved sessions; `pi --continue` resumes the latest for the directory; `/new`, `/name`, `/session` orient the user. Tree/fork are distinct from resume (P4, P5). | `cmd_resume` clears/rebuilds **the current root's** view from its journal, resets pending chain state, and reports recovered records (`session.rs:5159`). Dispatch does not open another-session picker. Reopen restores durable state, and argv `list`/`resume --headless` exist; these are not interactive session switching. | **Different.** `/resume` has a familiar name but different meaning. Durability is valuable, yet switching sessions is missing from that handler. | `/resume` opens a project-scoped searchable session picker; cancel preserves the active session. Switching replaces session-bound resources safely. Give journal reconciliation a distinct explicit operation. Add continuation/name/session-info habits in bounded follow-ups; branch navigation is a separate optional design. |
+| Plugin/loadout discovery | User/project extensions can register tools, commands, providers, shortcuts, and UI; skills advertise metadata lazily. Packages group resources; trust precedes project loading (P6–P8). | Default/coding activate the same six-member bundle; local plugins require installed + enabled + user-allowlisted static ABI-v0 descriptors, with preflight and rollback. See `crates/eve-cli/src/loadout.rs:335` (`preflight`), `:689` (`activate_with_local_plugins`), `session.rs:2239`, `dist/loadout/default.json`, and `docs/design/plugin-loadout-v0.md` (Key Decisions). Runtime capabilities compose, but many operator handlers still live in `ChatSession`. No hot reload is promised by v0. | **Partial, intentional execution difference.** Subprocess loadouts are not Pi's in-process extension API; tools alone do not supply command/shortcut/provider/UI contribution parity. | Show the active loadout, enabled/disabled resources, provenance and refusals at startup and discovery. Use host-owned rendering/input/lifecycle mechanisms for contributed features. Preserve subprocess ABI and ambient-authority honesty; plan any new contribution mechanism separately before migration. No npm/git fetching or TypeScript auto-loading for familiarity alone. |
+
+## Architectural interpretation (not the ownership design)
+
+[The loadout direction](plugin-loadout-v0.md) already supports the user's
+platform intent. This map does **not** conclude that Eve currently has no
+built-ins: registry entries, provider discovery, and feature handlers are
+compiled into `eve-cli`. The next ownership-blueprint item must classify them
+before deciding what moves to plugins. A shared renderer or cancel controller
+is a host mechanism; a shell/browser tool or provider adapter is a capability.
+Familiar command names do not authorize changing the ABI or bypassing policy.
+
+The [older command platform](pi-command-platform-v0.md) and [roadmap](../roadmap.md)
+contain web-support language and mixed historical TUI status. Current code,
+not those stale statements, determines the shipped column above. Reconciliation
+and removal belong to the confirmed web-retirement items, not this map.
+
+## Prioritized, bounded follow-ups
+
+These are proposals, **not automatically enqueued implementation work**. Each
+row is one seam-sized task with its own acceptance test. Large rows should be
+split further after the ownership design, not implemented as a wrapper goal.
+
+| Priority / ID | Focused task | Acceptance evidence / dependency |
+|---|---|---|
+| P0 / T01 | Classify host mechanisms versus loadout capabilities. | Ownership document maps all seven workflows and names compiled-in responsibilities; preserve ABI v0. Already a separate confirmed design item. |
+| P0 / T02 | Inventory and stage web-workbench retirement. | Source-backed retained/removed inventory, gate-green removal sequence, browser automation distinguished from UI. Already separate confirmed plan/removal items. |
+| P0 / T03 | Add terminal turn-execution/input separation. | Deterministic fake blocked-stream test proves input reaches cancellation while fragments render; one terminal settlement and no replay. Build on the existing cancel seam; do not create a second agent runtime. |
+| P0 / T04 | Route Escape by active-turn/modal/idle state. | Key-event fixtures prove active-turn cancel, modal close, and non-accidental idle exit; depends on T03 for live abort. |
+| P1 / T05 | Normalize composer newline/history key actions. | Shift+Enter never submits; Up/Down browse history without scrolling the transcript; draft survives overlay cancel. Introduce named actions without migrating every shortcut at once. |
+| P1 / T06 | Bind Ctrl+L to the existing model picker. | Keyboard-path test reaches the same picker as `/model` and cancellation leaves state unchanged. No provider-switching dependency. |
+| P1 / T07 | Expose an auth-aware multi-provider cached selection model. | Fake catalogs/credentials test provider+model identity, same ID on two providers, unavailable credentials, and missing cache; no discovery-time network fetch. Ownership design first. |
+| P1 / T08 | Apply provider/model switching through the durable session seam. | Switching changes the next request's provider and model; cancel/failure leaves the old pair intact; resume restores recorded choice. Depends on T07. |
+| P1 / T09 | Separate session choice from saved model default. | Session-only switching does not alter a new session's default; explicit save does; stale/missing defaults are visible. Follow Pi's explicit-save habit rather than automatic overwrite. |
+| P1 / T10 | Inventory saved project sessions for a picker. | Read-only scratch fixtures expose stable IDs, paths and names without opening writable journals. No picker UI yet. |
+| P1 / T11 | Implement interactive resume picking and safe replacement. | Search/select/cancel fixture; cancellation preserves active session; chosen session owns its resources; failures retain a usable old session. Depends on T10 and ownership lifecycle design. |
+| P2 / T12 | Define dynamic command-contribution discovery contract. | Design specifies namespace/collision/surface/trust/disable semantics and ABI compatibility; no hidden assumption that unused `eve-commands` is wired. Ownership design first. |
+| P2 / T13 | Add startup resource/loadout diagnostics. | Deterministic startup projection lists enabled resources and explains unavailable ones without executing inert discoveries or exposing secrets. |
+| P2 / T14 | Add steering/follow-up queue state. | Pure state tests distinguish steering from follow-up, restore cancelled drafts, and bound queued input; input/execution separation first, UI wiring later. |
+| P2 / T15 | Add Tab completion through a read-only resolver. | Fake paths/commands test completions and unchanged drafts on no-match; no provider/tool execution during completion. |
+| P2 / T16 | Add external-editor roundtrip. | Injected editor fixture proves changed text returns to draft, failure preserves draft, and terminal restoration; no editor launch in unit tests. |
+
+Priority rationale: eliminate accidental exit and inability to cancel before
+adding more pickers; then restore the model/editor/resume habits used every
+day; finally widen contributed discovery and queued-work ergonomics. The
+confirmed web-retirement sequence remains independent of these proposed UX
+changes except where shared non-UI mechanisms must be retained.
+
+## Verification and limitations
+
+- Seven rows above each carry Pi evidence, Eve evidence, a verdict, and target
+  interaction. Verify function references at the source baseline; no live
+  credentials or network calls are needed to audit this document.
+- The change for this item is this document only; it does not claim any new
+  shortcut, session picker, contribution ABI, or web removal is implemented.
+- Suggested behavioral fixtures are follow-up acceptance criteria, not tests
+  run for this documentation item. No performance or pixel-parity claim is made.
+- An installed Eve binary may lag repository source. This map deliberately
+  compares source behavior; it does not certify the user's installed executable.
+- Pi-specific tree sessions, remote package distribution, every extension API,
+  media workflows, and full command-for-command parity are outside this
+  migration-essentials map. Intentional constraints must be explained to a
+  migrating user rather than silently mimicked.

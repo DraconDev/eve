@@ -14,7 +14,7 @@
 | (a) loop + scripted fake provider | `eve-loop/tests/loop.rs`: multi-turn settle, tool error, deny/schema journal nothing, mid-call cancel → durable unknown |
 | (b) crash/resume, torn tail, version/branch | `eve-core/tests/recovery.rs` (5), `journal.rs` (version/order/refusal), `segments.rs` (gap refusal, lossless rollover) |
 | (c) handshake/invoke/cancel/crash + cancel-ignored escalation | `eve-supervise/tests/supervise.rs` (9), `cancel.rs::ignored_cancel_escalates_to_bounded_kill_and_durable_unknown` |
-| (d) web/RPC/headless projection parity | `eve-frontend/tests/host.rs` parity tests; `eve-web/tests/projection-parity.rs` (one journal, two consumers, compared after every event; `the_view_and_the_headless_reducer_carry_the_same_ordered_facts`) |
+| (d) web/RPC/headless projection parity | `eve-frontend/tests/host.rs` parity tests; `eve-frontend/tests/projection_parity.rs` (one journal, two consumers, compared after every event; `the_view_and_the_headless_reducer_carry_the_same_ordered_facts`). The workbench crate that once hosted the test was retired on 2026-Q? per `docs/design/web-retirement.md`; the property moved with it. |
 | (e) bounded queue/lag + byte/frame caps | `eve-core/tests/spine.rs` (2), `eve-plugin-api/tests/framing.rs` |
 | (h) transactional registration rollback | `eve-plugin-api/tests/registry.rs` (7) |
 | (i) lag→resync reconstruction | `eve-core/tests/resync.rs::lagging_reducer_matches_uninterrupted_consumer` + snapshot fallback variants |

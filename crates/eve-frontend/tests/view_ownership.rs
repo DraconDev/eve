@@ -15,15 +15,21 @@
 //! It also fails on a *terminal* crate depending on `eve-web` at all,
 //! which is the same mistake one layer out: a terminal surface has no
 //! business reaching a web workbench for anything.
+//!
+//! `eve-web` itself was retired on 2026-Q? per
+//! `docs/design/web-retirement.md`: the walker also fails if the crate
+//! still ships in the workspace, because "view moves to eve-frontend"
+//! and "the workbench stays around to host the check" are two contracts
+//! that no longer co-exist after step 7 of the retirement plan.
 
 use std::path::{Path, PathBuf};
 
-/// The workspace root, from this crate's manifest: `crates/eve-web`.
+/// The workspace root, from this crate's manifest: `crates/eve-frontend`.
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("crates/eve-web is two levels under the workspace root")
+        .expect("crates/eve-frontend is two levels under the workspace root")
         .to_path_buf()
 }
 
@@ -58,12 +64,20 @@ fn no_crate_outside_the_web_imports_eve_web_view() {
 
     let mut offenders = Vec::new();
     for path in &sources {
-        // `eve-web` is the one crate allowed to name `eve_web::view` — the
-        // contract says so, and this file is inside it. Skipping it here
-        // rather than special-casing the check is also what keeps the
-        // fixture from failing on its own source, which is the one thing
-        // that would make it useless on the second run.
-        if path.starts_with(root.join("crates").join("eve-web")) {
+        // The walker lives in eve-frontend and the contract says the view
+        // model lives here. Skipping this file's own source keeps the
+        // fixture from tripping over its own assertions and naming.
+        // `eve-web` was the one historical host of `eve_web::view`; after
+        // the workbench retirement (`docs/design/web-retirement.md` step
+        // 7) the crate no longer exists and the skip is a no-op.
+        if path.starts_with(root.join("crates").join("eve-web"))
+            || path
+                == &root
+                    .join("crates")
+                    .join("eve-frontend")
+                    .join("tests")
+                    .join("view_ownership.rs")
+        {
             continue;
         }
         let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -113,6 +127,26 @@ fn no_terminal_crate_depends_on_the_web_workbench() {
 }
 
 #[test]
+fn the_workbench_crate_no_longer_ships() {
+    // After step 7 of `docs/design/web-retirement.md` the `eve-web`
+    // workspace member is removed. The negative checks above pass on an
+    // empty tree; this one is the positive proof the workbench actually
+    // went away, not just stopped being depended on.
+    let root = workspace();
+    let manifest = root.join("crates").join("eve-web").join("Cargo.toml");
+    assert!(
+        !manifest.exists(),
+        "eve-web/Cargo.toml no longer ships: the workbench is retired"
+    );
+    let workspace_toml = root.join("Cargo.toml");
+    let text = std::fs::read_to_string(&workspace_toml).unwrap_or_default();
+    assert!(
+        !text.lines().any(|line| line.contains("\"crates/eve-web\"")),
+        "the workspace `members = [ … ]` no longer lists crates/eve-web"
+    );
+}
+
+#[test]
 fn the_view_model_is_reachable_where_it_should_be() {
     // The negative checks above would all pass if the move had simply
     // deleted the model, so this says where it went.
@@ -120,15 +154,6 @@ fn the_view_model_is_reachable_where_it_should_be() {
     assert!(
         view.is_file(),
         "eve-frontend/src/view.rs holds the shared view model"
-    );
-    assert!(
-        !root_of_frontend()
-            .parent()
-            .map(|crates| crates.join("eve-web").join("src").join("view.rs"))
-            .unwrap_or_default()
-            .exists(),
-        "and eve-web no longer carries a copy of it, which would be the same \
-         model in two places free to drift"
     );
 }
 

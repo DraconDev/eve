@@ -2,8 +2,9 @@
 
 > **Current implementation note:** the TUI milestones below are retained
 > as historical planning records. The supported product surfaces are the
-> terminal surface (what a bare `eve` opens), the local web workbench
-> (`eve web`), and headless/CLI consumers, with a headless/event-log
+> terminal surface (what a bare `eve` opens) and headless/CLI
+> consumers (the local web workbench `eve web` was retired on 2026-Q?
+> per `docs/design/web-retirement.md`), with a headless/event-log
 > seam; use
 > `docs/design/pi-command-platform-v0.md` for current gates.
 

@@ -8,7 +8,9 @@
 //! the sources and fails on the first `crossterm` outside the two modules
 //! the claim names — `term.rs` for init/restore, the driver's event loop
 //! for polling — the same move as
-//! `crates/eve-web/tests/view_home.rs`.
+//! `crates/eve-frontend/tests/view_ownership.rs` (formerly
+//! `crates/eve-web/tests/view_home.rs` until the workbench retirement
+//! in `docs/design/web-retirement.md` step 3 moved it).
 
 use std::path::{Path, PathBuf};
 

@@ -1,7 +1,10 @@
 # Subagent fan-out from a session (v0)
 
-Status: implemented. `eve-fanout` owns the orchestration; `eve-cli` owns
-the session and argv surfaces; `eve-web` renders the outcome. The
+Status: partially retired 2026-Q?. The workbench surface it described was
+removed per `docs/design/web-retirement.md`; the fan-out mechanism survives.
+`eve-fanout` owns the orchestration; `eve-cli` owns the session and argv
+surfaces; the outcome is carried by the CLI/terminal projection (the retired
+`eve-web` route rendered it before). The
 bounded request/result handoff it builds on is
 [`subagents-v0.md`](subagents-v0.md); the process boundary it starts
 workers under is [`subprocess-supervision-v0.md`](subprocess-supervision-v0.md).
@@ -21,9 +24,11 @@ same way in the ledger: a terminal.
   `<session-root>/handoffs` (parent facts) with one child journal per
   worker at `<session-root>/handoffs/children/<worker>`, in the
   `eve/subagent-handoff-v0` schema `eve-subagents` already owns. The
-  workbench reads it back over `GET /api/v1/workers`, through
+  outcome was read back over the retired workbench's `GET /api/v1/workers`
+  route (see `docs/design/web-retirement.md`), through
   `eve_subagents::read_records` -- a lock-free replay, so a reader never
-  waits on (or collides with) the writer's session lock.
+  waits on (or collides with) the writer's session lock. The CLI/terminal
+  projection carries it now.
 - Every worker runs as its own `eve` process in `eve worker` mode, in its
   own session root at `<session-root>/workers/<worker>`, with its own
   journal, its own kernel lock, and no handle on the parent or its
@@ -135,9 +140,10 @@ journal *refuses to write* is reported as `unsettled`, never as `failed`:
 the journal still shows it running, and the report must not claim a
 durable fact the disk refused.
 
-The workbench reports a worker with a spawn and no terminal as `running`,
-because that is exactly what it is; it never guesses that a dead fan-out's
-worker is still working.
+The outcome projection reports a worker with a spawn and no terminal as
+`running` (the retired workbench rendered it that way; the CLI/terminal
+projection carries it now), because that is exactly what it is; it never
+guesses that a dead fan-out's worker is still working.
 
 ## Bound and honest claims
 
@@ -155,7 +161,8 @@ worker is still working.
   is no per-worker templating, and no claim of one.
 - **Cancellation is bounded, not instant.** A worker mid-call is signalled,
   then killed after the grace, and its effects are journaled as unknown --
-  never a fabricated success. The workbench's Cancel button is the trigger:
+  never a fabricated success. Cancellation is the trigger (the retired
+  workbench's Cancel button raised it; a headless/CLI cancel does now):
   a fan-out owns its session for the whole run, so the route raises the
   run's stop handle before it tries the session lock. (Ctrl-C in an
   interactive session exits the session; it does not stop a fan-out.)
@@ -165,8 +172,10 @@ worker is still working.
   spend is not carved from a parent quota; and results arrive at
   termination only. These remain the follow-up extensions in
   [`orchestration-v0.md`](orchestration-v0.md).
-- **The workbench reads the journal, never the report.** The projection is
-  a lock-free replay of the session's handoff journal, so it is answered
+- **The projection reads the journal, never the report.** The projection
+  (formerly the workbench's worker view; see
+  `docs/design/web-retirement.md`) is a lock-free replay of the session's
+handoff journal, so it is answered
   while a fan-out is still writing terminals and it creates nothing to do
   it. What it shows is always what was journaled, which is why a worker
   with a spawn and no terminal reads as `running` rather than as work in
@@ -222,5 +231,7 @@ Every claim below names the fixture that carries it.
   (`a_session_fan_out_journals_a_terminal_for_every_worker`), and a
   refused request that starts nothing
   (`a_session_fan_out_refuses_a_bad_request_before_any_worker`).
-- `crates/eve-web/src/lib.rs` — the `workers` route contract and the page
-  renderer, executed against the served page.
+- The retired workbench's `workers` route contract and page renderer
+  (`crates/eve-web/src/lib.rs`, removed per
+  `docs/design/web-retirement.md`) — historical; the fan-out mechanism
+  proof lives in `crates/eve-cli/src/session.rs`.

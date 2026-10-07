@@ -16,9 +16,12 @@
 > Reached through `eve tui` — and through **bare `eve`**, which
 > resolves to this surface (`the_registry_resolves_a_bare_invocation_to_
 > the_terminal_surface`). It refuses a non-TTY stdout by name rather than
-> writing escape sequences into a pipe, and the refusal names `eve web`
-> so the surface that does work without a terminal is one word away
-> (`a_piped_bare_eve_refuses_and_names_the_web_workbench`,
+> writing escape sequences into a pipe, and the refusal names `eve exec`
+> (the headless surface that works without a terminal; the retired
+> `eve web` workbench was named there before
+> `docs/design/web-retirement.md` re-pointed the guidance) so the surface
+> that does work without a terminal is one word away
+> (`a_piped_bare_eve_refuses_and_points_at_eve_exec`,
 > `tui_without_a_tty_refuses_and_writes_no_escape_sequences`). With a
 > terminal, bare `eve` opens this surface and Ctrl-D leaves it
 > (`bare_eve_with_a_terminal_opens_the_terminal_surface`).
@@ -89,8 +92,9 @@ routes every keystroke through one
 > (`the_tui_key_path_maps_the_exit_chords_and_drops_the_rest`).
 > Every claim below that is not named above is a target for
 > test-assertion as it lands, not a description of behaviour. The
-> CLI/web projection tests in `crates/eve-web` and `crates/eve-frontend`
-> remain shipped coverage.
+> CLI projection tests in `crates/eve-frontend`
+> remain shipped coverage (the `crates/eve-web` half was retired per
+> `docs/design/web-retirement.md`).
 
 ## How these claims get asserted
 
@@ -112,14 +116,15 @@ business logic may bypass core contracts to reach the screen faster.
 
 ## How the surface is reached
 
-`eve` with no subcommand opens this surface. It used to open the web
-workbench, on the reasoning that a browser surface is the one that works
-everywhere — and it is the one that does *not*: it needs a port and a
-browser, and on a machine with neither it fails like a broken install
-rather than a missing browser. A terminal surface needs a terminal and
-says so when there is not one, naming the two surfaces that do not need
-one. `eve web`, `eve exec` and `eve tui` all still work by name; the
-default moved, the commands did not.
+`eve` with no subcommand opens this surface. The workbench that used to
+open there (retired per `docs/design/web-retirement.md`) ran on the
+reasoning that a browser surface is the one that works everywhere — and
+it was the one that did *not*: it needed a port and a browser, and on a
+machine with neither it failed like a broken install rather than a missing
+browser. A terminal surface needs a terminal and says so when there is
+not one, naming the surfaces that do not need one. `eve exec` and
+`eve tui` work by name (the retired `eve web` no longer does); the
+default moved, the surviving commands did not.
 
 The fixture for this is at the process boundary, not in the registry: a
 pty for the success path (a piped fixture would exercise the refusal for

@@ -79,8 +79,10 @@ def is_cited_path(part: str) -> bool:
 
 # The cited-path form of one token, dropping a `:line` or `:first-last`
 # suffix exactly the way the citation list does, so
-# `crates/eve-web/src/lib.rs:291` and `crates/eve-web/src/lib.rs` are the
-# same file.
+# `crates/eve-cli/src/queue.rs:291` and `crates/eve-cli/src/queue.rs`
+# are the same file. (The path was `crates/eve-web/src/lib.rs` until
+# the workbench retirement in `docs/design/web-retirement.md` step 5
+# re-authored the fixture sites.)
 def token_path(token: str) -> str:
     head = token.rsplit(":", 1)[0]
     return head if is_cited_path(head) else token

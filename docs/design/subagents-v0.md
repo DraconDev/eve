@@ -111,7 +111,9 @@ records from this plugin fail review rather than being silently skipped
 another plugin's facts in the same journal are still ignored, because only
 ours are ours to read. `read_records(dir, session)` is the same decode over
 `eve_core::segments::replay_session_dir`: it is the lock-free read a host
-uses to project a journal (the workbench's worker view) without taking the
+uses to project a journal (the outcome projection; the retired
+workbench's worker view did before — see
+`docs/design/web-retirement.md`) without taking the
 writer's session lock, so a reader is never told "busy" by the one journal
 it exists to report on.
 
