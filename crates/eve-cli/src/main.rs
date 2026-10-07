@@ -305,7 +305,8 @@ fn encodable(message: &str) -> String {
 /// fan-out of supervised worker agents and prints one line per worker.
 ///
 /// The fan-out writes the session's own handoff journal
-/// (`<root>/handoffs`), the same record `/fanout` and the workbench read.
+/// (`<root>/handoffs`), the same record `/fanout` reads (the retired
+/// workbench read it too before `docs/design/web-retirement.md`).
 /// It deliberately does *not* open the session's turn loop: a fan-out is
 /// not a turn, and taking the session's kernel lock would make it refuse to
 /// run against a session an operator is already using.
@@ -1961,9 +1962,9 @@ fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
     session::remember_model(root, &live.name, &live.model);
 }
 
-/// Discover the single configured live provider for either the web
-/// workbench or one-shot CLI execution. The session runtime remains
-/// owned by `ChatSession`; the web transport is only a projection.
+/// Discover the single configured live provider for one-shot CLI execution
+/// (and, before `docs/design/web-retirement.md`, the web workbench).
+/// The session runtime remains owned by `ChatSession`.
 /// `remember_root` (the interactive session root, if any) lets a
 /// remembered project model rescue a provider whose catalog cache is
 /// missing — applied unverified, like `/model` without a cache.

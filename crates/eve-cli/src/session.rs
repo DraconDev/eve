@@ -1719,9 +1719,9 @@ impl ChatSession {
     }
 
     /// Replaces the fan-out stop signal with a fresh one and hands back a
-    /// handle to it. A host that cannot borrow the session for the length
-    /// of a fan-out -- the workbench, whose transport answers one request
-    /// at a time -- keeps the handle and raises it from its cancel route.
+    /// handle to it. The CLI `/fanout` path holds the handle for the run
+    /// and raises it from its cancel path (the retired workbench's cancel
+    /// route did the same before `docs/design/web-retirement.md`).
     #[allow(dead_code)]
     pub(crate) fn set_fanout_stop(&mut self, stop: eve_fanout::StopFlag) -> eve_fanout::StopFlag {
         self.fanout_stop = stop.clone();
@@ -1850,23 +1850,21 @@ pub(crate) struct ChatSession {
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
     followup: Option<FollowupChain>,
-    /// Provider cancel for the turn in flight, set by a cancel (the web
-    /// route and Ctrl-C both land there). A turn used to build its own flag,
-    /// so a cancel could not reach an in-flight stream: one submitted line
-    /// could hold the single-threaded workbench for the whole chain.
+    /// Provider cancel for the turn in flight, set by a cancel (the CLI
+    /// cancel path and Ctrl-C both land there). A turn used to build its
+    /// own flag, so a cancel could not reach an in-flight stream: one
+    /// submitted line could hold the session for the whole chain.
     ///
-    /// A handle rather than a value, because the web transport has to be
-    /// able to set it from inside the turn's own emit callback without
-    /// borrowing the session it is already mutably borrowed by. It is
-    /// replaced at the start of every turn: a flag that outlived its turn
-    /// made the *next* turn start cancelled, which is why cancelling from
-    /// the browser used to be unusable.
+    /// A handle rather than a value, because a cancel has to be able to
+    /// set it without borrowing the session it is already mutably
+    /// borrowed by. It is replaced at the start of every turn: a flag
+    /// that outlived its turn made the *next* turn start cancelled.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
     /// Stop signal for a fan-out in flight. A cancel reaches a supervised
     /// worker through the supervision layer's own ladder, so it has to be
-    /// raisable from outside this session: the web route and Ctrl-C both
-    /// land in [`Self::agent_loop_cancel`], which raises it here. A fresh
-    /// flag per turn keeps the latch from cancelling the next fan-out.
+    /// raisable from outside this session: the CLI cancel path and Ctrl-C
+    /// both land in [`Self::agent_loop_cancel`], which raises it here. A
+    /// fresh flag per turn keeps the latch from cancelling the next fan-out.
     fanout_stop: eve_fanout::StopFlag,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
@@ -4177,7 +4175,7 @@ impl ChatSession {
     /// supervised worker agents from this session.
     ///
     /// The session owns the run: it holds the fan-out's stop signal, so a
-    /// cancel from the browser or the keyboard reaches the workers through
+    /// cancel from the keyboard (Ctrl-C) reaches the workers through
     /// the supervision layer's cancel ladder, and the per-worker terminal
     /// records land in the session's own handoff journal. Every worker runs
     /// the same brief in v0 -- what each one gets is its own durable
@@ -12386,8 +12384,9 @@ mod tests {
     /// This used to die with `turn failed: writer: non-dense journal
     /// sequence`: the segment set kept its own copy of the written high
     /// water, the owner's frames advanced only the journal's, and the call's
-    /// first frame was refused as non-dense. So the browser could show an
-    /// Ask, take the answer, and the approved call never happened.
+    /// first frame was refused as non-dense. Before the workbench
+    /// retirement (`docs/design/web-retirement.md`) the browser could
+    /// show an Ask, take the answer, and the approved call never happened.
     #[test]
     fn an_approved_call_runs_after_the_ask_is_answered() {
         let dir = scratch();
@@ -12783,7 +12782,8 @@ mod tests {
         );
 
         // Two spawns, two terminals: the promise is closed on both sides,
-        // read back through the same projection the workbench route uses.
+        // read back through the worker-rows projection (the retired
+        // workbench route read it the same way).
         let rows = crate::fanout::worker_rows(&dir).expect("the handoff journal projects");
         assert_eq!(rows.len(), 2, "{rows:?}");
         for row in &rows {

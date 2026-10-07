@@ -2,21 +2,35 @@
 
 ## Status and scope
 
-**Target.** This document authorizes the staged removal of the local
-web workbench from the product direction. Source baseline is the
-current `main` at `c142fee3`. Observations are source review, not
-live terminal/auth acceptance. Paths are repository-relative; named
-symbols are the lookup authority. **Shipped** means present
-implementation (including explicitly named limitations);
-**target** means ownership or intended removal behavior. Browser
-**automation** remains a separate, optional **plugin capability**
-and is not removed by this document.
+**Status: shipped.** The staged removal this document authorized has
+landed: steps 1–2 in `c47375e2` (argv path retired behind a notice),
+steps 3–7 in `ecdff597` (crate, adapter, session methods, deps, tests
+and docs). Source baseline for the plan was `main` at `c142fee3`.
+Observations are source review, not live terminal/auth acceptance.
+Paths are repository-relative; named symbols are the lookup authority.
+**Shipped** means present implementation (including explicitly named
+limitations); **target** below is the plan's original wording, kept as
+the record of what was authorized. Browser **automation** remains a
+separate, optional **plugin capability** and was not removed by this
+document.
+
+Recorded deviations from the plan, both auditor-approved: the
+`CommandId::Web` argv variant was retained as a retired stub (the
+registry still resolves the name so the operator gets guidance, then
+the binary exits 2 without starting a listener) instead of being
+deleted; `ChatSession::agent_loop_cancel` and
+`ChatSession::set_fanout_stop` were retained because live callers
+exist (the usage-billing cancel test and the CLI `/fanout` path).
+The pending-approval refusal the deleted `submit_web` carried moved
+into `submit`/`run_slash`, so the session itself refuses second lines
+while the modal owns the input.
 
 **Out of scope here:**
 
-- Browser automation as a plugin capability (see the
-  [plugin/loadout discovery workflow](terminal-platform-boundary.md)
-  future-contract row). Only the workbench UI goes.
+- Browser automation as a plugin capability (see the shipped
+  web-retirement row in
+  [terminal-platform-boundary.md](terminal-platform-boundary.md)).
+  Only the workbench UI went.
 - Plugin protocol v0 ABI. Frozen; no change.
 - Loadout manifest (`dist/loadout/default.json`). Tracked build
   input; no change.

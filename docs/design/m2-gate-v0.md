@@ -5,7 +5,7 @@
 | M2 acceptance | Coverage |
 | --- | --- |
 | Local install lifecycle | `eve-install/tests/install.rs`: interruption, conflicts, checksums, idempotent removal, build approval, no ambient scripts, local-path operation, lock contention, recovery sweep |
-| Markdown/viewport/input + headless/web parity | `eve-frontend`/`eve-web` projection legs in M1-D |
+| Markdown/viewport/input + headless parity (the `eve-web` projection leg retired) | `eve-frontend` projection leg in M1-D; the `eve-web` leg was removed per `docs/design/web-retirement.md` |
 | Commands/prompts + resume/list + branches | `eve-commands/tests/discover.rs` (8+2), `eve-core/tests/segments.rs` listing (3), `eve-loop/tests/nav.rs` (2), `eve-cli/tests/nav.rs` (3) |
 | Bounded context + compaction | `eve-core` context units (3), `eve-loop/tests/compact.rs` (6) |
 | Config precedence/secrets/redaction | `eve-config/tests/config.rs` |

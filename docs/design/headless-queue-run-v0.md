@@ -153,9 +153,9 @@ run journals no start for an item that already has a terminal".
   has journaled the interrupted attempt as `unknown`. Re-running is the
   useful default for a queue of *work items*; the journal never claims
   the interrupted attempt succeeded, it claims exactly what it knows.
-- The session is reopened through the same `ChatSession::open` a workbench
-  uses, so a resumed run continues the same durable transcript rather
-  than starting a fresh one.
+- The session is reopened through the same `ChatSession::open` the retired
+  workbench used (see `docs/design/web-retirement.md`), so a resumed run
+  continues the same durable transcript rather than starting a fresh one.
 - The run identity is per run, not per queue, so a resumed run's records
   never overwrite the run that was killed.
 

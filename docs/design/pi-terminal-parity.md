@@ -16,10 +16,13 @@ Product decisions from the user:
 - Eve is a Rust plugin platform. The host supplies mechanisms; the default
   loadout supplies capabilities. Today's built-in handlers are not proof that
   this architectural target has already been reached.
-- Cut `eve web` and the browser workbench. They **still existed at this
-  baseline** (removed later per `docs/design/web-retirement.md`). Browser
-  automation may remain a plugin capability; it does not require a
-  browser-based Eve UI.
+- Cut `eve web` and the browser workbench. They **still existed at the
+  source baseline above**; removal has since **shipped** per
+  `docs/design/web-retirement.md` (argv notice in `c47375e2`, crate and
+  adapter removal in `ecdff597`). Browser automation may remain a plugin
+  capability; it does not require a browser-based Eve UI. Nothing else
+  in this map changed: the seven verdicts below are parity work that
+  remains, independent of the shipped retirement.
 - Preserve the frozen subprocess ABI v0, durable journal, offline-first local
   builds, explicit trust/allowlisting, and honest ambient-authority wording.
   No in-process TypeScript compatibility layer, hosted distribution, network
@@ -73,9 +76,10 @@ is a host mechanism; a shell/browser tool or provider adapter is a capability.
 Familiar command names do not authorize changing the ABI or bypassing policy.
 
 The [older command platform](pi-command-platform-v0.md) and [roadmap](../roadmap.md)
-contain web-support language and mixed historical TUI status. Current code,
-not those stale statements, determines the shipped column above. Reconciliation
-and removal belong to the confirmed web-retirement items, not this map.
+used to contain web-support language; both were reconciled as historical
+in the shipped web-retirement pass. Current code determines the shipped
+column above. The retirement itself is done (`docs/design/web-retirement.md`);
+this map tracks only the remaining parity work.
 
 ## Prioritized, bounded follow-ups
 
@@ -86,7 +90,7 @@ split further after the ownership design, not implemented as a wrapper goal.
 | Priority / ID | Focused task | Acceptance evidence / dependency |
 |---|---|---|
 | P0 / T01 | Classify host mechanisms versus loadout capabilities. | Ownership document maps all seven workflows and names compiled-in responsibilities; preserve ABI v0. Already a separate confirmed design item. |
-| P0 / T02 | Inventory and stage web-workbench retirement. | Source-backed retained/removed inventory, gate-green removal sequence, browser automation distinguished from UI. Already separate confirmed plan/removal items. |
+| P0 / T02 | ~~Inventory and stage web-workbench retirement.~~ **Shipped.** | Source-backed retained/removed inventory, gate-green removal sequence, browser automation distinguished from UI. Landed as `c47375e2` (steps 1–2) and `ecdff597` (steps 3–7) per `docs/design/web-retirement.md`. |
 | P0 / T03 | Add terminal turn-execution/input separation. | Deterministic fake blocked-stream test proves input reaches cancellation while fragments render; one terminal settlement and no replay. Build on the existing cancel seam; do not create a second agent runtime. |
 | P0 / T04 | Route Escape by active-turn/modal/idle state. | Key-event fixtures prove active-turn cancel, modal close, and non-accidental idle exit; depends on T03 for live abort. |
 | P1 / T05 | Normalize composer newline/history key actions. | Shift+Enter never submits; Up/Down browse history without scrolling the transcript; draft survives overlay cancel. Introduce named actions without migrating every shortcut at once. |
@@ -105,8 +109,10 @@ split further after the ownership design, not implemented as a wrapper goal.
 Priority rationale: eliminate accidental exit and inability to cancel before
 adding more pickers; then restore the model/editor/resume habits used every
 day; finally widen contributed discovery and queued-work ergonomics. The
-confirmed web-retirement sequence remains independent of these proposed UX
-changes except where shared non-UI mechanisms must be retained.
+web-retirement sequence shipped independently of these proposed UX
+changes; the shared non-UI mechanisms it had to retain (pending-approval
+refusal in `submit`/`run_slash`, fan-out stop/projection, projection-parity
+tests in `eve-frontend`) are in place.
 
 ## Verification and limitations
 
@@ -114,7 +120,9 @@ changes except where shared non-UI mechanisms must be retained.
   interaction. Verify function references at the source baseline; no live
   credentials or network calls are needed to audit this document.
 - The change for this item is this document only; it does not claim any new
-  shortcut, session picker, contribution ABI, or web removal is implemented.
+  shortcut, session picker, or contribution ABI is implemented. Web removal,
+  by contrast, has shipped since (see T02 above) and is no longer claimed
+  here as future work.
 - Suggested behavioral fixtures are follow-up acceptance criteria, not tests
   run for this documentation item. No performance or pixel-parity claim is made.
 - An installed Eve binary may lag repository source. This map deliberately

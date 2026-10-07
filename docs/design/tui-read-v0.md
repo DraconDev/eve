@@ -115,8 +115,9 @@ and an open command palette swallows them as palette input, `PageUp`
 and `PageDown` among them
 (`an_unmapped_key_changes_nothing_and_says_so`). The palette is drawn
 here: `/` opens it as a modal overlay centred on the transcript, filters
-and selects like the browser's
-(`the_palette_opens_filters_selects_and_closes_like_the_web_one`). What
+and selects like the shared palette's (the retired browser surface drove
+it before `docs/design/web-retirement.md`)
+(`the_palette_opens_filters_selects_and_closes_like_the_shared_one`). What
 `tui-chat-v0.md` lists as not claimed is clicking a palette row, not it.
 
 An offset past the top is the top, because the view clamps to the rows

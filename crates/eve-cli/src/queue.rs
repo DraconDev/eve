@@ -29,7 +29,7 @@ use eve_queue::{ItemDone, ItemRunner, Queue, QueueRun, RunId, RunReport, WorkIte
 use std::path::{Path, PathBuf};
 
 /// Session root every queue verb falls back to when none is named: the
-/// same default `eve web` and `eve exec` use.
+/// same default `eve tui` and `eve exec` use.
 const DEFAULT_ROOT: &str = ".eve-chat";
 
 /// What one invocation of `eve queue` is asked for.

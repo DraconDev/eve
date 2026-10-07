@@ -154,7 +154,7 @@ fragment is no longer within a few lines of its anchor.
   what the walk proves — that the process is alive at the degenerate sizes,
   not that a pane reached zero columns, which is tmux's clamp, closed by
   `the_live_resize_matrix_walks_every_named_size`
-- [x] `docs/design/tui-read-v0.md:381` — "cost 449 µs in total" — a
+- [x] `docs/design/tui-read-v0.md:385` — "cost 449 µs in total" — a
   wall-clock measurement with no gate behind it. The crate counts styled
   rows and lines counted (`test_counting`) but not rework, so nothing
   held the number that matters: that a streamed chunk re-counts one

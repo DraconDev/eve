@@ -29,11 +29,12 @@
 > **Shipped:** the command palette, as a modal overlay centred on the
 > transcript. It is keys and rendering only — every behavioural decision
 > (what matches, what is selected, what a key does) belongs to the shared
-> `CommandPalette` the browser surface drives through the same
-> `SessionView`, so there is no second implementation free to drift. The
+> `CommandPalette` driven through the same `SessionView` (the retired
+> browser surface drove it before `docs/design/web-retirement.md`), so
+> there is no second implementation free to drift. The
 > terminal palette's drawn rows and selection are compared against a bare
 > palette given the same keystrokes
-> (`the_palette_opens_filters_selects_and_closes_like_the_web_one`,
+> (`the_palette_opens_filters_selects_and_closes_like_the_shared_one`,
 > `the_filtered_rows_and_the_selection_are_the_ones_on_screen`), and the
 > whole surface is driven through real crossterm key events and checked in
 > the pixels `draw_in` produces

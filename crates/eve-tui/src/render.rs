@@ -313,8 +313,9 @@ const MIN_HELP_WIDTH: u16 = 40;
 ///
 /// Rendering only, and that is the whole point of the shape. Which
 /// commands match, which one is selected, what a key does — each of
-/// those belongs to `CommandPalette`, the state machine the browser
-/// surface drives through this same `SessionView`. This function reads
+/// those belongs to `CommandPalette`, the shared state machine this
+/// same `SessionView` drives (the retired browser surface drove it
+/// before `docs/design/web-retirement.md`). This function reads
 /// `filtered()` and `selected_index()` and writes cells. A terminal copy
 /// of the matching rules would be a second implementation free to drift,
 /// which is the one thing the shared view model exists to prevent — so
@@ -400,7 +401,7 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
             text.push(' ');
             text.push_str(&command.argument_hint);
         }
-        // The same marks the browser's command list shows, so the two
+        // The same marks the shared command list shows, so the two
         // surfaces describe one command the same way.
         let mut marks = vec![
             command.category.clone(),
@@ -2461,10 +2462,11 @@ mod tests {
     }
 
     /// A terminal palette that opens, filters, selects and closes — and
-    /// matches the browser palette at every step.
+    /// matches the shared palette at every step.
     ///
     /// The parity half is the point. The same key sequence runs through a
-    /// bare `CommandPalette`, the state machine the web surface drives,
+    /// bare `CommandPalette`, the shared state machine (the retired web
+    /// surface drove it before `docs/design/web-retirement.md`),
     /// and the names it filters to and the index it selects are compared
     /// against what this surface actually drew. That makes the fixture a
     /// statement about *delegation*: if `draw_palette` ever grew its own
@@ -2510,10 +2512,12 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_opens_filters_selects_and_closes_like_the_web_one() {
+    fn the_palette_opens_filters_selects_and_closes_like_the_shared_one() {
         let mut view = SessionView::new();
         view.set_palette_commands(palette_commands());
-        // The reference: the browser surface's own state machine.
+        // The reference: the shared palette state machine itself (no
+        // second implementation; the retired browser surface drove this
+        // same machine before `docs/design/web-retirement.md`).
         let mut reference = CommandPalette::new(palette_commands());
 
         // Closed is closed: nothing on screen, and no query row.
@@ -2551,7 +2555,7 @@ mod tests {
             let expected = reference.handle_key(key);
             assert_eq!(
                 drawn, expected,
-                "the terminal and browser palettes disagree on {key:?}"
+                "the terminal palette and the shared palette disagree on {key:?}"
             );
 
             // Parity on the facts the drawing is made of.
