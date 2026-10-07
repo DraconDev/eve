@@ -335,9 +335,10 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
     let palette = view.palette();
     let filtered = palette.filtered();
     let selected = palette.selected_index();
+    let models = palette.is_model_picker();
 
     // Query row + one row per match + the two border rows.
-    let wanted = 3 + u16::try_from(filtered.len()).unwrap_or(u16::MAX);
+    let wanted = 3 + u16::try_from(filtered.len().max(1)).unwrap_or(u16::MAX);
     let height = wanted.min(area.height);
     // Two thirds, with a floor for the marks column and a ceiling at the
     // region's own width. `saturating_mul` because a pathological
@@ -365,21 +366,36 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
     let query = palette.query();
     rows.push(if query.is_empty() {
         Line::from(Span::styled(
-            "› filter commands",
+            if models {
+                "› search models"
+            } else {
+                "› filter commands"
+            },
             Style::default().add_modifier(Modifier::DIM),
         ))
     } else {
         Line::from(Span::styled(
-            format!("/{query}"),
+            if models {
+                format!("› {query}")
+            } else {
+                format!("/{query}")
+            },
             Style::default().add_modifier(Modifier::BOLD),
         ))
     });
 
-    for (index, command) in filtered.iter().enumerate() {
+    // Keep the selected row visible even in a small terminal.
+    let capacity = inner_rows.saturating_sub(1);
+    let offset = selected.saturating_sub(capacity.saturating_sub(1));
+    for (index, command) in filtered.iter().enumerate().skip(offset) {
         if rows.len() >= inner_rows {
             break;
         }
-        let mut text = format!("/{}", command.name);
+        let mut text = if models {
+            command.name.clone()
+        } else {
+            format!("/{}", command.name)
+        };
         if !command.argument_hint.is_empty() {
             text.push(' ');
             text.push_str(&command.argument_hint);
@@ -394,7 +410,11 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
         if command.destructive {
             marks.push("destructive".to_string());
         }
-        text.push_str(&format!("  [{}]", marks.join(" ")));
+        if models {
+            text.push_str(&format!("  [{}]", command.category));
+        } else {
+            text.push_str(&format!("  [{}]", marks.join(" ")));
+        }
         let style = if index == selected {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -405,13 +425,21 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
 
     if filtered.is_empty() && rows.len() < inner_rows {
         rows.push(Line::from(Span::styled(
-            "no matching command",
+            if models {
+                "no matching model"
+            } else {
+                "no matching command"
+            },
             Style::default().add_modifier(Modifier::DIM),
         )));
     }
 
     frame.render_widget(
-        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(" commands ")),
+        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(if models {
+            " models — ↑/↓ select · Enter apply · Esc cancel "
+        } else {
+            " commands "
+        })),
         box_area,
     );
 }
@@ -2447,6 +2475,40 @@ mod tests {
     /// Nothing here re-implements a rule either — every keystroke goes
     /// through `handle_key`, which is why the fixture can claim
     /// behaviour it did not write.
+    #[test]
+    fn model_picker_draws_models_provider_current_and_scrolls_selection() {
+        let mut view = SessionView::new();
+        let models = (0..40)
+            .map(|i| {
+                PaletteCommand::new(
+                    format!("model-{i:02}"),
+                    if i == 0 { "current" } else { "" },
+                    "mock",
+                    "mock",
+                    "model",
+                    "cached",
+                    false,
+                )
+            })
+            .collect();
+        view.palette_mut().open_models(models);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(text.contains("search models"), "{text}");
+        assert!(text.contains("model-00 current  [mock]"), "{text}");
+        assert!(!text.contains("/model-00"), "not a command list");
+        for _ in 0..30 {
+            view.palette_mut().handle_key(InputKey::Down);
+        }
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("model-30"),
+            "selected row stays visible: {text}"
+        );
+        view.palette_mut().handle_key(InputKey::Char('z'));
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(text.contains("no matching model"), "{text}");
+    }
+
     #[test]
     fn the_palette_opens_filters_selects_and_closes_like_the_web_one() {
         let mut view = SessionView::new();

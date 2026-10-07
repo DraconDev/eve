@@ -4678,15 +4678,28 @@ impl ChatSession {
         };
         if args.is_empty() {
             let cached = read_catalog(&live.name);
-            self.view.push_system(&format!(
-                "current model: {}\ncached models: {}",
-                live.model,
-                if cached.is_empty() {
-                    "none yet (`eve models <provider>` refreshes)".to_string()
-                } else {
-                    cached.join(", ")
-                }
-            ));
+            if cached.is_empty() {
+                self.view.push_system(&format!(
+                    "current model: {} — no cached models; run `eve models {}` to populate the picker (or use /model <id>)",
+                    live.model, live.name
+                ));
+                return;
+            }
+            let mut models = cached;
+            models.sort();
+            models.dedup();
+            // Put the current choice first; keep all other ids sorted.
+            models.sort_by_key(|id| id != &live.model);
+            let entries = models
+                .into_iter()
+                .map(|id| {
+                    let marker = if id == live.model { "current" } else { "" };
+                    PaletteCommand::new(
+                        id, marker, &live.name, &live.name, "model", "cached", false,
+                    )
+                })
+                .collect();
+            self.view.palette_mut().open_models(entries);
             return;
         }
         if args.len() > 1 {
@@ -8546,6 +8559,59 @@ mod tests {
             systems.iter().any(|line| line.contains("unverified")),
             "no catalog means unverified: {systems:?}"
         );
+    }
+
+    #[test]
+    fn model_picker_filters_selects_cancels_and_restores_commands() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("catalog-mock.json"),
+            r#"{"ids":["m1","m2","m3"]}"#,
+        )
+        .expect("catalog writes");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        let commands = chat.view.palette().commands().to_vec();
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_model_picker());
+        assert_eq!(
+            chat.view
+                .palette_selected()
+                .expect("current entry")
+                .argument_hint,
+            "current"
+        );
+        let mut noop = |_: &ChatView| {};
+        chat.handle_key(InputKey::Down, &mut noop);
+        chat.handle_key(InputKey::Enter, &mut noop);
+        assert_eq!(chat.live.as_ref().expect("live").model, "m2");
+        assert!(!chat.view.palette_is_open());
+        assert_eq!(chat.view.palette().commands(), commands.as_slice());
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock".to_string(), "m2".to_string()))
+        );
+        type_line(&mut chat, "/model");
+        chat.handle_key(InputKey::Char('z'), &mut noop);
+        chat.handle_key(InputKey::Enter, &mut noop);
+        assert!(
+            chat.view.palette_is_open(),
+            "no match must not dispatch arbitrary input"
+        );
+        chat.handle_key(InputKey::Esc, &mut noop);
+        assert_eq!(chat.live.as_ref().expect("live").model, "m2");
+        assert_eq!(chat.view.palette().commands(), commands.as_slice());
+        type_line(&mut chat, "/model");
+        for c in "m3".chars() {
+            chat.handle_key(InputKey::Char(c), &mut noop);
+        }
+        chat.handle_key(InputKey::Enter, &mut noop);
+        assert_eq!(chat.live.as_ref().expect("live").model, "m3");
     }
 
     /// Against a cached catalog, an unlisted id is refused and the

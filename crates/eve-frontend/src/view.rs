@@ -87,6 +87,7 @@ pub enum PaletteAction {
 #[derive(Debug, Clone, Default)]
 pub struct CommandPalette {
     commands: Vec<PaletteCommand>,
+    saved_commands: Option<Vec<PaletteCommand>>,
     query: String,
     selected: usize,
     open: bool,
@@ -98,6 +99,17 @@ impl CommandPalette {
             commands,
             ..Self::default()
         }
+    }
+
+    /// Reuses keyboard navigation for models; closing restores commands.
+    pub fn open_models(&mut self, models: Vec<PaletteCommand>) {
+        self.close();
+        self.saved_commands = Some(std::mem::replace(&mut self.commands, models));
+        self.open();
+    }
+
+    pub fn is_model_picker(&self) -> bool {
+        self.saved_commands.is_some()
     }
 
     pub fn is_open(&self) -> bool {
@@ -155,6 +167,9 @@ impl CommandPalette {
         self.open = true;
     }
     pub fn close(&mut self) {
+        if let Some(commands) = self.saved_commands.take() {
+            self.commands = commands;
+        }
         self.open = false;
         self.query.clear();
         self.selected = 0;
@@ -170,6 +185,14 @@ impl CommandPalette {
                 PaletteAction::Close
             }
             InputKey::Enter => {
+                if self.is_model_picker() {
+                    let Some(model) = self.selected() else {
+                        return PaletteAction::Updated;
+                    };
+                    let line = format!("/model {}", model.name);
+                    self.close();
+                    return PaletteAction::Dispatch(line);
+                }
                 let typed = self.query.trim().to_string();
                 let line = if typed.is_empty() {
                     "/help".to_string()
