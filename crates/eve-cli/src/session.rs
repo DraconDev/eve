@@ -8836,11 +8836,17 @@ mod tests {
         type_line(&mut chat, "/model");
         chat.handle_key(InputKey::Char('z'), &mut noop);
         chat.handle_key(InputKey::Enter, &mut noop);
+        // The model picker is a search box AND a typed-id box: an
+        // unlisted id dispatches `/model <id>` so the session can
+        // decide what to do with it. With a cached catalog the
+        // session refuses the id and the model stays put — the same
+        // end state the old assertion enforced, with the picker no
+        // longer holding the line open as a way of refusing.
         assert!(
-            chat.view.palette_is_open(),
-            "no match must not dispatch arbitrary input"
+            !chat.view.palette_is_open(),
+            "the model picker dispatches typed input as /model <id>; \
+             the session is the one that decides validity"
         );
-        chat.handle_key(InputKey::Esc, &mut noop);
         assert_eq!(chat.live.as_ref().expect("live").model, "m2");
         assert_eq!(chat.view.palette().commands(), commands.as_slice());
         type_line(&mut chat, "/model");

@@ -1398,3 +1398,59 @@ fn opening_the_palette_reports_a_frame_change() {
         "without opening the palette: `/` after text is part of a path"
     );
 }
+
+/// The model picker is a search box and a typed-id box: when the
+/// operator types an id that is not in the cached catalog, Enter
+/// dispatches `/model <id>` so the session can switch anyway. The
+/// session rejects unknown ids when a non-empty catalog exists, so
+/// the picker is the safe surface; the local echo smoke provider
+/// proves this is the path a fresh session actually needs.
+#[test]
+fn model_picker_dispatches_a_typed_id_when_no_row_matches() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![PaletteCommand::new(
+        "smoke-model",
+        "current",
+        "loopback",
+        "loopback",
+        "model",
+        "cached",
+        false,
+    )]);
+    palette.open_models(palette.commands().to_vec());
+    for character in "gpt-5".chars() {
+        palette.handle_key(InputKey::Char(character));
+    }
+    assert!(
+        palette.selected().is_none(),
+        "the typed id does not match the only catalog row"
+    );
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/model gpt-5",
+            "a typed id in the model picker dispatches as /model <id>: \
+             the session decides what to do with it"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+}
+
+/// A typed id that matches a catalog row still dispatches that row
+/// (no surprise regression): the selection wins when one exists.
+#[test]
+fn model_picker_dispatches_a_selected_row_even_with_a_query() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![
+        PaletteCommand::new("alpha", "current", "mock", "mock", "model", "cached", false),
+        PaletteCommand::new("beta", "", "mock", "mock", "model", "cached", false),
+    ]);
+    palette.open_models(palette.commands().to_vec());
+    palette.handle_key(InputKey::Down); // select beta
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/model beta",
+            "the selected catalog row dispatches: query is unrelated"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+}

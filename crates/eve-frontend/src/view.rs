@@ -186,10 +186,24 @@ impl CommandPalette {
             }
             InputKey::Enter => {
                 if self.is_model_picker() {
-                    let Some(model) = self.selected() else {
-                        return PaletteAction::Updated;
+                    // The model picker is both a search box and a typed-id
+                    // box: a catalog row, when one matches, dispatches it;
+                    // a free-form id — which the local echo smoke provider
+                    // and a fresh session with no fetched catalog both
+                    // need — dispatches the typed query as `/model <id>`.
+                    // The session rejects ids not in the cached list when
+                    // a catalog exists, and accepts them with an
+                    // "unverified" notice when it is empty, so a
+                    // dispatch here is always safe.
+                    let typed = self.query.trim().to_string();
+                    let id = match self.selected() {
+                        Some(model) if typed.is_empty() => model.name.clone(),
+                        _ => typed,
                     };
-                    let line = format!("/model {}", model.name);
+                    if id.is_empty() {
+                        return PaletteAction::Updated;
+                    }
+                    let line = format!("/model {id}");
                     self.close();
                     return PaletteAction::Dispatch(line);
                 }
