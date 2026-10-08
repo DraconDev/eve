@@ -1,0 +1,30 @@
+# Monochrome theme — no color at all, just bold/italic/reverse for
+# hierarchy. Works on any terminal, even one without color support.
+
+# Transcript
+user = { bold = true }
+assistant = {  }
+system = { italic = true, dim = true }
+
+# Feedback banners
+error = { bold = true, underline = true }
+cancelled = { italic = true }
+
+# Tool status row
+tool_running = { bold = true }
+tool_done = {  }
+tool_failed = { bold = true, reverse = true }
+
+# Approval prompt
+approval_prompt = { reverse = true, bold = true }
+
+# Status strip
+status_strip = { dim = true }
+
+# Command palette
+palette_current = { reverse = true, bold = true }
+palette_destructive = { bold = true }
+palette_foreign = { dim = true }
+
+# Generic banner base
+banner = { bold = true }

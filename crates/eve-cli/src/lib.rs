@@ -5,3 +5,4 @@
 //! the same names and report the same stable errors.
 
 pub mod command_registry;
+pub mod themes;

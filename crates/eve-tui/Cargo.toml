@@ -22,3 +22,6 @@ unicode-width = "0.2"
 
 [lints]
 workspace = true
+[[example]]
+name = "styles_probe"
+path = "examples/styles_probe.rs"

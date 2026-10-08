@@ -15,6 +15,7 @@ mod session;
 mod turn;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
+use eve_cli::themes;
 use eve_tui::styles::Roles;
 use std::path::Path;
 
@@ -2067,6 +2068,31 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// this returns `None` — startup keeps defaults, reload keeps whatever
 /// is on screen — so one malformed role can never half-repaint the
 /// surface.
+/// Count how many fields the overlay actually set. A file that
+/// parses with zero errors but has no role entries (all comments,
+/// all blank) is a valid empty file and should still announce that
+/// the reload happened, so a typo in every role name cannot look
+/// like a successful repaint.
+fn overlay_override_count(overlay: &eve_tui::styles::RolesOverlay) -> usize {
+    let fields: [&Option<eve_tui::styles::StyleSpec>; 14] = [
+        &overlay.assistant,
+        &overlay.user,
+        &overlay.system,
+        &overlay.error,
+        &overlay.cancelled,
+        &overlay.tool_running,
+        &overlay.tool_done,
+        &overlay.tool_failed,
+        &overlay.approval_prompt,
+        &overlay.status_strip,
+        &overlay.palette_current,
+        &overlay.palette_destructive,
+        &overlay.palette_foreign,
+        &overlay.banner,
+    ];
+    fields.iter().filter(|f| f.is_some()).count()
+}
+
 fn apply_styles_text(
     path: &std::path::Path,
     text: &str,
@@ -2074,8 +2100,15 @@ fn apply_styles_text(
 ) -> (Option<Roles>, Option<String>) {
     let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(text);
     if errors.is_empty() {
+        let overridden = overlay_override_count(&overlay);
         let roles = Roles::defaults().merged_with_overlay(overlay);
-        let message = announce_ok.then(|| format!("styles: reloaded from {path:?}"));
+        let message = announce_ok.then(|| {
+            if overridden == 0 {
+                format!("styles: reloaded from {path:?} (file is empty, defaults kept)")
+            } else {
+                format!("styles: reloaded {overridden} role(s) from {path:?}")
+            }
+        });
         return (Some(roles), message);
     }
     let first = &errors[0];
@@ -2137,6 +2170,14 @@ fn run_tui(root: &Path) {
     let styles_path = eve_config::credentials::default_path()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("styles.toml")));
+    let themes_dir_path = themes::themes_dir();
+    if let Some(dir) = themes_dir_path.as_ref() {
+        if let Err(error) = themes::seed_themes_dir(dir) {
+            chat.view.push_system(&format!(
+                "styles: could not seed themes directory {dir:?}: {error}"
+            ));
+        }
+    }
     let mut roles = eve_tui::styles::Roles::defaults();
     if let Some(path) = styles_path.as_ref() {
         match std::fs::read_to_string(path) {
@@ -2193,8 +2234,92 @@ fn run_tui(root: &Path) {
         if let Some(command) = chat.take_driver_command() {
             match command.as_str() {
                 "styles show" => {
+                    let current = styles_path
+                        .as_ref()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|text| themes::detect_theme_name(&text))
+                        .unwrap_or_else(|| "(default)".to_string());
+                    chat.view
+                        .push_system(&format!("styles: current theme is {current}"));
                     for line in roles.describe() {
                         chat.view.push_system(&format!("styles: {line}"));
+                    }
+                    needs_redraw = true;
+                }
+                "styles list" => {
+                    let dir = match themes_dir_path.as_ref() {
+                        Some(dir) => dir,
+                        None => {
+                            chat.view
+                                .push_system("styles: no themes directory location; cannot list");
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    match themes::list_themes(dir) {
+                        Ok(names) if names.is_empty() => {
+                            chat.view
+                                .push_system("styles: no themes found (directory empty)");
+                        }
+                        Ok(names) => {
+                            chat.view.push_system(&format!(
+                                "styles: available themes: {}",
+                                names.join(", ")
+                            ));
+                        }
+                        Err(error) => {
+                            chat.view
+                                .push_system(&format!("styles: cannot list {dir:?}: {error}"));
+                        }
+                    }
+                    needs_redraw = true;
+                }
+                cmd if cmd.starts_with("styles use ") => {
+                    let name = &cmd["styles use ".len()..];
+                    let dir = match themes_dir_path.as_ref() {
+                        Some(dir) => dir,
+                        None => {
+                            chat.view
+                                .push_system("styles: no themes directory; cannot switch");
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    let theme = match themes::theme_path(dir, name) {
+                        Some(path) => path,
+                        None => {
+                            let available = themes::list_themes(dir).unwrap_or_default().join(", ");
+                            chat.view.push_system(&format!(
+                                "styles: no theme named {name:?}; available: {available}"
+                            ));
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    let styles_path = match styles_path.as_ref() {
+                        Some(path) => path,
+                        None => {
+                            chat.view
+                                .push_system("styles: no styles file location; cannot switch");
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    match themes::write_active_theme(styles_path, &theme, name) {
+                        Ok(text) => {
+                            let (applied, message) = apply_styles_text(styles_path, &text, true);
+                            if let Some(applied) = applied {
+                                roles = applied;
+                            }
+                            if let Some(message) = message {
+                                chat.view.push_system(&message);
+                            }
+                        }
+                        Err(error) => {
+                            chat.view.push_system(&format!(
+                                "styles: cannot switch to {name:?}: {error}"
+                            ));
+                        }
                     }
                     needs_redraw = true;
                 }

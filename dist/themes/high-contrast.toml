@@ -1,0 +1,32 @@
+# High-contrast theme — for accessibility and bright environments.
+# Every role gets a visible color and bold/italic emphasis. The approval
+# prompt uses a solid background because it must grab attention above
+# anything else on screen.
+
+# Transcript
+user = { bold = true, fg = "white" }
+assistant = { bold = true, fg = "lightyellow" }
+system = { bold = true, italic = true, fg = "lightcyan" }
+
+# Feedback banners
+error = { bold = true, fg = "white", bg = "red" }
+cancelled = { bold = true, italic = true, fg = "white", bg = "yellow" }
+
+# Tool status row
+tool_running = { bold = true, fg = "white", bg = "cyan" }
+tool_done = { bold = true, fg = "white", bg = "green" }
+tool_failed = { bold = true, fg = "white", bg = "red" }
+
+# Approval prompt
+approval_prompt = { reverse = true, bold = true, fg = "white", bg = "magenta" }
+
+# Status strip
+status_strip = { bold = true, fg = "white" }
+
+# Command palette
+palette_current = { reverse = true, bold = true, fg = "white", bg = "blue" }
+palette_destructive = { bold = true, fg = "white", bg = "red" }
+palette_foreign = { fg = "gray" }
+
+# Generic banner base
+banner = { bold = true, fg = "white", bg = "darkgray" }

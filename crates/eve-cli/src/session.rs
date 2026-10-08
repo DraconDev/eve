@@ -4342,27 +4342,30 @@ impl ChatSession {
             .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
     }
 
-    /// `/styles [show|reload|reset]` — the session never touches the
-    /// file itself because that is the driver's home, not the
-    /// session's. Bare `/styles` and `show` ask the driver to print
-    /// the loaded role table; `reload` asks it to re-read the file;
-    /// `reset` asks it to restore defaults. The driver reads
-    /// `take_driver_command` on its next iteration and posts one
-    /// system line per request, so the session side stays silent here
-    /// except for usage errors it can answer itself.
+    /// `/styles [show|reload|reset|list|<name>]` — the session never
+    /// touches the file itself because that is the driver's home, not
+    /// the session's. Bare `/styles` and `show` ask the driver to
+    /// print the loaded role table; `reload` asks it to re-read the
+    /// file; `reset` asks it to restore defaults; `list` asks it to
+    /// show available themes; a bare name asks it to switch themes.
+    /// The driver reads `take_driver_command` on its next iteration
+    /// and posts one system line per request, so the session side
+    /// stays silent here except for usage errors it can answer
+    /// itself.
     fn cmd_styles(&mut self, arg: Option<&str>) {
         let command = match arg {
-            None | Some("show") => "styles show",
-            Some("reload") => "styles reload",
-            Some("reset") => "styles reset",
+            None | Some("show") => "styles show".to_string(),
+            Some("reload") => "styles reload".to_string(),
+            Some("reset") => "styles reset".to_string(),
+            Some("list") => "styles list".to_string(),
             Some(other) => {
-                self.view.push_system(&format!(
-                    "usage: /styles [show|reload|reset] (got {other:?})"
-                ));
-                return;
+                // Anything that isn't a reserved subcommand is a
+                // theme name; the driver rejects names that don't
+                // resolve to a file with its own error.
+                format!("styles use {other}")
             }
         };
-        self.driver_command = Some(command.to_string());
+        self.driver_command = Some(command);
     }
 
     fn cmd_status(&mut self) {
@@ -8568,24 +8571,14 @@ mod tests {
     }
 
     #[test]
-    fn styles_rejects_an_unknown_subcommand_with_usage() {
+    fn styles_routes_a_theme_name_to_the_use_command() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/styles frob");
-        assert!(
-            chat.take_driver_command().is_none(),
-            "usage errors never reach the driver"
-        );
-        let text = chat
-            .view
-            .lines()
-            .iter()
-            .map(|line| line.text.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("usage: /styles [show|reload|reset]"),
-            "the transcript names the spellings: {text}"
+        chat.run_slash("/styles solarized");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("styles use solarized"),
+            "a theme name is queued as a use command; the driver rejects bad names with its own error"
         );
     }
 
