@@ -279,6 +279,7 @@ fn main() {
         | CommandId::Status
         | CommandId::Styles
         | CommandId::New
+        | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {
             eprintln!(

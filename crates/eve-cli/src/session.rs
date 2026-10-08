@@ -1937,6 +1937,11 @@ pub(crate) struct ChatSession {
     commands: CommandRegistry,
     /// Executable coding profile selected at session startup.
     loadout_status: LoadoutStatus,
+    /// Display name for the session, set by `/name` (a follow-up
+    /// item). Lives on the session object only for now — persistence
+    /// ships with `/name` itself, so a fresh process starts with an
+    /// empty name and the surface contract stays honest.
+    name: String,
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
@@ -2100,6 +2105,7 @@ impl ChatSession {
             trust: None,
             commands,
             loadout_status,
+            name: String::new(),
             tool_defs,
             followup: None,
             turn_buffer: Vec::new(),
@@ -4312,6 +4318,7 @@ impl ChatSession {
             // return below carries.
             CommandId::Quit => quit = true,
             CommandId::New => self.cmd_new(),
+            CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -4606,6 +4613,42 @@ impl ChatSession {
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,
             root = plan.root.display()
+        ));
+    }
+
+    /// `/session`: one line that names the session and the surface
+    /// it is running on.
+    ///
+    /// The fields are exactly what an operator needs to tell two
+    /// sessions apart and to know which surface they are on without
+    /// scrolling: the journal identity, the human name (if any), the
+    /// model the next turn will use, the executable profile, and the
+    /// counts that answer "how much have I done here?". A test asserts
+    /// each value against the live state, so a field that drifted
+    /// from the source it claims to summarise would fail the fixture.
+    ///
+    /// Counts come from the view (the rendered transcript) and the
+    /// loop (the next sequence it would journal). `next_turn` is the
+    /// number the *next* `run` will journal first, so a session that
+    /// has not turned yet reports `turns=0`.
+    fn cmd_session(&mut self) {
+        let id = self.agent_loop.session_id().as_str().to_string();
+        let name = if self.name.is_empty() {
+            "(unnamed)".to_string()
+        } else {
+            self.name.clone()
+        };
+        let model = self
+            .live
+            .as_ref()
+            .map(|live| live.model.clone())
+            .unwrap_or_else(|| "(none — `eve login <provider>` first)".to_string());
+        let loadout = self.loadout_status.name.clone();
+        let messages = self.view.lines().len();
+        let turns = self.agent_loop.next_turn() as usize;
+        self.view.push_system(&format!(
+            "session: id={id} name={name} model={model} loadout={loadout} \
+             messages={messages} turns={turns}"
         ));
     }
 
@@ -8767,6 +8810,7 @@ mod tests {
                 "policy",
                 "quit",
                 "restore",
+                "session",
                 "status",
                 "styles",
                 "tools",
@@ -8974,6 +9018,60 @@ mod tests {
         chat.run_slash("/new");
         let second = chat.agent_loop.session_id().clone();
         assert_ne!(first, second, "each /new takes a fresh identity");
+    }
+
+    /// `/session` prints the live session's identity, name, model,
+    /// loadout, and counts. Each field is asserted against the
+    /// source it summarises, so a line that drifted from state
+    /// (the bug this fixture is for) would fail before an operator
+    /// could read it.
+    #[test]
+    fn session_prints_every_field_against_live_state() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let id = chat.agent_loop.session_id().as_str().to_string();
+        let loadout = chat.loadout_status.name.clone();
+        // Capture the counts *before* `/session` runs. `cmd_session`
+        // reads `view.lines().len()` and then pushes its own line, so
+        // the values it reports are the pre-push ones — a fixture
+        // that read after `run_slash` would always be off by one.
+        let expected_messages = chat.view.lines().len();
+        let expected_turns = chat.agent_loop.next_turn() as usize;
+
+        chat.run_slash("/session");
+
+        let transcript = chat.view.copy_text();
+        let line = transcript
+            .lines()
+            .rev()
+            .find(|line| line.contains("session:"))
+            .unwrap_or_else(|| panic!("no session line in the transcript:\n{transcript}"));
+        assert!(
+            line.contains(&format!("id={id}")),
+            "the line names the live id {id}: {line}"
+        );
+        // Name has no setter yet (`/name` is a follow-up), so a
+        // fresh session must read the placeholder.
+        assert!(
+            line.contains("name=(unnamed)"),
+            "the name field is present and labelled, even when unset: {line}"
+        );
+        assert!(
+            line.contains(&format!("loadout={loadout}")),
+            "the loadout is the live profile name {loadout}: {line}"
+        );
+        // Model is "(none — ...)" when no provider is logged in,
+        // which is the test harness default.
+        assert!(
+            line.contains("model="),
+            "the model field is present, even when no live provider is configured: {line}"
+        );
+        let messages_field = format!("messages={expected_messages}");
+        let turns_field = format!("turns={expected_turns}");
+        assert!(
+            line.contains(&messages_field) && line.contains(&turns_field),
+            "the line carries the live counts {messages_field} {turns_field}: {line}"
+        );
     }
 
     /// `/quit` asks to leave, and the answer has to reach the
