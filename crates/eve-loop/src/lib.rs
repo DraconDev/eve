@@ -519,6 +519,15 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.next_turn
     }
 
+    /// The durable session this loop journals into. Exposed because a
+    /// frontend can open a *second* session in the same directory
+    /// (`/new`), and the operator is entitled to be told which one
+    /// their next line lands in: a swap that only the loop knew about
+    /// would leave the surface claiming a journal it no longer writes.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session
+    }
+
     /// Highest durable journal sequence currently owned by this loop.
     /// Frontends use this as a projection watermark; it never implies
     /// that an unflushed relaxed frame is durable.

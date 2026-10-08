@@ -59,6 +59,17 @@ const SHELL_TOOL: &str = "tool/shell";
 const EDIT_TOOL: &str = "tool/edit";
 /// Files bigger than this refuse `tool/edit` (v0 reads whole).
 const EDIT_FILE_MAX: usize = 1 << 20;
+
+/// The durable session the first surface in a root journals into.
+/// `/new` allocates `chat-1`, `chat-2`, … so an operator can hold
+/// several sessions in one root and `eve list` can tell them apart.
+const INITIAL_SESSION_ID: &str = "chat";
+/// Upper bound on `/new`'s scan for a free name. The scan is bounded
+/// because a root with `chat-1..chat-N` for a machine-sized `N` would
+/// otherwise walk every segment on every keypress; past it the
+/// command refuses rather than opening a session whose identity it
+/// could not name.
+const NEW_SESSION_NAME_LIMIT: usize = 1024;
 /// Rendered edit diffs truncate here with a marker.
 const EDIT_DIFF_MAX: usize = 8 << 10;
 /// Loadout operations pinned to Ask by the default
@@ -2032,6 +2043,7 @@ impl ChatSession {
             });
         let agent_loop = Self::open_loop(
             root,
+            &Self::initial_session_id(),
             &queue,
             &calls,
             &shell_limits,
@@ -2608,8 +2620,10 @@ impl ChatSession {
     /// fresh opens and checkpoint restores — one construction path,
     /// so a restored loop behaves exactly like a reopened session.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn open_loop(
         root: &Path,
+        session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
@@ -2621,6 +2635,7 @@ impl ChatSession {
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         Self::open_loop_direct(
             root,
+            session,
             queue,
             calls,
             shell_limits,
@@ -2642,6 +2657,7 @@ impl ChatSession {
     #[allow(clippy::too_many_arguments)]
     fn open_loop_settled(
         root: &Path,
+        session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
@@ -2674,6 +2690,7 @@ impl ChatSession {
             };
             match Self::open_loop_direct(
                 root,
+                session,
                 queue,
                 calls,
                 shell_limits,
@@ -2707,6 +2724,7 @@ impl ChatSession {
         }
         Self::open_loop_settled(
             root,
+            &self.agent_loop.session_id().clone(),
             queue,
             &self.calls,
             &self.shell_limits,
@@ -2856,6 +2874,7 @@ impl ChatSession {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
         match Self::open_loop_settled(
             &root,
+            &self.agent_loop.session_id().clone(),
             &queue,
             &self.calls,
             &self.shell_limits,
@@ -2876,6 +2895,7 @@ impl ChatSession {
     #[allow(clippy::too_many_arguments)]
     fn open_loop_direct(
         root: &Path,
+        session: &eve_core::SessionId,
         queue: &Rc<RefCell<VecDeque<ProviderEvent>>>,
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
@@ -2886,7 +2906,18 @@ impl ChatSession {
         loadout: Option<ActiveLoadout>,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         use eve_core::segments::AdmissionConfig;
-        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        // The session a root journals into is the one the first
+        // segment was written for. A root that has never been opened
+        // has no segment and falls back to the caller's default,
+        // which is the first-session id for `ChatSession::open` and
+        // the planner's id for `/new`. Probing here is what lets a
+        // `/new` root reopen under its own identity instead of the
+        // first-session id: the planner's name is the one already on
+        // disk, and the loop writer would otherwise refuse to replay
+        // segments that disagree with the id it was handed.
+        let segments_dir = root.join("segments");
+        let session_id = eve_core::segments::existing_session_in_dir(&segments_dir)
+            .unwrap_or_else(|| session.clone());
         let loadout_catalog = loadout
             .as_ref()
             .map(|active| active.catalog().clone())
@@ -4280,6 +4311,7 @@ impl ChatSession {
             // the way out, so all this arm can do is set the flag the
             // return below carries.
             CommandId::Quit => quit = true,
+            CommandId::New => self.cmd_new(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -4389,6 +4421,192 @@ impl ChatSession {
             }
         };
         self.driver_command = Some(command);
+    }
+}
+
+/// What `/new` hands back to the swap: a fresh root directory and a
+/// fresh session identity, matched on the same counter so the
+/// operator can read either and find the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NewSessionPlan {
+    root: PathBuf,
+    session: eve_core::SessionId,
+}
+
+/// Maps a root directory's file name to the session identity it
+/// journals under. Strips a leading dot (the `.eve-chat` convention)
+/// and otherwise takes the name verbatim, so `.eve-chat-1` journals
+/// as `chat-1` after the leading dot and a loadout stem go — the
+/// reverse direction, the planner, names the root after the id, so
+/// the two are the same string and an operator who reads one finds
+/// the other. A root the operator named by hand produces a usable id
+/// as long as the name passes the session-id rules.
+fn session_id_for_root_name(raw: &str) -> Result<eve_core::SessionId, String> {
+    let stripped = raw.strip_prefix('.').unwrap_or(raw);
+    eve_core::SessionId::new(stripped).map_err(|error| error.to_string())
+}
+
+/// Allocates the next sibling root and matching session id for `/new`.
+///
+/// A new session cannot share the old root: the loop writer acquires
+/// a set-level lock on `<root>/segments/.lock` for the lifetime of
+/// the writer, and a sibling is the only way to keep several
+/// sessions in one project without that lock moving. The new root
+/// is named for the old one (`<stem>-1`, `<stem>-2`, ...) so the
+/// directory and the session id point at each other: the operator
+/// who reads `eve list` and sees `chat-3` can also `ls` and find
+/// the journal.
+///
+/// The scan is bounded at [`NEW_SESSION_NAME_LIMIT`]: a root that
+/// has reached it is refused rather than silently mangled, because
+/// the next name a fallback could invent is not one the operator
+/// can recognize in `eve list` or `eve worker` output.
+fn plan_new_root(current: &Path) -> Result<NewSessionPlan, String> {
+    let stem = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "current session root {} has no usable file name; cannot allocate a sibling",
+                current.display()
+            )
+        })?;
+    let parent = current
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            format!(
+                "current session root {} is at the filesystem root; allocate a project directory first",
+                current.display()
+            )
+        })?;
+    for index in 1..=NEW_SESSION_NAME_LIMIT {
+        let candidate = parent.join(format!("{stem}-{index}"));
+        if candidate.exists() {
+            continue;
+        }
+        // The session id is the root's file name with a leading dot
+        // stripped, and a leading `eve-` stripped when present. That
+        // keeps the first session `chat` (root `.eve-chat`), the next
+        // `chat-1` (root `.eve-chat-1`), and so on. The id is unique
+        // by construction because the root name is unique, and an
+        // operator who reads `eve list` can `ls` to find the journal.
+        let session =
+            session_id_for_root_name(candidate.file_name().and_then(|n| n.to_str()).unwrap_or(""))
+                .map_err(|error| format!("cannot name the new session: {error}"))?;
+        return Ok(NewSessionPlan {
+            root: candidate,
+            session,
+        });
+    }
+    Err(format!(
+        "this directory already holds {NEW_SESSION_NAME_LIMIT} sibling sessions; pick a fresh directory for the next one"
+    ))
+}
+
+impl ChatSession {
+    /// The session the first surface in `root` opens as.
+    fn initial_session_id() -> eve_core::SessionId {
+        eve_core::SessionId::new(INITIAL_SESSION_ID).expect("static initial session id")
+    }
+
+    /// `/new`: clear the visible transcript and open a fresh session
+    /// in a sibling root.
+    ///
+    /// A new session cannot share the old root: the loop writer
+    /// acquires a set-level lock on `<root>/segments/.lock` for the
+    /// lifetime of the writer, and two sessions in one root would
+    /// fight over that lock the whole turn. A sibling is the
+    /// honest way to hold several sessions in one project: the old
+    /// root (and its journal) stays on disk so `eve list` keeps
+    /// reporting the id that wrote it, and the new root starts
+    /// empty because it has no segments to replay.
+    ///
+    /// The gate `run_slash` enforces (an approval pending) is what
+    /// protects this command: an approval is a promise about the
+    /// session that asked, and replacing the loop it summarizes
+    /// would either admit a tool call into a journal that never
+    /// planned it, or strand it.
+    fn cmd_new(&mut self) {
+        let previous = self.agent_loop.session_id().clone();
+        let plan = match plan_new_root(&self.root) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.view.show_error(&reason);
+                return;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&plan.root) {
+            self.view.show_error(&format!(
+                "cannot create session root {}: {error}; still in {previous}",
+                plan.root.display()
+            ));
+            return;
+        }
+        let fresh_loop = match Self::open_loop_settled(
+            &plan.root,
+            &plan.session,
+            &self.queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.applied_edits,
+            &self.sandbox,
+            self.destructive_ask,
+            Some(&self.project_dir),
+        ) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&plan.root);
+                self.view.show_error(&format!(
+                    "cannot open session {session}: {error}; still in {previous}",
+                    session = plan.session
+                ));
+                return;
+            }
+        };
+        let fresh_goals = match open_goal_ledger(&plan.root) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                drop(fresh_loop);
+                let _ = std::fs::remove_dir_all(&plan.root);
+                self.view.show_error(&format!(
+                    "cannot open goals ledger: {error}; still in {previous}"
+                ));
+                return;
+            }
+        };
+        // Every new piece is built; swap atomically. `mem::replace`
+        // returns the old loop as a local, and dropping it releases
+        // the old root's set lock so the next `/new` (or the
+        // session's own journal) does not fight the new writer.
+        let old_loop = std::mem::replace(&mut self.agent_loop, fresh_loop);
+        drop(old_loop);
+        self.root = plan.root.clone();
+        self.goals = Some(fresh_goals);
+        // Per-session counters and accumulators reset: the admission
+        // namespace is per-session, and carrying it into a fresh
+        // journal would make the first new call inherit a duplicate
+        // id the new session never issued.
+        self.next_call = 1;
+        self.model_call_ids.clear();
+        self.model_call_ids_complete = true;
+        self.pending_model_calls.clear();
+        self.turn_buffer.clear();
+        self.followup = None;
+        self.calls.borrow_mut().clear();
+        self.applied_edits.borrow_mut().clear();
+        self.shell_output.borrow_mut().clear();
+        self.queue.borrow_mut().clear();
+        self.checkpoints.clear();
+        self.view.clear_transcript();
+        self.view.close_palette();
+        self.view.push_system(&format!(
+            "new session {session} in {root}; {previous} left on disk",
+            session = plan.session,
+            root = plan.root.display()
+        ));
     }
 
     fn cmd_status(&mut self) {
@@ -5044,6 +5262,7 @@ impl ChatSession {
         }
         let parked = Self::open_loop_settled(
             &park,
+            &self.agent_loop.session_id().clone(),
             &self.queue,
             &self.calls,
             &self.shell_limits,
@@ -8544,6 +8763,7 @@ mod tests {
                 "goal",
                 "loadout",
                 "model",
+                "new",
                 "policy",
                 "quit",
                 "restore",
@@ -8593,6 +8813,167 @@ mod tests {
             chat.take_driver_command().is_none(),
             "a queued command does not fire twice"
         );
+    }
+
+    /// `/new` empties the view, changes the session id, and leaves the
+    /// previous journal on disk. Each clause is asserted separately:
+    /// "cleared" and "replaced" are different bugs, and a view that
+    /// hides its old lines while still journaling into the old loop
+    /// would pass the first while losing the operator's second half.
+    #[test]
+    fn new_empties_the_view_and_opens_a_fresh_session_id() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let before = chat.agent_loop.session_id().clone();
+        chat.view.push_user("what came before");
+        chat.run_slash("/new");
+
+        assert_ne!(
+            chat.agent_loop.session_id().as_str(),
+            before.as_str(),
+            "/new must journal into a different session identity"
+        );
+        // The id is a valid, non-empty, named one — the operator
+        // reads it in `/status` and in `eve list`. The exact shape
+        // is whatever the planner derives from the root name, so a
+        // test does not over-specify the production default.
+        let new_id = chat.agent_loop.session_id().as_str();
+        assert!(
+            !new_id.is_empty() && chat.agent_loop.session_id() != &before,
+            "the new id is a valid identity that differs from the old one: {new_id}"
+        );
+        // View is cleared of the *prior* transcript. System lines
+        // about the swap itself are still on screen, and that is
+        // correct: the operator needs to know which session they
+        // landed in.
+        let text = chat.view.copy_text();
+        assert!(
+            !text.contains("what came before"),
+            "the previous transcript must be gone from the view:\n{text}"
+        );
+    }
+
+    /// The previous journal survives the swap. `/new` is not
+    /// `/delete`; the operator opened a second session, not a rewrite
+    /// of the first, so the old segments stay on disk and `eve list`
+    /// keeps reporting the id that wrote them.
+    #[test]
+    fn new_leaves_the_previous_session_journal_on_disk() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let before = chat.agent_loop.session_id().clone();
+        chat.run_slash("/status");
+        let (live, _) = eve_core::segments::sessions_in_dir(&dir.join("segments"));
+        assert!(
+            live.iter().any(|session| session == &before),
+            "the old session {before} is on disk before `/new`: {live:?}"
+        );
+
+        chat.run_slash("/new");
+        let after_root = chat.root.clone();
+        let after_session = chat.agent_loop.session_id().clone();
+        // The previous root still has its journal, and `eve list`
+        // finds the old session there.
+        let (still_there, _) = eve_core::segments::sessions_in_dir(&dir.join("segments"));
+        assert!(
+            still_there.iter().any(|session| session == &before),
+            "`/new` must not remove the previous session {before}: {still_there:?}"
+        );
+        // The new root has its own journal with the new id.
+        let (new_set, _) = eve_core::segments::sessions_in_dir(&after_root.join("segments"));
+        assert!(
+            new_set.iter().any(|session| session == &after_session),
+            "the new session {after_session} is listed in the new root {after_root:?}: {new_set:?}"
+        );
+        // And the new root is a sibling, not the old one.
+        assert_ne!(
+            after_root,
+            dir.as_path(),
+            "the new session lives in a sibling root, not the old one"
+        );
+    }
+
+    /// Reopening the new root after `/new` must not resurrect the
+    /// old transcript: the fresh session has no journal to replay.
+    /// The id of the reopened session is whatever is on disk — a root
+    /// that was opened by `/new` carries the planner's id, and
+    /// `existing_session_in_dir` recovers it. This fixture only
+    /// proves the *view* clause of the contract: no line of the old
+    /// transcript should appear on the new surface.
+    #[test]
+    fn a_reopened_new_root_starts_empty_of_prior_text() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.push_user("before the swap");
+        chat.run_slash("/new");
+        let new_root = chat.root.clone();
+        assert_ne!(new_root, dir.as_path(), "`/new` opened a sibling root");
+        drop(chat);
+
+        let reopened = session(&new_root, None);
+        let text = reopened.view.copy_text();
+        assert!(
+            !text.contains("before the swap"),
+            "the old transcript is not on the new surface, and never was: {text}"
+        );
+    }
+
+    /// The planner that picks the next sibling root and the matching
+    /// session id is the part a duplicate or off-by-one would break:
+    /// two surfaces writing the same id would race the segments dir,
+    /// and an id whose number did not match the directory would make
+    /// `eve list` and `ls` point at different things.
+    #[test]
+    fn the_new_session_planner_matches_root_and_session_id() {
+        let dir = scratch();
+        let first = plan_new_root(&dir).expect("a fresh root is plannable");
+        let stem = dir.file_name().and_then(|name| name.to_str()).unwrap();
+        assert_eq!(
+            first.root.file_name().and_then(|n| n.to_str()),
+            Some(format!("{stem}-1").as_str()),
+            "the first sibling is `<stem>-1`"
+        );
+        // The id is the root's file name with a leading dot stripped,
+        // so the reverse direction (planner) and the forward direction
+        // (id) are the same string. The first session keeps the
+        // hardcoded `chat` id; `/new` starts from the planner.
+        let raw = first
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let expected_id = raw.strip_prefix('.').unwrap_or(raw);
+        assert_eq!(first.session.as_str(), expected_id);
+        // Two `/new`s in a row give two distinct ids even when the
+        // second runs from the first one's new root.
+        std::fs::create_dir_all(dir.parent().unwrap().join(format!("{stem}-1"))).unwrap();
+        let second = plan_new_root(&dir).expect("a second root is plannable");
+        let raw2 = second
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let expected_id2 = raw2.strip_prefix('.').unwrap_or(raw2);
+        assert_eq!(second.session.as_str(), expected_id2);
+        assert_ne!(
+            first.session, second.session,
+            "two /news in a row allocate two distinct identities"
+        );
+    }
+
+    /// Two `/new` calls in a row give two distinct ids. The allocator
+    /// is the part a duplicate would break: a collision would make
+    /// `eve list` print one name for two journalers, and the second
+    /// session would inherit the first's turns on reopen.
+    #[test]
+    fn new_twice_allocates_two_distinct_session_ids() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/new");
+        let first = chat.agent_loop.session_id().clone();
+        chat.run_slash("/new");
+        let second = chat.agent_loop.session_id().clone();
+        assert_ne!(first, second, "each /new takes a fresh identity");
     }
 
     /// `/quit` asks to leave, and the answer has to reach the

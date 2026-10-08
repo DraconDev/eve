@@ -131,6 +131,23 @@ fn list_segments(dir: &Path) -> Result<Vec<u32>, WriterError> {
     Ok(indexes)
 }
 
+/// The single session a segment directory journals into, if it is
+/// already open. `None` means "no journal yet" — the caller should
+/// pass its own default identity.
+///
+/// One session per root is the rule the writer enforces (a set-level
+/// lock on `<dir>.lock` guards the directory, so two writers in one
+/// root would fight), but `sessions_in_dir` does not assert it: an
+/// older tool that copied a stranger's segment into the dir would
+/// produce a list of more than one id. `existing_session_in_dir`
+/// returns the first one and refuses the rest: a tool that wants the
+/// list should call `sessions_in_dir`. The whole-set semantics live
+/// in [`LockedSegmentWriter`].
+pub fn existing_session_in_dir(dir: &Path) -> Option<SessionId> {
+    let (sessions, _) = sessions_in_dir(dir);
+    sessions.into_iter().next()
+}
+
 /// Read-only session listing over a segment directory (EVE-35
 /// navigation). Reads segment headers only via [`Journal::peek_session`] —
 /// no session lock, no quota ledger, no frame walk — returning distinct

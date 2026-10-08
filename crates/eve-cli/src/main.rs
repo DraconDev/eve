@@ -278,6 +278,7 @@ fn main() {
         | CommandId::Tools
         | CommandId::Status
         | CommandId::Styles
+        | CommandId::New
         | CommandId::Quit
         | CommandId::Goal => {
             eprintln!(

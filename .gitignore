@@ -5,6 +5,10 @@ __pycache__/
 *.pyc
 # Local operator state, never shared.
 .eve-chat/
+# `/new` allocates a sibling root in the same directory; this
+# family covers the numbered continuations so a git repo does not
+# show untracked session roots the operator never asked about.
+.eve-chat-*/
 # --- BEGIN DRACON MANAGED BLOCK ---
 # managed by dracon-warden
 
