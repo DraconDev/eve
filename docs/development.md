@@ -37,7 +37,19 @@ timeout --kill-after=5s 3600s bash scripts/test-gates.sh
 ```
 
 Use `gtimeout` for the outer command on macOS. Scripts resolve their own workspace
-root, independent of the caller's working directory. `verify.sh` defaults to all
+root, independent of the caller's working directory.
+
+## Installed binary
+
+`~/.local/bin/eve` is a symlink to `target/debug/eve`, so source
+changes reach the shell only after a rebuild — a stale binary shows
+stale behavior with no error. Rebuild after every source change:
+
+```sh
+cargo build -p eve-cli --offline   # refreshes target/debug/eve in place
+```
+
+`verify.sh` defaults to all
 five gates in order: `fmt`, `check`, `clippy`, `test`, `msrv`; a single selector is
 also accepted. It prints each result and exits on the first failure with that
 command's status, without piping output through commands that mask failures.
