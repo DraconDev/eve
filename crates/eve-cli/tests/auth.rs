@@ -788,3 +788,74 @@ fn registry_pricing_overlay_bills_live_turn() {
     assert!(!summary.contains("unpriced"), "{summary}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The provider matrix is real: every tabled vendor logs in with no
+/// base URL (the default endpoint is named in the confirmation), the
+/// key never echoes, and the entry resolves afterward. No network is
+/// involved — login only stores — so this pins the whole table
+/// through the real binary in one test.
+#[test]
+fn login_matrix_covers_tabled_vendors_without_base_url() {
+    let _guard = serial();
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let creds = dir.join("credentials.env");
+    // (provider, default endpoint fragment): the fragment is what the
+    // login confirmation prints, so the assertion proves the table
+    // entry the binary actually used.
+    let matrix: &[(&str, &str)] = &[
+        ("openai", "api.openai.com"),
+        ("anthropic", "api.anthropic.com"),
+        ("deepseek", "api.deepseek.com"),
+        ("grok", "api.x.ai"),
+        ("gemini", "generativelanguage.googleapis.com"),
+        ("groq", "api.groq.com"),
+        ("mistral", "api.mistral.ai"),
+        ("cerebras", "api.cerebras.ai"),
+        ("fireworks", "api.fireworks.ai"),
+        ("together", "api.together.xyz"),
+        ("openrouter", "openrouter.ai"),
+        ("moonshot", "api.moonshot.ai"),
+        ("minimax", "api.minimax.io"),
+        ("qwen", "dashscope-intl.aliyuncs.com"),
+        ("zai", "api.z.ai"),
+        ("nvidia", "integrate.api.nvidia.com"),
+        ("ollama", "localhost:11434"),
+        ("lm-studio", "localhost:1234"),
+    ];
+    for (provider, endpoint) in matrix {
+        let key = format!("key-for-{provider}\n");
+        let (ok, out, _) = run(
+            Command::new(eve()).args(["login", provider]),
+            Some(&key),
+            &creds,
+        );
+        assert!(ok, "login {provider}: {out}");
+        assert!(
+            out.contains(endpoint),
+            "login {provider} names its default endpoint: {out}"
+        );
+        assert!(
+            !out.contains(&key.trim()),
+            "login {provider}: key never echoes"
+        );
+    }
+    let stored = std::fs::read_to_string(&creds).expect("credentials stored");
+    for (provider, _) in matrix {
+        assert!(
+            stored.contains(&format!(
+                "EVE_PROVIDER_{}_API_KEY=",
+                provider.to_uppercase().replace('-', "_")
+            )),
+            "entry stored for {provider}"
+        );
+    }
+    // A vendor with no single default still logs in when given a URL.
+    let (ok, out, _) = run(
+        Command::new(eve()).args(["login", "azure", "https://example.openai.azure.com"]),
+        Some("azure-key\n"),
+        &creds,
+    );
+    assert!(ok, "login azure with URL: {out}");
+    std::fs::remove_dir_all(&dir).ok();
+}

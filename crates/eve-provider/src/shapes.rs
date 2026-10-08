@@ -6,7 +6,9 @@
 //! header, chat path/body, models path/document, and SSE
 //! line/terminal semantics.
 //!
-//! Shapes: `OpenAi` (OpenAI, DeepSeek, xAI Grok, and any
+//! Shapes: `OpenAi` (OpenAI, DeepSeek, xAI Grok, Groq, Mistral,
+//! Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax,
+//! Qwen, ZAI, NVIDIA NIM, Ollama, LM Studio, and any other
 //! OpenAI-compatible endpoint), `Anthropic` (Messages API),
 //! `Gemini` (`streamGenerateContent` with `alt=sse`).
 //!
@@ -62,8 +64,10 @@ pub fn shape_for_provider(name: &str) -> ApiShape {
 }
 
 /// Default base URL per known provider (`None` = custom endpoint,
-/// operator must supply the URL at login). All defaults are
-/// `https://` and need the vendored TLS stack, not a proxy.
+/// operator must supply the URL at login). Hosted defaults are
+/// `https://` and need the vendored TLS stack, not a proxy; the two
+/// local defaults are plain-`http` loopback, which the transport
+/// allows only for loopback hosts (see `ProviderConfig`).
 pub fn default_base_url(provider: &str) -> Option<&'static str> {
     let flat: String = provider
         .chars()
@@ -76,6 +80,21 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
         "deepseek" => Some("https://api.deepseek.com/v1"),
         "xai" | "grok" => Some("https://api.x.ai/v1"),
         "gemini" | "google" => Some("https://generativelanguage.googleapis.com"),
+        "groq" => Some("https://api.groq.com/openai/v1"),
+        "mistral" => Some("https://api.mistral.ai/v1"),
+        "cerebras" => Some("https://api.cerebras.ai/v1"),
+        "fireworks" => Some("https://api.fireworks.ai/inference/v1"),
+        "together" | "togetherai" => Some("https://api.together.xyz/v1"),
+        "openrouter" => Some("https://openrouter.ai/api/v1"),
+        "moonshot" | "kimi" => Some("https://api.moonshot.ai/v1"),
+        "minimax" => Some("https://api.minimax.io/v1"),
+        "qwen" | "alibaba" | "dashscope" => {
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+        }
+        "zai" | "zhipu" | "bigmodel" => Some("https://api.z.ai/api/paas/v4"),
+        "nvidia" | "nim" => Some("https://integrate.api.nvidia.com/v1"),
+        "ollama" => Some("http://localhost:11434/v1"),
+        "lmstudio" => Some("http://localhost:1234/v1"),
         _ => None,
     }
 }

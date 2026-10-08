@@ -1448,8 +1448,9 @@ fn model_picker_dispatches_a_selected_row_even_with_a_query() {
     palette.handle_key(InputKey::Down); // select beta
     match palette.handle_key(InputKey::Enter) {
         PaletteAction::Dispatch(line) => assert_eq!(
-            line, "/model beta",
-            "the selected catalog row dispatches: query is unrelated"
+            line, "/model mock beta",
+            "the selected catalog row dispatches with its provider, so a \
+             row on another provider switches providers too"
         ),
         other => panic!("expected a dispatch, got {other:?}"),
     }

@@ -21,13 +21,17 @@ priority.
 - `/` alone lists help; interactive typing also opens the command
   palette. Unknown `/words` fail loudly in the error banner and journal
   nothing.
-- `/model [id]` — no args: current model plus cached catalog ids.
+- `/model [provider] [id]` — no args: picker over every authed
+  provider's cached catalog (current pair first, provider per row).
   With an id: switches the live provider's model for subsequent
-  turns. Against a non-empty cached catalog the id must be listed
+  turns. With provider plus id: switches providers too (adapter
+  rebuilt from stored credentials; the project default follows).
+  Against a non-empty cached catalog the id must be listed
   (refused otherwise, model unchanged); with no cached catalog any
   non-empty id is accepted as unverified. The switch journals a
-  `switched model <from> -> <to>` turn of its own (shown back
-  verbatim, so view and journal converge), and the next turn's
+  `switched model <from> -> <to>` turn of its own — `switched model
+  <from> -> <provider>/<to>` across providers — shown back
+  verbatim, so view and journal converge, and the next turn's
   provider call carries the new id — proven twice: the request
   body names it, and the usage record bills it (`eve usage`
   shows it). Without a live provider it names `eve login`.

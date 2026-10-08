@@ -4532,56 +4532,171 @@ impl ChatSession {
         self.view.push_system(&text);
     }
 
-    /// `/model [id]`: show the current model plus cached options, or
-    /// switch to `id`. Against a non-empty model catalog the id must
-    /// be listed; with no cached catalog any non-empty id is accepted
-    /// (marked unverified). The switch journals nothing itself — the
+    /// Build a live adapter for a named provider from stored
+    /// credentials (file or env), resolving its default endpoint the
+    /// same way startup discovery does. Used when the picker selects
+    /// a model on a provider other than the active one.
+    fn adapter_for(provider: &str) -> Result<eve_provider::OpenAiAdapter, String> {
+        let path = eve_config::credentials::default_path()
+            .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+        let entries = eve_config::credentials::load_file(&path)
+            .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
+        let creds = eve_config::credentials::resolve(&entries, provider)
+            .map_err(|error| format!("{provider}: {error} — run `eve login {provider}` first"))?;
+        let url = if creds.base_url.trim().is_empty() {
+            eve_provider::default_base_url(provider).ok_or_else(|| {
+                format!(
+                    "no base URL stored for {provider} — `eve login {provider} <base-url>` first"
+                )
+            })?
+        } else {
+            creds.base_url.trim()
+        };
+        eve_provider::OpenAiAdapter::with_shape(
+            &eve_provider::ProviderConfig::new(url, &creds.api_key, &creds.provider),
+            eve_provider::shape_for_provider(provider),
+        )
+        .map_err(|error| format!("{provider}: {error}"))
+    }
+
+    /// Model catalogs for the live provider plus every other provider
+    /// with usable auth (stored file entries plus process env), in
+    /// provider-sorted order, skipping providers with no cached ids.
+    /// The picker shows every row, so `/model` covers the whole authed
+    /// matrix — not just the active provider the way the old
+    /// single-catalog picker did. The live provider is always a
+    /// candidate: its catalog is what the picker showed before auth
+    /// enumeration existed, and tests stage catalogs without
+    /// credentials files.
+    fn authed_catalogs(&self) -> Vec<(String, Vec<String>)> {
+        let mut names = eve_config::credentials::default_path()
+            .ok()
+            .and_then(|path| eve_config::credentials::load_file(&path).ok())
+            .map(|entries| eve_config::credentials::list_providers(&entries))
+            .unwrap_or_default();
+        names.extend(eve_config::credentials::env_providers());
+        if let Some(live) = self.live.as_ref() {
+            names.push(live.name.clone());
+        }
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let mut ids = read_catalog(&name);
+                if ids.is_empty() {
+                    return None;
+                }
+                ids.sort();
+                ids.dedup();
+                Some((name, ids))
+            })
+            .collect()
+    }
+
+    /// `/model [provider] [id]`: bare form opens the picker over every
+    /// authed provider's cached catalog (current pair first); one id
+    /// switches within the live provider; provider plus id switches
+    /// providers too. Against a non-empty catalog the id must be
+    /// listed; with no cached catalog any non-empty id is accepted
+    /// (marked unverified). The switch journals as its own turn — the
     /// next turn's usage record carries the new model id, which is
     /// the durable proof (see `/diff`, `eve usage`).
     fn cmd_model(&mut self, args: Vec<&str>) {
+        // Computed before the live borrow below: enumeration reads
+        // auth state, not the session.
+        let catalogs = if args.is_empty() {
+            self.authed_catalogs()
+        } else {
+            Vec::new()
+        };
         let Some(live) = self.live.as_mut() else {
             self.view
                 .push_system("/model needs a live provider (`eve login` first)");
             return;
         };
         if args.is_empty() {
-            let cached = read_catalog(&live.name);
-            if cached.is_empty() {
+            if catalogs.is_empty() {
                 self.view.push_system(&format!(
                     "current model: {} — no cached models; run `eve models {}` to populate the picker (or use /model <id>)",
                     live.model, live.name
                 ));
                 return;
             }
-            let mut models = cached;
-            models.sort();
-            models.dedup();
-            // Put the current choice first; keep all other ids sorted.
-            models.sort_by_key(|id| id != &live.model);
-            let entries = models
-                .into_iter()
-                .map(|id| {
-                    let marker = if id == live.model { "current" } else { "" };
-                    PaletteCommand::new(
-                        id, marker, &live.name, &live.name, "model", "cached", false,
-                    )
-                })
-                .collect();
+            // Current pair first, then provider-sorted catalogs with
+            // each provider's ids sorted: the picker reads provider
+            // per row from the entry category.
+            let mut entries = Vec::new();
+            for (provider, ids) in &catalogs {
+                for id in ids {
+                    let current = *provider == live.name && *id == live.model;
+                    if current {
+                        entries.insert(
+                            0,
+                            PaletteCommand::new(
+                                id, "current", provider, provider, "model", "cached", false,
+                            ),
+                        );
+                    } else {
+                        entries.push(PaletteCommand::new(
+                            id, "", provider, provider, "model", "cached", false,
+                        ));
+                    }
+                }
+            }
             self.view.palette_mut().open_models(entries);
             return;
         }
-        if args.len() > 1 {
-            self.view.show_error("/model takes one id (no spaces)");
-            return;
-        }
-        let id = args[0];
-        let cached = read_catalog(&live.name);
+        // `/model <id>`: the live provider. `/model <provider> <id>`:
+        // switch providers too (the multi-provider picker dispatches
+        // this form; model ids cannot contain spaces, so the split is
+        // unambiguous).
+        let (provider, id) = match args.as_slice() {
+            [id] => (live.name.clone(), *id),
+            [provider, id] => {
+                // Credential keys, catalog files, and discovery all use
+                // normalized names (`lm-studio` → `lm_studio`): normalize
+                // the typed provider the same way so every form resolves
+                // to one identity.
+                match eve_config::credentials::normalize_provider(provider) {
+                    Some(name) => (name, *id),
+                    None => {
+                        self.view
+                            .show_error(&format!("/model: unknown provider {provider:?}"));
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.view
+                    .show_error("/model takes one id, or a provider and an id");
+                return;
+            }
+        };
+        let cached = read_catalog(&provider);
         if !cached.is_empty() && !cached.iter().any(|known| known == id) {
             self.view.show_error(&format!(
-                "/model {id} is not in the cached catalog ({})",
+                "/model {id} is not in the cached catalog for {provider} ({})",
                 cached.join(", ")
             ));
             return;
+        }
+        // Captured before the swap below: after it, `live.name` is the
+        // target either way. A provider switch names both sides in the
+        // journal; a same-provider switch keeps the old terse line the
+        // journal tests pin.
+        let switched_provider = provider != live.name;
+        if switched_provider {
+            match Self::adapter_for(&provider) {
+                Ok(adapter) => {
+                    live.name = provider.clone();
+                    live.adapter = adapter;
+                }
+                Err(error) => {
+                    self.view.show_error(&error);
+                    return;
+                }
+            }
         }
         let from = std::mem::replace(&mut live.model, id.to_string());
         // A mid-session switch is also the project's new default:
@@ -4590,7 +4705,11 @@ impl ChatSession {
         // The switch journals as its own turn (shown back verbatim,
         // so view and journal converge): the next provider call
         // reads the new id, and the journal proves when it changed.
-        let line = format!("switched model {from} -> {id}");
+        let line = if switched_provider {
+            format!("switched model {from} -> {}/{id}", live.name)
+        } else {
+            format!("switched model {from} -> {id}")
+        };
         self.queue.borrow_mut().extend(
             vec![ProviderEvent::TextChunk(line.as_bytes().to_vec())]
                 .into_iter()
@@ -4604,7 +4723,8 @@ impl ChatSession {
             Err(error) => self.view.show_error(&format!("turn failed: {error}")),
         }
         self.view.push_system(&format!(
-            "model switched to {id} (takes effect next turn{})",
+            "model switched to {}/{id} (takes effect next turn{})",
+            live.name,
             if cached.is_empty() {
                 "; unverified — no cached catalog"
             } else {
@@ -5331,7 +5451,14 @@ fn catalog_dir() -> std::path::PathBuf {
 /// Catalog cache: last-known model ids per provider, written by
 /// `eve models`, read by the web greeting and `/model`.
 pub(crate) fn catalog_path(provider: &str) -> std::path::PathBuf {
-    catalog_dir().join(format!("catalog-{provider}.json"))
+    // The filename uses the credential-normalized provider name
+    // (`lm-studio` → `lm_studio`), so the file `eve models` writes and
+    // the file the picker reads are the same file for dashed names.
+    // Un-normalizable names keep their raw spelling (old behavior).
+    let file = eve_config::credentials::normalize_provider(provider)
+        .map(|name| format!("catalog-{name}.json"))
+        .unwrap_or_else(|| format!("catalog-{provider}.json"));
+    catalog_dir().join(file)
 }
 
 /// Per-project tag for the last-model memory file: the alphanumeric
@@ -8855,6 +8982,86 @@ mod tests {
         }
         chat.handle_key(InputKey::Enter, &mut noop);
         assert_eq!(chat.live.as_ref().expect("live").model, "m3");
+    }
+
+    /// The picker covers every authed provider, not just the live one:
+    /// two stored providers with two cached catalogs show both rows,
+    /// and selecting the foreign row switches provider and model
+    /// together, journaling the switch with both sides named.
+    #[test]
+    fn model_picker_lists_every_authed_provider_and_switches_between_them() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        let creds = home.join("credentials.env");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        // Dashed names normalize at the credential boundary
+        // (`mock-b` → `mock_b`): production live names always arrive
+        // normalized from discovery, so the fixture does the same.
+        for provider in ["mock-a", "mock-b"] {
+            eve_config::credentials::store(&creds, provider, "k", "http://127.0.0.1:9/")
+                .expect("login stores");
+        }
+        // Catalog filenames use credential-normalized provider names
+        // (`mock-b` → `catalog-mock_b.json`): the same rule the picker
+        // read path applies, so dashed vendors resolve.
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog a");
+        std::fs::write(home.join("catalog-mock_b.json"), r#"{"ids":["n1"]}"#).expect("catalog b");
+        let live = LiveProvider {
+            name: "mock_a".to_string(),
+            model: "m1".to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                "http://127.0.0.1:9/",
+                "k",
+                "mock-a",
+            ))
+            .expect("mock config"),
+        };
+        let mut chat = session(&dir, Some(live));
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_model_picker());
+        let rows: Vec<(String, String)> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| (row.category.clone(), row.name.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("mock_a".to_string(), "m1".to_string()),
+                ("mock_a".to_string(), "m2".to_string()),
+                ("mock_b".to_string(), "n1".to_string()),
+            ],
+            "current pair first, then provider-sorted catalogs"
+        );
+        // Down twice: past mock-a/m2 to the foreign mock-b/n1 row.
+        let mut noop = |_: &ChatView| {};
+        chat.handle_key(InputKey::Down, &mut noop);
+        chat.handle_key(InputKey::Down, &mut noop);
+        chat.handle_key(InputKey::Enter, &mut noop);
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(live.name, "mock_b", "provider switched with the row");
+        assert_eq!(live.model, "n1");
+        assert!(!chat.view.palette_is_open());
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock_b".to_string(), "n1".to_string())),
+            "the project default follows the provider switch"
+        );
+        let journaled: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            journaled.contains("switched model m1 -> mock_b/n1"),
+            "the switch journals both sides: {journaled:?}"
+        );
     }
 
     /// Against a cached catalog, an unlisted id is refused and the

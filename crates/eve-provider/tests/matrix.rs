@@ -168,25 +168,50 @@ fn provider_names_map_to_shapes() {
 
 #[test]
 fn default_base_urls_are_documented_https() {
-    assert_eq!(
-        default_base_url("openai"),
-        Some("https://api.openai.com/v1")
+    // The full known-provider table, pinned: hosted vendors are
+    // `https`, the two local servers are loopback `http`, and an
+    // unknown name (or a vendor with no single default, like Azure
+    // OpenAI or GitHub Copilot) is `None` so login asks for a URL.
+    let table: &[(&str, Option<&str>)] = &[
+        ("openai", Some("https://api.openai.com/v1")),
+        ("anthropic", Some("https://api.anthropic.com")),
+        ("deepseek", Some("https://api.deepseek.com/v1")),
+        ("xai", Some("https://api.x.ai/v1")),
+        ("grok", Some("https://api.x.ai/v1")),
+        ("gemini", Some("https://generativelanguage.googleapis.com")),
+        ("google", Some("https://generativelanguage.googleapis.com")),
+        ("groq", Some("https://api.groq.com/openai/v1")),
+        ("mistral", Some("https://api.mistral.ai/v1")),
+        ("cerebras", Some("https://api.cerebras.ai/v1")),
+        ("fireworks", Some("https://api.fireworks.ai/inference/v1")),
+        ("together", Some("https://api.together.xyz/v1")),
+        ("togetherai", Some("https://api.together.xyz/v1")),
+        ("openrouter", Some("https://openrouter.ai/api/v1")),
+        ("moonshot", Some("https://api.moonshot.ai/v1")),
+        ("kimi", Some("https://api.moonshot.ai/v1")),
+        ("minimax", Some("https://api.minimax.io/v1")),
+        (
+            "qwen",
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+        ),
+        ("zai", Some("https://api.z.ai/api/paas/v4")),
+        ("nvidia", Some("https://integrate.api.nvidia.com/v1")),
+        ("nim", Some("https://integrate.api.nvidia.com/v1")),
+        ("ollama", Some("http://localhost:11434/v1")),
+        ("lmstudio", Some("http://localhost:1234/v1")),
+        ("LM-Studio", Some("http://localhost:1234/v1")),
+        ("azure", None),
+        ("copilot", None),
+        ("my-proxy", None),
+    ];
+    assert!(
+        table.len() >= 20,
+        "the matrix covers a ton of vendors, not a handful: {}",
+        table.len()
     );
-    assert_eq!(
-        default_base_url("anthropic"),
-        Some("https://api.anthropic.com")
-    );
-    assert_eq!(
-        default_base_url("deepseek"),
-        Some("https://api.deepseek.com/v1")
-    );
-    assert_eq!(default_base_url("xai"), Some("https://api.x.ai/v1"));
-    assert_eq!(default_base_url("grok"), Some("https://api.x.ai/v1"));
-    assert_eq!(
-        default_base_url("gemini"),
-        Some("https://generativelanguage.googleapis.com")
-    );
-    assert_eq!(default_base_url("my-proxy"), None);
+    for (provider, url) in table {
+        assert_eq!(default_base_url(provider), *url, "{provider}");
+    }
 }
 
 #[test]

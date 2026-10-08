@@ -708,8 +708,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Provider,
             CommandSurface::Session,
-            "show or switch the active model",
-            "/model [id]",
+            "show or switch the active model (across authed providers)",
+            "/model [provider] [id]",
         ),
         spec(
             CommandId::Docs,

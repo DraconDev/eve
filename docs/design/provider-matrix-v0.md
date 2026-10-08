@@ -14,8 +14,10 @@ chat time (`eve_provider::shape_for_provider`).
 | OpenAI | OpenAi | `Authorization: Bearer` | `POST {p}/chat/completions`, `stream:true` | `GET {p}/models`, `data[].id` |
 | DeepSeek | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
 | xAI Grok (`xai`, `grok`) | OpenAi | Bearer | same (`{p}` = `/v1`) | same |
+| Groq, Mistral, Cerebras, Fireworks, Together, OpenRouter, Moonshot/Kimi, MiniMax, Qwen, ZAI, NVIDIA NIM | OpenAi | Bearer | same (each vendor's `{p}`, see Default endpoints) | same |
+| Ollama, LM Studio | OpenAi | Bearer (dummy key accepted) | same (loopback `{p}`) | same |
 | Anthropic | Anthropic | `x-api-key` + `anthropic-version: 2023-06-01` | `POST {p}/v1/messages`, `max_tokens: 4096`, `stream:true` | `GET {p}/v1/models`, `data[].id` |
-| Gemini | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
+| Gemini (`gemini`, `google`) | Gemini | `x-goog-api-key` | `POST {p}/v1beta/models/{model}:streamGenerateContent?alt=sse` | `GET {p}/v1beta/models`, `models[].name` (`models/` stripped) |
 | anything else | OpenAi | Bearer | OpenAI-compatible custom endpoint | `data[].id` |
 
 Unknown names fall back to the OpenAI-compatible shape (custom
@@ -95,11 +97,52 @@ loudly if the guess is wrong.
 ## Default endpoints
 
 `eve login <provider>` without a base URL stores no URL; `eve
-models` and chat fall back to the documented `https://`
-defaults: `api.openai.com/v1`, `api.anthropic.com`,
-`api.deepseek.com/v1`, `api.x.ai/v1`, and
-`generativelanguage.googleapis.com`. Fixtures and custom
-endpoints override with an explicit `http(s)://` URL.
+models` and chat fall back to the table below
+(`eve_provider::default_base_url`, pinned by
+`default_base_urls_are_documented_https`). Fixtures and custom
+endpoints override with an explicit `http(s)://` URL. Vendors
+with no single default (Azure OpenAI is resource-specific,
+GitHub Copilot needs OAuth) stay `None`: login requires the
+URL and says so.
+
+| Provider login name(s) | Default endpoint | Env key |
+| --- | --- | --- |
+| `openai` | `https://api.openai.com/v1` | `EVE_PROVIDER_OPENAI_API_KEY` |
+| `anthropic` | `https://api.anthropic.com` | `EVE_PROVIDER_ANTHROPIC_API_KEY` |
+| `deepseek` | `https://api.deepseek.com/v1` | `EVE_PROVIDER_DEEPSEEK_API_KEY` |
+| `xai`, `grok` | `https://api.x.ai/v1` | `EVE_PROVIDER_XAI_API_KEY` |
+| `gemini`, `google` | `https://generativelanguage.googleapis.com` | `EVE_PROVIDER_GEMINI_API_KEY` |
+| `groq` | `https://api.groq.com/openai/v1` | `EVE_PROVIDER_GROQ_API_KEY` |
+| `mistral` | `https://api.mistral.ai/v1` | `EVE_PROVIDER_MISTRAL_API_KEY` |
+| `cerebras` | `https://api.cerebras.ai/v1` | `EVE_PROVIDER_CEREBRAS_API_KEY` |
+| `fireworks` | `https://api.fireworks.ai/inference/v1` | `EVE_PROVIDER_FIREWORKS_API_KEY` |
+| `together`, `togetherai` | `https://api.together.xyz/v1` | `EVE_PROVIDER_TOGETHER_API_KEY` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `EVE_PROVIDER_OPENROUTER_API_KEY` |
+| `moonshot`, `kimi` | `https://api.moonshot.ai/v1` | `EVE_PROVIDER_MOONSHOT_API_KEY` |
+| `minimax` | `https://api.minimax.io/v1` | `EVE_PROVIDER_MINIMAX_API_KEY` |
+| `qwen` (+ `alibaba`, `dashscope`) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `EVE_PROVIDER_QWEN_API_KEY` |
+| `zai` (+ `zhipu`, `bigmodel`) | `https://api.z.ai/api/paas/v4` | `EVE_PROVIDER_ZAI_API_KEY` |
+| `nvidia`, `nim` | `https://integrate.api.nvidia.com/v1` | `EVE_PROVIDER_NVIDIA_API_KEY` |
+| `ollama` | `http://localhost:11434/v1` (loopback) | `EVE_PROVIDER_OLLAMA_API_KEY` (dummy accepted) |
+| `lmstudio` (`lm-studio`) | `http://localhost:1234/v1` (loopback) | `EVE_PROVIDER_LM_STUDIO_API_KEY` (dummy accepted) |
+
+Names normalize before matching (case, `-`/`_` ignored), and the
+same normalization names credential keys and catalog files, so
+dashed vendors (`lm-studio` → `lm_studio`) resolve to one identity
+at login, fetch, and picker time.
+
+## Login → models → picker flow
+
+1. `eve login <provider>` stores the key (0600 file) with no URL
+   for tabled vendors — pinned per vendor by
+   `login_matrix_covers_tabled_vendors_without_base_url`.
+2. `eve models <provider>` fetches the vendor's list through its
+   shape and caches ids (offline after that; `--refresh` forces).
+3. `/model` lists every authed provider's cached catalog with the
+   provider per row (`model_picker_lists_every_authed_provider_and_switches_between_them`);
+   selecting a foreign row switches provider and model together and
+   journals both sides; `/model <provider> <id>` does the same
+   without the picker.
 
 ## TLS story
 
