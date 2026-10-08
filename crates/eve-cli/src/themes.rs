@@ -124,6 +124,48 @@ pub fn detect_theme_name(text: &str) -> String {
     "(custom)".to_string()
 }
 
+/// Build the palette entries the theme picker shows. The current
+/// theme carries a `current` tag and `active` trust so it stands out
+/// from the rest; unknown names get a generic `custom theme`
+/// description so a hand-written file in the directory still renders
+/// something useful.
+pub fn build_theme_palette(
+    names: &[String],
+    current: &str,
+) -> Vec<eve_frontend::view::PaletteCommand> {
+    use eve_frontend::view::PaletteCommand;
+    const DESCRIPTIONS: &[(&str, &str)] = &[
+        ("default", "medium contrast, the daily look"),
+        ("solarized", "warm, muted colors for dim rooms"),
+        ("high-contrast", "bold, bright, accessibility-first"),
+        ("mono", "no color, just bold/italic/reverse"),
+    ];
+    names
+        .iter()
+        .map(|name| {
+            let (tag, summary) = if name == current {
+                ("current", "currently active")
+            } else {
+                let summary = DESCRIPTIONS
+                    .iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, summary)| *summary)
+                    .unwrap_or("custom theme");
+                ("theme", summary)
+            };
+            PaletteCommand::new(
+                name,
+                "",
+                summary,
+                tag,
+                "theme",
+                if name == current { "active" } else { "builtin" },
+                false,
+            )
+        })
+        .collect()
+}
+
 /// Switch to a named theme: copy the theme file's body into
 /// `styles.toml` with a `# theme: <name>` header so the active file
 /// is self-describing. Returns the body that was written.
@@ -189,5 +231,43 @@ mod tests {
         assert_eq!(detect_theme_name(text), "solarized");
         let text = "user = { bold = true }\n";
         assert_eq!(detect_theme_name(text), "(custom)");
+    }
+
+    #[test]
+    fn picker_marks_the_current_theme() {
+        let names = vec![
+            "default".to_string(),
+            "solarized".to_string(),
+            "high-contrast".to_string(),
+            "mono".to_string(),
+        ];
+        let entries = build_theme_palette(&names, "solarized");
+        let solarized = entries
+            .iter()
+            .find(|e| e.name == "solarized")
+            .expect("solarized in palette");
+        assert_eq!(solarized.category, "current");
+        assert_eq!(solarized.summary, "currently active");
+        assert_eq!(solarized.trust, "active");
+        let default = entries
+            .iter()
+            .find(|e| e.name == "default")
+            .expect("default in palette");
+        assert_eq!(default.category, "theme");
+        assert_eq!(default.surface, "theme");
+        // The current theme is not destructive; the picker never shows
+        // a red marker on a theme row.
+        assert!(!default.destructive);
+    }
+
+    #[test]
+    fn picker_handles_a_custom_theme() {
+        let names = vec!["default".to_string(), "midnight".to_string()];
+        let entries = build_theme_palette(&names, "default");
+        let midnight = entries
+            .iter()
+            .find(|e| e.name == "midnight")
+            .expect("custom theme in palette");
+        assert_eq!(midnight.summary, "custom theme");
     }
 }

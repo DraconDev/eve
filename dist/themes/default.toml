@@ -1,15 +1,19 @@
-# Eve default theme — foreground colors only, bold/italic for emphasis.
-# This is the look meant for daily use. Tweak what you don't like and
-# `/styles reload` to see the change. `/styles` prints the active table;
-# `/styles reset` restores built-in defaults.
+# Eve default theme — medium contrast with clear role hierarchy.
+# Foreground colors are bright enough to read on dark terminals without
+# being neon; bold and italic carry the weight. The approval prompt is
+# the only thing that uses a background, because it must grab attention
+# above anything else on screen.
 #
-# Grammar recap: one `role = { key = value, ... }` per line.
+# Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
 # Colors: black red green yellow blue magenta cyan white gray darkgray
 #         lightred lightgreen lightyellow lightblue lightmagenta lightcyan.
 
-# Transcript
-user = { bold = true, fg = "cyan" }
+# Transcript — user lines pop, assistant is clean white, system is
+# clearly secondary. The bold on user is what tells you "this is
+# yours" at a glance; the italic on system tells you "this is
+# machine noise, not a reply".
+user = { bold = true, fg = "lightyellow" }
 assistant = { fg = "white" }
 system = { italic = true, fg = "gray" }
 
@@ -17,21 +21,21 @@ system = { italic = true, fg = "gray" }
 error = { bold = true, fg = "lightred" }
 cancelled = { italic = true, fg = "yellow" }
 
-# Tool status row
-tool_running = { bold = true, fg = "cyan" }
-tool_done = { fg = "green" }
+# Tool status row — running/done/failed each get their own color
+# so a glance at the tool row tells you the state without reading.
+tool_running = { bold = true, fg = "lightcyan" }
+tool_done = { fg = "lightgreen" }
 tool_failed = { bold = true, fg = "red" }
 
-# Approval prompt — the only place we use a background, because the
-# operator needs to see it above anything else on screen.
+# Approval prompt — the one place a background earns its keep.
 approval_prompt = { reverse = true, bold = true }
 
-# Status strip — one row, always present, never loud.
-status_strip = { fg = "darkgray" }
+# Status strip — one row, always present, deliberately quiet.
+status_strip = { dim = true }
 
 # Command palette
 palette_current = { reverse = true, bold = true }
-palette_destructive = { fg = "red" }
+palette_destructive = { bold = true, fg = "red" }
 palette_foreign = { fg = "darkgray" }
 
 # Generic banner base

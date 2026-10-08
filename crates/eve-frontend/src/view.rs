@@ -186,6 +186,20 @@ impl CommandPalette {
             }
             InputKey::Enter => {
                 if self.is_model_picker() {
+                    // The theme picker reuses the model picker's
+                    // modal machinery: the entries are PaletteCommands
+                    // with `surface = "theme"`, and Enter dispatches
+                    // `/styles <name>` so the existing routing
+                    // handles the switch. A model picker entry has a
+                    // provider in its category; a theme entry has
+                    // `category = "theme"` or `"current"`.
+                    if let Some(entry) = self.selected() {
+                        if entry.surface == "theme" {
+                            let line = format!("/styles {}", entry.name);
+                            self.close();
+                            return PaletteAction::Dispatch(line);
+                        }
+                    }
                     // The model picker is both a search box and a typed-id
                     // box. A selected catalog row dispatches with its
                     // provider (`/model <provider> <id>`) so a row on

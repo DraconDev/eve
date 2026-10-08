@@ -4344,17 +4344,18 @@ impl ChatSession {
 
     /// `/styles [show|reload|reset|list|<name>]` — the session never
     /// touches the file itself because that is the driver's home, not
-    /// the session's. Bare `/styles` and `show` ask the driver to
-    /// print the loaded role table; `reload` asks it to re-read the
-    /// file; `reset` asks it to restore defaults; `list` asks it to
-    /// show available themes; a bare name asks it to switch themes.
-    /// The driver reads `take_driver_command` on its next iteration
-    /// and posts one system line per request, so the session side
-    /// stays silent here except for usage errors it can answer
-    /// itself.
+    /// the session's. Bare `/styles` opens the theme picker; `show`
+    /// asks the driver to print the loaded role table; `reload` asks
+    /// it to re-read the file; `reset` asks it to restore defaults;
+    /// `list` asks it to show available themes; a bare name asks it
+    /// to switch themes. The driver reads `take_driver_command` on
+    /// its next iteration and posts one system line per request, so
+    /// the session side stays silent here except for usage errors it
+    /// can answer itself.
     fn cmd_styles(&mut self, arg: Option<&str>) {
         let command = match arg {
-            None | Some("show") => "styles show".to_string(),
+            None => "styles pick".to_string(),
+            Some("show") => "styles show".to_string(),
             Some("reload") => "styles reload".to_string(),
             Some("reset") => "styles reset".to_string(),
             Some("list") => "styles list".to_string(),
@@ -8537,19 +8538,20 @@ mod tests {
     fn styles_dispatch_queues_one_driver_command_per_spelling() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        // Bare `/styles` shows the table: the driver prints it, so the
-        // session queues the request and stays silent itself.
+        // Bare `/styles` opens the picker: the driver opens the
+        // palette with theme entries, so the session queues the
+        // request and stays silent itself.
         chat.run_slash("/styles");
         assert_eq!(
             chat.take_driver_command().as_deref(),
-            Some("styles show"),
-            "bare /styles asks the driver to print the table"
+            Some("styles pick"),
+            "bare /styles asks the driver to open the theme picker"
         );
         chat.run_slash("/styles show");
         assert_eq!(
             chat.take_driver_command().as_deref(),
             Some("styles show"),
-            "explicit show is the same request"
+            "explicit show prints the loaded role table"
         );
         chat.run_slash("/styles reload");
         assert_eq!(

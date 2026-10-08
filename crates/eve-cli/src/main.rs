@@ -2246,6 +2246,43 @@ fn run_tui(root: &Path) {
                     }
                     needs_redraw = true;
                 }
+                "styles pick" => {
+                    // Open the palette in "theme" mode: the entries
+                    // are theme names, the dispatch is `/styles <name>`,
+                    // and the currently-active theme carries a marker
+                    // so the operator can see what they have.
+                    let dir = match themes_dir_path.as_ref() {
+                        Some(dir) => dir,
+                        None => {
+                            chat.view
+                                .push_system("styles: no themes directory; cannot open picker");
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    let names = match themes::list_themes(dir) {
+                        Ok(names) => names,
+                        Err(error) => {
+                            chat.view
+                                .push_system(&format!("styles: cannot list {dir:?}: {error}"));
+                            needs_redraw = true;
+                            continue;
+                        }
+                    };
+                    if names.is_empty() {
+                        chat.view.push_system("styles: no themes to pick from");
+                        needs_redraw = true;
+                        continue;
+                    }
+                    let current = styles_path
+                        .as_ref()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|text| themes::detect_theme_name(&text))
+                        .unwrap_or_default();
+                    let entries = themes::build_theme_palette(&names, &current);
+                    chat.view.palette_mut().open_models(entries);
+                    needs_redraw = true;
+                }
                 "styles list" => {
                     let dir = match themes_dir_path.as_ref() {
                         Some(dir) => dir,
