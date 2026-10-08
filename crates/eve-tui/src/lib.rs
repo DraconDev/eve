@@ -12,6 +12,7 @@
 pub mod layout;
 pub mod markdown;
 pub mod render;
+pub mod styles;
 pub mod term;
 
 /// Test-only counters for the work a frame does, so that "bounded" is

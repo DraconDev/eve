@@ -15,6 +15,7 @@ mod session;
 mod turn;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
+use eve_tui::styles::Roles;
 use std::path::Path;
 
 fn usage() -> ! {
@@ -275,6 +276,7 @@ fn main() {
         | CommandId::Loadout
         | CommandId::Tools
         | CommandId::Status
+        | CommandId::Styles
         | CommandId::Goal => {
             eprintln!(
                 "{}",
@@ -2095,6 +2097,35 @@ fn run_tui(root: &Path) {
         std::process::exit(1);
     });
 
+    // Semantic role styles: loaded from `~/.config/eve/styles.toml` if
+    // present and well-formed, otherwise the built-in defaults. A
+    // malformed file produces one banner line and the defaults stay;
+    // a reload does the same without leaving the session.
+    let styles_path = eve_config::credentials::default_path()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("styles.toml")));
+    let mut roles = eve_tui::styles::Roles::defaults();
+    if let Some(path) = styles_path.as_ref() {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&text);
+                roles = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+                for error in errors {
+                    chat.view
+                        .push_system(&format!("styles file: {error} (keeping defaults)"));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // No file: defaults kept silently.
+            }
+            Err(error) => {
+                chat.view.push_system(&format!(
+                    "styles file: cannot read {path:?}: {error} (keeping defaults)"
+                ));
+            }
+        }
+    }
+
     let mut guard = eve_tui::term::guard_stdout().unwrap_or_else(|error| {
         eprintln!("eve tui: {error}");
         std::process::exit(1);
@@ -2107,9 +2138,10 @@ fn run_tui(root: &Path) {
         });
 
     let redraw = |terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-                  view: &SessionView| {
+                  view: &SessionView,
+                  roles: &Roles| {
         let _ = terminal.draw(|frame| {
-            eve_tui::render::draw_in(frame, view, frame.area());
+            eve_tui::render::draw_in(frame, view, frame.area(), roles);
         });
     };
     // The first frame is not optional, and every later one waits for the
@@ -2117,6 +2149,52 @@ fn run_tui(root: &Path) {
     let mut needs_redraw = true;
 
     loop {
+        // The session queues driver-only commands like `styles reload`.
+        // Polled before input so a reload's banner is visible without
+        // waiting for the next key, and cleared before the loop body
+        // redraws so a queued command does not fire twice on a slow
+        // redraw path.
+        if let Some(command) = chat.take_driver_command() {
+            match command.as_str() {
+                "styles reload" => {
+                    let mut fresh = eve_tui::styles::Roles::defaults();
+                    if let Some(path) = styles_path.as_ref() {
+                        match std::fs::read_to_string(path) {
+                            Ok(text) => {
+                                let (overlay, errors) =
+                                    eve_tui::styles::parse_overlay_with_errors(&text);
+                                fresh =
+                                    eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+                                for error in errors {
+                                    chat.view.push_system(&format!(
+                                        "styles file: {error} (keeping defaults)"
+                                    ));
+                                }
+                                chat.view
+                                    .push_system(&format!("styles: reloaded from {path:?}"));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                chat.view.push_system(&format!(
+                                    "styles: no file at {path:?}; defaults kept"
+                                ));
+                            }
+                            Err(error) => {
+                                chat.view.push_system(&format!(
+                                    "styles: cannot read {path:?}: {error} (keeping defaults)"
+                                ));
+                            }
+                        }
+                    }
+                    roles = fresh;
+                    needs_redraw = true;
+                }
+                other => {
+                    chat.view
+                        .push_system(&format!("driver: unhandled command {other:?}"));
+                    needs_redraw = true;
+                }
+            }
+        }
         // The transcript's height is what a page is, and the rows above
         // it are how far the transcript reaches back, so the view is told
         // both before any key is read. It is pure geometry, not a second
@@ -2129,7 +2207,7 @@ fn run_tui(root: &Path) {
             eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, size.width, size.height));
         }
         if std::mem::take(&mut needs_redraw) {
-            redraw(&mut terminal, &chat.view);
+            redraw(&mut terminal, &chat.view, &roles);
         }
         let event = match event::read() {
             Ok(event) => event,
@@ -2154,7 +2232,7 @@ fn run_tui(root: &Path) {
                 // the surface, and a mouse event is never `Esc`. Routing
                 // it through anyway would put a key path in front of a
                 // gesture that has no key.
-                let mut draw = |view: &SessionView| redraw(&mut terminal, view);
+                let mut draw = |view: &SessionView| redraw(&mut terminal, view, &roles);
                 needs_redraw = chat.handle_key(input, &mut draw).redraw;
                 continue;
             }
@@ -2167,7 +2245,7 @@ fn run_tui(root: &Path) {
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        let mut draw = |view: &SessionView| redraw(&mut terminal, view);
+        let mut draw = |view: &SessionView| redraw(&mut terminal, view, &roles);
         let mut pump = CrosstermPump;
         let step = tui_step(&mut chat, key, &mut draw, &mut pump);
         if step.quit {

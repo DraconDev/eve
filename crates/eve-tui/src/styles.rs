@@ -1,0 +1,597 @@
+//! Semantic role styles for the terminal surface.
+//!
+//! Every line on the screen belongs to one of a fixed set of *roles*
+//! (assistant text, an error banner, a tool status row, ...). Each
+//! role has one `StyleSpec` the renderer consults, and the spec lives
+//! in a single `Roles` struct the operator can override from a file.
+//! The renderer never asks for color or modifier names directly; it
+//! only names a role.
+//!
+//! Naming follows Pi's `themes.md` convention — each role is a top
+//! level field on `Roles`. Unknown roles in the user's TOML are
+//! rejected with a name, not a number, and `defaults()` is the source
+//! of truth for what the operator is allowed to name. The file is
+//! a *partial* overlay: only the fields present in the file change,
+//! everything else stays at its default. This is what makes a
+//! malformed file recoverable: a typo in one role does not wipe
+//! the other thirteen.
+//!
+//! The host machine owns the spec; providers return plain text. The
+//! spec is loaded once at startup and reloaded by `/styles reload`.
+
+use ratatui::style::{Color, Modifier, Style};
+
+/// One role's drawing instructions. The fields are the orthogonal
+/// things every caller wants: bold, italic, dim, underline, reverse,
+/// foreground color, background color. Each is `None` by default and
+/// `None` means "inherit from the line's own style" — so a role can
+/// set only foreground without forcing bold on every line it draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleSpec {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub dim: Option<bool>,
+    pub underline: Option<bool>,
+    pub reverse: Option<bool>,
+    pub fg: Option<NamedColor>,
+    pub bg: Option<NamedColor>,
+}
+
+impl StyleSpec {
+    /// A blank spec that defers to the line's own style. Used for
+    /// roles whose visible difference is none (`palette_foreign`
+    /// before the operator customizes it).
+    pub const fn blank() -> Self {
+        Self {
+            bold: None,
+            italic: None,
+            dim: None,
+            underline: None,
+            reverse: None,
+            fg: None,
+            bg: None,
+        }
+    }
+
+    /// Resolve this spec over a base style: every `Some` field wins,
+    /// every `None` falls through. The base is the line's own style
+    /// (typically `Style::default()` for new lines).
+    pub fn resolve(&self, base: Style) -> Style {
+        let mut style = base;
+        if self.bold == Some(true) {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.italic == Some(true) {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if self.dim == Some(true) {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if self.underline == Some(true) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        if self.reverse == Some(true) {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        if let Some(fg) = self.fg {
+            style = style.fg(fg.into());
+        }
+        if let Some(bg) = self.bg {
+            style = style.bg(bg.into());
+        }
+        style
+    }
+}
+
+/// The sixteen named colors ratatui's palette distinguishes from
+/// `Rgb`. The set is closed: anything else is `Rgb`, which the
+/// user can express as a `#rrggbb` string and we do not currently
+/// support (the parser refuses it and keeps the default). New
+/// variants here need a matching TOML spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedColor {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    Gray,
+    DarkGray,
+    LightRed,
+    LightGreen,
+    LightYellow,
+    LightBlue,
+    LightMagenta,
+    LightCyan,
+}
+
+impl NamedColor {
+    /// Parse one of the sixteen names (case-insensitive, dash or
+    /// underscore between words). `None` means the user typed
+    /// something else; the caller keeps the default color for the
+    /// field.
+    fn parse(name: &str) -> Option<Self> {
+        use NamedColor::*;
+        let normalized = name.to_ascii_lowercase().replace(['-', ' '], "");
+        Some(match normalized.as_str() {
+            "black" => Black,
+            "red" => Red,
+            "green" => Green,
+            "yellow" => Yellow,
+            "blue" => Blue,
+            "magenta" => Magenta,
+            "cyan" => Cyan,
+            "white" => White,
+            "gray" | "grey" => Gray,
+            "darkgray" | "darkgrey" => DarkGray,
+            "lightred" => LightRed,
+            "lightgreen" => LightGreen,
+            "lightyellow" => LightYellow,
+            "lightblue" => LightBlue,
+            "lightmagenta" => LightMagenta,
+            "lightcyan" => LightCyan,
+            _ => return None,
+        })
+    }
+}
+
+impl From<NamedColor> for Color {
+    fn from(color: NamedColor) -> Self {
+        use Color::*;
+        match color {
+            NamedColor::Black => Black,
+            NamedColor::Red => Red,
+            NamedColor::Green => Green,
+            NamedColor::Yellow => Yellow,
+            NamedColor::Blue => Blue,
+            NamedColor::Magenta => Magenta,
+            NamedColor::Cyan => Cyan,
+            NamedColor::White => White,
+            NamedColor::Gray => Gray,
+            NamedColor::DarkGray => DarkGray,
+            NamedColor::LightRed => LightRed,
+            NamedColor::LightGreen => LightGreen,
+            NamedColor::LightYellow => LightYellow,
+            NamedColor::LightBlue => LightBlue,
+            NamedColor::LightMagenta => LightMagenta,
+            NamedColor::LightCyan => LightCyan,
+        }
+    }
+}
+
+/// One spec per role. The renderer pulls a role's spec by name
+/// (`roles.tool_running`, `roles.banner`, ...); the user overrides
+/// any of these in the styles file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Roles {
+    pub assistant: StyleSpec,
+    pub user: StyleSpec,
+    pub system: StyleSpec,
+    pub error: StyleSpec,
+    pub cancelled: StyleSpec,
+    pub tool_running: StyleSpec,
+    pub tool_done: StyleSpec,
+    pub tool_failed: StyleSpec,
+    pub approval_prompt: StyleSpec,
+    pub status_strip: StyleSpec,
+    pub palette_current: StyleSpec,
+    pub palette_destructive: StyleSpec,
+    pub palette_foreign: StyleSpec,
+    pub banner: StyleSpec,
+}
+
+impl Roles {
+    /// The default spec table. Every field is set, so the renderer
+    /// never sees a `None`-riddled spec.
+    pub fn defaults() -> Self {
+        let fg = |color: NamedColor| StyleSpec {
+            fg: Some(color),
+            ..StyleSpec::blank()
+        };
+        let bold = StyleSpec {
+            bold: Some(true),
+            ..StyleSpec::blank()
+        };
+        let reverse = StyleSpec {
+            reverse: Some(true),
+            ..StyleSpec::blank()
+        };
+        Self {
+            assistant: StyleSpec::blank(),
+            user: bold,
+            system: fg(NamedColor::DarkGray),
+            error: fg(NamedColor::LightRed),
+            cancelled: fg(NamedColor::Yellow),
+            tool_running: fg(NamedColor::Cyan),
+            tool_done: fg(NamedColor::Green),
+            tool_failed: fg(NamedColor::Red),
+            approval_prompt: reverse,
+            status_strip: fg(NamedColor::DarkGray),
+            palette_current: StyleSpec {
+                reverse: Some(true),
+                ..StyleSpec::blank()
+            },
+            palette_destructive: StyleSpec {
+                fg: Some(NamedColor::Red),
+                ..StyleSpec::blank()
+            },
+            palette_foreign: fg(NamedColor::Gray),
+            banner: StyleSpec {
+                fg: Some(NamedColor::White),
+                bg: Some(NamedColor::DarkGray),
+                ..StyleSpec::blank()
+            },
+        }
+    }
+
+    /// Read every field, returning a `(name, spec)` iterator in the
+    /// order the contract table lists them.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &StyleSpec)> {
+        [
+            ("assistant", &self.assistant),
+            ("user", &self.user),
+            ("system", &self.system),
+            ("error", &self.error),
+            ("cancelled", &self.cancelled),
+            ("tool_running", &self.tool_running),
+            ("tool_done", &self.tool_done),
+            ("tool_failed", &self.tool_failed),
+            ("approval_prompt", &self.approval_prompt),
+            ("status_strip", &self.status_strip),
+            ("palette_current", &self.palette_current),
+            ("palette_destructive", &self.palette_destructive),
+            ("palette_foreign", &self.palette_foreign),
+            ("banner", &self.banner),
+        ]
+        .into_iter()
+    }
+
+    /// Apply a parsed overlay: every `Some` from `overlay` wins, the
+    /// rest stays at the default for that field.
+    pub fn merged_with_overlay(&self, overlay: RolesOverlay) -> Self {
+        Roles {
+            assistant: merge_field(&self.assistant, overlay.assistant),
+            user: merge_field(&self.user, overlay.user),
+            system: merge_field(&self.system, overlay.system),
+            error: merge_field(&self.error, overlay.error),
+            cancelled: merge_field(&self.cancelled, overlay.cancelled),
+            tool_running: merge_field(&self.tool_running, overlay.tool_running),
+            tool_done: merge_field(&self.tool_done, overlay.tool_done),
+            tool_failed: merge_field(&self.tool_failed, overlay.tool_failed),
+            approval_prompt: merge_field(&self.approval_prompt, overlay.approval_prompt),
+            status_strip: merge_field(&self.status_strip, overlay.status_strip),
+            palette_current: merge_field(&self.palette_current, overlay.palette_current),
+            palette_destructive: merge_field(
+                &self.palette_destructive,
+                overlay.palette_destructive,
+            ),
+            palette_foreign: merge_field(&self.palette_foreign, overlay.palette_foreign),
+            banner: merge_field(&self.banner, overlay.banner),
+        }
+    }
+}
+
+fn merge_field(base: &StyleSpec, overlay: Option<StyleSpec>) -> StyleSpec {
+    let Some(overlay) = overlay else {
+        return base.clone();
+    };
+    StyleSpec {
+        bold: overlay.bold.or(base.bold),
+        italic: overlay.italic.or(base.italic),
+        dim: overlay.dim.or(base.dim),
+        underline: overlay.underline.or(base.underline),
+        reverse: overlay.reverse.or(base.reverse),
+        fg: overlay.fg.or(base.fg),
+        bg: overlay.bg.or(base.bg),
+    }
+}
+
+/// A user-provided override. Every field is `Option<StyleSpec>` so a
+/// partial file is a valid overlay. Parsed from `~/.config/eve/styles.toml`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RolesOverlay {
+    pub assistant: Option<StyleSpec>,
+    pub user: Option<StyleSpec>,
+    pub system: Option<StyleSpec>,
+    pub error: Option<StyleSpec>,
+    pub cancelled: Option<StyleSpec>,
+    pub tool_running: Option<StyleSpec>,
+    pub tool_done: Option<StyleSpec>,
+    pub tool_failed: Option<StyleSpec>,
+    pub approval_prompt: Option<StyleSpec>,
+    pub status_strip: Option<StyleSpec>,
+    pub palette_current: Option<StyleSpec>,
+    pub palette_destructive: Option<StyleSpec>,
+    pub palette_foreign: Option<StyleSpec>,
+    pub banner: Option<StyleSpec>,
+}
+
+fn parse_bool(role: &str, field: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!(
+            "role {role:?}: {field}={other:?} must be true or false"
+        )),
+    }
+}
+
+fn parse_color(role: &str, field: &str, raw: &str) -> Result<NamedColor, String> {
+    let raw = raw.trim().trim_matches('"').trim_matches('\'');
+    NamedColor::parse(raw)
+        .ok_or_else(|| format!("role {role:?}: {field}={raw:?} is not a known color"))
+}
+
+/// One role entry: the role name and its parsed spec.
+fn parse_role_entry(name: &str, body: &str) -> Result<StyleSpec, String> {
+    let mut spec = StyleSpec::blank();
+    // Walk `key = value, key = value, ...` skipping whitespace and one
+    // optional layer of `{ ... }` around the body. The expected format
+    // is `role_name = { key = value, ... }`.
+    let body = body
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(body)
+        .trim();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let bytes = body.as_bytes();
+    for (index, ch) in body.char_indices() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parse_one_field(name, &body[start..index], &mut spec)?;
+                start = index + 1;
+            }
+            _ => {}
+        }
+        // The `index` capture is needed for `start = index + 1` when
+        // depth is 0; the marker below keeps the lint happy without
+        // changing behaviour when we ignore the char.
+        let _ = index;
+        let _ = bytes;
+    }
+    if start < body.len() {
+        parse_one_field(name, &body[start..], &mut spec)?;
+    }
+    Ok(spec)
+}
+
+fn parse_one_field(role: &str, fragment: &str, spec: &mut StyleSpec) -> Result<(), String> {
+    let fragment = fragment.trim();
+    if fragment.is_empty() {
+        return Ok(());
+    }
+    let Some(eq) = fragment.find('=') else {
+        return Err(format!(
+            "role {role:?}: expected `key = value`, got {fragment:?}"
+        ));
+    };
+    let (key, value) = fragment.split_at(eq);
+    let key = key.trim();
+    let value = value[1..].trim();
+    match key {
+        "bold" => spec.bold = Some(parse_bool(role, "bold", value)?),
+        "italic" => spec.italic = Some(parse_bool(role, "italic", value)?),
+        "dim" => spec.dim = Some(parse_bool(role, "dim", value)?),
+        "underline" => spec.underline = Some(parse_bool(role, "underline", value)?),
+        "reverse" => spec.reverse = Some(parse_bool(role, "reverse", value)?),
+        "fg" => spec.fg = Some(parse_color(role, "fg", value)?),
+        "bg" => spec.bg = Some(parse_color(role, "bg", value)?),
+        // Unknown role field: ignored. The user's file might carry
+        // forward old fields across versions and silently dropping
+        // them is the right behavior.
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The known role names, in the order the contract table lists them.
+/// Used by the parser to validate and by `iter` to label every spec.
+const ROLES: &[(&str, &str)] = &[
+    ("assistant", "style applied to assistant text"),
+    ("user", "style applied to user text"),
+    ("system", "style applied to system messages"),
+    ("error", "style applied to an error banner"),
+    ("cancelled", "style applied to a cancelled banner"),
+    ("tool_running", "style applied to a tool running status"),
+    ("tool_done", "style applied to a tool done status"),
+    ("tool_failed", "style applied to a tool failed status"),
+    (
+        "approval_prompt",
+        "style applied to the approval prompt body",
+    ),
+    ("status_strip", "style applied to the status strip"),
+    (
+        "palette_current",
+        "style applied to the current palette row",
+    ),
+    ("palette_destructive", "style applied to a destructive row"),
+    ("palette_foreign", "style applied to a foreign-provider row"),
+    ("banner", "style applied to banner rows"),
+];
+
+/// Parse a full styles file body. The grammar is one line per role:
+///
+/// ```text
+/// role_name = { bold = true, fg = "red" }
+/// ```
+///
+/// Unknown roles (typos) are rejected with the offending name and the
+/// list of known roles. Malformed lines are skipped past — the file
+/// is partial so a typo in one role does not wipe the other thirteen.
+/// Lines that fail to parse are reported via [`parse_overlay_with_errors`].
+pub fn parse_overlay(text: &str) -> Result<RolesOverlay, String> {
+    let (overlay, errors) = parse_overlay_with_errors(text);
+    if let Some(error) = errors.into_iter().next() {
+        return Err(error);
+    }
+    Ok(overlay)
+}
+
+/// Same as [`parse_overlay`] but never fails on a single bad line:
+/// the caller collects the errors and shows one banner line per
+/// offender. Used by the loader, which keeps the rest of the file
+/// when one role is malformed.
+pub fn parse_overlay_with_errors(text: &str) -> (RolesOverlay, Vec<String>) {
+    let mut overlay = RolesOverlay::default();
+    let mut errors = Vec::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            continue;
+        };
+        let (name, body) = line.split_at(eq);
+        let name = name.trim();
+        let body = body[1..].trim();
+        if !ROLES.iter().any(|(known, _)| *known == name) {
+            errors.push(format!(
+                "styles:{}: unknown role {name:?}; expected one of: {}",
+                line_no + 1,
+                ROLES
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            continue;
+        }
+        match parse_role_entry(name, body) {
+            Ok(spec) => overlay_assign(&mut overlay, name, spec),
+            Err(error) => errors.push(format!("styles:{}: {error}", line_no + 1)),
+        }
+    }
+    (overlay, errors)
+}
+
+fn overlay_assign(overlay: &mut RolesOverlay, name: &str, spec: StyleSpec) {
+    match name {
+        "assistant" => overlay.assistant = Some(spec),
+        "user" => overlay.user = Some(spec),
+        "system" => overlay.system = Some(spec),
+        "error" => overlay.error = Some(spec),
+        "cancelled" => overlay.cancelled = Some(spec),
+        "tool_running" => overlay.tool_running = Some(spec),
+        "tool_done" => overlay.tool_done = Some(spec),
+        "tool_failed" => overlay.tool_failed = Some(spec),
+        "approval_prompt" => overlay.approval_prompt = Some(spec),
+        "status_strip" => overlay.status_strip = Some(spec),
+        "palette_current" => overlay.palette_current = Some(spec),
+        "palette_destructive" => overlay.palette_destructive = Some(spec),
+        "palette_foreign" => overlay.palette_foreign = Some(spec),
+        "banner" => overlay.banner = Some(spec),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_name_every_role() {
+        let defaults = Roles::defaults();
+        let names: Vec<&str> = defaults.iter().map(|(name, _)| name).collect();
+        for role in [
+            "assistant",
+            "user",
+            "system",
+            "error",
+            "cancelled",
+            "tool_running",
+            "tool_done",
+            "tool_failed",
+            "approval_prompt",
+            "status_strip",
+            "palette_current",
+            "palette_destructive",
+            "palette_foreign",
+            "banner",
+        ] {
+            assert!(names.contains(&role), "defaults() lacks {role}");
+        }
+    }
+
+    #[test]
+    fn overlay_only_changes_named_fields() {
+        let defaults = Roles::defaults();
+        let before_italic = defaults.user.italic;
+        let overlay = RolesOverlay {
+            user: Some(StyleSpec {
+                bold: Some(false),
+                ..StyleSpec::blank()
+            }),
+            ..RolesOverlay::default()
+        };
+        let merged = defaults.merged_with_overlay(overlay);
+        assert!(merged.user.bold == Some(false));
+        // Every other field on `user` keeps its default value.
+        assert_eq!(merged.user.italic, before_italic);
+        // Unrelated roles are untouched.
+        assert_eq!(merged.assistant, defaults.assistant);
+    }
+
+    #[test]
+    fn malformed_role_reports_the_role_name() {
+        let parsed = parse_overlay("user = \"oops\"");
+        assert!(parsed.is_err());
+        let error = parsed.unwrap_err();
+        assert!(error.contains("user"), "{error}");
+    }
+
+    #[test]
+    fn malformed_color_reports_field_and_name() {
+        let parsed = parse_overlay("error = { fg = \"fuchsia\" }");
+        assert!(parsed.is_err());
+        let error = parsed.unwrap_err();
+        assert!(
+            error.contains("error") && error.contains("fuchsia"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn unknown_role_rejects_with_a_name_list() {
+        let parsed = parse_overlay("bogus = { bold = true }");
+        assert!(parsed.is_err());
+        let error = parsed.unwrap_err();
+        assert!(error.contains("bogus"), "{error}");
+        assert!(
+            error.contains("assistant") && error.contains("banner"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn partial_file_keeps_unmentioned_fields_at_default() {
+        let defaults = Roles::defaults();
+        let merged = defaults
+            .clone()
+            .merged_with_overlay(parse_overlay("user = { fg = \"red\" }").unwrap());
+        assert_eq!(merged.user.fg, Some(NamedColor::Red));
+        assert_eq!(merged.user.bold, defaults.user.bold);
+    }
+
+    #[test]
+    fn malformed_field_is_skipped_but_others_apply() {
+        let defaults = Roles::defaults();
+        let (overlay, errors) = parse_overlay_with_errors(
+            "user = { fg = \"red\" }\nerror = { fg = \"fuchsia\" }\nbanner = { fg = \"blue\" }\n",
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("fuchsia"), "{errors:?}");
+        let merged = defaults.merged_with_overlay(overlay);
+        assert_eq!(merged.user.fg, Some(NamedColor::Red));
+        assert_eq!(merged.banner.fg, Some(NamedColor::Blue));
+        // `error` stayed at its default because the malformed line was
+        // skipped, not silently absorbed.
+        assert_eq!(merged.error, defaults.error);
+    }
+}

@@ -26,7 +26,7 @@
 //! every line of every message on every frame.
 
 /// What a run of characters is drawn as. The contract's table is the
-/// whole vocabulary; there is no "link" because there are no links.
+/// whole vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     /// Not marked: drawn with the line's own style.
@@ -39,6 +39,9 @@ pub enum Mark {
     Italic,
     /// `` `code` `` — distinct colour, contents literal.
     Code,
+    /// `[text](url)` — underlined text, the URL kept for the host so
+    /// click handling is a separate concern from rendering.
+    Link,
     /// The `> ` prefix of a quoted line — dimmed.
     Quote,
 }
@@ -48,11 +51,17 @@ pub enum Mark {
 /// Char ranges because that is what the wrap pass reports for its rows:
 /// a run measured in bytes would split a multi-byte glyph across two
 /// styles, or panic outright on a char boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub start: usize,
     pub end: usize,
     pub mark: Mark,
+    /// For `Mark::Link`, the source URL exactly as the assistant
+    /// wrote it (`https://...`, no resolving). For every other mark
+    /// this is `None`. The host decides whether to render it, dim it,
+    /// or hand it to a higher layer. Not `Copy` because the URL is
+    /// owned text and links are uncommon; runs are vector-stored anyway.
+    pub href: Option<String>,
 }
 
 /// A line's cleaned text plus the style runs over it.
@@ -224,6 +233,7 @@ fn interpret_line(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec<R
             let start = *at;
             push_text(out, at, rest);
             runs.push(Run {
+                href: None,
                 start,
                 end: *at,
                 mark: Mark::Heading,
@@ -237,6 +247,7 @@ fn interpret_line(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec<R
         let start = *at;
         push_text(out, at, "> ");
         runs.push(Run {
+            href: None,
             start,
             end: *at,
             mark: Mark::Quote,
@@ -271,6 +282,31 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
             .next()
             .expect("a cursor advanced by a whole char is on a char boundary");
         match character {
+            // `[text](url)` link. The text is rendered underlined; the
+            // url is stored verbatim on the run for the host to decide
+            // whether click handling, telemetry, or redacting will land.
+            // The opening `[` must not be inside a backtick code run, so
+            // the scan runs before the code arm below — which is the same
+            // order the inline markers are checked in, and the right one:
+            // a code run's contents are literal, so `[` inside `` `…` ``
+            // never opens a link. An unclosed `[` or `(` is a literal.
+            '[' => match parse_link(line, cursor) {
+                Some((text, href, end)) => {
+                    let start = *at;
+                    push_text(out, at, text);
+                    runs.push(Run {
+                        href: Some(href),
+                        start,
+                        end: *at,
+                        mark: Mark::Link,
+                    });
+                    cursor = end;
+                }
+                None => {
+                    push_char(out, at, '[');
+                    cursor += 1;
+                }
+            },
             // A code run's contents are literal: whatever markers are in
             // there are characters, which is the other half of the rule.
             '`' => match find_from(line, cursor + 1, '`') {
@@ -278,6 +314,7 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
                     let start = *at;
                     push_text(out, at, &line[cursor + 1..close]);
                     runs.push(Run {
+                        href: None,
                         start,
                         end: *at,
                         mark: Mark::Code,
@@ -299,6 +336,7 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
                         let start = *at;
                         push_text(out, at, &line[body..close]);
                         runs.push(Run {
+                            href: None,
                             start,
                             end: *at,
                             mark: Mark::Bold,
@@ -316,6 +354,7 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
                     let start = *at;
                     push_text(out, at, &line[cursor + 1..close]);
                     runs.push(Run {
+                        href: None,
                         start,
                         end: *at,
                         mark: Mark::Italic,
@@ -344,6 +383,60 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
 /// `cursor` only ever advances by a whole char.
 fn find_from(line: &str, from: usize, needle: char) -> Option<usize> {
     line[from..].find(needle).map(|offset| from + offset)
+}
+
+/// `[text](url)` at `cursor`. Returns the inner `text` (a slice into
+/// `line`), the URL (owned so the run's lifetime outlives the
+/// interpreter), and the byte offset past the closing `)`. None
+/// means "not a link", and the caller pushes the `[` as a literal
+/// and continues scanning — the same contract the other unclosed
+/// markers keep.
+///
+/// The bounds the parser enforces: both brackets must be on the same
+/// line (no multi-line links), the URL may not contain whitespace
+/// or an unmatched `)`, and an empty text or empty URL is not a
+/// link either. Anything that would have to invent a character to
+/// satisfy the form is a literal.
+fn parse_link(line: &str, cursor: usize) -> Option<(&str, String, usize)> {
+    let bytes = line.as_bytes();
+    let close_text = find_from(line, cursor + 1, ']')?;
+    if close_text == cursor + 1 {
+        return None;
+    }
+    let after = close_text + 1;
+    // The `(` between text and url is required. We don't allow the
+    // user to skip it (some markdown dialects do) because a link
+    // without one is a typo: a leading `(` would be in the URL,
+    // a missing one a literal — pick the louder failure.
+    if bytes.get(after) != Some(&b'(') {
+        return None;
+    }
+    let url_start = after + 1;
+    // The closing `)` is the *last* `)` on the line after the text, so
+    // a URL may contain parens (real ones do: wikipedia, RFCs, search
+    // queries). The single-line rule is what makes that well-defined:
+    // a real multi-line link would need bracket-paren balancing, which
+    // is not in the subset.
+    let close_url = line[url_start..]
+        .rfind(')')
+        .map(|offset| url_start + offset)?;
+    if close_url == url_start {
+        return None;
+    }
+    // The url is the bytes between `(` and the last `)`. A whitespace
+    // byte or a `<` (which is sometimes used to delimit a URL in
+    // markdown) is a hard stop — the link is malformed and the caller
+    // renders the whole thing literally.
+    let url_bytes = &bytes[url_start..close_url];
+    if url_bytes
+        .iter()
+        .any(|b| b.is_ascii_whitespace() || *b == b'<')
+    {
+        return None;
+    }
+    let text = &line[cursor + 1..close_text];
+    let url = std::str::from_utf8(url_bytes).ok()?.to_string();
+    Some((text, url, close_url + 1))
 }
 
 fn push_text(out: &mut String, at: &mut usize, text: &str) {
@@ -425,6 +518,26 @@ mod tests {
         // `> quote` at line start -> dimmed prefix run.
         assert_eq!(plain("> quoted"), "> quoted");
         assert_eq!(covered("> quoted"), vec![(Mark::Quote, "> ".to_string())]);
+
+        // `[text](url)` -> link run, url kept verbatim on the run.
+        let parsed = interpret("see [docs](https://example.com/runbook) here");
+        assert_eq!(parsed.text, "see docs here");
+        assert_eq!(
+            parsed
+                .runs
+                .iter()
+                .map(|run| (
+                    run.mark,
+                    parsed.text[run.start..run.end].to_string(),
+                    run.href.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(
+                Mark::Link,
+                "docs".to_string(),
+                Some("https://example.com/runbook")
+            )]
+        );
     }
 
     /// A fence hides its markers and makes the rows between literal.

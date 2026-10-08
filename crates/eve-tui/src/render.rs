@@ -11,6 +11,7 @@ use crate::layout::{
     display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
+use crate::styles::Roles;
 use eve_frontend::view::{ChatLine, DiffLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
@@ -24,12 +25,12 @@ use ratatui::Frame;
 /// There is no retained layout between frames: the caller recomputes
 /// `regions` and this function recomputes nothing, so the two cannot
 /// drift apart.
-pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
-    draw_transcript(frame, view, areas.transcript);
-    draw_tools(frame, view, areas.tools);
-    draw_permission(frame, view, areas.permission);
-    draw_banner(frame, view, areas.banner);
-    draw_input(frame, view, areas.input);
+pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles: &Roles) {
+    draw_transcript(frame, view, areas.transcript, roles);
+    draw_tools(frame, view, areas.tools, roles);
+    draw_permission(frame, view, areas.permission, roles);
+    draw_banner(frame, view, areas.banner, roles);
+    draw_input(frame, view, areas.input, roles);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
     //
@@ -38,7 +39,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions) {
     // are open the diff is the one that answers "what would change".
     draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
-    draw_palette(frame, view, areas.transcript);
+    draw_palette(frame, view, areas.transcript, roles);
 }
 
 /// The diff view: every applied edit, one row per diff line, coloured by
@@ -329,7 +330,7 @@ const MIN_HELP_WIDTH: u16 = 40;
 ///
 /// Short terminals clip the *list*, never the box: an operator gets a
 /// framed palette with fewer matches in it, not an unframed fragment.
-fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if !view.palette_is_open() || area.height == 0 || area.width == 0 {
         return;
     }
@@ -417,7 +418,17 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
             text.push_str(&format!("  [{}]", marks.join(" ")));
         }
         let style = if index == selected {
-            Style::default().add_modifier(Modifier::REVERSED)
+            // The palette's current row uses the `palette_current` role,
+            // a destructive one uses `palette_destructive`, and every
+            // other row falls through to `palette_foreign` so an
+            // off-provider model is visibly distinct.
+            if models && command.argument_hint == "destructive" {
+                roles.palette_destructive.resolve(Style::default())
+            } else if index == selected {
+                roles.palette_current.resolve(Style::default())
+            } else {
+                roles.palette_foreign.resolve(Style::default())
+            }
         } else {
             Style::default()
         };
@@ -447,8 +458,8 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect) {
 
 /// The regions for `view` in `area`, for callers that have not computed
 /// them yet.
-pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect) {
-    draw(frame, view, regions(area, view));
+pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+    draw(frame, view, regions(area, view), roles);
 }
 
 /// The transcript: one tagged row per line, wrapped continuation rows
@@ -458,7 +469,7 @@ pub fn draw_in(frame: &mut Frame, view: &SessionView, area: Rect) {
 /// transcript's length — so a long session costs the same per frame as
 /// a short one, unless the operator has scrolled: then the window moves
 /// up by the view's offset, bounded by the rows that exist.
-fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -519,7 +530,7 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
             skipped -= counted;
             continue;
         }
-        let rows = entry_rows(entry, area.width);
+        let rows = entry_rows(entry, area.width, roles);
         let dropped = skipped.min(u16::try_from(rows.len()).unwrap_or(u16::MAX));
         skipped -= dropped;
         let end = rows.len() - usize::from(dropped);
@@ -534,10 +545,10 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect) {
 
 /// One transcript line as rendered rows: the first row carries the role
 /// tag, continuation rows are bare text at column 0.
-fn entry_rows(entry: &ChatLine, width: u16) -> Vec<Line<'static>> {
+fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>> {
     #[cfg(test)]
     crate::test_counting::note_count();
-    let style = style_for(entry.role);
+    let style = style_for(entry.role, roles);
     let width = usize::from(width);
     let tag = tag_for(entry.role);
     let first_width = entry_text_width(entry, width);
@@ -640,7 +651,7 @@ fn spans_for_row(
     let mut cut = from;
     let mut index = *run_at;
     while index < runs.len() && runs[index].start < end {
-        let run = runs[index];
+        let run = &runs[index];
         let rs = run.start.max(start);
         if rs > cursor {
             let stop = byte_offset_after(text, cut, rs - cursor);
@@ -672,6 +683,19 @@ fn spans_for_row(
 /// line"; `Code` gets its own colour because the table says "distinct
 /// color", and a code run that differed from its surroundings by
 /// emphasis alone would not be scannable in a terminal.
+fn style_for_tool(status: &str, roles: &Roles) -> Style {
+    // The current tool row shows its name and a status word — the
+    // status word is colored per the role (running/done/failed),
+    // matching what the assistant line itself looks like.
+    let spec = match status {
+        "running" => &roles.tool_running,
+        "done" => &roles.tool_done,
+        "failed" => &roles.tool_failed,
+        _ => &roles.system,
+    };
+    spec.resolve(Style::default())
+}
+
 fn style_for_mark(mark: crate::markdown::Mark) -> Style {
     use crate::markdown::Mark;
     match mark {
@@ -679,16 +703,21 @@ fn style_for_mark(mark: crate::markdown::Mark) -> Style {
         Mark::Heading | Mark::Bold => Style::default().add_modifier(Modifier::BOLD),
         Mark::Italic => Style::default().add_modifier(Modifier::ITALIC),
         Mark::Code => Style::default().fg(Color::Cyan),
+        Mark::Link => Style::default()
+            .add_modifier(Modifier::UNDERLINED)
+            .fg(Color::Blue),
         Mark::Quote => Style::default().add_modifier(Modifier::DIM),
     }
 }
 
-fn style_for(role: Role) -> Style {
-    match role {
-        Role::Assistant => Style::default(),
-        Role::User => Style::default().add_modifier(Modifier::BOLD),
-        Role::System => Style::default().fg(Color::DarkGray),
-    }
+fn style_for(role: Role, roles: &Roles) -> Style {
+    let base = Style::default();
+    let spec = match role {
+        Role::Assistant => &roles.assistant,
+        Role::User => &roles.user,
+        Role::System => &roles.system,
+    };
+    spec.resolve(base)
 }
 
 /// Greedy word-aware wrap into rendered rows.
@@ -725,7 +754,7 @@ fn wrap_rows(text: &str, first_width: usize, width: usize) -> Vec<Vec<Span<'stat
 }
 
 /// One row per tool call, `name status`, hidden when there are none.
-fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
     }
@@ -736,20 +765,11 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect) {
         .map(|row| {
             Line::from(Span::styled(
                 format!("{} {}", row.name, row.status.token()),
-                style_for_tool(row.status.token()),
+                style_for_tool(row.status.token(), roles),
             ))
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), area);
-}
-
-fn style_for_tool(status: &str) -> Style {
-    match status {
-        "failed" => Style::default().fg(Color::Red),
-        "done" => Style::default().fg(Color::Green),
-        "running" => Style::default().fg(Color::Yellow),
-        _ => Style::default().fg(Color::DarkGray),
-    }
 }
 
 /// The approval hint, in its own region above the banner.
@@ -757,7 +777,7 @@ fn style_for_tool(status: &str) -> Style {
 /// The exact wording comes from the view model rather than from here:
 /// `y allow / n deny: …` is the contract's text, and duplicating it
 /// would be a chance for the two to disagree.
-fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     let Some(prompt) = view.permission() else {
         return;
     };
@@ -767,38 +787,39 @@ fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect) {
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             prompt.ask(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            roles.approval_prompt.resolve(Style::default()),
         ))),
         area,
     );
 }
 
 /// One line: `error: …` or `cancelled …`, hidden when there is none.
-fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
     }
     let Some(banner) = view.banner() else {
         return;
     };
-    let (prefix, text) = match banner {
-        eve_frontend::view::Banner::Error(text) => ("error: ", text),
-        eve_frontend::view::Banner::Cancelled(text) => ("cancelled ", text),
+    let (style, prefix, text) = match banner {
+        eve_frontend::view::Banner::Error(text) => {
+            (roles.error.resolve(Style::default()), "error: ", text)
+        }
+        eve_frontend::view::Banner::Cancelled(text) => (
+            roles.cancelled.resolve(Style::default()),
+            "cancelled ",
+            text,
+        ),
     };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{prefix}{text}"),
-            Style::default().fg(Color::Red),
-        ))),
+        Paragraph::new(Line::from(Span::styled(format!("{prefix}{text}"), style))),
         area,
     );
 }
 
 /// The bordered composer. Its height is already the caller's decision
 /// (see `layout::regions`), so this only draws.
-fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect) {
+fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles) {
     if area.height == 0 {
         return;
     }
@@ -954,7 +975,8 @@ mod tests {
                     width,
                     height,
                 };
-                draw_in(frame, view, area);
+                let roles = Roles::defaults();
+                draw_in(frame, view, area, &roles);
             })
             .expect("frame draws");
         terminal.backend().buffer().clone()
@@ -1572,7 +1594,7 @@ mod tests {
         let backend = TestBackend::new(area.width, area.height);
         let mut terminal = Terminal::new(backend).expect("test terminal opens");
         terminal
-            .draw(|frame| draw_in(frame, &view, area))
+            .draw(|frame| draw_in(frame, &view, area, &Roles::defaults()))
             .expect("frame draws");
         let position = terminal
             .get_cursor_position()
@@ -2275,7 +2297,7 @@ mod tests {
                     };
                     assert_eq!(
                         usize::from(entry_row_count(&entry, usize::from(width))),
-                        entry_rows(&entry, width).len(),
+                        entry_rows(&entry, width, &Roles::defaults()).len(),
                         "counted rows must equal drawn rows for role {role:?} \
                          and {text:?} at width {width}"
                     );
@@ -2947,7 +2969,7 @@ mod tests {
                 let drawn: usize = view
                     .lines()
                     .iter()
-                    .map(|line| usize::from(entry_rows(line, width).len()))
+                    .map(|line| usize::from(entry_rows(line, width, &Roles::defaults()).len()))
                     .sum();
                 assert_eq!(
                     usize::from(counted),
@@ -3160,10 +3182,11 @@ mod tests {
         let mut view = long_session(400);
         fitted(&mut view, width, height);
 
+        let roles = Roles::defaults();
         let all_rows: Vec<String> = view
             .lines()
             .iter()
-            .flat_map(|line| entry_rows(line, width))
+            .flat_map(|line| entry_rows(line, width, &roles))
             .map(|row| joined(&row.spans).trim_end().to_string())
             .collect();
         let transcript_height = usize::from(
@@ -3379,10 +3402,11 @@ mod tests {
             crate::layout::transcript_rows(&mut view, second);
             fitted(&mut view, width, height);
 
+            let roles = Roles::defaults();
             let all_rows: Vec<String> = view
                 .lines()
                 .iter()
-                .flat_map(|line| entry_rows(line, width))
+                .flat_map(|line| entry_rows(line, width, &roles))
                 .map(|row| joined(&row.spans).trim_end().to_string())
                 .collect();
             let offset = view.max_scroll() / 2;

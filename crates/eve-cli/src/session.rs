@@ -1958,6 +1958,9 @@ pub(crate) struct ChatSession {
     /// both land in [`Self::agent_loop_cancel`], which raises it here. A
     /// fresh flag per turn keeps the latch from cancelling the next fan-out.
     fanout_stop: eve_fanout::StopFlag,
+    /// Driver-only command set by slash commands like /styles reload;
+    /// the driver loop polls `take_driver_command` once per frame.
+    driver_command: Option<String>,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -2090,6 +2093,10 @@ impl ChatSession {
             turn_buffer: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
+            // Driver-only command set by slash commands like /styles
+            // reload; the driver loop polls `take_driver_command` once
+            // per frame and runs whatever it sees.
+            driver_command: None,
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -4255,6 +4262,7 @@ impl ChatSession {
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
+            CommandId::Styles => self.cmd_styles(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -4323,10 +4331,26 @@ impl ChatSession {
         ));
     }
 
+    /// Take the pending driver command and clear it, so each fires once.
+    pub(crate) fn take_driver_command(&mut self) -> Option<String> {
+        self.driver_command.take()
+    }
+
     fn cmd_tools(&mut self) {
         let tools = self.agent_loop.tool_names();
         self.view
             .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
+    }
+
+    /// `/styles [reload]` — print the loaded role table or queue a
+    /// reload for the driver. The driver reads `take_driver_command`
+    /// on its next iteration; the session never touches the file
+    /// itself because that is the driver's home, not the session's.
+    fn cmd_styles(&mut self) {
+        // The session never reads the file: it just asks the driver
+        // to re-read. The driver posts a system line on success or
+        // failure, so the session side stays silent here.
+        self.driver_command = Some("styles reload".to_string());
     }
 
     fn cmd_status(&mut self) {
@@ -8485,6 +8509,7 @@ mod tests {
                 "policy",
                 "restore",
                 "status",
+                "styles",
                 "tools",
                 "trust",
                 "undo"
@@ -8591,7 +8616,14 @@ mod tests {
             let backend = TestBackend::new(80, 24);
             let mut terminal = Terminal::new(backend).expect("test terminal");
             terminal
-                .draw(|frame| eve_tui::render::draw_in(frame, view, frame.area()))
+                .draw(|frame| {
+                    eve_tui::render::draw_in(
+                        frame,
+                        view,
+                        frame.area(),
+                        &eve_tui::styles::Roles::defaults(),
+                    )
+                })
                 .expect("frame draws");
             (0..24)
                 .map(|y| {
@@ -9327,7 +9359,14 @@ mod tests {
             let area = ratatui::layout::Rect::new(0, 0, 80, 24);
             eve_tui::layout::fit_scroll(&mut view_again, area);
             terminal
-                .draw(|frame| eve_tui::render::draw_in(frame, &view_again, frame.area()))
+                .draw(|frame| {
+                    eve_tui::render::draw_in(
+                        frame,
+                        &view_again,
+                        frame.area(),
+                        &eve_tui::styles::Roles::defaults(),
+                    )
+                })
                 .expect("frame draws");
             let drawn: String = (0..24)
                 .map(|y| {

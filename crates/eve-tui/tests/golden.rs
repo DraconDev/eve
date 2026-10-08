@@ -38,6 +38,7 @@ use ratatui::Terminal;
 
 use eve_tui::layout::overlay_body_height;
 use eve_tui::render::draw_in;
+use eve_tui::styles::Roles;
 
 /// The size every golden is rendered at. Fixed, because a golden at a
 /// fixed size is reviewable in a diff; the resize matrix is a separate
@@ -350,7 +351,7 @@ fn draw_at(view: &SessionView, width: u16, height: u16) -> Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area()))
+        .draw(|frame| draw_in(frame, view, frame.area(), &Roles::defaults()))
         .expect("the frame draws");
     terminal.backend().buffer().clone()
 }

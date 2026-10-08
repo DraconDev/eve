@@ -343,7 +343,14 @@ fn the_help_overlay_draws_what_eve_help_prints() {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     terminal
-        .draw(|frame| eve_tui::render::draw_in(frame, &view, frame.area()))
+        .draw(|frame| {
+            eve_tui::render::draw_in(
+                frame,
+                &view,
+                frame.area(),
+                &eve_tui::styles::Roles::defaults(),
+            )
+        })
         .expect("frame draws");
     let buffer = terminal.backend().buffer().clone();
     let drawn: Vec<String> = (0..height)
