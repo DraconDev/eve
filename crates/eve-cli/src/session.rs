@@ -4262,7 +4262,7 @@ impl ChatSession {
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
-            CommandId::Styles => self.cmd_styles(),
+            CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -4342,15 +4342,27 @@ impl ChatSession {
             .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
     }
 
-    /// `/styles [reload]` — print the loaded role table or queue a
-    /// reload for the driver. The driver reads `take_driver_command`
-    /// on its next iteration; the session never touches the file
-    /// itself because that is the driver's home, not the session's.
-    fn cmd_styles(&mut self) {
-        // The session never reads the file: it just asks the driver
-        // to re-read. The driver posts a system line on success or
-        // failure, so the session side stays silent here.
-        self.driver_command = Some("styles reload".to_string());
+    /// `/styles [show|reload|reset]` — the session never touches the
+    /// file itself because that is the driver's home, not the
+    /// session's. Bare `/styles` and `show` ask the driver to print
+    /// the loaded role table; `reload` asks it to re-read the file;
+    /// `reset` asks it to restore defaults. The driver reads
+    /// `take_driver_command` on its next iteration and posts one
+    /// system line per request, so the session side stays silent here
+    /// except for usage errors it can answer itself.
+    fn cmd_styles(&mut self, arg: Option<&str>) {
+        let command = match arg {
+            None | Some("show") => "styles show",
+            Some("reload") => "styles reload",
+            Some("reset") => "styles reset",
+            Some(other) => {
+                self.view.push_system(&format!(
+                    "usage: /styles [show|reload|reset] (got {other:?})"
+                ));
+                return;
+            }
+        };
+        self.driver_command = Some(command.to_string());
     }
 
     fn cmd_status(&mut self) {
@@ -8515,6 +8527,65 @@ mod tests {
                 "undo"
             ],
             "and these exist only inside a session"
+        );
+    }
+
+    #[test]
+    fn styles_dispatch_queues_one_driver_command_per_spelling() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        // Bare `/styles` shows the table: the driver prints it, so the
+        // session queues the request and stays silent itself.
+        chat.run_slash("/styles");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("styles show"),
+            "bare /styles asks the driver to print the table"
+        );
+        chat.run_slash("/styles show");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("styles show"),
+            "explicit show is the same request"
+        );
+        chat.run_slash("/styles reload");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("styles reload"),
+            "reload asks the driver to re-read the file"
+        );
+        chat.run_slash("/styles reset");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("styles reset"),
+            "reset asks the driver to restore defaults"
+        );
+        // Each queued command fires once: taking clears it.
+        assert!(
+            chat.take_driver_command().is_none(),
+            "a queued command does not fire twice"
+        );
+    }
+
+    #[test]
+    fn styles_rejects_an_unknown_subcommand_with_usage() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/styles frob");
+        assert!(
+            chat.take_driver_command().is_none(),
+            "usage errors never reach the driver"
+        );
+        let text = chat
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("usage: /styles [show|reload|reset]"),
+            "the transcript names the spellings: {text}"
         );
     }
 

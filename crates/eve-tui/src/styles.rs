@@ -53,6 +53,37 @@ impl StyleSpec {
         }
     }
 
+    /// One line for `/styles show`: the set fields in file spelling
+    /// (`bold fg=red`), or `default` when the spec sets nothing. An
+    /// explicit `false` prints as `no-bold` and friends, so a table
+    /// row the operator wrote stays visible as written.
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (name, flag) in [
+            ("bold", self.bold),
+            ("italic", self.italic),
+            ("dim", self.dim),
+            ("underline", self.underline),
+            ("reverse", self.reverse),
+        ] {
+            match flag {
+                Some(true) => parts.push(name.to_string()),
+                Some(false) => parts.push(format!("no-{name}")),
+                None => {}
+            }
+        }
+        if let Some(fg) = self.fg {
+            parts.push(format!("fg={:?}", fg).to_ascii_lowercase());
+        }
+        if let Some(bg) = self.bg {
+            parts.push(format!("bg={:?}", bg).to_ascii_lowercase());
+        }
+        if parts.is_empty() {
+            return "default".to_string();
+        }
+        parts.join(" ")
+    }
+
     /// Resolve this spec over a base style: every `Some` field wins,
     /// every `None` falls through. The base is the line's own style
     /// (typically `Style::default()` for new lines).
@@ -225,6 +256,15 @@ impl Roles {
                 ..StyleSpec::blank()
             },
         }
+    }
+
+    /// One `name: spec` line per role, in contract order, for
+    /// `/styles show`. The table is the operator's proof of what is
+    /// loaded: defaults print as `default`, overrides as their fields.
+    pub fn describe(&self) -> Vec<String> {
+        self.iter()
+            .map(|(name, spec)| format!("{name}: {}", spec.describe()))
+            .collect()
     }
 
     /// Read every field, returning a `(name, spec)` iterator in the
@@ -434,9 +474,11 @@ pub fn parse_overlay(text: &str) -> Result<RolesOverlay, String> {
 }
 
 /// Same as [`parse_overlay`] but never fails on a single bad line:
-/// the caller collects the errors and shows one banner line per
-/// offender. Used by the loader, which keeps the rest of the file
-/// when one role is malformed.
+/// the caller collects the errors and reports them. Used by the
+/// loader, which applies a file atomically — any bad line discards
+/// the whole overlay and the loader reports exactly one line — so
+/// the partial overlay here is only ever applied when `errors` is
+/// empty.
 pub fn parse_overlay_with_errors(text: &str) -> (RolesOverlay, Vec<String>) {
     let mut overlay = RolesOverlay::default();
     let mut errors = Vec::new();

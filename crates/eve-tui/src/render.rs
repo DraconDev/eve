@@ -31,6 +31,7 @@ pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles: &Roles
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
     draw_input(frame, view, areas.input, roles);
+    draw_status(frame, view, areas.status, roles);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
     //
@@ -417,20 +418,20 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
         } else {
             text.push_str(&format!("  [{}]", marks.join(" ")));
         }
+        // The palette's current row uses the `palette_current` role,
+        // a destructive model-picked row uses `palette_destructive`,
+        // and every other row falls through to `palette_foreign` so
+        // an off-provider model is visibly distinct. (The inner
+        // `else` used to sit inside the `selected` arm, where it could
+        // never fire and every unselected row drew unstyled.)
         let style = if index == selected {
-            // The palette's current row uses the `palette_current` role,
-            // a destructive one uses `palette_destructive`, and every
-            // other row falls through to `palette_foreign` so an
-            // off-provider model is visibly distinct.
             if models && command.argument_hint == "destructive" {
                 roles.palette_destructive.resolve(Style::default())
-            } else if index == selected {
-                roles.palette_current.resolve(Style::default())
             } else {
-                roles.palette_foreign.resolve(Style::default())
+                roles.palette_current.resolve(Style::default())
             }
         } else {
-            Style::default()
+            roles.palette_foreign.resolve(Style::default())
         };
         rows.push(Line::from(Span::styled(text, style)));
     }
@@ -794,6 +795,11 @@ fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
 }
 
 /// One line: `error: …` or `cancelled …`, hidden when there is none.
+///
+/// The generic `banner` role is the base layer of the whole region:
+/// the error/cancelled roles resolve *over* it, so an override of
+/// `banner` repaints the strip whatever the variant, and the variant
+/// roles only tint their own kind.
 fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
@@ -801,18 +807,35 @@ fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
     let Some(banner) = view.banner() else {
         return;
     };
+    let base = roles.banner.resolve(Style::default());
     let (style, prefix, text) = match banner {
-        eve_frontend::view::Banner::Error(text) => {
-            (roles.error.resolve(Style::default()), "error: ", text)
+        eve_frontend::view::Banner::Error(text) => (roles.error.resolve(base), "error: ", text),
+        eve_frontend::view::Banner::Cancelled(text) => {
+            (roles.cancelled.resolve(base), "cancelled ", text)
         }
-        eve_frontend::view::Banner::Cancelled(text) => (
-            roles.cancelled.resolve(Style::default()),
-            "cancelled ",
-            text,
-        ),
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(format!("{prefix}{text}"), style))),
+        area,
+    );
+}
+
+/// One status line at the very bottom while the session publishes a
+/// snapshot, hidden otherwise. The snapshot's own `line()` is the
+/// wording; the role is only the paint — this is the surface the
+/// `status_strip` role styles.
+fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+    if area.height == 0 {
+        return;
+    }
+    let Some(status) = view.status() else {
+        return;
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            status.line(),
+            roles.status_strip.resolve(Style::default()),
+        ))),
         area,
     );
 }
@@ -957,8 +980,10 @@ fn cell_position(inner: Rect, row: usize, column: usize) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
+    use crate::styles::{NamedColor, StyleSpec};
     use eve_frontend::view::{
-        CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand, ToolStatus,
+        CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand, StatusSnapshot,
+        ToolStatus,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1076,6 +1101,176 @@ mod tests {
         assert!(
             text.contains("y allow / n deny: allow shell rm -rf /tmp/x?"),
             "the approval wording comes from the view model: {text}"
+        );
+    }
+
+    /// Draw with an explicit role table: `draw_view` bakes in the
+    /// defaults, and a role test needs both sides of the comparison.
+    fn draw_with(view: &SessionView, roles: &Roles) -> Buffer {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| {
+                draw_in(
+                    frame,
+                    view,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 80,
+                        height: 24,
+                    },
+                    roles,
+                );
+            })
+            .expect("frame draws");
+        terminal.backend().buffer().clone()
+    }
+
+    /// A spec no default resembles (white on black, every modifier):
+    /// resolving it over any base yields cells the default draw lacks,
+    /// so a buffer that does not change proves the role is never read.
+    fn loud() -> StyleSpec {
+        StyleSpec {
+            bold: Some(true),
+            italic: Some(true),
+            dim: Some(true),
+            underline: Some(true),
+            reverse: Some(true),
+            fg: Some(NamedColor::White),
+            bg: Some(NamedColor::Black),
+        }
+    }
+
+    /// Whether overriding one role repaints the frame. Same view,
+    /// same geometry, one field changed: identical buffers mean the
+    /// renderer never consults that role.
+    fn role_repaints(view: &SessionView, tweak: impl FnOnce(&mut Roles)) -> bool {
+        let plain = draw_with(view, &Roles::defaults());
+        let mut roles = Roles::defaults();
+        tweak(&mut roles);
+        plain != draw_with(view, &roles)
+    }
+
+    /// Every named role repaints the frame it styles — fourteen
+    /// surfaces, fourteen overrides, fourteen diffs. This is the test
+    /// the role table's existence claim rests on: `defaults()` proving
+    /// the fields exist is necessary and not sufficient.
+    #[test]
+    fn every_role_repaints_the_frame_it_styles() {
+        let mut turn = view_with_a_turn();
+        turn.push_system("disk cache warmed");
+        assert!(
+            role_repaints(&turn, |roles| roles.assistant = loud()),
+            "the assistant role paints assistant rows"
+        );
+        assert!(
+            role_repaints(&turn, |roles| roles.user = loud()),
+            "the user role paints user rows"
+        );
+        assert!(
+            role_repaints(&turn, |roles| roles.system = loud()),
+            "the system role paints system rows"
+        );
+
+        let mut error_view = SessionView::new();
+        error_view.show_error("tool execution failed");
+        assert!(
+            role_repaints(&error_view, |roles| roles.error = loud()),
+            "the error role paints the error banner"
+        );
+        // The generic banner is the base layer under the variant
+        // tint: overriding it alone must still repaint the strip.
+        assert!(
+            role_repaints(&error_view, |roles| roles.banner = loud()),
+            "the banner role is the base layer of the banner region"
+        );
+
+        let mut cancelled_view = SessionView::new();
+        cancelled_view.show_cancelled("operator stopped it");
+        assert!(
+            role_repaints(&cancelled_view, |roles| roles.cancelled = loud()),
+            "the cancelled role paints the cancelled banner"
+        );
+
+        let mut running = SessionView::new();
+        running.set_tool("bash", ToolStatus::Running);
+        assert!(
+            role_repaints(&running, |roles| roles.tool_running = loud()),
+            "the tool_running role paints a running row"
+        );
+        let mut done = SessionView::new();
+        done.set_tool("bash", ToolStatus::Done);
+        assert!(
+            role_repaints(&done, |roles| roles.tool_done = loud()),
+            "the tool_done role paints a finished row"
+        );
+        let mut failed = SessionView::new();
+        failed.set_tool("bash", ToolStatus::Failed);
+        assert!(
+            role_repaints(&failed, |roles| roles.tool_failed = loud()),
+            "the tool_failed role paints a failed row"
+        );
+
+        let mut approval = SessionView::new();
+        approval.show_permission("shell", "rm -rf /tmp/x");
+        assert!(
+            role_repaints(&approval, |roles| roles.approval_prompt = loud()),
+            "the approval_prompt role paints the permission hint"
+        );
+
+        let mut status = SessionView::new();
+        status.set_status(StatusSnapshot {
+            loadout: "coding".into(),
+            provider: "loopback".into(),
+            model: "smoke".into(),
+            trust: "undecided".into(),
+            policy: "ask".into(),
+            phase: "run".into(),
+            status: "idle".into(),
+            hints: String::new(),
+        });
+        assert!(
+            role_repaints(&status, |roles| roles.status_strip = loud()),
+            "the status_strip role paints the status strip"
+        );
+        let text = text_of(&draw_with(&status, &Roles::defaults()));
+        assert!(
+            text.contains("loadout=coding"),
+            "the strip shows the snapshot's own line: {text}"
+        );
+
+        let mut palette = SessionView::new();
+        palette.set_palette_commands(palette_commands());
+        palette.palette_mut().open();
+        assert!(
+            role_repaints(&palette, |roles| roles.palette_current = loud()),
+            "the palette_current role paints the selected row"
+        );
+        assert!(
+            role_repaints(&palette, |roles| roles.palette_foreign = loud()),
+            "the palette_foreign role paints the unselected rows"
+        );
+
+        // The destructive mark only fires in the model picker, on the
+        // entry carrying the destructive hint — the one production
+        // surface that reaches the branch.
+        let mut models = SessionView::new();
+        models.palette_mut().open_models(vec![
+            PaletteCommand::new(
+                "doom",
+                "destructive",
+                "lab",
+                "lab",
+                "model",
+                "cached",
+                false,
+            ),
+            PaletteCommand::new("safe", "", "lab", "lab", "model", "cached", false),
+        ]);
+        assert!(
+            role_repaints(&models, |roles| roles.palette_destructive = loud()),
+            "the palette_destructive role paints the destructive model row"
         );
     }
 

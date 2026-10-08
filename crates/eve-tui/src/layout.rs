@@ -23,6 +23,10 @@ pub struct Regions {
     pub permission: Rect,
     pub banner: Rect,
     pub input: Rect,
+    /// One status row at the very bottom when the session published a
+    /// snapshot, zero rows otherwise. It is first from the bottom so
+    /// the composer keeps its anchor above the strip.
+    pub status: Rect,
 }
 
 impl Regions {
@@ -33,6 +37,7 @@ impl Regions {
             + self.permission.height
             + self.banner.height
             + self.input.height
+            + self.status.height
     }
 }
 
@@ -686,9 +691,9 @@ pub const fn overlay_body_height(height: u16) -> u16 {
     height.saturating_sub(2)
 }
 
-/// Splits the frame bottom-up: input first, then the permission hint,
-/// then the banner, then the tool strip, and the transcript takes what
-/// is left over.
+/// Splits the frame bottom-up: the status strip first when a snapshot
+/// is published, then input, then the permission hint, then the banner,
+/// then the tool strip, and the transcript takes what is left over.
 ///
 /// The order is the priority order from the contract. Under pressure
 /// the transcript is what gives way — never the actionable words.
@@ -698,6 +703,20 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     // already is.
     let mut remaining = area.height;
     let mut row = area.y + area.height;
+
+    // The status strip is the bottom-most row and only exists while a
+    // snapshot is published: popping it first keeps the composer
+    // anchored in the same place whether the strip is there or not,
+    // and a quiet view keeps every row for the transcript.
+    let status_height = u16::from(u8::from(view.status().is_some())).min(remaining);
+    remaining -= status_height;
+    row -= status_height;
+    let status = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: status_height,
+    };
 
     // Input grows with a wrapped draft; it is never truncated while the
     // transcript still has rows to yield.
@@ -760,6 +779,7 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         permission,
         banner,
         input,
+        status,
     }
 }
 

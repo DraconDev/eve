@@ -2058,6 +2058,38 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// Terminal restoration is the guard's job, not this function's:
 /// `guard_stdout` gives the alternate screen and cooked mode back on a
 /// clean return, an early exit and an unwind alike.
+/// Strict styles application over the built-in defaults: a clean file
+/// merges and returns the roles to install; a file with any bad line
+/// applies nothing (`None`) and reports exactly one line naming the
+/// first problem and how many there were. `announce_ok` is the
+/// reload path's "reloaded from …" line; startup passes false so a
+/// clean file stays silent. The caller keeps its current roles when
+/// this returns `None` — startup keeps defaults, reload keeps whatever
+/// is on screen — so one malformed role can never half-repaint the
+/// surface.
+fn apply_styles_text(
+    path: &std::path::Path,
+    text: &str,
+    announce_ok: bool,
+) -> (Option<Roles>, Option<String>) {
+    let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(text);
+    if errors.is_empty() {
+        let roles = Roles::defaults().merged_with_overlay(overlay);
+        let message = announce_ok.then(|| format!("styles: reloaded from {path:?}"));
+        return (Some(roles), message);
+    }
+    let first = &errors[0];
+    let message = if errors.len() == 1 {
+        format!("styles: 1 problem in {path:?}, keeping current styles: {first}")
+    } else {
+        format!(
+            "styles: {} problems in {path:?}, keeping current styles (first: {first})",
+            errors.len()
+        )
+    };
+    (None, Some(message))
+}
+
 fn run_tui(root: &Path) {
     use crossterm::event::{self, Event, KeyEventKind};
     use eve_frontend::view::SessionView;
@@ -2098,9 +2130,10 @@ fn run_tui(root: &Path) {
     });
 
     // Semantic role styles: loaded from `~/.config/eve/styles.toml` if
-    // present and well-formed, otherwise the built-in defaults. A
-    // malformed file produces one banner line and the defaults stay;
-    // a reload does the same without leaving the session.
+    // present and well-formed, otherwise the built-in defaults. The
+    // file applies atomically — any bad line discards the whole file
+    // and exactly one line is posted — and a reload does the same
+    // without leaving the session.
     let styles_path = eve_config::credentials::default_path()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("styles.toml")));
@@ -2108,11 +2141,14 @@ fn run_tui(root: &Path) {
     if let Some(path) = styles_path.as_ref() {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&text);
-                roles = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-                for error in errors {
-                    chat.view
-                        .push_system(&format!("styles file: {error} (keeping defaults)"));
+                // Startup announces only failure: a clean file is the
+                // expected case and needs no transcript noise.
+                let (applied, message) = apply_styles_text(path, &text, false);
+                if let Some(applied) = applied {
+                    roles = applied;
+                }
+                if let Some(message) = message {
+                    chat.view.push_system(&message);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2120,7 +2156,7 @@ fn run_tui(root: &Path) {
             }
             Err(error) => {
                 chat.view.push_system(&format!(
-                    "styles file: cannot read {path:?}: {error} (keeping defaults)"
+                    "styles: cannot read {path:?}: {error} (keeping defaults)"
                 ));
             }
         }
@@ -2156,22 +2192,27 @@ fn run_tui(root: &Path) {
         // redraw path.
         if let Some(command) = chat.take_driver_command() {
             match command.as_str() {
+                "styles show" => {
+                    for line in roles.describe() {
+                        chat.view.push_system(&format!("styles: {line}"));
+                    }
+                    needs_redraw = true;
+                }
                 "styles reload" => {
-                    let mut fresh = eve_tui::styles::Roles::defaults();
-                    if let Some(path) = styles_path.as_ref() {
-                        match std::fs::read_to_string(path) {
+                    match styles_path.as_ref() {
+                        None => {
+                            chat.view
+                                .push_system("styles: no styles file location; defaults kept");
+                        }
+                        Some(path) => match std::fs::read_to_string(path) {
                             Ok(text) => {
-                                let (overlay, errors) =
-                                    eve_tui::styles::parse_overlay_with_errors(&text);
-                                fresh =
-                                    eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-                                for error in errors {
-                                    chat.view.push_system(&format!(
-                                        "styles file: {error} (keeping defaults)"
-                                    ));
+                                let (applied, message) = apply_styles_text(path, &text, true);
+                                if let Some(applied) = applied {
+                                    roles = applied;
                                 }
-                                chat.view
-                                    .push_system(&format!("styles: reloaded from {path:?}"));
+                                if let Some(message) = message {
+                                    chat.view.push_system(&message);
+                                }
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 chat.view.push_system(&format!(
@@ -2180,12 +2221,16 @@ fn run_tui(root: &Path) {
                             }
                             Err(error) => {
                                 chat.view.push_system(&format!(
-                                    "styles: cannot read {path:?}: {error} (keeping defaults)"
+                                    "styles: cannot read {path:?}: {error} (keeping current styles)"
                                 ));
                             }
-                        }
+                        },
                     }
-                    roles = fresh;
+                    needs_redraw = true;
+                }
+                "styles reset" => {
+                    roles = Roles::defaults();
+                    chat.view.push_system("styles: reset to defaults");
                     needs_redraw = true;
                 }
                 other => {
@@ -3415,5 +3460,63 @@ mod registry_tests {
         assert!(error.contains("partially unavailable"), "{error}");
         assert!(error.contains("ready provider: ready"), "{error}");
         assert!(error.contains("stale: no cached model"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod styles_tests {
+    use super::apply_styles_text;
+    use std::path::Path;
+
+    fn path() -> &'static Path {
+        Path::new("/tmp/eve-styles-test/styles.toml")
+    }
+
+    #[test]
+    fn clean_file_applies_and_announces_on_reload() {
+        let (applied, message) = apply_styles_text(path(), "user = { fg = \"red\" }\n", true);
+        let applied = applied.expect("clean file applies");
+        assert_eq!(
+            applied.user.fg,
+            Some(eve_tui::styles::NamedColor::Red),
+            "the override lands on the role"
+        );
+        assert_eq!(
+            applied.assistant,
+            eve_tui::styles::Roles::defaults().assistant,
+            "unmentioned roles stay default"
+        );
+        let message = message.expect("reload announces success");
+        assert!(message.contains("reloaded"), "{message}");
+    }
+
+    #[test]
+    fn clean_file_at_startup_applies_silently() {
+        let (applied, message) = apply_styles_text(path(), "user = { fg = \"red\" }\n", false);
+        assert!(applied.is_some(), "startup applies a clean file");
+        assert!(message.is_none(), "startup stays silent on success");
+    }
+
+    #[test]
+    fn one_bad_line_discards_the_whole_file_in_one_line() {
+        let text =
+            "user = { fg = \"red\" }\nerror = { fg = \"fuchsia\" }\nbogus = { bold = true }\n";
+        let (applied, message) = apply_styles_text(path(), text, true);
+        assert!(
+            applied.is_none(),
+            "a malformed file applies nothing, not the valid lines"
+        );
+        let message = message.expect("one line is posted");
+        assert!(message.contains("2 problems"), "{message}");
+        assert!(message.contains("fuchsia"), "first error named: {message}");
+        assert!(
+            message.contains("keeping current styles"),
+            "the surface is untouched: {message}"
+        );
+        assert_eq!(
+            message.lines().count(),
+            1,
+            "exactly one banner line, not one per offender"
+        );
     }
 }
