@@ -2464,9 +2464,13 @@ impl ChatSession {
         let mut draw = |_: &ChatView| {};
         let calls_before = self.calls.borrow().len();
         // Same fork as the Enter branch: slash lines run commands,
-        // everything else submits a turn.
+        // everything else submits a turn. `/quit` is a session-surface
+        // request that has no meaning headless, so it is refused here
+        // rather than silently ending a queue run.
         if text.starts_with('/') {
-            self.run_slash(text);
+            if self.run_slash(text).quit {
+                return Err("cannot /quit from a headless turn".to_string());
+            }
         } else {
             self.submit(text, &mut draw);
         }
@@ -3042,8 +3046,7 @@ impl ChatSession {
         if self.view.palette_is_open() {
             let redraw = match self.view.handle_palette_key(key) {
                 PaletteAction::Dispatch(line) => {
-                    self.run_slash(&line);
-                    true
+                    return self.run_slash(&line);
                 }
                 PaletteAction::Close | PaletteAction::Updated => true,
                 PaletteAction::Ignored => false,
@@ -3059,7 +3062,7 @@ impl ChatSession {
                 return KeyResult::NOTHING;
             }
             if text.starts_with('/') {
-                self.run_slash(&text);
+                return self.run_slash(&text);
             } else {
                 self.submit_with_pump(&text, draw, pump);
             }
@@ -4172,7 +4175,12 @@ impl ChatSession {
         }
     }
 
-    fn run_slash(&mut self, line: &str) {
+    /// Runs one slash line. Returns [`KeyResult::QUIT`] for the
+    /// commands that leave the surface; everything else reports the
+    /// usual redraw answer. The quit signal travels the same channel
+    /// a key uses, so a slash command cannot ask to exit without the
+    /// caller seeing it.
+    fn run_slash(&mut self, line: &str) -> KeyResult {
         // A slash line never reaches `submit`, so the pending-approval
         // refusal lives here too: a dispatch queued by a slash command
         // while the modal owns the input would otherwise bypass the
@@ -4183,7 +4191,7 @@ impl ChatSession {
             let reason =
                 "an approval is pending; answer it before submitting another line".to_string();
             self.view.show_error(&reason);
-            return;
+            return KeyResult::redraw();
         }
         // The registry is the only name resolver on this surface.
         // Existing handlers receive their untouched tail, preserving
@@ -4192,9 +4200,13 @@ impl ChatSession {
             Ok(invocation) => invocation,
             Err(error) => {
                 self.view.show_error(&error.to_string());
-                return;
+                return KeyResult::redraw();
             }
         };
+        // `/quit` asks to leave; everything else keeps the frame.
+        // The flag rather than an early return because the arms below
+        // are `()` — same shape `replay_turn_buffer` already uses.
+        let mut quit = false;
         match invocation.id {
             // Backstop only: the registry refuses an argv-only command
             // on the session surface before dispatch, so this arm is
@@ -4263,6 +4275,11 @@ impl ChatSession {
             CommandId::Tools => self.cmd_tools(),
             CommandId::Status => self.cmd_status(),
             CommandId::Styles => self.cmd_styles(invocation.args.first().map(String::as_str)),
+            // Leaving is a session-level answer, not a view answer:
+            // the driver owns the terminal guard and restores it on
+            // the way out, so all this arm can do is set the flag the
+            // return below carries.
+            CommandId::Quit => quit = true,
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -4297,6 +4314,11 @@ impl ChatSession {
         // or the journal; persist regardless — the write is tiny
         // and idempotent.
         self.persist_ui_state();
+        if quit {
+            KeyResult::QUIT
+        } else {
+            KeyResult::redraw()
+        }
     }
 
     fn announce_loadout(&mut self) {
@@ -8523,6 +8545,7 @@ mod tests {
                 "loadout",
                 "model",
                 "policy",
+                "quit",
                 "restore",
                 "status",
                 "styles",
@@ -8570,6 +8593,38 @@ mod tests {
             chat.take_driver_command().is_none(),
             "a queued command does not fire twice"
         );
+    }
+
+    /// `/quit` asks to leave, and the answer has to reach the
+    /// driver: a command that sets a flag nobody reads is the bug this
+    /// fixture guards. The bool travels on [`KeyResult`], the same
+    /// channel Ctrl+C uses, so the guard restores the terminal either
+    /// way.
+    #[test]
+    fn quit_reports_the_request_through_the_key_channel() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let result = chat.run_slash("/quit");
+        assert!(result.quit, "/quit must ask the driver to leave");
+        assert!(
+            !result.redraw,
+            "leaving draws nothing, so no redraw is owed"
+        );
+    }
+
+    /// Every other slash command keeps the surface up. If a handler
+    /// ever inherited the quit answer by mistake, this catches it
+    /// before a customer does.
+    #[test]
+    fn an_ordinary_slash_command_keeps_the_surface_open() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let result = chat.run_slash("/status");
+        assert!(
+            !result.quit,
+            "/status must not ask to leave; quit is a key-level answer"
+        );
+        assert!(result.redraw, "and it owes a frame");
     }
 
     #[test]

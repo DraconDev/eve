@@ -500,3 +500,126 @@ fn every_visible_entry_shows_its_role_tag() {
          drawn rather than inferred:\n{frame}"
     );
 }
+
+/// `/quit` leaves the surface with status 0, the way Ctrl-D does.
+///
+/// The command is the point, not the exit: a slash command runs inside
+/// the same `run_slash` the composer's Enter branch calls, so this
+/// proves the quit signal survived that path and the driver's guard
+/// still restored the terminal. The status is read from the pane's own
+/// printed value, so a surface that exited via a different route would
+/// print a different number and fail here rather than pass by luck.
+///
+/// Its own run rather than a `run_surface` variant: the helper hard-codes
+/// `C-d` as its teardown key, and a fixture that sent `/quit` would then
+/// send `C-d` into the pane the command had already emptied.
+#[test]
+fn slash_quit_leaves_the_surface_with_status_zero() {
+    let tmux = tmux();
+    let binary = Path::new(env!("CARGO_BIN_EXE_eve"))
+        .canonicalize()
+        .expect("the eve binary exists")
+        .to_string_lossy()
+        .into_owned();
+    let dir = scratch("quit");
+    std::fs::create_dir_all(&dir).expect("the scratch session directory is created");
+    let session = format!("eve-pty-quit-{}", std::process::id());
+    let _ = Command::new(&tmux)
+        .args(["kill-session", "-t", &session])
+        .output();
+    let dir = dir.canonicalize().expect("the scratch directory exists");
+    let dir = dir.to_string_lossy().into_owned();
+    let script = format!("cd {dir} && {binary} tui; printf '__EVE_EXIT__%d__' $?; sleep 60");
+
+    let started = Command::new(&tmux)
+        .args([
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "-x",
+            &COLUMNS.to_string(),
+            "-y",
+            &ROWS.to_string(),
+            "-c",
+            &dir,
+            "sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .expect("tmux starts a detached session");
+    assert!(
+        started.status.success(),
+        "tmux refused to start the surface: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    // A failure must not leave a stray server entry behind the suite.
+    struct Guard<'a> {
+        tmux: &'a str,
+        session: String,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.tmux)
+                .args(["kill-session", "-t", &self.session])
+                .output();
+        }
+    }
+    let _guard = Guard {
+        tmux: &tmux,
+        session: session.clone(),
+    };
+
+    let send = |keys_to_send: &str| {
+        let _ = Command::new(&tmux)
+            .args(["send-keys", "-t", &session, keys_to_send])
+            .output();
+    };
+    // Wait for the first frame instead of sleeping a fixed interval: a
+    // cold binary draws when it is ready, and a `/quit` typed at an
+    // empty pane can land in the shell behind it.
+    let pane = || run(&tmux, &["capture-pane", "-p", "-t", &session]);
+    let mut drew = false;
+    for _ in 0..80 {
+        let text = pane();
+        if text.contains("sys:") || text.contains("eve:") {
+            drew = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        drew,
+        "the surface never drew a frame, so `/quit` may have been typed \
+         into the shell instead of the surface:\n{}",
+        pane()
+    );
+
+    // The command is typed a character at a time, the way the helper
+    // sends its own scripts: a burst arrives as one paste and is
+    // answered differently than the same keys typed.
+    for character in "/quit".chars() {
+        send(&character.to_string());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    send("Enter");
+
+    let mut exit = -1;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let text = pane();
+        if let Some(index) = text.find("__EVE_EXIT__") {
+            let rest = &text[index + "__EVE_EXIT__".len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            exit = digits.parse().unwrap_or(-1);
+            break;
+        }
+    }
+    assert_eq!(
+        exit,
+        0,
+        "`/quit` left the surface with status 0; the pane was:\n{}",
+        pane()
+    );
+}
