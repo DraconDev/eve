@@ -241,9 +241,22 @@ impl CommandPalette {
                     // not in the cached list when a catalog exists, and
                     // accepts them with an "unverified" notice when it
                     // is empty, so a dispatch here is always safe.
+                    //
+                    // The typed-token arm checks the selected row's name
+                    // first, because a model id is not a global name:
+                    // the same id sits on two providers' catalogs, and
+                    // the typed token matches both rows. The row under
+                    // the caret is the one the operator is pointing at,
+                    // so a typed token that names it dispatches that
+                    // row's provider — dispatching the bare id instead
+                    // would silently mean the *live* provider and
+                    // switch somewhere the operator did not point.
                     let typed = self.query.trim().to_string();
                     let line = match self.selected() {
-                        Some(model) if typed.is_empty() => {
+                        Some(model)
+                            if typed.is_empty()
+                                || typed.split_whitespace().next() == Some(model.name.as_str()) =>
+                        {
                             format!("/model {} {}", model.category, model.name)
                         }
                         _ if !typed.is_empty() => format!("/model {typed}"),

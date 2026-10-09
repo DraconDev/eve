@@ -5444,28 +5444,44 @@ impl ChatSession {
     }
 
     /// Model catalogs for the live provider plus every other provider
-    /// with usable auth (stored file entries plus process env), in
-    /// provider-sorted order, skipping providers with no cached ids.
-    /// The picker shows every row, so `/model` covers the whole authed
-    /// matrix — not just the active provider the way the old
-    /// single-catalog picker did. The live provider is always a
-    /// candidate: its catalog is what the picker showed before auth
-    /// enumeration existed, and tests stage catalogs without
-    /// credentials files.
+    /// whose credentials *resolve* (stored file entries plus process
+    /// env), in provider-sorted order, skipping providers with no
+    /// cached ids.
+    ///
+    /// "Resolves" is [`credentials::resolve`], not `list_providers`:
+    /// a stored key line with an empty value lists a provider no
+    /// switch can use, and offering its cached rows walks the operator
+    /// into a failed `/model` after they have already chosen. The
+    /// catalog is the set of models the operator can actually switch
+    /// to, so an unusable credential takes its provider out of it —
+    /// and the typed `/model <provider> <id>` form still fails closed
+    /// with the credentials error, which is where fixing the
+    /// credential belongs.
+    ///
+    /// The live provider is always a candidate: the session is running
+    /// on it, so its credentials resolved when it was discovered, and
+    /// a credentials file edited since then must not empty the picker
+    /// the operator is looking at. Tests stage catalogs without
+    /// credentials files, which the same rule covers.
     fn authed_catalogs(&self) -> Vec<(String, Vec<String>)> {
-        let mut names = eve_config::credentials::default_path()
+        let entries = eve_config::credentials::default_path()
             .ok()
             .and_then(|path| eve_config::credentials::load_file(&path).ok())
-            .map(|entries| eve_config::credentials::list_providers(&entries))
             .unwrap_or_default();
+        let mut names = eve_config::credentials::list_providers(&entries);
         names.extend(eve_config::credentials::env_providers());
-        if let Some(live) = self.live.as_ref() {
-            names.push(live.name.clone());
+        let live_name = self.live.as_ref().map(|live| live.name.clone());
+        if let Some(live) = live_name.as_ref() {
+            names.push(live.clone());
         }
         names.sort();
         names.dedup();
         names
             .into_iter()
+            .filter(|name| {
+                Some(name.as_str()) == live_name.as_deref()
+                    || eve_config::credentials::resolve(&entries, name).is_ok()
+            })
             .filter_map(|name| {
                 let mut ids = read_catalog(&name);
                 if ids.is_empty() {
@@ -9680,6 +9696,24 @@ mod tests {
         }
     }
 
+    /// A live provider under another name, for the multi-provider
+    /// fixtures: the catalog's identity is the (provider, id) pair, so
+    /// a fixture that tests two providers needs a live provider that
+    /// is not the one under `mock`. The base URL points at the
+    /// discard port — nothing connects to it, which is the point.
+    fn live_named(provider: &str, model: &str) -> LiveProvider {
+        LiveProvider {
+            name: provider.to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                "http://127.0.0.1:9/",
+                "k",
+                provider,
+            ))
+            .expect("named mock config"),
+        }
+    }
+
     /// A live provider speaking one matrix shape: the session path
     /// under test, not just the adapter (matrix.rs pins the wire
     /// in isolation; these fixtures prove a turn runs through it).
@@ -12186,6 +12220,314 @@ mod tests {
         assert!(
             systems.contains("current model: m1"),
             "and it names the live pair: {systems:?}"
+        );
+    }
+
+    /// A credentials file staged by a fixture: `0600` before it is
+    /// written to, because the loader refuses a group- or
+    /// world-readable secret file outright.
+    fn stage_credentials(path: &std::path::Path, lines: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, lines).expect("credentials write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("credentials are 0600");
+    }
+
+    /// T07, identity: the same model id on two providers is two
+    /// models, and the picker dispatches the one under the caret.
+    ///
+    /// A model id is not a global name. Both providers cache `m2`, the
+    /// operator filters to `m2` — which matches both rows — and moves
+    /// the caret to the foreign one. The row under the caret is the
+    /// model they are pointing at, so Enter dispatches *that row's*
+    /// provider and id. Dispatching the bare typed id instead would
+    /// resolve against the live provider and switch somewhere the
+    /// operator did not point, with no sign anything went wrong: the
+    /// switch succeeds, the journal says `m2`, and the provider is
+    /// the one they were already on.
+    ///
+    /// The typed `provider id` form is asserted alongside it, because
+    /// the two spellings have to stay distinguishable: a query that
+    /// starts with a provider name is a provider+id pair, not an id
+    /// that happens to match a row.
+    #[test]
+    fn duplicate_model_ids_dispatch_the_row_under_the_caret() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL=http://127.0.0.1:9/\nEVE_PROVIDER_MOCK_B_API_KEY=key-b\nEVE_PROVIDER_MOCK_B_BASE_URL=http://127.0.0.1:9/\n",
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog a");
+        std::fs::write(home.join("catalog-mock_b.json"), r#"{"ids":["m2","n1"]}"#)
+            .expect("catalog b");
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m1")));
+        let mut draw = |_: &ChatView| {};
+
+        type_line(&mut chat, "/model");
+        let rows: Vec<(String, String)> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| (row.category.clone(), row.name.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("mock_a".to_string(), "m1".to_string()),
+                ("mock_a".to_string(), "m2".to_string()),
+                ("mock_b".to_string(), "m2".to_string()),
+                ("mock_b".to_string(), "n1".to_string()),
+            ],
+            "one row per (provider, id): m2 is two rows, not one"
+        );
+
+        // Filter to the duplicated id: both rows match, and the caret
+        // starts on the live provider's.
+        for character in "m2".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        let filtered: Vec<String> = chat
+            .view
+            .palette()
+            .filtered()
+            .iter()
+            .map(|row| format!("{}/{}", row.category, row.name))
+            .collect();
+        assert_eq!(filtered, vec!["mock_a/m2", "mock_b/m2"]);
+        chat.handle_key(InputKey::Down, &mut draw);
+        chat.handle_key(InputKey::Enter, &mut draw);
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("mock_b", "m2"),
+            "the row under the caret won the duplicate"
+        );
+        assert!(!chat.view.palette_is_open());
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock_b".to_string(), "m2".to_string())),
+            "the remembered default follows the pair"
+        );
+
+        // Back the other way by the typed provider+id form, which must
+        // stay distinguishable from an id that matches a row.
+        type_line(&mut chat, "/model mock_a m2");
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("mock_a", "m2"),
+            "the typed provider+id pair still resolves"
+        );
+
+        // And a bare id still means the live provider, which is the
+        // one meaning the free-form arm exists for: with no catalog
+        // cached there is no row to disambiguate against.
+        type_line(&mut chat, "/model m1");
+        let live = chat.live.as_ref().expect("live");
+        assert_eq!(
+            (live.name.as_str(), live.model.as_str()),
+            ("mock_a", "m1"),
+            "a bare typed id stays the live provider's"
+        );
+    }
+
+    /// T07, auth-awareness: a provider whose credentials do not
+    /// resolve has no row in the catalog.
+    ///
+    /// The catalog is the set of models the operator can actually
+    /// switch *to*. A stored key line with an empty value lists a
+    /// provider in the credentials file that no switch can use, and
+    /// offering its cached rows walks the operator into a failed
+    /// `/model` after they have already chosen. So an unusable
+    /// credential takes its provider out of the picker, while the
+    /// live provider stays whatever its file looks like now — the
+    /// session is running on it.
+    ///
+    /// The typed form is asserted alongside: refusing to *offer* a
+    /// model is not the same as refusing to try, and `/model
+    /// <provider> <id>` still fails closed with the credentials
+    /// error that names `eve login`, which is where fixing the
+    /// credential belongs.
+    #[test]
+    fn an_unusable_credential_keeps_its_provider_out_of_the_catalog() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        // One usable provider, one stored-but-blank key: the blank one
+        // has a perfectly good cached catalog, so the only thing that
+        // can keep it out of the picker is the credential check.
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL=http://127.0.0.1:9/\nEVE_PROVIDER_MOCK_Z_API_KEY=\n",
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog a");
+        std::fs::write(home.join("catalog-mock_z.json"), r#"{"ids":["z1","z2"]}"#)
+            .expect("catalog z");
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m1")));
+        let mut draw = |_: &ChatView| {};
+
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        let rows: Vec<String> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| format!("{}/{}", row.category, row.name))
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["mock_a/m1", "mock_a/m2"],
+            "the blank-credential provider is not offered"
+        );
+        chat.handle_key(InputKey::Esc, &mut draw);
+
+        // The typed form still reaches the provider, and still fails
+        // closed: the row check is a filter on what is offered, not a
+        // second credentials gate.
+        let before = chat.live.as_ref().expect("live").model.clone();
+        type_line(&mut chat, "/model mock_z z1");
+        assert_eq!(
+            chat.live.as_ref().expect("live").model,
+            before,
+            "the switch was refused"
+        );
+        assert!(
+            banner_text(&chat).contains("eve login"),
+            "and the refusal names the fix: {}",
+            banner_text(&chat)
+        );
+    }
+
+    /// T07, no-cache: a provider with credentials and no cached ids
+    /// guides instead of opening an empty picker.
+    ///
+    /// An empty picker is a trap: `Enter` on it dispatches `/help`,
+    /// because a model picker with no selection has nothing else to
+    /// say. The catalog therefore refuses before the picker opens and
+    /// posts the one line that moves the operator forward — name the
+    /// live pair, name the command that populates the cache, and keep
+    /// the typed `<id>` reachable for the no-catalog case.
+    #[test]
+    fn a_missing_cache_guides_instead_of_opening_an_empty_picker() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_A_API_KEY=key-a\n",
+        );
+        // No catalog file anywhere under the credentials home.
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m1")));
+        let mut draw = |_: &ChatView| {};
+
+        type_line(&mut chat, "/model");
+        assert!(
+            !chat.view.palette_is_open(),
+            "no picker with nothing to select"
+        );
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("no cached models"),
+            "the no-cache guidance: {systems:?}"
+        );
+        assert!(
+            systems.contains("eve models mock_a"),
+            "and it names the command that fills the cache: {systems:?}"
+        );
+
+        // The chord reaches the same guidance, from the same method.
+        chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
+        assert!(!chat.view.palette_is_open());
+        let systems = system_lines(&chat).join("\n");
+        assert_eq!(
+            systems.matches("no cached models").count(),
+            2,
+            "slash line and chord, one guidance line each: {systems:?}"
+        );
+    }
+
+    /// T07, discovery: the catalog is read from disk and nothing
+    /// else.
+    ///
+    /// "Cached" has to mean it. A discovery path that fetched a
+    /// provider's model list would make an offline surface depend on
+    /// the network being up — the picker would hang or fail on a
+    /// machine with no route, and `eve tui` would stop opening. So
+    /// the fixture points the live provider at a listener that fails
+    /// the test if anything connects, stages a cache file beside the
+    /// credentials, and asserts the rows arrive, no banner appears,
+    /// and no connection was ever made.
+    #[test]
+    fn discovery_reads_the_cache_and_fetches_nothing() {
+        use std::io::ErrorKind;
+        use std::net::TcpListener;
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_API_KEY=key\n",
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        // A listener nothing may ever connect to.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        listener
+            .set_nonblocking(true)
+            .expect("listener goes nonblocking");
+        let port = listener.local_addr().expect("local addr").port();
+        let dir = scratch();
+        let mut chat = session(
+            &dir,
+            Some(mock_live_on("m1", &format!("http://127.0.0.1:{port}/"))),
+        );
+        let mut draw = |_: &ChatView| {};
+
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        let rows: Vec<String> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| format!("{}/{}", row.category, row.name))
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["mock/m1", "mock/m2"],
+            "the rows came from the cache file"
+        );
+        chat.handle_key(InputKey::Esc, &mut draw);
+
+        match listener.accept() {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            other => panic!("discovery fetched over the network: {other:?}"),
+        }
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            !systems.contains("error") && !systems.contains("failed"),
+            "and nothing reported a failure: {systems:?}"
         );
     }
 
