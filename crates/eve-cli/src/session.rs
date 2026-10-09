@@ -4487,15 +4487,29 @@ impl ChatSession {
                 // and destructive markers, and a panel that recovered them
                 // from a formatted line would be parsing a string to
                 // recover what was known already.
-                self.view.show_help(self.commands.help_entries());
+                self.view.show_help({
+                    let mut entries = self.commands.help_entries();
+                    entries.extend(self.contrib.help_entries());
+                    entries
+                });
                 // The overlay is what the operator reads; this line is what
                 // survives the overlay closing, what `copy_text` exports,
                 // and what a headless turn returns — none of which the
                 // overlay can answer for, because there is no overlay
                 // outside a terminal. Both, not either: the panel is a way
                 // of reading the reference, and the transcript is the fact
-                // that it was asked for.
-                self.view.push_system(self.commands.help().trim_end());
+                // that it was asked for. T13: the headless help text
+                // appends the contrib section so the same operator in a
+                // non-terminal context still sees their contributed rows,
+                // with the same `/owner/command — summary [markers]`
+                // shape the registry uses for builtins.
+                let mut help_text = self.commands.help().trim_end().to_string();
+                let contrib_help = self.contrib.help_text();
+                if !contrib_help.is_empty() {
+                    help_text.push('\n');
+                    help_text.push_str(&contrib_help);
+                }
+                self.view.push_system(help_text.trim_end());
             }
             CommandId::Model => {
                 let args: Vec<&str> = line
@@ -11203,6 +11217,80 @@ mod tests {
         assert!(
             report.collisions[0].dropped.ends_with("b/review.md"),
             "second dir loses: {report:?}"
+        );
+    }
+
+    /// T13: the help overlay and the headless `/help` text both
+    /// include contributed rows, owner-prefixed, trust=project,
+    /// surface=session. The bridge's doc and the T12 contract both
+    /// name "palette/help"; the previous slice implemented palette
+    /// only, and the auditor caught the help half. This fixture is
+    /// the gap closure: a `/help` invocation surfaces the contrib
+    /// section through the same `HelpEntry` shape the registry
+    /// uses, so the overlay and the plain text agree on every row.
+    #[test]
+    fn contrib_help_overlay_and_headless_text_include_owner_prefixed_rows() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(
+            scope.join("review.md"),
+            "# review\n> Review the diff.\n---\nLook at {args}.\n",
+        )
+        .expect("asset writes");
+        let _env_guard = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let mut chat = session(&root, None);
+        chat.run_slash("/help");
+
+        // Overlay: HelpView entries carry the contrib row with the
+        // same markers the registry's builtins use, so a future
+        // overlay renderer cannot describe contrib and builtins
+        // differently without re-deriving what is already on the
+        // struct.
+        let overlay = chat.view.help();
+        let overlay_entries: Vec<(String, String, String, String)> = overlay
+            .entries()
+            .iter()
+            .filter(|entry| entry.category == "contrib")
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    entry.surface.clone(),
+                    entry.trust.clone(),
+                    entry.markers(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            overlay_entries,
+            vec![(
+                "commands/review".to_string(),
+                "session".to_string(),
+                "project".to_string(),
+                "surface=session; trust=project".to_string(),
+            )],
+            "overlay: owner-prefixed row, project trust, session surface"
+        );
+
+        // Headless: the same row appears in the system line that
+        // survives the overlay closing and is what `copy_text`
+        // exports. The shape is `  /<name> <arg> — <summary> [markers]`,
+        // matching the registry's `help_for` output.
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("contrib commands:"),
+            "headless help text has a contrib section: {text}"
+        );
+        assert!(
+            text.contains("/commands/review <args>"),
+            "the row is owner-prefixed in the headless text: {text}"
+        );
+        assert!(
+            text.contains("[surface=session; trust=project]"),
+            "the row carries the same markers the registry uses: {text}"
         );
     }
 

@@ -29,7 +29,7 @@
 use std::path::Path;
 
 use eve_commands::CommandIndex;
-use eve_frontend::view::PaletteCommand;
+use eve_frontend::view::{HelpEntry, PaletteCommand};
 
 /// T12 trust marker for a contributed row. See module docs.
 const CONTRIB_TRUST_LABEL: &str = "project";
@@ -126,5 +126,49 @@ impl ContribIndex {
                 )
             })
             .collect()
+    }
+
+    /// Project rows as help entries for the `/help` overlay and the
+    /// headless transcript. The shape mirrors what the registry's
+    /// `help_entries` produces, so the overlay and the plain-text
+    /// `/help` cannot describe the same row two ways — which is the
+    /// drift `HelpEntry::markers` exists to prevent on the registry
+    /// side, and which the bridge inherits by reusing the same
+    /// marker string.
+    pub fn help_entries(&self) -> Vec<HelpEntry> {
+        self.rows
+            .iter()
+            .map(|row| HelpEntry {
+                category: "contrib".to_string(),
+                name: row.qualified.clone(),
+                argument: "<args>".to_string(),
+                summary: row.description.clone(),
+                surface: "session".to_string(),
+                trust: CONTRIB_TRUST_LABEL.to_string(),
+                destructive: false,
+            })
+            .collect()
+    }
+
+    /// Render rows as plain text in the same shape the registry's
+    /// `help_for` uses, so the headless `/help` transcript line and
+    /// the overlay agree on every row. One section, not per-row
+    /// headings, because the registry's plain-text `/help` is
+    /// already category-grouped and `contrib` is its own category.
+    pub fn help_text(&self) -> String {
+        if self.rows.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("contrib commands:\n");
+        for entry in self.help_entries() {
+            out.push_str(&format!(
+                "  /{} {} — {} [{}]\n",
+                entry.name,
+                entry.argument,
+                entry.summary,
+                entry.markers()
+            ));
+        }
+        out
     }
 }
