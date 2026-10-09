@@ -5,6 +5,7 @@
 //! `CommandId::Web` arm, the `eve-web` dependency, and the workbench-only
 //! methods on `ChatSession` were all removed with the `eve-web` crate.
 
+mod command_contrib;
 mod fanout;
 mod goals;
 mod loadout;

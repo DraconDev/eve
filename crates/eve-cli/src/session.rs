@@ -1967,6 +1967,10 @@ pub(crate) struct ChatSession {
     trust: Option<eve_config::trust::Trust>,
     /// One typed command vocabulary shared with argv dispatch.
     commands: CommandRegistry,
+    /// Contributed command index (T12/T13). Built once at session
+    /// open from one explicit operator-named directory. Session-only
+    /// surface: argv never resolves a contributed command.
+    contrib: crate::command_contrib::ContribIndex,
     /// Executable coding profile selected at session startup.
     loadout_status: LoadoutStatus,
     /// Display name for the session, set by `/name` (a follow-up
@@ -2110,6 +2114,14 @@ impl ChatSession {
                 )
             })
             .collect();
+        // T13: append contributed rows from the explicit
+        // operator-named scope, owner-prefixed, never builtin. The
+        // list is empty when no scope is configured, which is the
+        // common case today; palette and help render the same rows,
+        // so a contributed command is either in both or in neither.
+        let contrib = Self::build_contrib_index(&project_dir);
+        let mut palette_commands = palette_commands;
+        palette_commands.extend(contrib.palette_commands());
         let mut view = ChatView::new();
         view.set_palette_commands(palette_commands);
         let mut session = Self {
@@ -2137,6 +2149,7 @@ impl ChatSession {
             destructive_ask,
             trust: None,
             commands,
+            contrib,
             loadout_status,
             name: String::new(),
             tool_defs,
@@ -2251,6 +2264,23 @@ impl ChatSession {
             Ok(config) => (config, None),
             Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
         }
+    }
+
+    /// Discover contributed prompt-asset commands under one explicit
+    /// operator-named directory. T13 ships the prompt-asset source
+    /// only; skill and plugin contribution is deferred under the T12
+    /// contract. A missing or empty directory is silently the empty
+    /// index — discovery is a session-startup enhancement, not a
+    /// precondition. Tests set `EVE_CHAT_COMMANDS_DIR` to point the
+    /// bridge at a fixture scope without going through CWD.
+    fn build_contrib_index(project_dir: &std::path::Path) -> crate::command_contrib::ContribIndex {
+        if let Ok(custom) = std::env::var("EVE_CHAT_COMMANDS_DIR") {
+            return crate::command_contrib::ContribIndex::from_directory(std::path::Path::new(
+                &custom,
+            ));
+        }
+        let scope = project_dir.join(".eve-chat").join("commands");
+        crate::command_contrib::ContribIndex::from_directory(&scope)
     }
 
     /// Pure flag reader over one config file, so the matrix is
@@ -4334,6 +4364,47 @@ impl ChatSession {
         }
     }
 
+    /// T13: attempt to resolve a slash line against the contributed
+    /// command index. Returns the bare name and the expanded body
+    /// when the token matches a qualified `<owner>/<command>`
+    /// address, or `None` to fall through to the builtin registry.
+    /// Bare contributed names are deliberately not matched: the T12
+    /// namespace rule reserves bare names for builtins.
+    fn try_resolve_contrib(&self, line: &str) -> Option<(String, String)> {
+        let rest = line.strip_prefix('/')?;
+        let (name, tail) = match rest.find(char::is_whitespace) {
+            Some(at) => (&rest[..at], rest[at..].trim_start()),
+            None => (rest, ""),
+        };
+        if !name.contains('/') {
+            return None;
+        }
+        let body = self.contrib.resolve(name)?;
+        // The T12 surface rule: argv never resolves a contributed
+        // command, but argv is the caller's responsibility. Here we
+        // only know we are on the session surface; the args-tail
+        // substitution mirrors the asset crate's single-pass apply.
+        let args = tail;
+        let expanded = body.replace("{args}", args);
+        Some((name.to_string(), expanded))
+    }
+
+    /// T13: dispatch a resolved contributed command by treating its
+    /// expanded body as a user turn. The T12 contract says a
+    /// contributed command is text in, text out: the expansion
+    /// becomes one user turn and any side effect happens through
+    /// tools under the durable approval policy. No new event kind,
+    /// no new command id, no new wire message.
+    fn dispatch_contrib(&mut self, name: &str, body: &str) -> KeyResult {
+        self.view.push_system(&format!(
+            "contrib {name}: {} chars expanded",
+            body.chars().count()
+        ));
+        let mut noop = |_: &ChatView| {};
+        self.submit(body, &mut noop);
+        KeyResult::redraw()
+    }
+
     /// Mirrors executor outcomes onto the tool strip (same rows the
     /// model-turn path paints).
     fn sync_tool_strip(&mut self) {
@@ -4373,6 +4444,15 @@ impl ChatSession {
         // The registry is the only name resolver on this surface.
         // Existing handlers receive their untouched tail, preserving
         // legacy syntax while keeping unknown/unavailable errors stable.
+        // T13: contributed commands are checked first. A token that
+        // matches the qualified `<owner>/<command>` shape belongs to
+        // the contrib index, and the registry would have refused it
+        // as unknown anyway. Bare names are reserved for builtins per
+        // the T12 namespace rule, so an unknown bare name falls
+        // through to the registry's normal unknown error.
+        if let Some((invocation, body)) = self.try_resolve_contrib(line) {
+            return self.dispatch_contrib(&invocation, &body);
+        }
         let invocation = match self.commands.resolve_session(line) {
             Ok(invocation) => invocation,
             Err(error) => {
@@ -7428,6 +7508,7 @@ fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eve_cli::command_registry::{CommandError, InvocationSource};
     use std::io::Read as _;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
@@ -10984,6 +11065,215 @@ mod tests {
     /// The previous journal survives the swap. `/new` is not
     /// `/delete`; the operator opened a second session, not a rewrite
     /// of the first, so the old segments stay on disk and `eve list`
+    /// T13: a qualified contributed command expands the asset body
+    /// and the expansion lands as a user line, with `{args}`
+    /// substituted verbatim (single pass, never re-expanded — the
+    /// eve-commands contract). The bare-name refusal case is the
+    /// other half of the T12 namespace rule: a token shaped like a
+    /// bare builtin reaches the registry, not the contrib index.
+    #[test]
+    fn contrib_qualified_resolves_and_bare_name_falls_through() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(
+            scope.join("review.md"),
+            "# review\n> Review the diff for {args}.\n---\nLook at {args}.\n",
+        )
+        .expect("asset writes");
+        let _env_guard = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let mut chat = session(&root, None);
+        // Direct dispatch: the test asserts contrib resolution
+        // paths in isolation, without going through the composer
+        // (where palette shortcuts and prior-turn state can
+        // collide with the bare-name test below).
+        let (name, body) = chat
+            .try_resolve_contrib("/commands/review the diff")
+            .expect("qualified contrib matches");
+        assert_eq!(name, "commands/review");
+        assert_eq!(body, "Look at the diff.");
+        chat.dispatch_contrib(&name, &body);
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("Look at the diff."),
+            "qualified expansion in the user line: {text}"
+        );
+        // Bare `/review` falls through to the registry: no builtin
+        // owns it, so the registry's `unknown` error names the
+        // shape of the failure. T12 reserves the bare namespace.
+        chat.run_slash("/review");
+        let banner = banner_text(&chat);
+        assert!(
+            banner.contains("unknown session command"),
+            "bare contributed name refused: {banner}"
+        );
+    }
+
+    /// T13: palette rows are owner-prefixed, trust=project,
+    /// surface=session; argv path refuses a contributed command by
+    /// name. The first is the listing contract; the second is the
+    /// surface rule.
+    #[test]
+    fn contrib_palette_rows_are_owner_prefixed_and_argv_refuses_them() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(
+            scope.join("review.md"),
+            "# review\n> Review the diff.\n---\nLook at {args}.\n",
+        )
+        .expect("asset writes");
+        let _env = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let chat = session(&root, None);
+        let rows: Vec<_> = chat
+            .view
+            .palette_commands()
+            .iter()
+            .filter(|row| row.category == "contrib")
+            .map(|row| (row.name.clone(), row.trust.clone(), row.surface.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(
+                "commands/review".to_string(),
+                "project".to_string(),
+                "session".to_string()
+            )],
+            "owner-prefixed row, project trust, session surface"
+        );
+        // Argv surface refuses a contributed command: the registry
+        // does not own the token, and the T12 surface rule says
+        // contributed commands never reach argv dispatch.
+        let argv = CommandRegistry::builtins()
+            .expect("builtins")
+            .resolve_argv(&["eve".to_string(), "commands/review".to_string()]);
+        assert!(
+            matches!(
+                argv,
+                Err(CommandError::Unknown {
+                    source: InvocationSource::Argv,
+                    ..
+                })
+            ),
+            "argv refuses a contributed name: {argv:?}"
+        );
+    }
+
+    /// T13: identical-shadow dedupe and same-owner + same-name +
+    /// different-body collision are both visible in the index
+    /// outcome. Identical shadows deduplicate; different bodies
+    /// refuse with the conflict named. The diagnostic shape is the
+    /// only thing this fixture pins — the crash is at the
+    /// `eve-commands` layer, and the bridge must not pretend
+    /// otherwise.
+    #[test]
+    fn contrib_identical_shadows_dedupe_and_different_bodies_collide() {
+        use eve_commands::CommandIndex;
+        let dir = scratch();
+        let scope_a = dir.join("a");
+        let scope_b = dir.join("b");
+        std::fs::create_dir_all(&scope_a).expect("scope a");
+        std::fs::create_dir_all(&scope_b).expect("scope b");
+        let body = "# review\n> Review the diff.\n---\nLook at {args}.\n";
+        std::fs::write(scope_a.join("review.md"), body).expect("asset a");
+        std::fs::write(scope_b.join("review.md"), body).expect("asset b (identical)");
+        // Same body in two dirs: identical shadow, first dir wins.
+        let report = CommandIndex::discover(&[&scope_a, &scope_b]).expect("scan");
+        assert_eq!(report.index.len(), 1, "identical shadows dedupe");
+        assert_eq!(report.collisions.len(), 0, "no collision reported");
+        assert_eq!(report.identical_shadows.len(), 1, "the duplicate is named");
+        // Different body in the same command: collision reported.
+        std::fs::write(
+            scope_b.join("review.md"),
+            "# review\n> Different copy.\n---\nDo {args} differently.\n",
+        )
+        .expect("asset b (differing)");
+        let report = CommandIndex::discover(&[&scope_a, &scope_b]).expect("scan");
+        assert_eq!(report.collisions.len(), 1, "different bodies collide");
+        assert!(
+            report.collisions[0].kept.ends_with("a/review.md"),
+            "first dir wins: {report:?}"
+        );
+        assert!(
+            report.collisions[0].dropped.ends_with("b/review.md"),
+            "second dir loses: {report:?}"
+        );
+    }
+
+    /// T13: a re-opened session re-discovers the same contributed
+    /// index. `/new` semantics are not in this test — the contract
+    /// says disable is owner-granularity and next-session, and a
+    /// re-open is exactly that boundary. The two opens see the same
+    /// scope and the same qualified rows, sorted identically.
+    #[test]
+    fn contrib_reopen_rediscovers_the_same_index() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(scope.join("review.md"), "# review\n---\nLook at {args}.\n")
+            .expect("asset writes");
+        std::fs::write(scope.join("audit.md"), "# audit\n---\nAudit {args}.\n")
+            .expect("asset writes");
+        let _env = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let first = session(&root, None);
+        let first_rows: Vec<String> = first
+            .view
+            .palette_commands()
+            .iter()
+            .filter(|row| row.category == "contrib")
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(
+            first_rows,
+            vec!["commands/audit".to_string(), "commands/review".to_string()],
+            "first open: deterministic order"
+        );
+        drop(first);
+        let second = session(&root, None);
+        let second_rows: Vec<String> = second
+            .view
+            .palette_commands()
+            .iter()
+            .filter(|row| row.category == "contrib")
+            .map(|row| row.name.clone())
+            .collect();
+        assert_eq!(second_rows, first_rows, "reopen sees the same rows");
+    }
+
+    /// RAII helper for tests that set an env var for their scope
+    /// and restore it on drop. The bridge reads the var at session
+    /// open, so the guard must outlive the session it scoped for.
+    struct ScopedEnv {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(previous) => std::env::set_var(self.key, previous),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     /// keeps reporting the id that wrote them.
     #[test]
     fn new_leaves_the_previous_session_journal_on_disk() {

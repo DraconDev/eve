@@ -856,6 +856,12 @@ impl SessionView {
     pub fn palette_selected(&self) -> Option<&PaletteCommand> {
         self.palette.selected()
     }
+    /// Every palette row in declaration order, including contributed
+    /// rows. The dispatch path filters; tests want the unfiltered
+    /// view to assert row shape, owner prefix, and trust marker.
+    pub fn palette_commands(&self) -> &[PaletteCommand] {
+        self.palette.commands()
+    }
     pub fn handle_palette_key(&mut self, key: InputKey) -> PaletteAction {
         self.palette.handle_key(key)
     }

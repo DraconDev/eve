@@ -449,6 +449,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "eve-bash",
+ "eve-commands",
  "eve-config",
  "eve-conformance",
  "eve-core",
