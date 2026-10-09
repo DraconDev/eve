@@ -53,6 +53,10 @@ pub struct SessionState {
     pub session_grants: Vec<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Display name (`/name`). Appended at the tail of the payload so
+    /// older writers (v1, no name) decode cleanly: the body runs out
+    /// after provider+model and the name slot is `None`.
+    pub name: Option<String>,
 }
 
 /// Decode/save failure. Callers treat every variant as "use defaults
@@ -163,6 +167,7 @@ pub fn encode(state: &SessionState) -> Result<Vec<u8>, SessionStateError> {
     }
     put_optional(&mut payload, &state.provider)?;
     put_optional(&mut payload, &state.model)?;
+    put_optional(&mut payload, &state.name)?;
     if payload.len() as u64 > MAX_SESSION_STATE_BYTES {
         return Err(SessionStateError::TooLarge);
     }
@@ -296,6 +301,15 @@ pub fn decode(bytes: &[u8]) -> Result<SessionState, SessionStateError> {
     }
     let provider = take_optional(&mut body)?;
     let model = take_optional(&mut body)?;
+    // `name` is a v1.1+ tail field. An older writer that stopped
+    // after model leaves body empty here, so the read is guarded:
+    // missing tail means no name, never a decode error. New writers
+    // always include it.
+    let name = if body.is_empty() {
+        None
+    } else {
+        take_optional(&mut body)?
+    };
     if !body.is_empty() {
         return Err(SessionStateError::Corrupt("payload trailing bytes"));
     }
@@ -305,6 +319,7 @@ pub fn decode(bytes: &[u8]) -> Result<SessionState, SessionStateError> {
         session_grants,
         provider,
         model,
+        name,
     })
 }
 

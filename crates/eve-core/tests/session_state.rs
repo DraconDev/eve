@@ -11,6 +11,7 @@ fn full_state() -> SessionState {
         session_grants: vec!["tool/read".to_string()],
         provider: Some("acme".to_string()),
         model: Some("acme-large".to_string()),
+        name: Some("dracon".to_string()),
     }
 }
 
@@ -33,6 +34,7 @@ fn defaults_round_trip_empty() {
     assert!(back.session_grants.is_empty());
     assert!(back.provider.is_none());
     assert!(back.model.is_none());
+    assert!(back.name.is_none());
 }
 
 #[test]
@@ -76,6 +78,57 @@ fn flipped_checksum_fails_closed() {
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     assert!(matches!(decode(&bytes), Err(SessionStateError::Corrupt(_))));
+}
+
+/// A payload written by a build that did not know about `name`
+/// (every file in the wild today) ends after `model` with no name
+/// tag at all. The decoder must treat that body-exhausted state as
+/// "no name" rather than refusing the file and forcing the operator
+/// to rebuild their approval posture.
+#[test]
+fn a_payload_without_a_name_tag_decodes_with_name_none() {
+    // Encode a state with name=None. The encoder writes the name
+    // tag (0) as the last payload byte. To simulate a v1 file —
+    // a writer that did not know about name at all — we drop the
+    // final tag byte and recompute the checksum over the shorter
+    // payload. The decoder must accept a body that runs out after
+    // model.
+    let v1_state = SessionState {
+        name: None,
+        ..full_state()
+    };
+    let full = encode(&v1_state).expect("encodes");
+    // Layout: magic(8) | version(4) | payload_len(8) | payload | checksum(8).
+    let payload_start = 8 + 4 + 8;
+    let checksum_len = 8;
+    let payload_len =
+        u64::from_le_bytes(full[payload_start - 8..payload_start].try_into().unwrap());
+    let payload = &full[payload_start..payload_start + payload_len as usize];
+    let truncated_payload = &payload[..payload.len() - 1];
+    let mut v1_bytes = Vec::new();
+    v1_bytes.extend_from_slice(&full[..payload_start - 8]);
+    v1_bytes.extend_from_slice(&(payload_len - 1).to_le_bytes());
+    v1_bytes.extend_from_slice(truncated_payload);
+    // Recompute the checksum for the truncated payload.
+    let hash = {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in truncated_payload {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    v1_bytes.extend_from_slice(&hash.to_le_bytes());
+    // The outer `input` (magic..checksum) must be exactly consumed.
+    assert_eq!(
+        v1_bytes.len(),
+        payload_start + truncated_payload.len() + checksum_len
+    );
+    let decoded = decode(&v1_bytes).expect("v1-shaped payload decodes");
+    assert_eq!(decoded.name, None);
+    assert_eq!(decoded.provider, v1_state.provider);
+    assert_eq!(decoded.model, v1_state.model);
+    assert_eq!(decoded.approval_default, v1_state.approval_default);
 }
 
 #[test]

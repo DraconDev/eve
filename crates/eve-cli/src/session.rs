@@ -2391,6 +2391,11 @@ impl ChatSession {
             session_grants: self.agent_loop.session_approvals(),
             provider: self.live.as_ref().map(|live| live.name.clone()),
             model: self.live.as_ref().map(|live| live.model.clone()),
+            name: if self.name.is_empty() {
+                None
+            } else {
+                Some(self.name.clone())
+            },
         }
     }
 
@@ -2447,6 +2452,7 @@ impl ChatSession {
                 .push_system(&format!("restored approval default: {rule:?}"));
         }
         let stored_model = state.model;
+        let stored_name = state.name;
         match (&self.live, stored_model) {
             (Some(live), Some(model)) if state.provider.as_deref() == Some(live.name.as_str()) => {
                 if live.model != model {
@@ -2460,6 +2466,13 @@ impl ChatSession {
                 );
             }
             _ => {}
+        }
+        if let Some(name) = stored_name {
+            if self.name != name {
+                self.name = name.clone();
+                self.view
+                    .push_system(&format!("restored session name: {name}"));
+            }
         }
     }
 
@@ -4318,6 +4331,7 @@ impl ChatSession {
             // return below carries.
             CommandId::Quit => quit = true,
             CommandId::New => self.cmd_new(),
+            CommandId::Name => self.cmd_name(invocation.args.first().map(String::as_str)),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4614,6 +4628,53 @@ impl ChatSession {
             session = plan.session,
             root = plan.root.display()
         ));
+    }
+
+    /// `/name [name]`: set or echo the session display name.
+    ///
+    /// The name is a free-form label the operator picks. It is the
+    /// same string `/session` prints in the `name=` field, and the
+    /// durable UI state carries it so a reopened surface picks it up
+    /// without a keypress.
+    ///
+    /// A bare `/name` echoes whatever the live name is — including
+    /// `(unnamed)` when nothing is set, so the operator can read
+    /// state without changing it. A `/name <value>` overwrites and
+    /// persists. An empty `<value>` clears the name (it is the only
+    /// way to go from "dracon" back to nothing), and a value past
+    /// the session-state string cap is refused loudly rather than
+    /// truncated.
+    fn cmd_name(&mut self, value: Option<&str>) {
+        match value {
+            None => {
+                let line = if self.name.is_empty() {
+                    "name: (unnamed)".to_string()
+                } else {
+                    format!("name: {}", self.name)
+                };
+                self.view.push_system(&line);
+            }
+            Some(value) => {
+                let cap = eve_core::session_state::MAX_STATE_STRING_BYTES;
+                if value.len() > cap {
+                    self.view.show_error(&format!(
+                        "name: {len} bytes exceeds the {cap}-byte cap",
+                        len = value.len()
+                    ));
+                    return;
+                }
+                if self.name != value {
+                    self.name = value.to_string();
+                    self.persist_ui_state();
+                }
+                let line = if self.name.is_empty() {
+                    "name: cleared".to_string()
+                } else {
+                    format!("name: {}", self.name)
+                };
+                self.view.push_system(&line);
+            }
+        }
     }
 
     /// `/session`: one line that names the session and the surface
@@ -8806,6 +8867,7 @@ mod tests {
                 "goal",
                 "loadout",
                 "model",
+                "name",
                 "new",
                 "policy",
                 "quit",
@@ -9071,6 +9133,75 @@ mod tests {
         assert!(
             line.contains(&messages_field) && line.contains(&turns_field),
             "the line carries the live counts {messages_field} {turns_field}: {line}"
+        );
+    }
+
+    /// `/name dracon` sets the display name, and a bare `/name`
+    /// echoes it back. The echo is the operator's confirmation that
+    /// the set actually landed: a setter that swallows the value
+    /// would pass a fixture that only checked the in-memory field
+    /// but would leave a confused operator.
+    #[test]
+    fn name_set_and_echo_round_trip() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/name dracon");
+        assert_eq!(chat.name, "dracon", "the setter stored the name");
+
+        chat.run_slash("/name");
+        let text = chat.view.copy_text();
+        let echoed = text
+            .lines()
+            .rev()
+            .find(|line| line.contains("name: dracon"))
+            .unwrap_or_else(|| panic!("no 'name: dracon' line on screen:\n{text}"));
+        assert_eq!(
+            echoed, "sys: name: dracon",
+            "a bare /name echoes the set value"
+        );
+    }
+
+    /// The display name survives a reopen. `session.cache` is the
+    /// durable channel, written by `persist_ui_state` on every mutate
+    /// and read by `apply_ui_state` on open. This fixture is the one
+    /// that would catch a setter that forgot to persist, or a restore
+    /// that forgot to read.
+    #[test]
+    fn name_persists_across_reopen() {
+        let dir = scratch();
+        {
+            let mut chat = session(&dir, None);
+            chat.run_slash("/name dracon");
+        }
+        let reopened = session(&dir, None);
+        assert_eq!(
+            reopened.name, "dracon",
+            "the display name survived a reopen of the same root"
+        );
+    }
+
+    /// A name past the session-state string cap is refused with an
+    /// error rather than truncated: a setter that silently chopped
+    /// would pass a fixture that compared the prefix but surprise an
+    /// operator who reopens and sees something different. The cap
+    /// comes from `eve_core::session_state::MAX_STATE_STRING_BYTES`
+    /// so the encoder and the gate agree.
+    #[test]
+    fn name_over_the_string_cap_is_refused() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let cap = eve_core::session_state::MAX_STATE_STRING_BYTES;
+        let oversize = "a".repeat(cap + 1);
+        chat.run_slash(&format!("/name {oversize}"));
+        assert!(
+            chat.name.is_empty(),
+            "a too-long name must not be stored: name={:?}",
+            chat.name
+        );
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("exceeds the"),
+            "the refusal names the cap: {text}"
         );
     }
 
