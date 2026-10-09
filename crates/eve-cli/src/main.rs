@@ -2574,23 +2574,19 @@ pub(crate) fn tui_step(
         // changes nothing to draw.
         return session::KeyResult::NOTHING;
     };
-    // Esc leaves the surface, but only when nothing modal is up: with an
-    // approval pending, the palette, the help overlay or the diff panel
-    // open, Esc is how the operator cancels *that*, and swallowing it into
-    // a quit would throw away the prompt instead of dismissing it, or
-    // tear down the session under a panel that says "esc closes".
-    // Ctrl-C and Ctrl-D always quit.
+    // `Esc` no longer decides "leave" in the driver. The T04 contract
+    // makes the session the single source of truth: `Esc` closes the
+    // topmost modal (palette, help, diff, pending import, pending
+    // tool approval), cancels an in-flight turn via the pump, and
+    // otherwise is a no-op — never a quit. Idle exit uses an
+    // explicit separate action (`/quit`, or the always-quit chord
+    // `Ctrl-C` / `Ctrl-D` which the session routes above). The
+    // driver just hands the key over.
     //
-    // Every overlay has to be named here. The view already knows which
-    // are up, and the session already routes the key to them; this guard
-    // is the one place that decides whether Esc leaves at all, so an
-    // overlay that is not listed does not merely fail to close — it
-    // advertises a key that quits.
-    let modal_is_up = chat.view.permission().is_some()
-        || chat.view.palette_is_open()
-        || chat.view.help_is_open()
-        || chat.view.diff_is_open();
-    if input == InputKey::Esc && !modal_is_up {
+    // `Ctrl-C` and `Ctrl-D` still always quit, no matter what the
+    // session is in the middle of: they are the operator's
+    // emergency stop, and the surface must never trap them.
+    if matches!(input, InputKey::ControlC | InputKey::ControlD) {
         return session::KeyResult::QUIT;
     }
     chat.handle_key_with_pump(input, draw, pump)

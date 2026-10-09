@@ -3084,7 +3084,15 @@ impl ChatSession {
                 InputKey::Char('y') | InputKey::Char('Y') => {
                     self.cmd_import_commit();
                 }
-                InputKey::Char('n') | InputKey::Char('N') => {
+                InputKey::Char('n') | InputKey::Char('N') | InputKey::Esc => {
+                    // `Esc` is the modal-close key the T04 contract
+                    // names, so it dismisses the import prompt the
+                    // same way `n` does: nothing was run, nothing
+                    // was journaled, the prompt is gone. Without
+                    // this match arm the import modal would swallow
+                    // `Esc` (the wildcard arm), and a stale prompt
+                    // would be cleared only by `n` or the
+                    // always-quit chord.
                     self.cmd_import_cancel();
                 }
                 InputKey::ControlC | InputKey::ControlD => {
@@ -3202,9 +3210,15 @@ impl ChatSession {
             return KeyResult::redraw();
         }
         if key == InputKey::Esc {
-            // The surface reads Esc as "leave" when nothing modal is up,
-            // which the driver decides before it gets here. Anything else
-            // Esc could mean is session business and none of it is.
+            // Bare `Esc` is the T04 no-op: not a quit, not a draft
+            // clear, not a banner. Idle exit uses an explicit
+            // separate action (`/quit`, or the always-quit chord
+            // `Ctrl-C` / `Ctrl-D` above), and a non-empty draft
+            // stays so the operator can keep editing — closing the
+            // topmost modal was already handled by the branches
+            // above, and cancelling an in-flight turn is the
+            // turn-pump's job, so by the time the key lands here
+            // there is genuinely nothing for `Esc` to do.
             return KeyResult::NOTHING;
         }
         // Everything left is the view's: the caret, the palette and the
@@ -7614,7 +7628,7 @@ mod tests {
         );
     }
 
-    /// Esc closes an open overlay instead of leaving the surface.
+    /// Esc closes an open overlay, never leaves the surface on its own.
     ///
     /// Both panels *say* "esc closes" in their own title, so Esc has to
     /// do that. It did not: the driver's pre-session guard consulted only
@@ -7622,12 +7636,19 @@ mod tests {
     /// the diff panel, which has the same shape — Esc returned `QUIT` and
     /// tore down the terminal session under a panel promising otherwise.
     ///
-    /// The test is a test of the *driver*, not of `handle_key`, because
-    /// the bug was above `handle_key`: the key never reached it. Both
-    /// overlays are checked, since a guard that names one of them and not
-    /// the other is exactly the shape of the original mistake.
+    /// The driver-level test is what the bug calls for: the key never
+    /// reached the session in the broken shape, so asserting only inside
+    /// `handle_key` would have left the regression in place. Both
+    /// overlays are checked, since a guard that names one of them and
+    /// not the other is exactly the shape of the original mistake.
+    ///
+    /// The T04 contract tightens the idle half: `Esc` is a no-op when
+    /// nothing is on screen, because idle exit is a *separate* action
+    /// — the always-quit chord or `/quit` — and a bare `Esc` must not
+    /// become an accidental way out. The two halves share one fixture
+    /// so the contrast is visible in the same test.
     #[test]
-    fn escape_closes_an_open_overlay_rather_than_leaving_the_surface() {
+    fn esc_closes_each_overlay_and_is_a_no_op_when_idle() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
@@ -7668,11 +7689,14 @@ mod tests {
             "and the panel is dismissed, not stranded"
         );
 
-        // With every overlay closed, Esc still leaves — otherwise the fix
-        // would have turned the way out of the surface off.
+        // With every overlay closed, Esc is a no-op: the T04 contract
+        // makes idle exit an explicit separate action so a stray
+        // `Esc` never tears the surface down by accident. The
+        // follow-on `both_exit_chords_quit_even_with_an_approval_pending`
+        // and `/quit` assertions below pin what *does* leave.
         assert!(
-            crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
-            "an idle surface still leaves on Esc"
+            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            "bare Esc at idle is a no-op, not a quit"
         );
     }
 
@@ -7770,24 +7794,32 @@ mod tests {
         );
     }
 
-    /// Esc leaves the terminal surface, unless something modal is up.
+    /// Bare `Esc` is not a quit, but a pending approval still dismisses.
     ///
-    /// The surface needs a way out that is not a chord, and Esc is the
-    /// one an operator reaches for. It must not become a quit while an
-    /// approval is pending or the palette is open: there it means "cancel
-    /// this", and swallowing it would discard the prompt — the same class
-    /// of wedge as an unanswerable approval, in the opposite direction.
+    /// The T04 contract splits the old "Esc leaves the surface, unless
+    /// something modal is up" rule into two halves: with a prompt on
+    /// screen `Esc` cancels the prompt (the old "unless" half keeps
+    /// working), and at idle `Esc` is a no-op — the surface needs an
+    /// explicit separate action to leave (`/quit`, `Ctrl-C`, or
+    /// `Ctrl-D`). The two halves share one fixture so the contrast is
+    /// visible in the same test.
     #[test]
-    fn escape_quits_unless_something_modal_is_up() {
+    fn esc_is_not_a_quit_at_idle_but_still_cancels_an_open_approval() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
         let mut idle = session(&dir, None);
+        // Idle: bare Esc is a no-op. The T04 contract rejects the old
+        // "Esc leaves at idle" reflex because it makes a stray Esc a
+        // way out — there is no banner promising a leave, the surface
+        // just goes away. Idle exit is the explicit separate action
+        // covered by `both_exit_chords_quit_even_with_an_approval_pending`
+        // and the `/quit` slash command.
         assert!(
-            crate::tui_step(&mut idle, escape(), &mut draw, &mut NullPump).quit,
-            "an idle surface leaves on Esc"
+            !crate::tui_step(&mut idle, escape(), &mut draw, &mut NullPump).quit,
+            "bare Esc at idle is a no-op, not a quit"
         );
 
         // With an approval pending, Esc cancels the call instead.
@@ -7822,6 +7854,316 @@ mod tests {
             assistant_lines(&pending)
         );
         server.join().expect("server drains");
+    }
+
+    /// The explicit separate action — `/quit` — leaves the surface, and
+    /// the always-quit chords (`Ctrl-C`, `Ctrl-D`) still leave even
+    /// with an approval pending. The T04 contract requires an
+    /// "explicit separate action" for idle exit because a bare `Esc`
+    /// is now a no-op, so the surface still has a way out; the test
+    /// pins that the way out is named and reachable.
+    #[test]
+    fn idle_exit_uses_an_explicit_separate_action() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut draw = |_: &ChatView| {};
+
+        // The slash command is the discoverable one — the surface
+        // advertises it in `/help` and in the palette. With nothing on
+        // screen, `/quit` returns `QUIT` from the session's key path,
+        // and the driver turns that into a leave.
+        let dir = scratch();
+        let mut idle = session(&dir, None);
+        let result = idle.run_slash("/quit");
+        assert!(
+            result.quit,
+            "/quit is the explicit separate action: it leaves"
+        );
+
+        // The chords are the redundant, terminal-shaped half. The
+        // surface must not trap them, even with a prompt on screen —
+        // a stranded operator is the failure mode the T04 contract
+        // is moving *away* from by splitting the rule, and a chord
+        // that no longer quits would be the matching bug in the
+        // opposite direction.
+        for (index, code) in [KeyCode::Char('c'), KeyCode::Char('d')]
+            .into_iter()
+            .enumerate()
+        {
+            let chord = KeyEvent::new(code, KeyModifiers::CONTROL);
+            let turns = vec![sse_tool_turn(
+                "running the plan",
+                "call-1",
+                SHELL_TOOL,
+                "{\"command\":\"printf must-not-run\"}",
+            )];
+            let (base_url, _bodies, server) = script_server(turns);
+            let dir = scratch();
+            let mut pending = session(&dir, Some(mock_live_on("m1", &base_url)));
+            pending.apply_policy_rule(PolicyRule::Ask);
+            type_line(&mut pending, "run it");
+            assert!(
+                pending.view.permission().is_some(),
+                "the Ask default leaves an approval on screen"
+            );
+            assert!(
+                crate::tui_step(&mut pending, chord, &mut draw, &mut NullPump).quit,
+                "chord {index} leaves the surface even with a prompt up"
+            );
+            server.join().expect("server drains");
+        }
+    }
+
+    /// The T04 key-event fixtures: four properties named by the
+    /// contract, each proven at the driver level so the routing
+    /// survives a future contributor's "let me just shortcut
+    /// this" temptation. The session is the single source of
+    /// truth; `tui_step` is the testable seam that hands the key
+    /// to it.
+    ///
+    /// 1. **Active-turn cancel** — `Esc` reaches the turn's
+    ///    cancel latch via the turn-pump. Already proven by
+    ///    `input_aborts_a_stalled_stream_while_fragments_render`
+    ///    and `input_aborts_a_blocked_stream_before_idle_deadline`
+    ///    in the T03 cluster; the route through the driver is
+    ///    the same one (the driver is synchronous during a
+    ///    stream, so `Esc` only lands in the pump), and the
+    ///    cancel-wins rule in `eve-provider` converts the
+    ///    read failure to `ProviderError::Cancelled`.
+    /// 2. **Modal close** — `Esc` closes every modal the
+    ///    session can show. The help / diff halves are pinned
+    ///    above (`esc_closes_each_overlay_and_is_a_no_op_when_idle`),
+    ///    the approval half is pinned by
+    ///    `ask_esc_cancels_cleanly` and
+    ///    `esc_is_not_a_quit_at_idle_but_still_cancels_an_open_approval`,
+    ///    and the palette / import halves land in the two
+    ///    fixtures below.
+    /// 3. **Nonempty-draft protection** — `Esc` does not exit
+    ///    and the draft survives. Pinned by
+    ///    `esc_with_a_draft_does_not_quit_and_keeps_the_draft`
+    ///    below.
+    /// 4. **Idle bare `Esc` does not exit** — `Esc` at idle
+    ///    returns `NOTHING`. Pinned by
+    ///    `esc_closes_each_overlay_and_is_a_no_op_when_idle` and
+    ///    `esc_is_not_a_quit_at_idle_but_still_cancels_an_open_approval`.
+    #[test]
+    fn esc_closes_the_palette_overlay() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // The palette opens on a bare `/` against an empty
+        // composer; the existing `a_slash_opens_the_palette_only_on_an_empty_composer`
+        // test pins the open path, so this fixture starts from
+        // a known-open state.
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            session.view.palette_is_open(),
+            "the palette is open before Esc is delivered"
+        );
+        assert!(
+            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            "Esc with the palette open closes it rather than leaving"
+        );
+        assert!(
+            !session.view.palette_is_open(),
+            "and the palette is dismissed, not stranded"
+        );
+    }
+
+    /// `/import` opens a permission-shaped prompt; `Esc` must
+    /// dismiss it the same way it dismisses any other modal —
+    /// the T04 contract names "open modal" as one word, and
+    /// leaving the import prompt stranded behind an `Esc` that
+    /// does nothing was the original bug-shape the contract
+    /// was written to close.
+    #[test]
+    fn esc_closes_the_pending_import_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let target = dir.join("import-me.jsonl");
+        std::fs::write(&target, b"line one\nline two\nline three\n").expect("file");
+        chat.run_slash(&format!("/import {}", target.display()));
+        assert!(
+            chat.view.permission().is_some(),
+            "the import prompt is open before Esc is delivered"
+        );
+        assert!(
+            chat.pending_import.is_some(),
+            "the session tracks the pending import, not just the view"
+        );
+        assert!(
+            !crate::tui_step(&mut chat, escape(), &mut draw, &mut NullPump).quit,
+            "Esc with the import prompt open cancels it rather than leaving"
+        );
+        assert!(
+            chat.view.permission().is_none(),
+            "and the prompt is dismissed, not stranded"
+        );
+        assert!(
+            chat.pending_import.is_none(),
+            "and the session's pending slot is cleared, so a follow-on \
+             submit does not hit the refusal path"
+        );
+    }
+
+    /// The T04 contract's nonempty-draft protection: `Esc`
+    /// while the composer has text is a no-op. The draft
+    /// must survive — closing it on `Esc` would make a
+    /// stray `Esc` (the one reflex an operator has when a
+    /// tool pauses or a stream stalls) silently throw
+    /// away a typed but-not-yet-submitted line. The
+    /// surface needs an explicit separate action to
+    /// clear the draft (Backspace or a fresh `Ctrl-U`-
+    /// style chord); the T05 cluster covers the
+    /// broader composer-keymap.
+    #[test]
+    fn esc_with_a_draft_does_not_quit_and_keeps_the_draft() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for character in "hello world".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        assert_eq!(
+            session.view.input(),
+            "hello world",
+            "the draft is in the composer before Esc lands"
+        );
+        assert!(
+            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            "Esc with a nonempty draft is a no-op, not a quit"
+        );
+        assert_eq!(
+            session.view.input(),
+            "hello world",
+            "and the draft survives: Esc must not throw away a typed line"
+        );
+    }
+
+    /// The T04 active-turn cancel half, asserted through the
+    /// keyboard path: a stalled stream with a turn-pump
+    /// delivering `Esc` after the first fragment settles the
+    /// turn as cancelled — the same shape the T03 cluster
+    /// already proves, repeated here so a reader of the
+    /// T04 contract finds the four named properties in one
+    /// file. A bare-keypress test (driven through `tui_step`)
+    /// would be redundant: the driver is synchronous during
+    /// a stream, so `Esc` from the terminal can only land in
+    /// the turn-pump, not in `tui_step`. The pump is the
+    /// route, and the T03 fixtures already pin the route.
+    #[test]
+    fn esc_via_the_turn_pump_cancels_an_active_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // A two-fragment stream: the test drains the first
+        // fragment through the turn-pump and queues an `Esc`
+        // for the second round. The cancel latch fires
+        // between fragments; the second fragment is still
+        // delivered (the server keeps writing) but the
+        // adapter's `cancel_wins` rule converts the next
+        // read failure to `ProviderError::Cancelled`. The
+        // turn settles as cancelled; nothing is billed.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let bodies_for_server = Arc::clone(&bodies);
+        let hits_for_server = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..1 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                hits_for_server.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .expect("timeout");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => raw.extend_from_slice(&buf[..count]),
+                    }
+                }
+                bodies_for_server
+                    .lock()
+                    .expect("bodies lock")
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                let _ = stream.write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":null}]}\n\n",
+                );
+                let _ = stream.flush();
+                // Sleep long enough for the cancel to land
+                // and the adapter to bail; then the test
+                // exits. The second fragment never lands.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live_idle("m1", &base_url, 100)));
+
+        // A pump that delivers type-ahead then an `Esc`, then
+        // reports empty. `drain_turn_pump` polls until it sees
+        // `None`, so a pump that never empties is an infinite
+        // loop — the drain is a real drain, not a bounded one.
+        // Two keys then empty is exactly the real terminal's
+        // shape: the operator typed a character, then pressed
+        // Escape, and the queue is empty.
+        #[derive(Default)]
+        struct EscAfterFirst {
+            polls: usize,
+        }
+        impl TurnPump for EscAfterFirst {
+            fn poll_turn_key(&mut self) -> Option<InputKey> {
+                self.polls += 1;
+                match self.polls {
+                    1 => Some(InputKey::Char('x')),
+                    2 => Some(InputKey::Esc),
+                    _ => None,
+                }
+            }
+        }
+        chat.submit_with_pump("hi", &mut |_| {}, &mut EscAfterFirst::default());
+        server.join().expect("server drains");
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "exactly one connection served the cancelled turn"
+        );
+        assert!(
+            matches!(
+                chat.view.banner(),
+                Some(eve_frontend::view::Banner::Cancelled(_))
+            ),
+            "the turn settled as cancelled, not hung or failed: {banner:?}",
+            banner = chat.view.banner()
+        );
+        let shown: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            shown.contains("first"),
+            "the first fragment rendered before the cancel: {shown:?}"
+        );
     }
 
     /// Both exit chords leave the surface, whatever is on screen.
