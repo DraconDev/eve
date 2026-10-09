@@ -4694,7 +4694,14 @@ impl ChatSession {
             None => self.root.join("export.jsonl"),
         };
         let session = self.agent_loop.session_id();
-        match eve_core::export::export_session_jsonl(&self.root, session, &out_path) {
+        // The journal lives under `<root>/segments/`. Every other
+        // call site that walks the session uses this join; the
+        // export command is no exception. A bare `&self.root` here
+        // would report `0 record(s)` even when the journal has
+        // many, which is the wrong-directory regression the
+        // end-to-end test guards against.
+        let journal_dir = self.root.join("segments");
+        match eve_core::export::export_session_jsonl(&journal_dir, session, &out_path) {
             Ok(report) => {
                 self.view.push_system(&format!(
                     "export: wrote {} record(s) to {}",
@@ -9480,6 +9487,94 @@ mod tests {
         assert!(
             surface.contains(&"export"),
             "/export must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// End-to-end: write a real journal at `<root>/segments/`,
+    /// run `/export`, and assert the report's record count
+    /// equals the journal's. This is the test that caught the
+    /// wrong-directory regression: `cmd_export` once passed
+    /// `&self.root` (where there are no segments) and the
+    /// report always said `wrote 0 record(s)` even when the
+    /// journal had many. The new test populates the journal,
+    /// opens the session as the same session id the writer
+    /// used, and asserts the report's count matches the
+    /// exporter's own `count_records` helper. If anyone moves
+    /// the journal dir or changes the default session id, the
+    /// count drifts and this test fails first.
+    #[test]
+    fn export_walks_the_segments_directory_under_the_session_root() {
+        use eve_core::envelope::EventKind;
+        use eve_core::quota::QuotaConfig;
+        use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+        use eve_core::writer::WriteMode;
+
+        let dir = scratch();
+        let segdir = dir.join("segments");
+        std::fs::create_dir_all(&segdir).expect("segments dir");
+        // The session id the ChatSession opens as by default
+        // (INITIAL_SESSION_ID in the parent module). The
+        // exporter and the writer must agree on it.
+        let session_id = eve_core::SessionId::new("chat").expect("static session id");
+        let branch = eve_core::BranchId::new("b").expect("static branch");
+        let (mut writer, _notice) = LockedSegmentWriter::create_or_recover_with_quota(
+            &segdir,
+            session_id.clone(),
+            WriteMode::Strict,
+            SegmentConfig {
+                max_segment_bytes: 1 << 20,
+            },
+            QuotaConfig {
+                budget_bytes: 1 << 26,
+            },
+        )
+        .expect("writer opens");
+        let frame = |sequence: u64,
+                     parent: Option<eve_core::Sequence>,
+                     kind: EventKind,
+                     call: Option<&str>,
+                     payload: Vec<u8>| {
+            let event = eve_core::EventEnvelope {
+                session: session_id.clone(),
+                branch: branch.clone(),
+                sequence: eve_core::Sequence::new(sequence).expect("valid seq"),
+                parent,
+                kind,
+                call: call.map(|name| eve_core::CallId::new(name).expect("valid call")),
+                plugin: matches!(kind, EventKind::Custom)
+                    .then(|| eve_core::PluginId::new("eve-loop").expect("static plugin id")),
+                schema: eve_core::SchemaVersion::V0,
+                payload,
+            };
+            eve_core::encode_envelope(&event).into_bytes()
+        };
+        writer
+            .append(&frame(1, None, EventKind::Custom, None, b"hi".to_vec()))
+            .expect("first appends");
+        writer
+            .append(&frame(
+                2,
+                Some(eve_core::Sequence::new(1).expect("valid seq")),
+                EventKind::Message,
+                None,
+                b"reply".to_vec(),
+            ))
+            .expect("second appends");
+        writer.commit().expect("frames commit");
+        drop(writer);
+
+        // Open the chat session as the same session id and
+        // run /export. The report must say it wrote the same
+        // count that count_records reports for the journal.
+        let mut chat = session(&dir, None);
+        chat.run_slash("/export");
+        let text = chat.view.copy_text();
+        let expected_count =
+            eve_core::export::count_records(&segdir, &session_id).expect("count_records runs");
+        assert_eq!(expected_count, 2, "the journal carries 2 records");
+        assert!(
+            text.contains(&format!("wrote 2 record(s)")),
+            "the report names the real count, not zero: {text}"
         );
     }
 
