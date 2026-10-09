@@ -2635,7 +2635,9 @@ pub(crate) fn tui_mouse_input(
 /// keys, which the session answers with "quit", so either chord leaves
 /// the surface from anywhere, modal or not: an operator reaching for the
 /// EOF they have typed into a shell for twenty years must not have to
-/// learn that this surface is the exception.
+/// learn that this surface is the exception. Ctrl+L maps to the
+/// model picker's chord (T06), which the session routes to the same
+/// picker the bare `/model` opens.
 pub(crate) fn tui_input_key(
     key: crossterm::event::KeyEvent,
 ) -> Option<eve_frontend::view::InputKey> {
@@ -2645,6 +2647,13 @@ pub(crate) fn tui_input_key(
         return match key.code {
             KeyCode::Char('c') => Some(InputKey::ControlC),
             KeyCode::Char('d') => Some(InputKey::ControlD),
+            // Ctrl+L is the model picker's chord (T06): the same picker
+            // the bare `/model` opens, reached from the keyboard. The
+            // session owns the answer; the driver only refuses to let
+            // the chord fall through as an ordinary `l` with the
+            // CONTROL bit dropped, which is how a picker key would
+            // otherwise become a letter in the draft.
+            KeyCode::Char('l') => Some(InputKey::ControlL),
             _ => None,
         };
     }

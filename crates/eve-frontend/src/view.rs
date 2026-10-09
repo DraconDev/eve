@@ -40,6 +40,22 @@ pub enum InputKey {
     End,
     ControlC,
     ControlD,
+    /// Ctrl+L: the model picker's chord.
+    ///
+    /// The bare `/model` opens a picker over every authed provider's
+    /// cached catalog, and the operator's habit is a chord, not a
+    /// slash line — the picker is the fastest way to see what is
+    /// available, and Ctrl+L is the key every other surface of this
+    /// shape already spends on it. A distinct variant rather than a
+    /// modifier flag on a `Char`, because the distinction is
+    /// dispatch-time: the session answers it, the composer never sees
+    /// it as text, and a `Char('l')` with CONTROL stripped is an
+    /// ordinary letter that belongs in a draft.
+    ///
+    /// Not a quit, and not a clear-screen: the always-quit chords stay
+    /// Ctrl+C/Ctrl+D, and an accidental Ctrl+L opens a picker the T04
+    /// routing already makes Escape closable.
+    ControlL,
 }
 
 /// How many rows one wheel notch moves the transcript.
@@ -272,6 +288,13 @@ impl CommandPalette {
             InputKey::ControlC | InputKey::ControlD | InputKey::Left | InputKey::Right => {
                 PaletteAction::Ignored
             }
+            // Ctrl+L is the model picker's chord, and an open palette
+            // is the modal top: the picker's own query is what the
+            // operator is typing into, and a chord that opened a
+            // second picker over it would replace the rows they are
+            // filtering. Escape closes, and the chord applies again on
+            // the composer underneath.
+            InputKey::ControlL => PaletteAction::Ignored,
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
@@ -1105,6 +1128,19 @@ impl SessionView {
                 self.pending = None;
                 self.history_cursor = None;
                 self.history_draft = None;
+            }
+            InputKey::ControlL => {
+                // The model picker is the session's to open: the view
+                // holds no catalogs and no live provider. The view's
+                // share of the key is to stay out of the way — the
+                // pending navigation letter is cleared, because a
+                // half-armed `k` sitting behind an overlay would take
+                // the first letter typed after it closes as a
+                // gesture, and the composer itself is left exactly as
+                // it is: T05's "the draft survives an overlay cancel"
+                // covers this overlay too, so neither the draft nor
+                // the recall cursor moves.
+                self.pending = None;
             }
         }
         // The redraw answer is "did the view change", which is what a

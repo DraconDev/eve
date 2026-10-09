@@ -3194,6 +3194,23 @@ impl ChatSession {
             }
             return KeyResult::from_redraw(redraw);
         }
+        // Ctrl+L is the model picker's chord (T06), and it is placed
+        // below every modal branch above on purpose: an approval, an
+        // import prompt, the help or diff panel, or an open palette
+        // all own the keyboard, and a chord that opened a picker over
+        // an unanswered approval would be a second modal the operator
+        // never asked for. Reaching here means nothing is on top, so
+        // the chord opens the one picker — the same state `/model`
+        // reaches, from the same method — over the composer the
+        // operator was typing, which T05's draft-survival fixture
+        // already covers for this overlay.
+        if key == InputKey::ControlL {
+            let result = self.open_model_picker();
+            if result.redraw {
+                draw(&self.view);
+            }
+            return result;
+        }
         if key == InputKey::Enter {
             let text = self.view.take_input();
             if text.trim().is_empty() {
@@ -4618,12 +4635,14 @@ impl ChatSession {
             lines.push("  Backspace — delete the last character of the query".to_string());
             lines.push("  Char — append to the query".to_string());
             lines.push(
-                "  Left, Right, PageUp, PageDown, Home, End, Shift+Enter — ignored".to_string(),
+                "  Left, Right, PageUp, PageDown, Home, End, Shift+Enter, Ctrl+L — ignored"
+                    .to_string(),
             );
         } else {
             lines.push("hotkeys (surface):".to_string());
             lines.push("  Enter — submit the composer".to_string());
             lines.push("  Shift+Enter — insert a newline in the draft".to_string());
+            lines.push("  Ctrl+L — open the model picker".to_string());
             lines.push("  Char — type into the composer".to_string());
             lines.push("  Backspace — delete the last character".to_string());
             lines.push("  Up, Down — browse the composer history".to_string());
@@ -5468,50 +5487,19 @@ impl ChatSession {
     /// next turn's usage record carries the new model id, which is
     /// the durable proof (see `/diff`, `eve usage`).
     fn cmd_model(&mut self, args: Vec<&str>) {
-        // Computed before the live borrow below: enumeration reads
-        // auth state, not the session.
-        let catalogs = if args.is_empty() {
-            self.authed_catalogs()
-        } else {
-            Vec::new()
-        };
+        if args.is_empty() {
+            // The picker has exactly one implementation, shared with
+            // the Ctrl+L chord (T06): a slash line and a keystroke
+            // must reach the same state, or "the picker" becomes two
+            // pickers that drift apart one row at a time.
+            self.open_model_picker();
+            return;
+        }
         let Some(live) = self.live.as_mut() else {
             self.view
                 .push_system("/model needs a live provider (`eve login` first)");
             return;
         };
-        if args.is_empty() {
-            if catalogs.is_empty() {
-                self.view.push_system(&format!(
-                    "current model: {} — no cached models; run `eve models {}` to populate the picker (or use /model <id>)",
-                    live.model, live.name
-                ));
-                return;
-            }
-            // Current pair first, then provider-sorted catalogs with
-            // each provider's ids sorted: the picker reads provider
-            // per row from the entry category.
-            let mut entries = Vec::new();
-            for (provider, ids) in &catalogs {
-                for id in ids {
-                    let current = *provider == live.name && *id == live.model;
-                    if current {
-                        entries.insert(
-                            0,
-                            PaletteCommand::new(
-                                id, "current", provider, provider, "model", "cached", false,
-                            ),
-                        );
-                    } else {
-                        entries.push(PaletteCommand::new(
-                            id, "", provider, provider, "model", "cached", false,
-                        ));
-                    }
-                }
-            }
-            self.view.palette_mut().open_models(entries);
-            return;
-        }
         // `/model <id>`: the live provider. `/model <provider> <id>`:
         // switch providers too (the multi-provider picker dispatches
         // this form; model ids cannot contain spaces, so the split is
@@ -5598,6 +5586,60 @@ impl ChatSession {
         ));
         self.update_status("session", "ready");
         self.persist_ui_state();
+    }
+
+    /// Opens the model picker over every authed provider's cached
+    /// catalog, current pair first — the state both the bare `/model`
+    /// and the Ctrl+L chord reach.
+    ///
+    /// One method rather than a second copy at the keystroke, because
+    /// the T06 contract is *identical* picker state, and two
+    /// implementations of a projection drift the first time one of
+    /// them is edited: the entry order, the "current" marker, and the
+    /// two refusal lines (no live provider, no cached catalog) all
+    /// live here once.
+    ///
+    /// The enumerations happen before the live borrow, and against
+    /// the credentials file and cached catalog files on disk, so the
+    /// rows are the same whether the operator typed the slash or
+    /// pressed the chord in the same session.
+    fn open_model_picker(&mut self) -> KeyResult {
+        let catalogs = self.authed_catalogs();
+        let Some(live) = self.live.as_ref() else {
+            self.view
+                .push_system("/model needs a live provider (`eve login` first)");
+            return KeyResult::redraw();
+        };
+        if catalogs.is_empty() {
+            self.view.push_system(&format!(
+                "current model: {} — no cached models; run `eve models {}` to populate the picker (or use /model <id>)",
+                live.model, live.name
+            ));
+            return KeyResult::redraw();
+        }
+        // Current pair first, then provider-sorted catalogs with each
+        // provider's ids sorted: the picker reads provider per row
+        // from the entry category.
+        let mut entries = Vec::new();
+        for (provider, ids) in &catalogs {
+            for id in ids {
+                let current = *provider == live.name && *id == live.model;
+                if current {
+                    entries.insert(
+                        0,
+                        PaletteCommand::new(
+                            id, "current", provider, provider, "model", "cached", false,
+                        ),
+                    );
+                } else {
+                    entries.push(PaletteCommand::new(
+                        id, "", provider, provider, "model", "cached", false,
+                    ));
+                }
+            }
+        }
+        self.view.palette_mut().open_models(entries);
+        KeyResult::redraw()
     }
 
     /// `/docs`: which project docs feed context right now — names,
@@ -11117,15 +11159,46 @@ mod tests {
         );
 
         // The palette-open case hides the surface section, so the
-        // composer's own Shift+Enter is reported where it lands:
-        // among the keys the modal ignores.
+        // composer's own Shift+Enter is reported where it lands: named
+        // on the line of keys the modal ignores, which the T06 chord
+        // joined when it started being swallowed there too.
         let dir = scratch();
         let mut chat = session(&dir, None);
         chat.view.open_palette();
         let joined = chat.hotkeys().join("\n");
         assert!(
-            joined.contains("Shift+Enter — ignored"),
+            joined.contains("Shift+Enter, Ctrl+L — ignored"),
             "Shift+Enter is ignored while the palette owns the keyboard: {joined}"
+        );
+        assert!(
+            joined.contains("Ctrl+L — ignored"),
+            "and so is the picker chord: the modal top keeps the keyboard: {joined}"
+        );
+    }
+
+    /// T06: the chord is listed where an operator will look for it.
+    ///
+    /// `/hotkeys` is the surface's own account of its keymap, and a
+    /// chord it does not name is a chord nobody discovers — the
+    /// picker would be reachable only by the slash line nobody knows
+    /// to type. The surface section carries the binding; the
+    /// palette-open case carries the "ignored here" half so the two
+    /// sections never contradict each other.
+    #[test]
+    fn hotkeys_names_the_model_picker_chord() {
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("Ctrl+L — open the model picker"),
+            "the chord is listed in the surface section: {joined}"
+        );
+        // Ctrl+C/Ctrl+D stay the only always-quit chords: the picker
+        // chord shares the terminal-owned section's promise that it
+        // never leaves the surface.
+        assert!(
+            !joined.contains("Ctrl+L — leave"),
+            "the chord is not a quit: {joined}"
         );
     }
 
@@ -11873,6 +11946,246 @@ mod tests {
         assert!(
             journaled.contains("switched model m1 -> mock_b/n1"),
             "the switch journals both sides: {journaled:?}"
+        );
+    }
+
+    /// T06: Ctrl+L reaches the identical picker state `/model` opens.
+    ///
+    /// The contract is a *state* equality, not a "both open a
+    /// palette" smoke test: a keyboard path that opened a picker with
+    /// different rows, a different order, a different selection, or a
+    /// stale query would be a second picker wearing the first one's
+    /// name. So the fixture builds two sessions over the same
+    /// credentials file and the same cached catalog, opens the picker
+    /// through the slash line in one and through the chord in the
+    /// other, and compares the pickers field for field — including
+    /// the selected row, which is the `current` entry the picker puts
+    /// first.
+    ///
+    /// The chord is driven as the keystroke the operator presses: a
+    /// crossterm `KeyEvent` with CONTROL through `tui_step`, so the
+    /// driver's mapping is inside the claim. A driver that dropped
+    /// the modifier would deliver an ordinary `l`, which is a letter
+    /// in the draft and no picker at all.
+    #[test]
+    fn ctrl_l_reaches_the_identical_picker_state_as_the_slash_line() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("catalog-mock.json"),
+            r#"{"ids":["m1","m2","m3"]}"#,
+        )
+        .expect("catalog writes");
+
+        assert_eq!(
+            crate::tui_input_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+            Some(InputKey::ControlL),
+            "the driver names the chord rather than dropping the modifier"
+        );
+
+        // The slash-line session: the state of record.
+        let mut draw = |_: &ChatView| {};
+        let slash = scratch();
+        let mut by_slash = session(&slash, Some(mock_live("m1")));
+        type_line(&mut by_slash, "/model");
+        assert!(by_slash.view.palette().is_model_picker());
+        let rows = by_slash.view.palette().commands().to_vec();
+        let selected = by_slash.view.palette_selected().cloned();
+
+        // The chord session, over the same catalogs: one keystroke.
+        let chord = scratch();
+        let mut by_chord = session(&chord, Some(mock_live("m1")));
+        let step = crate::tui_step(
+            &mut by_chord,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert!(!step.quit, "Ctrl+L is not a quit: {step:?}");
+        assert!(step.redraw, "and the picker is a frame: {step:?}");
+        assert!(
+            by_chord.view.palette_is_open(),
+            "the picker is open on the keyboard path"
+        );
+        assert!(
+            by_chord.view.palette().is_model_picker(),
+            "and it is the model picker, not the command palette"
+        );
+        assert_eq!(
+            by_chord.view.palette().commands(),
+            rows.as_slice(),
+            "identical entries, in the identical order"
+        );
+        assert_eq!(
+            by_chord.view.palette_selected(),
+            selected.as_ref(),
+            "identical selection: the current pair first"
+        );
+        assert_eq!(
+            by_chord.view.palette().query(),
+            "",
+            "an empty query: the picker opens unfiltered"
+        );
+
+        // What the chord opened is not a lookalike: selecting a row
+        // from it dispatches through the same `/model` resolver, so
+        // the keyboard path and the slash path converge on one
+        // switch, one journal line, one remembered default.
+        by_chord.handle_key(InputKey::Down, &mut draw);
+        by_chord.handle_key(InputKey::Enter, &mut draw);
+        let live = by_chord.live.as_ref().expect("live");
+        assert_eq!(
+            live.model, "m2",
+            "the row under the chord switched the model"
+        );
+        assert!(!by_chord.view.palette_is_open());
+        assert_eq!(
+            recall_model(&chord),
+            Some(("mock".to_string(), "m2".to_string()))
+        );
+    }
+
+    /// T06: cancelling the chord-opened picker leaves session state
+    /// unchanged.
+    ///
+    /// Escape is the cancel the T04 routing already names for the
+    /// modal top, and the contract's second half is that cancelling
+    /// changes nothing: the live pair, the remembered default, the
+    /// transcript, the command catalog underneath the picker, and the
+    /// draft the operator was typing when the chord landed are all
+    /// exactly as they were. The transcript comparison is byte for
+    /// byte, because "nothing happened" that the operator can see is
+    /// the whole claim — a system line announcing the picker would be
+    /// a change, and a picker that left one would be noise on every
+    /// open.
+    #[test]
+    fn cancelling_the_chord_opened_picker_changes_nothing() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let dir = scratch();
+        let mut draw = |_: &ChatView| {};
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        let commands = chat.view.palette().commands().to_vec();
+        // A draft the operator was composing when the chord landed.
+        for character in "half-written".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        let before_transcript = chat.view.copy_text();
+        let before_model = chat.live.as_ref().expect("live").model.clone();
+        // The project's remembered default, whatever it is at this
+        // point (None until some switch or startup confirmation wrote
+        // one): the claim is that cancelling writes nothing at all.
+        let before_default = recall_model(&dir);
+
+        crate::tui_step(
+            &mut chat,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        assert_eq!(
+            chat.view.input(),
+            "half-written",
+            "the draft is still under the picker"
+        );
+
+        let step = crate::tui_step(
+            &mut chat,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert!(!step.quit, "Escape cancels, it does not leave: {step:?}");
+        assert!(!chat.view.palette_is_open(), "the picker is closed");
+        assert_eq!(
+            chat.view.copy_text(),
+            before_transcript,
+            "the transcript is byte-identical: nothing was announced"
+        );
+        assert_eq!(
+            chat.live.as_ref().expect("live").model,
+            before_model,
+            "the live pair is untouched"
+        );
+        assert_eq!(
+            recall_model(&dir),
+            before_default,
+            "the remembered default is untouched"
+        );
+        assert_eq!(
+            chat.view.palette().commands(),
+            commands.as_slice(),
+            "the command catalog is back under the picker"
+        );
+        assert_eq!(
+            chat.view.input(),
+            "half-written",
+            "and the draft survived the overlay cancel"
+        );
+    }
+
+    /// T06, the refusal halves: the chord answers exactly as the bare
+    /// `/model` does when the picker cannot open.
+    ///
+    /// "Identical picker state" has three states, not one: the open
+    /// picker, the no-live-provider refusal, and the no-cached-catalog
+    /// guidance. The chord shares one method with the slash line, so
+    /// the refusals are shared by construction — but a picker that
+    /// opened with zero rows would be worse than either message
+    /// (`Enter` on an empty picker dispatches `/help`), so the fixture
+    /// pins that the chord opens nothing in both cases and posts the
+    /// line the slash line posts.
+    #[test]
+    fn the_chord_refuses_exactly_as_the_slash_line_does() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut draw = |_: &ChatView| {};
+
+        // No live provider at all: the picker needs one to mark the
+        // current pair, and the chord says so rather than opening an
+        // unmarked picker over a session that cannot switch.
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
+        assert!(!chat.view.palette_is_open(), "no picker without a provider");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("/model needs a live provider"),
+            "the shared refusal line: {systems:?}"
+        );
+
+        // A live provider with no cached catalog: guidance rather than
+        // an empty row list. The session root is fresh, so no catalog
+        // file exists under the credentials home either.
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
+        assert!(!chat.view.palette_is_open(), "no picker without a catalog");
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("no cached models"),
+            "the shared guidance line: {systems:?}"
+        );
+        assert!(
+            systems.contains("current model: m1"),
+            "and it names the live pair: {systems:?}"
         );
     }
 
