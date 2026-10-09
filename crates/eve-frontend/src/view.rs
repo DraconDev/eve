@@ -9,7 +9,20 @@ use crate::FrontendEvent;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKey {
     Char(char),
+    /// The submit key. The view treats it as "the session's to
+    /// submit" and does nothing but clear a pending navigation
+    /// letter.
     Enter,
+    /// The submit key pressed with Shift. It is a *newline*, not a
+    /// submit: the habit is that Shift+Enter inserts a line
+    /// break, and mapping it to [`InputKey::Enter`] would make a
+    /// multi-line draft impossible to type — the first Shift+Enter
+    /// would hand a half-written prompt to the provider.
+    ///
+    /// A distinct variant rather than a modifier flag on `Enter`,
+    /// because the distinction is dispatch-time and a flag would have
+    /// to be re-derived at every site that already matches `Enter`.
+    ShiftEnter,
     Esc,
     Up,
     Down,
@@ -269,6 +282,12 @@ impl CommandPalette {
             // `Updated`, so a notch over an open palette does not even
             // cost a redraw.
             InputKey::WheelUp | InputKey::WheelDown => PaletteAction::Ignored,
+            // Shift+Enter is a composer newline, not a palette action:
+            // the open palette is the modal top, the composer's own
+            // shift+enter is hidden behind it, and ignoring it here is
+            // the only way the type-ahead stays a type-ahead. Enter
+            // already handles submit-on-palette.
+            InputKey::ShiftEnter => PaletteAction::Ignored,
         }
     }
 
@@ -423,6 +442,30 @@ pub struct SessionView {
     diff: DiffView,
     /// The command reference, if it is open.
     help: HelpView,
+    /// Submitted operator lines, oldest first, newest last.
+    ///
+    /// Only lines typed into the composer and submitted with Enter
+    /// land here. A slash command is a dispatch, not a recall
+    /// candidate: `/quit` is in the palette, and pressing Up over a
+    /// history of commands to fetch a command is a slower way to
+    /// reach the thing the palette already sorts.
+    history: Vec<String>,
+    /// Where the composer stands in [`Self::history`].
+    ///
+    /// `None` is "editing the draft", which is where every other key
+    /// leaves the composer. `Some(index)` is "showing a history
+    /// entry", where the draft belongs to that entry and the
+    /// operator's own text is stashed in [`Self::history_draft`]
+    /// until they browse back down to it. A cursor rather than
+    /// "the last-pressed direction", because the answer to "what
+    /// does Down show" has to be derivable without re-walking the
+    /// history from the top.
+    history_cursor: Option<usize>,
+    /// The draft the operator was composing before they browsed up
+    /// into history, kept so Down can restore it rather than
+    /// replacing their own words with the newest entry they merely
+    /// walked past.
+    history_draft: Option<String>,
 }
 
 /// How many rows the transcript's lines occupy, per width.
@@ -714,6 +757,9 @@ impl Default for SessionView {
             row_counts: RowCounts::default(),
             diff: DiffView::default(),
             help: HelpView::default(),
+            history: Vec::new(),
+            history_cursor: None,
+            history_draft: None,
         }
     }
 }
@@ -780,6 +826,113 @@ impl SessionView {
         self.input.push(character);
         self.cursor = self.input.chars().count();
     }
+    /// Inserts a newline at the caret.
+    ///
+    /// Not `insert_char('\n')`: the composer holds a caret, and a
+    /// line break typed into the middle of a draft belongs where the
+    /// caret is, not at the end. The renderer already wraps a
+    /// multi-row draft (`draw_input` in `eve-tui`), so a newline is
+    /// a renderable character rather than a second mode.
+    pub fn insert_newline(&mut self) {
+        let mut chars: Vec<char> = self.input.chars().collect();
+        let at = self.cursor.min(chars.len());
+        chars.insert(at, '\n');
+        self.input = chars.into_iter().collect();
+        self.cursor = at + 1;
+        self.pending = None;
+    }
+    /// Records one submitted line in the composer history.
+    ///
+    /// The caller is the session's Enter path, which is the only
+    /// place a line is known to have been *submitted* rather than
+    /// still being typed: this view is handed the key, not the
+    /// outcome. Slash commands are filtered out by the caller.
+    pub fn push_history(&mut self, line: String) {
+        if line.trim().is_empty() {
+            return;
+        }
+        // Bounded, and the oldest goes: an unbounded vector would
+        // grow with the session, and a recall that walks past the
+        // beginning of the operator's working day is not a recall
+        // any more.
+        const HISTORY_CAP: usize = 100;
+        self.history.push(line);
+        if self.history.len() > HISTORY_CAP {
+            let drop_to = self.history.len() - HISTORY_CAP;
+            self.history.drain(..drop_to);
+        }
+        self.history_cursor = None;
+        self.history_draft = None;
+    }
+    /// How many lines the composer history holds.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+    /// Which history entry the composer is showing, if any.
+    ///
+    /// `None` is "the operator's own draft", which is also the
+    /// state a fresh view is in. The testable half of the T05
+    /// contract lives here: a key that shows a history entry moves
+    /// this, and a key that scrolls the transcript does not.
+    pub fn history_index(&self) -> Option<usize> {
+        self.history_cursor
+    }
+    /// Browsing up through history: the composer shows the entry
+    /// above the one it currently shows, and the oldest entry sticks.
+    ///
+    /// The first press stashes whatever the operator had typed, so
+    /// browsing down again restores their own draft instead of the
+    /// newest entry they merely walked past. Without the stash, a
+    /// typo made mid-browse would silently discard a half-written
+    /// prompt.
+    pub fn recall_up(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_cursor {
+            None => {
+                self.history_draft = Some(std::mem::take(&mut self.input));
+                // The newest entry is the end, and the first press up
+                // is the most recent line, not the oldest.
+                let newest = self.history.len() - 1;
+                self.history_cursor = Some(newest);
+                self.input = self.history[newest].clone();
+                self.cursor = self.input.chars().count();
+            }
+            Some(index) => {
+                if index > 0 {
+                    let index = index - 1;
+                    self.history_cursor = Some(index);
+                    self.input = self.history[index].clone();
+                    self.cursor = self.input.chars().count();
+                }
+            }
+        }
+        self.pending = None;
+    }
+    /// Browsing down through history: the entry below the one shown,
+    /// and past the newest the operator's stashed draft comes back.
+    ///
+    /// The draft is restored rather than cleared: the T05 contract's
+    /// "the draft survives" half applies to this direction too.
+    pub fn recall_down(&mut self) {
+        let Some(index) = self.history_cursor else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            let index = index + 1;
+            self.history_cursor = Some(index);
+            self.input = self.history[index].clone();
+            self.cursor = self.input.chars().count();
+        } else {
+            // Past the newest: back to the draft the operator was
+            // composing before they browsed up.
+            self.history_cursor = None;
+            self.input = self.history_draft.take().unwrap_or_default();
+            self.cursor = self.input.chars().count();
+        }
+        self.pending = None;
+    }
     pub fn backspace(&mut self) {
         self.input.pop();
         self.cursor = self.input.chars().count();
@@ -834,6 +987,7 @@ impl SessionView {
             self.cursor,
             self.scroll,
             self.palette.is_open(),
+            self.history_cursor,
         );
         match key {
             InputKey::Char(character) => {
@@ -861,6 +1015,15 @@ impl SessionView {
                     self.insert_char(character);
                 } else {
                     self.pending = None;
+                    // Any non-navigation char leaves history-recall
+                    // mode: the operator is now editing, the stashed
+                    // draft was an artefact of browsing, and keeping
+                    // it around would resurrect a discarded line the
+                    // moment Down is pressed. The T05 contract's
+                    // "the draft survives" half applies to a draft
+                    // the operator kept, not one they replaced.
+                    self.history_cursor = None;
+                    self.history_draft = None;
                     if self.input.is_empty() && character == '/' {
                         self.palette.open();
                     } else {
@@ -870,6 +1033,8 @@ impl SessionView {
             }
             InputKey::Backspace => {
                 self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
                 self.backspace();
             }
             InputKey::Left => {
@@ -881,12 +1046,25 @@ impl SessionView {
                 self.move_right();
             }
             InputKey::Up => {
-                self.pending = None;
-                self.scroll_up(1);
+                // Up is the history-browse key per the T05 contract;
+                // the arrow keys no longer scroll the transcript.
+                // PageUp/PageDown/Home/End and the `k`/`j`/`g`/`G`
+                // repeat arm keep that side covered.
+                self.recall_up();
             }
             InputKey::Down => {
+                self.recall_down();
+            }
+            InputKey::ShiftEnter => {
+                // Composer newline; the session's Enter branch never
+                // sees this because it is a distinct variant, and
+                // mapping it to `InputKey::Enter` would silently
+                // hand a half-written multi-line prompt to the
+                // provider. The T05 contract's first clause.
                 self.pending = None;
-                self.scroll_down(1);
+                self.history_cursor = None;
+                self.history_draft = None;
+                self.insert_newline();
             }
             InputKey::WheelUp => {
                 // The wheel is the view's, not the driver's: the browser
@@ -918,20 +1096,31 @@ impl SessionView {
             }
             // Enter is the session's to submit and Esc its to cancel;
             // either way a letter that was not repeated is text, and it
-            // is already in the draft.
+            // is already in the draft. Enter also ends a history-browse
+            // session: the line the operator just submitted is the new
+            // top of the history, and showing the stashed draft a step
+            // later would confuse the "what is the most recent line"
+            // answer.
             InputKey::Enter | InputKey::Esc | InputKey::ControlC | InputKey::ControlD => {
                 self.pending = None;
+                self.history_cursor = None;
+                self.history_draft = None;
             }
         }
         // The redraw answer is "did the view change", which is what a
         // frame has to be redrawn for. A scroll the history cannot
-        // satisfy reports no change: the offset did not move.
+        // satisfy reports no change: the offset did not move. The
+        // history cursor is part of the answer because a recall that
+        // replaces the draft with a same-length entry is still a
+        // redraw — the content under the caret is different, and
+        // the frame must show it.
         before
             != (
                 self.input.len(),
                 self.cursor,
                 self.scroll,
                 self.palette.is_open(),
+                self.history_cursor,
             )
     }
 

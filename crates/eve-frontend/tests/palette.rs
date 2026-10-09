@@ -928,13 +928,20 @@ fn navigation_case(case: NavigationCase) {
 fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
     let cases = [
         NavigationCase {
-            what: "Up scrolls one row up",
+            // T05: `Up` is the history-browse key, not a transcript
+            // scroll. With no history the call is a no-op: the
+            // scroll offset is unchanged, the draft is unchanged,
+            // and the redraw is false because nothing visible
+            // moved. The transcript still scrolls through the
+            // `kk`/`jj`/`gg`/`GG` vim arm, PageUp/PageDown,
+            // Home/End, and the wheel.
+            what: "Up is history-recall, not a transcript scroll",
             draft: "",
             from: 0,
             keys: vec![InputKey::Up],
-            scroll: 1,
+            scroll: 0,
             draft_after: "",
-            redraw: true,
+            redraw: false,
         },
         NavigationCase {
             what: "k is the same gesture",
@@ -946,13 +953,13 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             redraw: true,
         },
         NavigationCase {
-            what: "Down scrolls one row down",
+            what: "Down is history-recall, not a transcript scroll",
             draft: "",
             from: 4,
             keys: vec![InputKey::Down],
-            scroll: 3,
+            scroll: 4,
             draft_after: "",
-            redraw: true,
+            redraw: false,
         },
         NavigationCase {
             what: "j is the same gesture",
@@ -1036,13 +1043,16 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             redraw: true,
         },
         NavigationCase {
-            what: "Down from the top is one row down",
+            // T05: `Down` from the top of the transcript used to
+            // scroll one row; now it is the history-recall key, so
+            // it is a no-op when no history exists.
+            what: "Down from the top is no-op without history",
             draft: "",
             from: HISTORY_ROWS,
             keys: vec![InputKey::Down],
-            scroll: HISTORY_ROWS - 1,
+            scroll: HISTORY_ROWS,
             draft_after: "",
-            redraw: true,
+            redraw: false,
         },
         NavigationCase {
             what: "PageDown from the top is a viewport down",
@@ -1115,6 +1125,34 @@ fn every_contract_key_maps_to_a_view_action_and_a_redraw_answer() {
             scroll: 1,
             draft_after: "run",
             redraw: false,
+        },
+        NavigationCase {
+            // T05: `Shift+Enter` is the composer's own newline. It
+            // types a line break at the caret, it never submits, and
+            // it never scrolls the transcript — the draft grows, so
+            // the frame has to be redrawn.
+            what: "Shift+Enter is a newline, not a submit",
+            draft: "run",
+            from: 1,
+            keys: vec![InputKey::ShiftEnter],
+            scroll: 1,
+            draft_after: "run\n",
+            redraw: true,
+        },
+        NavigationCase {
+            // T05: the newline lands at the caret, not at the end:
+            // `Left` from the end, Shift+Enter, then the rest is
+            // typed after the break. A newline that always appended
+            // would split a draft the operator did not choose to
+            // split — here the break is between the `u` and the `n`,
+            // which is where the caret was left.
+            what: "a newline lands at the caret, not the end",
+            draft: "run",
+            from: 0,
+            keys: vec![InputKey::Left, InputKey::ShiftEnter, InputKey::Char('X')],
+            scroll: 0,
+            draft_after: "ru\nnX",
+            redraw: true,
         },
         NavigationCase {
             what: "Ctrl-C leaves, which is the session's answer",
@@ -1203,12 +1241,14 @@ fn a_navigation_letter_is_typed_when_the_word_turns_out_to_need_it() {
     assert_eq!(view.input(), "", "with the letter handed back");
 
     // A gesture abandoned by a navigation key is text, not a jump: the
-    // operator typed a letter and then wanted the view.
+    // operator typed a letter and then wanted the view. Under T05
+    // `Up` is the history-browse key, so the repeat gesture is
+    // now `g` then `g` (the same key twice), not `g` then `Up`.
     view.handle_key(InputKey::Char('g'));
     assert_eq!(view.input(), "g", "typed");
-    view.handle_key(InputKey::Up);
-    assert_eq!(view.scroll_offset(), 2, "and the view moved");
-    assert_eq!(view.input(), "g", "the letter stays where it was typed");
+    view.handle_key(InputKey::Char('g'));
+    assert_eq!(view.scroll_offset(), HISTORY_ROWS, "and the view moved");
+    assert_eq!(view.input(), "", "the letter is handed back");
     view.stick_to_bottom();
     view.backspace();
     view.handle_key(InputKey::Char('g'));

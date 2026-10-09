@@ -3199,6 +3199,15 @@ impl ChatSession {
             if text.trim().is_empty() {
                 return KeyResult::NOTHING;
             }
+            // Plain prompts and `!` shell escapes land in the
+            // composer history; slash commands do not, because they
+            // are dispatches and the palette is the faster path
+            // back to a known one. The view owns the bounded
+            // buffer and the recall cursor; the session just feeds
+            // it the lines it actually submitted.
+            if !text.starts_with('/') {
+                self.view.push_history(text.clone());
+            }
             if text.starts_with('/') {
                 return self.run_slash(&text);
             } else {
@@ -4608,15 +4617,18 @@ impl ChatSession {
             lines.push("  Up, Down — move the selection".to_string());
             lines.push("  Backspace — delete the last character of the query".to_string());
             lines.push("  Char — append to the query".to_string());
-            lines.push("  Left, Right, PageUp, PageDown, Home, End — ignored".to_string());
+            lines.push(
+                "  Left, Right, PageUp, PageDown, Home, End, Shift+Enter — ignored".to_string(),
+            );
         } else {
             lines.push("hotkeys (surface):".to_string());
             lines.push("  Enter — submit the composer".to_string());
+            lines.push("  Shift+Enter — insert a newline in the draft".to_string());
             lines.push("  Char — type into the composer".to_string());
             lines.push("  Backspace — delete the last character".to_string());
-            lines.push(
-                "  Up, Down, Left, Right, Home, End, PageUp, PageDown — navigate".to_string(),
-            );
+            lines.push("  Up, Down — browse the composer history".to_string());
+            lines.push("  Left, Right — move the caret".to_string());
+            lines.push("  Home, End, PageUp, PageDown — scroll the transcript".to_string());
             lines.push("  WheelUp, WheelDown — scroll the transcript".to_string());
             lines.push("  Esc — no-op (the driver owns leave)".to_string());
         }
@@ -8166,6 +8178,238 @@ mod tests {
         );
     }
 
+    /// T05 acceptance, part 1: Shift+Enter inserts a newline, it
+    /// never submits.
+    ///
+    /// The T05 contract names this as the first clause. A multi-line
+    /// draft is impossible to type if the first Shift+Enter hands a
+    /// half-written prompt to the provider, so the fixture builds a
+    /// draft with two lines, presses Shift+Enter, and asserts that the
+    /// newline is in the composer and no turn was submitted.
+    ///
+    /// The Shift+Enter is driven as the keystroke the operator presses
+    /// — a crossterm `KeyEvent` through `tui_step` — because the
+    /// clause is only true if the *driver* maps the shifted Enter to
+    /// the newline action. A driver that dropped the modifier and
+    /// handed the session a plain `Enter` would submit the half-written
+    /// line, and every test that poked `InputKey::ShiftEnter`
+    /// directly would still pass.
+    #[test]
+    fn shift_enter_inserts_a_newline_and_never_submits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let shifted_enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(
+            crate::tui_input_key(shifted_enter()),
+            Some(InputKey::ShiftEnter),
+            "the driver maps the shifted Enter to the newline action"
+        );
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        for character in "first line".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        let step = crate::tui_step(&mut session, shifted_enter(), &mut draw, &mut NullPump);
+        assert!(!step.quit, "Shift+Enter is not a quit: {step:?}");
+        for character in "second line".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        assert_eq!(
+            session.view.input(),
+            "first line\nsecond line",
+            "the newline is in the composer, not on the wire"
+        );
+        assert_eq!(
+            session.view.history_len(),
+            0,
+            "no line was submitted: the history is still empty"
+        );
+
+        // Plain Enter still submits and pushes to history, so the
+        // T05 contract's first clause and the T04 surface contract
+        // are both kept side by side. A Shift+Enter that submitted
+        // would have already journaled the prompt; Enter is the
+        // submit key, and the test proves the distinction.
+        let step = session.handle_key(InputKey::Enter, &mut draw);
+        assert!(!step.quit, "Enter is also not a quit: {step:?}");
+        assert_eq!(session.view.input(), "", "Enter drained the draft");
+        assert_eq!(
+            session.view.history_len(),
+            1,
+            "and the plain prompt is in the history: {} entry/entries",
+            session.view.history_len()
+        );
+    }
+
+    /// T05 acceptance, part 2: Up/Down move history selection
+    /// only, they do not scroll the transcript.
+    ///
+    /// The T05 contract names both halves: history-recall is the
+    /// arrow keys' job, and the Pi habit is that pressing Up to
+    /// look at an old line is a thing the user expects to scroll
+    /// *to* a previous prompt, not away from the transcript. The
+    /// transcript is still reachable through the `kk`/`jj`/`gg`/
+    /// `GG` repeat arm, PageUp/PageDown, Home/End, and the wheel.
+    #[test]
+    fn up_and_down_browse_history_without_scrolling_the_transcript() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        // Build a transcript with enough history that scrolling
+        // would be observable, and a history with three submitted
+        // lines so Up/Down have something to do.
+        for index in 1..=8 {
+            chat.view.push_user(&format!("question {index}"));
+            chat.view.push_system(&format!("answer {index}"));
+        }
+        for line in ["alpha", "beta", "gamma"] {
+            chat.view.push_history(line.to_string());
+        }
+        // Type a draft before browsing so the stash-on-recall half
+        // is exercised.
+        for character in "draft".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 10));
+        let before = chat.view.scroll_offset();
+        assert!(
+            before == 0,
+            "the view is stuck to the newest rows: {before}"
+        );
+        let max = chat.view.max_scroll();
+        assert!(max > 0, "the transcript is tall enough to scroll: {max}");
+
+        // Up: history-browse. Scroll is unchanged (per the
+        // contract), draft becomes the newest entry, history
+        // cursor points at it.
+        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
+        assert!(!step.quit, "Up is not a quit: {step:?}");
+        assert_eq!(
+            chat.view.scroll_offset(),
+            before,
+            "the transcript did not scroll"
+        );
+        assert_eq!(
+            chat.view.input(),
+            "gamma",
+            "the newest history entry is now in the composer"
+        );
+        assert_eq!(
+            chat.view.history_index(),
+            Some(2),
+            "the recall cursor is on the newest entry"
+        );
+
+        // Up again: previous entry, scroll still unchanged.
+        crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
+        assert_eq!(chat.view.scroll_offset(), before, "still no scroll");
+        assert_eq!(chat.view.input(), "beta", "the previous entry is up");
+        assert_eq!(chat.view.history_index(), Some(1), "cursor moved up");
+
+        // Down: the next-newer entry, scroll still unchanged.
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Down),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert_eq!(chat.view.scroll_offset(), before, "and still no scroll");
+        assert_eq!(chat.view.input(), "gamma", "the newer entry is back");
+        assert_eq!(chat.view.history_index(), Some(2), "cursor moved down");
+
+        // Down past the newest restores the stashed draft — the
+        // T05 contract's "the draft survives" half, applied to
+        // history-recall's stash. Without the stash, the typed
+        // "draft" would be lost the moment the operator went up.
+        crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::Down),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert_eq!(chat.view.scroll_offset(), before, "and still no scroll");
+        assert_eq!(
+            chat.view.input(),
+            "draft",
+            "the original draft is restored on Down past the newest"
+        );
+        assert_eq!(
+            chat.view.history_index(),
+            None,
+            "and the recall cursor drops back to `editing the draft`"
+        );
+    }
+
+    /// T05 acceptance, part 3: a draft survives closing the
+    /// palette with Escape.
+    ///
+    /// The T05 contract's third clause. The T04 routing already
+    /// names Escape as a modal-closer; this fixture proves the
+    /// closer does not throw away the composer the operator was
+    /// editing when the palette opened. The state is set up
+    /// directly because there is no keyboard path to a draft +
+    /// open palette today: `/` opens the palette on an empty
+    /// composer, and a slash command drains the draft. T06's
+    /// `Ctrl-L` will make the state reachable through the
+    /// keyboard; the contract still has to hold today, so the
+    /// fixture proves it at the level the property lives.
+    #[test]
+    fn a_draft_survives_closing_the_palette_with_escape() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // A draft the operator was composing.
+        for character in "in-progress".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        assert_eq!(
+            session.view.input(),
+            "in-progress",
+            "the draft is in the composer"
+        );
+        // The state the fixture proves: palette open *over* a
+        // nonempty draft. The palette is the model picker here
+        // because that is the one a future Ctrl+L (T06) will
+        // open over a live draft.
+        let entries: Vec<eve_frontend::view::PaletteCommand> = (0..3)
+            .map(|i| {
+                eve_frontend::view::PaletteCommand::new(
+                    &format!("entry-{i}"),
+                    "",
+                    "mock",
+                    "mock",
+                    "model",
+                    "cached",
+                    false,
+                )
+            })
+            .collect();
+        session.view.palette_mut().open_models(entries);
+        assert!(session.view.palette_is_open(), "the palette is open");
+        assert_eq!(
+            session.view.input(),
+            "in-progress",
+            "the draft still belongs to the composer under the palette"
+        );
+
+        // Escape closes the palette. The draft must not be touched.
+        let step = crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump);
+        assert!(!step.quit, "Escape is not a quit: {step:?}");
+        assert!(!session.view.palette_is_open(), "and the palette is closed");
+        assert_eq!(
+            session.view.input(),
+            "in-progress",
+            "the draft survives the Escape that closed the palette"
+        );
+    }
+
     /// Both exit chords leave the surface, whatever is on screen.
     ///
     /// Esc is the careful one — it means "cancel this" while a prompt is
@@ -8248,6 +8492,13 @@ mod tests {
     /// A page is measured in the rows the transcript region actually
     /// has, which only the driver knows, so the test sets the viewport
     /// the way the loop does and then presses real `KeyEvent`s.
+    /// The T05 contract: Up/Down browse history without scrolling
+    /// the transcript. The transcript still scrolls through the
+    /// `kk`/`jj`/`gg`/`GG` vim arm, PageUp/PageDown/Home/End, and
+    /// the wheel. The arrow keys were moved off transcript scrolling
+    /// because the Pi habit is history-recall, and an arrow key that
+    /// scrolled a transcript would also be an arrow key the
+    /// composer had to ignore when history was on screen.
     #[test]
     fn the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8272,13 +8523,21 @@ mod tests {
             "and the history is taller than it: {history}"
         );
 
+        // `Up` is the history-browse key under T05. With no history
+        // the call is a no-op: the scroll offset is unchanged, and
+        // the redraw is false because nothing visible moved.
         let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
-        assert!(!step.quit && step.redraw, "one row up: {step:?}");
-        assert_eq!(chat.view.scroll_offset(), 1, "the offset moved");
+        assert!(!step.quit, "Up is not a quit: {step:?}");
+        assert_eq!(
+            chat.view.scroll_offset(),
+            0,
+            "the arrow key does not scroll the transcript; history-recall is its job"
+        );
 
         // `kk` is the same gesture: the letter is typed on the first
         // press, so it is visible, and the repeat hands it back and
-        // scrolls.
+        // scrolls. The transcript is still reachable through the vim
+        // arm, and the page keys, and the wheel.
         let step = crate::tui_step(
             &mut chat,
             keystroke(KeyCode::Char('k')),
@@ -8287,7 +8546,7 @@ mod tests {
         );
         assert!(step.redraw, "the first `k` is typed: {step:?}");
         assert_eq!(chat.view.input(), "k", "and visible in the composer");
-        assert_eq!(chat.view.scroll_offset(), 1, "without scrolling yet");
+        assert_eq!(chat.view.scroll_offset(), 0, "without scrolling yet");
         let step = crate::tui_step(
             &mut chat,
             keystroke(KeyCode::Char('k')),
@@ -8296,7 +8555,7 @@ mod tests {
         );
         assert!(step.redraw, "the repeat scrolls: {step:?}");
         assert_eq!(chat.view.input(), "", "and hands the letter back");
-        assert_eq!(chat.view.scroll_offset(), 2);
+        assert_eq!(chat.view.scroll_offset(), 1);
 
         // A word that starts with a claimed letter is typable: "git".
         for character in "git status".chars() {
@@ -8308,7 +8567,7 @@ mod tests {
             );
         }
         assert_eq!(chat.view.input(), "git status", "typed in full");
-        assert_eq!(chat.view.scroll_offset(), 2, "and nothing scrolled");
+        assert_eq!(chat.view.scroll_offset(), 1, "and nothing scrolled");
         crate::tui_step(
             &mut chat,
             keystroke(KeyCode::Enter),
@@ -8427,11 +8686,16 @@ mod tests {
             &mut draw,
             &mut NullPump,
         );
-        assert!(step.redraw, "one row back down: {step:?}");
+        // T05: `Down` is the history-recall key, not a transcript
+        // scroll. With no history the call is a no-op, the scroll
+        // offset stays at the top, and the redraw is false because
+        // nothing visible moved. The transcript is still reachable
+        // through the `jj` arm, PageDown, and End below.
+        assert!(!step.quit, "Down is not a quit: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
-            top - 1,
-            "from the top, `Down` is one row down"
+            top,
+            "from the top, `Down` is history-recall — it does not scroll"
         );
 
         let step = crate::tui_step(
@@ -8443,7 +8707,7 @@ mod tests {
         assert!(step.redraw, "and a page down from there: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
-            (top - 1).saturating_sub(page),
+            top.saturating_sub(page),
             "is a viewport closer to the newest row"
         );
 
@@ -10818,6 +11082,51 @@ mod tests {
         assert!(joined.contains("Enter"), "Enter appears: {joined}");
         assert!(joined.contains("Esc"), "Esc appears: {joined}");
         assert!(joined.contains("Backspace"), "Backspace appears: {joined}");
+    }
+
+    /// T05: the listing names what the composer keys actually do
+    /// after the key normalization.
+    ///
+    /// A listing is a promise about the keymap, and the T05 change
+    /// moved two of the keys it already named: `Up`/`Down` left the
+    /// transcript for the history, and `Shift+Enter` became a binding
+    /// that did not exist. A `/hotkeys` that still read "Up, Down —
+    /// navigate" would send an operator looking for the scroll they
+    /// moved to `kk`/`jj`, so the fixture pins the new lines and the
+    /// scrollers that replaced the arrows.
+    #[test]
+    fn hotkeys_names_the_t05_composer_bindings() {
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("Shift+Enter — insert a newline"),
+            "the newline binding is listed: {joined}"
+        );
+        assert!(
+            joined.contains("Up, Down — browse the composer history"),
+            "the history binding is listed: {joined}"
+        );
+        assert!(
+            joined.contains("Left, Right — move the caret"),
+            "the caret keys are listed on their own: {joined}"
+        );
+        assert!(
+            joined.contains("PageUp, PageDown — scroll the transcript"),
+            "the page keys still reach the transcript: {joined}"
+        );
+
+        // The palette-open case hides the surface section, so the
+        // composer's own Shift+Enter is reported where it lands:
+        // among the keys the modal ignores.
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.open_palette();
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("Shift+Enter — ignored"),
+            "Shift+Enter is ignored while the palette owns the keyboard: {joined}"
+        );
     }
 
     /// `/hotkeys` posts every line of the listing to

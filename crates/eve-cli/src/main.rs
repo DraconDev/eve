@@ -2648,6 +2648,17 @@ pub(crate) fn tui_input_key(
             _ => None,
         };
     }
+    // Shift+Enter is a composer newline, not a submit. The T05
+    // contract says so: a multi-line draft is impossible to type if
+    // the first Shift+Enter hands a half-written prompt to the
+    // provider. The shift branch is checked *before* the plain
+    // Enter branch, and a Ctrl+Shift+Enter would have already hit
+    // the CONTROL branch above and returned None.
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        if let KeyCode::Enter = key.code {
+            return Some(InputKey::ShiftEnter);
+        }
+    }
     match key.code {
         KeyCode::Char(character) => Some(InputKey::Char(character)),
         KeyCode::Enter => Some(InputKey::Enter),

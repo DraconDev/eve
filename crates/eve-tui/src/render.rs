@@ -856,18 +856,7 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     let shown = if wrapped_rows(draft, inner_width) <= rows {
         draft.to_string()
     } else {
-        let mut kept: Vec<&str> = Vec::new();
-        let mut used = 0;
-        for word in draft.split_whitespace() {
-            let word_width = display_width(word);
-            let next = used + usize::from(!kept.is_empty()) + word_width;
-            if next > inner_width * usize::from(rows.max(1)) {
-                break;
-            }
-            used = next;
-            kept.push(word);
-        }
-        kept.join(" ")
+        clipped_draft(draft, inner_width, rows)
     };
     let caret = view.cursor().min(shown.chars().count());
     // These rows are this crate's wrap engine's, not a widget's own
@@ -912,6 +901,38 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     if let Some((x, y)) = cell_position(inner, row, column) {
         frame.set_cursor_position(ratatui::layout::Position::new(x, y));
     }
+}
+
+/// The longest verbatim prefix of `draft` that fits `rows` rows of
+/// `inner_width` columns — line breaks, double spaces and wide glyphs
+/// exactly as the operator wrote them.
+///
+/// A prefix, and not a rebuild from the words that fit: the caret is a
+/// char index into the *draft*, and text rebuilt by joining kept words
+/// puts it somewhere the operator never typed. The rebuild this
+/// replaces also split the draft on whitespace and rejoined with one
+/// space, so a multi-line draft typed with Shift+Enter lost every line
+/// break in the one place it still had to render — under frame
+/// pressure, when the draft wants more rows than the box has. A
+/// newline that survives the model but not the frame is a newline the
+/// operator cannot see they typed.
+///
+/// The cut is a char index from the same wrap pass that sizes the box
+/// and draws its rows: place the rows of the whole draft, keep the
+/// first `rows` of them, and cut at the end of the last one kept. A
+/// prefix to that index carries the paragraphs' own breaks, so what is
+/// drawn is what was typed, and the caret clamped into it still points
+/// at the character the view's index names.
+fn clipped_draft(draft: &str, inner_width: usize, rows: u16) -> String {
+    let keep = usize::from(rows).max(1);
+    let placed = wrap_row_text_ranges(draft, inner_width, inner_width);
+    let Some(cut) = placed.iter().take(keep).map(|(_, end)| *end).max() else {
+        return String::new();
+    };
+    let prefix: String = draft.chars().take(cut).collect();
+    // A cut that lands inside a run of spaces would draw them and
+    // leave the caret a blank cell past the last character typed.
+    prefix.trim_end().to_string()
 }
 
 /// The furthest column a caret can sit on this row and still land on a
@@ -1695,11 +1716,17 @@ mod tests {
         let one_down = {
             let mut view = history();
             view.handle_key(InputKey::Home);
-            view.handle_key(InputKey::Down);
+            // The render is what this test is checking; the keymap
+            // is upstream. Under T05 the arrow keys browse history
+            // rather than scroll the transcript, but the render's
+            // answer to "one row down" is the same either way, so
+            // the view's own scroll helper is the honest call here
+            // — the test is asking the render, not the keymap.
+            view.scroll_down(1);
             assert_eq!(
                 view.scroll_offset(),
                 5,
-                "one `Down` from the top is one row down, not 65 534"
+                "one row down from the top is one row down"
             );
             view
         };
@@ -1730,25 +1757,29 @@ mod tests {
 
         let mut spent = history();
         spent.handle_key(InputKey::Home);
+        // T05: `Down` is the history-recall key, so a transcript
+        // scroll uses the view's own scroll helper. The render is
+        // what this test is checking; the keymap is upstream.
         for _ in 0..6 {
-            assert!(
-                spent.handle_key(InputKey::Down),
-                "each press down the history draws"
-            );
+            spent.scroll_down(1);
         }
         assert_eq!(spent.scroll_offset(), 0, "six presses reach the bottom");
-        assert!(
-            !spent.handle_key(InputKey::Down),
+        spent.scroll_down(1);
+        assert_eq!(
+            spent.scroll_offset(),
+            0,
             "and one more says there is nothing to draw"
         );
-        assert!(
-            !spent.handle_key(InputKey::PageDown),
+        spent.handle_key(InputKey::PageDown);
+        assert_eq!(
+            spent.scroll_offset(),
+            0,
             "a whole page below the newest row, too"
         );
-        assert!(
-            spent.handle_key(InputKey::Up),
-            "while `Up` from the newest row is still a row up"
-        );
+        // T05: `Up` is the history-recall key, so a transcript
+        // scroll uses the view's own scroll helper. The render is
+        // what this test is checking; the keymap is upstream.
+        spent.scroll_up(1);
         assert_eq!(spent.scroll_offset(), 1);
     }
 
@@ -2003,6 +2034,118 @@ mod tests {
             buffer[cell].symbol(),
             " ",
             "which is the cell the next character would occupy"
+        );
+    }
+
+    /// One composer frame with `draft` typed the way the operator types
+    /// it: a `\n` is a `Shift+Enter` through the key path rather than a
+    /// poke at the draft, so the fixture drives the handler a keystroke
+    /// drives. Returns the buffer, the composer's region, and where the
+    /// terminal cursor was put.
+    fn composer_typed(draft: &str, width: u16, height: u16) -> (Buffer, Rect, (u16, u16)) {
+        let mut view = SessionView::new();
+        view.push_user("a question");
+        for character in draft.chars() {
+            if character == '\n' {
+                assert!(
+                    view.handle_key(InputKey::ShiftEnter),
+                    "Shift+Enter inserts a newline: the frame has to change"
+                );
+            } else {
+                view.insert_char(character);
+            }
+        }
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let input = regions(area, &view).input;
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal opens");
+        terminal
+            .draw(|frame| draw_in(frame, &view, area, &Roles::defaults()))
+            .expect("frame draws");
+        let cursor = terminal
+            .get_cursor_position()
+            .expect("the cursor is placed");
+        (
+            terminal.backend().buffer().clone(),
+            input,
+            (cursor.x, cursor.y),
+        )
+    }
+
+    /// The text drawn on one row of the composer's body, trailing blanks
+    /// trimmed: the blanks past a line are the box's, not the draft's.
+    fn drawn_row(buffer: &Buffer, y: u16, input: Rect) -> String {
+        let left = input.x.saturating_add(1);
+        let right = input.x.saturating_add(input.width).saturating_sub(1);
+        (left..right)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    /// T05, on the frame: a Shift+Enter newline is a row of its own.
+    ///
+    /// The model half of the clause lives upstream (`insert_newline`,
+    /// and the session fixture that proves it never submits); this is
+    /// the other half — a newline the operator typed has to reach the
+    /// screen as a line break, because a draft that renders as one long
+    /// row is a draft whose shape the operator cannot see. The composer
+    /// grows with the draft, so two lines are two body rows, each
+    /// starting at its own row's first column.
+    #[test]
+    fn a_shift_enter_newline_draws_on_its_own_composer_row() {
+        let (buffer, input, cursor) = composer_typed("first\nsecond", 20, 9);
+        assert_eq!(input.height, 4, "two body rows plus the border");
+        assert_eq!(drawn_row(&buffer, input.y + 1, input), "first");
+        assert_eq!(drawn_row(&buffer, input.y + 2, input), "second");
+        // The caret is where the draft ends: past `second`, on the row
+        // that draws it.
+        assert_eq!(cursor.1, input.y + 2, "the caret is on the second row");
+        assert_eq!(cursor.0, input.x + 1 + 6, "and six columns into it");
+    }
+
+    /// T05, under frame pressure: a clipped multi-line draft keeps its
+    /// line breaks.
+    ///
+    /// The clip is a prefix of what was typed, never a rebuild. The
+    /// rebuild this pins against joined the draft's words with single
+    /// spaces, so under pressure — the smallest box a multi-line draft
+    /// ever draws in, with the transcript squeezed to nothing — every
+    /// Shift+Enter newline flattened into a space and the last shape the
+    /// operator saw of their own draft was not the draft. A prefix
+    /// keeps the breaks, and the caret, a char index into the whole
+    /// draft, still names a character inside it.
+    #[test]
+    fn a_clipped_multiline_draft_keeps_its_line_breaks() {
+        // Seven one-word lines in a six-row window: the box keeps four
+        // body rows, and the clip lands at the end of the fourth.
+        let draft = "one\ntwo\nthree\nfour\nfive\nsix\nseven";
+        let (buffer, input, cursor) = composer_typed(draft, 20, 6);
+        assert_eq!(
+            input.height, 6,
+            "the box takes every row the window yields, under pressure"
+        );
+        let rows: Vec<String> = (1..5)
+            .map(|row| drawn_row(&buffer, input.y + row, input))
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["one", "two", "three", "four"],
+            "the first four lines, verbatim"
+        );
+        // The caret is a char index into the whole draft, and the end of
+        // the draft is below the fold: it belongs on the last row the
+        // box drew, never past the box onto the transcript.
+        assert_eq!(
+            cursor.1,
+            input.y + 4,
+            "the caret is on the last row the box drew"
         );
     }
 
