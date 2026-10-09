@@ -9714,6 +9714,23 @@ mod tests {
         }
     }
 
+    /// A live provider pointed at a fixture's own capture server, so a
+    /// turn's destination is observable. `live_named` covers fixtures
+    /// that only need a loadable adapter; this one covers fixtures that
+    /// read the wire. The key is explicit so the Authorization line
+    /// names the credential the turn actually used.
+    fn live_at(provider: &str, model: &str, base_url: &str, api_key: &str) -> LiveProvider {
+        LiveProvider {
+            name: provider.to_string(),
+            model: model.to_string(),
+            adapter: eve_provider::OpenAiAdapter::with_shape(
+                &eve_provider::ProviderConfig::new(base_url, api_key, provider),
+                eve_provider::shape_for_provider(provider),
+            )
+            .expect("fixture adapter builds"),
+        }
+    }
+
     /// A live provider speaking one matrix shape: the session path
     /// under test, not just the adapter (matrix.rs pins the wire
     /// in isolation; these fixtures prove a turn runs through it).
@@ -12653,6 +12670,450 @@ mod tests {
             "second call uses m2: {}",
             bodies[1]
         );
+    }
+
+    /// T08: a provider switch reaches the *next request*, not just
+    /// the label.
+    ///
+    /// `model_switch_changes_provider_call` proves the model id in
+    /// the body; it cannot prove the provider, because a
+    /// same-provider switch only needs the id. A cross-provider swap
+    /// that renamed `live.name` but left the old adapter in place
+    /// would pass every existing fixture and still send every turn to
+    /// the first provider's endpoint, authenticated with the first
+    /// provider's key.
+    ///
+    /// So this fixture points two providers at two capture servers,
+    /// switches, and reads the wire: the second turn lands on the
+    /// second endpoint, carries the second provider's Authorization,
+    /// and asks for the second provider's model — while the first
+    /// endpoint records nothing new. The usage ledger is asserted too:
+    /// a switch is only durable if the turn bills under the pair that
+    /// served it.
+    #[test]
+    fn a_provider_switch_reaches_the_next_request_endpoint_and_model() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog a");
+        std::fs::write(home.join("catalog-mock_b.json"), r#"{"ids":["m2"]}"#).expect("catalog b");
+        let (url_a, seen_a, server_a) = endpoint_capture(1);
+        let (url_b, seen_b, server_b) = endpoint_capture(1);
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!(
+                "EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL={url_a}\nEVE_PROVIDER_MOCK_B_API_KEY=key-b\nEVE_PROVIDER_MOCK_B_BASE_URL={url_b}\n"
+            ),
+        );
+        let mut chat = session(&dir, Some(live_at("mock_a", "m1", &url_a, "key-a")));
+        let mut draw = |_: &ChatView| {};
+
+        type_line(&mut chat, "hello");
+        type_line(&mut chat, "/model mock_b m2");
+        type_line(&mut chat, "again");
+        server_a.join().expect("server a drains");
+        server_b.join().expect("server b drains");
+
+        let requests_a = seen_a.lock().expect("a reads");
+        let requests_b = seen_b.lock().expect("b reads");
+        assert_eq!(
+            requests_a.len(),
+            1,
+            "the first endpoint served exactly the turn before the switch"
+        );
+        assert_eq!(
+            requests_b.len(),
+            1,
+            "the second endpoint served exactly the turn after it"
+        );
+        let (head_a, body_a) = request_parts(&requests_a[0]);
+        let (head_b, body_b) = request_parts(&requests_b[0]);
+        assert!(
+            head_a.contains("Authorization: Bearer key-a"),
+            "the first turn authenticated as mock_a: {head_a}"
+        );
+        assert!(
+            body_a.contains("\"m1\""),
+            "and asked for the old model: {body_a}"
+        );
+        assert!(
+            head_b.contains("Authorization: Bearer key-b"),
+            "the second turn authenticated as mock_b: {head_b}"
+        );
+        assert!(
+            body_b.contains("\"m2\""),
+            "and asked for the new model: {body_b}"
+        );
+
+        // Durable too: the ledger is keyed by the pair that served
+        // the turn, so a switch the journal never saw would show up
+        // here as a turn billed under the old id.
+        let ledger = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(
+            ledger.by_model.keys().cloned().collect::<Vec<_>>(),
+            vec!["m1".to_string(), "m2".to_string()],
+            "each turn bills under its own model"
+        );
+        assert_eq!(ledger.turns, 2, "one billed turn per submitted line");
+    }
+
+    /// T08: a switch that fails leaves the old pair live, at the wire.
+    ///
+    /// The old pair being *live* is stronger than `live.name` being
+    /// unchanged: the label could survive while the adapter was
+    /// already half-swapped, or the session could still hold a
+    /// remembered pair the failed switch overwrote. What the operator
+    /// experiences is the next turn still landing on the old endpoint,
+    /// asking for the old model, with the old credential.
+    ///
+    /// `mock_z` is the provider whose credential resolves — a stored
+    /// API key — with no stored base URL and no default endpoint, so
+    /// the switch fails exactly where a real one does: after the
+    /// operator chose it, before anything moved. The picker must still
+    /// offer it (its credentials do resolve), so the failure is the
+    /// seam's, not a row filter's.
+    #[test]
+    fn a_failed_provider_switch_leaves_the_old_pair_live() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog a");
+        std::fs::write(home.join("catalog-mock_z.json"), r#"{"ids":["z1"]}"#).expect("catalog z");
+        let (url_a, seen_a, server_a) = endpoint_capture(1);
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!(
+                "EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL={url_a}\nEVE_PROVIDER_MOCK_Z_API_KEY=key-z\n"
+            ),
+        );
+        let mut chat = session(&dir, Some(live_at("mock_a", "m1", &url_a, "key-a")));
+        let mut draw = |_: &ChatView| {};
+
+        // The typed form fails at the adapter, before anything moves.
+        type_line(&mut chat, "/model mock_z z1");
+        assert!(
+            banner_text(&chat).contains("no base URL stored for mock_z"),
+            "the refusal names the fix: {}",
+            banner_text(&chat)
+        );
+        assert_eq!(
+            chat.live
+                .as_ref()
+                .map(|live| (live.name.as_str(), live.model.as_str())),
+            Some(("mock_a", "m1")),
+            "the old pair is still live"
+        );
+
+        // The picker offers the provider — its credential resolves —
+        // and choosing it fails the same way, through the row dispatch.
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        for character in "z1".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert!(
+            banner_text(&chat).contains("no base URL stored for mock_z"),
+            "the chosen row fails the same way: {}",
+            banner_text(&chat)
+        );
+        assert_eq!(
+            chat.live
+                .as_ref()
+                .map(|live| (live.name.as_str(), live.model.as_str())),
+            Some(("mock_a", "m1")),
+            "and the old pair is still live after the picker"
+        );
+
+        // The next turn proves it at the wire: same endpoint, same
+        // model, same credential — and nothing journaled a switch.
+        type_line(&mut chat, "still");
+        server_a.join().expect("server a drains");
+        let requests = seen_a.lock().expect("reads");
+        assert_eq!(requests.len(), 1, "exactly one turn reached mock_a");
+        let (head, body) = request_parts(&requests[0]);
+        assert!(head.contains("Authorization: Bearer key-a"), "{head}");
+        assert!(
+            body.contains("\"m1\""),
+            "the old model is still served: {body}"
+        );
+        assert!(
+            !chat
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("switched model")),
+            "no switch was journaled"
+        );
+    }
+
+    /// T08: cancelling the picker leaves the old pair live.
+    ///
+    /// Cancel is the operator saying "not that one", and the seam has
+    /// to treat it as a no-op rather than a half-switch: the caret
+    /// moved, the filter narrowed, and neither is a decision. The
+    /// proof is the wire again — after Esc, the turn that follows
+    /// still lands on the old endpoint with the old model — plus the
+    /// absence of any switch record, so resume cannot resurrect a
+    /// choice the operator never made.
+    #[test]
+    fn cancelling_the_picker_leaves_the_old_pair_live() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let (url_a, seen_a, server_a) = endpoint_capture(1);
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!("EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL={url_a}\n"),
+        );
+        let mut chat = session(&dir, Some(live_at("mock_a", "m1", &url_a, "key-a")));
+        let mut draw = |_: &ChatView| {};
+
+        // Open, point at the other row, then take it back.
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette_is_open());
+        for character in "m2".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Down, &mut draw);
+        chat.handle_key(InputKey::Esc, &mut draw);
+        assert!(!chat.view.palette_is_open(), "the picker closed");
+
+        type_line(&mut chat, "next");
+        server_a.join().expect("server a drains");
+        let requests = seen_a.lock().expect("reads");
+        assert_eq!(requests.len(), 1);
+        let (head, body) = request_parts(&requests[0]);
+        assert!(head.contains("Authorization: Bearer key-a"), "{head}");
+        assert!(
+            body.contains("\"m1\""),
+            "the old model is still live: {body}"
+        );
+        let assistant: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            !assistant.iter().any(|text| text.contains("switched model")),
+            "cancel journaled nothing: {assistant:?}"
+        );
+        assert!(
+            chat.view.banner().is_none(),
+            "and reported no failure: {:?}",
+            chat.view.banner()
+        );
+    }
+
+    /// T08: a recorded pair reopens on its own provider, and the pair
+    /// the next request uses is the recorded one.
+    ///
+    /// `model_survives_reopen` pins the same-provider half. The seam
+    /// records a *pair*, so the durable proof is the pair round trip:
+    /// switch to mock_b/m2 with mock_b's first cached id (`b0`) as the
+    /// login default, reopen with that same default, and the session
+    /// must come back on m2 — a restore that landed on the login
+    /// default instead would look like a working resume and quietly
+    /// send the next turn to the wrong model.
+    ///
+    /// The mismatch arm is pinned with it, because "restores the
+    /// recorded choice" is not "ignores which provider is logged in":
+    /// reopening under a different provider keeps that provider's
+    /// model and says so, rather than silently moving the session to a
+    /// provider the login did not select.
+    #[test]
+    fn a_recorded_provider_choice_reopens_on_that_provider() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1"]}"#).expect("catalog a");
+        std::fs::write(home.join("catalog-mock_b.json"), r#"{"ids":["b0","m2"]}"#)
+            .expect("catalog b");
+        let (url_a, seen_a, server_a) = endpoint_capture(1);
+        let (url_b, seen_b, server_b) = endpoint_capture(1);
+        stage_credentials(
+            &home.join("credentials.env"),
+            &format!(
+                "EVE_PROVIDER_MOCK_A_API_KEY=key-a\nEVE_PROVIDER_MOCK_A_BASE_URL={url_a}\nEVE_PROVIDER_MOCK_B_API_KEY=key-b\nEVE_PROVIDER_MOCK_B_BASE_URL={url_b}\n"
+            ),
+        );
+        let mut chat = session(&dir, Some(live_at("mock_a", "m1", &url_a, "key-a")));
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "hello");
+        type_line(&mut chat, "/model mock_b m2");
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock_b".to_string(), "m2".to_string())),
+            "the switch recorded the pair"
+        );
+        drop(chat);
+
+        // Login default on mock_b is its first cached id; the recorded
+        // choice has to win over it.
+        let mut reopened = session(&dir, Some(live_at("mock_b", "b0", &url_b, "key-b")));
+        assert_eq!(
+            reopened
+                .live
+                .as_ref()
+                .map(|live| (live.name.as_str(), live.model.as_str())),
+            Some(("mock_b", "m2")),
+            "the recorded choice beats the login default"
+        );
+        assert!(
+            system_lines(&reopened)
+                .iter()
+                .any(|line| line.contains("restored model: m2")),
+            "restore notice: {:?}",
+            system_lines(&reopened)
+        );
+        type_line(&mut reopened, "resumed");
+        server_a.join().expect("server a drains");
+        server_b.join().expect("server b drains");
+        let requests_a = seen_a.lock().expect("a reads");
+        let requests_b = seen_b.lock().expect("b reads");
+        assert_eq!(
+            requests_a.len(),
+            1,
+            "mock_a served the turn before the switch"
+        );
+        assert_eq!(requests_b.len(), 1, "mock_b served the restored turn");
+        let (head, body) = request_parts(&requests_b[0]);
+        assert!(
+            head.contains("Authorization: Bearer key-b"),
+            "the restored turn authenticated as mock_b: {head}"
+        );
+        assert!(
+            body.contains("\"m2\""),
+            "and asked for the recorded model: {body}"
+        );
+
+        // Reopen under a different login provider: the recorded pair
+        // belongs to another provider, so the login default stands and
+        // says so — the memory is not silently dropped or applied.
+        drop(reopened);
+        let other = session(&dir, Some(live_at("mock_a", "m1", &url_a, "key-a")));
+        assert_eq!(
+            other
+                .live
+                .as_ref()
+                .map(|live| (live.name.as_str(), live.model.as_str())),
+            Some(("mock_a", "m1")),
+            "the login default stands under a different provider"
+        );
+        assert!(
+            system_lines(&other)
+                .iter()
+                .any(|line| line.contains("stored model belongs to another provider")),
+            "and the operator is told: {:?}",
+            system_lines(&other)
+        );
+    }
+
+    /// A capture server like `capture_server` that records the whole
+    /// request — head and body — so a fixture can prove *which*
+    /// endpoint a turn reached and what it carried.
+    ///
+    /// A body alone cannot tell two providers apart: both send an
+    /// OpenAI-shaped body, and a pair switch that swapped only the
+    /// model id would leave the request on the old endpoint, still
+    /// authenticated as the old provider. The head carries the
+    /// Authorization line that names the credential the turn used.
+    fn endpoint_capture(
+        turns: usize,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..turns {
+                let (mut stream, _) = listener.accept().expect("accepts");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buf).expect("reads");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let head_end = raw
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .expect("headers")
+                    + 4;
+                let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .expect("content length");
+                while raw.len() < head_end + content_len {
+                    let count = stream.read(&mut buf).expect("reads body");
+                    if count == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..count]);
+                }
+                let body =
+                    String::from_utf8_lossy(&raw[head_end..head_end + content_len]).into_owned();
+                seen.lock()
+                    .expect("records")
+                    .push(format!("{head}\n{body}"));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{MOCK_SSE}",
+                    MOCK_SSE.len()
+                );
+                stream.write_all(response.as_bytes()).expect("responds");
+            }
+        });
+        (base_url, requests, handle)
+    }
+
+    /// Reads the two halves of one recorded request: its head (method,
+    /// path, Authorization) and its body (the JSON model id).
+    ///
+    /// The recorder stores `head + "\\n" + body` where the head itself
+    /// ends with `\r\n\r\n`, so a first-`\n` split would return only the
+    /// request line. Split at the header terminator instead.
+    fn request_parts(recorded: &str) -> (&str, &str) {
+        if let Some(pos) = recorded.find("\r\n\r\n") {
+            let head_end = pos + 4;
+            let body_start = (head_end + 1).min(recorded.len());
+            (&recorded[..head_end], &recorded[body_start..])
+        } else {
+            (recorded, recorded)
+        }
     }
 
     /// Project docs load into context: both files' bytes reach the
