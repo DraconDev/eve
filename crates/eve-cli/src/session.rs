@@ -4757,6 +4757,101 @@ fn plan_new_root(current: &Path) -> Result<NewSessionPlan, String> {
     ))
 }
 
+/// One saved project session: the stable id, the root path that
+/// owns its journal, and the display name from its `session.cache`
+/// (`None` when never named or unreadable — never an error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedSession {
+    pub id: eve_core::SessionId,
+    pub root: std::path::PathBuf,
+    pub name: Option<String>,
+}
+
+/// Lexical absolutization (no I/O, no symlink resolution): the
+/// inventory keys everything off the project directory, and the
+/// TUI opens relative roots (`eve tui` defaults to `.eve-chat`),
+/// so a bare file name must resolve against the working directory
+/// before its parent means anything.
+fn absolutize(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join(path)
+    }
+}
+
+/// Read-only inventory of a project's saved sessions: every
+/// subdirectory of the project holding a `segments/` journal, plus
+/// the current root itself.
+///
+/// `/new` chains stems (`.eve-chat`, `.eve-chat-1`,
+/// `.eve-chat-1-1`), so a stem pattern from the current root would
+/// miss its own ancestors; journal presence is the scope that
+/// covers the whole family. A stray file or a journal-less
+/// directory is not a session and never lists.
+///
+/// The id is the journal's own when the root has one (header peek
+/// only) and the root-derived planner id otherwise — the first
+/// root journals the initial id while its name maps differently,
+/// so the journal wins wherever it exists. The name is a best-
+/// effort read of `session.cache`; anything unreadable reads as
+/// unnamed.
+///
+/// Reads directory names, segment headers, and state files only:
+/// no journal is opened, locked, repaired, or written, so listing
+/// beside a live session is always safe (and a second opener would
+/// fail loudly on the live root's set lock instead).
+///
+/// One method feeds both the `/session` line and the T11 picker,
+/// because two enumerations of "the project's sessions" drift the
+/// first time one of them is edited.
+pub(crate) fn list_saved_sessions(current: &std::path::Path) -> Vec<SavedSession> {
+    let here = absolutize(current);
+    let mut candidates = vec![here.clone()];
+    if let Some(parent) = here.parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == here || !path.is_dir() || !path.join("segments").is_dir() {
+                    continue;
+                }
+                candidates.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in candidates {
+        if !root.is_dir() {
+            continue;
+        }
+        let raw = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let journal_id = eve_core::segments::sessions_in_dir(&root.join("segments"))
+            .0
+            .into_iter()
+            .next();
+        let id = match journal_id {
+            Some(id) => id,
+            None => match session_id_for_root_name(raw) {
+                Ok(id) => id,
+                Err(_) => continue,
+            },
+        };
+        let name = eve_core::session_state::load(&root)
+            .ok()
+            .flatten()
+            .and_then(|state| state.name)
+            .filter(|name| !name.is_empty());
+        out.push(SavedSession { id, root, name });
+    }
+    out.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+    out
+}
+
 impl ChatSession {
     /// The session the first surface in `root` opens as.
     fn initial_session_id() -> eve_core::SessionId {
@@ -4837,6 +4932,13 @@ impl ChatSession {
         drop(old_loop);
         self.root = plan.root.clone();
         self.goals = Some(fresh_goals);
+        // A new session is a new identity: the display name stays
+        // with the old root (its `session.cache` keeps it), and the
+        // fresh surface starts unnamed. Without this, the
+        // post-command state persist below would write the old name
+        // into the new root, and two sessions would share one name
+        // in the project inventory.
+        self.name.clear();
         // Per-session counters and accumulators reset: the admission
         // namespace is per-session, and carrying it into a fresh
         // journal would make the first new call inherit a duplicate
@@ -5210,6 +5312,29 @@ impl ChatSession {
         self.view.push_system(&format!(
             "session: id={id} name={name} model={model} loadout={loadout} \
              messages={messages} turns={turns}"
+        ));
+        // The project's saved sessions, from the one read-only
+        // inventory (see `list_saved_sessions`): the same rows the
+        // resume picker will offer, so the line and the picker can
+        // never disagree about what exists.
+        let saved = list_saved_sessions(&self.root);
+        let here = absolutize(&self.root);
+        let mut parts = Vec::with_capacity(saved.len());
+        for entry in &saved {
+            let mut text = entry.id.to_string();
+            if let Some(name) = entry.name.as_deref() {
+                text.push_str(&format!(" {name:?}"));
+            }
+            if entry.root == here {
+                text.push_str(" (current)");
+            }
+            text.push_str(&format!(" in {}", entry.root.display()));
+            parts.push(text);
+        }
+        self.view.push_system(&format!(
+            "saved sessions ({}): {}",
+            saved.len(),
+            parts.join("; ")
         ));
     }
 
@@ -10353,6 +10478,169 @@ mod tests {
         assert!(
             !text.contains("what came before"),
             "the previous transcript must be gone from the view:\n{text}"
+        );
+    }
+
+    /// T10: the inventory exposes stable ids, paths, and names for a
+    /// project's saved sessions.
+    ///
+    /// Three roots go down through the real flow — open, `/name`,
+    /// `/new`, `/new` — so the ids are planner ids and the names are
+    /// persisted `session.cache` rows, not staged files. The first
+    /// root proves journal truth over name mapping (`.eve-chat`
+    /// journals the initial id); the last root proves an unnamed
+    /// session reads as no name rather than an error. A stray file
+    /// and a foreign directory prove the namespace stops at the
+    /// planner's stem. The tail proves the exposure: `/session`
+    /// prints the same rows the function returns.
+    #[test]
+    fn saved_session_inventory_exposes_ids_paths_and_names() {
+        let project = scratch();
+        let root_a = project.join(".eve-chat");
+        std::fs::create_dir_all(&root_a).expect("first root exists");
+        let mut chat = session(&root_a, None);
+        chat.run_slash("/name first");
+        chat.run_slash("/new");
+        let root_b = chat.root.clone();
+        chat.run_slash("/name second");
+        chat.run_slash("/new");
+        let root_c = chat.root.clone();
+        drop(chat);
+        std::fs::write(project.join("notes.txt"), "not a session").expect("decoy file");
+        std::fs::create_dir_all(project.join("other")).expect("decoy dir");
+
+        let saved = list_saved_sessions(&root_c);
+        assert_eq!(saved.len(), 3, "only the planner's stem: {saved:?}");
+        let entry = |root: &std::path::PathBuf| {
+            saved
+                .iter()
+                .find(|entry| entry.root == *root)
+                .unwrap_or_else(|| panic!("missing {root:?}: {saved:?}"))
+        };
+        assert_eq!(entry(&root_a).id.as_str(), "chat");
+        assert_eq!(entry(&root_a).name.as_deref(), Some("first"));
+        assert_eq!(entry(&root_b).id.as_str(), "eve-chat-1");
+        assert_eq!(entry(&root_b).name.as_deref(), Some("second"));
+        assert_eq!(entry(&root_c).id.as_str(), "eve-chat-1-1");
+        assert_eq!(entry(&root_c).name.as_deref(), None);
+        let ids: Vec<&str> = saved.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["chat", "eve-chat-1", "eve-chat-1-1"],
+            "sorted and stable: {ids:?}"
+        );
+
+        // The exposure: `/session` prints the inventory rows.
+        let mut back = session(&root_c, None);
+        back.run_slash("/session");
+        let systems = system_lines(&back);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("saved sessions (3):")
+                    && line.contains("chat")
+                    && line.contains("\"first\"")
+                    && line.contains("eve-chat-1-1")
+                    && line.contains("(current)")),
+            "the /session line carries the inventory: {systems:?}"
+        );
+    }
+
+    /// T10: listing beside a live session never opens a journal writable.
+    ///
+    /// The premise is a real held lock: a second opener fails on the
+    /// live root's set lock, so any inventory path that opened a
+    /// journal writable would fail the same way instead of listing.
+    /// The inventory succeeds with the lock held, the held session
+    /// stays usable (it lists its own project mid-flight), and the
+    /// journals and state files are byte-identical afterwards —
+    /// nothing was created, repaired, or renamed.
+    #[test]
+    fn saved_session_inventory_opens_no_journal_writable() {
+        let project = scratch();
+        let root_a = project.join(".eve-chat");
+        let root_b = project.join(".eve-chat-1");
+        std::fs::create_dir_all(&root_a).expect("first root exists");
+        std::fs::create_dir_all(&root_b).expect("second root exists");
+        {
+            let mut first = session(&root_a, None);
+            first.run_slash("/name first");
+        }
+        {
+            let _ = session(&root_b, None);
+        }
+        let state_before = std::fs::read(root_a.join("session.cache")).expect("named state");
+        let segments_before = |root: &std::path::PathBuf| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(root.join("segments"))
+                .expect("segments list")
+                .map(|entry| {
+                    entry
+                        .expect("segment entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let journals_before_a = segments_before(&root_a);
+        let journals_before_b = segments_before(&root_b);
+
+        // The lock the inventory must not disturb: held by a live
+        // session for the whole listing.
+        let mut held = session(&root_a, None);
+        let refused = match ChatSession::open(&root_a, None) {
+            Ok(_) => panic!("a second opener must lose the held set lock"),
+            Err(error) => error,
+        };
+        assert!(
+            refused.contains("lock held"),
+            "the premise is a genuinely held set lock: {refused}"
+        );
+
+        let saved = list_saved_sessions(&root_a);
+        assert_eq!(
+            saved.len(),
+            2,
+            "both roots list while one is live: {saved:?}"
+        );
+        assert_eq!(
+            saved
+                .iter()
+                .find(|entry| entry.root == root_a)
+                .expect("live root listed")
+                .name
+                .as_deref(),
+            Some("first"),
+            "the live root's name reads through its own lock"
+        );
+
+        // The held session stays usable and lists its own project.
+        held.run_slash("/session");
+        assert!(
+            system_lines(&held)
+                .iter()
+                .any(|line| line.contains("saved sessions (2):")),
+            "the live session reports its project: {:?}",
+            system_lines(&held)
+        );
+        drop(held);
+
+        assert_eq!(
+            segments_before(&root_a),
+            journals_before_a,
+            "the live root's journal gained nothing"
+        );
+        assert_eq!(
+            segments_before(&root_b),
+            journals_before_b,
+            "the idle root's journal gained nothing"
+        );
+        assert_eq!(
+            std::fs::read(root_a.join("session.cache")).expect("state reread"),
+            state_before,
+            "the display name survived the listing untouched"
         );
     }
 
