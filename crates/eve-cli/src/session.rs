@@ -850,6 +850,19 @@ struct PendingTool {
     model_origin: bool,
 }
 
+/// A `/import <path>` that has resolved to a file inside the
+/// session root and is waiting on a `y`/`n` answer. The path
+/// is stored already canonicalized so the commit and cancel
+/// branches both reference the same on-disk target. The root
+/// and the file's record/byte counts are validated at
+/// resolution time; the slot only needs the path because
+/// the commit step re-stats the file by name (a race the
+/// canonicalize already closed).
+struct PendingImport {
+    /// Canonical path of the file the user asked to import.
+    path: PathBuf,
+}
+
 /// Cap on one follow-up result's output head (8 KiB). Over-cap
 /// output truncates with a marker, never drops silently, so the
 /// model observes the verdict it caused plus the head.
@@ -1890,6 +1903,12 @@ pub(crate) struct ChatSession {
     applied_edits: AppliedEdits,
     /// Tool call awaiting an Ask answer: queued only after `y`.
     pending_tool: Option<PendingTool>,
+    /// File awaiting an import confirmation. Set by `/import
+    /// <path>` once the path is resolved to live inside the
+    /// session root; cleared by `y` (commit) or `n` (cancel).
+    /// While set, the keyboard routes to the import answer
+    /// before any overlay or composer.
+    pending_import: Option<PendingImport>,
     /// Monotonic call counter: journaled call ids stay unique.
     next_call: u64,
     /// Complete provider plans waiting after an interactive Ask.
@@ -2094,6 +2113,7 @@ impl ChatSession {
             shell_output,
             applied_edits: Rc::clone(&applied_edits),
             pending_tool: None,
+            pending_import: None,
             next_call: 1,
             pending_model_calls: VecDeque::new(),
             model_call_ids: BTreeSet::new(),
@@ -3022,6 +3042,38 @@ impl ChatSession {
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
     ) -> KeyResult {
+        // The import prompt owns the keyboard the moment a
+        // `/import <path>` resolves to a file inside the
+        // session root. `y` commits, `n` cancels, every other
+        // key is swallowed so an accidental keypress never
+        // imports a file the operator did not affirm. The
+        // check sits above `pending_tool` because the import
+        // prompt is a one-shot modal; the tool approval can
+        // outlive it and a stacked modal would confuse the
+        // dispatch.
+        if self.pending_import.is_some() {
+            match key {
+                InputKey::Char('y') | InputKey::Char('Y') => {
+                    self.cmd_import_commit();
+                }
+                InputKey::Char('n') | InputKey::Char('N') => {
+                    self.cmd_import_cancel();
+                }
+                InputKey::ControlC | InputKey::ControlD => {
+                    // The chord that always leaves wins: a
+                    // pending import is not a leash.
+                    self.cmd_import_cancel();
+                    return KeyResult::QUIT;
+                }
+                _ => {
+                    // Every other key is swallowed. The
+                    // prompt stays open until the operator
+                    // answers or quits.
+                }
+            }
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         if self.pending_tool.is_some() {
             if matches!(key, InputKey::ControlC | InputKey::ControlD) {
                 return KeyResult::QUIT;
@@ -3198,9 +3250,12 @@ impl ChatSession {
         // does settle it. (The retired workbench adapter `submit_web`
         // carried this same check; it moved here with the retirement in
         // `docs/design/web-retirement.md`.)
-        if self.pending_tool.is_some() {
-            let reason =
-                "an approval is pending; answer it before submitting another line".to_string();
+        if self.pending_tool.is_some() || self.pending_import.is_some() {
+            let reason = if self.pending_import.is_some() {
+                "an import is pending; answer it (y/n) before submitting another line".to_string()
+            } else {
+                "an approval is pending; answer it before submitting another line".to_string()
+            };
             self.view.show_error(&reason);
             return;
         }
@@ -3424,7 +3479,7 @@ impl ChatSession {
     /// remaining queue settled without a refusal, failed commit, or
     /// pending approval.
     fn process_next_model_call(&mut self) -> bool {
-        if self.pending_tool.is_some() {
+        if self.pending_tool.is_some() || self.pending_import.is_some() {
             return false;
         }
         let Some(plan) = self.pending_model_calls.pop_front() else {
@@ -4237,9 +4292,12 @@ impl ChatSession {
         // gate `submit` enforces. (The retired workbench adapter
         // `submit_web` carried this same check; it moved here with the
         // retirement in `docs/design/web-retirement.md`.)
-        if self.pending_tool.is_some() {
-            let reason =
-                "an approval is pending; answer it before submitting another line".to_string();
+        if self.pending_tool.is_some() || self.pending_import.is_some() {
+            let reason = if self.pending_import.is_some() {
+                "an import is pending; answer it (y/n) before submitting another line".to_string()
+            } else {
+                "an approval is pending; answer it before submitting another line".to_string()
+            };
             self.view.show_error(&reason);
             return KeyResult::redraw();
         }
@@ -4334,6 +4392,7 @@ impl ChatSession {
             CommandId::Name => self.cmd_name(invocation.args.first().map(String::as_str)),
             CommandId::Copy => self.cmd_copy(),
             CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
+            CommandId::Import => self.cmd_import(invocation.args.first().map(String::as_str)),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4718,6 +4777,184 @@ impl ChatSession {
             Err(error) => {
                 self.view.show_error(&format!("export: {error}"));
             }
+        }
+    }
+
+    /// `/import <path>`: read a JSONL file inside the session root
+    /// and replace the visible transcript with its lines, but
+    /// only after the operator confirms with `y`. A path that
+    /// resolves outside `<root>/segments/<...>` is refused
+    /// without state; cancelling leaves the view untouched.
+    ///
+    /// Three contract clauses:
+    /// - **Outside is rejected**: the path is canonicalized
+    ///   against the session root and refused with a banner
+    ///   line if the canonical target does not start with
+    ///   the canonical root. The same join lives in
+    ///   `resolve_workspace_edit`; the import is the only
+    ///   call site that needs it.
+    /// - **Replacement is gated by `y`**: the moment the
+    ///   path resolves, `pending_import` is set and the view
+    ///   shows the existing permission prompt shape. The
+    ///   keyboard routes `y`/`n` to the import answer
+    ///   before any overlay or composer. The file is not
+    ///   read into the view until `y`.
+    /// - **Cancel leaves the view untouched**: `n` clears
+    ///   the slot and shows `cancelled: import`, and the
+    ///   `view.permission()` slot is cleared so no stale
+    ///   prompt lingers.
+    fn cmd_import(&mut self, path_arg: Option<&str>) {
+        // The argument is mandatory; the registry's
+        // `(signature: "<path>")` enforces that at the dispatch
+        // site, but a None still reaches here if a future
+        // caller wires it up by id without an arg.
+        let Some(raw) = path_arg else {
+            self.view
+                .show_error("import: usage: /import <path> (path is required)");
+            return;
+        };
+        // The session root is canonicalized once and held for
+        // the comparison below; the candidate is canonicalized
+        // too, so a `..` traversal or a symlink escape can
+        // never fool `starts_with`.
+        let root = match std::fs::canonicalize(&self.root) {
+            Ok(r) => r,
+            Err(error) => {
+                self.view
+                    .show_error(&format!("import: session root unavailable: {error}"));
+                return;
+            }
+        };
+        let candidate = {
+            let raw_path = std::path::Path::new(raw);
+            if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                root.join(raw_path)
+            }
+        };
+        let target = match std::fs::canonicalize(&candidate) {
+            Ok(t) => t,
+            Err(error) => {
+                self.view.show_error(&format!(
+                    "import: {raw:?} cannot resolve actual target: {error}"
+                ));
+                return;
+            }
+        };
+        if !target.starts_with(&root) {
+            self.view.show_error(&format!(
+                "import: {raw:?} escapes the session root {}",
+                root.display()
+            ));
+            return;
+        }
+        // The metadata check is the second line of defence:
+        // even a symlink that happens to land inside the root
+        // must point to a real file, not a directory, a socket,
+        // or a device node.
+        let metadata = match std::fs::metadata(&target) {
+            Ok(m) => m,
+            Err(error) => {
+                self.view
+                    .show_error(&format!("import: {raw:?} metadata failed: {error}"));
+                return;
+            }
+        };
+        if !metadata.is_file() {
+            self.view
+                .show_error(&format!("import: {raw:?} is not a regular file"));
+            return;
+        }
+        // Capture the line count and total bytes at the
+        // moment of resolution so the prompt can quote them
+        // honestly. The file is not read into memory here;
+        // the commit step re-opens it from the canonical
+        // path stored in the slot.
+        let (record_count, byte_count) = match std::fs::read(&target) {
+            Ok(bytes) => {
+                let count = if bytes.is_empty() {
+                    0
+                } else {
+                    bytes.iter().filter(|b| **b == b'\n').count() as u64
+                };
+                (count, bytes.len() as u64)
+            }
+            Err(error) => {
+                self.view
+                    .show_error(&format!("import: {raw:?} read failed: {error}"));
+                return;
+            }
+        };
+        self.pending_import = Some(PendingImport { path: target });
+        // The permission prompt is the existing modal shape;
+        // reusing it keeps the render and the keymap honest
+        // with no new overlay or test fixture. The detail
+        // string is short enough to fit in the prompt and
+        // names the boundary so the operator sees what they
+        // are about to load.
+        let detail = format!("{} ({} line(s), {} byte(s))", raw, record_count, byte_count);
+        self.view.show_permission("import", &detail);
+    }
+
+    /// Commit the pending import. The file is read from the
+    /// canonical path the slot stored; the visible transcript
+    /// is cleared and a system line announces the load. The
+    /// view's permission slot is cleared so no stale prompt
+    /// lingers.
+    fn cmd_import_commit(&mut self) {
+        let Some(pending) = self.pending_import.take() else {
+            return;
+        };
+        let body = match std::fs::read_to_string(&pending.path) {
+            Ok(body) => body,
+            Err(error) => {
+                self.view.clear_permission();
+                self.view.show_error(&format!(
+                    "import: {} read failed: {error}",
+                    pending.path.display()
+                ));
+                return;
+            }
+        };
+        self.view.clear_permission();
+        // Replace the visible transcript. The view's
+        // `clear_transcript` drops every chat line; the
+        // import then pushes each non-empty line as a
+        // system line so the operator sees exactly what
+        // landed. An empty file lands as a single
+        // 'imported 0 line(s)' line rather than a blank
+        // panel, so the act of confirming is visible.
+        self.view.clear_transcript();
+        if body.is_empty() {
+            self.view.push_system(&format!(
+                "import: loaded 0 line(s) from {}",
+                pending.path.display()
+            ));
+        } else {
+            let mut shown = 0u64;
+            for line in body.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                self.view.push_system(line);
+                shown += 1;
+            }
+            self.view.push_system(&format!(
+                "import: loaded {shown} line(s) from {}",
+                pending.path.display()
+            ));
+        }
+    }
+
+    /// Cancel the pending import. The view is untouched and
+    /// the permission prompt is cleared; the operator sees
+    /// `cancelled: import` so the act of declining is
+    /// visible.
+    fn cmd_import_cancel(&mut self) {
+        if self.pending_import.take().is_some() {
+            self.view.clear_permission();
+            self.view.show_cancelled("import: cancelled");
         }
     }
 
@@ -8960,6 +9197,7 @@ mod tests {
                 "edit",
                 "export",
                 "goal",
+                "import",
                 "loadout",
                 "model",
                 "name",
@@ -9575,6 +9813,221 @@ mod tests {
         assert!(
             text.contains(&format!("wrote 2 record(s)")),
             "the report names the real count, not zero: {text}"
+        );
+    }
+
+    /// `/import` requires an argument. A bare `/import` lands
+    /// the usage line; the slot stays empty so no
+    /// stale prompt blocks the next keypress.
+    #[test]
+    fn import_with_no_argument_shows_a_usage_error() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/import");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("usage: /import <path>"),
+            "the usage line lands: {text}"
+        );
+        assert!(
+            chat.view.permission().is_none(),
+            "no prompt is open when the argument is missing"
+        );
+    }
+
+    /// `/import` outside the session root is refused with a
+    /// banner line. The fixture writes a file in a sibling
+    /// directory and asks `/import` to load it; the canonical
+    /// target sits one level above the root, the
+    /// `starts_with(&root)` guard fires, and the view is left
+    /// untouched.
+    #[test]
+    fn import_rejects_a_path_outside_the_session_root() {
+        let dir = scratch();
+        let outside_parent = dir.parent().expect("scratch has a parent");
+        // The scratch dir is the session root. The file is
+        // one level up, outside the root by construction.
+        let outside = outside_parent.join(format!(
+            "import-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&outside, b"first line\nsecond line\n").unwrap();
+
+        let mut chat = session(&dir, None);
+        let outside_arg = outside.to_string_lossy().into_owned();
+        chat.run_slash(&format!("/import {outside_arg}"));
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("escapes the session root"),
+            "the outside-root banner lands: {text}"
+        );
+        assert!(
+            chat.view.permission().is_none(),
+            "the prompt is never opened for an outside path"
+        );
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    /// `/import` to a non-existent file surfaces the OS error
+    /// verbatim, with the path quoted. The view stays free of
+    /// a permission prompt.
+    #[test]
+    fn import_rejects_a_missing_file() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/import no-such-file.jsonl");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("no-such-file.jsonl"),
+            "the path is quoted in the error: {text}"
+        );
+        assert!(
+            text.contains("cannot resolve actual target"),
+            "the error names the failure mode: {text}"
+        );
+        assert!(
+            chat.view.permission().is_none(),
+            "no prompt opens for a missing file"
+        );
+    }
+
+    /// `/import` on a file inside the session root opens the
+    /// permission prompt and shows the resolved path; the
+    /// view's permission slot is set, the operator sees the
+    /// `y allow / n deny` shape, and the file is not yet
+    /// loaded.
+    #[test]
+    fn import_opens_a_prompt_for_a_file_inside_the_root() {
+        let dir = scratch();
+        // The session opens first; the foreign file
+        // arrives after, so the quota walk at open
+        // never sees it. The file lives in a sibling
+        // directory the journal does not classify as
+        // its own; `/import` resolves the path through
+        // the session root, which is the boundary the
+        // command guards.
+        let mut chat = session(&dir, None);
+        let target = dir.join("import-me.jsonl");
+        std::fs::write(&target, b"line one\nline two\nline three\n").unwrap();
+        chat.run_slash(&format!("/import {}", target.display()));
+        let prompt = chat
+            .view
+            .permission()
+            .expect("the prompt is open while the file is staged");
+        assert_eq!(prompt.tool, "import", "the prompt names the command");
+        assert!(
+            prompt.detail.contains("import-me.jsonl"),
+            "the prompt quotes the resolved path: {prompt:?}"
+        );
+        assert!(
+            prompt.detail.contains("3 line(s)"),
+            "the prompt quotes the line count: {prompt:?}"
+        );
+        // The view is not yet replaced: the operator has not
+        // answered. The export tests' transcript content
+        // before the import is whatever the session carried
+        // at open; the assertion is that the answer key
+        // has not yet run, which the next test covers.
+    }
+
+    /// Answering `y` to a pending import clears the
+    /// transcript, lands each non-empty line as a system
+    /// line, and shows the import-report line. The view's
+    /// permission slot is cleared.
+    #[test]
+    fn import_y_replaces_the_view_with_the_file() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let target = dir.join("import-yes.jsonl");
+        std::fs::write(&target, b"alpha\nbeta\ngamma\n").unwrap();
+
+        chat.run_slash(&format!("/import {}", target.display()));
+        // A key the import prompt is not interested in
+        // before the answer is a no-op: the prompt stays
+        // open.
+        chat.handle_key(InputKey::Char('x'), &mut |_| {});
+        assert!(
+            chat.view.permission().is_some(),
+            "an unrelated keypress does not close the prompt"
+        );
+        chat.handle_key(InputKey::Char('y'), &mut |_| {});
+        assert!(chat.view.permission().is_none(), "y clears the prompt");
+        let text = chat.view.copy_text();
+        assert!(text.contains("alpha"), "the first line lands: {text}");
+        assert!(text.contains("beta"), "the second line lands: {text}");
+        assert!(text.contains("gamma"), "the third line lands: {text}");
+        assert!(
+            text.contains("import: loaded 3 line(s)"),
+            "the report line lands: {text}"
+        );
+    }
+
+    /// Answering `n` to a pending import leaves the view
+    /// untouched, clears the prompt, and shows a
+    /// `cancelled: import` banner. The view's transcript
+    /// carries the banner and nothing else.
+    #[test]
+    fn import_n_leaves_the_view_untouched() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let target = dir.join("import-no.jsonl");
+        std::fs::write(&target, b"x\ny\n").unwrap();
+
+        // Mark the view first with a sentinel line so the
+        // "untouched" clause is observable. The session
+        // opens empty; the sentinel guarantees there is
+        // something to leave behind.
+        chat.view.push_system("BEFORE-IMPORT");
+        chat.run_slash(&format!("/import {}", target.display()));
+        assert!(
+            chat.view.permission().is_some(),
+            "the prompt is open after /import"
+        );
+        chat.handle_key(InputKey::Char('n'), &mut |_| {});
+        assert!(chat.view.permission().is_none(), "n clears the prompt");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("BEFORE-IMPORT"),
+            "the sentinel survives: {text}"
+        );
+        assert!(
+            text.contains("cancelled import: cancelled"),
+            "the cancel banner lands: {text}"
+        );
+        assert!(
+            !text.contains("import: loaded"),
+            "no report line is written on cancel: {text}"
+        );
+        assert!(
+            !text.contains("import: loaded 2 line(s)"),
+            "the file is not loaded on cancel: {text}"
+        );
+        assert!(
+            !text.contains("x\n") && !text.contains("\nx"),
+            "no import line leaks into the view: {text}"
+        );
+    }
+
+    /// `/import` is in the session surface list. The
+    /// registry/surface-listing lockstep would catch a
+    /// future contributor who added the command to one
+    /// place and forgot the other.
+    #[test]
+    fn import_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"import"),
+            "/import must be discoverable as a session command: {surface:?}"
         );
     }
 

@@ -90,6 +90,36 @@ priority.
   dependency; the temp lives next to the target, in the
   process's own filesystem, and is removed by the guard on
   every exit path.
+- `/import <path>` — read a JSONL file inside the session
+  root and replace the visible transcript with its lines,
+  but only after the operator confirms with `y`. Three
+  contract clauses:
+  - **Outside is rejected**. The session root and the
+    candidate are both canonicalized; if the canonical
+    target does not start with the canonical root, the
+    command shows an `escapes the session root` banner and
+    sets no state. The same `canonicalize + starts_with`
+    pattern lives in `resolve_workspace_edit`; the import
+    is the only call site that needs the foreign-file
+    refusal in the slash surface.
+  - **Replacement is gated by `y`**. The moment the path
+    resolves, `pending_import` is set and the view shows
+    the existing permission prompt shape (`y allow / n
+    deny`). The keyboard routes `y`/`n` to the import
+    answer before any overlay or composer. The file is not
+    read into the view until `y`; an unrelated keypress
+    leaves the prompt open.
+  - **Cancel leaves the view untouched**. `n` clears the
+    slot, clears `view.permission()`, and shows
+    `cancelled import: …`; the transcript carries the
+    banner and nothing else. The commit branch clears the
+    transcript before pushing the imported lines so the
+    operator sees exactly what landed, plus a
+    `import: loaded N line(s) from <path>` report line.
+    The path is read again from disk at commit time, so a
+    swap between the prompt and the answer is a real race
+    the user would observe; the canonicalize at resolve
+    time is the only path guarantee.
 
 ## Boundaries
 

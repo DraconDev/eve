@@ -282,6 +282,7 @@ fn main() {
         | CommandId::Name
         | CommandId::Copy
         | CommandId::Export
+        | CommandId::Import
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {
