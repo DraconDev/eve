@@ -337,9 +337,13 @@ fn the_help_overlay_draws_what_eve_help_prints() {
 
     // The overlay at a width where markers always fit, so a missing marker is
     // a drift rather than the narrow-window rule that drops them whole.
+    // The height is generous enough to fit every command the registry
+    // carries today; the assertion below would catch a future addition
+    // that pushes past the panel, which is the failure mode the test
+    // is here to guard.
     let mut view = SessionView::new();
     view.show_help(entries);
-    let (width, height) = (200u16, 60u16);
+    let (width, height) = (200u16, 80u16);
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     terminal

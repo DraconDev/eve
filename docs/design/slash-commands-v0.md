@@ -74,6 +74,22 @@ priority.
   `wl-clipboard` import, and no transitive clipboard crate in
   `Cargo.lock`. The end-to-end pty proof lives in
   `crates/eve-core/tests/copy_seam_pty.rs`.
+- `/export [path]` — walk the journal and write it as JSONL
+  via `eve_core::export::export_session_jsonl`. The path
+  defaults to `<session_root>/export.jsonl`. The exporter
+  refuses a second call to the same path
+  (`ExportError::TargetExists`), writes to a sibling temp file
+  with `create_new` (O_EXCL), and renames atomically on
+  success; a panic-safe `TempGuard` removes the temp on every
+  error path so no `.<name>.tmp.*` file is left behind. The
+  record count in the report equals the journal's
+  (`count_records` is the canary). The exporter never
+  re-encodes — each line is the journal's raw envelope bytes
+  plus a newline — so a future re-import round-trips unknown
+  fields. The library has no temp-file, swap, or staging
+  dependency; the temp lives next to the target, in the
+  process's own filesystem, and is removed by the guard on
+  every exit path.
 
 ## Boundaries
 

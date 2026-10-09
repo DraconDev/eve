@@ -19,6 +19,7 @@ pub mod context;
 pub mod copy_seam;
 pub mod envelope;
 pub mod errors;
+pub mod export;
 pub mod ids;
 pub mod journal;
 pub mod lock;

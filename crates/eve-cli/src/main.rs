@@ -281,6 +281,7 @@ fn main() {
         | CommandId::New
         | CommandId::Name
         | CommandId::Copy
+        | CommandId::Export
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {

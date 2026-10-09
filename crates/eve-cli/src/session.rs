@@ -4333,6 +4333,7 @@ impl ChatSession {
             CommandId::New => self.cmd_new(),
             CommandId::Name => self.cmd_name(invocation.args.first().map(String::as_str)),
             CommandId::Copy => self.cmd_copy(),
+            CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4674,6 +4675,41 @@ impl ChatSession {
                     format!("name: {}", self.name)
                 };
                 self.view.push_system(&line);
+            }
+        }
+    }
+
+    /// `/export [path]`: write the journal to a JSONL file.
+    ///
+    /// The path defaults to `<session_root>/export.jsonl`. The
+    /// exporter is the single point that decides whether to
+    /// overwrite (it doesn't) and whether to leave a temp file
+    /// behind (it doesn't). A second export to the same path
+    /// is refused with `ExportError::TargetExists`; the
+    /// exporter's panic-safe guard removes the temp on every
+    /// error path including a panic mid-replay.
+    fn cmd_export(&mut self, path: Option<&str>) {
+        let out_path = match path {
+            Some(p) => self.root.join(p),
+            None => self.root.join("export.jsonl"),
+        };
+        let session = self.agent_loop.session_id();
+        match eve_core::export::export_session_jsonl(&self.root, session, &out_path) {
+            Ok(report) => {
+                self.view.push_system(&format!(
+                    "export: wrote {} record(s) to {}",
+                    report.records_written,
+                    report.path.display()
+                ));
+            }
+            Err(eve_core::export::ExportError::TargetExists(p)) => {
+                self.view.show_error(&format!(
+                    "export: target already exists, refusing to overwrite: {}",
+                    p.display()
+                ));
+            }
+            Err(error) => {
+                self.view.show_error(&format!("export: {error}"));
             }
         }
     }
@@ -8915,6 +8951,7 @@ mod tests {
                 "diff",
                 "docs",
                 "edit",
+                "export",
                 "goal",
                 "loadout",
                 "model",
@@ -9361,6 +9398,88 @@ mod tests {
         assert!(
             surface.contains(&"copy"),
             "/copy must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/export` writes a JSONL file containing the journal's
+    /// records. The first call on a fresh session exports an
+    /// empty journal as an empty file (the test session has no
+    /// turns yet); the report says `0 record(s)` and the file
+    /// exists. The "equals the journal's" clause is the
+    /// `count_records` side of the contract; the CLI side proves
+    /// the handler wires the seam up.
+    #[test]
+    fn export_on_an_empty_session_writes_an_empty_file() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/export");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("export: wrote 0 record(s)"),
+            "the report line lands: {text}"
+        );
+        let out = dir.join("export.jsonl");
+        assert!(out.exists(), "the default output path was created");
+        let body = std::fs::read_to_string(&out).unwrap();
+        assert!(body.is_empty(), "an empty journal exports empty");
+    }
+
+    /// `/export` to a second time at the same path is refused.
+    /// The contract is "refused rather than overwriting"; the
+    /// test asserts the error line and that the file's first
+    /// contents survive untouched.
+    #[test]
+    fn export_to_an_existing_path_is_refused() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/export");
+        // Write a sentinel byte into the file. If the second
+        // export were to overwrite, the sentinel would be gone.
+        let out = dir.join("export.jsonl");
+        std::fs::write(&out, b"SENTINEL\n").unwrap();
+        chat.run_slash("/export");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("refusing to overwrite"),
+            "the refusal line lands: {text}"
+        );
+        let body = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(body, "SENTINEL\n", "the file was not overwritten");
+    }
+
+    /// `/export [path]` with an explicit path puts the file
+    /// there and reports the path back. The default lives at
+    /// `<root>/export.jsonl`; the explicit form is just a join.
+    #[test]
+    fn export_with_an_explicit_path_lands_there() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let target = dir.join("my-export.jsonl");
+        chat.run_slash(&format!("/export {}", target.display()));
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains(&format!("wrote 0 record(s) to {}", target.display())),
+            "the report names the explicit path: {text}"
+        );
+        assert!(target.exists(), "the explicit path was created");
+    }
+
+    /// `/export` is in the session surface list. The fixture
+    /// that keeps the registry and the surface listing in
+    /// lockstep would catch a future contributor who added the
+    /// command to one place and forgot the other.
+    #[test]
+    fn export_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"export"),
+            "/export must be discoverable as a session command: {surface:?}"
         );
     }
 
