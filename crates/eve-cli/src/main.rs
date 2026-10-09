@@ -284,6 +284,7 @@ fn main() {
         | CommandId::Export
         | CommandId::Import
         | CommandId::Reload
+        | CommandId::Hotkeys
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {

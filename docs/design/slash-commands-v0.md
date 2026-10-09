@@ -119,6 +119,21 @@ priority.
     `styles reload` driver command uses, so the failure
     modes match (parse error → `keeping current styles`;
     missing file → `defaults kept`).
+- `/hotkeys` — list the keyboard shortcuts currently
+  bound, distinguishing terminal-owned (driver-only:
+  `Ctrl+C`, `Ctrl+D`, and the topmost-overlay `Esc`
+  close) from modal-owned (the session routes the key
+  to whatever modal is on top: help, diff, palette, a
+  pending tool approval, a pending import prompt). One
+  line per bound key, in three sections: terminal-owned
+  chords, surface keys, modal-owned bindings. When a
+  modal is open, the surface section is replaced by a
+  modal-specific listing and the modal's bindings are
+  marked with `[OPEN]` or `[PENDING]` so the operator
+  can read the listing and know which keys are live.
+  The function is `pub fn hotkeys(&self) -> Vec<String>`
+  on `ChatSession`, so a test fixture can assert the
+  listing's shape without parsing free-form text.
 - `/import <path>` — read a JSONL file inside the session
   root and replace the visible transcript with its lines,
   but only after the operator confirms with `y`. Three

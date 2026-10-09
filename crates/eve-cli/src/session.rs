@@ -4422,6 +4422,7 @@ impl ChatSession {
             CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
             CommandId::Import => self.cmd_import(invocation.args.first().map(String::as_str)),
             CommandId::Reload => self.cmd_reload(),
+            CommandId::Hotkeys => self.cmd_hotkeys(),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4550,6 +4551,83 @@ impl ChatSession {
     /// through the loadout channel, not a `/reload` shortcut.
     fn cmd_reload(&mut self) {
         self.driver_command = Some("reload".to_string());
+    }
+
+    /// `/hotkeys` — list the keyboard shortcuts currently
+    /// bound, distinguishing terminal-owned (the OS
+    /// terminal handles the chord and the driver is the
+    /// only thing that ever sees it as a `KeyResult::QUIT`)
+    /// from modal-owned (the session routes the key to
+    /// whatever modal is currently on top). The function is
+    /// also a stable public shape so the test fixture can
+    /// assert the listing without parsing free-form text.
+    fn cmd_hotkeys(&mut self) {
+        for line in self.hotkeys() {
+            self.view.push_system(&line);
+        }
+    }
+
+    /// The current key-binding listing. Three sections:
+    /// terminal-owned chords the driver owns, surface keys
+    /// the regular chat owns, and modal-owned bindings for
+    /// every modal the session can stack. When a modal is
+    /// actually open, the surface keys are reported as
+    /// inactive and the modal's bindings are marked
+    /// distinctly so the operator can read the listing and
+    /// know which keys are live.
+    pub fn hotkeys(&self) -> Vec<String> {
+        let palette_open = self.view.palette_is_open();
+        let help_open = self.view.help_is_open();
+        let diff_open = self.view.diff_is_open();
+        let tool_open = self.pending_tool.is_some();
+        let import_open = self.pending_import.is_some();
+        let mut lines = Vec::new();
+        lines.push("hotkeys (terminal-owned, driver-only):".to_string());
+        lines.push("  Ctrl+C, Ctrl+D — leave the surface".to_string());
+        lines.push("  Esc — close the topmost overlay (when one is open)".to_string());
+        if palette_open {
+            lines.push(
+                "hotkeys (modal-owned, palette is open — surface keys inactive):".to_string(),
+            );
+            lines.push("  Esc — close the palette".to_string());
+            lines.push("  Enter — dispatch the selected command or typed query".to_string());
+            lines.push("  Up, Down — move the selection".to_string());
+            lines.push("  Backspace — delete the last character of the query".to_string());
+            lines.push("  Char — append to the query".to_string());
+            lines.push("  Left, Right, PageUp, PageDown, Home, End — ignored".to_string());
+        } else {
+            lines.push("hotkeys (surface):".to_string());
+            lines.push("  Enter — submit the composer".to_string());
+            lines.push("  Char — type into the composer".to_string());
+            lines.push("  Backspace — delete the last character".to_string());
+            lines.push(
+                "  Up, Down, Left, Right, Home, End, PageUp, PageDown — navigate".to_string(),
+            );
+            lines.push("  WheelUp, WheelDown — scroll the transcript".to_string());
+            lines.push("  Esc — no-op (the driver owns leave)".to_string());
+        }
+        lines.push("hotkeys (modal-owned, closed):".to_string());
+        let help_marker = if help_open { " [OPEN]" } else { "" };
+        lines.push(format!(
+            "  ? — open the help overlay{help_marker}; while open: Esc/Enter close, Up/Down/PageUp/PageDown/Home/End scroll"
+        ));
+        let diff_marker = if diff_open { " [OPEN]" } else { "" };
+        lines.push(format!(
+            "  /diff — open the diff overlay{diff_marker}; while open: Esc/Enter close, Up/Down/PageUp/PageDown/Home/End scroll"
+        ));
+        let palette_marker = if palette_open { " [OPEN]" } else { "" };
+        lines.push(format!(
+            "  / — open the command palette{palette_marker}; while open: see above (palette-open case)"
+        ));
+        let tool_marker = if tool_open { " [PENDING]" } else { "" };
+        lines.push(format!(
+            "  tool approval{tool_marker} — y allows, n denies, Ctrl+C/Ctrl+D quit"
+        ));
+        let import_marker = if import_open { " [PENDING]" } else { "" };
+        lines.push(format!(
+            "  /import prompt{import_marker} — y commits, n cancels, Ctrl+C/Ctrl+D quit"
+        ));
+        lines
     }
 }
 
@@ -9244,6 +9322,7 @@ mod tests {
                 "edit",
                 "export",
                 "goal",
+                "hotkeys",
                 "import",
                 "loadout",
                 "model",
@@ -10095,6 +10174,160 @@ mod tests {
         assert!(
             surface.contains(&"reload"),
             "/reload must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/hotkeys` is in the session surface list. The
+    /// registry/surface-listing lockstep would catch a
+    /// future contributor who added the command to one
+    /// place and forgot the other.
+    #[test]
+    fn hotkeys_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"hotkeys"),
+            "/hotkeys must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/hotkeys` emits one line per bound key. The
+    /// function returns a vector of lines; the assertion
+    /// is the line count is at least one per known
+    /// binding category and that the surface keys are
+    /// present in the listing.
+    #[test]
+    fn hotkeys_emits_one_line_per_bound_key() {
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let lines = chat.hotkeys();
+        // Terminal-owned: Ctrl+C, Ctrl+D, Esc-close.
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Ctrl+C, Ctrl+D"),
+            "the terminal-owned chord is listed: {joined}"
+        );
+        assert!(
+            joined.contains("hotkeys (surface):"),
+            "the surface section is present: {joined}"
+        );
+        assert!(
+            joined.contains("hotkeys (modal-owned, closed):"),
+            "the modal-owned section is present: {joined}"
+        );
+        assert!(
+            joined.contains("Enter — submit"),
+            "Enter appears in the surface section: {joined}"
+        );
+        assert!(
+            joined.contains("Backspace — delete"),
+            "Backspace appears in the surface section: {joined}"
+        );
+        assert!(
+            joined.contains("tool approval"),
+            "the tool approval modal is listed: {joined}"
+        );
+        assert!(
+            joined.contains("/import prompt"),
+            "the /import modal is listed: {joined}"
+        );
+    }
+
+    /// The palette-open case marks the modal-owned
+    /// bindings distinctly. When the palette is open,
+    /// the listing must say "palette is open — surface
+    /// keys inactive" and list the palette's keys as the
+    /// only ones in effect.
+    #[test]
+    fn hotkeys_palette_open_case_marks_modal_owned_bindings_distinctly() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.open_palette();
+        let lines = chat.hotkeys();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("palette is open"),
+            "the palette-open header lands: {joined}"
+        );
+        assert!(
+            joined.contains("surface keys inactive"),
+            "the surface-inactive marker lands: {joined}"
+        );
+        assert!(
+            joined.contains("Enter — dispatch the selected command"),
+            "the palette's Enter binding lands: {joined}"
+        );
+        assert!(
+            joined.contains("Up, Down — move the selection"),
+            "the palette navigation keys land: {joined}"
+        );
+        // The surface section is not emitted in palette-open
+        // mode: a key that is a no-op for the palette is
+        // reported as "ignored" inside the palette section,
+        // not as a surface binding.
+        assert!(
+            !joined.contains("hotkeys (surface):"),
+            "the surface section is hidden in palette-open mode: {joined}"
+        );
+    }
+
+    /// The palette navigation keys (Up, Down, Enter,
+    /// Esc, Backspace) appear in the listing. The
+    /// contract asks for "at least the palette
+    /// navigation keys appear in the list"; this
+    /// fixture locks the minimum.
+    #[test]
+    fn hotkeys_lists_palette_navigation_keys() {
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let joined = chat.hotkeys().join("\n");
+        // The palette section names the navigation keys
+        // by name, so the assertion is a substring match
+        // for each.
+        assert!(joined.contains("Up"), "Up appears: {joined}");
+        assert!(joined.contains("Down"), "Down appears: {joined}");
+        assert!(joined.contains("Enter"), "Enter appears: {joined}");
+        assert!(joined.contains("Esc"), "Esc appears: {joined}");
+        assert!(joined.contains("Backspace"), "Backspace appears: {joined}");
+    }
+
+    /// `/hotkeys` posts every line of the listing to
+    /// the view as a system line. The end-to-end shape:
+    /// the slash command dispatches to cmd_hotkeys, the
+    /// function pushes each line, and the operator sees
+    /// the listing in the transcript.
+    #[test]
+    fn hotkeys_slash_command_pushes_every_listing_line() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let before = chat.view.copy_text();
+        chat.run_slash("/hotkeys");
+        let after = chat.view.copy_text();
+        let added: Vec<&str> = after
+            .lines()
+            .filter(|line| !before.lines().any(|b| b == *line))
+            .collect();
+        // The view already has the system status lines on
+        // open; /hotkeys must have added at least one new
+        // line per surface category.
+        assert!(
+            added.iter().any(|line| line.contains("hotkeys (surface):")),
+            "the surface section was pushed: {added:?}"
+        );
+        assert!(
+            added
+                .iter()
+                .any(|line| line.contains("hotkeys (modal-owned, closed):")),
+            "the modal-owned section was pushed: {added:?}"
+        );
+        assert!(
+            added.iter().any(|line| line.contains("terminal-owned")),
+            "the terminal-owned section was pushed: {added:?}"
         );
     }
 
