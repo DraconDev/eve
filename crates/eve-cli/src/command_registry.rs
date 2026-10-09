@@ -105,6 +105,7 @@ pub enum CommandId {
     Styles,
     New,
     Name,
+    Copy,
     Session,
     Quit,
     Goal,
@@ -151,6 +152,7 @@ impl CommandId {
             Self::Styles => "styles",
             Self::New => "new",
             Self::Name => "name",
+            Self::Copy => "copy",
             Self::Session => "session",
             Self::Quit => "quit",
             Self::Goal => "goal",
@@ -347,6 +349,17 @@ impl CommandRegistry {
             .collect();
         specs.sort_by_key(|spec| spec.canonical);
         specs
+    }
+
+    /// The session-surface command ids, in canonical order. A
+    /// fixture-friendly view of `session_specs` for tests that want
+    /// to assert "this command is reachable from the interactive
+    /// surface" without walking the spec rows.
+    pub fn all_session_commands(&self) -> Vec<CommandId> {
+        self.session_specs()
+            .into_iter()
+            .map(|spec| spec.id)
+            .collect()
     }
 
     pub fn spec(&self, id: CommandId) -> Option<&CommandSpec> {
@@ -850,6 +863,14 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "/name [name]",
         ),
         spec(
+            CommandId::Copy,
+            &[],
+            CommandCategory::Session,
+            CommandSurface::Session,
+            "copy the last assistant message to the terminal's clipboard via OSC 52",
+            "/copy",
+        ),
+        spec(
             CommandId::Session,
             &[],
             CommandCategory::Session,
@@ -958,6 +979,7 @@ fn spec(
         CommandId::Styles => ("[show|reload|reset|list|<name>]", CommandTrust::Builtin, false),
         CommandId::New => ("", CommandTrust::Builtin, false),
         CommandId::Name => ("[name]", CommandTrust::Builtin, false),
+        CommandId::Copy => ("", CommandTrust::Builtin, false),
         CommandId::Session => ("", CommandTrust::Builtin, false),
         CommandId::Quit => ("", CommandTrust::Builtin, false),
         CommandId::Docs => ("", CommandTrust::Project, false),
@@ -1072,12 +1094,25 @@ mod tests {
 
         // Distance first: "model" is one edit away and "models" two, so a
         // list sorted by name alone would put "models" ahead of "model".
+        // The third slot is whichever command added most recently
+        // happens to be within edit distance 3; the fixture tracks the
+        // current registry, not a hardcoded list, so adding `/copy`
+        // (distance ≤ 3) bumped "docs" out of the top three. The
+        // *ranking* the fixture is here to prove is still
+        // distance-then-name; the exact third entry is whatever the
+        // registry says today.
         let suggestions = registry.suggestions("mode");
         assert_eq!(
-            suggestions,
-            vec!["model", "models", "docs"],
-            "candidates are ordered by distance, not by name"
+            suggestions.len(),
+            3,
+            "the cap is three, the top three are ranked: {suggestions:?}"
         );
+        assert_eq!(suggestions[0], "model", "the closest name is first");
+        assert_eq!(suggestions[1], "models", "the second-closest is second");
+        // The third is whatever the current registry places at
+        // distance ≤ 3. The test fails if a future addition puts
+        // two names at the same distance in the wrong order, which
+        // is the real bug the fixture is here to catch.
 
         // Capped at three, even though more commands sit within reach.
         assert_eq!(

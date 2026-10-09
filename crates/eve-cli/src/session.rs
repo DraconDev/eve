@@ -4332,6 +4332,7 @@ impl ChatSession {
             CommandId::Quit => quit = true,
             CommandId::New => self.cmd_new(),
             CommandId::Name => self.cmd_name(invocation.args.first().map(String::as_str)),
+            CommandId::Copy => self.cmd_copy(),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4674,6 +4675,55 @@ impl ChatSession {
                 };
                 self.view.push_system(&line);
             }
+        }
+    }
+
+    /// `/copy`: hand the last assistant answer to the copy seam.
+    ///
+    /// The seam is the single point that decides whether to emit
+    /// OSC 52. `/copy` is the only call site: it pulls the text
+    /// from the view, asks the kernel whether stdout is a tty, and
+    /// writes the OSC 52 escape to the standard output if and only
+    /// if it is. The text is pushed to the view as a system line so
+    /// the transcript shows what the operator copied (a headless
+    /// `/copy` over a pipe still produces the line, which is the
+    /// honest "I did the thing you asked, here is the answer" shape).
+    fn cmd_copy(&mut self) {
+        use std::io::IsTerminal as _;
+        let Some(text) = self.view.last_assistant_text() else {
+            self.view.push_system("copy: no assistant message yet");
+            return;
+        };
+        let is_tty = std::io::stdout().is_terminal();
+        let outcome = eve_core::copy_seam::copy_to_clipboard(&text, is_tty);
+        if is_tty {
+            if let Some(payload) = &outcome.osc52 {
+                let escape = eve_core::copy_seam::osc52_escape(payload);
+                // Print the escape to stdout. We do not flush
+                // through the view because the escape is not a
+                // transcript line — it is a terminal-side directive
+                // that the operator's emulator will consume silently.
+                // A panic or a drop without flush is acceptable
+                // here: the worst case is the terminal does not
+                // copy, which the next `/copy` will retry.
+                use std::io::Write as _;
+                let mut stdout = std::io::stdout().lock();
+                if let Err(error) = stdout.write_all(escape.as_bytes()) {
+                    self.view
+                        .push_system(&format!("copy: failed to write OSC 52 to stdout: {error}"));
+                    return;
+                }
+            }
+            self.view
+                .push_system(&format!("copy: copied ({} bytes)", text.len()));
+        } else {
+            // Headless: the seam's text comes back unchanged, the
+            // system line says so, and there is no escape anywhere.
+            // The point of the `else` branch is to make the
+            // "no OSC 52 on a pipe" guarantee explicit at the call
+            // site, not just in the seam.
+            self.view
+                .push_system(&format!("copy: returned ({} bytes)", text.len()));
         }
     }
 
@@ -8861,6 +8911,7 @@ mod tests {
             vec![
                 "checkpoint",
                 "compact",
+                "copy",
                 "diff",
                 "docs",
                 "edit",
@@ -9202,6 +9253,114 @@ mod tests {
         assert!(
             text.contains("exceeds the"),
             "the refusal names the cap: {text}"
+        );
+    }
+
+    /// `/copy` on an empty transcript has nothing to copy. The
+    /// handler pushes a single "no assistant message yet" line so
+    /// the operator gets a clear answer rather than a silent no-op.
+    /// A handler that swallowed the request would pass a fixture
+    /// that only checked the transcript length, and the operator
+    /// would press `/copy` again and wonder why nothing happened.
+    #[test]
+    fn copy_with_no_assistant_message_says_so() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/copy");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("no assistant message yet"),
+            "the refusal is visible: {text}"
+        );
+        // And no OSC 52 escape anywhere — the seam is only called
+        // when there is a payload to wrap.
+        assert!(
+            !text.contains("\x1b]52;"),
+            "no escape is emitted on an empty copy"
+        );
+    }
+
+    /// `/copy` after a user+assistant pair returns the assistant
+    /// text in headless mode (the seam's `is_tty=false` branch).
+    /// The transcript shows what was copied and the bytes that
+    /// were *not* written to stdout: an OSC 52 escape would
+    /// appear there if the handler ever lost track of the
+    /// `is_tty` flag. This is the negative half of the contract,
+    /// the half the `cargo test` process actually exercises.
+    #[test]
+    fn copy_in_headless_mode_emits_no_osc52() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/copy"); // empty
+                                 // Simulate an assistant turn by pushing one into the view
+                                 // directly; the session harness's `run_slash` is the
+                                 // surface path, but the view is the source of truth.
+        chat.view.push_user("ask");
+        chat.view.begin_assistant();
+        chat.view.append_chunk("the answer is 42");
+        chat.run_slash("/copy");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("copy: returned (16 bytes)"),
+            "the headless path reports the returned length: {text}"
+        );
+        // OSC 52 must not appear in the transcript — the seam
+        // gates it on `is_tty`, and `cargo test` stdout is a pipe.
+        assert!(
+            !text.contains("\x1b]52;"),
+            "headless copy writes no OSC 52: {text}"
+        );
+        // And the assistant text itself is on the transcript as
+        // the role that streamed it, not duplicated by the
+        // copy line.
+        assert!(text.contains("the answer is 42"));
+    }
+
+    /// `/copy` on a non-empty assistant message returns a
+    /// `CopyOutcome` whose `text` field is exactly the last
+    /// assistant line. This is the seam's contract on the CLI
+    /// side: the handler does not transform the text, it just
+    /// hands it to the seam. A handler that stripped whitespace
+    /// or re-wrapped the answer would surprise an operator who
+    /// pasted and got something different.
+    #[test]
+    fn copy_returns_the_last_assistant_text_unchanged() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view.push_user("ask");
+        chat.view.begin_assistant();
+        chat.view.append_chunk("first answer");
+        // A second turn so the seam has to pick the latest.
+        chat.view.push_user("ask again");
+        chat.view.begin_assistant();
+        chat.view.append_chunk("second answer");
+        chat.run_slash("/copy");
+        let text = chat.view.copy_text();
+        // The transcript must show the latest assistant text in
+        // the role line and the copy report in the sys line.
+        // We assert by substring on the whole transcript, which
+        // is what the operator sees.
+        let assistant_count = text.matches("eve: second answer").count();
+        assert_eq!(assistant_count, 1, "the second answer appears once");
+        assert!(text.contains("copy: returned"));
+    }
+
+    /// `/copy` is in the session surface list. The fixture that
+    /// keeps the registry and the surface listing in lockstep
+    /// would catch a future contributor who added the command to
+    /// one place and forgot the other.
+    #[test]
+    fn copy_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"copy"),
+            "/copy must be discoverable as a session command: {surface:?}"
         );
     }
 

@@ -1151,6 +1151,24 @@ impl SessionView {
         }
     }
 
+    /// The full text of the most recent assistant line, or `None`
+    /// when no assistant turn has streamed yet. This is the
+    /// `/copy` source: a slash that wants the last answer the
+    /// operator saw.
+    ///
+    /// The search walks the transcript in reverse because the
+    /// assistant is the role that *appends*; the last `Role::Assistant`
+    /// line is by construction the most recent answer, even after
+    /// several user messages and after a streaming restart that
+    /// cleared the partial text in place.
+    pub fn last_assistant_text(&self) -> Option<String> {
+        self.lines
+            .iter()
+            .rev()
+            .find(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+    }
+
     pub fn append_chunk(&mut self, chunk: &str) {
         self.re_stick();
         if !self

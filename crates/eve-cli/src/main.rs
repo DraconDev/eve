@@ -280,6 +280,7 @@ fn main() {
         | CommandId::Styles
         | CommandId::New
         | CommandId::Name
+        | CommandId::Copy
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {

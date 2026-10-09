@@ -16,6 +16,7 @@
 //!   model selection) beside the journal.
 
 pub mod context;
+pub mod copy_seam;
 pub mod envelope;
 pub mod errors;
 pub mod ids;
