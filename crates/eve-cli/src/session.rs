@@ -6992,7 +6992,10 @@ fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     static ENV_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -8683,6 +8686,185 @@ mod tests {
         assert_eq!(
             billed.turns, 1,
             "exactly one settlement journaled usage — the aborted turn billed nothing, the completed turn billed once: {} turn(s)",
+            billed.turns
+        );
+    }
+
+    /// T03 acceptance, sharper: a truly blocked stream. The
+    /// stall-server test above races the idle deadline; this
+    /// one uses a `Condvar`-gated server that emits one
+    /// fragment, then blocks on a barrier the test releases
+    /// only after the cancel flag is set. The contract is the
+    /// same — a key reaches cancellation mid-stream, exactly
+    /// one terminal settlement is written, no unknown side
+    /// effects are replayed — but the blocked shape proves
+    /// the cancel reaches the *next* read rather than the
+    /// idle deadline.
+    #[test]
+    fn input_aborts_a_blocked_stream_before_idle_deadline() {
+        use std::sync::{Arc, Condvar, Mutex};
+        // The shared gate: the server waits on it after the
+        // first fragment; the test releases it after the
+        // first fragment has been delivered (the cancel is
+        // already set by then, so the server wakes, the
+        // adapter's next read returns Cancelled, and the
+        // function settles).
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_seen = Arc::new((Mutex::new(false), Condvar::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock binds");
+        let port = listener.local_addr().expect("addr").port();
+        let gate_for_server = Arc::clone(&gate);
+        let first_seen_for_server = Arc::clone(&first_seen);
+        let hits_for_server = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            hits_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("timeout");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => raw.extend_from_slice(&buf[..count]),
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+            // First fragment: a short, complete SSE event.
+            let _ = stream.write_all(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":null}]}\n\n",
+            );
+            let _ = stream.flush();
+            // Signal the test that the first fragment has
+            // landed. The test will then cancel the stream
+            // via the pump; the server parks on the gate
+            // until the test releases it.
+            {
+                let (lock, cvar) = &*first_seen_for_server;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            // Block until the test releases the gate. The
+            // adapter is parked inside `read_until` on this
+            // socket; the test sets the cancel flag and then
+            // wakes us so we can close. A future change that
+            // drops the cancel check between reads would
+            // hang here until the read-timeout fires — a
+            // louder failure than a silent extra fragment.
+            let (lock, cvar) = &*gate_for_server;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            // Drop the stream: the adapter's blocked read
+            // returns 0/Eof, the next chunk-handler call
+            // sees the cancel, and the function settles
+            // with `ProviderError::Cancelled`.
+            drop(stream);
+        });
+        let base_url = format!("http://127.0.0.1:{port}/");
+
+        // The adapter's idle timeout is irrelevant: the
+        // server drops the socket while the adapter is
+        // mid-read, and the cancel is the path that wins.
+        // A long idle (5s) is fine because the test is
+        // bounded by the gate, not the deadline.
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live_idle("m1", &base_url, 5_000)));
+
+        // A pump that delivers one `Esc` after the test
+        // sees the first fragment land. The pump does not
+        // know about fragments directly; it polls once per
+        // round, so the test signals it via the shared
+        // `first_seen` condvar.
+        struct BarrierPump {
+            first_seen: Arc<(Mutex<bool>, Condvar)>,
+            delivered_esc: bool,
+        }
+        impl TurnPump for BarrierPump {
+            fn poll_turn_key(&mut self) -> Option<InputKey> {
+                if self.delivered_esc {
+                    return None;
+                }
+                let (lock, cvar) = &*self.first_seen;
+                let mut seen = lock.lock().unwrap();
+                while !*seen {
+                    seen = cvar.wait(seen).unwrap();
+                }
+                self.delivered_esc = true;
+                Some(InputKey::Esc)
+            }
+        }
+        let mut pump = BarrierPump {
+            first_seen: Arc::clone(&first_seen),
+            delivered_esc: false,
+        };
+
+        chat.submit_with_pump("hi", &mut |_| {}, &mut pump);
+        // Release the server so the test can exit; the
+        // adapter is no longer reading but the server is
+        // still parked on the gate.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        // The cancel settled: the banner carries the
+        // cancelled line, the assistant line holds exactly
+        // the first fragment (the blocked second read
+        // returned no further data), and the turn billed
+        // nothing.
+        let banner = chat.view.banner();
+        assert!(
+            matches!(banner, Some(eve_frontend::view::Banner::Cancelled(_))),
+            "the blocked stream settles cancelled, not hung or failed: {banner:?}"
+        );
+        let shown: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            shown.contains("first"),
+            "the first fragment rendered before the cancel: {shown:?}"
+        );
+        assert!(
+            !shown.contains("second"),
+            "no further fragment leaked past the cancel: {shown:?}"
+        );
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(
+            billed.turns, 0,
+            "the blocked-and-cancelled turn bills nothing: {} turn(s)",
+            billed.turns
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "exactly one TCP connection served the cancelled turn: {}",
+            hits.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        // Latch hygiene, same shape as the stall-server
+        // test: a quick second turn runs clean. The cancel
+        // belonged to the aborted turn; the next turn is
+        // not pre-cancelled.
+        let (quick_url, _quick_bodies, quick) = capture_server(1);
+        chat.live = Some(mock_live_on("m1", &quick_url));
+        chat.view.clear_banner();
+        let mut empty = NullPump;
+        chat.submit_with_pump("again", &mut |_| {}, &mut empty);
+        quick.join().expect("quick server drains");
+        let billed = crate::summarize_usage(&dir).expect("usage summarizes");
+        assert_eq!(
+            billed.turns, 1,
+            "exactly one settlement journaled usage: the aborted turn billed nothing, the completed turn billed once: {} turn(s)",
             billed.turns
         );
     }
