@@ -229,6 +229,32 @@ impl CommandPalette {
                             return PaletteAction::Dispatch(line);
                         }
                     }
+                    // The resume picker reuses the same modal
+                    // machinery: every row carries `surface =
+                    // "session"`, and Enter jumps straight there
+                    // (`/resume <id>`), so the keyboard path and the
+                    // typed path converge on one switch. A filter
+                    // matching nothing dispatches the typed query as
+                    // a direct jump — the session refuses unknown
+                    // ids, so a dispatch here is always safe.
+                    if self
+                        .commands
+                        .iter()
+                        .all(|command| command.surface == "session")
+                    {
+                        if let Some(entry) = self.selected() {
+                            let line = format!("/resume {}", entry.name);
+                            self.close();
+                            return PaletteAction::Dispatch(line);
+                        }
+                        let typed = self.query.trim().to_string();
+                        if !typed.is_empty() {
+                            let line = format!("/resume {typed}");
+                            self.close();
+                            return PaletteAction::Dispatch(line);
+                        }
+                        return PaletteAction::Updated;
+                    }
                     // The model picker is both a search box and a typed-id
                     // box. A selected catalog row dispatches with its
                     // provider (`/model <provider> <id>`) so a row on

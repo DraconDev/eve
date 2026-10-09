@@ -44,8 +44,13 @@ priority.
   nothing-eligible. Chat configures a factual policy: a coverage
   ledger (event/byte counts), never model prose; original frames
   stay journaled.
-- `/resume` — rebuilds the view from the journaled transcript:
-  assistant turns plus compaction summaries (turn markers skipped
+- `/resume [id]` — bare form opens the project picker over saved
+  sessions (current first, searchable by id or display name);
+  with an id, jumps straight there, swapping the whole session
+  onto the chosen root (a jump onto a locked session refuses and
+  keeps the old session live). A jump to the live session rebuilds
+  the view from the journaled transcript: assistant turns plus
+  compaction summaries (turn markers skipped
   as bookkeeping, usage frames skipped as billing). Reports counts.
   User lines are view-local — the journal never recorded them
   (EVE-67 scope) — and the notice says so.

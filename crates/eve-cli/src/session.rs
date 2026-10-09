@@ -2179,7 +2179,8 @@ impl ChatSession {
         // stays intact and the notice says so.
         if session.root.join("segments").exists() {
             let root = session.root.clone();
-            match rebuild_view_from_journal(&mut session.view, &root) {
+            let loop_id = session.agent_loop.session_id().clone();
+            match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
                 Ok(stats) => {
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
                     session.model_call_ids = stats.call_ids;
@@ -4444,7 +4445,7 @@ impl ChatSession {
             }
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
-            CommandId::Resume => self.cmd_resume(),
+            CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
             CommandId::Diff => self.cmd_diff(),
             CommandId::Undo => self.cmd_undo(),
             CommandId::Loadout => self.cmd_loadout(invocation.args.first().map(String::as_str)),
@@ -6177,7 +6178,7 @@ impl ChatSession {
         // discarded here.
         self.pending_model_calls.clear();
         self.end_chain();
-        self.cmd_resume();
+        self.replay_current_journal();
         let bytes: usize = snapshot.iter().map(|(_, bytes)| bytes.len()).sum();
         // Say what the rewind did, when it did one: a snapshot that
         // carried no goal journal left the goal alone, and claiming a
@@ -6218,11 +6219,177 @@ impl ChatSession {
         }
     }
 
-    /// `/resume`: rebuild the view from the journaled transcript
-    /// (user lines, assistant turns, compaction summaries) through
-    /// the shared projection — the same path session open uses —
-    /// so a resumed view converges with what the journal proves.
-    fn cmd_resume(&mut self) {
+    /// `/resume [id]`: bare form opens the project picker over
+    /// `list_saved_sessions` (current session first, searchable by
+    /// id or display name); with an id, jumps straight there. A jump
+    /// to the live session replays its journal; a jump elsewhere
+    /// swaps the whole session onto the chosen root. Unknown ids
+    /// fail closed with the inventory on screen (`/session`).
+    fn cmd_resume(&mut self, target: Option<&str>) {
+        let Some(id) = target.map(str::trim).filter(|id| !id.is_empty()) else {
+            self.open_resume_picker();
+            return;
+        };
+        let saved = list_saved_sessions(&self.root);
+        let here = absolutize(&self.root);
+        // Already here — even among duplicates — means replay: the
+        // operator asked for this conversation, not a move.
+        if saved
+            .iter()
+            .any(|entry| entry.id.as_str() == id && entry.root == here)
+        {
+            self.replay_current_journal();
+            return;
+        }
+        let matches: Vec<&SavedSession> = saved
+            .iter()
+            .filter(|entry| entry.id.as_str() == id)
+            .collect();
+        match matches.as_slice() {
+            [] => self.view.show_error(&format!(
+                "no saved session {id:?} in this project; /session lists them"
+            )),
+            [entry] => self.switch_to_session(entry),
+            many => self.view.show_error(&format!(
+                "{} sessions share id {id:?}: {}",
+                many.len(),
+                many.iter()
+                    .map(|entry| entry.root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    /// Opens the resume picker over the project's saved sessions,
+    /// current session first — the state both bare `/resume` and a
+    /// future chord reach. One method with the model picker behind
+    /// the same palette, because two enumerations of "the project's
+    /// sessions" drift the first time one of them is edited: entry
+    /// order, the "current" marker, and the empty-project behavior
+    /// all live here once.
+    fn open_resume_picker(&mut self) -> KeyResult {
+        let saved = list_saved_sessions(&self.root);
+        let here = absolutize(&self.root);
+        let mut entries = Vec::with_capacity(saved.len());
+        for entry in &saved {
+            let current = entry.root == here;
+            let row = PaletteCommand::new(
+                entry.id.as_str(),
+                if current { "current" } else { "" },
+                entry.name.as_deref().unwrap_or("(unnamed)"),
+                "session",
+                "session",
+                "saved",
+                false,
+            );
+            if current {
+                entries.insert(0, row);
+            } else {
+                entries.push(row);
+            }
+        }
+        self.view.palette_mut().open_models(entries);
+        KeyResult::redraw()
+    }
+
+    /// Swap the live session onto a saved one, atomically: every
+    /// piece of the target (loop, goals, checkpoints) is built
+    /// before the live loop is touched, so any failure returns with
+    /// the old session whole — still holding its lock, its journal
+    /// and transcript intact. The chosen session then owns its
+    /// resources exactly as a reopen would: its loop, its ledger,
+    /// its checkpoints, its replayed transcript, and its durable UI
+    /// state. The live provider stays the operator's own: only the
+    /// model follows the restored state, and only within the same
+    /// provider (see `apply_ui_state`).
+    fn switch_to_session(&mut self, entry: &SavedSession) {
+        let previous = self.agent_loop.session_id().clone();
+        let fresh_loop = match Self::open_loop_settled(
+            &entry.root,
+            &entry.id,
+            &self.queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.applied_edits,
+            &self.sandbox,
+            self.destructive_ask,
+            Some(&self.project_dir),
+        ) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                self.view.show_error(&format!(
+                    "cannot resume {}: {error}; still in {previous}",
+                    entry.id
+                ));
+                return;
+            }
+        };
+        let fresh_goals = match open_goal_ledger(&entry.root) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                drop(fresh_loop);
+                self.view.show_error(&format!(
+                    "cannot resume {}: goals ledger: {error}; still in {previous}",
+                    entry.id
+                ));
+                return;
+            }
+        };
+        let (fresh_checkpoints, checkpoint_notices) = load_checkpoints(&entry.root);
+        // Every new piece is built; swap atomically, as `/new` does.
+        // Dropping the old loop releases the old root's set lock;
+        // every failure above returned before this line.
+        let old_loop = std::mem::replace(&mut self.agent_loop, fresh_loop);
+        drop(old_loop);
+        self.root = entry.root.clone();
+        self.goals = Some(fresh_goals);
+        self.checkpoints = fresh_checkpoints;
+        // Per-session accumulators reset onto the new journal, as
+        // `/new` does; the replay below rebuilds the namespace.
+        self.next_call = 1;
+        self.model_call_ids.clear();
+        self.model_call_ids_complete = true;
+        self.pending_model_calls.clear();
+        self.turn_buffer.clear();
+        self.followup = None;
+        self.end_chain();
+        self.calls.borrow_mut().clear();
+        self.applied_edits.borrow_mut().clear();
+        self.shell_output.borrow_mut().clear();
+        self.queue.borrow_mut().clear();
+        // The old display name stays with the old root; the restore
+        // below sets the chosen session's own (or leaves none).
+        self.name.clear();
+        self.view.clear_transcript();
+        self.view.close_palette();
+        for notice in checkpoint_notices {
+            self.view.push_system(&notice);
+        }
+        // Durable UI choices of the chosen session, like a reopen.
+        match eve_core::session_state::load(&self.root) {
+            Ok(None) => {}
+            Ok(Some(state)) => self.apply_ui_state(state),
+            Err(error) => self.view.push_system(&format!(
+                "session state unreadable ({error}); using defaults (journal intact)"
+            )),
+        }
+        self.replay_current_journal();
+        self.view.push_system(&format!(
+            "resumed session {} in {}; {previous} left on disk",
+            entry.id,
+            self.root.display()
+        ));
+        self.update_status("session", "ready");
+    }
+
+    /// Replay the current journal into a cleared view (user lines,
+    /// assistant turns, compaction summaries) through the shared
+    /// projection — the same path session open uses — so a resumed
+    /// view converges with what the journal proves. Shared by
+    /// same-id resume and post-switch replay.
+    fn replay_current_journal(&mut self) {
         self.view.clear_transcript();
         // A replay rebuilds the view from the journal, so any in-memory chain
         // assembled against the old view is stale: drop it and its queue
@@ -6231,7 +6398,8 @@ impl ChatSession {
         self.pending_model_calls.clear();
         self.end_chain();
         let root = self.root.clone();
-        match rebuild_view_from_journal(&mut self.view, &root) {
+        let loop_id = self.agent_loop.session_id().clone();
+        match rebuild_view_from_journal(&mut self.view, &root, &loop_id) {
             Ok(stats) => {
                 self.next_call = self.next_call.max(stats.max_call_seq.saturating_add(1));
                 self.model_call_ids = stats.call_ids;
@@ -6409,7 +6577,11 @@ fn replay_tool_label(payload: &[u8], call: &str) -> String {
 /// terminal codec. Turn markers are loop bookkeeping (skipped);
 /// unknown customs stay system lines; usage frames stay billing
 /// facts for `eve usage`. Admissions with no settle fail closed.
-fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<RebuildStats, String> {
+fn rebuild_view_from_journal(
+    view: &mut ChatView,
+    root: &Path,
+    session: &eve_core::SessionId,
+) -> Result<RebuildStats, String> {
     use std::collections::HashSet;
     let mut stats = RebuildStats {
         users: 0,
@@ -6424,8 +6596,7 @@ fn rebuild_view_from_journal(view: &mut ChatView, root: &Path) -> Result<Rebuild
     };
     let mut admitted: BTreeMap<String, String> = BTreeMap::new();
     let mut settled: HashSet<String> = HashSet::new();
-    let session = eve_core::SessionId::new("chat").expect("static session id");
-    eve_core::segments::replay_session_dir(&root.join("segments"), &session, |item| {
+    eve_core::segments::replay_session_dir(&root.join("segments"), session, |item| {
         let eve_core::journal::ReplayItem::Record(record) = item else {
             stats.incomplete = true;
             view.push_system("recovered torn journal tail; the dropped frame is not projected");
@@ -9017,6 +9188,15 @@ mod tests {
         session.handle_key(special(InputKey::Enter), &mut noop);
     }
 
+    /// `/resume` with the live session's own id: the replay-current
+    /// path bare `/resume` owned before T11 gave the bare form to
+    /// the project picker. Reads the id off the loop so the helper
+    /// never names the wrong conversation.
+    fn resume_here(session: &mut ChatSession) {
+        let id = session.agent_loop.session_id().as_str().to_string();
+        type_line(session, &format!("/resume {id}"));
+    }
+
     fn system_lines(session: &ChatSession) -> Vec<&str> {
         session
             .view
@@ -10146,7 +10326,7 @@ mod tests {
         // `/resume` restores the view from the journal, which is the
         // documented way back to convergence — so the counts are
         // recoverable rather than permanent.
-        type_line(&mut session, "/resume");
+        resume_here(&mut session);
         type_line(&mut session, "/diff");
         assert!(
             system_lines(&session)
@@ -10642,6 +10822,163 @@ mod tests {
             state_before,
             "the display name survived the listing untouched"
         );
+    }
+
+    /// T11: the `/resume` picker searches, cancels cleanly, switches
+    /// ownership, and fails back to a usable old session.
+    ///
+    /// One flow through the real surface: two sessions go down with
+    /// distinct transcripts and names, then the operator drives the
+    /// picker from the first. Cancel (Esc) is byte-identical
+    /// nothing; a switch onto a locked session refuses with the old
+    /// session live and usable; once the lock lifts the same choice
+    /// moves roots, replays the new transcript, and restores its
+    /// name; and the picker carries the operator back again. The
+    /// search strings are suite-unique so parallel neighbors can
+    /// never steal the caret.
+    #[test]
+    fn resume_picker_searches_cancels_switches_and_fails_usable() {
+        let project = scratch();
+        let root_a = project.join(".eve-chat");
+        std::fs::create_dir_all(&root_a).expect("first root exists");
+        let id_b: String;
+        let root_b: std::path::PathBuf;
+        {
+            let mut chat = session(&root_a, None);
+            type_line(&mut chat, "hello from a");
+            chat.run_slash("/name t11alpha");
+            chat.run_slash("/new");
+            root_b = chat.root.clone();
+            id_b = chat.agent_loop.session_id().as_str().to_string();
+            type_line(&mut chat, "hello from b");
+            chat.run_slash("/name t11beta");
+        }
+        let id_a = "chat";
+        let mut chat = session(&root_a, None);
+        let mut draw = |_: &ChatView| {};
+        let before = chat.view.copy_text();
+        assert!(
+            before.contains("hello from a"),
+            "operating from the first session: {before}"
+        );
+
+        // Search narrows to the second session's row.
+        type_line(&mut chat, "/resume");
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        for character in "t11beta".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        assert_eq!(
+            chat.view
+                .palette_selected()
+                .expect("a row matches")
+                .name
+                .as_str(),
+            id_b.as_str(),
+            "search found the second session"
+        );
+
+        // Cancel is a no-op: same transcript, same root, no banner.
+        chat.handle_key(InputKey::Esc, &mut draw);
+        assert!(!chat.view.palette_is_open(), "the picker closed");
+        assert_eq!(
+            chat.view.copy_text(),
+            before,
+            "cancel changed nothing visible"
+        );
+        assert_eq!(chat.root, root_a, "and never left the session");
+        assert!(
+            chat.view.banner().is_none(),
+            "and reported no failure: {:?}",
+            chat.view.banner()
+        );
+
+        // A switch onto a locked session fails with the old session
+        // whole: the lock the holder owns is the premise.
+        let holder = session(&root_b, None);
+        type_line(&mut chat, "/resume");
+        for character in "t11beta".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert!(
+            !chat.view.palette_is_open(),
+            "the failed jump still closes the picker"
+        );
+        assert!(
+            banner_text(&chat).contains("cannot resume")
+                && banner_text(&chat).contains("lock held"),
+            "the refusal names the jump and the lock: {}",
+            banner_text(&chat)
+        );
+        assert_eq!(chat.root, root_a, "still in the old session");
+        assert!(
+            chat.view.copy_text().contains("hello from a"),
+            "its transcript intact"
+        );
+        assert!(
+            !chat.view.copy_text().contains("hello from b"),
+            "and nothing of the target leaked in"
+        );
+        type_line(&mut chat, "still here");
+        assert!(
+            chat.view.copy_text().contains("still here"),
+            "the old session still takes turns"
+        );
+        drop(holder);
+
+        // The same choice with the lock lifted moves everything:
+        // root, transcript, and restored name.
+        type_line(&mut chat, "/resume");
+        for character in "t11beta".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert_eq!(chat.root, root_b, "the chosen session is active");
+        assert!(
+            chat.view.copy_text().contains("hello from b"),
+            "its transcript replayed"
+        );
+        assert!(
+            !chat.view.copy_text().contains("hello from a"),
+            "the old transcript did not follow"
+        );
+        assert_eq!(chat.name, "t11beta", "its name restored");
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains(&format!("resumed session {id_b}"))),
+            "the jump announced: {:?}",
+            system_lines(&chat)
+        );
+        // The previous session is intact on disk under its own name.
+        let (live_a, _) = eve_core::segments::sessions_in_dir(&root_a.join("segments"));
+        assert!(
+            live_a.iter().any(|session| session.as_str() == id_a),
+            "the old journal kept its id: {live_a:?}"
+        );
+        assert_eq!(
+            eve_core::session_state::load(&root_a)
+                .expect("old state reads")
+                .expect("old state exists")
+                .name
+                .as_deref(),
+            Some("t11alpha"),
+            "and its display name"
+        );
+
+        // And the picker carries the operator back the same way.
+        type_line(&mut chat, "/resume");
+        for character in "t11alpha".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert_eq!(chat.root, root_a, "back in the first session");
+        assert!(
+            chat.view.copy_text().contains("hello from a"),
+            "its transcript replayed"
+        );
+        assert_eq!(chat.name, "t11alpha", "its name restored");
     }
 
     /// The previous journal survives the swap. `/new` is not
@@ -13773,7 +14110,7 @@ mod tests {
         // same root sees no difference in what was restored.
         let resumed: Vec<(Role, String)> = {
             let mut again = session(&dir, None);
-            type_line(&mut again, "/resume");
+            resume_here(&mut again);
             again
                 .view
                 .lines()
@@ -14405,7 +14742,7 @@ mod tests {
             "undo diverges: {:?}",
             system_lines(&session)
         );
-        type_line(&mut session, "/resume");
+        resume_here(&mut session);
         let lines = session.view.lines();
         assert!(
             lines
@@ -14449,7 +14786,7 @@ mod tests {
                 .any(|line| line.contains("compacted:") || line.contains("nothing eligible")),
             "compact reports an outcome: {systems:?}"
         );
-        type_line(&mut session, "/resume");
+        resume_here(&mut session);
         let resumed = system_lines(&session)
             .iter()
             .find(|line| line.contains("70 assistant turn(s)"))
@@ -14909,7 +15246,7 @@ mod tests {
         // The reconciled trace projects as settled (failed):
         // `/resume` replays the same journal through the same
         // projection and says so.
-        type_line(&mut reopened, "/resume");
+        resume_here(&mut reopened);
         assert!(
             system_lines(&reopened)
                 .iter()
@@ -14972,7 +15309,7 @@ mod tests {
             writer.commit().expect("frame commits");
         }
         let mut view = ChatView::new();
-        let stats = rebuild_view_from_journal(&mut view, &dir).expect("rebuilds");
+        let stats = rebuild_view_from_journal(&mut view, &dir, &session_id).expect("rebuilds");
         assert_eq!(stats.admitted_failed, 1, "unsettled call counted");
         assert_eq!(
             stats.settled_done + stats.settled_failed,
@@ -16100,7 +16437,7 @@ mod tests {
             name: "fs/read".to_string(),
             args: b"{}".to_vec(),
         };
-        session.cmd_resume();
+        session.replay_current_journal();
         assert!(
             !session.model_call_ids_complete,
             "a failed replay must not make the ID namespace look fresh"
@@ -16111,7 +16448,7 @@ mod tests {
         };
         assert!(error.contains("paused"), "{error}");
         std::fs::remove_file(&extra).expect("repair replay fixture");
-        session.cmd_resume();
+        session.replay_current_journal();
         assert!(
             session.model_call_ids_complete,
             "a successful repair replay must restore model-call admission"
@@ -18920,7 +19257,7 @@ mod tests {
             .filter(|line| line.contains("hi"))
             .count();
         assert_eq!(count, 1, "tool output replays exactly once");
-        type_line(&mut reopened, "/resume");
+        resume_here(&mut reopened);
         let count = assistant_lines(&reopened)
             .iter()
             .filter(|line| line.contains("hi"))
