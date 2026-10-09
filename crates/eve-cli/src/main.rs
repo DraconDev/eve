@@ -1928,8 +1928,10 @@ fn select_live_provider(
 /// Offers the project's remembered model first (single-key confirm),
 /// validated against the cached catalog, fully offline. A remembered
 /// id missing from a non-empty catalog falls back to the discovered
-/// default; with no catalog the remembered id applies unverified.
-/// First runs and already-current memories persist silently.
+/// default with a notice; with no catalog the remembered id applies
+/// unverified, also with a notice. A first run with no memory
+/// bootstraps from today's default and says so. An already-current
+/// memory stays silent — there is nothing to decide.
 fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
     let cached = session::read_catalog(&live.name);
     let remembered = session::recall_model(root)
@@ -1942,8 +1944,15 @@ fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
         return;
     }
     let Some(memory) = remembered else {
-        // No memory yet: bootstrap it silently from today's default.
+        // No memory yet: bootstrap from today's default, visibly —
+        // a silent bootstrap would leave the operator believing no
+        // default exists when one was just written.
         session::remember_model(root, &live.name, &live.model);
+        if let Some(line) =
+            session::startup_model_notice(None, &live.model, &session::StartupNote::Unverified)
+        {
+            println!("{line}");
+        }
         return;
     };
     print!(
@@ -1961,14 +1970,8 @@ fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
     let Some((id, note)) = session::pick_startup_model(&cached, Some(&memory), typed.trim()) else {
         return;
     };
-    match note {
-        session::StartupNote::Verified => {}
-        session::StartupNote::Unverified => {
-            println!("no cached catalog: using {id} unverified");
-        }
-        session::StartupNote::FellBackToFirstCached => {
-            println!("{memory} is not in the cached catalog: using {id}");
-        }
+    if let Some(line) = session::startup_model_notice(Some(&memory), &id, &note) {
+        println!("{line}");
     }
     live.model = id;
     session::remember_model(root, &live.name, &live.model);

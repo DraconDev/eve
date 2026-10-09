@@ -24,8 +24,12 @@ priority.
 - `/model [provider] [id]` — no args: picker over every authed
   provider's cached catalog (current pair first, provider per row).
   With an id: switches the live provider's model for subsequent
-  turns. With provider plus id: switches providers too (adapter
-  rebuilt from stored credentials; the project default follows).
+  turns, session-only — a new session still offers the saved project
+  default. With provider plus id: switches providers too (adapter
+  rebuilt from stored credentials; still session-only). `/model save`
+  records the live pair as the project default new sessions offer
+  first; a startup default missing from the cached catalog falls back
+  with a notice instead of applying silently.
   Against a non-empty cached catalog the id must be listed
   (refused otherwise, model unchanged); with no cached catalog any
   non-empty id is accepted as unverified. The switch journals a

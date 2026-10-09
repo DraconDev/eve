@@ -5499,9 +5499,11 @@ impl ChatSession {
     /// switches within the live provider; provider plus id switches
     /// providers too. Against a non-empty catalog the id must be
     /// listed; with no cached catalog any non-empty id is accepted
-    /// (marked unverified). The switch journals as its own turn — the
-    /// next turn's usage record carries the new model id, which is
-    /// the durable proof (see `/diff`, `eve usage`).
+    /// (marked unverified). A switch is session-only: it journals as
+    /// its own turn — the next turn's usage record carries the new
+    /// model id, which is the durable proof (see `/diff`, `eve usage`)
+    /// — but it never rewrites the project default. `/model save`
+    /// records the live pair as the default new sessions offer first.
     fn cmd_model(&mut self, args: Vec<&str>) {
         if args.is_empty() {
             // The picker has exactly one implementation, shared with
@@ -5519,7 +5521,14 @@ impl ChatSession {
         // `/model <id>`: the live provider. `/model <provider> <id>`:
         // switch providers too (the multi-provider picker dispatches
         // this form; model ids cannot contain spaces, so the split is
-        // unambiguous).
+        // unambiguous). `/model save` records the live pair as the
+        // project default instead of switching: a bare id of
+        // literally `save` still resolves through the provider+id
+        // form (`/model <provider> save`), so nothing is lost.
+        if args.as_slice() == ["save"] {
+            self.cmd_model_save();
+            return;
+        }
         let (provider, id) = match args.as_slice() {
             [id] => (live.name.clone(), *id),
             [provider, id] => {
@@ -5568,9 +5577,9 @@ impl ChatSession {
             }
         }
         let from = std::mem::replace(&mut live.model, id.to_string());
-        // A mid-session switch is also the project's new default:
-        // next startup offers this model first.
-        remember_model(&self.root, &live.name, id);
+        // Session-only by contract (T09): the project default moves
+        // on `/model save` alone, so a mid-session experiment never
+        // rewrites what a new session offers first.
         // The switch journals as its own turn (shown back verbatim,
         // so view and journal converge): the next provider call
         // reads the new id, and the journal proves when it changed.
@@ -5592,7 +5601,7 @@ impl ChatSession {
             Err(error) => self.view.show_error(&format!("turn failed: {error}")),
         }
         self.view.push_system(&format!(
-            "model switched to {}/{id} (takes effect next turn{})",
+            "model switched to {}/{id} (session only; /model save keeps it as the project default{})",
             live.name,
             if cached.is_empty() {
                 "; unverified — no cached catalog"
@@ -5602,6 +5611,26 @@ impl ChatSession {
         ));
         self.update_status("session", "ready");
         self.persist_ui_state();
+    }
+
+    /// `/model save`: records the live pair as the project default,
+    /// so new sessions offer it first. The only writer of the
+    /// default from inside a session — every switch path stays
+    /// session-only, which is what keeps an experiment from
+    /// following the operator home. Reports the pair it wrote, so
+    /// the confirmation is the proof, not a silent file.
+    fn cmd_model_save(&mut self) {
+        let Some(live) = self.live.as_ref() else {
+            self.view
+                .push_system("/model needs a live provider (`eve login` first)");
+            return;
+        };
+        remember_model(&self.root, &live.name, &live.model);
+        self.view.push_system(&format!(
+            "project default saved: {}/{} (new sessions offer it first)",
+            live.name, live.model
+        ));
+        self.update_status("session", "ready");
     }
 
     /// Opens the model picker over every authed provider's cached
@@ -6594,6 +6623,33 @@ pub(crate) fn pick_startup_model(
     cached
         .first()
         .map(|first| (first.clone(), StartupNote::FellBackToFirstCached))
+}
+
+/// Notice line for a startup model decision, or `None` when the
+/// decision stays silent (a verified remembered id applying exactly
+/// what the prompt offered needs no second line).
+///
+/// The strings are the whole T09 visibility half: a stale memory
+/// names the id it lost and the replacement, and a missing memory
+/// names the bootstrap choice it just saved — neither is silently
+/// used. `apply_startup_model` prints exactly this line.
+pub(crate) fn startup_model_notice(
+    remembered: Option<&str>,
+    id: &str,
+    note: &StartupNote,
+) -> Option<String> {
+    match (remembered, note) {
+        (None, _) => Some(format!(
+            "no project default yet: using {id} (saved as the default)"
+        )),
+        (Some(_), StartupNote::Verified) => None,
+        (Some(_), StartupNote::Unverified) => {
+            Some(format!("no cached catalog: using {id} unverified"))
+        }
+        (Some(memory), StartupNote::FellBackToFirstCached) => {
+            Some(format!("{memory} is not in the cached catalog: using {id}"))
+        }
+    }
 }
 
 /// Wall cap for one `!` shell escape: the child is killed past
@@ -11894,7 +11950,8 @@ mod tests {
         assert_eq!(chat.view.palette().commands(), commands.as_slice());
         assert_eq!(
             recall_model(&dir),
-            Some(("mock".to_string(), "m2".to_string()))
+            None,
+            "session-only: the picker switch wrote no default"
         );
         type_line(&mut chat, "/model");
         chat.handle_key(InputKey::Char('z'), &mut noop);
@@ -11984,8 +12041,8 @@ mod tests {
         assert!(!chat.view.palette_is_open());
         assert_eq!(
             recall_model(&dir),
-            Some(("mock_b".to_string(), "n1".to_string())),
-            "the project default follows the provider switch"
+            None,
+            "session-only: the provider switch wrote no default"
         );
         let journaled: String = chat
             .view
@@ -12097,7 +12154,8 @@ mod tests {
         assert!(!by_chord.view.palette_is_open());
         assert_eq!(
             recall_model(&chord),
-            Some(("mock".to_string(), "m2".to_string()))
+            None,
+            "session-only: the chord switch wrote no default"
         );
     }
 
@@ -12136,8 +12194,9 @@ mod tests {
         let before_transcript = chat.view.copy_text();
         let before_model = chat.live.as_ref().expect("live").model.clone();
         // The project's remembered default, whatever it is at this
-        // point (None until some switch or startup confirmation wrote
-        // one): the claim is that cancelling writes nothing at all.
+        // point (None until an explicit save or startup confirmation
+        // writes one): the claim is that cancelling writes nothing
+        // at all.
         let before_default = recall_model(&dir);
 
         crate::tui_step(
@@ -12330,8 +12389,8 @@ mod tests {
         assert!(!chat.view.palette_is_open());
         assert_eq!(
             recall_model(&dir),
-            Some(("mock_b".to_string(), "m2".to_string())),
-            "the remembered default follows the pair"
+            None,
+            "session-only: the picked pair wrote no default"
         );
 
         // Back the other way by the typed provider+id form, which must
@@ -12963,10 +13022,11 @@ mod tests {
         let mut draw = |_: &ChatView| {};
         type_line(&mut chat, "hello");
         type_line(&mut chat, "/model mock_b m2");
+        type_line(&mut chat, "/model save");
         assert_eq!(
             recall_model(&dir),
             Some(("mock_b".to_string(), "m2".to_string())),
-            "the switch recorded the pair"
+            "the save recorded the pair"
         );
         drop(chat);
 
@@ -13028,6 +13088,145 @@ mod tests {
                 .any(|line| line.contains("stored model belongs to another provider")),
             "and the operator is told: {:?}",
             system_lines(&other)
+        );
+    }
+
+    /// T09: a session-only switch never rewrites the project default.
+    ///
+    /// `/model` moves the live pair and journals the switch, but the
+    /// default a new session offers first is written by `/model save`
+    /// alone. Both spellings share the one path — the typed line and
+    /// the picker row both dispatch through `cmd_model` — so the
+    /// fixture exercises both, with a seeded default in place, and
+    /// the default is untouched throughout while the live pair moves
+    /// twice and journals both moves.
+    #[test]
+    fn session_only_switching_leaves_the_project_default_untouched() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        assert_eq!(recall_model(&dir), None, "no default yet");
+
+        // Seeding the default through the explicit save, the way an
+        // operator would: from here the switch has something it must
+        // not touch.
+        type_line(&mut chat, "/model save");
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock".to_string(), "m1".to_string())),
+            "the save recorded the live pair"
+        );
+
+        // The typed switch moves the session and journals, only.
+        type_line(&mut chat, "/model m2");
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.model.as_str()),
+            Some("m2"),
+            "the live pair moved"
+        );
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock".to_string(), "m1".to_string())),
+            "the typed switch left the default alone"
+        );
+
+        // The picker row dispatches through the same path: open,
+        // point at the other row, switch — the default still holds.
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette_is_open(), "the picker opened");
+        let mut draw = |_: &ChatView| {};
+        chat.handle_key(InputKey::Down, &mut draw);
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.model.as_str()),
+            Some("m1"),
+            "the picked row moved the live pair back"
+        );
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock".to_string(), "m1".to_string())),
+            "the picker switch left the default alone too"
+        );
+        let journaled: String = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            journaled.contains("switched model m1 -> m2")
+                && journaled.contains("switched model m2 -> m1"),
+            "both session moves journaled: {journaled:?}"
+        );
+    }
+
+    /// T09: an explicit save rewrites the project default, and the
+    /// next session offers the saved pair first.
+    ///
+    /// The first half is the negative the previous fixture sets up:
+    /// a switch with no save writes nothing. The second half is the
+    /// positive: `/model save` records the live pair, reports it,
+    /// and the pure startup choice resolves a fresh session to the
+    /// saved id — the default the operator asked to keep.
+    #[test]
+    fn an_explicit_save_rewrites_the_project_default() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+
+        type_line(&mut chat, "/model m2");
+        assert_eq!(
+            recall_model(&dir),
+            None,
+            "the switch wrote nothing on its own"
+        );
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("session only") && line.contains("/model save")),
+            "the switch says where the default lives: {:?}",
+            system_lines(&chat)
+        );
+
+        type_line(&mut chat, "/model save");
+        assert_eq!(
+            recall_model(&dir),
+            Some(("mock".to_string(), "m2".to_string())),
+            "the save recorded the live pair"
+        );
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("project default saved: mock/m2")),
+            "the save reports the pair it wrote: {:?}",
+            system_lines(&chat)
+        );
+
+        // The next session offers the saved pair first: the pure
+        // startup choice resolves the recalled id against the
+        // catalog without further input.
+        let cached = vec!["m1".to_string(), "m2".to_string()];
+        let (id, note) =
+            pick_startup_model(&cached, Some("m2"), "").expect("the saved id resolves");
+        assert_eq!(id, "m2", "the saved pair is offered first");
+        assert!(
+            matches!(note, StartupNote::Verified),
+            "against the cached catalog, verified"
         );
     }
 
@@ -18776,6 +18975,46 @@ mod tests {
         assert!(
             pick_startup_model(&empty, None, "").is_none(),
             "nothing remembered, nothing typed, nothing cached: no pick"
+        );
+    }
+
+    /// T09: a stale or missing default is reported, never silently used.
+    ///
+    /// The pure choice already falls back; what this pins is the
+    /// voice: a stale memory names the id it lost and the
+    /// replacement it takes, a missing memory names the bootstrap
+    /// choice it just saved, and a verified memory stays silent —
+    /// the prompt already showed it. `apply_startup_model` prints
+    /// exactly the line this returns, so the fixture proves the
+    /// operator sees the decision.
+    #[test]
+    fn stale_or_missing_defaults_are_reported_not_silently_used() {
+        let cached = vec!["acme-large".to_string(), "acme-small".to_string()];
+        let (id, note) = pick_startup_model(&cached, Some("acme-gone"), "")
+            .expect("stale memory still resolves");
+        assert_eq!(id, "acme-large");
+        assert!(matches!(note, StartupNote::FellBackToFirstCached));
+        assert_eq!(
+            startup_model_notice(Some("acme-gone"), &id, &note),
+            Some("acme-gone is not in the cached catalog: using acme-large".to_string()),
+            "the stale id and its replacement are both named"
+        );
+
+        assert_eq!(
+            startup_model_notice(None, "acme-large", &StartupNote::Unverified),
+            Some("no project default yet: using acme-large (saved as the default)".to_string()),
+            "the bootstrap choice is announced, not smuggled in"
+        );
+
+        assert_eq!(
+            startup_model_notice(Some("acme-small"), "acme-small", &StartupNote::Verified),
+            None,
+            "a verified memory applies the way the prompt offered: silently"
+        );
+        assert_eq!(
+            startup_model_notice(Some("acme-large"), "acme-large", &StartupNote::Unverified),
+            Some("no cached catalog: using acme-large unverified".to_string()),
+            "a catalog-less apply still says it is unverified"
         );
     }
 }
