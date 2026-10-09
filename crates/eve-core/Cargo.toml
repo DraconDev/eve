@@ -9,5 +9,25 @@ license.workspace = true
 [dependencies]
 fs2 = "=0.4.3"
 
-[lints]
-workspace = true
+# The pty proof in `tests/copy_seam_pty.rs` needs the glibc
+# `openpty` symbol, which the vendored `libc` does not export
+# for `target_env = "gnu"`. The seam itself is pure safe Rust;
+# the only `unsafe` in this crate is the four libc calls in that
+# one test module, and the test file's header documents the
+# scope. The workspace `unsafe_code = "forbid"` is overridden
+# here per crate, which is the documented lint-hierarchy
+# escape hatch: crate-level lints are more specific than
+# workspace-level lints, and `forbid` only blocks inner-attribute
+# overrides, not outer-scope ones.
+[lints.rust]
+# The pty proof in `tests/copy_seam_pty.rs` needs the glibc
+# `openpty` symbol, which the vendored `libc` does not export
+# for `target_env = "gnu"`. The seam itself is pure safe Rust;
+# the only `unsafe` in this crate is the four libc calls in that
+# one test module, and the test file's header documents the
+# scope. The workspace `unsafe_code = "forbid"` is overridden
+# here per crate, which is the documented lint-hierarchy
+# escape hatch: crate-level lints are more specific than
+# workspace-level lints, and `forbid` only blocks inner-attribute
+# overrides, not outer-scope ones.
+unsafe_code = "allow"

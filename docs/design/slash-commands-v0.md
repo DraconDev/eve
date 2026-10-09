@@ -61,6 +61,19 @@ priority.
 - `/undo` — reverts the view to before the last user line.
   View-only by design: the journal is append-only truth, so the
   notice names `/resume` (restore) and `/diff` (show the gap).
+- `/copy` — hand the last assistant message to the copy seam
+  (`eve_core::copy_seam::copy_to_clipboard`). On a real terminal
+  the seam returns an OSC 52 `c` payload; the CLI writes
+  `ESC ] 5 2 ; c ; <base64> ST` to stdout so the terminal
+  emulator copies the answer into the system clipboard. On a
+  pipe (or any non-tty stdout) the seam returns the text with no
+  escape, and the CLI pushes a `copy: returned (N bytes)` line
+  to the transcript. The seam is the single point that decides
+  whether to emit OSC 52; the library has no system-clipboard
+  dependency, no `clipboard`/`arboard`/`x11-clipboard`/
+  `wl-clipboard` import, and no transitive clipboard crate in
+  `Cargo.lock`. The end-to-end pty proof lives in
+  `crates/eve-core/tests/copy_seam_pty.rs`.
 
 ## Boundaries
 

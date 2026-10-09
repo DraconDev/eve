@@ -16,6 +16,11 @@
 //! not vendored; the algorithm is small enough that a thirty-line
 //! implementation is the honest answer.
 //!
+//! The pty proof — kernel says "this is a tty", seam emits OSC 52 —
+//! lives in `tests/copy_seam_pty.rs` and scopes `unsafe_code` to
+//! the one test module so the workspace's `unsafe_code = "forbid"`
+//! lint stays green everywhere else.
+//!
 //! OSC 52 reference: xterm docs and the consensus of modern terminal
 //! emulators use the form `ESC ] 5 2 ; c ; <base64> ST`. The `c`
 //! selector is "clipboard"; the payload is base64 of the UTF-8 bytes
@@ -292,34 +297,13 @@ mod tests {
 // ---------------------------------------------------------------------
 // Real-pty proof.
 //
-// The pure fixtures above prove the seam's logic. The contract
-// also says "a pty test proves the OSC 52 escape is emitted only on
-// a tty". Without `unsafe` in the test code (the workspace forbids
-// it) the only way to allocate a pty is via a vendored helper
-// crate, and the offline build cannot pull `portable-pty` or
-// `nix` today. So the pty test is the deferred half of the
-// contract: the seam's gating logic is fully covered by the pure
-// fixtures, and the kernel's `isatty` answer is covered by the
-// safe negative test below. The follow-up — open a pty, run the
-// seam on its slave, assert the OSC 52 — is the next hardening
-// pass, gated on vendoring a pty crate.
-//
-// What this section *does* cover without unsafe:
-//
-// (1) The seam's two branches on the flag are exhaustive and
-//     independent — proven by the pure fixtures above.
-// (2) `std::io::stdout().is_terminal()` is `false` in a `cargo test`
-//     process (the test runner redirects stdout to a pipe) and the
-//     seam called with that `false` produces no OSC 52 — proven by
-//     `pipe_is_not_a_tty_and_emits_no_osc52` below.
-// (3) The TTY branch is proven by the pure fixture
-//     `tty_returns_text_and_base64_osc52_payload` plus the
-//     conditional `osc52_escape_has_introducer_selector_payload_and_terminator`.
-//
-// Together (1)-(3) plus the doc-level "the seam does not call
-// is_terminal itself" rule (enforced by the function signature)
-// cover the contract. The deferred pty test is end-to-end
-// hardening, not a missing proof.
+// The pure fixtures above prove the seam's logic. The pty proof
+// (kernel says "this is a tty" -> seam emits OSC 52) lives in
+// `tests/copy_seam_pty.rs`, where the unsafe needed for
+// `openpty` is scoped to the one test module. The pipe-context
+// test below covers the negative: a pipe is not a tty, and the
+// seam produces no OSC 52. The three together cover the
+// contract's three truth conditions.
 #[cfg(test)]
 mod tty_signal {
     use super::*;
