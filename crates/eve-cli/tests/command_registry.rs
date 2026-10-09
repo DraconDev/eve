@@ -343,7 +343,7 @@ fn the_help_overlay_draws_what_eve_help_prints() {
     // is here to guard.
     let mut view = SessionView::new();
     view.show_help(entries);
-    let (width, height) = (200u16, 80u16);
+    let (width, height) = (200u16, 100u16);
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("test terminal");
     terminal

@@ -90,6 +90,35 @@ priority.
   dependency; the temp lives next to the target, in the
   process's own filesystem, and is removed by the guard on
   every exit path.
+- `/reload` — re-read `styles.toml` and the project
+  context docs loaded at startup and post one reporting
+  line summarizing what changed. The session is inert: the
+  work happens in the driver, which polls
+  `take_driver_command` on the next loop turn; the session
+  sets `driver_command = Some("reload")` and lets the
+  driver do the rest. The driver composes a single
+  `reload: …; project docs: …` line — the styles re-parse
+  reports a `reloaded N role(s) from <path>` (or `keeping
+  current styles` on a parse error, or `defaults kept` if
+  the file is gone), the project docs re-read reports
+  `no changes` or the comma-separated list of names that
+  drifted. The driver also updates the live `Roles`, so
+  the next frame repaints with the new role table; the
+  test fixture locks the contract that the file is
+  re-parsed and applied, not merely re-stated.
+  - The help line states the limitation: subprocess ABI
+    v0 provides no plugin hot reload. Tools and loadouts
+    stay frozen for the lifetime of the session; a plugin
+    that needs a fresh image has to be re-activated
+    through the loadout channel, not a `/reload` shortcut.
+    The `/reload` summary text is the single line the
+    registry carries, and a regression in that line is
+    the regression the test guards.
+  - A read-only styles file is honoured: the parsing
+    is the same `apply_styles_text` path the
+    `styles reload` driver command uses, so the failure
+    modes match (parse error → `keeping current styles`;
+    missing file → `defaults kept`).
 - `/import <path>` — read a JSONL file inside the session
   root and replace the visible transcript with its lines,
   but only after the operator confirms with `y`. Three

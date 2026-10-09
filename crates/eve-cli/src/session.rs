@@ -840,6 +840,19 @@ const COMPACT_BUDGET_BYTES: u64 = 64 << 10;
 /// human-readable detail the prompt shows (command line, or diff
 /// excerpt). Answered with `y` (dispatch) or `n` (dispatch to
 /// record the denial); `Esc` drops it unjournaled.
+/// A diff between the session's known project docs and a
+/// fresh re-read of the project root. The names that drifted
+/// (length or mtime changed, or new since the last read) are
+/// in `changed`; names the on-disk walk no longer surfaces
+/// (the file was deleted, or filtered by `trust=Never`) are
+/// in `vanished`. The driver composes one `/reload` reporting
+/// line from this and the styles re-read.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ReloadDocsReport {
+    pub changed: Vec<String>,
+    pub vanished: Vec<String>,
+}
+
 struct PendingTool {
     name: String,
     args: Vec<u8>,
@@ -2599,13 +2612,31 @@ impl ChatSession {
     /// background watcher — keeps the single-threaded session loop
     /// dependency-free and exactly testable.
     fn refresh_project_docs(&mut self) {
+        let report = self.reload_project_docs();
+        if !report.changed.is_empty() || !report.vanished.is_empty() {
+            let mut names = report.changed;
+            names.extend(report.vanished);
+            self.view
+                .push_system(&format!("project docs reloaded: {}", names.join(", ")));
+        }
+    }
+
+    /// Re-read the project context docs and return what
+    /// changed without pushing a system line. The driver
+    /// uses this for `/reload`, which composes one
+    /// reporting line for both styles and project docs;
+    /// the submit-time path keeps its dedicated line via
+    /// [`Self::refresh_project_docs`]. The two share the
+    /// same diff logic so a doc that flips length or mtime
+    /// between calls is reported exactly once per call.
+    pub(crate) fn reload_project_docs(&mut self) -> ReloadDocsReport {
         let mut fresh = load_project_docs(&self.project_dir);
         if self.trust == Some(eve_config::trust::Trust::Never) {
             fresh.retain(|doc| !doc.foreign);
         }
-        let mut reloaded = Vec::new();
+        let mut changed = Vec::new();
         for doc in &fresh {
-            let changed = match self
+            let drifted = match self
                 .project_docs
                 .iter()
                 .find(|known| known.name == doc.name)
@@ -2613,23 +2644,20 @@ impl ChatSession {
                 Some(known) => known.len != doc.len || known.mtime != doc.mtime,
                 None => true,
             };
-            if changed {
-                reloaded.push(doc.name);
+            if drifted {
+                changed.push(doc.name.to_string());
             }
         }
-        let vanished: Vec<&str> = self
+        let vanished: Vec<String> = self
             .project_docs
             .iter()
             .filter(|known| !fresh.iter().any(|doc| doc.name == known.name))
-            .map(|known| known.name)
+            .map(|known| known.name.to_string())
             .collect();
-        if !reloaded.is_empty() || !vanished.is_empty() {
+        if !changed.is_empty() || !vanished.is_empty() {
             self.project_docs = fresh;
-            let mut names = reloaded;
-            names.extend(vanished);
-            self.view
-                .push_system(&format!("project docs reloaded: {}", names.join(", ")));
         }
+        ReloadDocsReport { changed, vanished }
     }
 
     /// Docs prefix for the provider-bound context: ordered fenced
@@ -4393,6 +4421,7 @@ impl ChatSession {
             CommandId::Copy => self.cmd_copy(),
             CommandId::Export => self.cmd_export(invocation.args.first().map(String::as_str)),
             CommandId::Import => self.cmd_import(invocation.args.first().map(String::as_str)),
+            CommandId::Reload => self.cmd_reload(),
             CommandId::Session => self.cmd_session(),
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
@@ -4503,6 +4532,24 @@ impl ChatSession {
             }
         };
         self.driver_command = Some(command);
+    }
+
+    /// `/reload` — re-read the styles file and the project
+    /// context documents loaded at startup, and report what
+    /// changed in a single system line. The session is
+    /// inert: the work happens in the driver, which is the
+    /// only place that owns the live `Roles` and the file
+    /// path. The session's job here is to set
+    /// `driver_command = Some("reload")` and let the driver
+    /// poll it on the next loop turn.
+    ///
+    /// The help line for `/reload` says the subprocess ABI
+    /// v0 provides no plugin hot-reload: tools and loadouts
+    /// stay frozen for the lifetime of the session. A plugin
+    /// that needs a fresh image has to be re-activated
+    /// through the loadout channel, not a `/reload` shortcut.
+    fn cmd_reload(&mut self) {
+        self.driver_command = Some("reload".to_string());
     }
 }
 
@@ -9204,6 +9251,7 @@ mod tests {
                 "new",
                 "policy",
                 "quit",
+                "reload",
                 "restore",
                 "session",
                 "status",
@@ -10028,6 +10076,115 @@ mod tests {
         assert!(
             surface.contains(&"import"),
             "/import must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/reload` is in the session surface list. The
+    /// registry/surface-listing lockstep would catch a
+    /// future contributor who added the command to one
+    /// place and forgot the other.
+    #[test]
+    fn reload_is_in_the_session_surface_list() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let surface: Vec<&str> = registry
+            .all_session_commands()
+            .iter()
+            .map(|id| id.as_str())
+            .collect();
+        assert!(
+            surface.contains(&"reload"),
+            "/reload must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// The `/reload` help line names the subprocess ABI v0
+    /// no-hot-reload limitation. The contract says the
+    /// help text states the limitation; a future
+    /// contributor who softens the line and lets an
+    /// operator believe `/reload` will refresh a plugin
+    /// loadout is the bug this fixture guards.
+    #[test]
+    fn reload_help_line_states_the_abi_v0_no_hot_reload_limitation() {
+        let registry = eve_cli::command_registry::CommandRegistry::builtins()
+            .expect("builtin registry builds");
+        let spec = registry
+            .spec(eve_cli::command_registry::CommandId::Reload)
+            .expect("reload has a spec");
+        let summary = spec.summary.to_lowercase();
+        assert!(
+            summary.contains("abi v0"),
+            "the summary names the ABI version: {summary:?}"
+        );
+        assert!(
+            summary.contains("no hot reload") || summary.contains("freezes"),
+            "the summary names the no-hot-reload limitation: {summary:?}"
+        );
+    }
+
+    /// `/reload` queues a driver command. The session is
+    /// inert: the work happens in the driver, which polls
+    /// `take_driver_command` on its next loop turn. The
+    /// fixture guards the contract that `/reload` reaches
+    /// the driver, not that the driver does the work.
+    #[test]
+    fn reload_queues_a_driver_command() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/reload");
+        assert_eq!(
+            chat.take_driver_command().as_deref(),
+            Some("reload"),
+            "/reload queues a 'reload' driver command for the next loop turn"
+        );
+        // A second call is a no-op until the driver polls;
+        // the test asserts the command was consumed.
+        assert!(
+            chat.take_driver_command().is_none(),
+            "the slot is empty after one poll"
+        );
+    }
+
+    /// `reload_project_docs` returns the names of the
+    /// docs whose length or mtime moved since the
+    /// session opened. The fixture writes a project
+    /// doc, opens the session, edits the doc, and asks
+    /// for a re-read; the report must list the name.
+    /// The same call after no change returns the
+    /// empty report, so a no-op `/reload` does not
+    /// re-push a `project docs: no changes` line as
+    /// if a reload had happened.
+    #[test]
+    fn reload_project_docs_returns_changed_names_after_disk_edit() {
+        let dir = scratch();
+        let project = scratch();
+        let doc = project.join("AGENTS.md");
+        std::fs::write(&doc, b"first version\n").unwrap();
+        let mut chat = session(&dir, None);
+        chat.project_dir = project.clone();
+        // First re-read establishes the baseline.
+        let baseline = chat.reload_project_docs();
+        assert!(
+            baseline.changed.iter().any(|name| name == "AGENTS.md"),
+            "the new doc lands as changed on first read: {baseline:?}"
+        );
+        // No edit yet: a second re-read reports nothing.
+        let unchanged = chat.reload_project_docs();
+        assert!(
+            unchanged.changed.is_empty() && unchanged.vanished.is_empty(),
+            "no diff on a no-op re-read: {unchanged:?}"
+        );
+        // Now edit the doc and re-read; the change must
+        // show up.
+        // The mtime resolution on some filesystems is
+        // coarse; a tiny sleep guarantees the new mtime
+        // is strictly greater than the previous one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&doc, b"second version, longer\n").unwrap();
+        let after = chat.reload_project_docs();
+        assert!(
+            after.changed.iter().any(|name| name == "AGENTS.md"),
+            "the edited doc lands as changed: {after:?}"
         );
     }
 

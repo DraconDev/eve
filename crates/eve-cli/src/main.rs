@@ -283,6 +283,7 @@ fn main() {
         | CommandId::Copy
         | CommandId::Export
         | CommandId::Import
+        | CommandId::Reload
         | CommandId::Session
         | CommandId::Quit
         | CommandId::Goal => {
@@ -2400,6 +2401,57 @@ fn run_tui(root: &Path) {
                 "styles reset" => {
                     roles = Roles::defaults();
                     chat.view.push_system("styles: reset to defaults");
+                    needs_redraw = true;
+                }
+                "reload" => {
+                    // Two re-reads, one reporting line. Styles
+                    // re-parse is the driver's because the live
+                    // `Roles` lives here; project docs re-read
+                    // is the session's because the doc cache
+                    // lives there. Each side reports its part,
+                    // and the composed line tells the operator
+                    // what changed without a per-side noise
+                    // line.
+                    let (styles_line, styles_applied) = match styles_path.as_ref() {
+                        None => (
+                            Some("styles: no styles file location; defaults kept".to_string()),
+                            None,
+                        ),
+                        Some(path) => match std::fs::read_to_string(path) {
+                            Ok(text) => {
+                                let (applied, message) = apply_styles_text(path, &text, true);
+                                (message, applied)
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                                Some(format!("styles: no file at {path:?}; defaults kept")),
+                                None,
+                            ),
+                            Err(error) => (
+                                Some(format!(
+                                    "styles: cannot read {path:?}: {error} \
+                                     (keeping current styles)"
+                                )),
+                                None,
+                            ),
+                        },
+                    };
+                    if let Some(applied) = styles_applied {
+                        roles = applied;
+                    }
+                    let docs_report = chat.reload_project_docs();
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(line) = styles_line {
+                        parts.push(line);
+                    }
+                    if !docs_report.changed.is_empty() || !docs_report.vanished.is_empty() {
+                        let mut names = docs_report.changed;
+                        names.extend(docs_report.vanished);
+                        parts.push(format!("project docs: {}", names.join(", ")));
+                    } else {
+                        parts.push("project docs: no changes".to_string());
+                    }
+                    chat.view
+                        .push_system(&format!("reload: {}", parts.join("; ")));
                     needs_redraw = true;
                 }
                 other => {
