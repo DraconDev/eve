@@ -10,21 +10,41 @@ system = { bold = true, italic = true, fg = "lightcyan" }
 
 # Feedback banners
 error = { bold = true, fg = "white", bg = "red" }
-cancelled = { bold = true, italic = true, fg = "white", bg = "yellow" }
+# White on yellow is unreadable (bright-on-bright), so the cancelled
+# banner carries black text: on an accessibility theme the warning
+# states must stay legible, not just nominally colored.
+cancelled = { bold = true, italic = true, fg = "black", bg = "yellow" }
 
 # Tool status row
-tool_running = { bold = true, fg = "white", bg = "cyan" }
+# Same bright-on-bright fix as cancelled: white on cyan is nominal
+# color without legibility, so the running row carries black text on
+# the cyan field. Done/failed keep white text because red and green
+# are dark enough to carry it.
+tool_running = { bold = true, fg = "black", bg = "cyan" }
 tool_done = { bold = true, fg = "white", bg = "green" }
 tool_failed = { bold = true, fg = "white", bg = "red" }
 
 # Approval prompt
-approval_prompt = { reverse = true, bold = true, fg = "white", bg = "magenta" }
+# `reverse = false` is explicit, not omitted: the overlay merges
+# per-field over the defaults, and the default approval prompt is
+# `reverse`, so omitting the key would inherit it. SGR reverse-video
+# swaps the rendered fg/bg, so `reverse` on an explicit
+# white-on-magenta pair would paint magenta text on a white field —
+# the inverse of the solid magenta background this file promises
+# above, and the odd one out next to every sibling row, which all
+# use solid `bg` without it.
+approval_prompt = { reverse = false, bold = true, fg = "white", bg = "magenta" }
 
 # Status strip
 status_strip = { bold = true, fg = "white" }
 
 # Command palette
-palette_current = { reverse = true, bold = true, fg = "white", bg = "blue" }
+# Same `reverse` note as the approval prompt, and likewise explicit:
+# the overlay merges per-field over defaults whose selected row is
+# `reverse`, so only `reverse = false` actually clears it. The
+# selected row is a solid blue field with white text, matching the
+# file's other solid rows, rather than a swapped blue-on-white field.
+palette_current = { reverse = false, bold = true, fg = "white", bg = "blue" }
 palette_destructive = { bold = true, fg = "white", bg = "red" }
 palette_foreign = { fg = "gray" }
 

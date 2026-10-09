@@ -270,4 +270,83 @@ mod tests {
             .expect("custom theme in palette");
         assert_eq!(midnight.summary, "custom theme");
     }
+
+    /// Every shipped theme parses with zero errors and merges onto
+    /// the defaults. A theme file that fails to parse ships silently
+    /// until an operator selects it — `/styles <name>` reports the
+    /// error at reload, but nothing before that point ever read the
+    /// file, so this fixture is the only gate between a broken
+    /// theme and the release.
+    #[test]
+    fn every_builtin_theme_parses_cleanly() {
+        for theme in BUILTIN_THEMES {
+            let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
+            assert!(
+                errors.is_empty(),
+                "builtin theme {:?} has parse errors: {errors:?}",
+                theme.name
+            );
+            // The overlay must actually carry roles: a file that
+            // parses to an empty overlay would pass the error check
+            // while styling nothing.
+            let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+            let described = merged.describe().join("\n");
+            assert!(
+                described.contains("user:"),
+                "builtin theme {:?} merged to named roles",
+                theme.name
+            );
+        }
+    }
+
+    /// The high-contrast theme's warning states stay legible and its
+    /// solid rows stay solid. White-on-yellow and white-on-cyan are
+    /// bright-on-bright (nominal color without legibility), and
+    /// `reverse` on an explicit fg/bg pair paints the inverse of
+    /// the solid background the file promises — SGR reverse-video
+    /// swaps the rendered pair. The `reverse = false` lines are
+    /// explicit because the overlay merges per-field over defaults
+    /// whose selected row and approval prompt are `reverse`; omitting
+    /// the key would inherit it.
+    #[test]
+    fn high_contrast_warning_states_are_legible_and_solid() {
+        use eve_tui::styles::NamedColor;
+        let theme = BUILTIN_THEMES
+            .iter()
+            .find(|theme| theme.name == "high-contrast")
+            .expect("high-contrast ships");
+        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
+        assert!(errors.is_empty(), "{errors:?}");
+        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+        assert_eq!(
+            (merged.cancelled.fg, merged.cancelled.bg),
+            (Some(NamedColor::Black), Some(NamedColor::Yellow)),
+            "cancelled reads black on yellow"
+        );
+        assert_eq!(
+            (merged.tool_running.fg, merged.tool_running.bg),
+            (Some(NamedColor::Black), Some(NamedColor::Cyan)),
+            "running reads black on cyan"
+        );
+        assert_eq!(
+            merged.palette_current.reverse,
+            Some(false),
+            "selected row keeps its blue field"
+        );
+        assert_eq!(
+            (merged.palette_current.fg, merged.palette_current.bg),
+            (Some(NamedColor::White), Some(NamedColor::Blue)),
+            "selected row stays white on blue"
+        );
+        assert_eq!(
+            merged.approval_prompt.reverse,
+            Some(false),
+            "approval keeps its magenta field"
+        );
+        assert_eq!(
+            (merged.approval_prompt.fg, merged.approval_prompt.bg),
+            (Some(NamedColor::White), Some(NamedColor::Magenta)),
+            "approval stays white on magenta"
+        );
+    }
 }

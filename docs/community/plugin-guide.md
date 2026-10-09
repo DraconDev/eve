@@ -26,7 +26,7 @@ eve plugin trace ./target/debug/echo-tool frames.json  # replay raw frames; prin
 
 The starters in `templates/plugin-{rust,typescript,python}/`
 pass the shared nine-check suite before you change a line (see
-§6.4), each on a vendored SDK module that hides framing,
+§6 step 4), each on a vendored SDK module that hides framing,
 handshake, caps, and errors — you register tools, never bytes.
 Install when it passes:
 
@@ -230,7 +230,7 @@ labels. Full matrix: `docs/design/compat-matrix-v0.md`.
 4. **Start from a starter.** `templates/plugin-{rust,typescript,
    python}/` each pass the same nine checks from a clean directory:
    a vendored SDK module (`sdk.rs`, `eve_sdk.mjs`, `eve_sdk.py`)
-owns the wire and the plugin file registers `tool/echo`,
+   owns the wire and the plugin file registers `tool/echo`,
    `tool/wait`, and the provider walk on top; diff your framing
    against the SDK in your language.
 
