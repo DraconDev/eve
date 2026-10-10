@@ -876,14 +876,18 @@ fn a_command_inherits_the_plugin_environment_unscrubbed() {
         "HOME is inherited too"
     );
 
-    // And the environment is not cleared or thinned: a full host
-    // environment is far larger than any deliberate allowlist.
+    // And the environment is not cleared or thinned: the child sees
+    // the whole host environment, however large the host is. The old
+    // absolute floor (>= 50) failed in minimal CI environments with
+    // fewer than 50 host vars even though passthrough was correct;
+    // the invariant is passthrough relative to the host, not size.
+    let host_count = std::env::vars().count();
     let count: usize = sh(&mut supervised, "env | wc -l")
         .parse()
         .expect("wc -l prints a number");
     assert!(
-        count >= 50,
-        "the whole environment is passed through, not an allowlist: {count} variables"
+        count >= host_count,
+        "the whole environment is passed through, not an allowlist: {count} vars seen against {host_count} host vars"
     );
     assert!(
         count > host_path.split(':').count(),

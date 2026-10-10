@@ -1,5 +1,11 @@
 # pi-like overhaul v3 — review record (goal 20261010190916-67y4au)
 
+## Operator decision
+
+The operator reviewed the fresh-vs-previous PNG pair and approved
+it. Recorded decision: **"Screenshots approved — close the goal —
+continue on this path."** (2026-10-10.)
+
 Goal: rework eve's first paint to the Kilo/Claude/pi shape, make
 the advertised gestures true, cap the status strip, and pass the
 "Ask anything…" composer placeholder. The surface stops looking
@@ -83,3 +89,23 @@ python3 scripts/screenshot_review.py
 | "the model selector is a mess" | Model is rightmost in the capped strip, never grows into a wall regardless of width |
 | "i still dont have a way to use ai" | `No provider yet — run \`eve login <provider>\` to use a real AI · /model shows options` on every unlogged first paint; `eve login <provider>` also still appears on every live-pane hint |
 | "the keybinding line lies" | `esc interrupt` and `ctrl+o more` removed; the line names only gestures Eve actually binds, with each gesture cross-checked against `hotkeys()` |
+
+## Verification evidence (post-audit repair, 2026-10-10)
+
+- `cargo test -p eve-community --offline --test guide`: 4 passed
+  (1 suite) — the doc-accuracy gate asserts the guide quotes the
+  wire frames, limits, and codes byte-for-byte, so green means the
+  quoted facts did not drift. `git diff` shows this goal touched no
+  `docs/community/plugin-guide.md` bytes (last touched by the
+  unrelated style commit `76463820`). Full
+  `cargo test -p eve-community --offline`: 12 passed (4 suites).
+- `bash scripts/verify.sh` `test` gate: the `eve-bash` failure the
+  auditor hit (`a_command_inherits_the_plugin_environment_unscrubbed`:
+  43 vars against an absolute `>= 50` floor) was environment-
+  contingent, not a passthrough break — the child saw the whole host
+  environment verbatim. The fixture now asserts the durable invariant
+  (`child vars >= host vars`) instead of an absolute floor; it passes
+  in the full developer env (119 vars) and in a 43-var auditor-like
+  env. See `crates/eve-bash/tests/sh.rs`.
+- `bash scripts/test-gates.sh`: 17 negative cases pass; `cargo fmt
+  --check` clean; `cargo clippy --workspace` clean.
