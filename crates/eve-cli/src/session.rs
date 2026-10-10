@@ -83,6 +83,11 @@ const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/r
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
 const PERMISSION_DETAIL_MAX: usize = 2048;
+/// Resume manners: a restored history taller than the transcript
+/// viewport (composer and strip excluded) earns a pointer to
+/// `/compact`. Twenty rows is the 80x24 transcript height, so the
+/// nudge fires exactly when the wall no longer fits on screen.
+const RESUME_COMPACT_NUDGE_LINES: usize = 20;
 
 /// Displayed command excerpt cap: the rendered `$ command` line
 /// truncates here so executor output always fits the admission
@@ -2265,6 +2270,16 @@ impl ChatSession {
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
                             stats.users, stats.turns, stats.summaries
                         ));
+                    }
+                    // Pi-like resume manners: verbatim replay stays
+                    // untouched, but a wall taller than the viewport
+                    // earns a pointer to the escape hatch — `/compact`
+                    // folds older turns into a summary and reports for
+                    // itself when nothing is eligible.
+                    if stats.users + stats.turns > RESUME_COMPACT_NUDGE_LINES {
+                        session.view.push_system(
+                            "restored history is longer than one screen — /compact folds older turns into a summary",
+                        );
                     }
                     if stats.admitted_failed > 0 {
                         session.view.push_system(&format!(
@@ -14764,8 +14779,6 @@ mod tests {
         );
     }
 
-    /// A reopened TUI shows what the live session showed.
-    ///
     /// Fresh opens stay quiet: the loop writer bootstraps header-only
     /// segment files at open, and files are not history — only records
     /// earn the resume frame, so a first start never announces a
@@ -14785,6 +14798,66 @@ mod tests {
                 .any(|line| line.contains("resumed session history")),
             "first paint claims no restore: {:?}",
             system_lines(&fresh)
+        );
+    }
+
+    /// A long resume points at the escape hatch: verbatim replay
+    /// stays untouched, but a wall taller than the viewport earns
+    /// `/compact`. Eleven echo turns journal twenty-two conversation
+    /// records, past the twenty-row nudge threshold.
+    #[test]
+    fn large_resume_points_at_compact() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            for turn in 0..11 {
+                type_line(&mut live, &format!("question {turn}"));
+            }
+        }
+        let reopened = session(&dir, None);
+        let lines = system_lines(&reopened);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("resumed session history from journal")),
+            "the frame still opens the bracket: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line
+                .contains("restored 11 user line(s)")
+                && line.contains("11 assistant turn(s)")),
+            "the counts still close it: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(
+                |line| line.contains("/compact folds older turns into a summary"),
+            ),
+            "a wall taller than the viewport earns the pointer: {lines:?}"
+        );
+    }
+
+    /// A short resume stays quiet about compaction: the frame and the
+    /// counts are the whole bracket, with no nudge underneath.
+    #[test]
+    fn small_resume_stays_quiet_about_compact() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            type_line(&mut live, "one question");
+        }
+        let reopened = session(&dir, None);
+        let lines = system_lines(&reopened);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("resumed session history from journal")),
+            "the frame still opens: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("/compact folds older turns")),
+            "one screenful needs no pointer: {lines:?}"
         );
     }
 
