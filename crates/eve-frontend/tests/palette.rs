@@ -743,8 +743,8 @@ fn the_status_line_is_dense_and_puts_hints_last() {
     };
     assert_eq!(
         full.line(),
-        "loadout=default provider=mock-chat model=small trust=workspace \
-         policy=ask phase=idle status=running · press ? for help",
+        "loadout default · mock-chat/small · trust workspace · \
+         policy ask · idle running · press ? for help",
         "every field present, in the documented order, with the hints last \\
          behind one separator"
     );
@@ -760,12 +760,12 @@ fn the_status_line_is_dense_and_puts_hints_last() {
     };
     let line = partial.line();
     assert_eq!(
-        line, "loadout=default trust=workspace policy=ask status=running",
-        "the empty fields leave no `name=` behind"
+        line, "loadout default · trust workspace · policy ask · running",
+        "the empty fields leave no label behind"
     );
     assert!(
-        !line.contains("provider=") && !line.contains("model=") && !line.contains("phase="),
-        "and no dangling key at all: {line}"
+        !line.contains("mock-chat") && !line.contains("small") && !line.contains("idle"),
+        "and no dangling value at all: {line}"
     );
 
     // Hints with nothing to hang them on must not leave a leading
@@ -824,7 +824,7 @@ fn a_slash_opens_the_palette_only_when_no_approval_owns_the_keyboard() {
 
     // A pending approval owns the keyboard first.
     view.close_palette();
-    view.show_permission("tool/shell", "run ls");
+    view.show_permission("tool/shell", "run ls", true, true);
     assert!(
         view.permission().is_some(),
         "an approval is pending, so the operator must answer y or n"
