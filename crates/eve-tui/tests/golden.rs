@@ -74,27 +74,30 @@ fn states() -> Vec<State> {
             name: "startup",
             intent: "first paint: one summary line, the grouped strip, the composer hint",
             build: || {
-                // Representative first paint, not a session open: the
-                // exact wording is pinned by session fixtures; this
-                // pins the layout — a single tagged summary row above
-                // the composer, the grouped strip at the bottom, and
-                // the hint in the empty box.
+                // The default first paint, value for value: this
+                // mirrors what `startup_summary`, `posture_line`, and
+                // `update_status("startup", "ready")` produce for a
+                // fresh root with no login (echo fallback) under the
+                // shipped Allow default with the destructive Ask gate.
+                // The session fixtures pin the shape (one `startup:`
+                // line); this pins the rendered rows, wrap included.
                 let mut view = SessionView::new();
                 view.push_system(
                     "startup: model none — echo fallback (`eve login <provider>` first); \
-                     loadout coding (8 tools); docs none; tools ask first; \
+                     loadout coding (8 tools); docs none; tools run without prompts; \
+                     loadout writes + shell ask (destructive gate); \
                      project trust undecided (/trust always|never); Eve is not a sandbox — \
                      run untrusted repos in a container",
                 );
                 view.set_status(StatusSnapshot {
                     loadout: "coding".into(),
-                    provider: String::new(),
-                    model: String::new(),
+                    provider: "echo".into(),
+                    model: "local".into(),
                     trust: "undecided".into(),
-                    policy: "ask".into(),
+                    policy: "allow+destructive-ask".into(),
                     phase: "startup".into(),
                     status: "ready".into(),
-                    hints: "/help".into(),
+                    hints: "/help · y/n approvals".into(),
                 });
                 view
             },

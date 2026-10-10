@@ -2221,18 +2221,35 @@ impl ChatSession {
             // Resume framing (first-paint parity): the replayed lines
             // below are restored history, not fresh output, so the
             // frame lands *before* the replay — the existing counts
-            // notice after it closes the bracket. An existing-but-empty
-            // segments dir replays nothing, so it earns no frame.
-            let holds_history = std::fs::read_dir(session.root.join("segments"))
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false);
+            // notice after it closes the bracket.
+            //
+            // "History" means journaled records, not segment files:
+            // the loop writer bootstraps header-only segment files at
+            // open, so a bare directory listing is non-empty on every
+            // first start. An early-exit replay probe earns the frame
+            // only when a record exists; header-only files yield zero
+            // items and stay quiet. A torn head that refuses replay
+            // leaves the recovery notices below to explain what
+            // follows instead of a frame that cannot prove its claim.
+            let loop_id = session.agent_loop.session_id().clone();
+            let holds_history = {
+                let mut found = false;
+                let probe = eve_core::segments::replay_session_dir(
+                    &session.root.join("segments"),
+                    &loop_id,
+                    |_item| {
+                        found = true;
+                        false
+                    },
+                );
+                probe.is_ok() && found
+            };
             if holds_history {
                 session
                     .view
                     .push_system("resumed session history from journal");
             }
             let root = session.root.clone();
-            let loop_id = session.agent_loop.session_id().clone();
             match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
                 Ok(stats) => {
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
@@ -14744,6 +14761,30 @@ mod tests {
                 .any(|line| line.role == Role::Assistant && line.text.contains("switched model")),
             "no switch was journaled: {:?}",
             session.view.lines()
+        );
+    }
+
+    /// A reopened TUI shows what the live session showed.
+    ///
+    /// Fresh opens stay quiet: the loop writer bootstraps header-only
+    /// segment files at open, and files are not history — only records
+    /// earn the resume frame, so a first start never announces a
+    /// restore that restored nothing.
+    #[test]
+    fn fresh_open_shows_no_resume_frame() {
+        let dir = scratch();
+        let fresh = session(&dir, None);
+        assert!(
+            fresh.root.join("segments").exists(),
+            "the probe runs against real bootstrapped files, not a missing dir: {:?}",
+            fresh.root
+        );
+        assert!(
+            !system_lines(&fresh)
+                .iter()
+                .any(|line| line.contains("resumed session history")),
+            "first paint claims no restore: {:?}",
+            system_lines(&fresh)
         );
     }
 

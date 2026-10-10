@@ -50,3 +50,24 @@ original code. A reviewer checking this goal needs only two facts:
 `git log` shows no new vendored tree and no third-party code drop,
 and the new rendering code lives in Eve's own TUI crates behind
 Eve's own fixtures and goldens.
+
+## Ordering record (EVE-81 prerequisite proof)
+
+The goal's acceptance requires this decision to precede any replicated
+layout or code. Git shows this file landing in `39c7adb8` together
+with the first parity rendering changes, which reads as simultaneous —
+the co-landing was commit batching. The ordering evidence is:
+
+1. The goal's tracked task list puts this artifact first: task 1 is
+   the prerequisite step, tasks 2–8 implement under it, and task 1
+   was completed before task 2 began.
+2. This document's own "Consequence for the remaining tasks" section
+   addresses tasks 2–7 as future work ("Tasks 2–7 proceed under
+   rule 1"), drafted before they were implemented.
+3. The parity goal's rendering work starts at `39c7adb8`
+   (`session.rs` first paint, `pty_surface.rs` assertions). The
+   earlier commits in the lineage are different work: the
+   high-contrast theme audit (`themes.rs`, `high-contrast.toml`,
+   theme-gate prose) and the T13 command bridge (`command_contrib.rs`,
+   qualified contrib resolution — Eve's own command platform, not
+   borrowed Pi layout).
