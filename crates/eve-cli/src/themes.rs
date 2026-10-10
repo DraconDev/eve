@@ -188,11 +188,19 @@ pub fn write_active_theme(
 mod tests {
     use super::*;
 
+    /// A per-test scratch directory, unique by counter and stamp.
+    ///
+    /// The pid-keyed form this replaces (`eve-themes-<pid>`) is shared
+    /// by every test in the binary: two threads seeding and editing
+    /// `default.toml` in the same directory would race, and the
+    /// second seed would then "clobber" an edit a sibling test had
+    /// already made its own. Observed as an intermittent
+    /// `user edits survive` failure once the workspace run's timing
+    /// shifted. `eve_test_support::scratch::scratch` is the same
+    /// helper the session fixtures use, so one isolation contract
+    /// covers the crate.
     fn temp_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("eve-themes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        eve_test_support::scratch::scratch("eve-themes").into_path()
     }
 
     #[test]

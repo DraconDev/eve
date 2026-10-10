@@ -93,6 +93,12 @@ const RESUME_COMPACT_NUDGE_LINES: usize = 20;
 /// truncates here so executor output always fits the admission
 /// bound no matter how long the typed line was.
 const SHELL_COMMAND_EXCERPT: usize = 512;
+/// The standing boundary statement every surface describing Eve's own
+/// authority carries. One string so the disclaimer cannot drift
+/// between the welcome surface's own row and [`ChatSession::posture_line`]
+/// — Eve runs subprocess plugins with ambient user authority, and a
+/// surface that omits this claims an isolation Eve does not have.
+const SANDBOX_DISCLAIMER: &str = "Eve is not a sandbox — run untrusted repos in a container";
 
 /// Project context files, in load order, plus the doc budgets: the
 /// canonical discovery set lives in `eve_config::discover` (Unit 8)
@@ -2319,7 +2325,14 @@ impl ChatSession {
         // /tools, /docs, /status, /trust), and only exceptional open
         // lines — trust errors, Never-purge, unreadable state,
         // recovery, replay trouble — still speak for themselves.
-        session.view.push_system(&session.startup_summary());
+        //
+        // The welcome surface (pi-parity first paint): a version and
+        // gesture line, a sentence, then four inventory sections and
+        // the login pointer — so a fresh session opens looking like a
+        // tool with a status board rather than a paragraph that wrapped.
+        for line in session.welcome_lines() {
+            session.view.push_system(&line);
+        }
         Ok(session)
     }
 
@@ -2487,32 +2500,74 @@ impl ChatSession {
         }
     }
 
-    /// One-line safety posture: what prompts, what the project
-    /// decided, and the boundary Eve does not provide.
-    fn posture_line(&self) -> String {
-        let approvals = match self.policy_rule {
-            PolicyRule::Allow => "tools run without prompts",
-            PolicyRule::Ask => "tools ask first",
-            PolicyRule::Deny => "tools denied",
-        };
-        let destructive = if self.destructive_ask
+    /// The policy-rule wording in its two registers: `brief` for
+    /// the welcome surface's one-row `[Status]`, `verbose` for
+    /// `posture_line` and `/status`. Two wordings over one enum is
+    /// what keeps the compact welcome and the detailed status from
+    /// drifting apart: adding a rule is a compile error here.
+    fn approval_word(rule: PolicyRule) -> (&'static str, &'static str) {
+        match rule {
+            PolicyRule::Allow => ("no prompts", "tools run without prompts"),
+            PolicyRule::Ask => ("ask first", "tools ask first"),
+            PolicyRule::Deny => ("denied", "tools denied"),
+        }
+    }
+
+    /// The trust wording in its two registers, same contract as
+    /// [`Self::approval_word`].
+    fn trust_word(trust: Option<eve_config::trust::Trust>) -> (&'static str, &'static str) {
+        match trust {
+            Some(eve_config::trust::Trust::Always) => ("trusted", "project trusted"),
+            Some(eve_config::trust::Trust::Never) => {
+                ("untrusted", "project untrusted (foreign docs skipped)")
+            }
+            None => (
+                "trust undecided",
+                "project trust undecided (/trust always|never)",
+            ),
+        }
+    }
+
+    /// Whether the destructive gate is armed: destructive tools ask
+    /// even under the Allow default. Shared by both formatters.
+    fn destructive_gate(&self) -> bool {
+        self.destructive_ask
             && self.policy_rule == PolicyRule::Allow
             && DESTRUCTIVE_TOOLS
                 .iter()
                 .all(|tool| self.agent_loop.approval_rule(tool) == PolicyRule::Ask)
-        {
+    }
+
+    /// The one-row posture for the welcome surface's `[Status]`: the
+    /// same three facts `posture_line` carries, in the shortest
+    /// wording that still says what an operator must know before
+    /// their first turn. Pinned to one 80-column row by fixture.
+    fn posture_brief(&self) -> String {
+        let (brief, _) = Self::approval_word(self.policy_rule);
+        let (trust, _) = Self::trust_word(self.trust);
+        let mut parts = vec![brief.to_string()];
+        if self.destructive_gate() {
+            parts.push("writes+shell ask".to_string());
+        }
+        parts.push(trust.to_string());
+        parts.join(" · ")
+    }
+
+    /// One-line safety posture: what prompts, what the project
+    /// decided, and the boundary Eve does not provide.
+    fn posture_facts(&self) -> String {
+        let (_, approvals) = Self::approval_word(self.policy_rule);
+        let destructive = if self.destructive_gate() {
             "; loadout writes + shell ask (destructive gate)"
         } else {
             ""
         };
-        let trust = match self.trust {
-            Some(eve_config::trust::Trust::Always) => "project trusted",
-            Some(eve_config::trust::Trust::Never) => "project untrusted (foreign docs skipped)",
-            None => "project trust undecided (/trust always|never)",
-        };
-        format!(
-            "posture: {approvals}{destructive}; {trust}; Eve is not a sandbox — run untrusted repos in a container"
-        )
+        let (_, trust) = Self::trust_word(self.trust);
+        format!("{approvals}{destructive}; {trust}")
+    }
+
+    fn posture_line(&self) -> String {
+        format!("posture: {}; {SANDBOX_DISCLAIMER}", self.posture_facts())
     }
 
     /// Durable UI choices for this session root: the approval default
@@ -2678,22 +2733,39 @@ impl ChatSession {
             .ok_or_else(|| "no reply recorded".to_string())
     }
 
-    /// First-paint summary: one system line carries the whole startup
-    /// state — model, loadout, docs, approvals, trust — instead of a
-    /// wall of separate announces. It is an index, not a reduction:
-    /// every fact it names stays queryable (`/model`, `/loadout`,
-    /// `/tools`, `/docs`, `/status`, `/trust`). It lands last at open,
-    /// directly above the composer, so the first paint reads
-    /// bottom-up: what is live, then the input. The posture wording
-    /// stays single-sourced in [`Self::posture_line`] (which `/status`
-    /// still prints), so the two can never disagree.
-    fn startup_summary(&self) -> String {
-        let model = match &self.live {
-            Some(live) => format!("{}/{}", live.name, live.model),
-            None => "none — echo fallback (`eve login <provider>` first)".to_string(),
-        };
-        let docs = if self.project_docs.is_empty() {
-            "none".to_string()
+    /// The pi-style welcome surface, replacing the wrapped startup wall.
+    ///
+    /// A first paint reads as broken when it opens with a paragraph;
+    /// it reads as a tool when it opens with what is loaded and how to
+    /// talk. So this is a version-plus-gestures line, one sentence
+    /// about what eve is for, then four inventory sections naming what
+    /// this session actually has: project docs, local skills, session
+    /// commands, and contributed commands.
+    ///
+    /// Every section is derived from the session's own state rather
+    /// than a hardcoded list: `[Context]` from `project_docs`,
+    /// `[Skills]` from a discovery scan of `.eve-chat/skills`,
+    /// `[Commands]` from the registry's session surface, `[Extensions]`
+    /// from the contributed-command index. An empty section says so in
+    /// one word — `none` — rather than disappearing, because the
+    /// operator who installed nothing should still see that eve looked.
+    ///
+    /// The wording is deliberately a small, stable, testable surface:
+    /// fixtures pin the section headers and the shape of each row, and
+    /// the detailed facts stay on `/status`, `/docs`, `/skills`,
+    /// `/help`.
+    fn welcome_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "eve {} · esc interrupt · / commands · ! bash · ctrl+o more",
+            env!("CARGO_PKG_VERSION")
+        ));
+        lines.push(
+            "Eve explains its own features and looks up its docs. Ask how to use or extend Eve."
+                .to_string(),
+        );
+        let docs: Vec<String> = if self.project_docs.is_empty() {
+            vec!["none".to_string()]
         } else {
             self.project_docs
                 .iter()
@@ -2704,17 +2776,90 @@ impl ChatSession {
                         doc.name.to_string()
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(", ")
+                .collect()
         };
-        let loadout = format!(
-            "{} ({} tools)",
-            self.loadout_status.name,
-            self.loadout_status.tools.len()
-        );
-        let posture = self.posture_line();
-        let posture = posture.strip_prefix("posture: ").unwrap_or(&posture);
-        format!("startup: model {model}; loadout {loadout}; docs {docs}; {posture}")
+        lines.push(format!("[Context] {}", docs.join(", ")));
+        lines.push(format!("[Skills] {}", self.skill_names().join(", ")));
+        let commands: Vec<&str> = self
+            .commands
+            .session_specs()
+            .into_iter()
+            .map(|spec| spec.canonical)
+            .collect();
+        lines.push(format!(
+            "{} commands: {}",
+            commands.len(),
+            commands.join(" ")
+        ));
+        let contrib: Vec<String> = self
+            .contrib
+            .palette_commands()
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        if contrib.is_empty() {
+            lines.push("[Extensions] none".to_string());
+        } else {
+            lines.push(format!("[Extensions] {}", contrib.join(", ")));
+        }
+        // The model row is the whole "i still don't have a way to use
+        // ai" answer, and it names the fix in both states. Without a
+        // live provider the operator is talking to an echo fallback
+        // that answers nothing, so the row says so and names the
+        // login command. With one, the row says what is live *and*
+        // still names the login command — because the operator whose
+        // only provider is a local mock needs the pointer more than
+        // anyone, and "live" alone is how the old surface hid it.
+        match &self.live {
+            Some(live) => lines.push(format!(
+                "[Model] {}/{} · `eve login <provider>` adds another · `/model` switches",
+                live.name, live.model
+            )),
+            None => lines.push(
+                "[Model] none — echo fallback answers nothing; run `eve login <provider>` to use a real AI"
+                    .to_string(),
+            ),
+        }
+        // The status line is the transport for the one thing no other
+        // section carries: the approval posture. Model and docs are
+        // already on `[Model]` and `[Context]`, and repeating them here
+        // is what made the old wall wrap — so this is the posture
+        // facts alone, and the standing sandbox disclaimer gets its
+        // own row so neither wraps into a bare continuation line.
+        lines.push(format!("[Status] {}", self.posture_brief()));
+        lines.push(SANDBOX_DISCLAIMER.to_string());
+        lines
+    }
+
+    /// Discovered skill names in the session root, sorted, for the
+    /// welcome surface's `[Skills]` section. An absent or unreadable
+    /// skills root is `["none"]`: discovery here is a welcome
+    /// enhancement, and a malformed skill directory must not turn a
+    /// session open into a failure. Malformed skills are dropped
+    /// silently rather than named, because the welcome surface is not
+    /// the place to triage them (`eve skills list` is).
+    fn skill_names(&self) -> Vec<String> {
+        let root = self.project_dir.join(".eve-chat").join("skills");
+        let Ok(report) = eve_skills::SkillCatalog::discover(&[&root]) else {
+            return vec!["none".to_string()];
+        };
+        if report.index.is_empty() {
+            return vec!["none".to_string()];
+        }
+        let mut names: Vec<String> = report
+            .index
+            .iter()
+            .map(|(name, skill)| {
+                let tool_count = skill.tools.len();
+                if tool_count == 0 {
+                    name.clone()
+                } else {
+                    format!("{name} ({tool_count} tools)")
+                }
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     /// Per-submit freshness: re-reads docs whose size or mtime
@@ -14700,32 +14845,38 @@ mod tests {
     fn open_announces_provider_status() {
         let dir = scratch();
         let plain = session(&dir, None);
-        let summaries: Vec<&str> = system_lines(&plain)
+        let models: Vec<&str> = system_lines(&plain)
             .into_iter()
-            .filter(|line| line.starts_with("startup:"))
+            .filter(|line| line.starts_with("[Model] "))
             .collect();
         assert_eq!(
-            summaries.len(),
+            models.len(),
             1,
-            "first paint is one summary line: {:?}",
+            "first paint names the model once: {:?}",
             system_lines(&plain)
         );
         assert!(
-            summaries[0].contains("model none") && summaries[0].contains("eve login"),
+            models[0].contains("none") && models[0].contains("eve login"),
             "unconfigured sessions name the fix: {:?}",
-            summaries
+            models
         );
         let root = scratch();
         let wired = ChatSession::open(&root, Some(mock_live("mock-chat"))).expect("session opens");
-        let summaries: Vec<&str> = system_lines(&wired)
+        let models: Vec<&str> = system_lines(&wired)
             .into_iter()
-            .filter(|line| line.starts_with("startup:"))
+            .filter(|line| line.starts_with("[Model] "))
             .collect();
-        assert_eq!(summaries.len(), 1, "one summary line: {:?}", summaries);
+        assert_eq!(models.len(), 1, "one model row: {:?}", models);
         assert!(
-            summaries[0].contains("mock/mock-chat"),
+            models[0].contains("mock/mock-chat"),
             "configured sessions name the provider: {:?}",
-            summaries
+            models
+        );
+        assert!(
+            models[0].contains("eve login <provider>"),
+            "a live provider still names the login command: a box whose only \
+             provider is a local mock needs the pointer most: {:?}",
+            models
         );
     }
 
@@ -14733,24 +14884,90 @@ mod tests {
     /// model:`, `project docs:`, `loadout:`, `posture:`) are gone from
     /// open, their facts folded into the summary. Anything still
     /// matching the old shapes is a wall coming back.
+    /// The first paint is the pi-style welcome surface, not the retired
+    /// per-area announce wall and not a single wrapped paragraph: a
+    /// version and gestures line, one sentence, then `[Context]`,
+    /// `[Skills]`, the command count, `[Extensions]`, `[Model]`, and
+    /// `[Status]`. Every header is pinned so adding a section is a
+    /// deliberate act, and the retired announce names stay absent.
     #[test]
-    fn startup_summary_collapses_the_old_wall() {
+    fn first_paint_is_the_welcome_surface() {
         let dir = scratch();
         let fresh = session(&dir, None);
         let lines = system_lines(&fresh);
-        for retired in ["live model:", "project docs:", "loadout:", "posture:"] {
+        for retired in [
+            "live model:",
+            "project docs:",
+            "loadout:",
+            "posture:",
+            "startup:",
+        ] {
             assert!(
                 !lines.iter().any(|line| line.contains(retired)),
-                "no separate {retired:?} line at open: {lines:?}"
+                "the retired {retired:?} announce is gone: {lines:?}"
             );
         }
-        assert_eq!(
+        assert!(
             lines
                 .iter()
-                .filter(|line| line.starts_with("startup:"))
-                .count(),
-            1,
-            "exactly one summary line: {lines:?}"
+                .any(|line| line.starts_with("eve ") && line.contains("esc interrupt")),
+            "the version and gesture line leads: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("[Context] ")),
+            "the context section is present: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("[Skills] ")),
+            "the skills section is present: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("[Extensions] ")),
+            "the extensions section is present: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("eve login <provider>")),
+            "the unlogged first paint names the login command: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("[Status] ")),
+            "the posture line is present: {lines:?}"
+        );
+        // The posture row is the one that used to wrap; pin it to one
+        // row's worth of characters so the surface cannot regress into
+        // the wall the operator reported as broken-looking.
+        let status = lines
+            .iter()
+            .find(|line| line.starts_with("[Status] "))
+            .expect("the status row exists");
+        assert!(
+            status.chars().count() <= 80,
+            "the posture row holds one 80-column row: {status:?}"
+        );
+    }
+
+    /// The count in the welcome surface is the registry's own session
+    /// surface, so a command added to the registry shows up in the
+    /// welcome without a second list to maintain.
+    #[test]
+    fn the_welcome_command_count_matches_the_session_surface() {
+        let dir = scratch();
+        let fresh = session(&dir, None);
+        let expected = fresh.commands.session_specs().len();
+        let line = system_lines(&fresh)
+            .into_iter()
+            .find(|line| line.ends_with(" commands: ") || line.contains(" commands: "))
+            .unwrap_or_else(|| panic!("the command row is present"));
+        let count: usize = line
+            .split_whitespace()
+            .next()
+            .and_then(|token| token.parse().ok())
+            .expect("the count parses");
+        assert_eq!(
+            count, expected,
+            "the welcome row counts the session surface: {line:?}"
         );
     }
 

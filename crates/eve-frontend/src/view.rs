@@ -438,42 +438,32 @@ impl StatusSnapshot {
     /// already names it, and phase/status fuse into one state word.
     /// Empty fields drop out rather than printing bare labels.
     pub fn line(&self) -> String {
-        let fields = self.ranked_fields();
-        let mut line = fields
+        self.ranked_fields()
             .iter()
             .map(|(_, text)| text.clone())
             .collect::<Vec<_>>()
-            .join(" · ");
-        if !self.hints.is_empty() {
-            if !line.is_empty() {
-                line.push_str(" · ");
-            }
-            line.push_str(&self.hints);
-        }
-        line
+            .join(" · ")
     }
 
-    /// Fields in display order with keep ranks: loadout outranks
-    /// everything, policy outranks identity details (Allow-vs-Ask is
-    /// safety state), liveness and static help rank lowest. Shared by
-    /// `line` and `line_fit` so the full and fitted wordings can only
-    /// ever differ by dropped fields, never by wording.
+    /// Fields in display order with keep ranks: the live pair leads
+    /// the *drop* order (kept longest) and is rendered **rightmost**,
+    /// the way pi puts the model at the right edge of its footer — the
+    /// one field an operator must always see. Policy outranks the
+    /// identity details after that (Allow-vs-Ask is safety state),
+    /// then trust and liveness; loadout and static help rank lowest
+    /// because they change least. The live pair is pushed last so
+    /// display order puts it rightmost, and ranked highest so the fit
+    /// never drops it before everything else. Hints are a field too,
+    /// ranked lowest, so one writer serves both `line` and `line_fit`
+    /// and the two can only ever differ by dropped fields, never by
+    /// wording.
     fn ranked_fields(&self) -> Vec<(u8, String)> {
         let mut fields: Vec<(u8, String)> = Vec::new();
         if !self.loadout.is_empty() {
-            fields.push((5, format!("loadout {}", self.loadout)));
-        }
-        let pair = match (self.provider.is_empty(), self.model.is_empty()) {
-            (false, false) => format!("{}/{}", self.provider, self.model),
-            (false, true) => self.provider.clone(),
-            (true, false) => self.model.clone(),
-            (true, true) => String::new(),
-        };
-        if !pair.is_empty() {
-            fields.push((3, pair));
+            fields.push((2, format!("loadout {}", self.loadout)));
         }
         if !self.trust.is_empty() {
-            fields.push((2, format!("trust {}", self.trust)));
+            fields.push((3, format!("trust {}", self.trust)));
         }
         if !self.policy.is_empty() {
             fields.push((4, format!("policy {}", self.policy)));
@@ -487,6 +477,18 @@ impl StatusSnapshot {
         if !state.is_empty() {
             fields.push((1, state));
         }
+        if !self.hints.is_empty() {
+            fields.push((0, self.hints.clone()));
+        }
+        let pair = match (self.provider.is_empty(), self.model.is_empty()) {
+            (false, false) => format!("{}/{}", self.provider, self.model),
+            (false, true) => self.provider.clone(),
+            (true, false) => self.model.clone(),
+            (true, true) => String::new(),
+        };
+        if !pair.is_empty() {
+            fields.push((6, pair));
+        }
         fields
     }
 
@@ -499,31 +501,21 @@ impl StatusSnapshot {
     /// pathological remainder.
     pub fn line_fit(&self, width: usize) -> String {
         let fields = self.ranked_fields();
-        // Drop order, lowest keep-rank first.
+        // Drop order, lowest keep-rank first. Hints are a rank-0 field,
+        // so they are first out; the live pair is rank-6 and last out.
         let mut drop_order: Vec<usize> = (0..fields.len()).collect();
         drop_order.sort_by_key(|&index| fields[index].0);
         let mut keep = vec![true; fields.len()];
-        let mut hints = self.hints.clone();
         loop {
-            let mut line = fields
+            let line = fields
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| keep[*index])
                 .map(|(_, (_, text))| text.clone())
                 .collect::<Vec<_>>()
                 .join(" · ");
-            if !hints.is_empty() {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&hints);
-            }
             if line.chars().count() <= width {
                 return line;
-            }
-            if !hints.is_empty() {
-                hints.clear();
-                continue;
             }
             if keep.iter().filter(|kept| **kept).count() <= 1 {
                 return line;
@@ -2179,7 +2171,7 @@ mod export_tests {
             every_section().copy_text(),
             "you: what does the export do?\n\
              eve: it gives you the source back.\n\
-             status: loadout default · local/none · trust trusted · policy ask · run streaming\n\
+             status: loadout default · trust trusted · policy ask · run streaming · local/none\n\
              tools:\n\
              shell done\n\
              read running\n\
@@ -2205,14 +2197,18 @@ mod export_tests {
         };
         assert_eq!(
             full.line(),
-            "loadout coding · loopback/smoke · trust undecided · policy ask · run idle · /help"
+            "loadout coding · trust undecided · policy ask · run idle · /help · loopback/smoke"
         );
         let sparse = StatusSnapshot {
             model: "m".into(),
             status: "ready".into(),
             ..StatusSnapshot::default()
         };
-        assert_eq!(sparse.line(), "m · ready");
+        assert_eq!(
+            sparse.line(),
+            "ready · m",
+            "the pair is rightmost even when sparse"
+        );
         assert_eq!(StatusSnapshot::default().line(), "");
     }
 

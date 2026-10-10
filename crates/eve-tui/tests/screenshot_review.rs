@@ -50,11 +50,49 @@ const WIDTH: u16 = 80;
 const HEIGHT_FRESH: u16 = 24;
 const HEIGHT_RESUMED: u16 = 50;
 
-/// Build a SessionView that mirrors the shipped first-paint surface
-/// — the one `startup_summary`/`posture_line`/`update_status` produce
-/// for a fresh root under the Allow default with the destructive Ask
-/// gate. The same shape the `startup` golden pins.
+/// Build a SessionView that mirrors the *new* first-paint surface:
+/// the version-and-gestures line, the one-sentence description, the
+/// four inventory sections, the [Model] row that names the login
+/// command in both states, and the [Status] posture row. The rows
+/// are kept byte-equal to what the audited binary emits
+/// (`ChatSession::welcome_lines`), so the PNG is a faithful surface
+/// capture rather than a hand-staged mock. A submitted question and
+/// a /help palette row line up the transcript the way a real first
+/// session would after the operator's first prompt.
 fn fresh_first_paint() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_system("eve 0.1.0 · esc interrupt · / commands · ! bash · ctrl+o more");
+    view.push_system(
+        "Eve explains its own features and looks up its docs. Ask how to use or extend Eve.",
+    );
+    view.push_system("[Context] none");
+    view.push_system("[Skills] none");
+    view.push_system("28 commands: checkpoint compact copy diff docs edit exec export fanout goal help hotkeys import loadout model name new policy quit reload restore resume session status styles tools trust undo");
+    view.push_system("[Extensions] none");
+    view.push_system(
+        "[Model] none — echo fallback answers nothing; run `eve login <provider>` to use a real AI",
+    );
+    view.push_system("[Status] no prompts · writes+shell ask · trust undecided");
+    view.push_system("Eve is not a sandbox — run untrusted repos in a container");
+    view.push_user("what can I do here?");
+    view.set_palette_commands(vec![PaletteCommand::new(
+        "/help",
+        "?",
+        "list the help overlay",
+        "session",
+        "tui",
+        "any",
+        false,
+    )]);
+    view
+}
+
+/// Build a SessionView that mirrors the *previous* first-paint surface
+/// (the wrapped startup-summary wall) so the docs/reviews/ pair is a
+/// literal fresh-vs-previous comparison. Re-run the screenshot
+/// pipeline after any first-paint rework and this row lands in
+/// `docs/reviews/previous-first-paint.png` for the record.
+fn previous_first_paint() -> SessionView {
     let mut view = SessionView::new();
     view.push_system(
         "startup: model none — echo fallback (`eve login <provider>` first); \
@@ -73,11 +111,6 @@ fn fresh_first_paint() -> SessionView {
         status: "ready".into(),
         hints: "/help · y/n approvals".into(),
     });
-    // A submitted question so the transcript is not empty and the
-    // composer lines up against something — a true first paint
-    // shows the empty composer, but a transcript with a question
-    // is what a brand-new operator sees in practice after their
-    // first prompt. Either is a real first paint.
     view.push_user("what can I do here?");
     view.set_palette_commands(vec![PaletteCommand::new(
         "/help",
@@ -275,6 +308,16 @@ fn render_to_tsv(name: &str, view: &SessionView, height: u16) {
 #[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
 fn fresh_first_paint_to_tsv() {
     render_to_tsv("fresh-first-paint", &fresh_first_paint(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn previous_first_paint_to_tsv() {
+    render_to_tsv(
+        "previous-first-paint",
+        &previous_first_paint(),
+        HEIGHT_FRESH,
+    );
 }
 
 #[test]

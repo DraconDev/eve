@@ -713,7 +713,8 @@ fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
 }
 
 /// The status line is dense: absent fields are absent, not empty, and the
-/// hints ride at the end on one separator.
+/// live pair rides at the end on one separator — rightmost, the way pi
+/// puts the model at the right edge of its footer.
 ///
 /// The platform doc says "trust, loadout, provider, policy, and phase
 /// remain visible in one dense status line", and `StatusSnapshot::line`
@@ -728,7 +729,7 @@ fn a_one_sided_hunk_reports_its_two_counts_and_is_not_no_change() {
 /// reordered field list reads as a different line to anything scraping
 /// it, so the fixture pins the rendered string rather than the set.
 #[test]
-fn the_status_line_is_dense_and_puts_hints_last() {
+fn the_status_line_is_dense_and_puts_the_live_pair_last() {
     use eve_frontend::view::StatusSnapshot;
 
     let full = StatusSnapshot {
@@ -743,10 +744,10 @@ fn the_status_line_is_dense_and_puts_hints_last() {
     };
     assert_eq!(
         full.line(),
-        "loadout default · mock-chat/small · trust workspace · \
-         policy ask · idle running · press ? for help",
-        "every field present, in the documented order, with the hints last \\
-         behind one separator"
+        "loadout default · trust workspace · policy ask · idle running · \
+         press ? for help · mock-chat/small",
+        "every field present, in the documented order, with the live pair
+         rightmost behind the hints — the model is the last thing dropped"
     );
 
     // Absent fields are absent, not rendered as empty pairs — the
@@ -793,8 +794,9 @@ fn the_status_line_is_dense_and_puts_hints_last() {
 }
 
 /// The narrow-terminal half of the density rule: the on-screen strip
-/// fits its width by dropping whole fields — hints first, loadout
-/// last — so a small terminal loses detail, never mid-word clips.
+/// fits its width by dropping whole fields — the live pair last, so
+/// the model an operator is about to talk to is the last thing to go —
+/// so a small terminal loses detail, never mid-word clips.
 /// `line()` keeps the full wording for `/status`, logs, and export,
 /// where no width exists; `line_fit` is only the bottom row.
 #[test]
@@ -815,27 +817,40 @@ fn the_status_line_fits_narrow_terminals_by_dropping_fields() {
     assert_eq!(fresh.line_fit(200), full, "room to spare: nothing drops");
     assert_eq!(
         fresh.line_fit(80),
-        "loadout coding · echo/local · trust undecided · policy allow+destructive-ask",
-        "at 80 columns the hints and the liveness pair drop, identity and policy stay"
+        "loadout coding · trust undecided · policy allow+destructive-ask · echo/local",
+        "at 80 columns the hints and the liveness word drop; the live pair is \
+         rightmost and survives everything but the loadout"
     );
     assert_eq!(
         fresh.line_fit(60),
-        "loadout coding · echo/local · policy allow+destructive-ask",
-        "trust drops before the live pair"
+        "trust undecided · policy allow+destructive-ask · echo/local",
+        "the loadout drops before trust"
     );
     assert_eq!(
         fresh.line_fit(50),
-        "loadout coding · policy allow+destructive-ask",
-        "the live pair drops before policy: Allow-vs-Ask is safety state"
+        "policy allow+destructive-ask · echo/local",
+        "trust drops before policy, the pair never"
+    );
+    // 41 columns is the real boundary: the policy-plus-pair row is
+    // exactly that wide, so 41 keeps it and 40 does not.
+    assert_eq!(
+        fresh.line_fit(41),
+        "policy allow+destructive-ask · echo/local",
+        "policy outlasts trust; the pair outlasts everything"
     );
     assert_eq!(
         fresh.line_fit(40),
-        "loadout coding",
-        "policy drops last, loadout never"
+        "echo/local",
+        "one column short and policy goes, the pair stays"
     );
     assert_eq!(
         fresh.line_fit(5),
-        "loadout coding",
+        "echo/local",
+        "identity outranks brevity: the lone survivor prints whole"
+    );
+    assert_eq!(
+        fresh.line_fit(5),
+        "echo/local",
         "identity outranks brevity: the lone survivor prints whole"
     );
     assert_eq!(

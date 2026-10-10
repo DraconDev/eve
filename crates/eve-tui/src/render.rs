@@ -1309,8 +1309,8 @@ mod tests {
         );
         let text = text_of(&draw_with(&status, &Roles::defaults()));
         assert!(
-            text.contains("loadout coding · loopback/smoke"),
-            "the strip shows the snapshot's own grouped line: {text}"
+            text.contains("loadout coding") && text.contains("loopback/smoke"),
+            "the strip shows the snapshot's own grouped line, with the live pair: {text}"
         );
 
         let mut palette = SessionView::new();

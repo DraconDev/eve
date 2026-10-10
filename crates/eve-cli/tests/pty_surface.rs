@@ -457,9 +457,9 @@ fn the_surface_takes_and_releases_mouse_reporting() {
 ///
 /// `/help` cannot answer that, because the whole listing is a single
 /// entry and every visible line of it is a continuation. So this looks at
-/// the startup transcript, where the surface pushes the first-paint
-/// summary as its own system entry. First paint used to be a wall of
-/// separate announces (`project docs:`, `live model:`, `loadout:`,
+/// the startup transcript, where the surface pushes its welcome rows as
+/// their own system entries. First paint used to be a wall of separate
+/// announces (`project docs:`, `live model:`, `loadout:`,
 /// `project trust undecided`, `posture:`); those shapes are asserted
 /// *absent* here, so the wall cannot come back unnoticed.
 #[test]
@@ -473,14 +473,15 @@ fn every_visible_entry_shows_its_role_tag() {
         run.screen.join("\n")
     );
 
-    // First paint is one summary entry, and it carries its tag.
+    // First paint pushes its `[Model]` row as its own entry, and it
+    // carries its tag.
     let row = rows
         .iter()
-        .find(|row| row.contains("startup:"))
-        .unwrap_or_else(|| panic!("`startup:` is on screen at startup:\n{frame}"));
+        .find(|row| row.contains("[Model]"))
+        .unwrap_or_else(|| panic!("`[Model]` is on screen at startup:\n{frame}"));
     assert!(
         row.trim_start().starts_with("sys: "),
-        "`startup:` starts its own transcript row, so the tag is in front \
+        "`[Model]` starts its own transcript row, so the tag is in front \
          of it and not clipped away: {row:?}"
     );
 
