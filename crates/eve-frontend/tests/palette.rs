@@ -792,6 +792,59 @@ fn the_status_line_is_dense_and_puts_hints_last() {
     );
 }
 
+/// The narrow-terminal half of the density rule: the on-screen strip
+/// fits its width by dropping whole fields — hints first, loadout
+/// last — so a small terminal loses detail, never mid-word clips.
+/// `line()` keeps the full wording for `/status`, logs, and export,
+/// where no width exists; `line_fit` is only the bottom row.
+#[test]
+fn the_status_line_fits_narrow_terminals_by_dropping_fields() {
+    use eve_frontend::view::StatusSnapshot;
+
+    let fresh = StatusSnapshot {
+        loadout: "coding".to_string(),
+        provider: "echo".to_string(),
+        model: "local".to_string(),
+        trust: "undecided".to_string(),
+        policy: "allow+destructive-ask".to_string(),
+        phase: "startup".to_string(),
+        status: "ready".to_string(),
+        hints: "/help · y/n approvals".to_string(),
+    };
+    let full = fresh.line();
+    assert_eq!(fresh.line_fit(200), full, "room to spare: nothing drops");
+    assert_eq!(
+        fresh.line_fit(80),
+        "loadout coding · echo/local · trust undecided · policy allow+destructive-ask",
+        "at 80 columns the hints and the liveness pair drop, identity and policy stay"
+    );
+    assert_eq!(
+        fresh.line_fit(60),
+        "loadout coding · echo/local · policy allow+destructive-ask",
+        "trust drops before the live pair"
+    );
+    assert_eq!(
+        fresh.line_fit(50),
+        "loadout coding · policy allow+destructive-ask",
+        "the live pair drops before policy: Allow-vs-Ask is safety state"
+    );
+    assert_eq!(
+        fresh.line_fit(40),
+        "loadout coding",
+        "policy drops last, loadout never"
+    );
+    assert_eq!(
+        fresh.line_fit(5),
+        "loadout coding",
+        "identity outranks brevity: the lone survivor prints whole"
+    );
+    assert_eq!(
+        StatusSnapshot::default().line_fit(80),
+        "",
+        "empty in, empty out"
+    );
+}
+
 /// The library half of the palette rule, and the keyboard priority that
 /// sits beside it.
 ///

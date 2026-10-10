@@ -438,9 +438,30 @@ impl StatusSnapshot {
     /// already names it, and phase/status fuse into one state word.
     /// Empty fields drop out rather than printing bare labels.
     pub fn line(&self) -> String {
-        let mut segments: Vec<String> = Vec::new();
+        let fields = self.ranked_fields();
+        let mut line = fields
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !self.hints.is_empty() {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&self.hints);
+        }
+        line
+    }
+
+    /// Fields in display order with keep ranks: loadout outranks
+    /// everything, policy outranks identity details (Allow-vs-Ask is
+    /// safety state), liveness and static help rank lowest. Shared by
+    /// `line` and `line_fit` so the full and fitted wordings can only
+    /// ever differ by dropped fields, never by wording.
+    fn ranked_fields(&self) -> Vec<(u8, String)> {
+        let mut fields: Vec<(u8, String)> = Vec::new();
         if !self.loadout.is_empty() {
-            segments.push(format!("loadout {}", self.loadout));
+            fields.push((5, format!("loadout {}", self.loadout)));
         }
         let pair = match (self.provider.is_empty(), self.model.is_empty()) {
             (false, false) => format!("{}/{}", self.provider, self.model),
@@ -449,13 +470,13 @@ impl StatusSnapshot {
             (true, true) => String::new(),
         };
         if !pair.is_empty() {
-            segments.push(pair);
+            fields.push((3, pair));
         }
         if !self.trust.is_empty() {
-            segments.push(format!("trust {}", self.trust));
+            fields.push((2, format!("trust {}", self.trust)));
         }
         if !self.policy.is_empty() {
-            segments.push(format!("policy {}", self.policy));
+            fields.push((4, format!("policy {}", self.policy)));
         }
         let state = match (self.phase.is_empty(), self.status.is_empty()) {
             (false, false) => format!("{} {}", self.phase, self.status),
@@ -464,16 +485,52 @@ impl StatusSnapshot {
             (true, true) => String::new(),
         };
         if !state.is_empty() {
-            segments.push(state);
+            fields.push((1, state));
         }
-        let mut line = segments.join(" · ");
-        if !self.hints.is_empty() {
-            if !line.is_empty() {
-                line.push_str(" · ");
+        fields
+    }
+
+    /// Width-aware strip for the on-screen bottom row: the same fields
+    /// as `line`, dropping whole trailing-priority fields (hints first,
+    /// loadout last) so a narrow terminal loses detail, never mid-word
+    /// clips. Headless and logged surfaces keep `line` — full wording
+    /// where no width exists. The single highest-ranked survivor never
+    /// drops: identity outranks brevity, and the renderer clips the
+    /// pathological remainder.
+    pub fn line_fit(&self, width: usize) -> String {
+        let fields = self.ranked_fields();
+        // Drop order, lowest keep-rank first.
+        let mut drop_order: Vec<usize> = (0..fields.len()).collect();
+        drop_order.sort_by_key(|&index| fields[index].0);
+        let mut keep = vec![true; fields.len()];
+        let mut hints = self.hints.clone();
+        loop {
+            let mut line = fields
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| keep[*index])
+                .map(|(_, (_, text))| text.clone())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !hints.is_empty() {
+                if !line.is_empty() {
+                    line.push_str(" · ");
+                }
+                line.push_str(&hints);
             }
-            line.push_str(&self.hints);
+            if line.chars().count() <= width {
+                return line;
+            }
+            if !hints.is_empty() {
+                hints.clear();
+                continue;
+            }
+            if keep.iter().filter(|kept| **kept).count() <= 1 {
+                return line;
+            }
+            let next = drop_order.remove(0);
+            keep[next] = false;
         }
-        line
     }
 }
 

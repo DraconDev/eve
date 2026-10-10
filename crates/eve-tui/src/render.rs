@@ -834,9 +834,10 @@ fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
 }
 
 /// One status line at the very bottom while the session publishes a
-/// snapshot, hidden otherwise. The snapshot's own `line()` is the
-/// wording; the role is only the paint — this is the surface the
-/// `status_strip` role styles.
+/// snapshot, hidden otherwise. The snapshot's fitted `line_fit` is
+/// the wording at this width — whole fields drop before mid-word
+/// clips — and the role is only the paint. Full wording lives on
+/// `/status` and the export, where no width exists.
 fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
@@ -846,7 +847,7 @@ fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            status.line(),
+            status.line_fit(usize::from(area.width)),
             roles.status_strip.resolve(Style::default()),
         ))),
         area,
