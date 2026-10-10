@@ -71,6 +71,36 @@ fn states() -> Vec<State> {
             width: None,
         },
         State {
+            name: "startup",
+            intent: "first paint: one summary line, the grouped strip, the composer hint",
+            build: || {
+                // Representative first paint, not a session open: the
+                // exact wording is pinned by session fixtures; this
+                // pins the layout — a single tagged summary row above
+                // the composer, the grouped strip at the bottom, and
+                // the hint in the empty box.
+                let mut view = SessionView::new();
+                view.push_system(
+                    "startup: model none — echo fallback (`eve login <provider>` first); \
+                     loadout coding (8 tools); docs none; tools ask first; \
+                     project trust undecided (/trust always|never); Eve is not a sandbox — \
+                     run untrusted repos in a container",
+                );
+                view.set_status(StatusSnapshot {
+                    loadout: "coding".into(),
+                    provider: String::new(),
+                    model: String::new(),
+                    trust: "undecided".into(),
+                    policy: "ask".into(),
+                    phase: "startup".into(),
+                    status: "ready".into(),
+                    hints: "/help".into(),
+                });
+                view
+            },
+            width: None,
+        },
+        State {
             name: "streaming",
             intent: "a user turn and a partial answer, pinned to the newest rows",
             build: || {
