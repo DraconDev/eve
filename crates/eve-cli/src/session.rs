@@ -14823,15 +14823,16 @@ mod tests {
             "the frame still opens the bracket: {lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line
-                .contains("restored 11 user line(s)")
-                && line.contains("11 assistant turn(s)")),
+            lines
+                .iter()
+                .any(|line| line.contains("restored 11 user line(s)")
+                    && line.contains("11 assistant turn(s)")),
             "the counts still close it: {lines:?}"
         );
         assert!(
-            lines.iter().any(
-                |line| line.contains("/compact folds older turns into a summary"),
-            ),
+            lines
+                .iter()
+                .any(|line| line.contains("/compact folds older turns into a summary"),),
             "a wall taller than the viewport earns the pointer: {lines:?}"
         );
     }
