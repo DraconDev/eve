@@ -883,7 +883,24 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     // a second wrapper decide where the breaks fall could only ever
     // disagree with the height it was given.
     let (rows, caret_at) = wrap_row_text_with_caret(&shown, inner_width, inner_width, Some(caret));
-    let lines: Vec<Line<'static>> = rows.into_iter().map(Line::from).collect();
+    // The hint is chrome: dim it so a typed character, which paints in
+    // the role's full style, is visibly different from the placeholder
+    // the operator is about to replace. The draft and the hint go
+    // through the same wrap pass, so a wide terminal and a narrow one
+    // wrap the same text the same way; only the colour moves.
+    let is_hint = view.composer_hint().is_some();
+    let lines: Vec<Line<'static>> = if is_hint {
+        rows.iter()
+            .map(|row| {
+                Line::from(Span::styled(
+                    row.clone(),
+                    Style::default().add_modifier(Modifier::DIM),
+                ))
+            })
+            .collect()
+    } else {
+        rows.into_iter().map(Line::from).collect()
+    };
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
     let inner = Rect {
@@ -1308,9 +1325,13 @@ mod tests {
             "the status_strip role paints the status strip"
         );
         let text = text_of(&draw_with(&status, &Roles::defaults()));
+        // The strip is capped to the priority subset (model, policy,
+        // trust) regardless of width, so loadout and the phase word are
+        // absent here — they live on `/status` instead. The live pair
+        // is rightmost, as pi's footer is.
         assert!(
-            text.contains("loadout coding") && text.contains("loopback/smoke"),
-            "the strip shows the snapshot's own grouped line, with the live pair: {text}"
+            text.contains("policy ask") && text.contains("loopback/smoke"),
+            "the strip shows the snapshot's own capped line, with the live pair: {text}"
         );
 
         let mut palette = SessionView::new();
@@ -1901,11 +1922,23 @@ mod tests {
     #[test]
     fn the_empty_composer_shows_its_hint() {
         let view = SessionView::new();
-        assert_eq!(view.composer_hint(), Some("/ for commands · Enter to send"));
+        assert_eq!(
+            view.composer_hint(),
+            Some("Ask anything…  ·  / for commands  ·  Enter to send"),
+            "the hint carries the friendly prompt and the two gestures"
+        );
         let text = text_of(&draw_with(&view, &Roles::defaults()));
         assert!(
+            text.contains("Ask anything"),
+            "the friendly prompt is on screen: {text:?}"
+        );
+        assert!(
             text.contains("/ for commands"),
-            "hint is on screen: {text:?}"
+            "the slash-gesture hint is on screen: {text:?}"
+        );
+        assert!(
+            text.contains("Enter to send"),
+            "the Enter-gesture hint is on screen: {text:?}"
         );
 
         let mut typed = SessionView::new();

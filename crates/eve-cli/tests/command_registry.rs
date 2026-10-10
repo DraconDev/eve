@@ -452,6 +452,13 @@ fn the_help_overlay_draws_what_eve_help_prints() {
                     .trim_end()
                     .trim_end_matches('\u{2502}')
                     .trim_end();
+                // The composer hint (empty-composer placeholder)
+                // also starts with `  /` and would panic the
+                // em-dash split below; skip anything that is not
+                // a real command row.
+                if !tail.contains(" \u{2014} ") {
+                    continue;
+                }
                 assert!(
                     !category.is_empty(),
                     "a drawn command row follows its heading: {tail:?}"

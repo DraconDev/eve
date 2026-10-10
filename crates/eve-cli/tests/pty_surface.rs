@@ -473,15 +473,18 @@ fn every_visible_entry_shows_its_role_tag() {
         run.screen.join("\n")
     );
 
-    // First paint pushes its `[Model]` row as its own entry, and it
-    // carries its tag.
+    // First paint pushes its provider tip as its own entry, and it
+    // carries its tag. The new compact brand block names the model
+    // with `Model <provider>/<name> is live …` for a wired session
+    // and `No provider yet — run \`eve login <provider>\` …` for an
+    // unlogged one.
     let row = rows
         .iter()
-        .find(|row| row.contains("[Model]"))
-        .unwrap_or_else(|| panic!("`[Model]` is on screen at startup:\n{frame}"));
+        .find(|row| row.contains("is live") || row.contains("No provider yet"))
+        .unwrap_or_else(|| panic!("the provider tip is on screen at startup:\n{frame}"));
     assert!(
         row.trim_start().starts_with("sys: "),
-        "`[Model]` starts its own transcript row, so the tag is in front \
+        "the provider tip starts its own transcript row, so the tag is in front \
          of it and not clipped away: {row:?}"
     );
 

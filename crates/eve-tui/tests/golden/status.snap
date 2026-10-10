@@ -20,6 +20,6 @@ row 17 | Gn-Rs--[shell done] Rs-Rs--[                                           
 row 18 | Lr-Dg--[error: one call failed] Rs-Rs--[                                                          ]
 row 19 | Rs-Rs-R[y allow for this session / n deny: allow shell rm -rf /tmp/x? [destructive\]] Rs-Rs--[     ]
 row 20 | Rs-Rs--[┌──────────────────────────────────────────────────────────────────────────────┐]
-row 21 | Rs-Rs--[│] Rs-Rs-R[/] Rs-Rs--[ for commands · Enter to send                                                │]
+row 21 | Rs-Rs--[│] Rs-Rs-DR[A] Rs-Rs-D[sk anything…  ·  / for commands  ·  Enter to send] Rs-Rs--[                            │]
 row 22 | Rs-Rs--[└──────────────────────────────────────────────────────────────────────────────┘]
-row 23 | Dg-Rs--[loadout default · trust trusted · policy ask · run streaming · local/none] Rs-Rs--[       ]
+row 23 | Dg-Rs--[trust trusted · policy ask · local/none] Rs-Rs--[                                         ]

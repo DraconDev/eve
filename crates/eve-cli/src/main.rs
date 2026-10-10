@@ -2664,6 +2664,11 @@ pub(crate) fn tui_input_key(
             // CONTROL bit dropped, which is how a picker key would
             // otherwise become a letter in the draft.
             KeyCode::Char('l') => Some(InputKey::ControlL),
+            // Ctrl+O is the help overlay's chord: the same overlay
+            // `/help` opens, reached from the keyboard. The first
+            // paint advertises it, so the driver must not let the
+            // chord fall through as an ordinary `o` in the draft.
+            KeyCode::Char('o') => Some(InputKey::ControlO),
             _ => None,
         };
     }

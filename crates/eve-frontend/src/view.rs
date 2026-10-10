@@ -56,6 +56,20 @@ pub enum InputKey {
     /// Ctrl+C/Ctrl+D, and an accidental Ctrl+L opens a picker the T04
     /// routing already makes Escape closable.
     ControlL,
+    /// Ctrl+O: the help overlay's chord.
+    ///
+    /// The references spend a chord on showing what the surface has
+    /// loaded (pi's `ctrl+o` prints its full startup help and loaded
+    /// resources), and Eve's own first paint already advertises it —
+    /// which is exactly why it has to exist. A chord on the surface
+    /// that was only ever a line of prose is the defect this closes.
+    /// A distinct variant for the same reason as [`Self::ControlL`]:
+    /// the session answers it, and a `Char('o')` is an ordinary
+    /// letter that belongs in a draft.
+    ///
+    /// Not a quit, and not a picker: it opens the help overlay over
+    /// whatever is on screen, closable with Esc or Enter.
+    ControlO,
 }
 
 /// How many rows one wheel notch moves the transcript.
@@ -334,6 +348,12 @@ impl CommandPalette {
             // filtering. Escape closes, and the chord applies again on
             // the composer underneath.
             InputKey::ControlL => PaletteAction::Ignored,
+            // Ctrl+O is the help overlay's chord, and an open palette is
+            // the modal top: the palette has no help to show, and a
+            // second overlay over it would replace the rows the
+            // operator is filtering. Escape closes, and the chord
+            // applies again on the composer underneath.
+            InputKey::ControlO => PaletteAction::Ignored,
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
@@ -492,20 +512,38 @@ impl StatusSnapshot {
         fields
     }
 
-    /// Width-aware strip for the on-screen bottom row: the same fields
-    /// as `line`, dropping whole trailing-priority fields (hints first,
-    /// loadout last) so a narrow terminal loses detail, never mid-word
-    /// clips. Headless and logged surfaces keep `line` — full wording
-    /// where no width exists. The single highest-ranked survivor never
-    /// drops: identity outranks brevity, and the renderer clips the
-    /// pathological remainder.
+    /// Width-aware strip for the on-screen bottom row: the priority
+    /// subset (`model` rightmost, then `policy`, then `trust`),
+    /// dropping `loadout` / phase / `hints` first — and dropping
+    /// `trust` then `policy` if even the cap would clip, so the
+    /// single highest-ranked survivor — the live pair — is the
+    /// last field standing. Headless and logged surfaces keep the
+    /// full `line`; the cap is only the on-screen bottom row, and
+    /// it never becomes a long wall regardless of terminal width.
     pub fn line_fit(&self, width: usize) -> String {
         let fields = self.ranked_fields();
-        // Drop order, lowest keep-rank first. Hints are a rank-0 field,
-        // so they are first out; the live pair is rank-6 and last out.
-        let mut drop_order: Vec<usize> = (0..fields.len()).collect();
-        drop_order.sort_by_key(|&index| fields[index].0);
-        let mut keep = vec![true; fields.len()];
+        // Pre-keep only the cap fields (model, policy, trust) and
+        // drop everything else regardless of width — that is what
+        // makes the strip *capped*, not just width-fit: the loadout
+        // and the phase word are facts of record on `/status`, the
+        // hints are keybinds the first paint already advertises, and
+        // putting any of them in the strip would be the same "wall
+        // of status text" the operator reported.
+        let mut keep: Vec<bool> = fields.iter().map(|(_, text)| is_cap_field(text)).collect();
+        // Within the cap, drop the lowest-rank kept field, then
+        // re-check fit, until the survivors fit or only the live
+        // pair remains. `drop_index` returns the next kept field's
+        // index in display order (which is the same as rank order
+        // within the cap: state(1), trust(3), policy(4), pair(6)
+        // — state is not a cap, so within the cap the order is
+        // trust(3) -> policy(4) -> pair(6)).
+        let drop_index = |keep: &[bool]| -> Option<usize> {
+            fields
+                .iter()
+                .enumerate()
+                .find(|(index, _)| keep[*index])
+                .map(|(index, _)| index)
+        };
         loop {
             let line = fields
                 .iter()
@@ -520,10 +558,33 @@ impl StatusSnapshot {
             if keep.iter().filter(|kept| **kept).count() <= 1 {
                 return line;
             }
-            let next = drop_order.remove(0);
-            keep[next] = false;
+            if let Some(index) = drop_index(&keep) {
+                keep[index] = false;
+            } else {
+                return line;
+            }
         }
     }
+}
+
+/// True when the rendered field text belongs on the bottom strip —
+/// the cap is `model` (rightmost), `policy`, `trust`. The label
+/// prefix (`policy `, `trust `) is part of the text, so the check
+/// looks for the first word. `loadout` and the phase/state word are
+/// NOT cap fields; the hints line starts with `/help` and is also
+/// NOT a cap field (a slash at the start of the first word is a
+/// keybind, not the live pair, which renders `provider/model` with
+/// no leading slash). They live on `/status` and the first paint
+/// respectively, and a strip that included them is the wall the
+/// operator reported as broken.
+fn is_cap_field(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    // The three cap fields: `policy <word>`, `trust <word>`, and
+    // the live pair `provider/model` (no whitespace, contains '/').
+    // Hints lines start with `/help` and are excluded by the
+    // `no whitespace` check (they always contain a space).
+    matches!(first, "policy" | "trust")
+        || (text.contains('/') && !text.split_whitespace().nth(1).is_some())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -959,14 +1020,15 @@ impl SessionView {
         &self.input
     }
 
-    /// Placeholder for the empty composer: the two gestures a fresh
+    /// Placeholder for the empty composer: pi-style — a friendly
+    /// "Ask anything…" prompt, then the two gestures a fresh
     /// operator needs (`/` opens the palette, Enter sends). It is
     /// chrome, not content — the renderer shows it only while the
     /// draft is empty, and it never journals, submits, or exports —
     /// so the first paint teaches without persisting a lie.
     pub fn composer_hint(&self) -> Option<&str> {
         if self.input.is_empty() {
-            Some("/ for commands · Enter to send")
+            Some("Ask anything…  ·  / for commands  ·  Enter to send")
         } else {
             None
         }
@@ -1288,6 +1350,13 @@ impl SessionView {
                 // it is: T05's "the draft survives an overlay cancel"
                 // covers this overlay too, so neither the draft nor
                 // the recall cursor moves.
+                self.pending = None;
+            }
+            InputKey::ControlO => {
+                // Same contract as Ctrl+L for the same reason: the
+                // help overlay is the session's to open, and the
+                // view's share of the key is to clear the half-armed
+                // navigation letter and leave the draft alone.
                 self.pending = None;
             }
         }

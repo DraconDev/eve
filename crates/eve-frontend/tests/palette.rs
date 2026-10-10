@@ -813,40 +813,34 @@ fn the_status_line_fits_narrow_terminals_by_dropping_fields() {
         status: "ready".to_string(),
         hints: "/help · y/n approvals".to_string(),
     };
-    let full = fresh.line();
-    assert_eq!(fresh.line_fit(200), full, "room to spare: nothing drops");
+    // The cap is the priority subset (model, policy, trust) — the
+    // same three fields at any width, with the live pair rightmost.
+    // `line_fit(200)` is no longer the full line: loadout, phase,
+    // and hints live on `/status` and the first paint, never on the
+    // strip, so a wide terminal cannot grow the strip into a wall.
+    let cap = "trust undecided · policy allow+destructive-ask · echo/local";
+    assert_eq!(
+        fresh.line_fit(200),
+        cap,
+        "wide terminal: the cap is the cap, nothing wider"
+    );
     assert_eq!(
         fresh.line_fit(80),
-        "loadout coding · trust undecided · policy allow+destructive-ask · echo/local",
-        "at 80 columns the hints and the liveness word drop; the live pair is \
-         rightmost and survives everything but the loadout"
+        cap,
+        "80 columns: the cap is the cap, the cap fits"
     );
-    assert_eq!(
-        fresh.line_fit(60),
-        "trust undecided · policy allow+destructive-ask · echo/local",
-        "the loadout drops before trust"
-    );
+    assert_eq!(fresh.line_fit(60), cap, "60 columns: the cap still fits");
+    // The cap is 61 chars. At 50, trust drops first; at 30, only
+    // the pair survives.
     assert_eq!(
         fresh.line_fit(50),
         "policy allow+destructive-ask · echo/local",
-        "trust drops before policy, the pair never"
-    );
-    // 41 columns is the real boundary: the policy-plus-pair row is
-    // exactly that wide, so 41 keeps it and 40 does not.
-    assert_eq!(
-        fresh.line_fit(41),
-        "policy allow+destructive-ask · echo/local",
-        "policy outlasts trust; the pair outlasts everything"
+        "trust drops first inside the cap"
     );
     assert_eq!(
-        fresh.line_fit(40),
+        fresh.line_fit(30),
         "echo/local",
-        "one column short and policy goes, the pair stays"
-    );
-    assert_eq!(
-        fresh.line_fit(5),
-        "echo/local",
-        "identity outranks brevity: the lone survivor prints whole"
+        "policy and trust drop, the pair is the lone survivor"
     );
     assert_eq!(
         fresh.line_fit(5),

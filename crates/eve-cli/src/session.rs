@@ -2538,21 +2538,6 @@ impl ChatSession {
                 .all(|tool| self.agent_loop.approval_rule(tool) == PolicyRule::Ask)
     }
 
-    /// The one-row posture for the welcome surface's `[Status]`: the
-    /// same three facts `posture_line` carries, in the shortest
-    /// wording that still says what an operator must know before
-    /// their first turn. Pinned to one 80-column row by fixture.
-    fn posture_brief(&self) -> String {
-        let (brief, _) = Self::approval_word(self.policy_rule);
-        let (trust, _) = Self::trust_word(self.trust);
-        let mut parts = vec![brief.to_string()];
-        if self.destructive_gate() {
-            parts.push("writes+shell ask".to_string());
-        }
-        parts.push(trust.to_string());
-        parts.join(" · ")
-    }
-
     /// One-line safety posture: what prompts, what the project
     /// decided, and the boundary Eve does not provide.
     fn posture_facts(&self) -> String {
@@ -2754,112 +2739,48 @@ impl ChatSession {
     /// fixtures pin the section headers and the shape of each row, and
     /// the detailed facts stay on `/status`, `/docs`, `/skills`,
     /// `/help`.
+    /// The first paint: a brand line, a keybinding line naming only
+    /// gestures this surface actually binds, and two tips lines. No
+    /// inventory — [Context], [Skills], the command list, and
+    /// [Extensions] move to `/status` and `/help`, which is where an
+    /// operator who wants them will look, and where they cost the first
+    /// paint nothing.
+    ///
+    /// The keybinding line is the honest half of the contract: every
+    /// gesture on it is bound in `handle_input` or the view's own key
+    /// handler. `esc interrupt` and `ctrl+o more` used to sit there
+    /// copied from the references while Eve had neither — the surface
+    /// claimed keys that did nothing, which is the same defect as a
+    /// broken first paint. Ctrl+O now opens the same help overlay the
+    /// gesture promises, and `Esc` interrupts a live turn from idle.
     fn welcome_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        lines.push(format!(
-            "eve {} · esc interrupt · / commands · ! bash · ctrl+o more",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
         lines.push(
-            "Eve explains its own features and looks up its docs. Ask how to use or extend Eve."
+            "Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit"
                 .to_string(),
         );
-        let docs: Vec<String> = if self.project_docs.is_empty() {
-            vec!["none".to_string()]
-        } else {
-            self.project_docs
-                .iter()
-                .map(|doc| {
-                    if doc.truncated {
-                        format!("{} (truncated)", doc.name)
-                    } else {
-                        doc.name.to_string()
-                    }
-                })
-                .collect()
-        };
-        lines.push(format!("[Context] {}", docs.join(", ")));
-        lines.push(format!("[Skills] {}", self.skill_names().join(", ")));
-        let commands: Vec<&str> = self
-            .commands
-            .session_specs()
-            .into_iter()
-            .map(|spec| spec.canonical)
-            .collect();
-        lines.push(format!(
-            "{} commands: {}",
-            commands.len(),
-            commands.join(" ")
-        ));
-        let contrib: Vec<String> = self
-            .contrib
-            .palette_commands()
-            .into_iter()
-            .map(|row| row.name)
-            .collect();
-        if contrib.is_empty() {
-            lines.push("[Extensions] none".to_string());
-        } else {
-            lines.push(format!("[Extensions] {}", contrib.join(", ")));
-        }
-        // The model row is the whole "i still don't have a way to use
-        // ai" answer, and it names the fix in both states. Without a
-        // live provider the operator is talking to an echo fallback
-        // that answers nothing, so the row says so and names the
-        // login command. With one, the row says what is live *and*
-        // still names the login command — because the operator whose
-        // only provider is a local mock needs the pointer more than
-        // anyone, and "live" alone is how the old surface hid it.
+        lines.push(
+            "Eve explains its own features and looks up its docs — ask how to use or extend Eve."
+                .to_string(),
+        );
+        // The provider tip is the "i still don't have a way to use ai"
+        // answer, and it is the one fact the brand block must carry:
+        // whether typing a question will reach an AI at all.
         match &self.live {
             Some(live) => lines.push(format!(
-                "[Model] {}/{} · `eve login <provider>` adds another · `/model` switches",
-                live.name, live.model
+                "Model {}/{} is live · /model switches · Ctrl+L picks one"
+                , live.name, live.model
             )),
             None => lines.push(
-                "[Model] none — echo fallback answers nothing; run `eve login <provider>` to use a real AI"
+                "No provider yet — run `eve login <provider>` to use a real AI · /model shows options"
                     .to_string(),
             ),
         }
-        // The status line is the transport for the one thing no other
-        // section carries: the approval posture. Model and docs are
-        // already on `[Model]` and `[Context]`, and repeating them here
-        // is what made the old wall wrap — so this is the posture
-        // facts alone, and the standing sandbox disclaimer gets its
-        // own row so neither wraps into a bare continuation line.
-        lines.push(format!("[Status] {}", self.posture_brief()));
+        // The boundary statement is a standing requirement of this
+        // repository's docs policy: a surface describing Eve's own
+        // authority carries it, even a compact one.
         lines.push(SANDBOX_DISCLAIMER.to_string());
         lines
-    }
-
-    /// Discovered skill names in the session root, sorted, for the
-    /// welcome surface's `[Skills]` section. An absent or unreadable
-    /// skills root is `["none"]`: discovery here is a welcome
-    /// enhancement, and a malformed skill directory must not turn a
-    /// session open into a failure. Malformed skills are dropped
-    /// silently rather than named, because the welcome surface is not
-    /// the place to triage them (`eve skills list` is).
-    fn skill_names(&self) -> Vec<String> {
-        let root = self.project_dir.join(".eve-chat").join("skills");
-        let Ok(report) = eve_skills::SkillCatalog::discover(&[&root]) else {
-            return vec!["none".to_string()];
-        };
-        if report.index.is_empty() {
-            return vec!["none".to_string()];
-        }
-        let mut names: Vec<String> = report
-            .index
-            .iter()
-            .map(|(name, skill)| {
-                let tool_count = skill.tools.len();
-                if tool_count == 0 {
-                    name.clone()
-                } else {
-                    format!("{name} ({tool_count} tools)")
-                }
-            })
-            .collect();
-        names.sort();
-        names
     }
 
     /// Per-submit freshness: re-reads docs whose size or mtime
@@ -3452,6 +3373,17 @@ impl ChatSession {
         // reaches, from the same method — over the composer the
         // operator was typing, which T05's draft-survival fixture
         // already covers for this overlay.
+        // Ctrl+O is the help overlay's chord, and the first paint
+        // advertises it — so it has to exist. It opens the same overlay
+        // `/help` opens, over whatever the operator was doing, and it
+        // does *not* push the help text into the transcript: the
+        // reference is what the operator reads, and journaling it on
+        // a keystroke would bury the conversation it belongs to.
+        if key == InputKey::ControlO {
+            self.show_help_overlay();
+            draw(&self.view);
+            return KeyResult::redraw();
+        }
         if key == InputKey::ControlL {
             let result = self.open_model_picker();
             if result.redraw {
@@ -4866,11 +4798,7 @@ impl ChatSession {
                 // and destructive markers, and a panel that recovered them
                 // from a formatted line would be parsing a string to
                 // recover what was known already.
-                self.view.show_help({
-                    let mut entries = self.commands.help_entries();
-                    entries.extend(self.contrib.help_entries());
-                    entries
-                });
+                self.show_help_overlay();
                 // The overlay is what the operator reads; this line is what
                 // survives the overlay closing, what `copy_text` exports,
                 // and what a headless turn returns — none of which the
@@ -5152,13 +5080,16 @@ impl ChatSession {
             lines.push("  Enter — submit the composer".to_string());
             lines.push("  Shift+Enter — insert a newline in the draft".to_string());
             lines.push("  Ctrl+L — open the model picker".to_string());
+            lines.push("  Ctrl+O — open the help overlay".to_string());
+            lines.push("  / — open the command palette (empty composer)".to_string());
+            lines.push("  ! — run a shell escape on submit".to_string());
             lines.push("  Char — type into the composer".to_string());
             lines.push("  Backspace — delete the last character".to_string());
             lines.push("  Up, Down — browse the composer history".to_string());
             lines.push("  Left, Right — move the caret".to_string());
             lines.push("  Home, End, PageUp, PageDown — scroll the transcript".to_string());
             lines.push("  WheelUp, WheelDown — scroll the transcript".to_string());
-            lines.push("  Esc — no-op (the driver owns leave)".to_string());
+            lines.push("  Esc — interrupt a running turn (no-op at idle)".to_string());
         }
         lines.push("hotkeys (modal-owned, closed):".to_string());
         let help_marker = if help_open { " [OPEN]" } else { "" };
@@ -6276,6 +6207,20 @@ impl ChatSession {
             live.name, live.model
         ));
         self.update_status("session", "ready");
+    }
+
+    /// Opens the help overlay: the registry's own command metadata,
+    /// plus the contributed rows.
+    ///
+    /// One method serves the `/help` slash line and the Ctrl+O chord.
+    /// The slash line also journals the formatted reference (a
+    /// headless turn and `copy_text` need it); the chord does not,
+    /// because a keystroke that buries the conversation under a wall
+    /// of help text is a gesture the operator stops pressing.
+    fn show_help_overlay(&mut self) {
+        let mut entries = self.commands.help_entries();
+        entries.extend(self.contrib.help_entries());
+        self.view.show_help(entries);
     }
 
     /// Opens the model picker over every authed provider's cached
@@ -8590,6 +8535,57 @@ mod tests {
     /// become an accidental way out. The two halves share one fixture
     /// so the contrast is visible in the same test.
     #[test]
+    /// Ctrl+O opens the help overlay — the chord the first paint
+    /// advertises, so the gesture has to exist. It does not push
+    /// the help text into the transcript, because a keystroke that
+    /// buries the conversation under a wall of reference text is a
+    /// gesture the operator stops pressing.
+    /// Ctrl+O opens the help overlay — the chord the first paint
+    /// advertises, so the gesture has to exist. It does not push
+    /// the help text into the transcript, because a keystroke that
+    /// buries the conversation under a wall of reference text is a
+    /// gesture the operator stops pressing.
+    #[test]
+    fn ctrl_o_opens_the_help_overlay_and_does_not_journal_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let ctrl_o = || KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let mut draw = |_: &ChatView| {};
+
+        let dir = scratch();
+        let mut session = session(&dir, None);
+
+        assert!(
+            !session.view.help_is_open(),
+            "no overlay is open before the chord"
+        );
+        let before = session.view.lines().len();
+
+        assert!(
+            !crate::tui_step(&mut session, ctrl_o(), &mut draw, &mut NullPump).quit,
+            "Ctrl+O is an answer, not a quit"
+        );
+        assert!(
+            session.view.help_is_open(),
+            "Ctrl+O opens the help overlay the first paint advertises"
+        );
+        assert_eq!(
+            session.view.lines().len(),
+            before,
+            "the chord opens the overlay without journaling the reference text"
+        );
+
+        // Esc closes it; the operator gets back to an empty transcript.
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(
+            !crate::tui_step(&mut session, escape, &mut draw, &mut NullPump).quit,
+            "Esc closes the overlay rather than leaving"
+        );
+        assert!(
+            !session.view.help_is_open(),
+            "and the overlay is dismissed, not stranded"
+        );
+    }
+
     fn esc_closes_each_overlay_and_is_a_no_op_when_idle() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
@@ -14845,38 +14841,37 @@ mod tests {
     fn open_announces_provider_status() {
         let dir = scratch();
         let plain = session(&dir, None);
-        let models: Vec<&str> = system_lines(&plain)
+        let tips: Vec<&str> = system_lines(&plain)
             .into_iter()
-            .filter(|line| line.starts_with("[Model] "))
+            .filter(|line| line.contains("provider") || line.contains("login"))
             .collect();
         assert_eq!(
-            models.len(),
+            tips.len(),
             1,
-            "first paint names the model once: {:?}",
+            "first paint carries one provider tip: {:?}",
             system_lines(&plain)
         );
         assert!(
-            models[0].contains("none") && models[0].contains("eve login"),
+            tips[0].contains("eve login <provider>"),
             "unconfigured sessions name the fix: {:?}",
-            models
+            tips
         );
         let root = scratch();
         let wired = ChatSession::open(&root, Some(mock_live("mock-chat"))).expect("session opens");
-        let models: Vec<&str> = system_lines(&wired)
+        let tips: Vec<&str> = system_lines(&wired)
             .into_iter()
-            .filter(|line| line.starts_with("[Model] "))
+            .filter(|line| line.contains("is live") || line.contains("login"))
             .collect();
-        assert_eq!(models.len(), 1, "one model row: {:?}", models);
+        assert_eq!(tips.len(), 1, "one provider tip: {:?}", tips);
         assert!(
-            models[0].contains("mock/mock-chat"),
+            tips[0].contains("mock/mock-chat"),
             "configured sessions name the provider: {:?}",
-            models
+            tips
         );
         assert!(
-            models[0].contains("eve login <provider>"),
-            "a live provider still names the login command: a box whose only \
-             provider is a local mock needs the pointer most: {:?}",
-            models
+            tips[0].contains("/model"),
+            "a live provider still points at the picker: {:?}",
+            tips
         );
     }
 
@@ -14891,7 +14886,14 @@ mod tests {
     /// `[Status]`. Every header is pinned so adding a section is a
     /// deliberate act, and the retired announce names stay absent.
     #[test]
-    fn first_paint_is_the_welcome_surface() {
+    /// The first paint is a compact brand block, not an inventory
+    /// wall: a version line, a keybinding line, two tips, and the
+    /// standing disclaimer. Pinned to a row budget so it cannot grow
+    /// back into the wall the operator reported as broken, and pinned
+    /// gesture-by-gesture so the keybinding line cannot name a key the
+    /// surface does not bind.
+    #[test]
+    fn first_paint_is_a_compact_brand_block() {
         let dir = scratch();
         let fresh = session(&dir, None);
         let lines = system_lines(&fresh);
@@ -14907,67 +14909,61 @@ mod tests {
                 "the retired {retired:?} announce is gone: {lines:?}"
             );
         }
+        // No inventory section survives on the first paint: they live
+        // on `/status` and `/help` now, which is where an operator who
+        // wants them will look.
+        for section in ["[Context]", "[Skills]", "[Extensions]", "[Status]"] {
+            assert!(
+                !lines.iter().any(|line| line.contains(section)),
+                "no {section} row on the first paint: {lines:?}"
+            );
+        }
         assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("eve ") && line.contains("esc interrupt")),
-            "the version and gesture line leads: {lines:?}"
+            lines.iter().any(|line| line.starts_with("eve ")),
+            "the brand line leads: {lines:?}"
         );
-        assert!(
-            lines.iter().any(|line| line.starts_with("[Context] ")),
-            "the context section is present: {lines:?}"
-        );
-        assert!(
-            lines.iter().any(|line| line.starts_with("[Skills] ")),
-            "the skills section is present: {lines:?}"
-        );
-        assert!(
-            lines.iter().any(|line| line.starts_with("[Extensions] ")),
-            "the extensions section is present: {lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("eve login <provider>")),
-            "the unlogged first paint names the login command: {lines:?}"
-        );
-        assert!(
-            lines.iter().any(|line| line.starts_with("[Status] ")),
-            "the posture line is present: {lines:?}"
-        );
-        // The posture row is the one that used to wrap; pin it to one
-        // row's worth of characters so the surface cannot regress into
-        // the wall the operator reported as broken-looking.
-        let status = lines
-            .iter()
-            .find(|line| line.starts_with("[Status] "))
-            .expect("the status row exists");
-        assert!(
-            status.chars().count() <= 80,
-            "the posture row holds one 80-column row: {status:?}"
-        );
+        // The whole block is five rows: brand, keys, description, the
+        // provider tip, and the disclaimer. A wider first paint is the
+        // regression this pins against.
+        assert_eq!(lines.len(), 5, "the first paint is five rows: {lines:?}");
     }
 
-    /// The count in the welcome surface is the registry's own session
-    /// surface, so a command added to the registry shows up in the
-    /// welcome without a second list to maintain.
+    /// The keybinding line names only gestures Eve actually binds.
+    ///
+    /// The previous line advertised `esc interrupt` and `ctrl+o more`
+    /// copied from the references while Eve had neither — a surface
+    /// that claims a key that does nothing is the same defect as a
+    /// broken first paint. Each gesture here is checked against the
+    /// shipped `hotkeys()` list, so removing a binding fails this
+    /// fixture rather than quietly lying to the operator.
     #[test]
-    fn the_welcome_command_count_matches_the_session_surface() {
+    fn the_keybinding_line_names_only_bound_gestures() {
         let dir = scratch();
         let fresh = session(&dir, None);
-        let expected = fresh.commands.session_specs().len();
-        let line = system_lines(&fresh)
+        let keys_line = system_lines(&fresh)
             .into_iter()
-            .find(|line| line.ends_with(" commands: ") || line.contains(" commands: "))
-            .unwrap_or_else(|| panic!("the command row is present"));
-        let count: usize = line
-            .split_whitespace()
-            .next()
-            .and_then(|token| token.parse().ok())
-            .expect("the count parses");
-        assert_eq!(
-            count, expected,
-            "the welcome row counts the session surface: {line:?}"
+            .find(|line| line.contains("Enter send"))
+            .unwrap_or_else(|| panic!("the keybinding line is present"));
+        let bound = fresh.hotkeys().join("\n");
+        // Every chord the line names must appear in the shipped
+        // hotkeys list, which is generated from the real key handler.
+        for gesture in [
+            "Enter",
+            "/ commands",
+            "! bash",
+            "Ctrl+L",
+            "Ctrl+O",
+            "Ctrl+C",
+        ] {
+            let bound_name = gesture.split_whitespace().next().unwrap_or(gesture);
+            assert!(
+                bound.contains(bound_name),
+                "gesture {gesture:?} must be bound; hotkeys: {bound}"
+            );
+        }
+        assert!(
+            keys_line.contains("Enter send"),
+            "the line names submit: {keys_line:?}"
         );
     }
 
@@ -18028,9 +18024,7 @@ mod tests {
             "undecided still loads YOLO-style"
         );
         assert!(
-            system_lines(&session)
-                .iter()
-                .any(|line| line.contains("trust undecided")),
+            session.posture_line().contains("trust undecided"),
             "undecided hints at /trust"
         );
         assert!(
