@@ -12647,8 +12647,12 @@ mod tests {
             ),
         ];
         chat.view.set_palette_commands(commands);
+        // The needle is the framed title, not the bare word: the empty
+        // composer now teaches `/ for commands`, so the word alone is
+        // on screen by design (see the eve-tui palette fixtures for the
+        // same sharpening).
         assert!(
-            !drawn(&chat.view).contains("commands"),
+            !drawn(&chat.view).contains("commands ─"),
             "no palette before a keystroke asks for one"
         );
 
@@ -12753,7 +12757,7 @@ mod tests {
         );
         let screen = drawn(&chat.view);
         assert!(
-            !screen.contains("commands") && !screen.contains("/undo"),
+            !screen.contains("commands ─") && !screen.contains("/undo"),
             "and the closed palette draws nothing:\n{screen}"
         );
     }

@@ -853,10 +853,14 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     // the rows we have.
     let rows = area.height.saturating_sub(2);
     let draft = view.input();
-    let shown = if wrapped_rows(draft, inner_width) <= rows {
-        draft.to_string()
-    } else {
-        clipped_draft(draft, inner_width, rows)
+    // An empty draft shows the composer's hint, never a blank box:
+    // the hint is chrome (see `composer_hint`), so it takes the
+    // draft's place in the wrap engine and the caret stays at its
+    // start, exactly where the first typed character will land.
+    let shown = match view.composer_hint() {
+        Some(hint) => hint.to_string(),
+        None if wrapped_rows(draft, inner_width) <= rows => draft.to_string(),
+        None => clipped_draft(draft, inner_width, rows),
     };
     let caret = view.cursor().min(shown.chars().count());
     // These rows are this crate's wrap engine's, not a widget's own
@@ -1257,8 +1261,8 @@ mod tests {
         );
         let text = text_of(&draw_with(&status, &Roles::defaults()));
         assert!(
-            text.contains("loadout=coding"),
-            "the strip shows the snapshot's own line: {text}"
+            text.contains("loadout coding · loopback/smoke"),
+            "the strip shows the snapshot's own grouped line: {text}"
         );
 
         let mut palette = SessionView::new();
@@ -1840,6 +1844,30 @@ mod tests {
             (usize::from(position.y), usize::from(position.x)),
             usize::from(input.x) + 1,
         )
+    }
+
+    /// An empty composer teaches its two gestures instead of showing a
+    /// blank box; the first keystroke replaces the hint with the draft.
+    /// The hint is chrome — it never journals, submits, or exports —
+    /// so this asserts screen text, not view lines.
+    #[test]
+    fn the_empty_composer_shows_its_hint() {
+        let view = SessionView::new();
+        assert_eq!(view.composer_hint(), Some("/ for commands · Enter to send"));
+        let text = text_of(&draw_with(&view, &Roles::defaults()));
+        assert!(
+            text.contains("/ for commands"),
+            "hint is on screen: {text:?}"
+        );
+
+        let mut typed = SessionView::new();
+        typed.insert_char('h');
+        assert_eq!(typed.composer_hint(), None);
+        let text = text_of(&draw_with(&typed, &Roles::defaults()));
+        assert!(
+            !text.contains("/ for commands"),
+            "draft replaces the hint: {text:?}"
+        );
     }
 
     /// The composer draws a caret where the operator is typing, in
@@ -2880,10 +2908,13 @@ mod tests {
         // same machine before `docs/design/web-retirement.md`).
         let mut reference = CommandPalette::new(palette_commands());
 
-        // Closed is closed: nothing on screen, and no query row.
+        // Closed is closed: nothing on screen, and no query row. The
+        // needle is the framed title (`commands` runs into the box
+        // border), not the bare word: the empty composer now teaches
+        // `/ for commands`, so the word alone is on screen by design.
         let buffer = draw_view(&view, 80, 24);
         assert!(
-            !text_of(&buffer).contains("commands"),
+            !text_of(&buffer).contains("commands ─"),
             "a closed palette draws nothing:\n{}",
             text_of(&buffer)
         );
@@ -3011,7 +3042,7 @@ mod tests {
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
         assert!(
-            !text.contains("commands"),
+            !text.contains("commands ─"),
             "a closed palette leaves no rows behind:\n{text}"
         );
         assert!(

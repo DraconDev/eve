@@ -431,22 +431,42 @@ pub struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
+    /// The strip's wording, shared by the on-screen strip, `/status`,
+    /// and the export: one source so the three can never disagree.
+    /// Segments group with `·` (pi-footer parity): the loadout leads,
+    /// the live pair fuses as `provider/model` the way the transcript
+    /// already names it, and phase/status fuse into one state word.
+    /// Empty fields drop out rather than printing bare labels.
     pub fn line(&self) -> String {
-        let fields = [
-            ("loadout", &self.loadout),
-            ("provider", &self.provider),
-            ("model", &self.model),
-            ("trust", &self.trust),
-            ("policy", &self.policy),
-            ("phase", &self.phase),
-            ("status", &self.status),
-        ];
-        let mut line = fields
-            .iter()
-            .filter(|(_, value)| !value.is_empty())
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut segments: Vec<String> = Vec::new();
+        if !self.loadout.is_empty() {
+            segments.push(format!("loadout {}", self.loadout));
+        }
+        let pair = match (self.provider.is_empty(), self.model.is_empty()) {
+            (false, false) => format!("{}/{}", self.provider, self.model),
+            (false, true) => self.provider.clone(),
+            (true, false) => self.model.clone(),
+            (true, true) => String::new(),
+        };
+        if !pair.is_empty() {
+            segments.push(pair);
+        }
+        if !self.trust.is_empty() {
+            segments.push(format!("trust {}", self.trust));
+        }
+        if !self.policy.is_empty() {
+            segments.push(format!("policy {}", self.policy));
+        }
+        let state = match (self.phase.is_empty(), self.status.is_empty()) {
+            (false, false) => format!("{} {}", self.phase, self.status),
+            (false, true) => self.phase.clone(),
+            (true, false) => self.status.clone(),
+            (true, true) => String::new(),
+        };
+        if !state.is_empty() {
+            segments.push(state);
+        }
+        let mut line = segments.join(" · ");
         if !self.hints.is_empty() {
             if !line.is_empty() {
                 line.push_str(" · ");
@@ -867,6 +887,19 @@ impl SessionView {
     }
     pub fn input(&self) -> &str {
         &self.input
+    }
+
+    /// Placeholder for the empty composer: the two gestures a fresh
+    /// operator needs (`/` opens the palette, Enter sends). It is
+    /// chrome, not content — the renderer shows it only while the
+    /// draft is empty, and it never journals, submits, or exports —
+    /// so the first paint teaches without persisting a lie.
+    pub fn composer_hint(&self) -> Option<&str> {
+        if self.input.is_empty() {
+            Some("/ for commands · Enter to send")
+        } else {
+            None
+        }
     }
 
     /// The caret's index into the draft, in chars and never in bytes.
@@ -2052,13 +2085,41 @@ mod export_tests {
             every_section().copy_text(),
             "you: what does the export do?\n\
              eve: it gives you the source back.\n\
-             status: loadout=default provider=local model=none trust=trusted policy=ask phase=run status=streaming\n\
+             status: loadout default · local/none · trust trusted · policy ask · run streaming\n\
              tools:\n\
              shell done\n\
              read running\n\
              error: plugin exited 2\n\
              y allow / n deny: allow shell rm -rf /tmp/x?\n"
         );
+    }
+
+    /// The strip groups with `·` and fuses the live pair and the
+    /// phase/state word; empty fields vanish instead of printing bare
+    /// labels. One source feeds the strip, `/status`, and the export.
+    #[test]
+    fn status_line_groups_segments_and_fuses_pairs() {
+        let full = StatusSnapshot {
+            loadout: "coding".into(),
+            provider: "loopback".into(),
+            model: "smoke".into(),
+            trust: "undecided".into(),
+            policy: "ask".into(),
+            phase: "run".into(),
+            status: "idle".into(),
+            hints: "/help".into(),
+        };
+        assert_eq!(
+            full.line(),
+            "loadout coding · loopback/smoke · trust undecided · policy ask · run idle · /help"
+        );
+        let sparse = StatusSnapshot {
+            model: "m".into(),
+            status: "ready".into(),
+            ..StatusSnapshot::default()
+        };
+        assert_eq!(sparse.line(), "m · ready");
+        assert_eq!(StatusSnapshot::default().line(), "");
     }
 
     /// An empty view exports as nothing at all.
@@ -2218,7 +2279,7 @@ mod export_tests {
             // the shape it takes when both fields are empty.
             for section in [
                 "eve: ",
-                "status: loadout=",
+                "status: loadout ",
                 " done",
                 "error: ",
                 "y allow / n deny: allow ",
