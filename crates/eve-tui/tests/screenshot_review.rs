@@ -344,8 +344,8 @@ fn fresh_first_paint_role_tag_is_sys() {
         .map(|x| buffer[(x, 0)].symbol().to_string())
         .collect();
     assert!(
-        first_row.starts_with("sys: startup:"),
-        "first row carries the sys tag and the startup: prefix: {first_row:?}"
+        first_row.starts_with("sys: eve "),
+        "first row carries the sys tag and the eve version prefix: {first_row:?}"
     );
 }
 
