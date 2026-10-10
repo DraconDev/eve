@@ -14911,8 +14911,16 @@ mod tests {
         }
         // No inventory section survives on the first paint: they live
         // on `/status` and `/help` now, which is where an operator who
-        // wants them will look.
-        for section in ["[Context]", "[Skills]", "[Extensions]", "[Status]"] {
+        // wants them will look. The pinned set is the objective's
+        // exact inventory (`[Context]/[Skills]/[Commands]/[Extensions]`)
+        // plus `[Status]`, the retired announce row.
+        for section in [
+            "[Context]",
+            "[Skills]",
+            "[Commands]",
+            "[Extensions]",
+            "[Status]",
+        ] {
             assert!(
                 !lines.iter().any(|line| line.contains(section)),
                 "no {section} row on the first paint: {lines:?}"

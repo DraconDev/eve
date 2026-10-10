@@ -889,10 +889,12 @@ fn a_command_inherits_the_plugin_environment_unscrubbed() {
         count >= host_count,
         "the whole environment is passed through, not an allowlist: {count} vars seen against {host_count} host vars"
     );
-    assert!(
-        count > host_path.split(':').count(),
-        "more than just PATH survived: {count} variables"
-    );
+    // No PATH-segment comparison: the number of `:` entries in PATH
+    // is unrelated to the number of environment variables (a NixOS
+    // PATH alone has dozens of segments, so a 2-var host passing all
+    // 31 vars through failed `count > segments` despite correct
+    // passthrough). The PATH/HOME verbatim checks above plus the
+    // host-relative count already prove inheritance.
 
     // A variable the host does not have is not fabricated, so this is
     // inheritance rather than a canned environment.
