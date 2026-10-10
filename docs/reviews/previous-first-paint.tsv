@@ -1681,56 +1681,56 @@
 78	20	Rs	-	Rs	-		─
 79	20	Rs	-	Rs	-		┐
 0	21	Rs	-	Rs	-		│
-1	21	Rs	-	Rs	-	R	/
-2	21	Rs	-	Rs	-		 
-3	21	Rs	-	Rs	-		f
-4	21	Rs	-	Rs	-		o
-5	21	Rs	-	Rs	-		r
-6	21	Rs	-	Rs	-		 
-7	21	Rs	-	Rs	-		c
-8	21	Rs	-	Rs	-		o
-9	21	Rs	-	Rs	-		m
-10	21	Rs	-	Rs	-		m
-11	21	Rs	-	Rs	-		a
-12	21	Rs	-	Rs	-		n
-13	21	Rs	-	Rs	-		d
-14	21	Rs	-	Rs	-		s
-15	21	Rs	-	Rs	-		 
-16	21	Rs	-	Rs	-		·
-17	21	Rs	-	Rs	-		 
-18	21	Rs	-	Rs	-		E
-19	21	Rs	-	Rs	-		n
-20	21	Rs	-	Rs	-		t
-21	21	Rs	-	Rs	-		e
-22	21	Rs	-	Rs	-		r
-23	21	Rs	-	Rs	-		 
-24	21	Rs	-	Rs	-		t
-25	21	Rs	-	Rs	-		o
-26	21	Rs	-	Rs	-		 
-27	21	Rs	-	Rs	-		s
-28	21	Rs	-	Rs	-		e
-29	21	Rs	-	Rs	-		n
-30	21	Rs	-	Rs	-		d
-31	21	Rs	-	Rs	-		 
-32	21	Rs	-	Rs	-		 
-33	21	Rs	-	Rs	-		 
-34	21	Rs	-	Rs	-		 
-35	21	Rs	-	Rs	-		 
-36	21	Rs	-	Rs	-		 
-37	21	Rs	-	Rs	-		 
-38	21	Rs	-	Rs	-		 
-39	21	Rs	-	Rs	-		 
-40	21	Rs	-	Rs	-		 
-41	21	Rs	-	Rs	-		 
-42	21	Rs	-	Rs	-		 
-43	21	Rs	-	Rs	-		 
-44	21	Rs	-	Rs	-		 
-45	21	Rs	-	Rs	-		 
-46	21	Rs	-	Rs	-		 
-47	21	Rs	-	Rs	-		 
-48	21	Rs	-	Rs	-		 
-49	21	Rs	-	Rs	-		 
-50	21	Rs	-	Rs	-		 
+1	21	Rs	-	Rs	-	R,D	A
+2	21	Rs	-	Rs	-	D	s
+3	21	Rs	-	Rs	-	D	k
+4	21	Rs	-	Rs	-	D	 
+5	21	Rs	-	Rs	-	D	a
+6	21	Rs	-	Rs	-	D	n
+7	21	Rs	-	Rs	-	D	y
+8	21	Rs	-	Rs	-	D	t
+9	21	Rs	-	Rs	-	D	h
+10	21	Rs	-	Rs	-	D	i
+11	21	Rs	-	Rs	-	D	n
+12	21	Rs	-	Rs	-	D	g
+13	21	Rs	-	Rs	-	D	…
+14	21	Rs	-	Rs	-	D	 
+15	21	Rs	-	Rs	-	D	 
+16	21	Rs	-	Rs	-	D	·
+17	21	Rs	-	Rs	-	D	 
+18	21	Rs	-	Rs	-	D	 
+19	21	Rs	-	Rs	-	D	/
+20	21	Rs	-	Rs	-	D	 
+21	21	Rs	-	Rs	-	D	f
+22	21	Rs	-	Rs	-	D	o
+23	21	Rs	-	Rs	-	D	r
+24	21	Rs	-	Rs	-	D	 
+25	21	Rs	-	Rs	-	D	c
+26	21	Rs	-	Rs	-	D	o
+27	21	Rs	-	Rs	-	D	m
+28	21	Rs	-	Rs	-	D	m
+29	21	Rs	-	Rs	-	D	a
+30	21	Rs	-	Rs	-	D	n
+31	21	Rs	-	Rs	-	D	d
+32	21	Rs	-	Rs	-	D	s
+33	21	Rs	-	Rs	-	D	 
+34	21	Rs	-	Rs	-	D	 
+35	21	Rs	-	Rs	-	D	·
+36	21	Rs	-	Rs	-	D	 
+37	21	Rs	-	Rs	-	D	 
+38	21	Rs	-	Rs	-	D	E
+39	21	Rs	-	Rs	-	D	n
+40	21	Rs	-	Rs	-	D	t
+41	21	Rs	-	Rs	-	D	e
+42	21	Rs	-	Rs	-	D	r
+43	21	Rs	-	Rs	-	D	 
+44	21	Rs	-	Rs	-	D	t
+45	21	Rs	-	Rs	-	D	o
+46	21	Rs	-	Rs	-	D	 
+47	21	Rs	-	Rs	-	D	s
+48	21	Rs	-	Rs	-	D	e
+49	21	Rs	-	Rs	-	D	n
+50	21	Rs	-	Rs	-	D	d
 51	21	Rs	-	Rs	-		 
 52	21	Rs	-	Rs	-		 
 53	21	Rs	-	Rs	-		 
@@ -1840,82 +1840,82 @@
 77	22	Rs	-	Rs	-		─
 78	22	Rs	-	Rs	-		─
 79	22	Rs	-	Rs	-		┘
-0	23	Dg	-	Rs	-		l
-1	23	Dg	-	Rs	-		o
-2	23	Dg	-	Rs	-		a
-3	23	Dg	-	Rs	-		d
-4	23	Dg	-	Rs	-		o
-5	23	Dg	-	Rs	-		u
-6	23	Dg	-	Rs	-		t
-7	23	Dg	-	Rs	-		 
-8	23	Dg	-	Rs	-		c
-9	23	Dg	-	Rs	-		o
-10	23	Dg	-	Rs	-		d
+0	23	Dg	-	Rs	-		t
+1	23	Dg	-	Rs	-		r
+2	23	Dg	-	Rs	-		u
+3	23	Dg	-	Rs	-		s
+4	23	Dg	-	Rs	-		t
+5	23	Dg	-	Rs	-		 
+6	23	Dg	-	Rs	-		u
+7	23	Dg	-	Rs	-		n
+8	23	Dg	-	Rs	-		d
+9	23	Dg	-	Rs	-		e
+10	23	Dg	-	Rs	-		c
 11	23	Dg	-	Rs	-		i
-12	23	Dg	-	Rs	-		n
-13	23	Dg	-	Rs	-		g
-14	23	Dg	-	Rs	-		 
-15	23	Dg	-	Rs	-		·
-16	23	Dg	-	Rs	-		 
-17	23	Dg	-	Rs	-		t
-18	23	Dg	-	Rs	-		r
-19	23	Dg	-	Rs	-		u
-20	23	Dg	-	Rs	-		s
-21	23	Dg	-	Rs	-		t
-22	23	Dg	-	Rs	-		 
-23	23	Dg	-	Rs	-		u
-24	23	Dg	-	Rs	-		n
-25	23	Dg	-	Rs	-		d
-26	23	Dg	-	Rs	-		e
-27	23	Dg	-	Rs	-		c
-28	23	Dg	-	Rs	-		i
-29	23	Dg	-	Rs	-		d
-30	23	Dg	-	Rs	-		e
+12	23	Dg	-	Rs	-		d
+13	23	Dg	-	Rs	-		e
+14	23	Dg	-	Rs	-		d
+15	23	Dg	-	Rs	-		 
+16	23	Dg	-	Rs	-		·
+17	23	Dg	-	Rs	-		 
+18	23	Dg	-	Rs	-		p
+19	23	Dg	-	Rs	-		o
+20	23	Dg	-	Rs	-		l
+21	23	Dg	-	Rs	-		i
+22	23	Dg	-	Rs	-		c
+23	23	Dg	-	Rs	-		y
+24	23	Dg	-	Rs	-		 
+25	23	Dg	-	Rs	-		a
+26	23	Dg	-	Rs	-		l
+27	23	Dg	-	Rs	-		l
+28	23	Dg	-	Rs	-		o
+29	23	Dg	-	Rs	-		w
+30	23	Dg	-	Rs	-		+
 31	23	Dg	-	Rs	-		d
-32	23	Dg	-	Rs	-		 
-33	23	Dg	-	Rs	-		·
-34	23	Dg	-	Rs	-		 
-35	23	Dg	-	Rs	-		p
-36	23	Dg	-	Rs	-		o
-37	23	Dg	-	Rs	-		l
-38	23	Dg	-	Rs	-		i
-39	23	Dg	-	Rs	-		c
-40	23	Dg	-	Rs	-		y
-41	23	Dg	-	Rs	-		 
-42	23	Dg	-	Rs	-		a
-43	23	Dg	-	Rs	-		l
-44	23	Dg	-	Rs	-		l
-45	23	Dg	-	Rs	-		o
-46	23	Dg	-	Rs	-		w
-47	23	Dg	-	Rs	-		+
-48	23	Dg	-	Rs	-		d
+32	23	Dg	-	Rs	-		e
+33	23	Dg	-	Rs	-		s
+34	23	Dg	-	Rs	-		t
+35	23	Dg	-	Rs	-		r
+36	23	Dg	-	Rs	-		u
+37	23	Dg	-	Rs	-		c
+38	23	Dg	-	Rs	-		t
+39	23	Dg	-	Rs	-		i
+40	23	Dg	-	Rs	-		v
+41	23	Dg	-	Rs	-		e
+42	23	Dg	-	Rs	-		-
+43	23	Dg	-	Rs	-		a
+44	23	Dg	-	Rs	-		s
+45	23	Dg	-	Rs	-		k
+46	23	Dg	-	Rs	-		 
+47	23	Dg	-	Rs	-		·
+48	23	Dg	-	Rs	-		 
 49	23	Dg	-	Rs	-		e
-50	23	Dg	-	Rs	-		s
-51	23	Dg	-	Rs	-		t
-52	23	Dg	-	Rs	-		r
-53	23	Dg	-	Rs	-		u
-54	23	Dg	-	Rs	-		c
-55	23	Dg	-	Rs	-		t
-56	23	Dg	-	Rs	-		i
-57	23	Dg	-	Rs	-		v
-58	23	Dg	-	Rs	-		e
-59	23	Dg	-	Rs	-		-
-60	23	Dg	-	Rs	-		a
-61	23	Dg	-	Rs	-		s
-62	23	Dg	-	Rs	-		k
-63	23	Dg	-	Rs	-		 
-64	23	Dg	-	Rs	-		·
-65	23	Dg	-	Rs	-		 
-66	23	Dg	-	Rs	-		e
-67	23	Dg	-	Rs	-		c
-68	23	Dg	-	Rs	-		h
-69	23	Dg	-	Rs	-		o
-70	23	Dg	-	Rs	-		/
-71	23	Dg	-	Rs	-		l
-72	23	Dg	-	Rs	-		o
-73	23	Dg	-	Rs	-		c
-74	23	Dg	-	Rs	-		a
-75	23	Dg	-	Rs	-		l
+50	23	Dg	-	Rs	-		c
+51	23	Dg	-	Rs	-		h
+52	23	Dg	-	Rs	-		o
+53	23	Dg	-	Rs	-		/
+54	23	Dg	-	Rs	-		l
+55	23	Dg	-	Rs	-		o
+56	23	Dg	-	Rs	-		c
+57	23	Dg	-	Rs	-		a
+58	23	Dg	-	Rs	-		l
+59	23	Rs	-	Rs	-		 
+60	23	Rs	-	Rs	-		 
+61	23	Rs	-	Rs	-		 
+62	23	Rs	-	Rs	-		 
+63	23	Rs	-	Rs	-		 
+64	23	Rs	-	Rs	-		 
+65	23	Rs	-	Rs	-		 
+66	23	Rs	-	Rs	-		 
+67	23	Rs	-	Rs	-		 
+68	23	Rs	-	Rs	-		 
+69	23	Rs	-	Rs	-		 
+70	23	Rs	-	Rs	-		 
+71	23	Rs	-	Rs	-		 
+72	23	Rs	-	Rs	-		 
+73	23	Rs	-	Rs	-		 
+74	23	Rs	-	Rs	-		 
+75	23	Rs	-	Rs	-		 
 76	23	Rs	-	Rs	-		 
 77	23	Rs	-	Rs	-		 
 78	23	Rs	-	Rs	-		 

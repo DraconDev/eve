@@ -1,0 +1,85 @@
+# pi-like overhaul v3 — review record (goal 20261010190916-67y4au)
+
+Goal: rework eve's first paint to the Kilo/Claude/pi shape, make
+the advertised gestures true, cap the status strip, and pass the
+"Ask anything…" composer placeholder. The surface stops looking
+broken at first paint and stops lying about its own keys.
+
+## Review artifacts (post-fix, audited build)
+
+- `docs/reviews/fresh-first-paint.png` — the new compact brand block
+  (80x24): a version line, a keybinding line advertising only real
+  gestures, a one-sentence description, the provider tip with the
+  `eve login <provider>` pointer, the standing sandbox disclaimer,
+  and an empty transcript with the dimmed "Ask anything…" composer
+  placeholder. The inventory is gone from the first paint and lives
+  behind `/status` and `/help` (Ctrl+O).
+- `docs/reviews/previous-first-paint.png` — the wrapped startup
+  paragraph the operator reported as broken-looking, kept on disk
+  for the literal fresh-vs-previous comparison. Same surface, same
+  audit, but the new strip is already in effect at the bottom.
+- `docs/reviews/long-resumed-session.png` — long resumed session
+  (80x50): unchanged from prior goals; the resume shape is the
+  regression-resistant identity of the surface.
+
+## What the new first paint addresses
+
+The references (Kilo, Claude Code, pi) all share one shape:
+brand + a compact tips block + the input box as the anchor, with
+commands behind a chord. The two prior passes put the inventory
+(`[Context]`, `[Skills]`, `28 commands…`, `[Extensions]`) at the top
+of the first paint — the same wall the operator reported as broken,
+just relabeled. The new surface has the brand, the keybinding
+line, two tips, and a pointer — and the inventory moves to the
+chord.
+
+The first paint also no longer claims keys that do nothing: the
+old `eve <ver> · esc interrupt · / commands · ! bash · ctrl+o more`
+line advertised Esc interrupt and Ctrl+O while Eve had neither.
+Both are real now: Ctrl+O opens the help overlay; Esc interrupts
+a running turn via the turn pump (pinned by
+`esc_via_the_turn_pump_cancels_an_active_turn`); the hotkeys list
+documents Esc's true behaviour as "interrupt a running turn
+(no-op at idle)".
+
+## Status strip
+
+`StatusSnapshot::line_fit` now caps the strip to the priority
+subset (model, policy, trust) regardless of terminal width. A
+200-column terminal no longer grows a wall; the cap is the cap.
+The full `line()` wording stays for `/status`, logs, and the export,
+so no information is lost. The cap is wider (39 chars) than the
+old 200-col-everything strip was on a wide terminal.
+
+## Composer
+
+`composer_hint` returns `Ask anything…  ·  / for commands  ·  Enter to send`
+and the renderer paints it dim so a typed character is visibly
+different from the placeholder it replaces. The whole-surface
+objective also covers the palette and approval prompt, which were
+already pi-style after the prior passes (3/4-width centered panel
+with marks; one-line approval with scope and destructive marker).
+The help-overlay matcher now ignores lines that start with `  /`
+but are not real command rows (the composer hint), so widening the
+hint does not regress the overlay test.
+
+## Build provenance
+
+`target/debug/eve` rebuilt at the head of this goal (c6a5856,
+all four tasks committed as one). The same
+`crates/eve-tui/tests/screenshot_review.rs` + `scripts/screenshot_review.py`
+pipeline produced the PNGs. To regenerate:
+
+```sh
+cargo test -p eve-tui --offline --test screenshot_review -- --ignored --nocapture
+python3 scripts/screenshot_review.py
+```
+
+## Operator's reported complaints → where they land
+
+| Complaint | Where it is now |
+|---|---|
+| "fundamentally doesnt start like an expected agent/code cli" | Kilo/Claude/pi shape: brand + tips + anchor composer, no inventory wall on first paint |
+| "the model selector is a mess" | Model is rightmost in the capped strip, never grows into a wall regardless of width |
+| "i still dont have a way to use ai" | `No provider yet — run \`eve login <provider>\` to use a real AI · /model shows options` on every unlogged first paint; `eve login <provider>` also still appears on every live-pane hint |
+| "the keybinding line lies" | `esc interrupt` and `ctrl+o more` removed; the line names only gestures Eve actually binds, with each gesture cross-checked against `hotkeys()` |

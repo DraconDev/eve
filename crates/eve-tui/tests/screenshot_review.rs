@@ -59,22 +59,24 @@ const HEIGHT_RESUMED: u16 = 50;
 /// capture rather than a hand-staged mock. A submitted question and
 /// a /help palette row line up the transcript the way a real first
 /// session would after the operator's first prompt.
+/// Build a SessionView that mirrors the *new* first-paint surface
+/// from this goal: a brand line, a keybinding line advertising only
+/// real gestures, a one-sentence description, the provider tip, and
+/// the standing sandbox disclaimer. The inventory moved behind
+/// `/status` and `/help`. The composer shows the new "Ask anything…"
+/// placeholder. The strip is the capped subset (model rightmost,
+/// policy, trust).
 fn fresh_first_paint() -> SessionView {
     let mut view = SessionView::new();
-    view.push_system("eve 0.1.0 · esc interrupt · / commands · ! bash · ctrl+o more");
+    view.push_system("eve 0.1.0");
+    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
     view.push_system(
-        "Eve explains its own features and looks up its docs. Ask how to use or extend Eve.",
+        "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
     );
-    view.push_system("[Context] none");
-    view.push_system("[Skills] none");
-    view.push_system("28 commands: checkpoint compact copy diff docs edit exec export fanout goal help hotkeys import loadout model name new policy quit reload restore resume session status styles tools trust undo");
-    view.push_system("[Extensions] none");
     view.push_system(
-        "[Model] none — echo fallback answers nothing; run `eve login <provider>` to use a real AI",
+        "No provider yet — run `eve login <provider>` to use a real AI · /model shows options",
     );
-    view.push_system("[Status] no prompts · writes+shell ask · trust undecided");
     view.push_system("Eve is not a sandbox — run untrusted repos in a container");
-    view.push_user("what can I do here?");
     view.set_palette_commands(vec![PaletteCommand::new(
         "/help",
         "?",
