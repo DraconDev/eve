@@ -2013,6 +2013,9 @@ pub(crate) struct ChatSession {
     /// Driver-only command set by slash commands like /styles reload;
     /// the driver loop polls `take_driver_command` once per frame.
     driver_command: Option<String>,
+    /// Palette-refresh fragment set by `/reload`; the driver loop
+    /// takes it with `take_palette_refresh` for its composed line.
+    palette_refresh: Option<String>,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -2161,6 +2164,7 @@ impl ChatSession {
             // reload; the driver loop polls `take_driver_command` once
             // per frame and runs whatever it sees.
             driver_command: None,
+            palette_refresh: None,
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -4679,8 +4683,9 @@ impl ChatSession {
     }
 
     /// `/reload` — re-read the styles file and the project
-    /// context documents loaded at startup, and report what
-    /// changed in a single system line. The session is
+    /// context documents loaded at startup, re-project the palette
+    /// rows from the registry plus the contrib index, and report
+    /// what changed in a single system line. The session is
     /// inert: the work happens in the driver, which is the
     /// only place that owns the live `Roles` and the file
     /// path. The session's job here is to set
@@ -4692,8 +4697,54 @@ impl ChatSession {
     /// stay frozen for the lifetime of the session. A plugin
     /// that needs a fresh image has to be re-activated
     /// through the loadout channel, not a `/reload` shortcut.
+    /// Re-projecting the palette rows is re-listing, not
+    /// hot-reload: no tool, loadout, or model moves. A model
+    /// picker holds borrowed rows, so refresh waits for it.
     fn cmd_reload(&mut self) {
         self.driver_command = Some("reload".to_string());
+        if !self.view.palette().is_model_picker() {
+            self.palette_refresh = self.refresh_palette_commands();
+        }
+    }
+
+    /// Re-project the palette rows from the registry plus the contrib
+    /// index (pi's `/reload` habit: the menu is the reference for what
+    /// is loaded, so it follows discovery instead of freezing at open).
+    /// Returns the reload-line fragment; the driver takes it with
+    /// [`Self::take_palette_refresh`]. Tools, loadouts, and live
+    /// models are untouched — re-listing is not hot-reload.
+    fn refresh_palette_commands(&mut self) -> Option<String> {
+        let commands = match CommandRegistry::builtins() {
+            Ok(commands) => commands,
+            Err(error) => return Some(format!("commands: refresh failed ({error})")),
+        };
+        let mut rows: Vec<PaletteCommand> = commands
+            .session_specs()
+            .into_iter()
+            .map(|spec| {
+                PaletteCommand::new(
+                    spec.canonical,
+                    spec.argument_hint,
+                    spec.summary,
+                    spec.category.as_str(),
+                    spec.surface.as_str(),
+                    spec.trust.as_str(),
+                    spec.destructive,
+                )
+            })
+            .collect();
+        let contrib = Self::build_contrib_index(&self.project_dir);
+        let contributed = contrib.palette_commands().len();
+        rows.extend(contrib.palette_commands());
+        let total = rows.len();
+        self.view.set_palette_commands(rows);
+        Some(format!("commands: {total} ({contributed} contributed)"))
+    }
+
+    /// Take the pending palette-refresh fragment for the driver's
+    /// composed reload line, so each fires once. See `cmd_reload`.
+    pub(crate) fn take_palette_refresh(&mut self) -> Option<String> {
+        self.palette_refresh.take()
     }
 
     /// `/hotkeys` — list the keyboard shortcuts currently
@@ -12133,6 +12184,57 @@ mod tests {
         assert!(
             surface.contains(&"reload"),
             "/reload must be discoverable as a session command: {surface:?}"
+        );
+    }
+
+    /// `/reload` re-projects the palette rows from the registry plus
+    /// the contrib index (pi's `/reload` habit: the menu is the
+    /// reference for what is loaded). The session opens before the
+    /// scope exists, so the row is absent; after `/reload` points at
+    /// the scope, the row is listed — without reopening, and without
+    /// moving any tool, loadout, or model. The counts ride to the
+    /// driver's composed line via `take_palette_refresh`.
+    #[test]
+    fn reload_reprojects_palette_rows_from_discovery() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let mut chat = session(&root, None);
+        assert!(
+            !chat
+                .view
+                .palette_commands()
+                .iter()
+                .any(|row| row.name == "commands/review"),
+            "no scope, no contributed row"
+        );
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(
+            scope.join("review.md"),
+            "# review\n> Review the diff.\n---\nLook at {args}.\n",
+        )
+        .expect("asset writes");
+        let _guard = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        chat.run_slash("/reload");
+        assert!(
+            chat.view
+                .palette_commands()
+                .iter()
+                .any(|row| row.name == "commands/review"),
+            "reload lists the newly discovered command"
+        );
+        let fragment = chat.take_palette_refresh();
+        assert!(
+            fragment
+                .as_deref()
+                .is_some_and(|line| line.contains("1 contributed")),
+            "the driver line gets the counts: {fragment:?}"
+        );
+        assert!(
+            chat.take_palette_refresh().is_none(),
+            "the slot is empty after one poll"
         );
     }
 

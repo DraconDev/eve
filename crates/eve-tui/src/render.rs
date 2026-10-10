@@ -418,6 +418,19 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
         } else {
             text.push_str(&format!("  [{}]", marks.join(" ")));
         }
+        // The summary rides after the marks, cut to the box: the row's
+        // head (name, hint, marks) is never sacrificed for the
+        // description, and a summary with no room to say anything is
+        // dropped rather than leaving a dangling dash. Pi's menu pairs
+        // every command with its description; Eve rows carried the
+        // summary in the record but never drew it.
+        if !models {
+            let inner =
+                usize::from(box_area.width.saturating_sub(2)).saturating_sub(display_width(&text));
+            if let Some(summary) = fitted_summary(&command.summary, inner) {
+                text.push_str(&summary);
+            }
+        }
         // The palette's current row uses the `palette_current` role,
         // a destructive model-picked row uses `palette_destructive`,
         // and every other row falls through to `palette_foreign` so
@@ -937,6 +950,38 @@ fn clipped_draft(draft: &str, inner_width: usize, rows: u16) -> String {
     // A cut that lands inside a run of spaces would draw them and
     // leave the caret a blank cell past the last character typed.
     prefix.trim_end().to_string()
+}
+
+/// A palette row's ` — summary` tail, cut to the remaining box width
+/// with an ellipsis. `None` when the summary is empty or has no room
+/// to say anything: a dangling dash is worse than no description.
+fn fitted_summary(summary: &str, room: usize) -> Option<String> {
+    const LEAD: &str = " — ";
+    const ELLIPSIS: char = '…';
+    if summary.is_empty() {
+        return None;
+    }
+    let lead = display_width(LEAD);
+    if room <= lead + 4 {
+        return None;
+    }
+    let full = format!("{LEAD}{summary}");
+    if display_width(&full) <= room {
+        return Some(full);
+    }
+    let budget = room.saturating_sub(lead + 1);
+    let mut kept = String::from(LEAD);
+    let mut width = lead;
+    for character in summary.chars() {
+        let wide = display_width(&character.to_string());
+        if width + wide > budget {
+            break;
+        }
+        kept.push(character);
+        width += wide;
+    }
+    kept.push(ELLIPSIS);
+    Some(kept)
 }
 
 /// The furthest column a caret can sit on this row and still land on a
@@ -3048,6 +3093,51 @@ mod tests {
         assert!(
             !text.contains("/undo"),
             "and no stale command rows either:\n{text}"
+        );
+    }
+
+    /// Palette rows pair the command with its description (pi's menu
+    /// habit): the head keeps name, hint, and marks intact, and the
+    /// summary rides after them, cut to the box with an ellipsis. A
+    /// narrow box keeps the head and clips the description, never the
+    /// other way around.
+    #[test]
+    fn palette_rows_show_their_summaries_cut_to_the_box() {
+        let mut view = SessionView::new();
+        view.set_palette_commands(palette_commands());
+        view.palette_mut().open();
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("/diff") && text.contains("show drift"),
+            "row pairs name and description: {text}"
+        );
+
+        // A head that always fits and a summary that never does at
+        // this width, so the assertions hold whatever the exact
+        // column math around them is.
+        let mut narrow_view = SessionView::new();
+        narrow_view.set_palette_commands(vec![PaletteCommand::new(
+            "go",
+            "",
+            "a very long description that will not fit in a narrow box",
+            "c",
+            "s",
+            "b",
+            false,
+        )]);
+        narrow_view.palette_mut().open();
+        let narrow = text_of(&draw_view(&narrow_view, 40, 24));
+        assert!(
+            narrow.contains("/go"),
+            "narrow box keeps the head: {narrow}"
+        );
+        assert!(
+            narrow.contains('…'),
+            "and clips the description with an ellipsis: {narrow}"
+        );
+        assert!(
+            !narrow.contains("narrow box"),
+            "the tail is cut, not wrapped: {narrow}"
         );
     }
 

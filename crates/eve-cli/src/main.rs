@@ -2455,6 +2455,12 @@ fn run_tui(root: &Path) {
                     } else {
                         parts.push("project docs: no changes".to_string());
                     }
+                    // The session re-projected its palette rows when
+                    // `/reload` ran; the counts join this same line so
+                    // one command still reports one line.
+                    if let Some(commands) = chat.take_palette_refresh() {
+                        parts.push(commands);
+                    }
                     chat.view
                         .push_system(&format!("reload: {}", parts.join("; ")));
                     needs_redraw = true;
