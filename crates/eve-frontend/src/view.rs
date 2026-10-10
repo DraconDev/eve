@@ -1736,6 +1736,14 @@ impl DiffView {
         }
     }
 
+    /// Drops rows from `len` on, retracting a rejected proposal: a
+    /// declined diff never applied, so `/diff` must not show it later.
+    /// The overlay's open state is the caller's (rejection closes,
+    /// approval leaves it on the applied change).
+    pub fn truncate_rows(&mut self, len: usize) {
+        self.rows.truncate(len);
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.scroll = 0;

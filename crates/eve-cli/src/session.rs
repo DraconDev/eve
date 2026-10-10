@@ -861,6 +861,18 @@ struct PendingTool {
     id: Option<String>,
     /// A model call may have more complete plans waiting behind it.
     model_origin: bool,
+    /// Per-tool rule pin for a parked requires_ask prompt
+    /// (`open_proposal_diff`'s caller): `Some(had_override)` while the
+    /// loop's rule was Allow and the pin holds it at Ask so the answer
+    /// decides; settle restores the override or clears to the default.
+    /// `None` when the rule already consulted (Ask) or refused (Deny).
+    rule_pin: Option<bool>,
+    /// Overlay row count before an edit proposal opened beside its
+    /// prompt (`open_proposal_diff`): a rejection retracts exactly
+    /// these rows so `/diff` never shows a diff that did not apply.
+    /// `None` for non-edit prompts and for proposals that never
+    /// opened the overlay.
+    diff_base: Option<usize>,
 }
 
 /// A `/import <path>` that has resolved to a file inside the
@@ -1574,7 +1586,13 @@ fn decode_escapes(text: &str) -> String {
 /// Reads `path` and renders the would-be diff without writing: the
 /// `/edit` prompt shows the real change, and bad anchors refuse
 /// before dispatch. Same checks as [`apply_edit`] minus the write.
-fn preview_edit(edit: &Edit) -> Result<String, String> {
+/// Reads `path` and applies the anchor replacement in memory, without
+/// writing: the shared front half of preview and proposal-overlay
+/// staging, so both show the same before/after the executor would
+/// write. Error strings are the executor's verbatim — callers pin them.
+/// (`apply_edit` keeps its own copy: it writes, so it stays on the
+/// executor's exact path rather than a shared one.)
+fn stage_edit(edit: &Edit) -> Result<(String, String), String> {
     if edit.old.is_empty() {
         return Err(format!(
             "tool/edit {}: empty anchor matches everywhere",
@@ -1618,6 +1636,11 @@ fn preview_edit(edit: &Edit) -> Result<String, String> {
         }
     }
     let updated = current.replacen(&edit.old, &edit.new, 1);
+    Ok((current, updated))
+}
+
+fn preview_edit(edit: &Edit) -> Result<String, String> {
+    let (current, updated) = stage_edit(edit)?;
     let mut diff = eve_frontend::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
         // The cap is a byte count, so the cut can land in the middle of a
@@ -3169,6 +3192,12 @@ impl ChatSession {
             if matches!(key, InputKey::ControlC | InputKey::ControlD) {
                 return KeyResult::QUIT;
             }
+            // The proposal's diff overlay scrolls under a pending
+            // prompt; answers still belong to the prompt below.
+            if self.scroll_open_diff(key) {
+                draw(&self.view);
+                return KeyResult::redraw();
+            }
             if self.answer_pending_with_pump(key, draw, pump) {
                 return KeyResult::QUIT;
             }
@@ -3212,27 +3241,14 @@ impl ChatSession {
             return KeyResult::redraw();
         }
         if self.view.diff_is_open() {
-            // The panel's body, for the same reason as the help overlay
-            // above: the region is two rows taller than the rows a
-            // scrolling panel can actually reach.
-            let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
+            // Esc and Enter close the top overlay; every scroll key
+            // routes through the shared helper so the pending-prompt
+            // arm scrolls exactly the same way.
             match key {
                 InputKey::Esc | InputKey::Enter => self.view.close_diff(),
-                InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
-                InputKey::Down => self.view.diff_mut().scroll_by(1, height),
-                InputKey::PageUp => {
-                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
-                    self.view.diff_mut().scroll_by(-page, height);
+                _ => {
+                    self.scroll_open_diff(key);
                 }
-                InputKey::PageDown => {
-                    let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
-                    self.view.diff_mut().scroll_by(page, height);
-                }
-                InputKey::Home => self.view.diff_mut().scroll_to(0, height),
-                InputKey::End => self.view.diff_mut().scroll_to(u16::MAX, height),
-                // Anything else is the composer's, and a diff that ate it
-                // would be a diff the reader could not type past.
-                _ => {}
             }
             return KeyResult::redraw();
         }
@@ -3646,11 +3662,36 @@ impl ChatSession {
                 .any(|tool| tool == &plan.name);
         if needs_prompt {
             self.update_status("tool", "awaiting-approval");
+            // An edit proposal opens in the diff overlay beside the
+            // prompt: the operator reviews the colored diff, not just
+            // the prompt's excerpt. Best-effort — undecodable args or
+            // an unreadable file skip the overlay and the prompt
+            // stands alone.
+            let diff_base = (plan.name == EDIT_TOOL)
+                .then(|| self.open_proposal_diff(&plan.args))
+                .flatten();
+            // A parked requires_ask prompt must be decided by its
+            // answer even when the loop's rule would grant without
+            // consulting: pin per-tool Ask for the prompt's lifetime
+            // (prompt-theater otherwise — `n` records nothing and the
+            // call applies). Only an Allow rule needs the pin; Ask
+            // already consults, Deny already refuses. The pin records
+            // whether it covered an override so settle restores exactly.
+            let rule_pin = if self.agent_loop.approval_rule(&plan.name) == PolicyRule::Allow {
+                let had_override = self.agent_loop.has_approval_tool_rule(&plan.name);
+                self.agent_loop
+                    .set_approval_tool_rule(&plan.name, PolicyRule::Ask);
+                Some(had_override)
+            } else {
+                None
+            };
             self.pending_tool = Some(PendingTool {
                 name: plan.name,
                 args: plan.args,
                 id: Some(plan.id),
                 model_origin: true,
+                rule_pin,
+                diff_base,
             });
             let pending = self.pending_tool.as_ref().expect("pending tool");
             // The prompt states what `y` buys: a session grant, and
@@ -3809,6 +3850,87 @@ impl ChatSession {
         }
     }
 
+    /// Opens an edit proposal in the diff overlay beside its Ask
+    /// prompt: the operator reviews the colored diff, not just the
+    /// prompt's excerpt. Best-effort — undecodable args or an
+    /// unreadable file skip the overlay (`None`) and the prompt
+    /// stands alone. Returns the overlay's row count before the
+    /// proposal, so a rejection retracts exactly these rows (see
+    /// `retract_proposal_diff`); a host approval keeps them as the
+    /// applied record, while a model approval retracts first because
+    /// dispatch re-records the applied diff. Callers run this only on
+    /// the prompt path: sandbox refusal precedes approval, so the
+    /// file read here is already vetted, and the executor re-validates
+    /// at dispatch anyway.
+    fn open_proposal_diff(&mut self, args: &[u8]) -> Option<usize> {
+        let edit = decode_edit(args).ok()?;
+        let (before, after) = stage_edit(&edit).ok()?;
+        let base = self.view.diff().rows().len();
+        self.view.show_diff(&edit.path, &before, &after);
+        Some(base)
+    }
+
+    /// Removes a parked prompt's rule pin (see process_next_model_call):
+    /// only while the rule is still the pin — an operator `/policy`
+    /// change mid-prompt wins over it — restoring the covered override
+    /// or clearing back to the default, so settle leaves exactly what
+    /// parking found. Runs after dispatch (the consult must happen
+    /// under the pin) or at once when there is no dispatch (Esc).
+    fn unpin_prompt_rule(&mut self, name: &str, pinned: Option<bool>) {
+        if let Some(had_override) = pinned {
+            if self.agent_loop.approval_rule(name) == PolicyRule::Ask {
+                if had_override {
+                    self.agent_loop
+                        .set_approval_tool_rule(name, PolicyRule::Allow);
+                } else {
+                    self.agent_loop.clear_approval_tool_rule(name);
+                }
+            }
+        }
+    }
+
+    /// Retracts a proposal that will not apply: drops its overlay rows
+    /// so `/diff` never shows a diff that did not land, and closes the
+    /// overlay. `None` (non-edit prompts, unopenable proposals) is a
+    /// no-op, so an operator-opened overlay survives unrelated answers.
+    fn retract_proposal_diff(&mut self, base: Option<usize>) {
+        if let Some(base) = base {
+            self.view.diff_mut().truncate_rows(base);
+            self.view.close_diff();
+        }
+    }
+
+    /// Scrolls the open diff overlay for its keys; false for anything
+    /// else. Both the plain diff arm and the pending-prompt arm route
+    /// here so scrolling agrees everywhere the overlay is visible: the
+    /// prompt owns answers, the overlay owns scrolling, and neither
+    /// eats the other's keys.
+    fn scroll_open_diff(&mut self, key: InputKey) -> bool {
+        if !self.view.diff_is_open() {
+            return false;
+        }
+        // The panel's *body*, not the region it covers: an overlay
+        // draws a border, and a scroll bound computed against the
+        // region cannot reach the last page.
+        let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
+        match key {
+            InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
+            InputKey::Down => self.view.diff_mut().scroll_by(1, height),
+            InputKey::PageUp => {
+                let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                self.view.diff_mut().scroll_by(-page, height);
+            }
+            InputKey::PageDown => {
+                let page = i16::try_from(height.max(1)).unwrap_or(i16::MAX);
+                self.view.diff_mut().scroll_by(page, height);
+            }
+            InputKey::Home => self.view.diff_mut().scroll_to(0, height),
+            InputKey::End => self.view.diff_mut().scroll_to(u16::MAX, height),
+            _ => return false,
+        }
+        true
+    }
+
     /// Shared tool submission: `Allow` and session-approved `Ask`
     /// dispatch at once; fresh `Ask` parks the call and prompts
     /// (answered with `y`/`n`, `Esc` backs out journaling nothing);
@@ -3843,11 +3965,22 @@ impl ChatSession {
                 ));
                 return;
             }
+            // An edit proposal opens in the diff overlay beside the
+            // prompt — see the model path above for why. Computed
+            // before the move into the pending slot.
+            let diff_base = (name == EDIT_TOOL)
+                .then(|| self.open_proposal_diff(&args))
+                .flatten();
             self.pending_tool = Some(PendingTool {
                 name: name.to_string(),
                 args,
                 id: None,
                 model_origin: false,
+                // Host prompts only park under Ask, which consults
+                // with no pin (see the model path for when a pin
+                // is needed).
+                rule_pin: None,
+                diff_base,
             });
             let destructive = DESTRUCTIVE_TOOLS.contains(&name);
             self.view.show_permission(name, &detail, true, destructive);
@@ -3879,6 +4012,15 @@ impl ChatSession {
             InputKey::Char('y') => {
                 if let Some(pending) = self.pending_tool.take() {
                     self.view.clear_permission();
+                    if pending.model_origin {
+                        // Dispatch re-records the applied diff on its
+                        // own drain: retract the proposal rows first so
+                        // `/diff` shows the change once, and let the
+                        // re-show reopen the overlay. A host approval
+                        // keeps its rows — nothing re-records them, so
+                        // the proposal is the applied record.
+                        self.retract_proposal_diff(pending.diff_base);
+                    }
                     self.agent_loop
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
                     let committed = if let Some(id) = pending.id.as_deref() {
@@ -3891,6 +4033,9 @@ impl ChatSession {
                         self.dispatch_tool(&pending.name, &pending.args);
                         true
                     };
+                    // The consult happened under the pin; settle takes it
+                    // down now (Esc takes it down with no dispatch).
+                    self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
                             if self.process_next_model_call() {
@@ -3907,6 +4052,9 @@ impl ChatSession {
             InputKey::Char('n') => {
                 if let Some(pending) = self.pending_tool.take() {
                     self.view.clear_permission();
+                    // A refused proposal never applied: retract its rows
+                    // so `/diff` cannot show a change that did not land.
+                    self.retract_proposal_diff(pending.diff_base);
                     self.agent_loop.set_approver(Box::new(OneShot {
                         answer: Some(false),
                     }));
@@ -3920,6 +4068,9 @@ impl ChatSession {
                         self.dispatch_tool(&pending.name, &pending.args);
                         true
                     };
+                    // Denial consulted under the pin; the pin comes down
+                    // with the same exactness as the grant path above.
+                    self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
                             if self.process_next_model_call() {
@@ -3938,8 +4089,26 @@ impl ChatSession {
                     .pending_tool
                     .as_ref()
                     .is_some_and(|pending| pending.model_origin);
+                let diff_base = self
+                    .pending_tool
+                    .as_ref()
+                    .and_then(|pending| pending.diff_base);
+                let rule_pin = self
+                    .pending_tool
+                    .as_ref()
+                    .and_then(|pending| pending.rule_pin);
+                let tool_name = self
+                    .pending_tool
+                    .as_ref()
+                    .map(|pending| pending.name.clone());
                 self.pending_tool = None;
                 self.view.clear_permission();
+                // Backing out is a refusal to look at, not just to
+                // run: the unapplied proposal leaves with the prompt.
+                self.retract_proposal_diff(diff_base);
+                if let Some(name) = tool_name {
+                    self.unpin_prompt_rule(&name, rule_pin);
+                }
                 self.view
                     .push_system("call cancelled: nothing ran, nothing journaled");
                 if was_model {
@@ -16983,8 +17152,10 @@ mod tests {
         let mut session = session(&dir, None);
         session.project_dir = project.to_path_buf();
         // Even an explicit Allow policy must not turn a model-authored
-        // host edit into a silent write; the model boundary forces
-        // the first destructive call through the same Ask seam.
+        // host edit into an unconsulted write: the first destructive
+        // call goes through the same Ask seam, and its answer is
+        // consulted (prompt-theater granted without asking). Later
+        // calls ride the banked session grant, recorded as such.
         session.agent_loop.set_approval_default(PolicyRule::Allow);
         session
             .agent_loop
@@ -17013,21 +17184,38 @@ mod tests {
         );
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
-        assert_eq!(
-            session
-                .view
-                .permission()
-                .expect("second model edit asks")
-                .tool,
-            EDIT_TOOL
+        // The first grant is consulted (AllowedByAsk), not assumed:
+        // the pin holds the rule at Ask for the prompt's lifetime and
+        // comes down after, restoring the explicit per-tool Allow the
+        // test set — which then governs the second plan (AllowedByPolicy).
+        // Prompting every plan would contradict nothing here, but the
+        // boundary review happened once and the journal proves both
+        // decisions; (this used to grant the first plan without
+        // consulting at all: prompt-theater, fixed with the pin. The
+        // title contract — order and call ids — is what this test owns.)
+        assert!(
+            session.view.permission().is_none(),
+            "the banked grant carries the second plan"
         );
-        let mut noop = |_: &ChatView| {};
-        session.answer_pending_with_pump(special(InputKey::Char('y')), &mut noop, &mut NullPump);
 
         assert_eq!(std::fs::read_to_string(&first_file).unwrap(), "ONE");
         assert_eq!(std::fs::read_to_string(&second_file).unwrap(), "TWO");
         let log = session.agent_loop.approval_log();
         assert_eq!(log.len(), 2, "one approval row per plan: {log:?}");
+        assert!(
+            matches!(
+                log[0].decision,
+                eve_plugin_api::approval::ApprovalDecision::AllowedByAsk
+            ),
+            "the first plan consulted the answer: {log:?}"
+        );
+        assert!(
+            matches!(
+                log[1].decision,
+                eve_plugin_api::approval::ApprovalDecision::AllowedByPolicy
+            ),
+            "the restored per-tool Allow governs after the boundary review: {log:?}"
+        );
         let journal_bytes =
             std::fs::read(dir.join("segments/seg-000001.evej")).expect("journal reads");
         let journal = String::from_utf8_lossy(&journal_bytes);
@@ -18166,6 +18354,259 @@ mod tests {
             )),
             "ask grant recorded: {log:?}"
         );
+    }
+
+    /// An `/edit` Ask prompt opens the proposal in the diff overlay
+    /// beside it: the operator reviews the colored diff, not just the
+    /// prompt's excerpt. Refusal retracts the rows (a declined diff
+    /// never applied, so `/diff` must not show it); a host approval
+    /// keeps them open as the applied record.
+    #[test]
+    fn edit_prompt_opens_the_proposal_diff_and_refusal_retracts_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("ask.txt");
+        std::fs::write(&file, "before\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/policy ask");
+        type_line(
+            &mut session,
+            &format!("/edit {} :: before :: after", file.display()),
+        );
+        assert!(session.view.permission().is_some(), "Ask parks a prompt");
+        assert!(
+            session.view.diff_is_open(),
+            "the proposal opens beside the prompt"
+        );
+        assert!(
+            session.view.diff().rows().iter().any(|row| {
+                matches!(row, eve_frontend::view::DiffLine::Added(text) if text == "after")
+            }),
+            "overlay shows the proposed change: {:?}",
+            session.view.diff().rows()
+        );
+        type_line(&mut session, "n");
+        assert!(!session.view.diff_is_open(), "refusal closes the proposal");
+        assert!(
+            session.view.diff().rows().is_empty(),
+            "refusal retracts rows a later /diff must not show: {:?}",
+            session.view.diff().rows()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "before\n",
+            "refused means unapplied"
+        );
+        // Propose again and approve: the rows stay open on the change.
+        // Answered through the key path (no trailing Enter: Enter
+        // closes an open overlay by design, and the approval should
+        // leave the applied change on screen).
+        type_line(
+            &mut session,
+            &format!("/edit {} :: before :: after", file.display()),
+        );
+        assert!(
+            !crate::tui_step(
+                &mut session,
+                keystroke(KeyCode::Char('y')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
+            "allow is an answer, not a quit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "after\n",
+            "approved edit applies"
+        );
+        assert!(
+            session.view.diff_is_open(),
+            "approval leaves the applied change on screen"
+        );
+    }
+
+    /// Scroll keys reach the proposal diff under a pending prompt:
+    /// answers belong to the prompt, scrolling to the overlay, and
+    /// neither eats the other's keys.
+    #[test]
+    fn scroll_keys_reach_the_proposal_diff_under_a_pending_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::layout::Rect;
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("tall.txt");
+        let body: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&file, &body).expect("fixture writes");
+        let mut chat = session(&dir, None);
+        // Geometry the loop hands the view before every key: the
+        // overlay body is a few rows, the proposal is not.
+        eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, 40, 10));
+        type_line(&mut chat, "/policy ask");
+        type_line(
+            &mut chat,
+            &format!("/edit {} :: line 10 :: changed 10", file.display()),
+        );
+        assert!(chat.view.permission().is_some(), "Ask parks a prompt");
+        assert!(chat.view.diff_is_open(), "proposal opens");
+        let before = chat.view.diff().scroll();
+        let stepped = crate::tui_step(
+            &mut chat,
+            keystroke(KeyCode::PageDown),
+            &mut draw,
+            &mut NullPump,
+        );
+        assert!(!stepped.quit, "PageDown is not a quit");
+        assert!(
+            chat.view.diff().scroll() > before,
+            "the overlay scrolled under the prompt"
+        );
+        assert!(
+            chat.view.permission().is_some(),
+            "and the prompt still owns the answer"
+        );
+    }
+
+    /// A model-originated edit prompt opens the proposal overlay too:
+    /// the review surface does not depend on which side proposed the
+    /// change. Approval re-records the applied diff on dispatch, so
+    /// the proposal rows retract first and `/diff` shows the change
+    /// once; refusal retracts them outright.
+    #[test]
+    fn model_edit_prompt_opens_and_retracts_the_proposal_diff() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("model.txt");
+        std::fs::write(&file, "before\n").expect("fixture writes");
+        let args = format!(
+            "{{\"path\":\"{}\",\"old\":\"before\",\"new\":\"after\"}}",
+            file.display()
+        );
+        let turns = vec![sse_tool_turn("improve it", "call-1", EDIT_TOOL, &args)];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &base_url)));
+        type_line(&mut chat, "improve it");
+        assert!(chat.view.permission().is_some(), "model edit prompts");
+        assert!(
+            chat.view.diff_is_open(),
+            "proposal opens beside a model prompt"
+        );
+        assert!(
+            chat.view.diff().rows().iter().any(|row| {
+                matches!(row, eve_frontend::view::DiffLine::Added(text) if text == "after")
+            }),
+            "overlay shows the proposed change: {:?}",
+            chat.view.diff().rows()
+        );
+        assert!(
+            !crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char('n')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
+            "deny is an answer, not a quit"
+        );
+        assert!(chat.view.permission().is_none(), "deny answers the prompt");
+        assert!(
+            !chat.view.diff_is_open() && chat.view.diff().rows().is_empty(),
+            "refusal retracts the proposal: {:?}",
+            chat.view.diff().rows()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "before\n",
+            "refused means unapplied"
+        );
+        // The parked prompt is decided by its answer even under the
+        // Allow default: `n` denies (no prompt-theater grant) and the
+        // rule pin comes down, leaving exactly what parking found.
+        let log = chat.agent_loop.approval_log();
+        assert!(
+            log.iter().any(|record| matches!(
+                record.decision,
+                eve_plugin_api::approval::ApprovalDecision::DeniedByAsk
+            )),
+            "ask refusal recorded: {log:?}"
+        );
+        assert_eq!(
+            chat.agent_loop.approval_rule(EDIT_TOOL),
+            eve_plugin_api::approval::PolicyRule::Allow,
+            "the pin restores the default rule"
+        );
+        server.join().expect("server drains");
+    }
+
+    /// Approval of a model edit under the Allow default grants through
+    /// the pinned Ask consult (not around it): the change applies once
+    /// and `/diff` shows it once — the proposal rows retract first and
+    /// dispatch re-records the applied diff.
+    #[test]
+    fn model_edit_approval_applies_once_through_the_pin() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let files = scratch();
+        let file = files.join("grant.txt");
+        std::fs::write(&file, "before\n").expect("fixture writes");
+        let args = format!(
+            "{{\"path\":\"{}\",\"old\":\"before\",\"new\":\"after\"}}",
+            file.display()
+        );
+        let turns = vec![sse_tool_turn("improve it", "call-1", EDIT_TOOL, &args)];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &base_url)));
+        type_line(&mut chat, "improve it");
+        assert!(chat.view.permission().is_some(), "model edit prompts");
+        assert!(
+            !crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char('y')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
+            "allow is an answer, not a quit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("reads"),
+            "after\n",
+            "approved edit applies"
+        );
+        let added = chat
+            .view
+            .diff()
+            .rows()
+            .iter()
+            .filter(
+                |row| matches!(row, eve_frontend::view::DiffLine::Added(text) if text == "after"),
+            )
+            .count();
+        assert_eq!(
+            added,
+            1,
+            "the applied change shows once, not proposal-plus-record: {:?}",
+            chat.view.diff().rows()
+        );
+        assert!(
+            chat.view.diff_is_open(),
+            "the applied change stays on screen"
+        );
+        server.join().expect("server drains");
     }
 
     /// Checkpoint/restore: post-checkpoint turns vanish and the

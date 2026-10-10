@@ -583,6 +583,12 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.gate.clear_tool_rule(tool);
     }
 
+    /// Whether a per-tool approval override exists. See
+    /// `eve_plugin_api::approval::ApprovalPolicy::has_tool_rule`.
+    pub fn has_approval_tool_rule(&self, tool: &str) -> bool {
+        self.gate.has_tool_rule(tool)
+    }
+
     /// Restores session-approved tools from durable UI state (resume
     /// across restarts). See `ApprovalGate::restore_session_approvals`.
     pub fn restore_session_approvals(&mut self, tools: Vec<String>) {

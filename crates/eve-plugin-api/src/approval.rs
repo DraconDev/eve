@@ -315,6 +315,14 @@ impl ApprovalPolicy {
     pub fn rule_for(&self, tool: &str) -> PolicyRule {
         self.per_tool.get(tool).copied().unwrap_or(self.default)
     }
+
+    /// Whether a per-tool override exists, regardless of its value:
+    /// a parked prompt's rule pin restores the override when it
+    /// covered one and clears back to the default otherwise, so
+    /// settle leaves exactly what parking found.
+    pub fn has_tool_rule(&self, tool: &str) -> bool {
+        self.per_tool.contains_key(tool)
+    }
 }
 
 /// What the approver hook sees: the tool, its owning plugin, and the
@@ -648,6 +656,12 @@ impl ApprovalGate {
     /// Drops one tool's pinned rule so the default applies again.
     pub fn clear_tool_rule(&mut self, tool: &str) {
         self.policy.per_tool.remove(tool);
+    }
+
+    /// Whether a per-tool override exists. See
+    /// [`ApprovalPolicy::has_tool_rule`].
+    pub fn has_tool_rule(&self, tool: &str) -> bool {
+        self.policy.has_tool_rule(tool)
     }
 
     /// Restores session-approved tools from durable UI state (resume
