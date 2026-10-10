@@ -457,8 +457,11 @@ fn the_surface_takes_and_releases_mouse_reporting() {
 ///
 /// `/help` cannot answer that, because the whole listing is a single
 /// entry and every visible line of it is a continuation. So this looks at
-/// the startup transcript, where the surface pushes several separate
-/// system entries and each of them starts a row.
+/// the startup transcript, where the surface pushes the first-paint
+/// summary as its own system entry. First paint used to be a wall of
+/// separate announces (`project docs:`, `live model:`, `loadout:`,
+/// `project trust undecided`, `posture:`); those shapes are asserted
+/// *absent* here, so the wall cannot come back unnoticed.
 #[test]
 fn every_visible_entry_shows_its_role_tag() {
     let run = run_surface("tags", &scratch("tags"), env!("CARGO_BIN_EXE_eve"), "", &[]);
@@ -470,35 +473,25 @@ fn every_visible_entry_shows_its_role_tag() {
         run.screen.join("\n")
     );
 
-    // These are the entries the surface pushes as it opens; each is its
-    // own line in the transcript, so each must carry its tag.
-    for entry in [
-        "project docs:",
-        "live model:",
-        "loadout:",
-        "project trust undecided",
-        "posture:",
-    ] {
-        let row = rows
-            .iter()
-            .find(|row| row.contains(entry))
-            .unwrap_or_else(|| panic!("`{entry}` is on screen at startup:\n{frame}"));
+    // First paint is one summary entry, and it carries its tag.
+    let row = rows
+        .iter()
+        .find(|row| row.contains("startup:"))
+        .unwrap_or_else(|| panic!("`startup:` is on screen at startup:\n{frame}"));
+    assert!(
+        row.trim_start().starts_with("sys: "),
+        "`startup:` starts its own transcript row, so the tag is in front \
+         of it and not clipped away: {row:?}"
+    );
+
+    // And the old wall is gone: none of the retired announces shows
+    // up as its own entry anymore.
+    for retired in ["live model:", "project docs:", "loadout:", "posture:"] {
         assert!(
-            row.trim_start().starts_with("sys: "),
-            "`{entry}` starts its own transcript row, so the tag is in front \
-             of it and not clipped away: {row:?}"
+            !rows.iter().any(|row| row.contains(retired)),
+            "no separate `{retired}` entry at startup:\n{frame}"
         );
     }
-
-    // And the tag is genuinely a tag: at least one row carries it, and
-    // the tagged rows are the ones the surface pushed as entries rather
-    // than wrapped tails of one.
-    let tagged = rows.iter().filter(|row| row.starts_with("sys: ")).count();
-    assert!(
-        tagged >= 3,
-        "several entries are visible and each shows its tag, so the tags are \
-         drawn rather than inferred:\n{frame}"
-    );
 }
 
 /// `/quit` leaves the surface with status 0, the way Ctrl-D does.

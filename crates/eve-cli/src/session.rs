@@ -2191,6 +2191,19 @@ impl ChatSession {
         // showed. Replay trouble never blocks open — the journal
         // stays intact and the notice says so.
         if session.root.join("segments").exists() {
+            // Resume framing (first-paint parity): the replayed lines
+            // below are restored history, not fresh output, so the
+            // frame lands *before* the replay — the existing counts
+            // notice after it closes the bracket. An existing-but-empty
+            // segments dir replays nothing, so it earns no frame.
+            let holds_history = std::fs::read_dir(session.root.join("segments"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+            if holds_history {
+                session
+                    .view
+                    .push_system("resumed session history from journal");
+            }
             let root = session.root.clone();
             let loop_id = session.agent_loop.session_id().clone();
             match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
@@ -2239,13 +2252,15 @@ impl ChatSession {
                 "session state unreadable ({error}); using defaults (journal intact)"
             )),
         }
-        session.announce_project_docs();
-        session.announce_provider();
-        session.announce_loadout();
         session.apply_project_trust();
         session.update_status("startup", "ready");
-        let posture = session.posture_line();
-        session.view.push_system(&posture);
+        // One summary line is the whole first paint: model, loadout,
+        // docs, approvals, trust. The per-area announces it replaces
+        // are gone (their facts stay queryable via /model, /loadout,
+        // /tools, /docs, /status, /trust), and only exceptional open
+        // lines — trust errors, Never-purge, unreadable state,
+        // recovery, replay trouble — still speak for themselves.
+        session.view.push_system(&session.startup_summary());
         Ok(session)
     }
 
@@ -2402,11 +2417,14 @@ impl ChatSession {
                 );
             }
             Some(eve_config::trust::Trust::Always) => {}
-            None => {
-                self.view.push_system(&format!(
-                    "project trust undecided for {key}: foreign docs load YOLO-style (/trust always|never)"
-                ));
-            }
+            // Undecided is the common case, not an exception: its word
+            // (with the /trust hint) lives in the startup summary and
+            // `/status`, so open stays quiet here. The error arms above
+            // and Never below still speak, because those change what
+            // loads. Effective state with no decision in force is
+            // undecided either way, so the summary's word stays honest
+            // on the error paths too.
+            None => {}
         }
     }
 
@@ -2431,7 +2449,7 @@ impl ChatSession {
         let trust = match self.trust {
             Some(eve_config::trust::Trust::Always) => "project trusted",
             Some(eve_config::trust::Trust::Never) => "project untrusted (foreign docs skipped)",
-            None => "project trust undecided",
+            None => "project trust undecided (/trust always|never)",
         };
         format!(
             "posture: {approvals}{destructive}; {trust}; Eve is not a sandbox — run untrusted repos in a container"
@@ -2601,41 +2619,43 @@ impl ChatSession {
             .ok_or_else(|| "no reply recorded".to_string())
     }
 
-    /// Provenance line at open: which docs feed context, if any.
-    /// Provider status at open, so an unconfigured session says so
-    /// instead of echoing mysteriously: the fallback was silent
-    /// about *why* no model answers.
-    fn announce_provider(&mut self) {
-        match &self.live {
-            Some(live) => self.view.push_system(&format!(
-                "live model: {}/{}",
-                live.name, live.model
-            )),
-            None => self.view.push_system(
-                "live model: none — echo fallback (`eve login <provider>` first, then `eve models <provider>`)",
-            ),
-        }
-    }
-
-    fn announce_project_docs(&mut self) {
-        if self.project_docs.is_empty() {
-            self.view.push_system("project docs: none");
+    /// First-paint summary: one system line carries the whole startup
+    /// state — model, loadout, docs, approvals, trust — instead of a
+    /// wall of separate announces. It is an index, not a reduction:
+    /// every fact it names stays queryable (`/model`, `/loadout`,
+    /// `/tools`, `/docs`, `/status`, `/trust`). It lands last at open,
+    /// directly above the composer, so the first paint reads
+    /// bottom-up: what is live, then the input. The posture wording
+    /// stays single-sourced in [`Self::posture_line`] (which `/status`
+    /// still prints), so the two can never disagree.
+    fn startup_summary(&self) -> String {
+        let model = match &self.live {
+            Some(live) => format!("{}/{}", live.name, live.model),
+            None => "none — echo fallback (`eve login <provider>` first)".to_string(),
+        };
+        let docs = if self.project_docs.is_empty() {
+            "none".to_string()
         } else {
-            let listed: Vec<String> = self
-                .project_docs
+            self.project_docs
                 .iter()
                 .map(|doc| {
-                    format!(
-                        "{} ({} byte(s){})",
-                        doc.name,
-                        doc.bytes.len(),
-                        if doc.truncated { ", truncated" } else { "" }
-                    )
+                    if doc.truncated {
+                        format!("{} (truncated)", doc.name)
+                    } else {
+                        doc.name.to_string()
+                    }
                 })
-                .collect();
-            self.view
-                .push_system(&format!("project docs: {}", listed.join(", ")));
-        }
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let loadout = format!(
+            "{} ({} tools)",
+            self.loadout_status.name,
+            self.loadout_status.tools.len()
+        );
+        let posture = self.posture_line();
+        let posture = posture.strip_prefix("posture: ").unwrap_or(&posture);
+        format!("startup: model {model}; loadout {loadout}; docs {docs}; {posture}")
     }
 
     /// Per-submit freshness: re-reads docs whose size or mtime
@@ -4600,18 +4620,6 @@ impl ChatSession {
         }
     }
 
-    fn announce_loadout(&mut self) {
-        let status = &self.loadout_status;
-        self.view.push_system(&format!(
-            "loadout: {} (ABI {}; {} members; {} active tools; {})",
-            status.name,
-            status.abi,
-            status.members.len(),
-            status.tools.len(),
-            status.detail
-        ));
-    }
-
     fn cmd_loadout(&mut self, requested: Option<&str>) {
         let name = requested.unwrap_or("coding");
         let requested = match loadout::LoadoutName::parse(name) {
@@ -5795,6 +5803,17 @@ impl ChatSession {
                     return;
                 }
             }
+        }
+        // A same-id switch is a no-op, not a switch: journaling a
+        // turn for it prints `switched model m1 -> m1` and spends a
+        // provider round-trip on nothing. Confirm quietly instead —
+        // the model is already the session's, and `/model save` is
+        // still the way to keep it as the project default.
+        if !switched_provider && live.model == *id {
+            self.view.push_system(&format!(
+                "model {id} already active (session only; /model save keeps it as the project default)"
+            ));
+            return;
         }
         let from = std::mem::replace(&mut live.model, id.to_string());
         // Session-only by contract (T09): the project default moves
@@ -14324,20 +14343,82 @@ mod tests {
     fn open_announces_provider_status() {
         let dir = scratch();
         let plain = session(&dir, None);
-        assert!(
-            system_lines(&plain).iter().any(|line| line
-                .contains("live model: none — echo fallback (`eve login <provider>` first")),
-            "unconfigured sessions name the fix: {:?}",
+        let summaries: Vec<&str> = system_lines(&plain)
+            .into_iter()
+            .filter(|line| line.starts_with("startup:"))
+            .collect();
+        assert_eq!(
+            summaries.len(),
+            1,
+            "first paint is one summary line: {:?}",
             system_lines(&plain)
+        );
+        assert!(
+            summaries[0].contains("model none") && summaries[0].contains("eve login"),
+            "unconfigured sessions name the fix: {:?}",
+            summaries
         );
         let root = scratch();
         let wired = ChatSession::open(&root, Some(mock_live("mock-chat"))).expect("session opens");
+        let summaries: Vec<&str> = system_lines(&wired)
+            .into_iter()
+            .filter(|line| line.starts_with("startup:"))
+            .collect();
+        assert_eq!(summaries.len(), 1, "one summary line: {:?}", summaries);
         assert!(
-            system_lines(&wired)
-                .iter()
-                .any(|line| line.contains("live model:")),
+            summaries[0].contains("mock/mock-chat"),
             "configured sessions name the provider: {:?}",
-            system_lines(&wired)
+            summaries
+        );
+    }
+
+    /// First paint is one line: the old per-area announces (`live
+    /// model:`, `project docs:`, `loadout:`, `posture:`) are gone from
+    /// open, their facts folded into the summary. Anything still
+    /// matching the old shapes is a wall coming back.
+    #[test]
+    fn startup_summary_collapses_the_old_wall() {
+        let dir = scratch();
+        let fresh = session(&dir, None);
+        let lines = system_lines(&fresh);
+        for retired in ["live model:", "project docs:", "loadout:", "posture:"] {
+            assert!(
+                !lines.iter().any(|line| line.contains(retired)),
+                "no separate {retired:?} line at open: {lines:?}"
+            );
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("startup:"))
+                .count(),
+            1,
+            "exactly one summary line: {lines:?}"
+        );
+    }
+
+    /// Re-requesting the live model id confirms quietly: no journaled
+    /// turn, no `switched model m1 -> m1` line, no provider call.
+    #[test]
+    fn same_model_switch_confirms_without_a_turn() {
+        let dir = scratch();
+        let mut session = session(&dir, Some(mock_live("m1")));
+        type_line(&mut session, "/model m1");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("already active")),
+            "same-id switch confirms: {:?}",
+            system_lines(&session)
+        );
+        assert!(
+            !session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant && line.text.contains("switched model")),
+            "no switch was journaled: {:?}",
+            session.view.lines()
         );
     }
 
@@ -14398,6 +14479,23 @@ mod tests {
                     .iter()
                     .any(|line| line.role == Role::System && line.text.contains("from journal")),
                 "the reopen announces where the history came from: {lines:?}"
+            );
+            // The frame lands *before* the replayed lines, not after:
+            // the counts notice closes the bracket, the frame opens it,
+            // so a resumed wall of history reads as restored, not fresh.
+            let frame_at = lines
+                .iter()
+                .position(|(role, text)| {
+                    *role == Role::System && text.contains("resumed session history from journal")
+                })
+                .expect("the frame lands before the replayed history");
+            let first_user_at = lines
+                .iter()
+                .position(|(role, _)| *role == Role::User)
+                .expect("replayed user lines exist");
+            assert!(
+                frame_at < first_user_at,
+                "frame precedes the restored conversation: {lines:?}"
             );
             (lines, reopened.view)
         };
