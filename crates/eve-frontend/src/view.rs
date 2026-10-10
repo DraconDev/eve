@@ -481,11 +481,32 @@ impl StatusSnapshot {
 pub struct PermissionPrompt {
     pub tool: String,
     pub detail: String,
+    /// Whether answering `y` grants for the session (tool calls) or
+    /// answers once (imports): the prompt states the scope, so the
+    /// operator never mistakes a session grant for a single call.
+    pub session_grant: bool,
+    /// Whether the tool is in the destructive set: the prompt marks
+    /// the risk at decision time, not after.
+    pub destructive: bool,
 }
 
 impl PermissionPrompt {
     pub fn ask(&self) -> String {
-        format!("y allow / n deny: allow {} {}?", self.tool, self.detail)
+        // The scope lives on the `y` side because the answers differ:
+        // `y` grants for the session, `n` refuses once. The old
+        // `allow {tool} {detail}?` shape survives as the tail, so the
+        // detail stays verbatim and existing readers keep their anchor.
+        let scope = if self.session_grant {
+            "y allow for this session / n deny"
+        } else {
+            "y allow / n deny"
+        };
+        let risk = if self.destructive {
+            " [destructive]"
+        } else {
+            ""
+        };
+        format!("{scope}: allow {} {}?{risk}", self.tool, self.detail)
     }
 }
 
@@ -1513,10 +1534,18 @@ impl SessionView {
         self.banner = None;
     }
 
-    pub fn show_permission(&mut self, tool: &str, detail: &str) {
+    pub fn show_permission(
+        &mut self,
+        tool: &str,
+        detail: &str,
+        session_grant: bool,
+        destructive: bool,
+    ) {
         self.permission = Some(PermissionPrompt {
             tool: tool.to_string(),
             detail: detail.to_string(),
+            session_grant,
+            destructive,
         });
     }
 
@@ -2058,7 +2087,7 @@ mod export_tests {
         view.set_tool("shell", ToolStatus::Done);
         view.set_tool("read", ToolStatus::Running);
         view.show_error("plugin exited 2");
-        view.show_permission("shell", "rm -rf /tmp/x");
+        view.show_permission("shell", "rm -rf /tmp/x", true, true);
         view.set_status(StatusSnapshot {
             loadout: "default".into(),
             provider: "local".into(),
@@ -2090,7 +2119,7 @@ mod export_tests {
              shell done\n\
              read running\n\
              error: plugin exited 2\n\
-             y allow / n deny: allow shell rm -rf /tmp/x?\n"
+             y allow for this session / n deny: allow shell rm -rf /tmp/x? [destructive]\n"
         );
     }
 
@@ -2120,6 +2149,43 @@ mod export_tests {
         };
         assert_eq!(sparse.line(), "m · ready");
         assert_eq!(StatusSnapshot::default().line(), "");
+    }
+
+    /// The approval prompt states the grant scope and marks the risk:
+    /// `y` is a session grant for tools, a single answer for imports,
+    /// and destructive tools say so at decision time.
+    #[test]
+    fn approval_prompt_states_grant_scope_and_marks_risk() {
+        let session = PermissionPrompt {
+            tool: "shell".into(),
+            detail: "rm -rf /tmp/x".into(),
+            session_grant: true,
+            destructive: true,
+        };
+        assert_eq!(
+            session.ask(),
+            "y allow for this session / n deny: allow shell rm -rf /tmp/x? [destructive]"
+        );
+        let calm = PermissionPrompt {
+            tool: "read".into(),
+            detail: "notes.txt".into(),
+            session_grant: true,
+            destructive: false,
+        };
+        assert_eq!(
+            calm.ask(),
+            "y allow for this session / n deny: allow read notes.txt?"
+        );
+        let once = PermissionPrompt {
+            tool: "import".into(),
+            detail: "f (3 line(s), 1 byte(s))".into(),
+            session_grant: false,
+            destructive: false,
+        };
+        assert_eq!(
+            once.ask(),
+            "y allow / n deny: allow import f (3 line(s), 1 byte(s))?"
+        );
     }
 
     /// An empty view exports as nothing at all.
@@ -2242,7 +2308,7 @@ mod export_tests {
             view.append_chunk(source);
             view.set_tool(source, ToolStatus::Done);
             view.show_error(source);
-            view.show_permission(source, source);
+            view.show_permission(source, source, false, false);
             // The status line is a sixth text-carrying section and it
             // goes through the same scanner; putting an escape in one of
             // its fields is what makes that a checked claim rather than an

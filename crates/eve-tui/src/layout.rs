@@ -824,7 +824,7 @@ mod tests {
         view.append_chunk("hi");
         view.set_tool("bash", ToolStatus::Running);
         view.show_error("tool execution failed");
-        view.show_permission("shell", "rm -rf /tmp/x");
+        view.show_permission("shell", "rm -rf /tmp/x", true, true);
         view
     }
 

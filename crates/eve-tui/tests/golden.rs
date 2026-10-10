@@ -114,7 +114,7 @@ fn states() -> Vec<State> {
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("remove the scratch directory");
-                view.show_permission("shell", "rm -rf /tmp/eve-scratch");
+                view.show_permission("shell", "rm -rf /tmp/eve-scratch", true, true);
                 view
             },
             width: None,
@@ -224,7 +224,7 @@ fn states() -> Vec<State> {
                 view.append_chunk("working on it");
                 view.set_tool("shell", ToolStatus::Done);
                 view.show_error("one call failed");
-                view.show_permission("shell", "rm -rf /tmp/x");
+                view.show_permission("shell", "rm -rf /tmp/x", true, true);
                 view.set_status(StatusSnapshot {
                     loadout: "default".into(),
                     provider: "local".into(),

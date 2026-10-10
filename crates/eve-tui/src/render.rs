@@ -1156,7 +1156,7 @@ mod tests {
         view.set_tool("bash", ToolStatus::Running);
         view.set_tool("edit", ToolStatus::Failed);
         view.show_error("tool execution failed");
-        view.show_permission("shell", "rm -rf /tmp/x");
+        view.show_permission("shell", "rm -rf /tmp/x", true, true);
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
         assert!(text.contains("bash running"), "tool strip: {text}");
@@ -1169,7 +1169,9 @@ mod tests {
         // around the detail. The design doc's example used to show quotes
         // the code never produced; it now matches.
         assert!(
-            text.contains("y allow / n deny: allow shell rm -rf /tmp/x?"),
+            text.contains(
+                "y allow for this session / n deny: allow shell rm -rf /tmp/x? [destructive]"
+            ),
             "the approval wording comes from the view model: {text}"
         );
     }
@@ -1283,7 +1285,7 @@ mod tests {
         );
 
         let mut approval = SessionView::new();
-        approval.show_permission("shell", "rm -rf /tmp/x");
+        approval.show_permission("shell", "rm -rf /tmp/x", true, true);
         assert!(
             role_repaints(&approval, |roles| roles.approval_prompt = loud()),
             "the approval_prompt role paints the permission hint"
@@ -2314,7 +2316,7 @@ mod tests {
         view.set_tool("bash", ToolStatus::Running);
         view.set_tool("cargo", ToolStatus::Done);
         view.show_error("one tool call failed");
-        view.show_permission("shell", "rm -rf /tmp/x");
+        view.show_permission("shell", "rm -rf /tmp/x", true, true);
         for character in
             "a draft long enough to wrap onto a second row even in a narrow window".chars()
         {

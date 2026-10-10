@@ -3652,9 +3652,17 @@ impl ChatSession {
                 id: Some(plan.id),
                 model_origin: true,
             });
+            let pending = self.pending_tool.as_ref().expect("pending tool");
+            // The prompt states what `y` buys: a session grant, and
+            // the destructive mark when the tool is in the set. The
+            // gate caches the grant for the session, so the prompt
+            // must not read like a single call.
+            let destructive = DESTRUCTIVE_TOOLS.contains(&pending.name.as_str());
             self.view.show_permission(
                 &self.pending_tool.as_ref().expect("pending tool").name,
                 &detail,
+                true,
+                destructive,
             );
             return false;
         }
@@ -3841,7 +3849,8 @@ impl ChatSession {
                 id: None,
                 model_origin: false,
             });
-            self.view.show_permission(name, &detail);
+            let destructive = DESTRUCTIVE_TOOLS.contains(&name);
+            self.view.show_permission(name, &detail, true, destructive);
             return;
         }
         self.dispatch_tool(name, &args);
@@ -5320,7 +5329,7 @@ impl ChatSession {
         // names the boundary so the operator sees what they
         // are about to load.
         let detail = format!("{} ({} line(s), {} byte(s))", raw, record_count, byte_count);
-        self.view.show_permission("import", &detail);
+        self.view.show_permission("import", &detail, false, false);
     }
 
     /// Commit the pending import. The file is read from the
@@ -12236,6 +12245,47 @@ mod tests {
             chat.take_palette_refresh().is_none(),
             "the slot is empty after one poll"
         );
+    }
+
+    /// The tool prompt states its scope and risk: `y` on a shell call
+    /// is a session grant on a destructive tool, and the prompt says
+    /// both — the operator never mistakes it for a single safe call.
+    #[test]
+    fn tool_prompt_states_session_scope_and_destructive_risk() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut draw = |_: &ChatView| {};
+        let dir = scratch();
+        let turns = vec![sse_tool_turn(
+            "running the plan",
+            "call-1",
+            SHELL_TOOL,
+            "{\"command\":\"printf must-not-run\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &base_url)));
+        chat.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut chat, "run it");
+        let prompt = chat.view.permission().expect("Ask leaves a prompt");
+        assert!(prompt.session_grant, "tool answers grant the session");
+        assert!(prompt.destructive, "shell is marked destructive");
+        let text = prompt.ask();
+        assert!(
+            text.contains("for this session") && text.contains("[destructive]"),
+            "scope and risk on screen: {text}"
+        );
+        assert!(
+            !crate::tui_step(
+                &mut chat,
+                keystroke(KeyCode::Char('n')),
+                &mut draw,
+                &mut NullPump
+            )
+            .quit,
+            "deny is an answer, not a quit"
+        );
+        server.join().expect("server drains");
     }
 
     /// `/hotkeys` is in the session surface list. The
