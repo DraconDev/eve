@@ -2921,6 +2921,14 @@ impl ChatSession {
         }
     }
 
+    /// Drop the first-paint snapshot so a test can drive
+    /// `welcome_lines` through the live path on each call. Production
+    /// never calls this.
+    #[cfg(test)]
+    fn drop_welcome_snapshot(&mut self) {
+        self.welcome_snapshot = None;
+    }
+
     /// Per-submit freshness: re-reads docs whose size or mtime
     /// moved and reports what reloaded. A poll on submit — not a
     /// background watcher — keeps the single-threaded session loop
@@ -15194,6 +15202,7 @@ mod tests {
         let mut live = session(&dir, Some(mock_live("m1")));
         type_line(&mut live, "hello there");
         // The turn failed, so the tips line cannot say `is live`.
+        live.drop_welcome_snapshot();
         let tips = live.welcome_lines();
         assert!(
             tips.iter()
@@ -15245,6 +15254,7 @@ mod tests {
             },
         };
         live.note_provider_failure(&status);
+        live.drop_welcome_snapshot();
         let tips = live.welcome_lines();
         assert!(
             tips.iter()
@@ -15274,6 +15284,7 @@ mod tests {
         let (base_url, _bodies, server) = capture_server(1);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         type_line(&mut live, "hello there");
+        live.drop_welcome_snapshot();
         let tips = live.welcome_lines();
         assert!(
             tips.iter().any(|line| line.contains("is live")),
