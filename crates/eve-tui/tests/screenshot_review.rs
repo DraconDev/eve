@@ -96,20 +96,22 @@ fn fresh_first_paint() -> SessionView {
     view
 }
 
-/// Build a SessionView that mirrors the *previous* first-paint surface
-/// (the wrapped startup-summary wall) so the docs/reviews/ pair is a
-/// literal fresh-vs-previous comparison. Re-run the screenshot
-/// pipeline after any first-paint rework and this row lands in
-/// `docs/reviews/previous-first-paint.png` for the record.
+/// Build a SessionView that mirrors the *previous* first-paint
+/// surface — the v3 inventory form (`[Context]/[Skills]/[Commands]/
+/// [Extensions]`) that immediately preceded the current brand
+/// block. The fresh-vs-previous pair in `docs/reviews/` is a
+/// literal history: the current 5-row brand block, and the
+/// immediately-preceding inventory wall. The original single-line
+/// `startup: …` form is the older history and lives in
+/// `every_builtin_theme_parses_cleanly` ad-hoc fixtures, not here.
 fn previous_first_paint() -> SessionView {
     let mut view = SessionView::new();
-    view.push_system(
-        "startup: model none — echo fallback (`eve login <provider>` first); \
-         loadout coding (8 tools); docs none; tools run without prompts; \
-         loadout writes + shell ask (destructive gate); \
-         project trust undecided (/trust always|never); Eve is not a sandbox — \
-         run untrusted repos in a container",
-    );
+    view.push_system("[Context] none");
+    view.push_system("[Skills] none");
+    view.push_system("28 commands: checkpoint compact copy diff docs edit exec export fanout goal help hotkeys import loadout model name new policy quit reload restore resume session status styles tools trust undo");
+    view.push_system("[Extensions] none");
+    view.push_system("[Model] none — echo fallback (`eve login <provider>` first)");
+    view.push_system("[Status] no prompts · writes+shell ask · trust undecided");
     view.set_status(StatusSnapshot {
         loadout: "coding".into(),
         provider: "echo".into(),

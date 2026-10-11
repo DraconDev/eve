@@ -1989,6 +1989,11 @@ pub(crate) struct ChatSession {
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
     live_failure: Option<ProviderLiveness>,
+    /// The first-paint surface, captured at the first `welcome_lines`
+    /// call and returned unchanged thereafter. Prevents a reload
+    /// from re-painting stale failure wording on a recovered
+    /// provider.
+    welcome_snapshot: Option<Vec<String>>,
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     root: PathBuf,
     /// Shared shell bounds (see [`ShellLimits`]).
@@ -2217,6 +2222,7 @@ impl ChatSession {
             agent_loop,
             live,
             live_failure: None,
+            welcome_snapshot: None,
             calls,
             root: root.to_path_buf(),
             project_dir,
@@ -2409,6 +2415,9 @@ impl ChatSession {
         for line in session.welcome_lines() {
             session.view.push_system(&line);
         }
+        // Capture the first-paint surface so a later reload-paint
+        // cannot re-derive stale failure wording.
+        session.capture_welcome_snapshot();
         Ok(session)
     }
 
@@ -2854,7 +2863,18 @@ impl ChatSession {
     /// claimed keys that did nothing, which is the same defect as a
     /// broken first paint. Ctrl+O now opens the same help overlay the
     /// gesture promises, and `Esc` interrupts a live turn from idle.
+    ///
+    /// The output is captured at first paint and never re-derives
+    /// after a `live_failure`: a failure tip line says what the
+    /// failure proved, but a reload-paint would re-paint stale
+    /// failure wording on a recovered provider. The function is
+    /// side-effect-free for the first call; the `welcome_snapshot`
+    /// field stores the result so future calls return it unchanged.
+    /// `open()` is the only call site; tests call it directly.
     fn welcome_lines(&self) -> Vec<String> {
+        if let Some(snapshot) = self.welcome_snapshot.as_ref() {
+            return snapshot.clone();
+        }
         let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
         lines.push(
             "Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit"
@@ -2864,11 +2884,6 @@ impl ChatSession {
             "Eve explains its own features and looks up its docs — ask how to use or extend Eve."
                 .to_string(),
         );
-        // A provider turn failed: record what it proved so nothing downstream
-        // claims a liveness the failure just disproved, and name the way out.
-        //
-        // `Cancelled` never reaches here — the caller handles it as the
-        // operator's own request, not a provider fact.
         // The provider tip is the "i still don't have a way to use ai"
         // answer, and it is the one fact the brand block must carry:
         // whether typing a question will reach an AI at all.
@@ -2895,6 +2910,15 @@ impl ChatSession {
         // authority carries it, even a compact one.
         lines.push(SANDBOX_DISCLAIMER.to_string());
         lines
+    }
+
+    /// Capture the first-paint lines so a later reload cannot re-derive
+    /// them. `None` until the first `welcome_lines` call; the result is
+    /// then stable for the lifetime of the session.
+    fn capture_welcome_snapshot(&mut self) {
+        if self.welcome_snapshot.is_none() {
+            self.welcome_snapshot = Some(self.welcome_lines());
+        }
     }
 
     /// Per-submit freshness: re-reads docs whose size or mtime

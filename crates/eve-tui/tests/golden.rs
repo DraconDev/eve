@@ -60,21 +60,22 @@ struct State {
 }
 
 /// The default first paint, value for value: this mirrors what
-/// `startup_summary`, `posture_line`, and
-/// `update_status("startup", "ready")` produce for a fresh root with
-/// no login (echo fallback) under the shipped Allow default with the
-/// destructive Ask gate. The session fixtures pin the shape (one
-/// `startup:` line); the `startup` goldens pin the rendered rows,
-/// wrap included, at full and narrow widths.
+/// `ChatSession::welcome_lines()` produces for a fresh root with no
+/// login (echo fallback). The session fixtures pin the shape (five
+/// rows: brand, keys, description, provider tip, sandbox disclaimer);
+/// the `startup` goldens pin the rendered rows, wrap included, at
+/// full and narrow widths.
 fn startup_view() -> SessionView {
     let mut view = SessionView::new();
+    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
+    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
     view.push_system(
-        "startup: model none — echo fallback (`eve login <provider>` first); \
-         loadout coding (8 tools); docs none; tools run without prompts; \
-         loadout writes + shell ask (destructive gate); \
-         project trust undecided (/trust always|never); Eve is not a sandbox — \
-         run untrusted repos in a container",
+        "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
     );
+    view.push_system(
+        "No provider yet — run `eve login <provider>` to use a real AI · /model shows options",
+    );
+    view.push_system("Eve is not a sandbox — run untrusted repos in a container");
     view.set_status(StatusSnapshot {
         loadout: "coding".into(),
         provider: "echo".into(),
