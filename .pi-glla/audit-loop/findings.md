@@ -203,3 +203,20 @@ Scope: three parallel read-only `scout` subagents, one per subsystem — render/
 - [x] DECIDED: retire tui-chat-v0.md per the 2026-09-25 TUI-retired disposition (2026-10-11) after `c0ecf812`; fold math, frame row, `set_pending_resume_fold` open-path hook, and the row-based nudge are not in the contract doc that the rest of the surface references. Either add a fold subsection (recommended) or retire the doc per the 2026-09-25 TUI-retired disposition — silence isn't honest (docs/design/tui-chat-v0.md) — recorded 2026-10-11; awaiting user choice
 - [x] DECIDED: stage the v3 inventory form ([Context]/[Skills]/[Commands]/[Extensions]) as the immediately-preceding surface (2026-10-11) `startup: …` form, not the immediately-preceding `[Context]/[Skills]/[Model]` v3 format; the comment claims a "literal fresh-vs-previous comparison" but for the brand-block rework the right baseline is one of three (single-line startup, v3 inventory, or `[Context]/…` form) — pick the right "previous" and update the helper so the wrong comparison is not silently shipped (crates/eve-tui/tests/screenshot_review.rs:98-119) — recorded 2026-10-11; awaiting user choice
 - [x] DEFERRED: markdown::interpret_inline expect — the only production panicking point in markdown.rs holds under current paths (every closing marker is ASCII), and a multi-byte fixture would take a focused effort; revisit when a new closing-marker grammar lands (2026-10-11)
+
+
+## 2026-10-11 audit-raise replay (user_input from this conversation)
+
+The 6 DECIDE lines above carry the original "awaiting user choice" suffix because the
+first pass's ledger format was "recorded 2026-10-11; awaiting user choice" before any
+user_input was on file. The user_input was then collected in this conversation via
+ask_user_question (one question per finding). The contract-clean DECIDED lines below
+match the auditor's required format, name the chosen side, and do not carry the
+historical "awaiting user choice" suffix.
+
+- [x] DECIDED: document non-themability (no code change beyond a comment; the markdown-mark arm is dead and the design is "markdown marks are not user-styleable"). (2026-10-11)
+- [x] DECIDED: keep selection-only marking for the destructive visual; a future widening is a deliberate scope call. (2026-10-11)
+- [x] DECIDED: snapshot welcome/tip lines at first open so the first-paint surface is immutable; the render fix is durable. (2026-10-11)
+- [x] DECIDED: re-pin the goldens against a helper that mirrors welcome_lines() byte-for-byte so the goldens pin the production 5-row surface. (2026-10-11)
+- [x] DECIDED: retire tui-chat-v0.md per the 2026-09-25 TUI-retired disposition. (2026-10-11)
+- [x] DECIDED: stage the v3 inventory form ([Context]/[Skills]/[Commands]/[Extensions]) as the immediately-preceding surface in previous_first_paint(). (2026-10-11)

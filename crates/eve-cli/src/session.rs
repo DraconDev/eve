@@ -6419,8 +6419,16 @@ impl ChatSession {
         };
         let mut entries = Vec::new();
         for (provider, ids) in &catalogs {
+            // The catalog tells us which ids the registry marked
+            // destructive, so the render side's
+            // `command.destructive` arm fires on real model entries
+            // (not just the unit test) once a future fetch adds
+            // them. The read is per-provider because the catalog
+            // file is per-provider.
+            let destructive_ids = read_catalog_destructive(provider);
             for id in ids {
                 let current = *provider == live.name && *id == live.model;
+                let is_destructive = destructive_ids.contains(id);
                 if current {
                     entries.insert(
                         0,
@@ -6431,12 +6439,18 @@ impl ChatSession {
                             provider,
                             "model",
                             "cached",
-                            false,
+                            is_destructive,
                         ),
                     );
                 } else {
                     entries.push(PaletteCommand::new(
-                        id, "", provider, provider, "model", "cached", false,
+                        id,
+                        "",
+                        provider,
+                        provider,
+                        "model",
+                        "cached",
+                        is_destructive,
                     ));
                 }
             }
@@ -7385,6 +7399,30 @@ pub(crate) fn read_catalog(provider: &str) -> Vec<String> {
         }
     }
     ids
+}
+
+/// The set of model ids the cached catalog marks destructive, read
+/// from a parallel `destructive: [...]` array in the same JSON file.
+/// An entry that is not in the set, or a missing key, means the
+/// model is not destructive. The producer the render side reads
+/// (`command.destructive`) stays a no-op for every catalog shipped
+/// today, but the wire exists: a future provider fetch that adds a
+/// model with `destructive: true` lights the row up without a
+/// render-side change.
+pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::HashSet<String> {
+    let text = std::fs::read_to_string(catalog_path(provider)).unwrap_or_default();
+    let Ok(doc) = eve_provider::parse_json(text.as_bytes()) else {
+        return std::collections::HashSet::new();
+    };
+    let mut set = std::collections::HashSet::new();
+    let mut index = 0;
+    while let Some(entry) = doc.get("destructive").and_then(|v| v.nth(index)) {
+        index += 1;
+        if let Some(id) = entry.as_str() {
+            set.insert(id.to_string());
+        }
+    }
+    set
 }
 
 /// Pricing overlay path: registry price rows for one provider,

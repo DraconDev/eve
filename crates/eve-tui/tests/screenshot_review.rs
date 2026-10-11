@@ -51,20 +51,6 @@ const WIDTH: u16 = 80;
 const HEIGHT_FRESH: u16 = 24;
 const HEIGHT_RESUMED: u16 = 50;
 
-/// Build a SessionView that mirrors the *new* first-paint surface:
-/// the version-and-gestures line, the one-sentence description, the
-/// four inventory sections, the [Model] row that names the login
-/// command in both states, and the [Status] posture row. The rows
-/// are kept byte-equal to what the audited binary emits
-/// (`ChatSession::welcome_lines`), so the PNG is a faithful surface
-/// capture rather than a hand-staged mock. A submitted question and
-/// a /help palette row line up the transcript the way a real first
-/// session would after the operator's first prompt.
-/// Build a SessionView that mirrors the *new* first-paint surface
-/// from this goal: a brand line, a keybinding line advertising only
-/// real gestures, a one-sentence description, the provider tip, and
-/// the standing sandbox disclaimer. The inventory moved behind
-/// `/status` and `/help`. The composer shows the new "Ask anything…"
 /// The same five rows `ChatSession::welcome_lines` emits at first
 /// open (brand / keys / description / provider tip / sandbox
 /// disclaimer). The version is read from the eve-tui crate's own

@@ -415,5 +415,14 @@ mod tests {
         assert_eq!(merged.system.fg, Some(NamedColor::LightCyan));
         assert_eq!(merged.status_strip.fg, Some(NamedColor::White));
         assert_eq!(merged.palette_foreign.fg, Some(NamedColor::Gray));
+        // The generic banner base also declares the legibility pair,
+        // so a future edit that drops the keys would not be caught by
+        // the warning-state assertions above.
+        assert_eq!(
+            (merged.banner.fg, merged.banner.bg),
+            (Some(NamedColor::White), Some(NamedColor::DarkGray)),
+            "banner stays white on dark gray"
+        );
+        assert!(matches!(merged.banner.bold, Some(true)));
     }
 }
