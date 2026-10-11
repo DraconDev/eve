@@ -1,3 +1,11 @@
+<!--
+  RETIRED 2026-10-11. The TUI was retired on 2026-09-25
+  (docs/design/web-retirement.md) and this contract is preserved
+  as a historical record only. New work on the surface cites the
+  active contract docs in docs/design/. The git history of this
+  file is the source of truth; the new doc was not written.
+-->
+
 # TUI chat v0 — accepted contract, not yet implemented
 
 > **Status:** the TUI is the frontend direction again, pivoted to a
