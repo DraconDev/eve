@@ -64,4 +64,6 @@ python3 scripts/screenshot_review.py
 
 ## Operator decision
 
-(Pending — recorded here when the operator reviews the pair.)
+The operator reviewed the folded-vs-verbatim PNG pair and approved
+it. Recorded decision: **"Screenshots approved — file the claim —
+continue on this path."** (2026-10-11.)
