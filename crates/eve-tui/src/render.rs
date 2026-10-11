@@ -25,7 +25,7 @@ use ratatui::Frame;
 /// There is no retained layout between frames: the caller recomputes
 /// `regions` and this function recomputes nothing, so the two cannot
 /// drift apart.
-pub fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles: &Roles) {
+pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles: &Roles) {
     draw_transcript(frame, view, areas.transcript, roles);
     draw_tools(frame, view, areas.tools, roles);
     draw_permission(frame, view, areas.permission, roles);

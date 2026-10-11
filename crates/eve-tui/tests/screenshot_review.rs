@@ -65,11 +65,17 @@ const HEIGHT_RESUMED: u16 = 50;
 /// real gestures, a one-sentence description, the provider tip, and
 /// the standing sandbox disclaimer. The inventory moved behind
 /// `/status` and `/help`. The composer shows the new "Ask anything…"
-/// placeholder. The strip is the capped subset (model rightmost,
-/// policy, trust).
+/// The same five rows `ChatSession::welcome_lines` emits at first
+/// open (brand / keys / description / provider tip / sandbox
+/// disclaimer). The version is read from the eve-tui crate's own
+/// manifest so a version bump cannot silently drift the rendered
+/// first-paint PNG from what the binary actually emits. The
+/// `[Context]/[Skills]/[Commands]/[Extensions]` inventory moved to
+/// `/status` and `/help` (the v3 rework), and the strip is the
+/// capped subset (model rightmost, policy, trust).
 fn fresh_first_paint() -> SessionView {
     let mut view = SessionView::new();
-    view.push_system("eve 0.1.0");
+    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
     view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
     view.push_system(
         "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
@@ -355,7 +361,7 @@ fn folded_resume() -> SessionView {
     view.push_system(
         "restored history is longer than one screen — /compact folds older turns into a summary",
     );
-    view.push_system("eve 0.1.0");
+    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
     view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
     view.set_pending_resume_fold(0);
     view
@@ -374,7 +380,7 @@ fn short_resume() -> SessionView {
         view.append_chunk(&format!("answer {turn}"));
     }
     view.push_system("restored 2 user line(s), 2 assistant turn(s), 0 summar(ies) from journal");
-    view.push_system("eve 0.1.0");
+    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
     view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
     view.set_pending_resume_fold(0);
     view
