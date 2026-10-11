@@ -1945,11 +1945,50 @@ impl ChatSession {
     }
 }
 
+/// What the live provider's last turn proved about it.
+///
+/// A tips line or a picker row that keeps calling a provider "live"
+/// after its transport just refused the connection is the same defect
+/// as a keybinding line that advertises an unbound key: the surface
+/// asserts a fact it has disproven. In-process only — a reopened
+/// session has not been tested yet, so it claims live until its own
+/// first turn speaks, and the durable UI-state format does not carry
+/// this.
+struct ProviderLiveness {
+    /// `unreachable` for a transport or timeout failure; `failing` for
+    /// the rest. A rate-limited or 5xx provider is *reachable*, so
+    /// calling it unreachable would be the same lie in the other
+    /// direction. Cancelled is neither: the operator asked for it.
+    class: &'static str,
+    /// The failure as the provider named it, for the line that states it.
+    detail: String,
+}
+
+impl ProviderLiveness {
+    fn of(error: &eve_provider::ProviderError) -> Self {
+        let class = match error {
+            eve_provider::ProviderError::Transport(_) | eve_provider::ProviderError::Timeout => {
+                "unreachable"
+            }
+            eve_provider::ProviderError::Cancelled => "cancelled",
+            _ => "failing",
+        };
+        Self {
+            class,
+            detail: error.to_string(),
+        }
+    }
+}
+
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
     queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
     agent_loop: AgentLoop<QueueProvider, ChatExecutor>,
     live: Option<LiveProvider>,
+    /// What the live provider's last turn proved about it, so nothing
+    /// claims a liveness a failure disproved. `None` means untested
+    /// this process or freshly working — both honest.
+    live_failure: Option<ProviderLiveness>,
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     root: PathBuf,
     /// Shared shell bounds (see [`ShellLimits`]).
@@ -2177,6 +2216,7 @@ impl ChatSession {
             queue,
             agent_loop,
             live,
+            live_failure: None,
             calls,
             root: root.to_path_buf(),
             project_dir,
@@ -2771,6 +2811,22 @@ impl ChatSession {
     /// fixtures pin the section headers and the shape of each row, and
     /// the detailed facts stay on `/status`, `/docs`, `/skills`,
     /// `/help`.
+    /// A provider turn failed: record what it proved so nothing downstream
+    /// claims a liveness the failure just disproved, and name the way out.
+    ///
+    /// `Cancelled` never reaches here — the caller handles it as the
+    /// operator's own request, not a provider fact.
+    fn note_provider_failure(&mut self, error: &eve_provider::ProviderError) {
+        let liveness = ProviderLiveness::of(error);
+        if let Some(live) = self.live.as_ref() {
+            self.view.push_system(&format!(
+                "provider {} {} ({}) — /model switches · eve login {} to fix",
+                live.name, liveness.class, liveness.detail, live.name
+            ));
+        }
+        self.live_failure = Some(liveness);
+    }
+
     /// The first paint: a brand line, a keybinding line naming only
     /// gestures this surface actually binds, and two tips lines. No
     /// inventory — [Context], [Skills], the command list, and
@@ -2795,15 +2851,28 @@ impl ChatSession {
             "Eve explains its own features and looks up its docs — ask how to use or extend Eve."
                 .to_string(),
         );
+        // A provider turn failed: record what it proved so nothing downstream
+        // claims a liveness the failure just disproved, and name the way out.
+        //
+        // `Cancelled` never reaches here — the caller handles it as the
+        // operator's own request, not a provider fact.
         // The provider tip is the "i still don't have a way to use ai"
         // answer, and it is the one fact the brand block must carry:
         // whether typing a question will reach an AI at all.
-        match &self.live {
-            Some(live) => lines.push(format!(
-                "Model {}/{} is live · /model switches · Ctrl+L picks one"
-                , live.name, live.model
+        match (&self.live, &self.live_failure) {
+            // A turn failed, so the tips line cannot claim the pair is
+            // live: it names what the failure proved and the two ways
+            // out, exactly the honesty the keybinding line owed the
+            // operator in the goal that rebuilt this block.
+            (Some(live), Some(failure)) => lines.push(format!(
+                "Model {}/{} {} ({}) · /model switches · eve login {} to fix",
+                live.name, live.model, failure.class, failure.detail, live.name
             )),
-            None => lines.push(
+            (Some(live), None) => lines.push(format!(
+                "Model {}/{} is live · /model switches · Ctrl+L picks one",
+                live.name, live.model
+            )),
+            (None, _) => lines.push(
                 "No provider yet — run `eve login <provider>` to use a real AI · /model shows options"
                     .to_string(),
             ),
@@ -3641,6 +3710,7 @@ impl ChatSession {
                         return;
                     }
                     Err(error) => {
+                        self.note_provider_failure(&error);
                         self.view
                             .show_error(&format!("provider turn failed: {error}"));
                         self.update_status("provider", "failed");
@@ -3656,6 +3726,9 @@ impl ChatSession {
             ),
         };
         if live_selected {
+            // The round reached the provider and answered, so whatever the
+            // last failure said, the live pair works again.
+            self.live_failure = None;
             self.update_status("provider", "received");
         }
         let tool_calls = if live_selected {
@@ -4609,6 +4682,7 @@ impl ChatSession {
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    self.note_provider_failure(&error);
                     self.view
                         .show_error(&format!("provider turn failed: {error}"));
                     self.update_status("provider", "failed");
@@ -4616,6 +4690,7 @@ impl ChatSession {
                     return;
                 }
             };
+            self.live_failure = None;
             self.update_status("provider", "received");
             // Count the round before its usage: the bound is checked at the
             // top of the next iteration, and this round's tokens are billed
@@ -6287,6 +6362,16 @@ impl ChatSession {
         // Current pair first, then provider-sorted catalogs with each
         // provider's ids sorted: the picker reads provider per row
         // from the entry category.
+        //
+        // The current row's hint is what its last turn proved, not a
+        // static "current": a provider whose transport just refused is
+        // `current · unreachable`, and the reference implementations
+        // mark the live row the same way — a row the operator cannot
+        // act on must not read like one they can.
+        let current_hint = match self.live_failure.as_ref() {
+            Some(failure) => format!("current · {}", failure.class),
+            None => "current".to_string(),
+        };
         let mut entries = Vec::new();
         for (provider, ids) in &catalogs {
             for id in ids {
@@ -6295,7 +6380,13 @@ impl ChatSession {
                     entries.insert(
                         0,
                         PaletteCommand::new(
-                            id, "current", provider, provider, "model", "cached", false,
+                            id,
+                            current_hint.clone(),
+                            provider,
+                            provider,
+                            "model",
+                            "cached",
+                            false,
                         ),
                     );
                 } else {
@@ -13528,6 +13619,74 @@ mod tests {
         chat.handle_key(InputKey::Enter, &mut noop);
         assert_eq!(chat.live.as_ref().expect("live").model, "m3");
     }
+    #[test]
+    fn repro_loopback_current_picker_row() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("credentials.env"),
+            "EVE_PROVIDER_LOOPBACK_API_KEY=k\nEVE_PROVIDER_LOOPBACK_BASE_URL=http://127.0.0.1:9/\n",
+        )
+        .expect("credentials write");
+        std::fs::write(
+            home.join("catalog-loopback.json"),
+            r#"{"ids":["smoke-model"]}"#,
+        )
+        .expect("catalog writes");
+        let live = LiveProvider {
+            name: "loopback".to_string(),
+            model: "smoke-model".to_string(),
+            adapter: eve_provider::OpenAiAdapter::new(&eve_provider::ProviderConfig::new(
+                "http://127.0.0.1:9/",
+                "k",
+                "smoke-model",
+            ))
+            .expect("config"),
+        };
+        let mut chat = session(&dir, Some(live));
+        let mut noop = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        let entry = chat.view.palette_selected().cloned().expect("a row");
+        eprintln!(
+            "ROW name={:?} hint={:?} category={:?} surface={:?}",
+            entry.name, entry.argument_hint, entry.category, entry.surface
+        );
+        chat.handle_key(InputKey::Enter, &mut noop);
+        eprintln!("MODEL AFTER: {}", chat.live.as_ref().expect("live").model);
+        for line in chat.view.lines() {
+            eprintln!("ROWS {:?}: {}", line.role, line.text);
+        }
+    }
+
+    #[test]
+    fn repro_current_row_enter_is_a_noop() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("catalog-mock.json"),
+            r#"{"ids":["m1","m2","m3"]}"#,
+        )
+        .expect("catalog writes");
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        let mut noop = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        let mut noop2 = |_: &ChatView| {};
+        chat.handle_key(InputKey::Enter, &mut noop2);
+        eprintln!("MODEL AFTER: {}", chat.live.as_ref().expect("live").model);
+        for line in chat.view.lines() {
+            eprintln!("ROWS {:?}: {}", line.role, line.text);
+        }
+    }
 
     /// The picker covers every authed provider, not just the live one:
     /// two stored providers with two cached catalogs show both rows,
@@ -15030,6 +15189,124 @@ mod tests {
             "no switch was journaled: {:?}",
             session.view.lines()
         );
+    }
+
+    /// A dead provider stops being described as live: the tips line names
+    /// what the failure proved, and the picker row carries the same word.
+    ///
+    /// The reference surfaces mark a row the operator cannot act on; Eve
+    /// claimed `is live` while the frame above it carried a connection
+    /// refusal, which is the same defect as a keybinding line advertising
+    /// a gesture Eve never bound. Port 9 refuses, so the fixture needs no
+    /// server — the transport failure is the point.
+    #[test]
+    fn a_dead_provider_is_not_claimed_as_live() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let mut live = session(&dir, Some(mock_live("m1")));
+        type_line(&mut live, "hello there");
+        // The turn failed, so the tips line cannot say `is live`.
+        let tips = live.welcome_lines();
+        assert!(
+            tips.iter()
+                .any(|line| line.contains("Model mock/m1 unreachable")),
+            "the tips line names the failure instead of claiming live: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|line| line.contains("is live")),
+            "and no row still claims live: {tips:?}"
+        );
+        // And the line names the two ways out: switch, or fix the login.
+        let dead = tips
+            .iter()
+            .find(|line| line.contains("unreachable"))
+            .expect("the unreachable row");
+        assert!(
+            dead.contains("/model switches") && dead.contains("eve login mock"),
+            "the row carries both escapes: {dead:?}"
+        );
+        // The picker's current row carries the same class word, so a
+        // selector cannot claim a liveness the tips line gave up.
+        live.open_model_picker();
+        let hint = live
+            .view
+            .palette_selected()
+            .expect("the current row")
+            .argument_hint
+            .clone();
+        assert!(
+            hint.contains("current") && hint.contains("unreachable"),
+            "the picker row is marked by what the turn proved: {hint:?}"
+        );
+    }
+
+    /// A rate limit is not unreachability: a 429 means the provider
+    /// answered, so the honest word is `failing`, not `unreachable`.
+    /// Calling it unreachable would push the operator toward `eve login`
+    /// when the credentials are fine.
+    #[test]
+    fn a_rate_limited_provider_is_not_claimed_as_unreachable() {
+        let dir = scratch();
+        let mut live = session(&dir, Some(mock_live("m1")));
+        // The 429 arrives as a status error, which is a reachable
+        // provider answering: `Status` never maps to `unreachable`.
+        let status = match mock_live("m1").adapter {
+            _ => eve_provider::ProviderError::Status {
+                code: 429,
+                head: "too many requests".to_string(),
+            },
+        };
+        live.note_provider_failure(&status);
+        let tips = live.welcome_lines();
+        assert!(
+            tips.iter()
+                .any(|line| line.contains("Model mock/m1 failing")),
+            "a rate-limited provider is failing, not unreachable: {tips:?}"
+        );
+        assert!(
+            !tips.iter().any(|line| line.contains("unreachable")),
+            "and never described as unreachable: {tips:?}"
+        );
+    }
+
+    /// A recovered provider is live again: the next successful round
+    /// clears the recorded failure, so the tips line says `is live` and
+    /// the picker row says `current` — not `current · unreachable`.
+    #[test]
+    fn a_recovered_provider_is_live_again() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let (base_url, _bodies, server) = capture_server(1);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        type_line(&mut live, "hello there");
+        let tips = live.welcome_lines();
+        assert!(
+            tips.iter().any(|line| line.contains("is live")),
+            "a provider that answered is live again: {tips:?}"
+        );
+        live.open_model_picker();
+        let hint = live
+            .view
+            .palette_selected()
+            .expect("the current row")
+            .argument_hint
+            .clone();
+        assert_eq!(hint, "current", "the row sheds the failure word: {hint:?}");
+        server.join().expect("server thread exits");
     }
 
     /// Fresh opens stay quiet: the loop writer bootstraps header-only
