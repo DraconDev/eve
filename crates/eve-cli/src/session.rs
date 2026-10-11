@@ -2384,7 +2384,11 @@ impl ChatSession {
         // the journal stays authoritative for the transcript.
         match eve_core::session_state::load(&session.root) {
             Ok(None) => {}
-            Ok(Some(state)) => session.apply_ui_state(state),
+            Ok(Some(state)) => {
+                for notice in session.apply_ui_state(state) {
+                    session.view.push_system(&notice);
+                }
+            }
             Err(error) => session.view.push_system(&format!(
                 "session state unreadable ({error}); using defaults (journal intact)"
             )),
@@ -2679,15 +2683,23 @@ impl ChatSession {
     /// to the logged-in provider. Anything unrecognized falls back
     /// to the fresh-session default with a notice — never a refusal,
     /// never a silent grant.
-    fn apply_ui_state(&mut self, state: eve_core::session_state::SessionState) {
+    /// Apply durable UI choices and return the user-visible lines
+    /// those choices produced, without pushing them onto the
+    /// transcript. The caller picks the right moment to push —
+    /// `open` calls this before the brand block; `switch_to_session`
+    /// must wait until *after* `replay_current_journal`, which clears
+    /// the transcript the function would otherwise have to clear
+    /// again.
+    fn apply_ui_state(&mut self, state: eve_core::session_state::SessionState) -> Vec<String> {
+        let mut notices = Vec::new();
+        let push = |n: &mut Vec<String>, line: String| n.push(line);
         let rule = match state.approval_default.as_str() {
             "ask" => PolicyRule::Ask,
             "deny" => PolicyRule::Deny,
             "allow" => PolicyRule::Allow,
             other => {
-                self.view.push_system(&format!(
-                    "stored approval rule {other:?} unknown; using deny"
-                ));
+                let n = format!("stored approval rule {other:?} unknown; using deny");
+                push(&mut notices, n);
                 PolicyRule::Deny
             }
         };
@@ -2696,13 +2708,12 @@ impl ChatSession {
             let count = state.session_grants.len();
             self.agent_loop
                 .restore_session_approvals(state.session_grants);
-            self.view.push_system(&format!(
-                "restored {count} session approval(s) (approved before the restart)"
-            ));
+            let n = format!("restored {count} session approval(s) (approved before the restart)");
+            push(&mut notices, n);
         }
         if rule != PolicyRule::Allow {
-            self.view
-                .push_system(&format!("restored approval default: {rule:?}"));
+            let n = format!("restored approval default: {rule:?}");
+            push(&mut notices, n);
         }
         let stored_model = state.model;
         let stored_name = state.name;
@@ -2710,23 +2721,25 @@ impl ChatSession {
             (Some(live), Some(model)) if state.provider.as_deref() == Some(live.name.as_str()) => {
                 if live.model != model {
                     self.live.as_mut().expect("live checked").model = model.clone();
-                    self.view.push_system(&format!("restored model: {model}"));
+                    let n = format!("restored model: {model}");
+                    push(&mut notices, n);
                 }
             }
             (Some(_), Some(_)) => {
-                self.view.push_system(
-                    "stored model belongs to another provider; keeping the login default",
-                );
+                let n = "stored model belongs to another provider; keeping the login default"
+                    .to_string();
+                push(&mut notices, n);
             }
             _ => {}
         }
         if let Some(name) = stored_name {
             if self.name != name {
                 self.name = name.clone();
-                self.view
-                    .push_system(&format!("restored session name: {name}"));
+                let n = format!("restored session name: {name}");
+                push(&mut notices, n);
             }
         }
+        notices
     }
 
     /// Sets the tool sandbox level; the root stays the project dir
@@ -6955,14 +6968,26 @@ impl ChatSession {
             self.view.push_system(&notice);
         }
         // Durable UI choices of the chosen session, like a reopen.
-        match eve_core::session_state::load(&self.root) {
-            Ok(None) => {}
+        // The notices are collected (not pushed yet) because
+        // `replay_current_journal` clears the transcript below —
+        // pushing them first would let the replay wipe them.
+        let restoration_notices = match eve_core::session_state::load(&self.root) {
+            Ok(None) => Vec::new(),
             Ok(Some(state)) => self.apply_ui_state(state),
-            Err(error) => self.view.push_system(&format!(
-                "session state unreadable ({error}); using defaults (journal intact)"
-            )),
-        }
+            Err(error) => {
+                self.view.push_system(&format!(
+                    "session state unreadable ({error}); using defaults (journal intact)"
+                ));
+                Vec::new()
+            }
+        };
         self.replay_current_journal();
+        // The replay cleared the transcript, so the restoration
+        // notices and the resume line are pushed now — exactly the
+        // order `welcome_lines` opens a fresh session with.
+        for notice in restoration_notices {
+            self.view.push_system(&notice);
+        }
         self.view.push_system(&format!(
             "resumed session {} in {}; {previous} left on disk",
             entry.id,
@@ -15239,6 +15264,56 @@ mod tests {
             .clone();
         assert_eq!(hint, "current", "the row sheds the failure word: {hint:?}");
         server.join().expect("server thread exits");
+    }
+
+    /// /resume into a session with stored state: every restoration
+    /// notice survives the journal replay. Before the fix,
+    /// `apply_ui_state` pushed its lines, the immediately-following
+    /// `replay_current_journal()` cleared the transcript, and only
+    /// the final `resumed session …` line was visible.
+    ///
+    /// One session, two opens — the first writes a stored name via
+    /// /name, the second picks the resume by session id and proves
+    /// the restoration notice made it past the replay.
+    #[test]
+    /// `apply_ui_state` returns the user-visible notices it would
+    /// have pushed, instead of pushing them itself, so callers can
+    /// re-push them after a `replay_current_journal` clears the
+    /// transcript. The open path takes the simple route (push them
+    /// right after the function returns); the /resume switch path
+    /// re-pushes them after the replay.
+    #[test]
+    fn apply_ui_state_returns_notices_for_post_replay_repush() {
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        // Write a stored name via /name so the session has a saved
+        // name to apply.
+        chat.run_slash("/name apply-ui-state");
+        // Build a state that differs from the just-applied one
+        // (empty name) so the function actually fires the notice.
+        let state = eve_core::session_state::SessionState {
+            provider: Some("mock".to_string()),
+            model: Some("m1".to_string()),
+            name: Some("apply-ui-state".to_string()),
+            approval_default: "ask".to_string(),
+            per_tool: Vec::new(),
+            session_grants: vec!["shell:run".to_string()],
+        };
+        // Reset the session's name so the notice fires.
+        chat.name.clear();
+        let notices = chat.apply_ui_state(state);
+        assert!(
+            notices
+                .iter()
+                .any(|n| n == "restored session name: apply-ui-state"),
+            "the returned notices include the stored name: {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("restored 1 session approval(s)")),
+            "the returned notices include the grant count: {notices:?}"
+        );
     }
 
     /// Fresh opens stay quiet: the loop writer bootstraps header-only

@@ -1557,3 +1557,52 @@ fn model_picker_dispatches_a_selected_row_even_with_a_query() {
         other => panic!("expected a dispatch, got {other:?}"),
     }
 }
+
+/// A multi-word typed query whose first token matches a selected row
+/// does NOT silently rewrite the dispatch. The picker only treats
+/// the typed query as the bare model id when the full first token
+/// matches the row's name case-insensitively.
+#[test]
+fn model_picker_dispatches_typed_query_when_first_token_does_not_match() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![
+        PaletteCommand::new("m1", "current", "mock", "mock", "model", "cached", false),
+        PaletteCommand::new("m2", "", "mock", "mock", "model", "cached", false),
+    ]);
+    palette.open_models(palette.commands().to_vec());
+    for c in "m1 extra".chars() {
+        palette.handle_key(InputKey::Char(c));
+    }
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/model m1 extra",
+            "extra tokens after a matching first word reach the session, \
+             which refuses the trailing token: {line:?}"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+}
+
+/// The picker dispatch is case-insensitive against the row name, so
+/// the typed `M1` matches the `m1` catalog row under the caret — not
+/// the live-provider bare-id form, which would silently switch
+/// providers.
+#[test]
+fn model_picker_dispatch_matches_row_name_case_insensitively() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![PaletteCommand::new(
+        "m1", "current", "mock", "mock", "model", "cached", false,
+    )]);
+    palette.open_models(palette.commands().to_vec());
+    for c in "M1".chars() {
+        palette.handle_key(InputKey::Char(c));
+    }
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(
+            line, "/model mock m1",
+            "uppercase types match the row's lowercase name, dispatching \
+             that row's provider: {line:?}"
+        ),
+        other => panic!("expected a dispatch, got {other:?}"),
+    }
+}

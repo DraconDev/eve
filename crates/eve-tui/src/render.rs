@@ -432,13 +432,15 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
             }
         }
         // The palette's current row uses the `palette_current` role,
-        // a destructive model-picked row uses `palette_destructive`,
-        // and every other row falls through to `palette_foreign` so
-        // an off-provider model is visibly distinct. (The inner
-        // `else` used to sit inside the `selected` arm, where it could
-        // never fire and every unselected row drew unstyled.)
+        // a destructive row (commands or future model flags) uses
+        // `palette_destructive`, and every other row falls through
+        // to `palette_foreign` so an off-provider model is visibly
+        // distinct. (The previous check read `argument_hint ==
+        // "destructive"`, which nothing ever produced — the right
+        // signal is the `destructive` field on the entry, set by
+        // the dispatcher when the command is destructive.)
         let style = if index == selected {
-            if models && command.argument_hint == "destructive" {
+            if command.destructive {
                 roles.palette_destructive.resolve(Style::default())
             } else {
                 roles.palette_current.resolve(Style::default())
@@ -1486,19 +1488,13 @@ mod tests {
         );
 
         // The destructive mark only fires in the model picker, on the
-        // entry carrying the destructive hint — the one production
-        // surface that reaches the branch.
+        // entry whose `destructive` field is set — the producer the
+        // previous check (`argument_hint == "destructive"`) had no
+        // partner for. The producer is a future feature; this
+        // fixture pins the renderer reads the right field.
         let mut models = SessionView::new();
         models.palette_mut().open_models(vec![
-            PaletteCommand::new(
-                "doom",
-                "destructive",
-                "lab",
-                "lab",
-                "model",
-                "cached",
-                false,
-            ),
+            PaletteCommand::new("doom", "", "lab", "lab", "model", "cached", true),
             PaletteCommand::new("safe", "", "lab", "lab", "model", "cached", false),
         ]);
         assert!(

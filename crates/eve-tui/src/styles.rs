@@ -252,6 +252,7 @@ impl Roles {
             },
             palette_destructive: StyleSpec {
                 fg: Some(NamedColor::Red),
+                reverse: Some(true),
                 ..StyleSpec::blank()
             },
             palette_foreign: fg(NamedColor::Gray),

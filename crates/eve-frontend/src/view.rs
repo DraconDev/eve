@@ -291,11 +291,21 @@ impl CommandPalette {
                     // row's provider — dispatching the bare id instead
                     // would silently mean the *live* provider and
                     // switch somewhere the operator did not point.
+                    //
+                    // The match is on the bare id only, case-insensitive
+                    // (the filter above is case-insensitive, so a
+                    // raw `m1` vs `M1` comparison would silently
+                    // disagree with which row the caret landed on), and
+                    // requires an exact match — `m1 extra` does not
+                    // dispatch `m1`'s row, it dispatches the typed
+                    // query as `/model m1 extra` and the session
+                    // refuses the trailing token.
                     let typed = self.query.trim().to_string();
+                    let typed_lower = typed.to_ascii_lowercase();
                     let line = match self.selected() {
                         Some(model)
                             if typed.is_empty()
-                                || typed.split_whitespace().next() == Some(model.name.as_str()) =>
+                                || typed_lower == model.name.to_ascii_lowercase() =>
                         {
                             format!("/model {} {}", model.category, model.name)
                         }
