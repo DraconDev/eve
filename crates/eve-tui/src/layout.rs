@@ -531,7 +531,14 @@ pub(crate) fn entry_text_width(entry: &ChatLine, width: usize) -> usize {
 ///
 /// Both paths therefore go through one function. Two answers to "what
 /// text does this entry draw" is one too many.
-pub(crate) fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
+/// Wrapped rows one transcript line occupies at `width`, first row
+/// with its role tag and the rest bare.
+///
+/// `pub` for the session open path, which estimates replayed rows to
+/// decide the `/compact` nudge before any frame exists (same wrap
+/// engine the renderer draws with, so the estimate cannot disagree
+/// with the paint).
+pub fn entry_row_count(entry: &ChatLine, width: usize) -> u16 {
     // Test-only: the fixture measures whether a frame counts the whole
     // session or only the lines it draws. Named here rather than in the
     // renderer because this is the function that wraps, and both the
@@ -668,7 +675,31 @@ pub fn fit_scroll(view: &mut SessionView, area: Rect) -> Regions {
     let regions = regions(area, view);
     view.set_viewport_height(regions.transcript.height);
     let height = regions.transcript.height;
-    let max_scroll = transcript_rows(view, regions.transcript.width).saturating_sub(height);
+    let width = regions.transcript.width;
+    let total = transcript_rows(view, width);
+    // A journal resume recorded at open settles here: this is the
+    // first place with real geometry — viewport height for the tail
+    // budget, fresh row counts at this width for the walk. A short
+    // replay dissolves to verbatim; a tall one folds. The cache this
+    // just filled is what the walk reads, so a frame pays nothing
+    // extra for the decision.
+    if view.has_pending_resume_fold() {
+        let fresh = view
+            .row_counts()
+            .for_width(width)
+            .filter(|&(_, _, pending)| pending == usize::MAX)
+            .map(|(_, rows, _)| rows.to_vec());
+        if let Some(counts) = fresh {
+            view.finalize_resume_fold(&counts);
+        }
+    }
+    // The fold frame is a rendered row like any other: scrollback
+    // reaches past it, so the bound counts it.
+    let fold_rows = view
+        .resume_frame_entry()
+        .map(|entry| entry_row_count(&entry, width.into()))
+        .unwrap_or(0);
+    let max_scroll = total.saturating_add(fold_rows).saturating_sub(height);
     view.set_max_scroll(max_scroll);
     regions
 }

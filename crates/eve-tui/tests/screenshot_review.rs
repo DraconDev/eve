@@ -34,6 +34,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
+use eve_tui::layout::fit_scroll;
 use eve_tui::render::draw_in;
 use eve_tui::styles::Roles;
 
@@ -330,6 +331,75 @@ fn long_resumed_session_to_tsv() {
         &long_resumed_session(),
         HEIGHT_RESUMED,
     );
+}
+
+/// Build a SessionView that mirrors a reopened session at open time:
+/// the resume frame, eleven replayed turns, the counts row, the
+/// nudge, and the brand block — with the pending fold recorded the
+/// way `ChatSession::open` records it. At 24 rows the replay stands
+/// taller than the viewport, so the first fitted frame folds it: the
+/// pair mate `short-resume` below stays verbatim.
+fn folded_resume() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_system("resumed session history from journal");
+    for turn in 0..11 {
+        view.push_user(&format!(
+            "question {turn}: what about the previous decision?"
+        ));
+        view.begin_assistant();
+        view.append_chunk(&format!(
+            "answer {turn}: here is the long-form reply the model produced"
+        ));
+    }
+    view.push_system("restored 11 user line(s), 11 assistant turn(s), 0 summar(ies) from journal");
+    view.push_system(
+        "restored history is longer than one screen — /compact folds older turns into a summary",
+    );
+    view.push_system("eve 0.1.0");
+    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
+    view.set_pending_resume_fold(0);
+    view
+}
+
+/// Build a SessionView that mirrors a short reopen: the same resume
+/// chrome with two turns, which fits the viewport and settles to
+/// verbatim — the pair mate that proves folding only ever triggers
+/// on height, never on the mere fact of a resume.
+fn short_resume() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_system("resumed session history from journal");
+    for turn in 0..2 {
+        view.push_user(&format!("question {turn}"));
+        view.begin_assistant();
+        view.append_chunk(&format!("answer {turn}"));
+    }
+    view.push_system("restored 2 user line(s), 2 assistant turn(s), 0 summar(ies) from journal");
+    view.push_system("eve 0.1.0");
+    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
+    view.set_pending_resume_fold(0);
+    view
+}
+
+/// Like `render_to_tsv`, but through the production driver's geometry
+/// first: `fit_scroll` is what settles a pending resume fold (and what
+/// tells the view its viewport on every real frame), so a screenshot
+/// that skips it would paint a fold-less surface the operator never
+/// sees.
+fn render_fitted_to_tsv(name: &str, view: &mut SessionView, height: u16) {
+    fit_scroll(view, Rect::new(0, 0, WIDTH, height));
+    render_to_tsv(name, view, height);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn folded_resume_to_tsv() {
+    render_fitted_to_tsv("folded-resume", &mut folded_resume(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn short_resume_to_tsv() {
+    render_fitted_to_tsv("short-resume", &mut short_resume(), HEIGHT_FRESH);
 }
 
 /// Cross-check: the goldens' encode of the first-paint TSV must agree

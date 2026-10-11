@@ -489,6 +489,14 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     }
     let lines = view.lines();
     let budget = usize::from(area.height);
+    // A finalized resume fold: `lines[..boundary]` stay in scrollback
+    // but leave the bottom-anchored window, and the frame row marks
+    // where they folded. Stuck to the newest output the window is the
+    // frame plus the tail; reading back, the frame sits at its natural
+    // position above the boundary line.
+    let fold_boundary = view.resume_fold_boundary();
+    let fold_frame = view.resume_frame_entry();
+    let stuck_to_bottom = view.scroll_offset() == 0;
     // Newest first, whole entries at a time, and only then restored to
     // oldest-first order. Reversing one flat row list instead would flip
     // the rows *inside* a wrapped line as well — a line's tail would
@@ -516,7 +524,14 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // `transcript_rows_readonly`, which reads the width-keyed cache
     // `fit_scroll` filled and counts on the spot only when that cache is
     // stale.
-    let history = usize::from(transcript_rows_readonly(view, area.width));
+    // The frame row scrolls with the transcript, so the clamp counts
+    // it: without this the topmost folded rows sit just past `Home`.
+    let fold_extra = fold_frame
+        .as_ref()
+        .map(|entry| entry_row_count(entry, usize::from(area.width)))
+        .unwrap_or(0);
+    let history = usize::from(transcript_rows_readonly(view, area.width))
+        .saturating_add(usize::from(fold_extra));
     let reachable = u16::try_from(history.saturating_sub(budget)).unwrap_or(u16::MAX);
     let mut skipped = view.scroll_offset().min(reachable);
     // The per-line counts, when this width's entry has absorbed every
@@ -531,6 +546,13 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     for (index, entry) in lines.iter().enumerate().rev() {
         if budget_left == 0 {
             break;
+        }
+        // Folded head rows leave the bottom-anchored window: the first
+        // paint is the frame plus the tail, and the folded rows wait
+        // in scrollback. Reading back (`scroll_offset() > 0`) they
+        // render verbatim like any other row.
+        if stuck_to_bottom && fold_boundary.is_some_and(|boundary| index < boundary) {
+            continue;
         }
         // An entry that ends above the window is skipped on its **count**,
         // never on its rows. Scrolled into a long session that is almost
@@ -551,9 +573,37 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         let start = end.saturating_sub(budget_left);
         blocks.push(rows[start..end].to_vec());
         budget_left -= end - start;
+        // The window reached the fold while reading back: mark it.
+        // Blocks accumulate newest-first, so pushing the frame after
+        // the boundary line's block lands it directly above that line
+        // once reversed. A window that never reaches the boundary
+        // shows no frame — it sits above the window, reachable by
+        // scrolling further, exactly like any older row.
+        if !stuck_to_bottom && fold_boundary == Some(index) {
+            if let Some(frame) = fold_frame.as_ref() {
+                let frame_rows = entry_rows(frame, area.width, roles);
+                let take = frame_rows.len().min(budget_left);
+                blocks.push(frame_rows[..take].to_vec());
+                budget_left -= take;
+            }
+        }
     }
     blocks.reverse();
-    let rows: Vec<Line> = blocks.into_iter().flatten().collect();
+    let mut rows: Vec<Line> = blocks.into_iter().flatten().collect();
+    // Bottom-anchored with a fold: the window is the frame plus the
+    // newest tail rows that fit beside it. Older tail rows trimmed
+    // here are not lost — they sit one scroll-up away in scrollback.
+    if stuck_to_bottom && fold_boundary.is_some() {
+        if let Some(frame) = fold_frame.as_ref() {
+            let frame_rows = entry_rows(frame, area.width, roles);
+            let room = budget.saturating_sub(frame_rows.len());
+            let skip = rows.len().saturating_sub(room);
+            rows = frame_rows
+                .into_iter()
+                .chain(rows.into_iter().skip(skip))
+                .collect();
+        }
+    }
     frame.render_widget(Paragraph::new(rows), area);
 }
 
@@ -1151,6 +1201,95 @@ mod tests {
         view.begin_assistant();
         view.append_chunk("hi there");
         view
+    }
+
+    /// Thirty replayed lines against a 24-row terminal: the pending
+    /// fold the open path recorded settles in `fit_scroll`, so the
+    /// first paint is the frame plus the viewport-fit tail — the old
+    /// head never reaches the window while stuck to the bottom.
+    #[test]
+    fn a_tall_resume_first_paint_shows_the_frame_and_the_tail() {
+        let mut view = SessionView::new();
+        for turn in 0..15 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.append_chunk(&format!("answer {turn}"));
+        }
+        view.set_pending_resume_fold(0);
+        fitted(&mut view, 80, 24);
+        assert!(
+            view.resume_fold_boundary().is_some(),
+            "a replay taller than the viewport folds"
+        );
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("resumed history folded above"),
+            "the frame marks the fold: {text}"
+        );
+        assert!(
+            text.contains("/compact folds older turns into a summary"),
+            "the frame carries the escape pointer: {text}"
+        );
+        assert!(
+            text.contains("question 14") && text.contains("answer 14"),
+            "the newest tail stays visible: {text}"
+        );
+        assert!(
+            !text.contains("question 0"),
+            "the folded head leaves the bottom-anchored window: {text}"
+        );
+    }
+
+    /// Reading back from a fold reaches the folded rows verbatim, with
+    /// the frame sitting at its natural position above the boundary.
+    #[test]
+    fn scrolling_up_from_a_fold_reads_the_folded_rows() {
+        let mut view = SessionView::new();
+        for turn in 0..15 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.append_chunk(&format!("answer {turn}"));
+        }
+        view.set_pending_resume_fold(0);
+        fitted(&mut view, 80, 24);
+        view.scroll_to_top();
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("question 0"),
+            "scrollback still holds the folded head verbatim: {text}"
+        );
+        assert!(
+            text.contains("resumed history folded above"),
+            "the frame sits at the boundary when the window reaches it: {text}"
+        );
+    }
+
+    /// Six replayed rows against a 24-row terminal: the pending fold
+    /// dissolves in `fit_scroll` and the paint is verbatim, no frame.
+    #[test]
+    fn a_short_resume_draws_verbatim_with_no_frame() {
+        let mut view = SessionView::new();
+        for turn in 0..3 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.append_chunk(&format!("answer {turn}"));
+        }
+        view.set_pending_resume_fold(0);
+        fitted(&mut view, 80, 24);
+        assert_eq!(
+            view.resume_fold_boundary(),
+            None,
+            "a replay that fits leaves no fold"
+        );
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            !text.contains("folded above"),
+            "no frame on a short resume: {text}"
+        );
+        assert!(
+            text.contains("question 0") && text.contains("answer 2"),
+            "every replayed row draws: {text}"
+        );
     }
 
     #[test]

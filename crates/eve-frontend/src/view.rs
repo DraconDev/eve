@@ -426,6 +426,51 @@ pub struct ChatLine {
     pub text: String,
 }
 
+/// A journal resume recorded at open, waiting for frame geometry.
+///
+/// The open path replays history before the first frame exists, so it
+/// cannot know the viewport height the tail must fit. It records where
+/// the replay started; the first `fit_scroll` with a real viewport
+/// finalizes the fold (or clears this when the replay fits verbatim).
+/// Only the replay head ever folds — rows appended later belong to the
+/// live session and stay below the boundary.
+#[derive(Debug, Clone)]
+struct PendingResume {
+    /// Transcript line index where the journal replay began.
+    replay_start: usize,
+}
+
+/// A finalized resume fold: the visible tail starts at `boundary`.
+///
+/// Lines below the boundary render normally. Lines above it stay in
+/// the transcript (scrollback reads them verbatim) but leave the
+/// bottom-anchored window while the operator is stuck to the newest
+/// output, so a wall of replayed history cannot bury the first paint.
+/// The frame row marks the boundary with the folded counts and the
+/// `/compact` pointer. The fold dies with any transcript rewrite
+/// (`clear_transcript`, `undo_last_exchange`): it describes the
+/// opened resume, not edited history.
+#[derive(Debug, Clone)]
+struct ResumeFold {
+    /// First visible line index: `lines[..boundary]` are folded.
+    boundary: usize,
+    /// The marker row drawn at the boundary (`sys:` role).
+    frame: ChatLine,
+    /// User-role lines inside the folded range, for the frame text.
+    folded_users: usize,
+    /// Assistant-role lines inside the folded range, for the frame text.
+    folded_turns: usize,
+}
+
+/// Rows the fold boundary computation reserves for the frame row.
+///
+/// The frame text is built from the folded counts, which need the
+/// boundary first — so the boundary walk assumes two rows and the
+/// renderer trims the tail to the exact remainder. An underestimate
+/// only ever hides one more old row behind the scroll, never overflows
+/// the window: the draw loop enforces its budget regardless.
+const RESUME_FRAME_RESERVE_ROWS: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRow {
     pub name: String,
@@ -634,6 +679,12 @@ pub struct SessionView {
     /// Rows the operator has scrolled up from the bottom. Zero is
     /// "stuck to the newest output".
     scroll: u16,
+    /// A journal resume awaiting first-frame geometry (see
+    /// [`PendingResume`]); `None` once finalized or when the open was
+    /// fresh or the replay fit verbatim.
+    pending_resume: Option<PendingResume>,
+    /// The finalized fold, if the resume was taller than the viewport.
+    resume_fold: Option<ResumeFold>,
     /// Rows the transcript region last had, which is what a page is.
     viewport: u16,
     /// How far up the history actually reaches, in rows: what the last
@@ -964,6 +1015,8 @@ impl Default for SessionView {
             cursor: 0,
             palette: CommandPalette::default(),
             scroll: 0,
+            pending_resume: None,
+            resume_fold: None,
             viewport: 0,
             max_scroll: 0,
             pending: None,
@@ -1394,6 +1447,112 @@ impl SessionView {
         self.viewport
     }
 
+    /// Record a journal replay for later folding, from the open path.
+    ///
+    /// `replay_start` is the transcript line index where the replay
+    /// began. Nothing folds yet: the first `fit_scroll` with a real
+    /// viewport calls [`Self::finalize_resume_fold`], which leaves a
+    /// short replay verbatim and folds a tall one behind the frame.
+    pub fn set_pending_resume_fold(&mut self, replay_start: usize) {
+        self.pending_resume = Some(PendingResume { replay_start });
+    }
+
+    /// True while a recorded resume awaits first-frame geometry.
+    pub fn has_pending_resume_fold(&self) -> bool {
+        self.pending_resume.is_some()
+    }
+
+    /// First visible line index of a finalized fold, if the resume was
+    /// taller than the viewport: `lines[..boundary]` are folded into
+    /// scrollback while the operator is stuck to the newest output.
+    pub fn resume_fold_boundary(&self) -> Option<usize> {
+        self.resume_fold.as_ref().map(|fold| fold.boundary)
+    }
+
+    /// The marker row drawn at the fold boundary, if folded.
+    pub fn resume_frame_entry(&self) -> Option<ChatLine> {
+        self.resume_fold.as_ref().map(|fold| fold.frame.clone())
+    }
+
+    /// Folded `(user lines, assistant turns)` inside the folded range,
+    /// if folded — the counts the frame text reports.
+    pub fn resume_fold_counts(&self) -> Option<(usize, usize)> {
+        self.resume_fold
+            .as_ref()
+            .map(|fold| (fold.folded_users, fold.folded_turns))
+    }
+
+    /// Settle a pending resume against measured geometry.
+    ///
+    /// `counts` holds one wrapped-row count per transcript line, in
+    /// line order, measured at the current width (the caller just
+    /// filled the width-keyed cache, so this is a lookup, not a
+    /// re-wrap). A short replay — everything fits the viewport —
+    /// clears the pending state with no fold: verbatim, no frame. A
+    /// tall one keeps the newest lines that fit the viewport (minus
+    /// the frame reserve) and folds the rest behind the frame row.
+    /// With no viewport yet, or counts that do not describe this
+    /// transcript, the pending state survives for the next frame:
+    /// staying verbatim is always the safe fallback.
+    pub fn finalize_resume_fold(&mut self, counts: &[u16]) {
+        if self.viewport == 0 {
+            return;
+        }
+        let Some(pending) = self.pending_resume.take() else {
+            return;
+        };
+        if counts.len() != self.lines.len() {
+            self.pending_resume = Some(pending);
+            return;
+        }
+        let budget = usize::from(self.viewport);
+        let total: usize = counts.iter().map(|rows| usize::from(*rows)).sum();
+        if total <= budget {
+            return;
+        }
+        let tail_budget = budget.saturating_sub(RESUME_FRAME_RESERVE_ROWS);
+        // Newest first; the newest line always survives, so the tail
+        // is never empty and the boundary never passes the last line.
+        let mut kept = 0usize;
+        let mut index = self.lines.len();
+        while index > 0 {
+            let rows = usize::from(counts[index - 1]);
+            if kept > 0 && kept + rows > tail_budget {
+                break;
+            }
+            kept += rows;
+            index -= 1;
+        }
+        // The fold covers replay head only: clamping to `replay_start`
+        // keeps live-session rows (and the brand block the open path
+        // pushes after the replay) below the frame. The renderer trims
+        // any remainder to its budget, so an over-tall tail only ever
+        // hides more old rows behind the scroll, never overflows.
+        let boundary = index.max(pending.replay_start).min(self.lines.len());
+        let folded_users = self.lines[..boundary]
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .count();
+        let folded_turns = self.lines[..boundary]
+            .iter()
+            .filter(|line| line.role == Role::Assistant)
+            .count();
+        let frame = ChatLine {
+            role: Role::System,
+            text: format!(
+                "resumed history folded above: {folded_users} user line(s), \
+                 {folded_turns} assistant turn(s) \u{2014} scroll up to re-read \
+                 \u{b7} /compact folds older turns into a summary",
+            ),
+        };
+        self.resume_fold = Some(ResumeFold {
+            boundary,
+            frame,
+            folded_users,
+            folded_turns,
+        });
+    }
+
     /// How far up the history reaches, in rows.
     ///
     /// Set by the caller that measured the last frame, from the same
@@ -1680,6 +1839,8 @@ impl SessionView {
         self.lines.clear();
         self.tools.clear();
         self.banner = None;
+        self.pending_resume = None;
+        self.resume_fold = None;
         self.bump_revision(0);
     }
 
@@ -1688,6 +1849,13 @@ impl SessionView {
             return false;
         };
         self.lines.truncate(index);
+        // The fold described the opened resume, not edited history: an
+        // undo that cuts into the folded range would leave the frame
+        // counts proof-less, so the fold goes with the rewrite. A
+        // still-tall transcript renders verbatim — today's behavior —
+        // rather than a frame that cannot prove its claim.
+        self.pending_resume = None;
+        self.resume_fold = None;
         self.bump_revision(index);
         true
     }

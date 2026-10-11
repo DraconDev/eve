@@ -87,7 +87,18 @@ const PERMISSION_DETAIL_MAX: usize = 2048;
 /// viewport (composer and strip excluded) earns a pointer to
 /// `/compact`. Twenty rows is the 80x24 transcript height, so the
 /// nudge fires exactly when the wall no longer fits on screen.
-const RESUME_COMPACT_NUDGE_LINES: usize = 20;
+///
+/// Measured in rendered rows at an 80-column estimate, not turns: a
+/// single giant turn is hundreds of rows at any width, while twenty
+/// short turns are twenty rows. Narrower terminals only wrap more,
+/// so the estimate undercounts there — the fold finalization with
+/// real geometry covers those, and the nudge never fires late, only
+/// possibly alongside the frame (which carries the same pointer).
+const RESUME_COMPACT_NUDGE_ROWS: usize = 20;
+/// Estimate width for the nudge row count: the conservative floor.
+/// Real terminals are this wide or wider in practice; narrower ones
+/// wrap more rows, which only strengthens the nudge's case.
+const RESUME_NUDGE_ESTIMATE_WIDTH: usize = 80;
 
 /// Displayed command excerpt cap: the rendered `$ command` line
 /// truncates here so executor output always fits the admission
@@ -2243,6 +2254,11 @@ impl ChatSession {
             // leaves the recovery notices below to explain what
             // follows instead of a frame that cannot prove its claim.
             let loop_id = session.agent_loop.session_id().clone();
+            // Where the replay starts, for the resume fold: everything
+            // from here through the counts row below is replayed head,
+            // and the first `fit_scroll` with real geometry folds it
+            // behind the frame when it stands taller than the viewport.
+            let replay_start = session.view.lines().len();
             let holds_history = {
                 let mut found = false;
                 let probe = eve_core::segments::replay_session_dir(
@@ -2276,13 +2292,29 @@ impl ChatSession {
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
                             stats.users, stats.turns, stats.summaries
                         ));
+                        // The replay stands taller than unknown geometry
+                        // until the first frame measures it: record the
+                        // fold now, settle it in `fit_scroll`. A short
+                        // replay dissolves to verbatim there.
+                        session.view.set_pending_resume_fold(replay_start);
                     }
                     // Pi-like resume manners: verbatim replay stays
                     // untouched, but a wall taller than the viewport
                     // earns a pointer to the escape hatch — `/compact`
                     // folds older turns into a summary and reports for
-                    // itself when nothing is eligible.
-                    if stats.users + stats.turns > RESUME_COMPACT_NUDGE_LINES {
+                    // itself when nothing is eligible. Rows, not turns:
+                    // one giant turn is a wall on its own, and the fold
+                    // frame carries this same pointer once geometry lands.
+                    let replayed_rows: usize = session.view.lines()[replay_start..]
+                        .iter()
+                        .map(|line| {
+                            usize::from(eve_tui::layout::entry_row_count(
+                                line,
+                                RESUME_NUDGE_ESTIMATE_WIDTH,
+                            ))
+                        })
+                        .sum();
+                    if replayed_rows > RESUME_COMPACT_NUDGE_ROWS {
                         session.view.push_system(
                             "restored history is longer than one screen — /compact folds older turns into a summary",
                         );
@@ -15080,6 +15112,95 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("/compact folds older turns")),
             "one screenful needs no pointer: {lines:?}"
+        );
+    }
+
+    /// A tall replay records its fold at open: the first `fit_scroll`
+    /// with real geometry settles it behind the frame, and the frame
+    /// carries the folded counts plus the escape pointer.
+    #[test]
+    fn tall_replay_folds_behind_the_frame() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            for turn in 0..11 {
+                type_line(&mut live, &format!("question {turn}"));
+            }
+        }
+        let mut reopened = session(&dir, None);
+        assert!(
+            reopened.view.has_pending_resume_fold(),
+            "a replayed wall waits for geometry"
+        );
+        eve_tui::layout::fit_scroll(&mut reopened.view, ratatui::layout::Rect::new(0, 0, 80, 24));
+        assert!(
+            !reopened.view.has_pending_resume_fold(),
+            "first geometry settles the resume"
+        );
+        let boundary = reopened.view.resume_fold_boundary();
+        assert!(
+            boundary.is_some(),
+            "eleven turns fold at 80x24: {:?}",
+            system_lines(&reopened)
+        );
+        let frame = reopened
+            .view
+            .resume_frame_entry()
+            .expect("a folded resume builds its frame");
+        assert!(
+            frame.text.contains("user line(s)") && frame.text.contains("assistant turn(s)"),
+            "the frame reports the folded counts: {frame:?}"
+        );
+        assert!(
+            frame
+                .text
+                .contains("/compact folds older turns into a summary"),
+            "the frame carries the escape pointer: {frame:?}"
+        );
+    }
+
+    /// A short replay settles to verbatim at first geometry: pending
+    /// clears, no boundary, no frame — the quiet resume is untouched.
+    #[test]
+    fn short_replay_settles_verbatim() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            type_line(&mut live, "one question");
+        }
+        let mut reopened = session(&dir, None);
+        assert!(reopened.view.has_pending_resume_fold());
+        eve_tui::layout::fit_scroll(&mut reopened.view, ratatui::layout::Rect::new(0, 0, 80, 24));
+        assert_eq!(
+            reopened.view.resume_fold_boundary(),
+            None,
+            "a replay that fits leaves no fold"
+        );
+        assert_eq!(reopened.view.resume_frame_entry(), None);
+    }
+
+    /// One giant turn is a wall on its own: the nudge counts rendered
+    /// rows, not turns, so a two-turn session with a 5 000-character
+    /// question still earns the pointer. The old turn-count rule sat
+    /// quiet here (2 against 20) while the paint drowned.
+    #[test]
+    fn giant_single_turn_earns_the_nudge() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            type_line(&mut live, &format!("question {}", "x".repeat(5000)));
+        }
+        let reopened = session(&dir, None);
+        let lines = system_lines(&reopened);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("/compact folds older turns")),
+            "a single giant turn earns the pointer: {lines:?}"
+        );
+        assert!(
+            reopened.view.has_pending_resume_fold(),
+            "and waits for geometry like any replay"
         );
     }
 
