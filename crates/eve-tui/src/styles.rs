@@ -146,7 +146,12 @@ impl NamedColor {
     /// field.
     fn parse(name: &str) -> Option<Self> {
         use NamedColor::*;
-        let normalized = name.to_ascii_lowercase().replace(['-', ' '], "");
+        // Lowercase, then drop every separator the doc advertises:
+        // dash, underscore, and space. The shipped theme files use
+        // the no-separator form ("lightyellow"); the doc and the
+        // `light_blue`/`DARK_GRAY`/`dark gray` spellings the operator
+        // types both have to resolve to the same color.
+        let normalized = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
         Some(match normalized.as_str() {
             "black" => Black,
             "red" => Red,
@@ -536,6 +541,86 @@ fn overlay_assign(overlay: &mut RolesOverlay, name: &str, spec: StyleSpec) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Round-trip: every separator the doc advertises and every case
+    /// the operator types resolves to one of the sixteen colors. The
+    /// shipped theme files use the no-separator form; the doc promises
+    /// underscore / dash / space as alternative spellings, and the
+    /// implementation only handled dash and space. Pin every form here
+    /// so a future parser regression fails the gate.
+    #[test]
+    fn parse_accepts_every_separator_and_case() {
+        // The doc means separators *between* compound words, not
+        // inside single words, so the spellings are the obvious
+        // ones the operator types (`light-blue` / `light_blue` / etc.)
+        // and uppercase. Every variant must resolve to the same
+        // color the bare form does.
+        let cases: &[(&str, &[&str])] = &[
+            ("gray", &["gray", "GRAY"]),
+            ("grey", &["grey", "GREY"]),
+            (
+                "darkgray",
+                &["darkgray", "dark-gray", "dark_gray", "DARKGRAY"],
+            ),
+            (
+                "darkgrey",
+                &["darkgrey", "dark-grey", "dark_grey", "DARKGREY"],
+            ),
+            (
+                "lightred",
+                &["lightred", "light-red", "light_red", "LIGHTRED"],
+            ),
+            (
+                "lightgreen",
+                &["lightgreen", "light-green", "light_green", "LIGHTGREEN"],
+            ),
+            (
+                "lightyellow",
+                &["lightyellow", "light-yellow", "light_yellow", "LIGHTYELLOW"],
+            ),
+            (
+                "lightblue",
+                &["lightblue", "light-blue", "light_blue", "LIGHTBLUE"],
+            ),
+            (
+                "lightmagenta",
+                &[
+                    "lightmagenta",
+                    "light-magenta",
+                    "light_magenta",
+                    "LIGHTMAGENTA",
+                ],
+            ),
+            (
+                "lightcyan",
+                &["lightcyan", "light-cyan", "light_cyan", "LIGHTCYAN"],
+            ),
+        ];
+        for (variant, spellings) in cases {
+            let p0 = NamedColor::parse(variant).unwrap_or_else(|| panic!("{variant}"));
+            for spelling in spellings.iter() {
+                assert!(
+                    NamedColor::parse(spelling).is_some(),
+                    "the doc promises {spelling:?} (variant {variant}) parses"
+                );
+                assert_eq!(
+                    NamedColor::parse(spelling).unwrap(),
+                    p0,
+                    "spelling {spelling:?} matched wrong color (variant {variant})"
+                );
+            }
+        }
+        // The single-word colors are trivially sep-free; pin a
+        // case-insensitive sample.
+        for variant in [
+            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        ] {
+            assert_eq!(
+                NamedColor::parse(variant).unwrap(),
+                NamedColor::parse(&variant.to_uppercase()).unwrap(),
+                "{variant} is case-insensitive"
+            );
+        }
+    }
 
     #[test]
     fn defaults_name_every_role() {

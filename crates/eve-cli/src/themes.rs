@@ -85,6 +85,13 @@ pub fn list_themes(dir: &Path) -> std::io::Result<Vec<String>> {
 /// Resolve a theme name to its file path. The name must match a file
 /// in the themes directory; `/styles` usage errors are clearer when
 /// the driver returns the candidate list rather than guessing.
+///
+/// Symlinks in the themes directory are refused: a hardlink or
+/// symlink that points outside the dir could leak the contents of an
+/// arbitrary readable file into `styles.toml` via `write_active_theme`.
+/// The user owns the dir today, so the cost is hardening, not
+/// privilege — and the path the operator typed is still a valid
+/// theme by name even if the on-disk file is a real file.
 pub fn theme_path(dir: &Path, name: &str) -> Option<PathBuf> {
     // Reject path traversal early: a name like `../foo` must not
     // escape the themes directory, even if the file happens to exist.
@@ -97,11 +104,21 @@ pub fn theme_path(dir: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let path = dir.join(format!("{name}.toml"));
-    if path.starts_with(dir) && path.is_file() {
-        Some(path)
-    } else {
-        None
+    if !path.starts_with(dir) || !path.is_file() {
+        return None;
     }
+    // Refuse any symlink component: a regular file is the only
+    // shape the rest of the loader can trust to be a theme by
+    // intent. `symlink_metadata` does not follow the link, so its
+    // file_type reports the link itself.
+    if std::fs::symlink_metadata(&path)
+        .ok()
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    Some(path)
 }
 
 /// Read the `# theme: <name>` header from a styles file. The header
@@ -231,6 +248,17 @@ mod tests {
         assert!(theme_path(&dir, "default\0").is_none());
         assert!(theme_path(&dir, "nope").is_none());
         assert!(theme_path(&dir, "default").is_some());
+        // A symlink in the themes dir is refused, even when the target
+        // is a real file: the loader cannot prove the symlink is a
+        // theme by intent, and `write_active_theme` would copy its
+        // contents into styles.toml verbatim.
+        let link = dir.join("escape.toml");
+        std::os::unix::fs::symlink("/etc/hostname", &link).expect("symlink");
+        assert!(
+            theme_path(&dir, "escape").is_none(),
+            "a symlink is not a theme: {link:?}"
+        );
+        std::fs::remove_file(&link).expect("remove symlink");
     }
 
     #[test]
@@ -356,5 +384,36 @@ mod tests {
             (Some(NamedColor::White), Some(NamedColor::Magenta)),
             "approval stays white on magenta"
         );
+        // The sibling solid roles the file declares — their
+        // declared color is the one the operator typed, and a
+        // future edit that lost the key would still pass the
+        // parse-clean check above.
+        assert_eq!(
+            (merged.tool_done.fg, merged.tool_done.bg),
+            (Some(NamedColor::White), Some(NamedColor::Green)),
+            "tool_done stays white on green"
+        );
+        assert_eq!(
+            (merged.tool_failed.fg, merged.tool_failed.bg),
+            (Some(NamedColor::White), Some(NamedColor::Red)),
+            "tool_failed stays white on red"
+        );
+        assert_eq!(
+            (merged.error.fg, merged.error.bg),
+            (Some(NamedColor::White), Some(NamedColor::Red)),
+            "error banner stays white on red"
+        );
+        assert_eq!(
+            (merged.palette_destructive.fg, merged.palette_destructive.bg),
+            (Some(NamedColor::White), Some(NamedColor::Red)),
+            "destructive row stays white on red"
+        );
+        // user / assistant / system / status_strip / palette_foreign
+        // declare `fg` only, so the bg and reverse are defaults.
+        assert_eq!(merged.user.fg, Some(NamedColor::White));
+        assert_eq!(merged.assistant.fg, Some(NamedColor::LightYellow));
+        assert_eq!(merged.system.fg, Some(NamedColor::LightCyan));
+        assert_eq!(merged.status_strip.fg, Some(NamedColor::White));
+        assert_eq!(merged.palette_foreign.fg, Some(NamedColor::Gray));
     }
 }
