@@ -277,10 +277,23 @@ fn interpret_inline(line: &str, out: &mut String, at: &mut usize, runs: &mut Vec
     // permit — on every line of every message, on every frame.
     let mut cursor = 0usize;
     while cursor < line.len() {
-        let character = line[cursor..]
-            .chars()
-            .next()
-            .expect("a cursor advanced by a whole char is on a char boundary");
+        // Every closer below is ASCII, so every arm lands on a char
+        // boundary and this `None` arm is unreachable today — but a
+        // future multi-byte closer must degrade to U+FFFD, not panic
+        // on the slice. A cursor that somehow sits mid-char emits
+        // one replacement char per byte and steps on.
+        let tail = match line.get(cursor..) {
+            Some(tail) => tail,
+            None => {
+                out.push('\u{FFFD}');
+                *at += 1;
+                cursor += 1;
+                continue;
+            }
+        };
+        let Some(character) = tail.chars().next() else {
+            break;
+        };
         match character {
             // `[text](url)` link. The text is rendered underlined; the
             // url is stored verbatim on the run for the host to decide
@@ -653,6 +666,48 @@ mod tests {
     #[test]
     fn degenerate_lines_are_stable() {
         for source in ["", "**", "**`", "`*", "****", "#", "# ", "-", ">"] {
+            let parsed = interpret(source);
+            assert!(
+                parsed.runs.iter().all(|run| run.start <= run.end),
+                "{source:?} produced an inverted run"
+            );
+            assert!(
+                parsed
+                    .runs
+                    .iter()
+                    .all(|run| { parsed.text.chars().count() >= run.end }),
+                "{source:?} produced a run past the end of the text"
+            );
+        }
+    }
+
+    /// Multi-byte chars wedged against every closing marker stay
+    /// stable: no panic, no inverted run, no run past the text. The
+    /// cursor-advance invariant (`line.get(cursor..)`) only ever sees
+    /// boundaries on these inputs, but they are the exact class that
+    /// would break it if a future closer ever landed mid-char.
+    #[test]
+    fn multibyte_against_every_closer_is_stable() {
+        for source in [
+            "é**bold**é",
+            "**bé**",
+            "**é**",
+            "é*italic*é",
+            "*é*",
+            "é`code`é",
+            "`é`",
+            "é[text](http://x)é",
+            "[é](http://x)",
+            "[text](http://é)",
+            "é**",
+            "**é",
+            "é`",
+            "`é",
+            "é*",
+            "*é",
+            "é[unclosed",
+            "[unclosedé",
+        ] {
             let parsed = interpret(source);
             assert!(
                 parsed.runs.iter().all(|run| run.start <= run.end),
