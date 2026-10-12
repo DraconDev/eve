@@ -3541,7 +3541,7 @@ impl ChatSession {
             return KeyResult::redraw();
         }
         if key == InputKey::ControlL {
-            let result = self.open_model_picker();
+            let result = self.open_model_or_providers();
             if result.redraw {
                 draw(&self.view);
             }
@@ -6237,7 +6237,7 @@ impl ChatSession {
             // the Ctrl+L chord (T06): a slash line and a keystroke
             // must reach the same state, or "the picker" becomes two
             // pickers that drift apart one row at a time.
-            self.open_model_picker();
+            self.open_model_or_providers();
             return;
         }
         let Some(live) = self.live.as_mut() else {
@@ -6493,6 +6493,42 @@ impl ChatSession {
                 KeyResult::redraw()
             }
         }
+    }
+
+    /// The `/model` + Ctrl+L entry point: the model picker, unless
+    /// there is nothing worth picking — no catalogs, a dead live
+    /// pair, or a single row that is the live pair itself. Those
+    /// three states browse providers instead, where every row is
+    /// something the operator can do. `open_model_picker` stays the
+    /// raw builder for callers that already know what they want
+    /// (post-fetch display, direct tests).
+    fn open_model_or_providers(&mut self) -> KeyResult {
+        let catalogs = self.authed_catalogs();
+        let live = match self.live.as_ref() {
+            Some(live) => live,
+            None => return self.open_model_picker(),
+        };
+        if catalogs.is_empty() {
+            return self.open_provider_picker();
+        }
+        // The live pair just proved itself dead: offering a model
+        // list headed by a refused transport is the lie the picker
+        // must not tell. Providers and login live one picker away.
+        if self.live_failure.is_some() {
+            return self.open_provider_picker();
+        }
+        // A single row that *is* the live pair offers no choice —
+        // Enter would no-op with "already active". Browse providers
+        // instead, where every row is something the operator can do.
+        let mut rows = catalogs
+            .iter()
+            .flat_map(|(provider, ids)| ids.iter().map(move |id| (provider.as_str(), id.as_str())));
+        if let (Some((provider, id)), None) = (rows.next(), rows.next()) {
+            if provider == live.name && id == live.model {
+                return self.open_provider_picker();
+            }
+        }
+        self.open_model_picker()
     }
 
     fn open_model_picker(&mut self) -> KeyResult {
@@ -14401,6 +14437,63 @@ mod tests {
             chat.view.palette().is_provider_picker(),
             "chord with no cache browses providers too"
         );
+    }
+
+    /// A one-row picker holding only the live pair offers no choice
+    /// (Enter would no-op with "already active"), so it browses
+    /// providers instead: every row there is something to do. This is
+    /// the operator's exact daily state — one cached dead model.
+    #[test]
+    fn single_current_row_opens_providers_not_a_one_row_picker() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_A_API_KEY=key-a\n",
+        );
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1"]}"#)
+            .expect("catalog writes");
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m1")));
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        assert!(
+            chat.view.palette().is_provider_picker(),
+            "one live row is no choice: browse providers"
+        );
+    }
+
+    /// A live pair that just failed gets no model list headed by its
+    /// own refused row: the failure already proved that surface a lie,
+    /// so /model browses providers even with full catalogs.
+    #[test]
+    fn dead_live_pair_opens_providers_despite_cached_models() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1","m2"]}"#)
+            .expect("catalog writes");
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        type_line(&mut chat, "hello there");
+        assert!(
+            chat.live_failure.is_some(),
+            "port 9 refuses, so the failure is recorded"
+        );
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        assert!(
+            chat.view.palette().is_provider_picker(),
+            "a dead live pair browses providers, not models"
+        );
+        let _ = &mut draw;
     }
 
     /// A tiny GET stub: accept one connection, read to the blank
