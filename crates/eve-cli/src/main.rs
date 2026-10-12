@@ -3330,7 +3330,7 @@ fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
         Ok(response) if response.status == 200 => {
             match parse_registry_ids(provider, &response.body) {
                 Ok(ids) if !ids.is_empty() => {
-                    write_model_cache(provider, &ids);
+                    session::write_model_cache(provider, &ids);
                     session::write_catalog_meta(provider, now_unix_secs(), url);
                     let rates = extract_overlay_rates(provider, &response.body);
                     if !rates.is_empty() {
@@ -3363,34 +3363,6 @@ fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
         println!("{id}");
     }
     eprintln!("{} stale model(s) from cache ({reason})", cached.len());
-}
-
-/// Writes the `{"ids": [...]}` cache both catalog paths share.
-/// Registry and vendor agree on bytes so `/model` and the web
-/// never care which refresh wrote them.
-fn write_model_cache(provider: &str, ids: &[String]) {
-    let mut cached = String::from("{\"ids\":[");
-    for (index, id) in ids.iter().enumerate() {
-        if index > 0 {
-            cached.push(',');
-        }
-        // `esc` already emits the surrounding quotes: wrapping again
-        // produced `""id""`, invalid JSON that `read_catalog` rejects
-        // and `discover_live` silently drops (echo fallback forever).
-        cached.push_str(&eve_provider::esc(id));
-    }
-    cached.push_str("]}");
-    let cache = session::catalog_path(provider);
-    if let Some(parent) = cache.parent() {
-        std::fs::create_dir_all(parent).unwrap_or_else(|error| {
-            eprintln!("catalog cache dir: {error}");
-            std::process::exit(1);
-        });
-    }
-    std::fs::write(&cache, cached).unwrap_or_else(|error| {
-        eprintln!("catalog cache write: {error}");
-        std::process::exit(1);
-    });
 }
 
 /// Accumulated usage ledger for one session root, as data.
@@ -3553,7 +3525,7 @@ fn run_models(provider: &str, force_refresh: bool) {
         std::process::exit(1);
     });
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-    write_model_cache(provider, &ids);
+    session::write_model_cache(provider, &ids);
     for id in &ids {
         println!("{id}");
     }

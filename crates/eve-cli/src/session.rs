@@ -7425,6 +7425,34 @@ pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::Hash
     set
 }
 
+/// Writes the `{"ids": [...]}` cache both catalog paths share.
+/// Registry and vendor agree on bytes so `/model` and the web
+/// never care which refresh wrote them.
+pub(crate) fn write_model_cache(provider: &str, ids: &[String]) {
+    let mut cached = String::from("{\"ids\":[");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            cached.push(',');
+        }
+        // `esc` already emits the surrounding quotes: wrapping again
+        // produced `""id""`, invalid JSON that `read_catalog` rejects
+        // and `discover_live` silently drops (echo fallback forever).
+        cached.push_str(&eve_provider::esc(id));
+    }
+    cached.push_str("]}");
+    let cache = catalog_path(provider);
+    if let Some(parent) = cache.parent() {
+        std::fs::create_dir_all(parent).unwrap_or_else(|error| {
+            eprintln!("catalog cache dir: {error}");
+            std::process::exit(1);
+        });
+    }
+    std::fs::write(&cache, cached).unwrap_or_else(|error| {
+        eprintln!("catalog cache write: {error}");
+        std::process::exit(1);
+    });
+}
+
 /// Pricing overlay path: registry price rows for one provider,
 /// written by `eve models` on cost-bearing registry fetches,
 /// sitting beside the `catalog-<provider>.json` cache.
@@ -14390,11 +14418,23 @@ mod tests {
             "m1".to_string(),
             "model with spaces & \"quotes\"".to_string(),
         ];
-        crate::write_model_cache("mock", &ids);
+        write_model_cache("mock", &ids);
         assert_eq!(
             read_catalog("mock"),
             ids,
             "the cache bytes survive the round trip"
+        );
+        // Dashed providers land in the underscored file the picker
+        // reads, or the picker would show a stale cache forever.
+        write_model_cache("mock-b", &ids);
+        assert_eq!(
+            read_catalog("mock-b"),
+            ids,
+            "the dashed provider round-trips too"
+        );
+        assert!(
+            home.as_path().join("catalog-mock_b.json").is_file(),
+            "the dashed provider lands in the underscored file the picker reads"
         );
     }
 
@@ -15336,6 +15376,46 @@ mod tests {
             .argument_hint
             .clone();
         assert_eq!(hint, "current", "the row sheds the failure word: {hint:?}");
+        server.join().expect("server thread exits");
+    }
+
+    /// Selecting a picker row switches the live pair and the next prompt
+    /// answers through the selected pair. The foreign provider's adapter
+    /// is built from its stored base URL (`adapter_for`), so pointing
+    /// that URL at a stub server proves the whole select-to-answer path
+    /// provider-agnostically: pick mock_b/n1, ask, get the stub's words.
+    #[test]
+    fn picker_select_switches_live_pair_and_next_prompt_answers() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let dir = scratch();
+        let home = scratch();
+        let creds = home.join("credentials.env");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        let (base_url, _bodies, server) = script_server(vec![sse_text_turn("stub says hi")]);
+        eve_config::credentials::store(&creds, "mock-a", "k", "http://127.0.0.1:9/")
+            .expect("login stores a");
+        eve_config::credentials::store(&creds, "mock-b", "k", &base_url).expect("login stores b");
+        std::fs::write(home.join("catalog-mock_a.json"), r#"{"ids":["m1"]}"#).expect("catalog a");
+        std::fs::write(home.join("catalog-mock_b.json"), r#"{"ids":["n1"]}"#).expect("catalog b");
+        let mut chat = session(&dir, Some(mock_live_on("m1", "http://127.0.0.1:9/")));
+        // The session starts on mock-a, which is dead; the picker row
+        // for mock-b/n1 is one Down away from the current row.
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_model_picker());
+        let mut noop = |_: &ChatView| {};
+        chat.handle_key(InputKey::Down, &mut noop);
+        chat.handle_key(InputKey::Enter, &mut noop);
+        {
+            let live = chat.live.as_ref().expect("live");
+            assert_eq!(live.name, "mock_b", "the row switched providers");
+            assert_eq!(live.model, "n1", "and the row switched models");
+        }
+        type_line(&mut chat, "hello there");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("stub says hi"),
+            "the next prompt answered through the selected pair: {text:?}"
+        );
         server.join().expect("server thread exits");
     }
 
