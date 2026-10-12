@@ -1039,13 +1039,15 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let base = serve_multi(2, Arc::clone(&hits), |n, stream| {
             if n == 1 {
-                // Headers plus one valid chunk, then the peer
-                // vanishes: no Content-Length, no `[DONE]`.
+                // Headers plus an empty-delta chunk, then the peer
+                // vanishes: no Content-Length, no `[DONE]`. A
+                // content-bearing truncation now synthesizes Stop
+                // (marker-less close after content), so to exercise
+                // the retry path the first attempt must deliver
+                // *no* content before truncation.
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 stream.write_all(head.as_bytes()).expect("mock writes");
-                let chunk = sse_data(
-                    r#"{"choices":[{"delta":{"content":"Hello, "},"finish_reason":null}]}"#,
-                );
+                let chunk = sse_data(r#"{"choices":[{"delta":{},"finish_reason":null}]}"#);
                 stream.write_all(chunk.as_bytes()).expect("mock writes");
                 stream.flush().expect("mock flushes");
                 return; // drop: client sees a truncated stream

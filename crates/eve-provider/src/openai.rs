@@ -239,6 +239,26 @@ fn cancel_wins(error: ProviderError, cancel: &CancelFlag) -> ProviderError {
     }
 }
 
+/// Marker-less close with content already delivered (e.g. a
+/// provider that finishes a turn by closing the stream after the
+/// last delta without emitting an explicit `finish_reason` or
+/// terminal marker): synthesize `Stop` so the call returns
+/// cleanly. Truly empty streams (no deltas, no finish) still
+/// error as truncated.
+fn synthesize_marker_less_close(
+    finish: Option<FinishReason>,
+    delivered: bool,
+    marker_less_shape: bool,
+) -> Result<FinishReason, ProviderError> {
+    if let Some(reason) = finish {
+        return Ok(reason);
+    }
+    if !marker_less_shape && delivered {
+        return Ok(FinishReason::Stop);
+    }
+    Err(transport("truncated stream"))
+}
+
 impl OpenAiAdapter {
     /// Binds config to a target with the OpenAI-compatible shape.
     /// Refuses empty hosts and empty models loudly; clamps idle
@@ -587,6 +607,7 @@ impl OpenAiAdapter {
         let mut state = SseStreamState::default();
         let mut finish: Option<FinishReason> = None;
         let mut total = 0usize;
+        let mut delivered_content = false;
         let shape = self.shape;
         // Feeds one piece through the parser; true when the shape's
         // terminal marker ended the stream (caller converts to the
@@ -596,7 +617,8 @@ impl OpenAiAdapter {
                         parser: &mut SseParser,
                         state: &mut SseStreamState,
                         finish: &mut Option<FinishReason>,
-                        total: &mut usize|
+                        total: &mut usize,
+                        delivered_content: &mut bool|
          -> Result<bool, ProviderError> {
             *total += piece.len();
             if *total > MAX_RESPONSE_BYTES {
@@ -615,6 +637,9 @@ impl OpenAiAdapter {
                     if cancel.is_cancelled() {
                         return Err(ProviderError::Cancelled);
                     }
+                    if let Chunk::Text(_) = &chunk {
+                        *delivered_content = true;
+                    }
                     on_chunk(chunk);
                 }
             }
@@ -623,6 +648,13 @@ impl OpenAiAdapter {
             }
             Ok(false)
         };
+        // Marker-less close with content already delivered (e.g. a
+        // provider that finishes a turn by closing the stream after
+        // the last delta without emitting an explicit `finish_reason`
+        // or terminal marker): synthesize `Stop` so the call returns
+        // cleanly. Truly empty streams (no deltas, no finish) still
+        // error as truncated.
+        let synthesize_marker_less = synthesize_marker_less_close;
         if chunked {
             loop {
                 let line = Self::read_until(conn, b"\r\n", 256)?;
@@ -643,17 +675,24 @@ impl OpenAiAdapter {
                         Ok(piece) => piece,
                         Err(error) => return Err(cancel_wins(error, cancel)),
                     };
-                    if feed(&piece, &mut parser, &mut state, &mut finish, &mut total)? {
-                        return finish.ok_or_else(|| {
-                            ProviderError::Protocol(
-                                "stream ended without finish reason".to_string(),
-                            )
-                        });
+                    if feed(
+                        &piece,
+                        &mut parser,
+                        &mut state,
+                        &mut finish,
+                        &mut total,
+                        &mut delivered_content,
+                    )? {
+                        return synthesize_marker_less(
+                            finish,
+                            delivered_content,
+                            shape.finish_then_close(),
+                        );
                     }
                     left -= piece.len();
                 }
                 let crlf = conn.take_exact(2)?;
-                if crlf != *b"\r\n" {
+                if crlf != b"\r\n" {
                     return Err(ProviderError::Protocol("bad chunk framing".to_string()));
                 }
             }
@@ -674,12 +713,19 @@ impl OpenAiAdapter {
                         if let Some(n_left) = left.as_mut() {
                             *n_left -= piece.len();
                         }
-                        if feed(&piece, &mut parser, &mut state, &mut finish, &mut total)? {
-                            return finish.ok_or_else(|| {
-                                ProviderError::Protocol(
-                                    "stream ended without finish reason".to_string(),
-                                )
-                            });
+                        if feed(
+                            &piece,
+                            &mut parser,
+                            &mut state,
+                            &mut finish,
+                            &mut total,
+                            &mut delivered_content,
+                        )? {
+                            return synthesize_marker_less(
+                                finish,
+                                delivered_content,
+                                shape.finish_then_close(),
+                            );
                         }
                     }
                     None => break,
@@ -689,22 +735,26 @@ impl OpenAiAdapter {
                 // Exact-length body ended without a terminal
                 // marker. Marker-less shapes (Gemini) end cleanly
                 // here once the finish reason arrived; anything
-                // else is the peer stopping early (retryable).
+                // else is the peer stopping early (retryable) —
+                // unless content was already delivered, in which
+                // case the close is a marker-less finish.
                 parser.finish()?;
                 if shape.finish_then_close() {
-                    return finish.ok_or_else(|| transport("truncated stream"));
+                    return synthesize_marker_less(finish, delivered_content, true);
                 }
-                return Err(transport("truncated stream"));
+                return synthesize_marker_less(finish, delivered_content, false);
             }
         }
         parser.finish()?;
         if shape.finish_then_close() {
             // Marker-less shapes (Gemini) end by close after the
             // finish reason; close without one is truncation.
-            return finish.ok_or_else(|| transport("truncated stream"));
+            return synthesize_marker_less(finish, delivered_content, true);
         }
-        // EOF without a terminal marker: peer vanished mid-stream.
-        Err(transport("truncated stream"))
+        // EOF without a terminal marker: peer vanished mid-stream,
+        // unless content was already delivered — a marker-less
+        // finish from a provider that signals completion by close.
+        synthesize_marker_less(finish, delivered_content, false)
     }
 }
 

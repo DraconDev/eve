@@ -505,7 +505,11 @@ fn garbage_status_line_is_protocol_error() {
 }
 
 #[test]
-fn stream_closing_before_done_is_truncated() {
+fn stream_closing_after_content_is_a_marker_less_finish() {
+    // A provider that finishes a turn by closing the stream after
+    // the last delta (no `[DONE]`, no `finish_reason`) is a
+    // marker-less completion: the parser finished cleanly and
+    // content was delivered, so the turn returns `Ok(Stop)`.
     let body = sse_data(r#"{"choices":[{"delta":{"content":"half"},"finish_reason":null}]}"#);
     let mock = serve(move |_, stream| {
         stream
@@ -520,17 +524,38 @@ fn stream_closing_before_done_is_truncated() {
     });
     let adapter = adapter(&mock);
     let (chunks, outcome) = collect(&adapter, &request(), &CancelFlag::new());
-    // Exact-length body ended without `[DONE]`: the peer stopped
-    // early — Transport (retryable), never a framing verdict.
+    assert!(matches!(outcome, Ok(FinishReason::Stop)), "got {outcome:?}");
+    assert_eq!(
+        chunks,
+        vec![Chunk::Text("half".to_string())],
+        "got {chunks:?}"
+    );
+}
+
+#[test]
+fn stream_closing_with_no_content_is_still_truncated() {
+    // A stream that closes without any deltas and without a
+    // finish reason is genuinely truncated: the synthesis only
+    // applies when content was already delivered.
+    let body = sse_data(r#"{"choices":[{"delta":{},"finish_reason":null}]}"#);
+    let mock = serve(move |_, stream| {
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    });
+    let adapter = adapter(&mock);
+    let (chunks, outcome) = collect(&adapter, &request(), &CancelFlag::new());
     assert!(
         matches!(outcome, Err(ProviderError::Transport(_))),
         "got {outcome:?}"
     );
-    assert_eq!(
-        chunks.len(),
-        1,
-        "partial chunks still delivered, got {chunks:?}"
-    );
+    assert!(chunks.is_empty(), "no content delivered, got {chunks:?}");
 }
 
 #[test]
