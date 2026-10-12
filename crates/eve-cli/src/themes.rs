@@ -152,7 +152,7 @@ pub fn build_theme_palette(
 ) -> Vec<eve_frontend::view::PaletteCommand> {
     use eve_frontend::view::PaletteCommand;
     const DESCRIPTIONS: &[(&str, &str)] = &[
-        ("default", "medium contrast, the daily look"),
+        ("default", "dark semantic roles, the daily look"),
         ("solarized", "warm, muted colors for dim rooms"),
         ("high-contrast", "bold, bright, accessibility-first"),
         ("mono", "no color, just bold/italic/reverse"),

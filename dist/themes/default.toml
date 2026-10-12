@@ -1,8 +1,9 @@
-# Eve default theme — medium contrast with clear role hierarchy.
-# Foreground colors are bright enough to read on dark terminals without
-# being neon; bold and italic carry the weight. The approval prompt is
-# the only thing that uses a background, because it must grab attention
-# above anything else on screen.
+# Eve default theme — dark semantic with clear role hierarchy.
+# Designed for dark terminals: every role is a bright foreground with
+# no background, so the terminal's own dark ground carries the contrast;
+# bold and italic carry the weight. The approval prompt is the only
+# thing that uses reverse, because it must grab attention above
+# anything else on screen.
 #
 # Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
@@ -25,9 +26,11 @@ cancelled = { italic = true, fg = "yellow" }
 # so a glance at the tool row tells you the state without reading.
 tool_running = { bold = true, fg = "lightcyan" }
 tool_done = { fg = "lightgreen" }
-tool_failed = { bold = true, fg = "red" }
+# Pure red is dim on a dark ground, so the failed row carries lightred:
+# a glance at the tool row still tells you the state without reading.
+tool_failed = { bold = true, fg = "lightred" }
 
-# Approval prompt — the one place a background earns its keep.
+# Approval prompt — the one place reverse earns its keep.
 approval_prompt = { reverse = true, bold = true }
 
 # Status strip — one row, always present, deliberately quiet.
@@ -36,7 +39,9 @@ status_strip = { dim = true }
 # Command palette
 palette_current = { reverse = true, bold = true }
 palette_destructive = { bold = true, fg = "red" }
-palette_foreign = { fg = "darkgray" }
+# Dark gray is near-invisible on a dark ground; foreign rows stay quiet
+# with plain gray instead of disappearing entirely.
+palette_foreign = { fg = "gray" }
 
 # Generic banner base
 banner = { fg = "white" }
