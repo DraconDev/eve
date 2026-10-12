@@ -15339,16 +15339,6 @@ mod tests {
         server.join().expect("server thread exits");
     }
 
-    /// /resume into a session with stored state: every restoration
-    /// notice survives the journal replay. Before the fix,
-    /// `apply_ui_state` pushed its lines, the immediately-following
-    /// `replay_current_journal()` cleared the transcript, and only
-    /// the final `resumed session …` line was visible.
-    ///
-    /// One session, two opens — the first writes a stored name via
-    /// /name, the second picks the resume by session id and proves
-    /// the restoration notice made it past the replay.
-    #[test]
     /// `apply_ui_state` returns the user-visible notices it would
     /// have pushed, instead of pushing them itself, so callers can
     /// re-push them after a `replay_current_journal` clears the
