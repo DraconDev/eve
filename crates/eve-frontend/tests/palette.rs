@@ -1606,3 +1606,62 @@ fn model_picker_dispatch_matches_row_name_case_insensitively() {
         other => panic!("expected a dispatch, got {other:?}"),
     }
 }
+
+/// A provider picker routes Enter to SelectProvider, never to a slash
+/// dispatch: provider names are not slash commands and must not reach
+/// the registry. A filter matching nothing is Updated, not a dispatch.
+#[test]
+fn provider_picker_selects_by_name_never_dispatches() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![
+        PaletteCommand::new(
+            "openai",
+            "needs login",
+            "https://api.openai.com/v1",
+            "openai",
+            "provider",
+            "known",
+            false,
+        ),
+        PaletteCommand::new(
+            "ollama",
+            "needs login",
+            "http://localhost:11434/v1",
+            "ollama",
+            "provider",
+            "known",
+            false,
+        ),
+    ]);
+    palette.open_providers(palette.commands().to_vec());
+    assert!(palette.is_provider_picker());
+    assert!(palette.is_model_picker(), "providers reuse the model modal");
+    for c in "ollama".chars() {
+        palette.handle_key(InputKey::Char(c));
+    }
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::SelectProvider(name) => assert_eq!(name, "ollama"),
+        other => panic!("expected a provider selection, got {other:?}"),
+    }
+    assert!(!palette.is_open(), "the picker closes on select");
+}
+
+/// A model picker is not a provider picker and vice versa: the render
+/// chrome branches on the distinction, so the predicate must be exact.
+#[test]
+fn provider_predicate_distinguishes_model_rows() {
+    use eve_frontend::view::{InputKey, PaletteAction, PaletteCommand};
+    let mut palette = eve_frontend::view::CommandPalette::new(vec![PaletteCommand::new(
+        "m1", "current", "mock", "mock", "model", "cached", false,
+    )]);
+    palette.open_models(palette.commands().to_vec());
+    assert!(palette.is_model_picker());
+    assert!(
+        !palette.is_provider_picker(),
+        "model rows are not provider rows"
+    );
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/model mock m1"),
+        other => panic!("model rows still dispatch, got {other:?}"),
+    }
+}

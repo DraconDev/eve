@@ -99,6 +99,40 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Every provider the picker can offer, in display order: canonical
+/// name plus default endpoint (`None` = custom endpoint, the operator
+/// supplies the URL at login). Single source of truth — the match arms
+/// above own the URLs; this table only names which arms the surface
+/// advertises, so a new provider is one arm plus one row here.
+/// `loopback` is the local smoke provider eve itself documents for
+/// offline use; it has no default because its port is the operator's.
+pub fn known_providers() -> Vec<(&'static str, Option<&'static str>)> {
+    vec![
+        ("openai", Some("https://api.openai.com/v1")),
+        ("anthropic", Some("https://api.anthropic.com")),
+        ("gemini", Some("https://generativelanguage.googleapis.com")),
+        ("deepseek", Some("https://api.deepseek.com/v1")),
+        ("xai", Some("https://api.x.ai/v1")),
+        ("groq", Some("https://api.groq.com/openai/v1")),
+        ("mistral", Some("https://api.mistral.ai/v1")),
+        ("openrouter", Some("https://openrouter.ai/api/v1")),
+        ("together", Some("https://api.together.xyz/v1")),
+        ("fireworks", Some("https://api.fireworks.ai/inference/v1")),
+        ("cerebras", Some("https://api.cerebras.ai/v1")),
+        ("moonshot", Some("https://api.moonshot.ai/v1")),
+        ("minimax", Some("https://api.minimax.io/v1")),
+        (
+            "qwen",
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+        ),
+        ("zai", Some("https://api.z.ai/api/paas/v4")),
+        ("nvidia", Some("https://integrate.api.nvidia.com/v1")),
+        ("ollama", Some("http://localhost:11434/v1")),
+        ("lmstudio", Some("http://localhost:1234/v1")),
+        ("loopback", None),
+    ]
+}
+
 /// Per-event state for typed SSE streams (Anthropic): the most
 /// recent `event:` field value, empty when none seen yet.
 #[derive(Debug, Default)]

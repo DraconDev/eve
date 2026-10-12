@@ -23,5 +23,6 @@ pub use provider::{
     MAX_WIRE_TOOL_NAME_BYTES,
 };
 pub use shapes::{
-    default_base_url, shape_for_provider, ApiShape, SseStreamState, ANTHROPIC_DEFAULT_MAX_TOKENS,
+    default_base_url, known_providers, shape_for_provider, ApiShape, SseStreamState,
+    ANTHROPIC_DEFAULT_MAX_TOKENS,
 };

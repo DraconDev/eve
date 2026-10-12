@@ -339,6 +339,10 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
     let filtered = palette.filtered();
     let selected = palette.selected_index();
     let models = palette.is_model_picker();
+    // A provider picker shares the model modal but is neither: its
+    // rows name providers (not models), so the models chrome would
+    // lie about what Enter connects to.
+    let providers = palette.is_provider_picker();
 
     // Query row + one row per match + the two border rows.
     let wanted = 3 + u16::try_from(filtered.len().max(1)).unwrap_or(u16::MAX);
@@ -369,7 +373,9 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
     let query = palette.query();
     rows.push(if query.is_empty() {
         Line::from(Span::styled(
-            if models {
+            if providers {
+                "› search providers"
+            } else if models {
                 "› search models"
             } else {
                 "› filter commands"
@@ -413,7 +419,14 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
         if command.destructive {
             marks.push("destructive".to_string());
         }
-        if models {
+        if providers {
+            // `name hint — endpoint`: the category would repeat the
+            // name, and the endpoint is the fact the operator needs
+            // (custom-endpoint providers say so instead).
+            if !command.summary.is_empty() {
+                text.push_str(&format!(" — {}", command.summary));
+            }
+        } else if models {
             text.push_str(&format!("  [{}]", command.category));
         } else {
             text.push_str(&format!("  [{}]", marks.join(" ")));
@@ -463,7 +476,9 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
     }
 
     frame.render_widget(
-        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(if models {
+        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(if providers {
+            " providers — ↑/↓ select · Enter connect · Esc cancel "
+        } else if models {
             " models — ↑/↓ select · Enter apply · Esc cancel "
         } else {
             " commands "
@@ -1203,6 +1218,53 @@ mod tests {
         view.begin_assistant();
         view.append_chunk("hi there");
         view
+    }
+
+    /// The provider picker draws provider chrome, not model chrome:
+    /// the title names providers, the query hints providers, and each
+    /// row reads `name hint — endpoint` with no redundant category.
+    #[test]
+    fn a_provider_picker_draws_provider_chrome() {
+        use eve_frontend::view::PaletteCommand;
+        let mut view = SessionView::new();
+        view.palette_mut().open_providers(vec![
+            PaletteCommand::new(
+                "openai",
+                "needs login",
+                "https://api.openai.com/v1",
+                "openai",
+                "provider",
+                "known",
+                false,
+            ),
+            PaletteCommand::new(
+                "ollama",
+                "logged in",
+                "http://localhost:11434/v1",
+                "ollama",
+                "provider",
+                "known",
+                false,
+            ),
+        ]);
+        fitted(&mut view, 80, 24);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("providers —"),
+            "the title names providers: {text}"
+        );
+        assert!(
+            !text.contains("search models"),
+            "the query hint is not the models one: {text}"
+        );
+        assert!(
+            text.contains("openai needs login — https://api.openai.com/v1"),
+            "rows read name, state, endpoint: {text}"
+        );
+        assert!(
+            !text.contains("[openai]"),
+            "no redundant category bracket: {text}"
+        );
     }
 
     /// Thirty replayed lines against a 24-row terminal: the pending

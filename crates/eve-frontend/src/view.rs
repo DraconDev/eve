@@ -125,6 +125,11 @@ pub enum PaletteAction {
     Ignored,
     Close,
     Dispatch(String),
+    /// A provider-picker row was chosen. Handled directly by the
+    /// session (fetch models or guide the login), never a slash line:
+    /// provider names are not slash commands and must not reach the
+    /// registry.
+    SelectProvider(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,8 +156,24 @@ impl CommandPalette {
         self.open();
     }
 
+    /// Same modal machinery for providers; closing restores commands.
+    pub fn open_providers(&mut self, providers: Vec<PaletteCommand>) {
+        self.close();
+        self.saved_commands = Some(std::mem::replace(&mut self.commands, providers));
+        self.open();
+    }
+
     pub fn is_model_picker(&self) -> bool {
         self.saved_commands.is_some()
+    }
+
+    /// A provider picker is a model-picker-modal whose rows all carry
+    /// `surface == "provider"`. Non-empty is required: an empty row
+    /// list matches `all()` vacuously and would misroute.
+    pub fn is_provider_picker(&self) -> bool {
+        self.is_model_picker()
+            && !self.commands.is_empty()
+            && self.commands.iter().all(|c| c.surface == "provider")
     }
 
     pub fn is_open(&self) -> bool {
@@ -242,6 +263,21 @@ impl CommandPalette {
                             self.close();
                             return PaletteAction::Dispatch(line);
                         }
+                    }
+                    // The provider picker reuses the same modal: every
+                    // row carries `surface = "provider"`, and Enter
+                    // hands the name to the session, which fetches
+                    // models for logged-in providers or guides the
+                    // login for the rest. Typed text cannot create a
+                    // provider, so a filter matching nothing is just
+                    // Updated — there is no safe bare-name dispatch.
+                    if self.is_provider_picker() {
+                        if let Some(entry) = self.selected() {
+                            let name = entry.name.clone();
+                            self.close();
+                            return PaletteAction::SelectProvider(name);
+                        }
+                        return PaletteAction::Updated;
                     }
                     // The resume picker reuses the same modal
                     // machinery: every row carries `surface =

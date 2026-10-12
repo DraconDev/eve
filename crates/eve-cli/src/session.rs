@@ -1989,6 +1989,12 @@ pub(crate) struct ChatSession {
     /// claims a liveness a failure disproved. `None` means untested
     /// this process or freshly working — both honest.
     live_failure: Option<ProviderLiveness>,
+    /// A provider the operator chose in the provider picker but has
+    /// not logged in yet. The next picker open checks whether
+    /// credentials resolve now and, if so, fetches that provider's
+    /// models straight into the model picker — closing the loop the
+    /// guided `eve login` line opened. Cleared on use and on logout.
+    pending_provider: Option<String>,
     /// The first-paint surface, captured at the first `welcome_lines`
     /// call and returned unchanged thereafter. Prevents a reload
     /// from re-painting stale failure wording on a recovered
@@ -2222,6 +2228,7 @@ impl ChatSession {
             agent_loop,
             live,
             live_failure: None,
+            pending_provider: None,
             welcome_snapshot: None,
             calls,
             root: root.to_path_buf(),
@@ -3500,6 +3507,9 @@ impl ChatSession {
             let redraw = match self.view.handle_palette_key(key) {
                 PaletteAction::Dispatch(line) => {
                     return self.run_slash(&line);
+                }
+                PaletteAction::SelectProvider(name) => {
+                    return self.select_provider(&name);
                 }
                 PaletteAction::Close | PaletteAction::Updated => true,
                 PaletteAction::Ignored => false,
@@ -6390,6 +6400,101 @@ impl ChatSession {
     /// the credentials file and cached catalog files on disk, so the
     /// rows are the same whether the operator typed the slash or
     /// pressed the chord in the same session.
+    /// The provider picker: every known provider in display order,
+    /// marked logged-in or not, with its endpoint. Reached when there
+    /// is nothing cached to pick models from (bare `/model`, Ctrl+L)
+    /// — the pi-like browse-first surface. If a previous visit left a
+    /// pending provider and its credentials resolve now, the loop
+    /// closes here: fetch straight into the model picker instead of
+    /// showing the list again.
+    fn open_provider_picker(&mut self) -> KeyResult {
+        if let Some(pending) = self.pending_provider.take() {
+            if self.provider_logged_in(&pending) {
+                return self.select_provider(&pending);
+            }
+            self.pending_provider = Some(pending);
+        }
+        let mut entries = Vec::new();
+        for (name, endpoint) in eve_provider::known_providers() {
+            let logged_in = self.provider_logged_in(name);
+            entries.push(PaletteCommand::new(
+                name,
+                if logged_in {
+                    "logged in"
+                } else {
+                    "needs login"
+                },
+                endpoint.unwrap_or("custom endpoint — supplied at login"),
+                name,
+                "provider",
+                "known",
+                false,
+            ));
+        }
+        self.view.palette_mut().open_providers(entries);
+        KeyResult::redraw()
+    }
+
+    /// True when `name` has usable credentials right now (stored file
+    /// entries plus process env — the same rule the model picker uses
+    /// to decide which catalogs to offer).
+    fn provider_logged_in(&self, name: &str) -> bool {
+        let entries = eve_config::credentials::default_path()
+            .ok()
+            .and_then(|path| eve_config::credentials::load_file(&path).ok())
+            .unwrap_or_default();
+        eve_config::credentials::resolve(&entries, name).is_ok()
+    }
+
+    /// A provider-picker row was chosen. Logged in: fetch its models
+    /// into the cache and land in the model picker (the "fetch then
+    /// pick" half). Not logged in: print the exact login command and
+    /// remember the choice, so the next picker open closes the loop.
+    /// The key itself is never asked for here — stdin secret entry
+    /// belongs to `eve login`, not to a composer that journals and
+    /// recalls everything typed into it.
+    fn select_provider(&mut self, name: &str) -> KeyResult {
+        if !self.provider_logged_in(name) {
+            self.pending_provider = Some(name.to_string());
+            let endpoint = eve_provider::default_base_url(name)
+                .map(|url| format!(" (default endpoint {url})"))
+                .unwrap_or_else(|| ", then its base URL".to_string());
+            self.view.push_system(&format!(
+                "run `eve login {name}` in your shell to connect{endpoint} — then Ctrl+L again and pick its models",
+            ));
+            return KeyResult::redraw();
+        }
+        self.pending_provider = None;
+        self.view
+            .push_system(&format!("fetching models for {name}…"));
+        let adapter = match Self::adapter_for(name) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                self.view.push_system(&format!(
+                    "cannot reach {name}: {error} — check the key with `eve auth check {name}`",
+                ));
+                return KeyResult::redraw();
+            }
+        };
+        match adapter.list_models() {
+            Ok(models) => {
+                let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+                write_model_cache(name, &ids);
+                self.view.push_system(&format!(
+                    "{} model(s) cached for {name} — pick one",
+                    ids.len()
+                ));
+                self.open_model_picker()
+            }
+            Err(error) => {
+                self.view.push_system(&format!(
+                    "models fetch failed for {name}: {error} — check the key with `eve auth check {name}`",
+                ));
+                KeyResult::redraw()
+            }
+        }
+    }
+
     fn open_model_picker(&mut self) -> KeyResult {
         let catalogs = self.authed_catalogs();
         let Some(live) = self.live.as_ref() else {
@@ -6398,11 +6503,10 @@ impl ChatSession {
             return KeyResult::redraw();
         };
         if catalogs.is_empty() {
-            self.view.push_system(&format!(
-                "current model: {} — no cached models; run `eve models {}` to populate the picker (or use /model <id>)",
-                live.model, live.name
-            ));
-            return KeyResult::redraw();
+            // Nothing cached to pick from: browse providers first,
+            // pi-like. The provider picker fetches into this same
+            // model picker once a login lands.
+            return self.open_provider_picker();
         }
         // Current pair first, then provider-sorted catalogs with each
         // provider's ids sorted: the picker reads provider per row
@@ -13654,7 +13758,8 @@ mod tests {
     }
 
     /// `/model <id>` switches with no cached catalog (marked
-    /// unverified); `/model` then reports the new current model.
+    /// unverified); bare `/model` then browses providers instead of
+    /// re-reporting the pair — the picker is where the operator acts.
     #[test]
     fn model_switches_and_reports() {
         let _guard = ENV_SERIAL.lock().expect("env serial");
@@ -13669,17 +13774,16 @@ mod tests {
         let mut session = session(&dir, Some(mock_live("m1")));
         type_line(&mut session, "/model m2");
         assert_eq!(session.live.as_ref().expect("live").model, "m2");
-        type_line(&mut session, "/model");
-        let systems = system_lines(&session);
         assert!(
-            systems
+            system_lines(&session)
                 .iter()
-                .any(|line| line.contains("current model: m2")),
-            "{systems:?}"
+                .any(|line| line.contains("unverified")),
+            "no catalog means unverified"
         );
+        type_line(&mut session, "/model");
         assert!(
-            systems.iter().any(|line| line.contains("unverified")),
-            "no catalog means unverified: {systems:?}"
+            session.view.palette().is_provider_picker(),
+            "bare /model with no cache browses providers"
         );
     }
 
@@ -14047,21 +14151,21 @@ mod tests {
             "the shared refusal line: {systems:?}"
         );
 
-        // A live provider with no cached catalog: guidance rather than
-        // an empty row list. The session root is fresh, so no catalog
-        // file exists under the credentials home either.
+        // A live provider with no cached catalog: the provider picker
+        // opens so the operator can browse providers instead of
+        // reading a dead-end line. The session root is fresh, so no
+        // catalog file exists under the credentials home either.
         let dir = scratch();
         let mut chat = session(&dir, Some(mock_live("m1")));
         chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
-        assert!(!chat.view.palette_is_open(), "no picker without a catalog");
+        assert!(
+            chat.view.palette().is_provider_picker(),
+            "empty catalogs browse providers instead of refusing"
+        );
         let systems = system_lines(&chat).join("\n");
         assert!(
-            systems.contains("no cached models"),
-            "the shared guidance line: {systems:?}"
-        );
-        assert!(
-            systems.contains("current model: m1"),
-            "and it names the live pair: {systems:?}"
+            !systems.contains("no cached models"),
+            "the dead-end line is gone: {systems:?}"
         );
     }
 
@@ -14255,16 +14359,15 @@ mod tests {
     }
 
     /// T07, no-cache: a provider with credentials and no cached ids
-    /// guides instead of opening an empty picker.
+    /// opens the provider picker instead of a dead-end line.
     ///
-    /// An empty picker is a trap: `Enter` on it dispatches `/help`,
-    /// because a model picker with no selection has nothing else to
-    /// say. The catalog therefore refuses before the picker opens and
-    /// posts the one line that moves the operator forward — name the
-    /// live pair, name the command that populates the cache, and keep
-    /// the typed `<id>` reachable for the no-catalog case.
+    /// An empty *model* picker is a trap: `Enter` on it dispatches
+    /// `/help`, because a model picker with no selection has nothing
+    /// else to say. The provider picker is never empty (the known
+    /// providers are built in), so it is the honest surface here —
+    /// browse, connect, fetch, pick.
     #[test]
-    fn a_missing_cache_guides_instead_of_opening_an_empty_picker() {
+    fn a_missing_cache_opens_the_provider_picker() {
         let _guard = ENV_SERIAL.lock().expect("env serial");
         let home = scratch();
         std::env::set_var(
@@ -14282,28 +14385,195 @@ mod tests {
 
         type_line(&mut chat, "/model");
         assert!(
-            !chat.view.palette_is_open(),
-            "no picker with nothing to select"
+            chat.view.palette().is_provider_picker(),
+            "slash line with no cache browses providers"
         );
         let systems = system_lines(&chat).join("\n");
         assert!(
-            systems.contains("no cached models"),
-            "the no-cache guidance: {systems:?}"
-        );
-        assert!(
-            systems.contains("eve models mock_a"),
-            "and it names the command that fills the cache: {systems:?}"
+            !systems.contains("no cached models"),
+            "the dead-end line is gone: {systems:?}"
         );
 
-        // The chord reaches the same guidance, from the same method.
+        // The chord reaches the same picker, from the same method.
+        chat.handle_key(InputKey::Esc, &mut draw);
         chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
-        assert!(!chat.view.palette_is_open());
-        let systems = system_lines(&chat).join("\n");
-        assert_eq!(
-            systems.matches("no cached models").count(),
-            2,
-            "slash line and chord, one guidance line each: {systems:?}"
+        assert!(
+            chat.view.palette().is_provider_picker(),
+            "chord with no cache browses providers too"
         );
+    }
+
+    /// A tiny GET stub: accept one connection, read to the blank
+    /// line, answer 200 with the given JSON body. `script_server`
+    /// demands a request Content-Length, which GET has none, so the
+    /// models-list fetch needs its own stub.
+    fn get_stub(body: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accepts");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buf).expect("reads");
+                if count == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..count]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("responds");
+        });
+        (base_url, handle)
+    }
+
+    /// The provider picker lists every known provider with its login
+    /// state and endpoint: logged-in rows say so, the rest name the
+    /// login they need. No network is touched — the list is built in.
+    #[test]
+    fn provider_picker_lists_known_providers_with_login_state() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        stage_credentials(
+            &home.join("credentials.env"),
+            "EVE_PROVIDER_MOCK_A_API_KEY=key-a\n",
+        );
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m1")));
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_provider_picker());
+        let rows = chat.view.palette().commands().to_vec();
+        assert!(
+            rows.len() >= 19,
+            "the built-in provider table is all here: {} rows",
+            rows.len()
+        );
+        let openai = rows
+            .iter()
+            .find(|row| row.name == "openai")
+            .expect("openai is listed");
+        assert!(
+            openai.argument_hint.contains("needs login"),
+            "an unlogged provider says so: {openai:?}"
+        );
+        assert!(
+            openai.summary.contains("api.openai.com"),
+            "and names its endpoint: {openai:?}"
+        );
+        let _ = &mut draw;
+    }
+
+    /// Picking a logged-in provider fetches its models into the cache
+    /// and lands in the model picker: the "fetch then pick" half.
+    #[test]
+    fn provider_pick_fetches_logged_in_models_into_the_picker() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        let creds = home.join("credentials.env");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        let (base_url, server) = get_stub(r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#);
+        // A known provider backed by the stub: the picker lists the
+        // built-in table, so the test provider must be a real row.
+        eve_config::credentials::store(&creds, "openai", "k", &base_url).expect("login stores");
+        let dir = scratch();
+        let mut chat = session(&dir, Some(live_named("mock_a", "m0")));
+        let mut draw = |_: &ChatView| {};
+        // No catalog yet, so /model opens the provider picker.
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_provider_picker());
+        // Narrow to the openai row and connect.
+        for character in "openai".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert!(
+            chat.view.palette().is_model_picker() && !chat.view.palette().is_provider_picker(),
+            "a logged-in pick fetches into the model picker"
+        );
+        let names: Vec<&str> = chat
+            .view
+            .palette()
+            .commands()
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["m1", "m2"], "the fetched ids are the rows");
+        server.join().expect("server thread exits");
+    }
+
+    /// Picking a provider with no credentials guides the login and
+    /// remembers the choice: the key itself stays in `eve login`'s
+    /// stdin, never in the composer that journals everything.
+    #[test]
+    fn provider_pick_without_login_guides_and_remembers() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        assert!(chat.view.palette().is_provider_picker());
+        for character in "openai".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert!(
+            !chat.view.palette_is_open(),
+            "the picker closes on a guided login"
+        );
+        let systems = system_lines(&chat).join("\n");
+        assert!(
+            systems.contains("eve login openai"),
+            "the exact login command is printed: {systems:?}"
+        );
+        assert_eq!(
+            chat.pending_provider.as_deref(),
+            Some("openai"),
+            "and the choice is remembered"
+        );
+    }
+
+    /// The remembered choice closes the loop: once credentials resolve,
+    /// the next picker open fetches straight into the model picker.
+    #[test]
+    fn pending_provider_fetches_on_next_open() {
+        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let home = scratch();
+        let creds = home.join("credentials.env");
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        let dir = scratch();
+        let mut chat = session(&dir, Some(mock_live("m1")));
+        let mut draw = |_: &ChatView| {};
+        type_line(&mut chat, "/model");
+        for character in "openai".chars() {
+            chat.handle_key(InputKey::Char(character), &mut draw);
+        }
+        chat.handle_key(InputKey::Enter, &mut draw);
+        assert_eq!(chat.pending_provider.as_deref(), Some("openai"));
+        // The operator runs `eve login openai` in their shell; the
+        // test stages the same credential line directly.
+        let (base_url, server) = get_stub(r#"{"data":[{"id":"gpt-x"}]}"#);
+        eve_config::credentials::store(&creds, "openai", "k", &base_url).expect("login stores");
+        type_line(&mut chat, "/model");
+        assert!(
+            chat.view.palette().is_model_picker() && !chat.view.palette().is_provider_picker(),
+            "the pending provider fetched straight into models"
+        );
+        assert_eq!(chat.pending_provider, None, "and the pending flag cleared");
+        server.join().expect("server thread exits");
     }
 
     /// T07, discovery: the catalog is read from disk and nothing
