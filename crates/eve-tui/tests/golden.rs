@@ -666,3 +666,46 @@ fn write_atomically(path: &Path, contents: &str) {
     fs::write(&temporary, contents).expect("the temporary golden is written");
     fs::rename(&temporary, path).expect("the temporary golden is renamed into place");
 }
+
+/// The palette clears the region it covers.
+///
+/// The palette golden pins a one-line transcript at row 00, so the
+/// centred box lands on blank space and a missing `Clear` is invisible
+/// there: `Paragraph` writes only the glyphs it owns and
+/// `Cell::set_style(Style::default())` is a no-op, so whatever the
+/// transcript put under the box survives in both glyph and colour.
+/// This fixture fills the rows the box covers and then opens the
+/// palette, so a regression is a transcript artifact inside the box.
+#[test]
+fn the_palette_clears_the_transcript_it_covers() {
+    // Every interior cell holds `@` from the transcript, so any cell the
+    // palette does not itself write must be cleared to a space. `@`
+    // appears nowhere in the palette's chrome.
+    let filler = "@".repeat(60);
+    let mut view = SessionView::new();
+    for _ in 0..12 {
+        view.push_user(&filler);
+    }
+    view.set_palette_commands(palette_commands());
+    view.open_palette();
+    let buffer = draw(&view);
+    // The box `draw_palette` centres at the 80x24 geometry: borders at
+    // x=10 and x=69, y=7 and y=12, so the interior is x 11..69, y 8..12.
+    let box_area = ratatui::layout::Rect::new(10, 7, 60, 6);
+    let mut leaked = Vec::new();
+    for y in (box_area.top() + 1)..(box_area.bottom() - 1) {
+        let mut tail = String::new();
+        for x in (box_area.left() + 1)..(box_area.right() - 1) {
+            if buffer[(x, y)].symbol() == "@" {
+                tail.push('@');
+            }
+        }
+        if !tail.is_empty() {
+            leaked.push(format!("row {y}: {tail}"));
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "the palette box leaked the transcript it covers: {leaked:?}"
+    );
+}

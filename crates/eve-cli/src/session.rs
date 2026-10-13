@@ -7232,7 +7232,14 @@ impl ChatSession {
     /// guessing — divergence over an unreadable journal would lie.
     pub(crate) fn diff_report(&self) -> Result<ViewJournalDiff, String> {
         let mut journaled: Vec<String> = Vec::new();
-        let session = eve_core::SessionId::new("chat").expect("static session id");
+        // The session this root journals under, not the opening default: a
+        // root the operator reached with `/new` journals as `chat-1` and
+        // one reached by `/resume` may hold either, so the id is read from
+        // the journal itself and only falls back to the root's name. A
+        // hardcoded `chat` made every `/diff` after a `/new` replay
+        // against a session id the root never wrote, which
+        // `replay_session_dir` answers with `foreign session in journal`.
+        let session = self.agent_loop.session_id().clone();
         eve_core::segments::replay_session_dir(&self.root.join("segments"), &session, |item| {
             if let eve_core::journal::ReplayItem::Record(record) = item {
                 if record.event().kind == eve_core::EventKind::Message {
@@ -19167,6 +19174,41 @@ mod tests {
         );
     }
 
+    /// `/diff` must replay the session *this root journals under*.
+    ///
+    /// `/new` moves the live loop to a sibling root that journals as
+    /// `chat-1`, so a diff that replayed the opening default `chat` found
+    /// a foreign session and failed for a perfectly healthy journal.
+    #[test]
+    fn a_diff_after_a_new_reports_the_sessions_own_journal() {
+        let dir = scratch();
+        let mut fresh = session(&dir, None);
+        fresh.cmd_new();
+        // The new session must actually hold records, or the replay sees
+        // an empty journal and a hardcoded id is indistinguishable from
+        // the live one.
+        assert!(
+            fresh.journal_prompt("a line in the sibling session"),
+            "the line journals into the new root"
+        );
+        let plan = plan_new_root(&dir).expect("the new root is plannable");
+        // The live loop journals under the sibling's id, not `chat`.
+        assert_ne!(
+            fresh.agent_loop.session_id().as_str(),
+            super::INITIAL_SESSION_ID,
+            "a /new session journals under its own id"
+        );
+        let report = fresh
+            .diff_report()
+            .expect("a healthy journal replays after a /new");
+        assert_eq!(
+            report.shown.len(),
+            report.journaled.len(),
+            "the two sides of the diff agree for a fresh session"
+        );
+        let _ = plan;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn a_capped_diff_is_cut_on_a_character_boundary() {
         let files = scratch();

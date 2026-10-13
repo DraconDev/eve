@@ -407,8 +407,15 @@ impl HandoffJournal {
         if payload.len() > MAX_RECORD_BYTES {
             return Err(HandoffError::Invalid("handoff record exceeds cap"));
         }
-        let sequence = match self.parent {
-            Some(parent) => parent
+        // The writer's high-water is the truth about what the journal
+        // already holds: `SegmentSet::append` advances it before the quota
+        // settle, so a settle or fsync failure after a durable append left
+        // `self.parent` behind and the next append recomputed the same
+        // sequence, which the writer then refused with SequenceOrder — one
+        // failed append wedged every later spawn/settle/abandon/review for
+        // the life of the coordinator, with only an opaque banner.
+        let sequence = match self.writer.high_water().or(self.parent) {
+            Some(previous) => previous
                 .next()
                 .map_err(|_| HandoffError::Invalid("journal sequence exhausted"))?,
             None => Sequence::FIRST,
@@ -1990,5 +1997,46 @@ mod tests {
                 descriptor.name
             );
         }
+    }
+
+    /// The wedge `GoalLedger` and `QueueRun` both fixed: the writer's
+    /// high-water advances before the quota settle commits, so a settle
+    /// failure after a durable append must not leave the cursor behind
+    /// and refuse every later sequence as a duplicate.
+    #[test]
+    fn a_settle_failure_after_a_durable_append_does_not_wedge_the_journal() {
+        let root = temp("settle-wedge");
+        let mut journal = HandoffJournal::open(
+            &root.join("parent"),
+            id("parent-1"),
+            branch("main"),
+            JournalConfig::default(),
+        )
+        .expect("parent journal opens");
+        let record = HandoffRecord::ChildStarted {
+            child_session: id("child-1"),
+            parent_session: id("parent-1"),
+        };
+        journal.append(&record).expect("the first append commits");
+        // A symlink beside the journal makes the settle rescan fail
+        // deterministically after the next frame is already durable.
+        std::os::unix::fs::symlink(root.join("parent"), root.join("foreign"))
+            .expect("the fault lands under the quota root");
+        let error = journal
+            .append(&record)
+            .expect_err("the settle must fail after the durable append");
+        assert!(
+            matches!(error, HandoffError::Journal(_)),
+            "the failure is the writer's, not the caller's: {error:?}"
+        );
+        std::fs::remove_file(root.join("foreign")).expect("the fault clears");
+        // The cursor must remember the committed frame: deriving the
+        // next sequence from a stale field refuses it as a duplicate
+        // for the rest of the run.
+        journal
+            .append(&record)
+            .expect("the journal advances past the settle failure");
+        journal.append(&record).expect("and keeps advancing");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -475,6 +475,7 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
         )));
     }
 
+    frame.render_widget(Clear, box_area);
     frame.render_widget(
         Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(if providers {
             " providers — ↑/↓ select · Enter connect · Esc cancel "
