@@ -18,7 +18,6 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -44,6 +43,11 @@ pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const MAX_PATH_BYTES: usize = 1024;
 /// Build script wall clock (the `eve-bash` default discipline).
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline for the operator-supplied `tar` in the prebuilt-install
+/// path. It is the only subprocess there, so without one the install
+/// could stall indefinitely on a binary that hangs.
+pub const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on a build message kept in diagnostics.
 pub const MAX_HEAD_CHARS: usize = 1024;
 
@@ -1330,24 +1334,31 @@ impl Installer {
         tar_binary: &Path,
         args: &[&str],
     ) -> Result<Vec<u8>, InstallError> {
-        let mut cmd = Command::new(tar_binary);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let output = cmd.output().map_err(|e| InstallError::Archive {
-            name: name.to_string(),
-            reason: format!("tar spawn failed: {e}"),
-        })?;
-        if !output.status.success() {
-            let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
-            detail.push_str(&String::from_utf8_lossy(&output.stdout));
+        // `tar` is the one subprocess in the prebuilt-install path, so an
+        // unbounded `Command::output()` here is where an operator-supplied
+        // binary that hangs can stall the whole install and buffer an
+        // arbitrarily large listing. Bounded like every other spawn.
+        let mut command = String::from("exec ");
+        command.push_str(&tar_binary.display().to_string());
+        for arg in args {
+            command.push(' ');
+            command.push_str(arg);
+        }
+        let report = run_command_reporting(&command, ARCHIVE_TIMEOUT, None, &CancelState::new())
+            .map_err(|e| InstallError::Archive {
+                name: name.to_string(),
+                reason: head_line(&format!("{e:?}")),
+            })?;
+        if report.saturated {
             return Err(InstallError::Archive {
                 name: name.to_string(),
-                reason: format!("tar failed: {}", head_line(&detail)),
+                reason: format!(
+                    "tar output truncated: {}",
+                    head_line(&String::from_utf8_lossy(&report.output))
+                ),
             });
         }
-        Ok(output.stdout)
+        Ok(report.output)
     }
 
     /// Verify a local prebuilt tarball and extract it to scratch:
@@ -1634,25 +1645,31 @@ impl Installer {
         if locked {
             args.push("--locked");
         }
-        let output = Command::new(cargo_binary)
-            .args(&args)
-            .current_dir(&scratch)
-            .env("CARGO_NET_OFFLINE", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .map_err(|e| InstallError::Cargo {
-                name: name.to_string(),
-                head: format!("cargo spawn failed: {e}"),
-            })?;
-        if !output.status.success() {
-            let mut detail = String::from_utf8_lossy(&output.stderr).into_owned();
-            detail.push_str(&String::from_utf8_lossy(&output.stdout));
+        // The build is bounded exactly as the declared build scripts are:
+        // an unbounded `Command::output()` here blocked an install forever
+        // on a build that hung and buffered unbounded stdout/stderr, while
+        // `docs/community/plugin-guide.md:109` promises "Build timeout: 30
+        // seconds" for the whole install path.
+        let mut command = String::from("exec ");
+        command.push_str(&cargo_binary.display().to_string());
+        for arg in &args {
+            command.push(' ');
+            command.push_str(arg);
+        }
+        let report =
+            run_command_reporting(&command, BUILD_TIMEOUT, Some(&scratch), &CancelState::new())
+                .map_err(|e| InstallError::Cargo {
+                    name: name.to_string(),
+                    head: head_line(&format!("{e:?}")),
+                })?;
+        // A kill at the output cap is the only outcome the race reports as
+        // a result, and it means the build never produced a binary: the
+        // bytes are a prefix, so approval must not read them as success.
+        if report.saturated {
             cleanup(&scratch);
             return Err(InstallError::Cargo {
                 name: name.to_string(),
-                head: head_line(&detail),
+                head: head_line(&String::from_utf8_lossy(&report.output)),
             });
         }
         let built = scratch.join("target/debug").join(cargo_bin);

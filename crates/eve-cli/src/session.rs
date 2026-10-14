@@ -2869,7 +2869,10 @@ impl ChatSession {
     /// copied from the references while Eve had neither — the surface
     /// claimed keys that did nothing, which is the same defect as a
     /// broken first paint. Ctrl+O now opens the same help overlay the
-    /// gesture promises, and `Esc` interrupts a live turn from idle.
+    /// gesture promises, and `Esc` interrupts a live turn from idle
+    /// only while one is draining: the turn-pump is what reads the key
+    /// (see `drain_turn_pump`), so there is nothing left for the key
+    /// handler to do at idle.
     ///
     /// The output is captured at first paint and never re-derives
     /// after a `live_failure`: a failure tip line says what the
@@ -5454,6 +5457,28 @@ pub(crate) fn list_saved_sessions(current: &std::path::Path) -> Vec<SavedSession
     out
 }
 
+/// The session a root journals under, for a CLI that is handed a root
+/// rather than a live session.
+///
+/// `/new` gives a session a sibling root that journals as `chat-1`, and
+/// a `/resume` can leave either id in a root, so a hardcoded `chat`
+/// answers about a session the root never wrote. The journal itself is
+/// the truth, and the root's file name is the fallback for one that has
+/// not written yet. `INITIAL_SESSION_ID` is the last resort, for a root
+/// whose name is not a legal session id.
+pub(crate) fn live_session_id(root: &Path) -> eve_core::SessionId {
+    if let Some(id) = eve_core::segments::sessions_in_dir(&root.join("segments"))
+        .0
+        .into_iter()
+        .next()
+    {
+        return id;
+    }
+    // No records yet: the caller is about to write the first one, so use
+    // the id a fresh `ChatSession::open` would use for this root.
+    eve_core::SessionId::new(INITIAL_SESSION_ID).expect("static initial session id")
+}
+
 impl ChatSession {
     /// The session the first surface in `root` opens as.
     fn initial_session_id() -> eve_core::SessionId {
@@ -5558,6 +5583,13 @@ impl ChatSession {
         self.checkpoints.clear();
         self.view.clear_transcript();
         self.view.close_palette();
+        // The rule follows the operator, not the root: a fresh loop is
+        // built Allow, so without this a `/policy deny` session that then
+        // ran `/new` would report "tools denied" on the posture line while
+        // the new session actually allowed everything, and the trailing
+        // `persist_ui_state()` would write the old rule into the new root's
+        // `session.cache`. `switch_to_session`/`cmd_restore` both re-apply.
+        self.apply_policy_rule(self.policy_rule);
         self.view.push_system(&format!(
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,

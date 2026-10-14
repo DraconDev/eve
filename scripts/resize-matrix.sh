@@ -15,8 +15,11 @@ set -euo pipefail
 
 eve_bin="${1:-target/debug/eve}"
 if ! command -v tmux >/dev/null 2>&1; then
-  echo "resize-matrix: tmux is not installed; the live half cannot run" >&2
-  exit 0
+  # Not a pass: the script exists to prove a real terminal survives the
+  # resize gauntlet, and walking zero sizes proves nothing. Skipping it
+  # silently was a gate that could only ever report success.
+  echo "resize-matrix: tmux is required; the live half cannot run" >&2
+  exit 1
 fi
 if [[ ! -x "$eve_bin" ]]; then
   echo "resize-matrix: $eve_bin is not executable; run: cargo build --bin eve" >&2

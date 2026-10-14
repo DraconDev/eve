@@ -3383,13 +3383,16 @@ pub(crate) struct UsageLedger {
     pub by_model: std::collections::BTreeMap<String, (u64, u64)>,
 }
 
-/// Sums every journaled [`eve_loop::CallUsage`] record for the
-/// `chat` session, read-only (no lock, no writes). Corrupt usage
+/// Sums every journaled [`eve_loop::CallUsage`] record for the session
+/// the root journals under, read-only (no lock, no writes). Corrupt usage
 /// lines are skipped and counted, never fatal — the summary must
 /// survive one bad frame. An unreadable journal errors instead
 /// of reporting zeros-as-success.
 pub(crate) fn summarize_usage(root: &Path) -> Result<UsageLedger, String> {
-    let session = eve_core::SessionId::new("chat").expect("static session id");
+    // Not the opening default: a root reached by `/new` journals as
+    // `chat-1`, and reading `chat` there reported zeros-as-success for
+    // billed turns the journal plainly held.
+    let session = session::live_session_id(root);
     let mut ledger = UsageLedger {
         turns: 0,
         prompt: 0,

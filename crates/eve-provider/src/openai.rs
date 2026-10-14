@@ -259,6 +259,47 @@ fn synthesize_marker_less_close(
     Err(transport("truncated stream"))
 }
 
+/// Resolve a target's host inside `deadline`.
+///
+/// `to_socket_addrs` blocks in the system resolver with no way to bound
+/// it, so an operator-configured base URL whose nameserver is slow or
+/// unreachable hung the single-threaded host past every declared
+/// deadline. The resolution runs on its own thread and the caller waits
+/// with a timeout, which is the same bounded-wait shape
+/// `eve_supervise::write_request` uses for a blocked pipe write. A
+/// resolution that outlives the deadline leaks one thread that finishes
+/// on its own; the host thread never waits for it.
+fn resolve_within(
+    host: &str,
+    port: u16,
+    deadline: Duration,
+) -> Result<Vec<std::net::SocketAddr>, ProviderError> {
+    let host = host.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("eve-resolver".to_string())
+        .spawn(move || {
+            let resolved = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(resolved);
+        });
+    if spawned.is_err() {
+        return Err(transport("resolver thread could not start"));
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(addrs)) if addrs.is_empty() => Err(transport("no addresses resolved")),
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(error)) => Err(transport(&error.to_string())),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(transport("resolve deadline exceeded"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(transport("resolver thread disconnected"))
+        }
+    }
+}
+
 impl OpenAiAdapter {
     /// Binds config to a target with the OpenAI-compatible shape.
     /// Refuses empty hosts and empty models loudly; clamps idle
@@ -355,9 +396,7 @@ impl OpenAiAdapter {
         connect_timeout: Duration,
         idle_timeout: Duration,
     ) -> Result<Stream, ProviderError> {
-        let addrs = (target.host.as_str(), target.port)
-            .to_socket_addrs()
-            .map_err(|e| transport(&e.to_string()))?;
+        let addrs = resolve_within(&target.host, target.port, connect_timeout)?;
         let mut last = transport("no addresses resolved");
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, connect_timeout) {
@@ -1084,5 +1123,31 @@ impl SseParser {
 impl Default for SseParser {
     fn default() -> Self {
         SseParser::new()
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve_within;
+    use std::time::Duration;
+
+    /// A bound means an error, not a hang: an unresolvable host resolves
+    /// to a transport error inside the deadline rather than blocking the
+    /// caller. (The timeout arm itself needs a deliberately slow
+    /// resolver, which an offline gate cannot arrange.)
+    #[test]
+    fn an_unresolvable_host_answers_inside_the_deadline() {
+        let error = resolve_within("eve.invalid.example", 443, Duration::from_secs(5))
+            .expect_err("an unresolvable host is a transport error");
+        let _ = format!("{error}");
+    }
+
+    /// The loopback name the fixtures already dial resolves without a
+    /// network, so the bound does not break the ordinary path.
+    #[test]
+    fn loopback_resolves_inside_the_deadline() {
+        let addrs =
+            resolve_within("localhost", 8080, Duration::from_secs(5)).expect("localhost resolves");
+        assert!(!addrs.is_empty(), "at least one loopback address");
     }
 }

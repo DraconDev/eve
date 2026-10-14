@@ -9,9 +9,10 @@ jobs:
     runs-on: ubuntu-24.04
     # Job bound must EXCEED the sum of this job's per-step bounds, or the job
     # value is the one that actually bites and the per-step `timeout` values
-    # are unreachable decoration. Steps sum to 180 + 180 + 3300 + 3600 + 590
-    # = 7850s, so 20 minutes made the 3300s/3600s gates below unreachable and
-    # SIGKILLed a full-suite run that the per-gate budgets say should fit.
+    # are unreachable decoration. Steps sum to 180 + 180 + 600 + 3300 + 3600
+    # + 590 = 8450s over all six steps, including the tmux install, so 20
+    # minutes made the 3300s/3600s gates below unreachable and SIGKILLed a
+    # full-suite run that the per-gate budgets say should fit.
     timeout-minutes: 140
     steps:
       - name: Check out sources
@@ -29,6 +30,7 @@ jobs:
       # does, and a gate that quietly skips itself is the failure this
       # repository keeps warning about.
       - name: Install tmux (pty smoke gate)
+        timeout-minutes: 10
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Workspace quality gates
         run: timeout --kill-after=5s 3300s bash scripts/verify.sh

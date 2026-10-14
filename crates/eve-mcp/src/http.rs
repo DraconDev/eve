@@ -86,6 +86,54 @@ pub struct HttpConn {
     dead: Option<String>,
 }
 
+/// Resolve a target's host inside `deadline`.
+///
+/// `to_socket_addrs` blocks in the system resolver with no way to bound
+/// it, so an operator-configured server URL whose nameserver is slow or
+/// unreachable hung the host past the operation's own deadline. The
+/// resolution runs on its own thread and the caller waits with a
+/// timeout, the same bounded-wait shape `eve_supervise::write_request`
+/// uses for a blocked pipe write. A resolution that outlives the
+/// deadline leaks one thread that finishes on its own; the host thread
+/// never waits for it.
+fn resolve_within(
+    host: &str,
+    port: u16,
+    deadline: Duration,
+) -> Result<std::net::SocketAddr, McpError> {
+    let host = host.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("eve-resolver".to_string())
+        .spawn(move || {
+            let resolved = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>())
+                .and_then(|addrs| {
+                    addrs
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| std::io::Error::other("no addresses resolved"))
+                });
+            let _ = tx.send(resolved);
+        });
+    if spawned.is_err() {
+        return Err(McpError::Transport(String::from(
+            "resolver thread could not start",
+        )));
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(addr)) => Ok(addr),
+        Ok(Err(error)) => Err(McpError::Transport(format!("resolve failed: {error}"))),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(McpError::Transport(String::from(
+            "resolve deadline exceeded",
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(McpError::Transport(
+            String::from("resolver thread disconnected"),
+        )),
+    }
+}
+
 impl HttpConn {
     pub fn new(server: &str, base_url: &str) -> Result<Self, McpError> {
         Ok(HttpConn {
@@ -133,23 +181,20 @@ impl HttpConn {
         request.push_str("\r\n");
         request.push_str(line);
 
-        let addr_iter = (self.target.host.as_str(), self.target.port)
-            .to_socket_addrs()
-            .map_err(|error| {
-                McpError::Transport(format!("http {server}: resolve failed: {error}"))
-            })?;
         // Loopback-only dial in practice (fixtures); the address
         // itself is operator config, never repo content.
         let mut stream = None;
         let mut dial_error = String::new();
-        for addr in addr_iter {
-            match TcpStream::connect_timeout(&addr, deadline) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
+        match resolve_within(
+            &self.target.host,
+            self.target.port,
+            deadline.saturating_sub(started.elapsed()),
+        ) {
+            Ok(addr) => match TcpStream::connect_timeout(&addr, deadline) {
+                Ok(s) => stream = Some(s),
                 Err(error) => dial_error = error.to_string(),
-            }
+            },
+            Err(error) => return Err(McpError::Transport(format!("http {server}: {}", error))),
         }
         let mut stream = stream.ok_or_else(|| {
             McpError::Transport(format!("http {server}: connect failed: {dial_error}"))
@@ -313,13 +358,7 @@ impl HttpConn {
         }
         request.push_str("\r\n");
         request.push_str(line);
-        let addr = (self.target.host.as_str(), self.target.port)
-            .to_socket_addrs()
-            .map_err(|error| {
-                McpError::Transport(format!("http {}: resolve failed: {error}", self.server))
-            })?
-            .next()
-            .ok_or_else(|| McpError::Transport(format!("http {}: no address", self.server)))?;
+        let addr = resolve_within(&self.target.host, self.target.port, deadline)?;
         let stream = TcpStream::connect_timeout(&addr, deadline).map_err(|error| {
             McpError::Transport(format!("http {}: connect failed: {error}", self.server))
         })?;

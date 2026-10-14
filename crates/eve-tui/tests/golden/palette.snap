@@ -6,7 +6,7 @@ row 03 | Rs-Rs--[                                                               
 row 04 | Rs-Rs--[                                                                                ]
 row 05 | Rs-Rs--[                                                                                ]
 row 06 | Rs-Rs--[                                                                                ]
-row 07 | Rs-Rs--[          ┌ commands ────────────────────────────────────────────────┐          ]
+row 07 | Rs-Rs--[          ┌ commands — ↑/↓ select · Enter run · Esc cancel ──────────┐          ]
 row 08 | Rs-Rs--[          │] Rs-Rs-D[› filter commands] Rs-Rs--[                                         │          ]
 row 09 | Rs-Rs--[          │] Rs-Rs-R[/diff  [navigation session trust=builtin\] — show drift] Rs-Rs--[    │          ]
 row 10 | Rs-Rs--[          │] Gy-Rs--[/undo  [navigation session trust=builtin destructive\]] Rs-Rs--[     │          ]

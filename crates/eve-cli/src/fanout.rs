@@ -99,8 +99,11 @@ pub fn run(
 ) -> Result<FanoutReport, String> {
     let program = WorkerProgram::new(launch.program.clone(), launch.args.clone())
         .map_err(|error| error.to_string())?;
-    let parent = eve_core::SessionId::new("chat")
-        .map_err(|error| format!("session identity unavailable: {error}"))?;
+    // The parent is the session this root journals under, not the opening
+    // default: after a `/new` the live loop is `chat-1`, and a fan-out
+    // that journals under `chat` attributes its spawn facts and every
+    // per-worker terminal to a session the root never had.
+    let parent = crate::session::live_session_id(root);
     let mut fanout = Fanout::new(root, parent, program, session_config());
     fanout.run(workers, stop).map_err(|error| error.to_string())
 }

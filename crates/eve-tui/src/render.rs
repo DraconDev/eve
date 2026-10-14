@@ -12,7 +12,7 @@ use crate::layout::{
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
 };
 use crate::styles::Roles;
-use eve_frontend::view::{ChatLine, DiffLine, Role, SessionView};
+use eve_frontend::view::{ChatLine, CommandPalette, DiffLine, Role, SessionView};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -331,6 +331,35 @@ const MIN_HELP_WIDTH: u16 = 40;
 ///
 /// Short terminals clip the *list*, never the box: an operator gets a
 /// framed palette with fewer matches in it, not an unframed fragment.
+/// The box's title for whichever surface is actually open.
+///
+/// The theme and resume pickers reuse the model modal, so a title read
+/// off `is_model_picker()` alone called them "models" and the operators
+/// got a list of bare names under the wrong heading. The surface is read
+/// from the rows, the same way `is_provider_picker` does, and the model
+/// title stays the last resort.
+fn palette_title(palette: &CommandPalette, providers: bool, models: bool) -> String {
+    let kind = if providers {
+        "providers"
+    } else if palette.is_theme_picker() {
+        "themes"
+    } else if palette.is_session_picker() {
+        "sessions"
+    } else if models {
+        "models"
+    } else {
+        "commands"
+    };
+    let enter = if providers {
+        "Enter connect"
+    } else if kind == "commands" {
+        "Enter run"
+    } else {
+        "Enter apply"
+    };
+    format!(" {kind} — ↑/↓ select · {enter} · Esc cancel ")
+}
+
 fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if !view.palette_is_open() || area.height == 0 || area.width == 0 {
         return;
@@ -477,13 +506,11 @@ fn draw_palette(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles
 
     frame.render_widget(Clear, box_area);
     frame.render_widget(
-        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(if providers {
-            " providers — ↑/↓ select · Enter connect · Esc cancel "
-        } else if models {
-            " models — ↑/↓ select · Enter apply · Esc cancel "
-        } else {
-            " commands "
-        })),
+        Paragraph::new(rows).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(palette_title(palette, providers, models)),
+        ),
         box_area,
     );
 }
@@ -934,13 +961,22 @@ fn draw_input(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles)
     // fit would be clipped by the widget, so the draft is truncated to
     // the rows we have.
     let rows = area.height.saturating_sub(2);
+    // Masked while a secret (`/login`) is being typed: bullets only.
     let draft = view.input();
     // An empty draft shows the composer's hint, never a blank box:
     // the hint is chrome (see `composer_hint`), so it takes the
     // draft's place in the wrap engine and the caret stays at its
     // start, exactly where the first typed character will land.
+    //
     let shown = match view.composer_hint() {
-        Some(hint) => hint.to_string(),
+        // The hint is bounded to the rows the box actually has, the same
+        // way the draft is. A narrow composer has one body row, and an
+        // unbounded hint wrapped past it, so `Paragraph` silently dropped
+        // everything after the first row -- the operator lost "Enter to
+        // send" with nothing on screen saying so. Bounded, the hint is
+        // visibly cut rather than silently truncated.
+        Some(hint) if wrapped_rows(hint, inner_width) <= rows => hint.to_string(),
+        Some(hint) => clipped_draft(hint, inner_width, rows),
         None if wrapped_rows(draft, inner_width) <= rows => draft.to_string(),
         None => clipped_draft(draft, inner_width, rows),
     };
@@ -1200,6 +1236,42 @@ mod tests {
                     .to_string()
             })
             .collect()
+    }
+
+    /// A narrow composer has one body row, so an unbounded hint wrapped
+    /// past it and `Paragraph` silently dropped the rest: the operator
+    /// lost the tail of the hint with nothing on screen saying so.
+    #[test]
+    fn a_narrow_hint_is_bounded_to_the_rows_it_has() {
+        let view = SessionView::new();
+        let hint = view.composer_hint().expect("an empty draft has a hint");
+        // 40 columns leaves one 38-wide body row, and the hint is longer,
+        // so the bound is what is under test.
+        assert!(
+            hint.chars().count() > usize::try_from(40 - 2).expect("a byte width fits usize"),
+            "the hint is wider than one body row: {hint:?}"
+        );
+        let buffer = draw_view(&view, 40, 5);
+        let input_rows = usize::from(crate::layout::regions(buffer.area, &view).input.height);
+        assert_eq!(input_rows, usize::from(crate::layout::INPUT_MIN_ROWS));
+        // Whatever the hint renders, it must stay inside the body: one
+        // row, no wider than the box it was given. The tail is visibly
+        // cut rather than silently dropped.
+        let text = text_of(&buffer);
+        let body: Vec<&str> = text
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix('\u{2502}')
+                    .and_then(|rest| rest.strip_suffix('\u{2502}'))
+            })
+            .collect();
+        assert_eq!(body.len(), 1, "one body row, visibly cut: {text:?}");
+        assert!(
+            body[0].trim_end().chars().count()
+                <= usize::try_from(40 - 2).expect("a byte width fits usize"),
+            "the hint stays inside the body: {:?}",
+            body[0].trim_end()
+        );
     }
 
     fn text_of(buffer: &Buffer) -> String {
@@ -1628,9 +1700,14 @@ mod tests {
 
         let buffer = draw_view(&view, 40, 7);
         let text = text_of(&buffer);
+        // The composer box grows to fit a wrapped hint, so the transcript
+        // window is whatever is left of it. Deriving the height from the
+        // same `regions` the frame uses keeps this fixture honest when the
+        // hint's wrap width changes instead of pinning a row count.
+        let input_rows = usize::from(crate::layout::regions(buffer.area, &view).input.height);
         let rows: Vec<String> = text
             .lines()
-            .take(usize::from(buffer.area.height) - usize::from(crate::layout::INPUT_MIN_ROWS))
+            .take(usize::from(buffer.area.height) - input_rows)
             .map(|row| row.trim_end().to_string())
             .filter(|row| !row.is_empty())
             .collect();
@@ -1675,11 +1752,16 @@ mod tests {
             view
         }
         fn rows(view: &SessionView) -> Vec<String> {
-            text_of(&draw_view(view, 40, 7))
+            let buffer = draw_view(view, 40, 7);
+            // The composer grows to fit the wrapped hint, so the window is
+            // the frame minus the real input height.
+            let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            text_of(&buffer)
                 .lines()
-                .take(4)
+                .take(usize::from(buffer.area.height) - input_rows)
                 .map(|row| row.trim_end().to_string())
                 .filter(|row| !row.is_empty())
+                .filter(|row| !row.starts_with('\u{250c}'))
                 .collect()
         }
 
@@ -1761,11 +1843,14 @@ mod tests {
             view
         }
         fn rows(view: &SessionView) -> Vec<String> {
-            text_of(&draw_view(view, 40, 6))
+            let buffer = draw_view(view, 40, 6);
+            let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            text_of(&buffer)
                 .lines()
-                .take(3)
+                .take(usize::from(buffer.area.height) - input_rows)
                 .map(|row| row.trim_end().to_string())
                 .filter(|row| !row.is_empty())
+                .filter(|row| !row.starts_with('\u{250c}'))
                 .collect()
         }
 
@@ -1905,9 +1990,11 @@ mod tests {
             view
         }
         fn rows(view: &SessionView, width: u16) -> Vec<String> {
-            text_of(&draw_view(view, width, 9))
+            let buffer = draw_view(view, width, 9);
+            let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            text_of(&buffer)
                 .lines()
-                .take(6)
+                .take(usize::from(buffer.area.height) - input_rows)
                 .map(|row| row.trim_end().to_string())
                 .collect()
         }
@@ -1962,9 +2049,11 @@ mod tests {
             view
         }
         fn rows(view: &SessionView) -> Vec<String> {
-            text_of(&draw_view(view, 40, 9))
+            let buffer = draw_view(view, 40, 9);
+            let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            text_of(&buffer)
                 .lines()
-                .take(6)
+                .take(usize::from(buffer.area.height) - input_rows)
                 .map(|row| row.trim_end().to_string())
                 .collect()
         }
@@ -2979,9 +3068,11 @@ mod tests {
             view
         }
         fn rows(view: &SessionView) -> Vec<String> {
-            text_of(&draw_view(view, 40, 9))
+            let buffer = draw_view(view, 40, 9);
+            let input_rows = usize::from(crate::layout::regions(buffer.area, view).input.height);
+            text_of(&buffer)
                 .lines()
-                .take(6)
+                .take(usize::from(buffer.area.height) - input_rows)
                 .map(|row| row.trim_end().to_string())
                 .collect()
         }

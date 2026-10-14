@@ -1665,3 +1665,42 @@ fn provider_predicate_distinguishes_model_rows() {
         other => panic!("model rows still dispatch, got {other:?}"),
     }
 }
+
+/// A theme picker's Enter must not fall through to the model dispatch.
+///
+/// The theme branch only fires when a row is selected, so a query that
+/// filtered every theme row out skipped it and landed on the model
+/// fallback, which dispatches `/model <typed>` and switches the live
+/// model on the strength of a theme query.
+#[test]
+fn an_unmatched_theme_query_does_not_dispatch_a_model_switch() {
+    fn theme(name: &str) -> PaletteCommand {
+        PaletteCommand {
+            name: name.to_string(),
+            argument_hint: String::new(),
+            summary: "a theme".to_string(),
+            category: "theme".to_string(),
+            surface: "theme".to_string(),
+            trust: "builtin".to_string(),
+            destructive: false,
+        }
+    }
+    // The command palette's own rows are stashed and the theme rows swap
+    // in, which is what `is_model_picker` reports on.
+    let mut palette = CommandPalette::new(vec![command("/help", "help", "session")]);
+    palette.open_models(vec![theme("default"), theme("mono")]);
+    // A query no theme name matches leaves nothing selected.
+    for character in "zzzz".chars() {
+        palette.handle_key(InputKey::Char(character));
+    }
+    assert!(
+        palette.filtered().is_empty(),
+        "no theme row survives the query: {:?}",
+        palette.filtered().len()
+    );
+    let action = palette.handle_key(InputKey::Enter);
+    assert!(
+        !matches!(action, eve_frontend::view::PaletteAction::Dispatch(ref line) if line.starts_with("/model")),
+        "an empty theme query must not switch the model: {action:?}"
+    );
+}

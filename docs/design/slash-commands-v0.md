@@ -52,8 +52,8 @@ priority.
   the view from the journaled transcript: assistant turns plus
   compaction summaries (turn markers skipped
   as bookkeeping, usage frames skipped as billing). Reports counts.
-  User lines are view-local — the journal never recorded them
-  (EVE-67 scope) — and the notice says so.
+  User lines are journaled as user notes, and the notice reports
+  how many were recovered on the rebuild.
 - `/diff` — view-vs-journal divergence over assistant text in
   order: counts plus the first divergent excerpts (bounded).
   Converged after `/resume`; divergent after `/undo`. Both counts are

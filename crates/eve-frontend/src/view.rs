@@ -167,6 +167,30 @@ impl CommandPalette {
         self.saved_commands.is_some()
     }
 
+    /// A theme picker is a model-picker-modal whose rows carry the
+    /// `theme` surface. Defined by the rows rather than by a flag, so the
+    /// Enter arms dispatch on what the rows say rather than on which
+    /// modal opened them -- a row-kind check that silently degrades into
+    /// the model fallback is how a theme picker used to switch the live
+    /// model.
+    pub fn is_theme_picker(&self) -> bool {
+        self.is_model_picker()
+            && !self.commands.is_empty()
+            && self
+                .commands
+                .iter()
+                .any(|c| c.surface == "theme" || c.surface == "current")
+    }
+
+    /// A session picker is the resume modal, whose rows carry the
+    /// `session` surface. Same reason as the theme variant: the box must
+    /// say what it lists.
+    pub fn is_session_picker(&self) -> bool {
+        self.is_model_picker()
+            && !self.commands.is_empty()
+            && self.commands.iter().all(|c| c.surface == "session")
+    }
+
     /// A provider picker is a model-picker-modal whose rows all carry
     /// `surface == "provider"`. Non-empty is required: an empty row
     /// list matches `all()` vacuously and would misroute.
@@ -263,6 +287,13 @@ impl CommandPalette {
                             self.close();
                             return PaletteAction::Dispatch(line);
                         }
+                    }
+                    // A theme row list the query emptied has no row to
+                    // apply, and a theme surface must never reach the
+                    // model fallback below: `/model <typed>` would switch
+                    // the live model on the strength of a theme query.
+                    if self.is_theme_picker() && self.selected().is_none() {
+                        return PaletteAction::Updated;
                     }
                     // The provider picker reuses the same modal: every
                     // row carries `surface = "provider"`, and Enter

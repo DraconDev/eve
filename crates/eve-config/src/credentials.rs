@@ -599,9 +599,16 @@ fn write_entries(path: &Path, entries: &CredentialEntries) -> Result<(), Credent
     for _ in 0..100 {
         let id = STORE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("{pid}-{id}.tmp"));
+        // The mode is set at create, not after: a `create_new` file exists
+        // 0666 & ~umask until the later chmod, so the secret store is
+        // briefly group/other-readable under a permissive umask. `eve-fs`
+        // already opens with the mode at create time.
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt as _;
         let file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp)
         {
             Ok(file) => file,

@@ -166,6 +166,21 @@ impl TrustStore {
         }
         let mut text = String::from("# eve project trust: `<canonical-path> = always|never`\n");
         for (key, trust) in &self.entries {
+            // The store is `key = word` per line, so a key carrying a
+            // newline or an `=` cannot round-trip: `load` splits on the
+            // first `=` and on newlines, which aliased one project's
+            // decision onto another (a directory literally named
+            // `/tmp/a = never`) or made the whole store unreadable, so a
+            // path that cannot be stored is refused here instead of
+            // silently corrupting every decision in the file.
+            // `canonical_key` resolves symlinks, so this is hardening
+            // against a crafted path rather than a reachable impurity.
+            if key.contains('\n') || key.contains('=') {
+                return Err(TrustError::Malformed {
+                    path: path.to_path_buf(),
+                    line: 0,
+                });
+            }
             text.push_str(key);
             text.push_str(" = ");
             text.push_str(trust.word());
@@ -175,9 +190,16 @@ impl TrustStore {
         for _ in 0..100 {
             let id = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = path.with_extension(format!("{pid}-{id}.tmp"));
+            // The mode is set at create, not after: a `create_new` file
+            // exists 0666 & ~umask until the later chmod, so the stored
+            // decision was briefly group/other-readable under a permissive
+            // umask. `eve-fs` already opens with the mode at create time.
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt as _;
             let file = match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&tmp)
             {
                 Ok(file) => file,
@@ -230,4 +252,78 @@ pub fn canonical_key(dir: &Path) -> Result<String, String> {
     std::fs::canonicalize(&absolute)
         .map(|resolved| resolved.display().to_string())
         .map_err(|error| format!("project dir unreachable: {error}"))
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "eve-trust-{}-{}-{:?}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("scratch dir");
+        path
+    }
+
+    /// A decision for a path that cannot round-trip through
+    /// `key = word` lines must be refused, not written and silently
+    /// aliased onto another project on the next load.
+    #[test]
+    fn an_unstorable_key_is_refused_instead_of_aliased() {
+        let dir = temp("unstorable");
+        let path = dir.join("trust");
+        let mut store = TrustStore::default();
+        store
+            .entries
+            .insert("/tmp/a = never".to_string(), Trust::Always);
+        let error = store.save(&path).expect_err("the key cannot be stored");
+        assert!(
+            matches!(error, TrustError::Malformed { .. }),
+            "refused as a malformed store: {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A newline in a key would split one entry into two lines and make
+    /// the whole store unreadable, so it is refused too.
+    #[test]
+    fn a_key_with_a_newline_is_refused() {
+        let dir = temp("newline");
+        let path = dir.join("trust");
+        let mut store = TrustStore::default();
+        store
+            .entries
+            .insert("/tmp/a\n/tmp/b".to_string(), Trust::Always);
+        assert!(store.save(&path).is_err(), "a newline key is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store holds secrets-adjacent decisions, so the temp file it
+    /// renames from is 0600 from creation rather than from a later chmod.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_temp_file_is_owner_only_at_create() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("mode");
+        let path = dir.join("trust");
+        let mut store = TrustStore::default();
+        store.entries.insert("/tmp/a".to_string(), Trust::Always);
+        store.save(&path).expect("the store saves");
+        let meta = std::fs::metadata(&path).expect("the store exists");
+        assert_eq!(
+            meta.permissions().mode() & 0o077,
+            0,
+            "no group or other access: {:o}",
+            meta.permissions().mode()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

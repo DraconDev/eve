@@ -485,11 +485,35 @@ pub fn parse_overlay(text: &str) -> Result<RolesOverlay, String> {
 /// the whole overlay and the loader reports exactly one line — so
 /// the partial overlay here is only ever applied when `errors` is
 /// empty.
+/// Drops a trailing `# ...` comment, leaving a `#` inside quotes alone.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (index, byte) in bytes.iter().enumerate() {
+        match *byte {
+            b'"' | b'\'' => {
+                if quote == Some(*byte) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(*byte);
+                }
+            }
+            b'#' if quote.is_none() => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
 pub fn parse_overlay_with_errors(text: &str) -> (RolesOverlay, Vec<String>) {
     let mut overlay = RolesOverlay::default();
     let mut errors = Vec::new();
     for (line_no, line) in text.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
+        // Strip a trailing `# comment` only outside quotes: a `#rrggbb`
+        // colour is a legitimate value, and cutting the line at the `#`
+        // turned `user = { fg = "#ff0000" }` into the unknown key
+        // `{ fg`, which was dropped with no diagnostic at all.
+        let line = strip_comment(line).trim();
         if line.is_empty() {
             continue;
         }
