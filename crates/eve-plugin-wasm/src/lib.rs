@@ -47,7 +47,20 @@ bindgen!({
 pub struct WasmLimits {
     /// Fresh fuel per invocation; zero-fuel calls trap immediately.
     pub fuel_per_call: u64,
-    /// Epoch ticks beyond current before the deadline trap fires.
+    /// Epoch ticks beyond the current epoch at call entry before the
+    /// deadline trap fires. The only thing that advances the engine
+    /// epoch is [`Canceller::cancel`] / [`WasmHost::cancel_all`],
+    /// each bumping by exactly one, so this value is "how many
+    /// cancels it takes to reach the deadline from a fresh entry".
+    /// The default of `1` therefore makes a *single* cancel trap an
+    /// in-flight guest at the next epoch-checkable point (a wasm
+    /// function-call boundary or a loop back-edge). Larger values
+    /// raise the cancel latency to a budget the bump can never
+    /// reach in practice, which makes cancellation effectively a
+    /// no-op and forces the executor to wait out `fuel_per_call`
+    /// instead — the previous shipped default of `1 << 20` had
+    /// exactly that defect, so a guest that entered an infinite
+    /// loop burned the full fuel budget for every cancel attempt.
     pub epoch_ticks: u64,
     /// Fuel available to component start code during instantiation.
     /// This is a separate lifecycle budget because instantiation runs
@@ -55,8 +68,10 @@ pub struct WasmLimits {
     /// can be attached.
     pub fuel_per_instantiation: u64,
     /// Epoch ticks available to component start code during
-    /// instantiation. Fuel is the unconditional bound; this is a
-    /// cooperative cancellation bound only.
+    /// instantiation. Same shape as [`Self::epoch_ticks`]: the
+    /// default of `1` lets a single `cancel_all()` interrupt a
+    /// long instantiation. Fuel is the unconditional bound; this
+    /// is a cooperative cancellation bound only.
     pub epoch_ticks_per_instantiation: u64,
     /// Max inbound param bytes; larger calls are refused pre-entry.
     pub max_param_bytes: usize,
@@ -72,9 +87,13 @@ impl Default for WasmLimits {
     fn default() -> Self {
         Self {
             fuel_per_call: 1 << 24,
-            epoch_ticks: 1 << 20,
+            // See [`Self::epoch_ticks`]. A single cancel bumps the
+            // engine epoch by one, so a budget larger than one is
+            // unreachable in practice and turns cancellation into a
+            // fuel-budget wait. `1` makes one cancel = one trap.
+            epoch_ticks: 1,
             fuel_per_instantiation: 1 << 24,
-            epoch_ticks_per_instantiation: 1 << 20,
+            epoch_ticks_per_instantiation: 1,
             max_param_bytes: 1 << 16,
             max_result_bytes: 1 << 16,
             max_log_bytes: 1 << 14,

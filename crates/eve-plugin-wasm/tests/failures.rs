@@ -195,6 +195,42 @@ fn cancel_all_broadcast_traps_inflight() {
     });
 }
 
+/// Regression guard for the default-limits cancellation contract.
+///
+/// The previous shipped default was `epoch_ticks: 1 << 20`, while
+/// the only thing that advances the engine epoch is
+/// `cancel`/`cancel_all`, each bumping by exactly one. A single
+/// cancel therefore could not reach a deadline `1 << 20` ticks
+/// away, and the only thing that ever trapped an infinite-loop
+/// guest was the fuel budget. The default is now `epoch_ticks: 1`,
+/// so a single bump crosses the deadline at the next epoch
+/// checkable point (a wasm function-call boundary or loop
+/// back-edge) and the call returns `WasmError::Cancelled`.
+///
+/// The worker loops the cancel to absorb the pre-entry race (a
+/// cancel that fires before `call` arms the deadline leaves the
+/// call one bump away from trapping; the next cancel closes it).
+/// With `epoch_ticks: 1` the loop runs at most a handful of
+/// times — the regression it guards against is the previous
+/// `1 << 20`, where the loop would never converge and the call
+/// would block until `fuel_per_call` was exhausted.
+#[test]
+fn cancel_all_traps_inflight_at_default_limits() {
+    let host = open(&["block"], WasmLimits::default());
+    let mut guest = host.spawn().expect("instantiates");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                host.cancel_all();
+            }
+        });
+        let outcome = guest.call("block", b"");
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(outcome.unwrap_err(), WasmError::Cancelled);
+    });
+}
+
 /// Cancellation race: four supervisor threads hammering cloned
 /// cancellers until the call returns — the outcome is still
 /// exactly `Cancelled`, never a hang and never a misclassified
