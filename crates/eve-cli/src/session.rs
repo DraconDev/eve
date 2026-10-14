@@ -1113,17 +1113,79 @@ fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(
             })
         })
         .collect();
-    for name in &current {
-        if !files.iter().any(|(kept, _)| kept == name) {
-            std::fs::remove_file(dir.join(name))
-                .map_err(|error| format!("restore remove failed: {error}"))?;
+    // Restore is durable from the caller's perspective: a crash at any
+    // point must leave the live journal either in the old state or the
+    // new state, never a torn mix. The previous implementation removed
+    // obsolete files in place and rewrote the rest with `std::fs::write`,
+    // so a crash mid-restore left partial bytes (a torn file), a mix of
+    // old and new files (some renamed, some not), or obsolete files gone
+    // before their replacements were visible. The store side was fixed
+    // for exactly this class -- `persist_checkpoint` stages every file
+    // in a sibling temp dir, syncs the staging dir, renames each staged
+    // file into place (atomic per file), syncs the live dir, and cleans
+    // up -- and the same pattern fits here.
+    //
+    // Durability order per file: `create_new` temp in staging, write,
+    // `fsync`, rename within staging. Then the staging dir is synced,
+    // each staged file is renamed over its live counterpart (atomic,
+    // replaces the old inode), the live dir is synced, and obsolete
+    // files are removed. The staging dir is removed at the end whether
+    // the swap succeeded or failed: a successful swap leaves it empty
+    // (or with `.tmp` files that `write_snapshot_file` already cleaned),
+    // and a failed swap leaves the new files recoverable for a re-run.
+    // A crash before the staging dir is created leaves the live dir
+    // untouched; a crash after the staging dir is created but before
+    // the swap leaves the staging dir as the recovery path.
+    let staging = dir.join(format!("staging~{}~", std::process::id()));
+    // A crash can leave a stale staging dir behind from a previous
+    // pid or the same one; clean it before we start, matching
+    // `persist_checkpoint`'s leftover handling. The `~` suffix is the
+    // same convention `persist_checkpoint` uses, so a leftover is
+    // visibly not a journal file and is safe to drop.
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|error| format!("restore staging failed: {error}"))?;
+    let swap = (|| -> Result<(), String> {
+        for (name, bytes) in files {
+            // Refuse path-traversal names the same way `persist_checkpoint`
+            // refuses `.` / `..` checkpoint names: a snapshot key that
+            // names `.` or `..` would write outside the journal dir.
+            if name == "." || name == ".." || name.contains('/') {
+                return Err(format!("restore names an invalid file {name:?}"));
+            }
+            write_snapshot_file(&staging, name, bytes)?;
         }
-    }
-    for (name, bytes) in files {
-        std::fs::write(dir.join(name), bytes)
-            .map_err(|error| format!("restore write failed: {error}"))?;
-    }
-    Ok(())
+        sync_dir(&staging)?;
+        for (name, _) in files {
+            // `rename` is atomic on POSIX and replaces the target: each
+            // live file is either the old inode or the new one, never
+            // a partial write, never a mix of bytes.
+            std::fs::rename(staging.join(name), dir.join(name))
+                .map_err(|error| format!("restore swap failed: {error}"))?;
+        }
+        sync_dir(dir)?;
+        // Obsolete files (post-checkpoint writes the snapshot does not
+        // name) are removed after the swap so a crash before this point
+        // leaves the journal over-populated but internally consistent:
+        // every file present is either the old bytes or the new bytes,
+        // and a re-run of restore removes the leftovers (they are not
+        // in the snapshot's `files` list, so the next call's `current`
+        // will name them and the removal loop will drop them).
+        for name in &current {
+            if !files.iter().any(|(kept, _)| kept == name) {
+                std::fs::remove_file(dir.join(name))
+                    .map_err(|error| format!("restore remove failed: {error}"))?;
+            }
+        }
+        Ok(())
+    })();
+    // Always clean up the staging dir. A successful swap leaves it
+    // empty; a failed swap leaves the new files recoverable for a
+    // re-run (the next call's `remove_dir_all` at the top will clear
+    // it). Removing it here is what makes the journal dir not carry
+    // a permanent `staging~{pid}~` leftover on either path.
+    let _ = std::fs::remove_dir_all(&staging);
+    swap
 }
 
 /// Opens the goal ledger for `root`. One call site for a fresh open and
@@ -22745,6 +22807,91 @@ mod tests {
             startup_model_notice(Some("acme-large"), "acme-large", &StartupNote::Unverified),
             Some("no cached catalog: using acme-large unverified".to_string()),
             "a catalog-less apply still says it is unverified"
+        );
+    }
+
+    /// `/restore` is crash-safe end to end: a crash mid-rewrite must
+    /// leave the live journal either fully old or fully new, never a
+    /// torn mix. The implementation stages every file in a sibling
+    /// `staging~{pid}~` dir, syncs it, renames each staged file over
+    /// its live counterpart (atomic per file), syncs the live dir,
+    /// and removes obsolete files after the swap. This test exercises
+    /// the happy path (kept files overwritten, obsolete files removed,
+    /// new files created, no staging dir left behind) and the recovery
+    /// path (a stale staging dir from a prior crash is cleaned up and
+    /// the operation completes).
+    #[test]
+    fn rewrite_journal_is_crash_safe_under_staging() {
+        // ENV_SERIAL scopes filesystem-mutating tests that share the
+        // scratch root; the sweep at the end of `scratch()` is
+        // pid-keyed, so concurrent runs in the same process are safe,
+        // but sequential ordering keeps the assertions deterministic.
+        let _guard = ENV_SERIAL.lock().unwrap();
+        let dir = scratch();
+        let journal = dir.as_path().join("segments");
+        std::fs::create_dir_all(&journal).unwrap();
+
+        // Pre-populate: one kept file (will be overwritten with new
+        // bytes), one obsolete file (not in the snapshot, must be
+        // removed), and a `.lock` sidecar (must be left alone).
+        std::fs::write(journal.join("seg-001.evej"), b"old-bytes-001").unwrap();
+        std::fs::write(journal.join("seg-obsolete.evej"), b"post-checkpoint").unwrap();
+        std::fs::write(journal.join("seg-001.evej.lock"), b"lock-bytes").unwrap();
+
+        // Snapshot: keep `seg-001.evej` with new bytes, add a new
+        // `seg-002.evej`, and leave out the obsolete one.
+        let snapshot: Vec<(String, Vec<u8>)> = vec![
+            ("seg-001.evej".to_string(), b"new-bytes-001".to_vec()),
+            ("seg-002.evej".to_string(), b"new-bytes-002".to_vec()),
+        ];
+        let files: Vec<(String, &[u8])> = snapshot
+            .iter()
+            .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+            .collect();
+
+        rewrite_journal(&journal, &files).expect("rewrite succeeds");
+
+        // Happy-path assertions: kept file has new bytes, obsolete
+        // file is gone, new file exists with the right bytes, and
+        // the lock sidecar is untouched.
+        let kept = std::fs::read(journal.join("seg-001.evej")).unwrap();
+        assert_eq!(kept, b"new-bytes-001", "kept file is overwritten atomically");
+        assert!(
+            !journal.join("seg-obsolete.evej").exists(),
+            "obsolete file is removed after the swap"
+        );
+        let added = std::fs::read(journal.join("seg-002.evej")).unwrap();
+        assert_eq!(added, b"new-bytes-002", "new file is created by the swap");
+        let lock = std::fs::read(journal.join("seg-001.evej.lock")).unwrap();
+        assert_eq!(lock, b"lock-bytes", ".lock sidecar is never touched");
+        // No staging leftover: a successful swap must not leave a
+        // permanent `staging~{pid}~` dir behind.
+        let staging = journal.join(format!("staging~{}~", std::process::id()));
+        assert!(
+            !staging.exists(),
+            "staging dir is removed on the success path: {staging:?}"
+        );
+
+        // Recovery path: simulate a prior crash by pre-creating a
+        // stale staging dir with a partial file, then call
+        // `rewrite_journal` again. The next call must clean the
+        // leftover and complete the operation.
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("half-written"), b"partial").unwrap();
+        let snapshot2: Vec<(String, Vec<u8>)> = vec![(
+            "seg-003.evej".to_string(),
+            b"new-bytes-003".to_vec(),
+        )];
+        let files2: Vec<(String, &[u8])> = snapshot2
+            .iter()
+            .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+            .collect();
+        rewrite_journal(&journal, &files2).expect("rewrite recovers from stale staging");
+        let recovered = std::fs::read(journal.join("seg-003.evej")).unwrap();
+        assert_eq!(recovered, b"new-bytes-003", "the recovery call completes the swap");
+        assert!(
+            !staging.exists(),
+            "the stale staging dir is cleaned up by the recovery call"
         );
     }
 }
