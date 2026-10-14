@@ -25,7 +25,7 @@
 use super::{relative_is_normal, Skill, SkillError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -217,8 +217,21 @@ pub fn run_skill_tool(
     })?;
     // Params in, then close stdin for a clean EOF. A broken pipe
     // means the child already exited; the wait below reports it.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(params_json.as_bytes());
+    //
+    // The write is bounded by a dedicated thread + the operation
+    // deadline, so a child that never drains stdin cannot hang the
+    // host thread past the caller's timeout. Killing the child on
+    // timeout closes the pipe and lets the writer thread finish
+    // instead of lingering on a half-framed connection. A truncated
+    // params document is a protocol desync, so a partial write
+    // surfaces as an `Io` error -- not the `let _` the previous
+    // code discarded. Mirrors the bounded-write shape used by
+    // `eve-mcp::write_line_deadline` and `eve-supervise::write_request`:
+    // a dedicated thread is the only way to make a blocking pipe
+    // write honor a deadline, and killing the child on timeout is
+    // what releases the thread.
+    if let Some(stdin) = child.stdin.take() {
+        write_stdin_deadline(stdin, params_json.as_bytes(), timeout, &mut child, script.clone())?;
     }
     let (sender, receiver) = mpsc::channel();
     spawn_drain(child.stdout.take(), MAX_SCRIPT_OUTPUT_BYTES, sender.clone());
@@ -331,6 +344,68 @@ fn spawn_drain(
         }
         let _ = sender.send((is_stdout, bytes));
     });
+}
+
+/// Bounded stdin write: runs `write_all` + `flush` on a dedicated
+/// thread, joins by timeout. A blocking pipe write cannot honor a
+/// deadline from the calling thread; the only way to enforce the
+/// operation's timeout is to put the write on a separate thread
+/// and join it with a timeout, killing the child on timeout to
+/// close the pipe and let the thread finish.
+///
+/// - Complete write: returns `Ok(())`. The child has been given
+///   the full params document.
+/// - Partial write (the child exited before draining stdin, or
+///   an IO error): returns `SkillError::Io` with the script path
+///   and the OS detail. A truncated params document is a protocol
+///   desync, so it is surfaced -- not silently discarded as the
+///   previous `let _` did.
+/// - Timeout: kills the child (process group on Unix, the child
+///   on non-Unix), waits on it, and returns `SkillError::TimedOut`
+///   with the caller's deadline. Killing the child closes the
+///   pipe; the writer thread's `write_all` returns `BrokenPipe`
+///   and the thread exits naturally.
+fn write_stdin_deadline(
+    stdin: ChildStdin,
+    bytes: &[u8],
+    deadline: Duration,
+    child: &mut Child,
+    script: PathBuf,
+) -> Result<(), SkillError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let owned_bytes = bytes.to_vec();
+    let mut stdin = stdin;
+    let spawned = std::thread::Builder::new()
+        .name("eve-skill-stdin-writer".to_string())
+        .spawn(move || {
+            let result = stdin.write_all(&owned_bytes).and_then(|()| stdin.flush());
+            let _ = tx.send(result);
+        });
+    if spawned.is_err() {
+        return Err(SkillError::Io {
+            path: script,
+            detail: "stdin writer thread could not start".to_string(),
+        });
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(SkillError::Io {
+            path: script,
+            detail: format!("stdin write failed: {error}"),
+        }),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            terminate_script(child);
+            let _ = child.wait();
+            Err(SkillError::TimedOut {
+                path: script,
+                timeout_secs: deadline.as_secs(),
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(SkillError::Io {
+            path: script,
+            detail: "stdin writer thread disconnected".to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +564,55 @@ mod tests {
         let error =
             run_skill_tool(&skill, "echo", "{}", Duration::from_secs(2)).expect_err("times out");
         assert!(matches!(error, SkillError::TimedOut { .. }), "{error}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// A script that never drains stdin cannot hang the host thread:
+    /// the params write is bounded by a dedicated thread + the
+    /// operation deadline, so a child that stops reading (or never
+    /// starts) is killed and the call returns `TimedOut` within
+    /// the caller's budget. The script reads one byte and then
+    /// sleeps, so the params write fills the 64 KiB pipe and blocks
+    /// on the second byte -- the previous unbounded `write_all`
+    /// would have hung the host thread here; the bounded write
+    /// kills the child and returns. The test asserts both the
+    /// outcome (TimedOut) and the timing (well under the wall-clock
+    /// the hang would have cost).
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_never_drains_stdin_is_killed_by_the_deadline() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
+        let dir = skill_dir("run-no-drain", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        // `head -c 1` reads exactly one byte from stdin and then
+        // sleeps -- the rest of the params document never gets
+        // drained, so the pipe fills and the parent's write blocks.
+        executable(
+            &dir,
+            "echo.sh",
+            "#!/bin/sh\nhead -c 1 >/dev/null\nsleep 30\n",
+        );
+        let skill = parse_skill_dir(&dir).expect("parses");
+        // A params document larger than the 64 KiB pipe capacity
+        // guarantees the write blocks on the second byte, so the
+        // hang is reachable regardless of the host's exact pipe size.
+        let params = "x".repeat(128 * 1024);
+        let wall = std::time::Instant::now();
+        let error = run_skill_tool(&skill, "echo", &params, Duration::from_secs(2))
+            .expect_err("a child that never drains stdin times out");
+        let elapsed = wall.elapsed();
+        assert!(
+            matches!(error, SkillError::TimedOut { .. }),
+            "the refusal is the deadline, not a partial-write IO error: {error}"
+        );
+        // The call must return within the deadline plus a small
+        // grace for the kill + reap; a hang would show up as a
+        // wall-clock time many multiples of the deadline. Five
+        // seconds is generous: 2s deadline + 3s for kill/reap
+        // jitter on a contended CI runner.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the bounded write returns within the deadline, not after a hang: {elapsed:?}"
+        );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
