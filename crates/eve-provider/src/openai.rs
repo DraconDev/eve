@@ -783,6 +783,21 @@ impl OpenAiAdapter {
                 }
                 return synthesize_marker_less(finish, delivered_content, false);
             }
+            // Content-Length declared N, EOF after <N: the framing
+            // signal (the complete declared payload) was not
+            // received, so this is truncation, not a clean close.
+            // A close-delimited stream has `left == None` and falls
+            // through to the shared post-block, where EOF is the
+            // legitimate close signal and `synthesize_marker_less`
+            // maps it to a finish reason (Stop when content was
+            // already delivered). The terminating-0-size chunk is
+            // the chunked branch's equivalent framing signal; it is
+            // handled above and is not affected by this guard.
+            if let Some(remaining) = left {
+                return Err(transport(&format!(
+                    "truncated stream: declared Content-Length not delivered ({remaining} bytes short)"
+                )));
+            }
         }
         parser.finish()?;
         if shape.finish_then_close() {

@@ -444,6 +444,54 @@ fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
     );
 }
 
+/// A Content-Length-declared SSE stream that the peer closes before
+/// the declared byte count is delivered is a truncated stream, not
+/// a marker-less finish. The framing signal is the complete
+/// declared payload; an EOF inside that payload means the peer
+/// vanished mid-stream and the partial text must not be journaled
+/// as the complete answer. The chunked branch has its own framing
+/// signal (the terminating 0-size chunk) and is not affected.
+#[test]
+fn a_content_length_truncation_is_refused_not_misclassified_as_stop() {
+    // One delta, no `finish_reason`, no `[DONE]`: the only finish
+    // signal the client could ever see is the close, so without
+    // the guard the call returns `Ok(Stop)` for a peer that
+    // vanished mid-stream. The server declares a Content-Length
+    // larger than the body and closes after writing the body.
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+    let declared = sse.len() + 64;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        declared
+    )
+    .into_bytes();
+    let mock = serve(move |_, stream| {
+        stream.write_all(&response).unwrap();
+        stream.flush().unwrap();
+        // Dropping the stream on closure return closes the TCP
+        // connection: the client reads the body bytes, then EOFs
+        // before the declared Content-Length is satisfied.
+    });
+    let adapter = shaped(&mock, "openai", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            Chunk::Text(fragment) => Some(fragment.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text, "hi",
+        "the delivered bytes still surface as text chunks, the refusal is on the outcome"
+    );
+    let reason = outcome.expect_err("a Content-Length truncation is a transport failure");
+    assert!(
+        matches!(reason, ProviderError::Transport(_)),
+        "truncation is a transport error, not a finish reason: {reason:?}"
+    );
+}
+
 /// `docs/design/provider-matrix-v0.md` said that for Anthropic
 /// "`tool` maps to `user`". It does not. `reject_tool_history` runs
 /// before the message loop and refuses any message carrying a `Tool`
