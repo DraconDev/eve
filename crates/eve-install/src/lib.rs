@@ -536,7 +536,39 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     ))
 }
 
+/// Acquire the installer's mutation lock for `dir`.
+///
+/// The lock file lives at `<dir>/.install.lock`. `SessionLock::acquire`
+/// opens that path with `create(true)` but does not create the parent
+/// — a low-level choice the lock primitive keeps so unrelated callers
+/// (the session lock, the segments writer, the lock tests) keep their
+/// own dir-creation discipline. The install/activation layer, by
+/// contrast, treats a missing `plugins.dir` as a fresh empty store on
+/// the read side (`PluginInspector::new` says "A missing directory is
+/// an empty store" and `eve plugin list` / `status` rely on that),
+/// so the first mutation must create the dir to match. The documented
+/// trust-first workflow — `plugins.dir` set in config before the
+/// first `eve plugin add`, per
+/// `docs/design/config-secrets-v0.md:106` — therefore needs the
+/// activation preflight to create the store on first lock. `Installer::open`
+/// already does the same `create_dir_all(dir)` at the top of its
+/// body, so this brings `PluginInspector::lock` (the preflight path)
+/// into line with it.
+///
+/// `create_dir_all` is idempotent: a dir that already exists is a
+/// no-op, and a non-directory at the path (a regular file, e.g. a
+/// fat-fingered config) surfaces the real cause as an `Io` error
+/// rather than silently succeeding. The lock is still free to be
+/// held by a concurrent process — `SessionLock::acquire` does the
+/// `try_lock_exclusive` itself — so the dir-creation here does not
+/// race with another install.
 fn acquire_install_lock(dir: &Path) -> Result<SessionLock, InstallError> {
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return Err(InstallError::Io(format!(
+            "create plugin store {}: {error}",
+            dir.display()
+        )));
+    }
     match SessionLock::acquire(dir.join(LOCK_NAME)) {
         Ok(lock) => Ok(lock),
         Err(LockError::Held(owner)) => Err(InstallError::Locked {
@@ -2558,5 +2590,97 @@ mod tests {
             read_enabled_set(&dir).expect_err("a directory where a file must live is an error");
         assert_eq!(error.path, dir.join(ENABLED_NAME));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `acquire_install_lock` (the eve-install mutation choke point)
+    /// creates the store if it is missing. The preflight path calls
+    /// `PluginInspector::lock` to serialize against concurrent
+    /// installs before the operator has run `eve plugin add` once;
+    /// the documented trust-first workflow
+    /// (`docs/design/config-secrets-v0.md:106`) is to set
+    /// `plugins.dir` in config first, so the dir does not exist yet.
+    /// The previous behaviour surfaced this as
+    /// `local plugin lock failed: install I/O: lock: No such file or directory`
+    /// and aborted every session start. `create_dir_all` here matches
+    /// the `Installer::open` precedent and brings the activation
+    /// path into line with the read path's
+    /// "A missing directory is an empty store" contract.
+    #[test]
+    fn acquire_install_lock_creates_a_missing_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-lock-create-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        assert!(!dir.exists(), "the store does not exist yet");
+        let _guard = acquire_install_lock(&dir).expect("the first lock creates the store");
+        assert!(dir.is_dir(), "the store now exists as a directory");
+        assert!(
+            dir.join(LOCK_NAME).exists(),
+            "the lock file was created alongside the dir"
+        );
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PluginInspector::lock` is the public surface the preflight
+    /// reaches for. The end-to-end regression guard: with
+    /// `plugins.dir` pointing at a path that does not exist yet, the
+    /// lock acquisition that used to abort the whole coding loadout
+    /// preflight now succeeds, and the resulting store is the same
+    /// shape `Installer::open` would create.
+    #[test]
+    fn plugin_inspector_lock_creates_a_missing_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-inspector-lock-create-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        assert!(!dir.exists(), "the store does not exist yet");
+        let inspector = PluginInspector::new(&dir);
+        let _guard = inspector
+            .lock()
+            .expect("the preflight lock creates the store");
+        assert!(dir.is_dir(), "the store now exists as a directory");
+        // The read path now sees the same store the lock created
+        // and reports it as empty: a missing dir and a fresh dir
+        // are the same shape from the operator's perspective.
+        let listed = inspector.list();
+        assert!(listed.is_empty(), "a fresh store lists as empty");
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A regular file at the configured path is a fat-finger, not a
+    /// trust-first setup. `create_dir_all` refuses to clobber it,
+    /// and the activation surfaces the real cause instead of
+    /// silently creating a sibling.
+    #[test]
+    fn acquire_install_lock_refuses_a_regular_file_at_the_store_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-lock-notdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, b"not a directory\n").unwrap();
+        let error =
+            acquire_install_lock(&dir).expect_err("a regular file at the store path is refused");
+        assert!(
+            matches!(error, InstallError::Io(ref message) if message.contains("create plugin store")),
+            "the refusal names the create step: {error:?}"
+        );
+        let after = std::fs::read(&dir).expect("the regular file is untouched");
+        assert_eq!(after, b"not a directory\n", "no sibling was created");
+        let _ = std::fs::remove_file(&dir);
     }
 }
