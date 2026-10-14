@@ -42,6 +42,18 @@ from pathlib import Path
 root = Path.cwd()
 root_text = (root / "Cargo.toml").read_text()
 
+# A manifest with no workspace lint table has no coverage invariant to
+# enforce, so there is nothing to check. That is not a pass by accident: the
+# fixture project scripts/test-gates.sh builds to exercise verify.sh has a
+# [package] manifest and no workspace at all, and reading members out of it
+# would crash rather than report.
+if "[workspace]" not in root_text:
+    print(
+        "PASS: Cargo.toml declares no [workspace] section, so there is no "
+        "workspace lint table to cover"
+    )
+    sys.exit(0)
+
 # One workspace lint table, read by its header so the rust and clippy tables
 # cannot bleed into each other.
 def table(text: str, header: str) -> str:

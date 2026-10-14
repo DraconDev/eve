@@ -10,6 +10,10 @@ mkdir -p "$work/scripts" "$work/src"
 cp "$root/scripts/verify.sh" "$work/scripts/"
 cp "$root/scripts/clippy-build-scripts.sh" "$work/scripts/"
 cp "$root/scripts/clippy-deny-warnings.sh" "$work/scripts/"
+# The `lints` gate verify.sh runs is a script, not a cargo target, so the
+# fixture project needs it too; without this copy the gate fails with 127
+# ("No such file or directory") before any negative case runs.
+cp "$root/scripts/check-crate-lints.sh" "$work/scripts/"
 cp "$root/rust-toolchain.toml" "$work/"
 printf '[package]\nname="eve-gate-fixture"\nversion="0.0.0"\nedition="2021"\nrust-version="1.95"\n' > "$work/Cargo.toml"
 printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
@@ -89,6 +93,19 @@ ledger_expect_failure "$work/empty-ledger.md" "no '- [x] FIX:' entry matched"
 printf -- '- [x] FIX: MEDIUM: root dotfile probe (.gitignore:52) — fixed in a8681d7f\n' \
     > "$work/dotfile-ledger.md"
 ledger_expect_failure "$work/dotfile-ledger.md" 'not changed by any cited commit: .gitignore'
+# A checked box the gate cannot parse is a claim it never examined. Failing
+# closed only when zero entries matched let one mis-formatted line drop out of
+# the count silently and the PASS line verified nothing about it: 163 checked
+# FIX lines existed and 162 were checked. The second fixture line below is that
+# shape -- severity in parentheses, no separator, no commit -- so the regex
+# skips it while the first line still matches, and a gate that only fails on
+# zero matches would print PASS while verifying nothing about the entry.
+printf -- '- [x] FIX: MEDIUM: well-formed probe (%s) — fixed in 7e4f67ae\n' \
+    '- [x] FIX: MEDIUM (premise corrected by implementation): unparsable probe (%s)\n' \
+    "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
+    > "$work/unparsable-fix-line-ledger.md"
+ledger_expect_failure "$work/unparsable-fix-line-ledger.md" \
+    'checked FIX line(s) do not match the attribution pattern'
 # A context annotation must name the file it excuses. The marker used to be
 # one free-floating word, so a fix that landed in one cited file carried every
 # other cited file with it; these three fixtures pin the per-file rule from
