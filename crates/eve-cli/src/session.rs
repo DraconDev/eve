@@ -7097,7 +7097,13 @@ impl ChatSession {
                 if current { "current" } else { "" },
                 entry.name.as_deref().unwrap_or("(unnamed)"),
                 "session",
-                "session",
+                // `resume`, not `session`: the command palette's own rows
+                // carry the command's *entry* surface in this field, and a
+                // session command's entry surface is also `"session"`. One
+                // field carrying both meanings is why the picker kind could
+                // not be read off a row, and why a session command row was
+                // one rename away from dispatching `/resume`.
+                "resume",
                 "saved",
                 false,
             );

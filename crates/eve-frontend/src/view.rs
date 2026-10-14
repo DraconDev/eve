@@ -119,6 +119,41 @@ impl PaletteCommand {
     }
 }
 
+/// What a palette row is, read from its `surface` tag.
+///
+/// The tag is the only per-row fact about which picker a row belongs to, so
+/// it has to be unambiguous. It was not: a command palette row and a
+/// resume-picker row both carried `"session"` -- the command's *entry*
+/// surface and the picker's kind, two meanings in one field -- which is why
+/// dispatch needed an `is_model_picker()` gate and four predicates to
+/// untangle them, and why a session command row was one rename away from
+/// dispatching `/resume`. Resume rows carry `"resume"` now, and a command
+/// row maps to [`RowKind::Command`] whatever its entry surface says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Theme,
+    Provider,
+    Session,
+    Model,
+    Command,
+}
+
+impl PaletteCommand {
+    /// This row's kind, from its surface tag. An unrecognized tag reads as a
+    /// command: the palette's own rows are the only ones whose surface
+    /// carries an entry-surface value rather than a picker kind, and a
+    /// command is the safe reading for those.
+    pub fn kind(&self) -> RowKind {
+        match self.surface.as_str() {
+            "theme" => RowKind::Theme,
+            "provider" => RowKind::Provider,
+            "resume" => RowKind::Session,
+            "model" => RowKind::Model,
+            _ => RowKind::Command,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     Updated,
@@ -167,37 +202,47 @@ impl CommandPalette {
         self.saved_commands.is_some()
     }
 
-    /// A theme picker is a model-picker-modal whose rows carry the
-    /// `theme` surface. Defined by the rows rather than by a flag, so the
-    /// Enter arms dispatch on what the rows say rather than on which
-    /// modal opened them -- a row-kind check that silently degrades into
-    /// the model fallback is how a theme picker used to switch the live
-    /// model.
-    pub fn is_theme_picker(&self) -> bool {
-        self.is_model_picker()
-            && !self.commands.is_empty()
-            && self
-                .commands
-                .iter()
-                .any(|c| c.surface == "theme" || c.surface == "current")
+    /// The row kind every row in the list shares, or `None` when the rows
+    /// are mixed or the list is empty.
+    ///
+    /// This is the single derivation of a picker's kind. It used to be four
+    /// predicates, each re-reading the same surface strings under its own
+    /// rule -- `all()` for provider and session, `any()` for theme, and a
+    /// bare per-row check for the theme dispatch -- so they could disagree
+    /// about one list, and a picker whose rows did not match whichever rule
+    /// ran fell through to the model arm and switched the live model.
+    pub fn row_kind(&self) -> Option<RowKind> {
+        let mut kind: Option<RowKind> = None;
+        for command in &self.commands {
+            match kind {
+                None => kind = Some(command.kind()),
+                Some(seen) if seen == command.kind() => {}
+                Some(_) => return None,
+            }
+        }
+        kind
     }
 
-    /// A session picker is the resume modal, whose rows carry the
-    /// `session` surface. Same reason as the theme variant: the box must
-    /// say what it lists.
+    /// A session picker is the resume modal, whose rows carry the `resume`
+    /// surface. Same reason as the theme variant: the box must say what it
+    /// lists.
     pub fn is_session_picker(&self) -> bool {
-        self.is_model_picker()
-            && !self.commands.is_empty()
-            && self.commands.iter().all(|c| c.surface == "session")
+        self.row_kind() == Some(RowKind::Session)
     }
 
-    /// A provider picker is a model-picker-modal whose rows all carry
-    /// `surface == "provider"`. Non-empty is required: an empty row
-    /// list matches `all()` vacuously and would misroute.
+    /// A provider picker is a model-picker-modal whose rows all carry the
+    /// `provider` surface.
     pub fn is_provider_picker(&self) -> bool {
-        self.is_model_picker()
-            && !self.commands.is_empty()
-            && self.commands.iter().all(|c| c.surface == "provider")
+        self.row_kind() == Some(RowKind::Provider)
+    }
+
+    /// A theme picker is a model-picker-modal whose rows carry the `theme`
+    /// surface. Defined by the rows, not by a flag, so the Enter arms
+    /// dispatch on what the rows say rather than on which modal opened
+    /// them -- a row-kind check that silently degrades into the model
+    /// fallback is how a theme picker used to change the live model.
+    pub fn is_theme_picker(&self) -> bool {
+        self.row_kind() == Some(RowKind::Theme)
     }
 
     pub fn is_open(&self) -> bool {
@@ -263,6 +308,148 @@ impl CommandPalette {
         self.selected = 0;
     }
 
+    /// What Enter does, by the row under the caret.
+    ///
+    /// The selected row decides; when the query has filtered every row out,
+    /// the whole row set does. One table, so a new picker is a new arm
+    /// rather than a new predicate re-derived from the same strings -- and
+    /// no arm can fall through into another picker's behaviour, which is
+    /// what let a theme picker switch the live model.
+    fn enter_action(&mut self) -> PaletteAction {
+        let kind = self
+            .selected()
+            .map(|row| row.kind())
+            .or_else(|| self.row_kind())
+            .unwrap_or(RowKind::Command);
+        match kind {
+            RowKind::Theme => self.enter_theme(),
+            RowKind::Provider => self.enter_provider(),
+            RowKind::Session => self.enter_session(),
+            RowKind::Model => self.enter_model(),
+            RowKind::Command => self.enter_command(),
+        }
+    }
+
+    /// The theme picker reuses the model picker's modal machinery: the
+    /// entries are PaletteCommands with `surface = "theme"`, and Enter
+    /// dispatches `/styles <name>` so the existing routing handles the
+    /// switch.
+    fn enter_theme(&mut self) -> PaletteAction {
+        match self.selected() {
+            Some(entry) => {
+                let line = format!("/styles {}", entry.name);
+                self.close();
+                PaletteAction::Dispatch(line)
+            }
+            // A theme row list that the query emptied has no row to apply,
+            // and a theme surface must never reach the model arm:
+            // `/model <typed>` would switch the live model on the strength
+            // of a theme query.
+            None => PaletteAction::Updated,
+        }
+    }
+
+    /// The provider picker reuses the same modal: every row carries
+    /// `surface = "provider"`, and Enter hands the name to the session,
+    /// which fetches models for logged-in providers or guides the login
+    /// for the rest. Typed text cannot create a provider, so a filter
+    /// matching nothing is just Updated — there is no safe bare-name
+    /// dispatch.
+    fn enter_provider(&mut self) -> PaletteAction {
+        match self.selected() {
+            Some(entry) => {
+                let name = entry.name.clone();
+                self.close();
+                PaletteAction::SelectProvider(name)
+            }
+            None => PaletteAction::Updated,
+        }
+    }
+
+    /// The resume picker reuses the same modal machinery: every row carries
+    /// `surface = "resume"`, and Enter jumps straight there
+    /// (`/resume <id>`), so the keyboard path and the typed path converge
+    /// on one switch. A filter matching nothing dispatches the typed query
+    /// as a direct jump — the session refuses unknown ids, so a dispatch
+    /// here is always safe.
+    fn enter_session(&mut self) -> PaletteAction {
+        match self.selected() {
+            Some(entry) => {
+                let line = format!("/resume {}", entry.name);
+                self.close();
+                PaletteAction::Dispatch(line)
+            }
+            None => {
+                let typed = self.query.trim().to_string();
+                if typed.is_empty() {
+                    PaletteAction::Updated
+                } else {
+                    let line = format!("/resume {typed}");
+                    self.close();
+                    PaletteAction::Dispatch(line)
+                }
+            }
+        }
+    }
+
+    /// The model picker is both a search box and a typed-id box. A selected
+    /// catalog row dispatches with its provider (`/model <provider> <id>`)
+    /// so a row on another provider switches providers too; the row
+    /// category carries the provider name. A free-form id with no matching
+    /// row dispatches the typed query as `/model <id>` on the live provider
+    /// — which the local echo smoke provider and a fresh session with no
+    /// fetched catalog both need. The session rejects ids not in the cached
+    /// list when a catalog exists, and accepts them with an "unverified"
+    /// notice when it is empty, so a dispatch here is always safe.
+    ///
+    /// The typed-token arm checks the selected row's name first, because a
+    /// model id is not a global name: the same id sits on two providers'
+    /// catalogs, and the typed token matches both rows. The row under the
+    /// caret is the one the operator is pointing at, so a typed token that
+    /// names it dispatches that row's provider — dispatching the bare id
+    /// instead would silently mean the *live* provider and switch somewhere
+    /// the operator did not point.
+    ///
+    /// The match is on the bare id only, case-insensitive (the filter above
+    /// is case-insensitive, so a raw `m1` vs `M1` comparison would silently
+    /// disagree with which row the caret landed on), and requires an exact
+    /// match — `m1 extra` does not dispatch `m1`'s row, it dispatches the
+    /// typed query as `/model m1 extra` and the session refuses the
+    /// trailing token.
+    fn enter_model(&mut self) -> PaletteAction {
+        let typed = self.query.trim().to_string();
+        let typed_lower = typed.to_ascii_lowercase();
+        let line = match self.selected() {
+            Some(model) if typed.is_empty() || typed_lower == model.name.to_ascii_lowercase() => {
+                format!("/model {} {}", model.category, model.name)
+            }
+            _ if !typed.is_empty() => format!("/model {typed}"),
+            _ => return PaletteAction::Updated,
+        };
+        self.close();
+        PaletteAction::Dispatch(line)
+    }
+
+    /// The palette's own Enter: the selected command, or the typed line as a
+    /// slash command. An empty query is `/help`, because an operator who
+    /// opened the palette and pressed Enter asked to be told what is here.
+    fn enter_command(&mut self) -> PaletteAction {
+        let typed = self.query.trim().to_string();
+        let line = if typed.is_empty() {
+            "/help".to_string()
+        } else if let Some(command) = self.selected() {
+            if typed.split_whitespace().next() == Some(command.name.as_str()) {
+                format!("/{typed}")
+            } else {
+                format!("/{}", command.name)
+            }
+        } else {
+            format!("/{typed}")
+        };
+        self.close();
+        PaletteAction::Dispatch(line)
+    }
+
     pub fn handle_key(&mut self, key: InputKey) -> PaletteAction {
         if !self.open {
             return PaletteAction::Ignored;
@@ -272,131 +459,7 @@ impl CommandPalette {
                 self.close();
                 PaletteAction::Close
             }
-            InputKey::Enter => {
-                if self.is_model_picker() {
-                    // The theme picker reuses the model picker's
-                    // modal machinery: the entries are PaletteCommands
-                    // with `surface = "theme"`, and Enter dispatches
-                    // `/styles <name>` so the existing routing
-                    // handles the switch. A model picker entry has a
-                    // provider in its category; a theme entry has
-                    // `category = "theme"` or `"current"`.
-                    if let Some(entry) = self.selected() {
-                        if entry.surface == "theme" {
-                            let line = format!("/styles {}", entry.name);
-                            self.close();
-                            return PaletteAction::Dispatch(line);
-                        }
-                    }
-                    // A theme row list the query emptied has no row to
-                    // apply, and a theme surface must never reach the
-                    // model fallback below: `/model <typed>` would switch
-                    // the live model on the strength of a theme query.
-                    if self.is_theme_picker() && self.selected().is_none() {
-                        return PaletteAction::Updated;
-                    }
-                    // The provider picker reuses the same modal: every
-                    // row carries `surface = "provider"`, and Enter
-                    // hands the name to the session, which fetches
-                    // models for logged-in providers or guides the
-                    // login for the rest. Typed text cannot create a
-                    // provider, so a filter matching nothing is just
-                    // Updated — there is no safe bare-name dispatch.
-                    if self.is_provider_picker() {
-                        if let Some(entry) = self.selected() {
-                            let name = entry.name.clone();
-                            self.close();
-                            return PaletteAction::SelectProvider(name);
-                        }
-                        return PaletteAction::Updated;
-                    }
-                    // The resume picker reuses the same modal
-                    // machinery: every row carries `surface =
-                    // "session"`, and Enter jumps straight there
-                    // (`/resume <id>`), so the keyboard path and the
-                    // typed path converge on one switch. A filter
-                    // matching nothing dispatches the typed query as
-                    // a direct jump — the session refuses unknown
-                    // ids, so a dispatch here is always safe.
-                    // One predicate, not two: `is_session_picker()`
-                    // already holds the guard `all()` alone lacks, that an
-                    // empty row set matches every `all()` vacuously and
-                    // would send an empty palette down the resume arm.
-                    if self.is_session_picker() {
-                        if let Some(entry) = self.selected() {
-                            let line = format!("/resume {}", entry.name);
-                            self.close();
-                            return PaletteAction::Dispatch(line);
-                        }
-                        let typed = self.query.trim().to_string();
-                        if !typed.is_empty() {
-                            let line = format!("/resume {typed}");
-                            self.close();
-                            return PaletteAction::Dispatch(line);
-                        }
-                        return PaletteAction::Updated;
-                    }
-                    // The model picker is both a search box and a typed-id
-                    // box. A selected catalog row dispatches with its
-                    // provider (`/model <provider> <id>`) so a row on
-                    // another provider switches providers too; the row
-                    // category carries the provider name. A free-form id
-                    // with no matching row dispatches the typed query as
-                    // `/model <id>` on the live provider — which the local
-                    // echo smoke provider and a fresh session with no
-                    // fetched catalog both need. The session rejects ids
-                    // not in the cached list when a catalog exists, and
-                    // accepts them with an "unverified" notice when it
-                    // is empty, so a dispatch here is always safe.
-                    //
-                    // The typed-token arm checks the selected row's name
-                    // first, because a model id is not a global name:
-                    // the same id sits on two providers' catalogs, and
-                    // the typed token matches both rows. The row under
-                    // the caret is the one the operator is pointing at,
-                    // so a typed token that names it dispatches that
-                    // row's provider — dispatching the bare id instead
-                    // would silently mean the *live* provider and
-                    // switch somewhere the operator did not point.
-                    //
-                    // The match is on the bare id only, case-insensitive
-                    // (the filter above is case-insensitive, so a
-                    // raw `m1` vs `M1` comparison would silently
-                    // disagree with which row the caret landed on), and
-                    // requires an exact match — `m1 extra` does not
-                    // dispatch `m1`'s row, it dispatches the typed
-                    // query as `/model m1 extra` and the session
-                    // refuses the trailing token.
-                    let typed = self.query.trim().to_string();
-                    let typed_lower = typed.to_ascii_lowercase();
-                    let line = match self.selected() {
-                        Some(model)
-                            if typed.is_empty()
-                                || typed_lower == model.name.to_ascii_lowercase() =>
-                        {
-                            format!("/model {} {}", model.category, model.name)
-                        }
-                        _ if !typed.is_empty() => format!("/model {typed}"),
-                        _ => return PaletteAction::Updated,
-                    };
-                    self.close();
-                    return PaletteAction::Dispatch(line);
-                }
-                let typed = self.query.trim().to_string();
-                let line = if typed.is_empty() {
-                    "/help".to_string()
-                } else if let Some(command) = self.selected() {
-                    if typed.split_whitespace().next() == Some(command.name.as_str()) {
-                        format!("/{typed}")
-                    } else {
-                        format!("/{}", command.name)
-                    }
-                } else {
-                    format!("/{typed}")
-                };
-                self.close();
-                PaletteAction::Dispatch(line)
-            }
+            InputKey::Enter => self.enter_action(),
             InputKey::Up => {
                 self.move_selection(-1);
                 PaletteAction::Updated

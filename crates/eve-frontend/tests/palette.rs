@@ -1704,3 +1704,134 @@ fn an_unmatched_theme_query_does_not_dispatch_a_model_switch() {
         "an empty theme query must not switch the model: {action:?}"
     );
 }
+
+/// A command row and a resume row used to carry the same `surface` string,
+/// which is why dispatch needed an `is_model_picker()` gate and four
+/// predicates to tell them apart. The gate is gone and the tags are distinct,
+/// so this is the case that would silently break first: a session command
+/// must dispatch `/diff`, never `/resume diff`.
+#[test]
+fn a_session_command_row_does_not_dispatch_a_resume() {
+    use eve_frontend::view::{InputKey, PaletteAction};
+    let mut palette = CommandPalette::new(vec![command("diff", "show drift", "navigation")]);
+    palette.open();
+    for character in "diff".chars() {
+        palette.handle_key(InputKey::Char(character));
+    }
+    match palette.handle_key(InputKey::Enter) {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/diff"),
+        other => panic!("a session command must run itself, got {other:?}"),
+    }
+}
+
+/// The picker tags are distinct, so `row_kind` reads one kind off a
+/// homogeneous list and `None` off a mixed one. A mixed list has no single
+/// kind, and guessing one is how an arm falls through into another.
+#[test]
+fn row_kind_reads_one_kind_off_a_homogeneous_list() {
+    use eve_frontend::view::RowKind;
+    let theme =
+        |name: &str| PaletteCommand::new(name, "", "a theme", "theme", "theme", "builtin", false);
+    let model =
+        |name: &str| PaletteCommand::new(name, "", "mock", "mock", "model", "cached", false);
+    let session = |name: &str| {
+        PaletteCommand::new(name, "", "a session", "session", "resume", "saved", false)
+    };
+
+    let mut palette = CommandPalette::new(vec![]);
+    palette.open_models(vec![theme("default"), theme("mono")]);
+    assert_eq!(palette.row_kind(), Some(RowKind::Theme));
+
+    let mut palette = CommandPalette::new(vec![]);
+    palette.open_models(vec![model("m1"), model("m2")]);
+    assert_eq!(palette.row_kind(), Some(RowKind::Model));
+
+    let mut palette = CommandPalette::new(vec![]);
+    palette.open_models(vec![session("chat-1"), session("chat-2")]);
+    assert_eq!(palette.row_kind(), Some(RowKind::Session));
+
+    // The command palette's own rows are a command kind rather than a
+    // picker kind, whatever their entry surface says.
+    let mut palette = CommandPalette::new(vec![command("diff", "show drift", "navigation")]);
+    palette.open();
+    assert_eq!(palette.row_kind(), Some(RowKind::Command));
+
+    let mut palette = CommandPalette::new(vec![]);
+    palette.open_models(vec![theme("default"), model("m1")]);
+    assert_eq!(palette.row_kind(), None, "a mixed list has no single kind");
+}
+
+/// Every arm of the dispatch table, one Enter each. The point is that each
+/// picker dispatches on its own row kind and cannot fall through into
+/// another arm -- the theme picker must not reach the model arm, and the
+/// resume picker must not reach the theme arm.
+#[test]
+fn every_picker_arm_dispatches_on_its_own_row_kind() {
+    use eve_frontend::view::{InputKey, PaletteAction, RowKind};
+    let theme =
+        |name: &str| PaletteCommand::new(name, "", "a theme", "theme", "theme", "builtin", false);
+    let provider = |name: &str| {
+        PaletteCommand::new(
+            name,
+            "needs login",
+            "local",
+            name,
+            "provider",
+            "known",
+            false,
+        )
+    };
+    let session = |name: &str| {
+        PaletteCommand::new(name, "", "a session", "session", "resume", "saved", false)
+    };
+    let model =
+        |name: &str| PaletteCommand::new(name, "", "mock", "mock", "model", "cached", false);
+
+    let arm = |rows: Vec<PaletteCommand>, typed: &str| {
+        let mut palette = CommandPalette::new(vec![]);
+        palette.open_models(rows);
+        for character in typed.chars() {
+            palette.handle_key(InputKey::Char(character));
+        }
+        palette.handle_key(InputKey::Enter)
+    };
+
+    match arm(vec![theme("mono")], "mono") {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/styles mono"),
+        other => panic!("theme arm: {other:?}"),
+    }
+    match arm(vec![provider("ollama")], "ollama") {
+        PaletteAction::SelectProvider(name) => assert_eq!(name, "ollama"),
+        other => panic!("provider arm: {other:?}"),
+    }
+    match arm(vec![session("chat-1")], "chat-1") {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/resume chat-1"),
+        other => panic!("session arm: {other:?}"),
+    }
+    match arm(vec![model("m1")], "m1") {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/model mock m1"),
+        other => panic!("model arm: {other:?}"),
+    }
+
+    // A query that empties the list must still stop in its own arm. The
+    // theme arm is the one whose fall-through was a live-model switch.
+    assert_eq!(arm(vec![theme("mono")], "zzzz"), PaletteAction::Updated);
+    assert_eq!(
+        arm(vec![provider("ollama")], "zzzz"),
+        PaletteAction::Updated
+    );
+    // The resume arm's fallback is a direct jump on the typed id.
+    match arm(vec![session("chat-1")], "chat-9") {
+        PaletteAction::Dispatch(line) => assert_eq!(line, "/resume chat-9"),
+        other => panic!("session arm fallback: {other:?}"),
+    }
+    // And the command palette's own Enter is still its own arm.
+    let mut palette = CommandPalette::new(vec![command("diff", "show drift", "navigation")]);
+    palette.open();
+    assert_eq!(
+        palette.handle_key(InputKey::Enter),
+        PaletteAction::Dispatch("/help".to_string()),
+        "an empty query in the command palette is /help"
+    );
+    let _ = RowKind::Command;
+}
