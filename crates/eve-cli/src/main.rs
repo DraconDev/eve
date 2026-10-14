@@ -5,6 +5,13 @@
 //! `CommandId::Web` arm, the `eve-web` dependency, and the workbench-only
 //! methods on `ChatSession` were all removed with the `eve-web` crate.
 
+//!
+//! The `session/` subdirectory is intentionally absent: a 2026-10-14 audit
+//! found its files undeclared by any mod statement and therefore not
+//! compiled. Do not recreate it without first declaring the modules here
+//! and resolving the missing `SessionView::set_mask_input` API the picker
+//! depends on. See `docs/design/pi-terminal-parity.md`.
+
 mod command_contrib;
 mod fanout;
 mod goals;
