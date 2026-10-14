@@ -159,6 +159,103 @@ impl Brief {
     }
 }
 
+/// Whether the composed worker prompt is a *task* rather than a session
+/// line. `exec_turn` (and the Enter key) fork on a leading `/` or `!`
+/// and run a slash command in the worker's own session — including
+/// `/fanout`, which would nest a fan-out inside a worker with no depth
+/// cap. The composed prompt is the thing the worker will see, so it is
+/// the thing the guard inspects: `brief.context` is public contract
+/// ("optional bounded facts supplied explicitly by the parent", in
+/// `eve-subagents`) and a parent may set it, which means a context
+/// line that leads with `/` or `!` would land in `exec_turn` if the
+/// guard only checked `brief.task`. Leading whitespace is stripped
+/// first so a context that starts with a blank or newline still
+/// refuses the slash underneath.
+pub fn composed_prompt_is_task(prompt: &str) -> bool {
+    let head = prompt.trim_start();
+    !head.starts_with('/') && !head.starts_with('!')
+}
+
+#[cfg(test)]
+mod prompt_shape_tests {
+    use super::Brief;
+
+    /// The composition a worker builds: "context\n\ntask" when the
+    /// parent supplied a context, otherwise the task alone. The
+    /// tests below use this helper so they exercise the guard on
+    /// the same string shape the worker hands to `exec_turn`.
+    fn compose(brief: &Brief) -> String {
+        let context = String::from_utf8_lossy(&brief.context);
+        if context.is_empty() {
+            String::from_utf8_lossy(&brief.task).into_owned()
+        } else {
+            format!("{context}\n\n{}", String::from_utf8_lossy(&brief.task))
+        }
+    }
+
+    #[test]
+    fn an_empty_context_with_a_normal_task_is_a_task() {
+        let brief = Brief {
+            context: Vec::new(),
+            task: b"read the readme and summarize it".to_vec(),
+        };
+        assert!(super::composed_prompt_is_task(&compose(&brief)));
+    }
+
+    #[test]
+    fn a_normal_context_with_a_normal_task_is_a_task() {
+        let brief = Brief {
+            context: b"the only facts this worker gets".to_vec(),
+            task: b"summarize the readme".to_vec(),
+        };
+        assert!(super::composed_prompt_is_task(&compose(&brief)));
+    }
+
+    #[test]
+    fn a_slash_leading_context_is_refused_even_though_the_task_is_clean() {
+        // The finding's sharp case: `brief.context` starts with `/`,
+        // `brief.task` is benign. The composed prompt begins with
+        // the context, so the old task-only guard let it through
+        // and the slash forked `exec_turn` in the worker.
+        let brief = Brief {
+            context: b"/fanout 2 ctx".to_vec(),
+            task: b"summarize the readme".to_vec(),
+        };
+        assert!(!super::composed_prompt_is_task(&compose(&brief)));
+    }
+
+    #[test]
+    fn a_bang_leading_context_is_refused() {
+        let brief = Brief {
+            context: b"!echo via worker".to_vec(),
+            task: b"summarize the readme".to_vec(),
+        };
+        assert!(!super::composed_prompt_is_task(&compose(&brief)));
+    }
+
+    #[test]
+    fn leading_whitespace_before_a_slash_is_still_refused() {
+        // A parent that pads its context must not bypass the guard.
+        let brief = Brief {
+            context: b"   \n\t/quit".to_vec(),
+            task: b"summarize".to_vec(),
+        };
+        assert!(!super::composed_prompt_is_task(&compose(&brief)));
+    }
+
+    #[test]
+    fn a_slash_in_the_task_alone_is_refused() {
+        // The pre-existing guard path, now expressed through the
+        // composed prompt: an empty context plus a slash task is
+        // still a slash line, and must still be refused.
+        let brief = Brief {
+            context: Vec::new(),
+            task: b"/help".to_vec(),
+        };
+        assert!(!super::composed_prompt_is_task(&compose(&brief)));
+    }
+}
+
 /// Why a brief could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BriefError {

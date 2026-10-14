@@ -518,23 +518,18 @@ fn run_worker(args: &[String]) {
                 code: ERR_BRIEF,
                 message: error.to_string(),
             })?;
-            // A brief is a task, not a session line. `exec_turn` forks on a
-            // leading `/` or `!`, so a brief that started with one would
-            // run a *command* in this worker's session -- including
-            // `/fanout`, which would nest a fan-out inside a worker with no
-            // depth cap. A worker refuses those briefs instead.
-            let task = String::from_utf8_lossy(&brief.task);
-            if task.trim_start().starts_with('/') || task.trim_start().starts_with('!') {
-                // The message is a fixed shape, not the brief: an error
-                // message has to be an encodable token, and brief bytes are
-                // untrusted text that need not be one.
-                return Err(RpcError {
-                    code: ERR_TASK_SHAPE,
-                    message: "a worker brief must be a task, not a session command".to_string(),
-                });
-            }
             // The fresh context is what a worker is allowed to see: the
             // task plus the bounded facts the parent chose to hand over.
+            // The composed prompt is the string `exec_turn` will see, so
+            // it is the thing the shape guard inspects: a context that
+            // begins with `/` or `!` would land in `exec_turn` and run
+            // a session command in this worker's session -- including
+            // `/fanout`, which would nest a fan-out inside a worker with
+            // no depth cap. `brief.context` is public contract and any
+            // host may set it, so a worker refuses composed prompts
+            // that lead with one. The slash check itself lives in
+            // `eve_fanout::composed_prompt_is_task` so the rule and
+            // its tests are co-located with the brief contract.
             let prompt = if brief.context.is_empty() {
                 String::from_utf8_lossy(&brief.task).into_owned()
             } else {
@@ -544,6 +539,15 @@ fn run_worker(args: &[String]) {
                     String::from_utf8_lossy(&brief.task)
                 )
             };
+            if !eve_fanout::composed_prompt_is_task(&prompt) {
+                // The message is a fixed shape, not the brief: an error
+                // message has to be an encodable token, and brief bytes are
+                // untrusted text that need not be one.
+                return Err(RpcError {
+                    code: ERR_TASK_SHAPE,
+                    message: "a worker brief must be a task, not a session command".to_string(),
+                });
+            }
             let reply = chat.exec_turn(&prompt).map_err(|reason| RpcError {
                 code: ERR_TURN,
                 message: encodable(&reason),
