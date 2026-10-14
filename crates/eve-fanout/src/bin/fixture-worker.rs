@@ -9,7 +9,7 @@
 //! appends is parsed and refused when it is malformed, exactly as a real
 //! worker would: a fan-out that pointed this fixture at the wrong place
 //! must fail loudly, not answer the wrong brief.
-use eve_fanout::{Brief, ERR_BRIEF, RUN_METHOD};
+use eve_fanout::{Brief, ERR_BRIEF, FANOUT_DEPTH_ENV, RUN_METHOD};
 use eve_plugin_api::{
     decode_frame, encode_frame, Frame, FrameKind, Payload, PluginProtocol, RpcError,
     MAX_FRAME_BYTES,
@@ -221,6 +221,33 @@ fn main() {
         "cancel-ack" => {
             let marker = args.marker.expect("cancel-ack takes a --marker path");
             cancel_ack(&mut input, &mut out, &marker);
+        }
+        // Handshake, record the depth the parent stamped into this worker's
+        // environment, and exit. An empty file means the parent stamped
+        // nothing, which is the whole defect this mode exists to catch: the
+        // fan-out depth guard reads a variable only the parent can set, so
+        // an unwired stamp leaves every nested fan-out believing it is the
+        // first one.
+        "record-depth" => {
+            let marker = args.marker.expect("record-depth takes a --marker path");
+            let mut protocol = serve_handshake(&mut input, &mut out);
+            // Written before the call is read, so a missing stamp stays
+            // distinguishable from a worker that never ran at all: an empty
+            // file means the parent stamped nothing, a missing file means
+            // nobody started.
+            let depth = std::env::var(FANOUT_DEPTH_ENV).unwrap_or_default();
+            std::fs::write(marker, depth).expect("record-depth writes the depth it saw");
+            let Some(line) = read_line(&mut input, "fixture reads call") else {
+                std::process::exit(0);
+            };
+            let frame = decode_frame(&line).expect("call decodes");
+            if let Some(reply) = protocol
+                .receive(&frame, &[RUN_METHOD], brief_echo)
+                .expect("call dispatched")
+            {
+                write_frame(&mut out, &reply);
+            }
+            std::process::exit(0);
         }
         // Reply past the host's per-call output budget: the host must kill
         // the child, never truncate the worker's answer.

@@ -45,6 +45,11 @@ pub const MAX_REASON_BYTES: usize = 512;
 /// smaller; this cap prevents a caller-selected budget from making one
 /// journal fact unbounded.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+/// Maximum fan-out nesting depth stamped on a spawn record. A
+/// session-run fan-out stamps depth 1; a fan-out run by a depth-4
+/// session is refused, so worker-spawning can never recurse
+/// without bound even once workers gain session commands.
+pub const MAX_HANDOFF_DEPTH: u32 = 4;
 
 /// Default segment/quota settings for a handoff journal. Hosts may provide a
 /// stricter quota when the parent session has a finite storage budget.
@@ -144,6 +149,9 @@ pub struct HandoffRequest {
     pub review_prompt: Vec<u8>,
     /// Child/reviewer bounds.
     pub budget: HandoffBudget,
+    /// Nesting depth stamped on the spawn record (1 for a
+    /// session-run fan-out; refused past [`MAX_HANDOFF_DEPTH`]).
+    pub depth: u32,
 }
 
 impl HandoffRequest {
@@ -153,6 +161,11 @@ impl HandoffRequest {
         if &self.child_session == parent {
             return Err(HandoffError::Invalid(
                 "child must have a fresh session identity",
+            ));
+        }
+        if self.depth > MAX_HANDOFF_DEPTH {
+            return Err(HandoffError::Invalid(
+                "handoff depth exceeds the nesting cap",
             ));
         }
         self.budget.validate()?;
@@ -300,6 +313,9 @@ pub enum HandoffRecord {
         task: Vec<u8>,
         context: Vec<u8>,
         budget: HandoffBudget,
+        /// Nesting depth of the child (1 = spawned by a session).
+        /// Records written before depth stamping decode as 0.
+        depth: u32,
     },
     /// Child journal opened with the parent's identity as provenance.
     ChildStarted {
@@ -599,6 +615,7 @@ impl HandoffCoordinator {
             task: request.task.clone(),
             context: request.context.clone(),
             budget: request.budget,
+            depth: request.depth,
         })?;
 
         let mut child = match HandoffJournal::open(
@@ -969,12 +986,14 @@ fn fields(record: &HandoffRecord) -> Vec<(&'static str, String)> {
             task,
             context,
             budget,
+            depth,
         } => {
             out.push(("kind", "spawned".to_string()));
             out.push(("child", hex(child_session.as_str().as_bytes())));
             out.push(("task", hex(task)));
             out.push(("context", hex(context)));
             budget_fields(&mut out, *budget);
+            out.push(("depth", depth.to_string()));
         }
         HandoffRecord::ChildStarted {
             child_session,
@@ -1091,6 +1110,8 @@ fn decode_record(body: &[u8]) -> Option<HandoffRecord> {
             child_session: id(&map, "child")?,
             task: bytes(&map, "task")?,
             context: bytes(&map, "context")?,
+            // Records written before depth stamping have no field.
+            depth: number(&map, "depth").unwrap_or(0),
             budget: HandoffBudget {
                 max_input_bytes: number(&map, "input_max")?,
                 max_output_bytes: number(&map, "output_max")?,
@@ -1215,6 +1236,7 @@ mod tests {
             context: b"only these facts".to_vec(),
             review_prompt: b"reject missing evidence".to_vec(),
             budget: HandoffBudget::default(),
+            depth: 1,
         }
     }
 
@@ -1750,7 +1772,6 @@ mod tests {
     /// refuses a result whose prompt grew too big, also before writing
     /// `ReviewStarted`.
     #[test]
-    #[test]
     fn an_oversized_review_prompt_is_refused_before_any_journal_write() {
         /// A child stream that completes, so a legal request really does
         /// succeed rather than failing on an empty stream.
@@ -1856,9 +1877,29 @@ mod tests {
             task: b"a=b\nbytes".to_vec(),
             context: vec![0, 1, 255],
             budget: HandoffBudget::default(),
+            depth: 2,
         };
         let encoded = encode_record(&record).unwrap();
-        assert_eq!(decode_record(&encoded), Some(record));
+        assert_eq!(decode_record(&encoded), Some(record.clone()));
+        // A record written before depth stamping has no depth field
+        // and decodes as depth 0, never as corrupt.
+        let legacy = encoded
+            .strip_suffix(b" depth=2")
+            .expect("the stamp is the last field");
+        match decode_record(legacy) {
+            Some(HandoffRecord::Spawned { depth, .. }) => {
+                assert_eq!(depth, 0, "pre-stamp records read as depth 0")
+            }
+            other => panic!("legacy record must decode, got {other:?}"),
+        }
+        // Depth past the cap is refused at validation, before any
+        // journal write.
+        let mut over = request();
+        over.depth = MAX_HANDOFF_DEPTH + 1;
+        assert!(matches!(
+            over.validate(&id("parent-1")),
+            Err(HandoffError::Invalid(_))
+        ));
     }
 
     /// A handoff fact this plugin wrote that cannot be read is

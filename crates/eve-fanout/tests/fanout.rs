@@ -305,6 +305,39 @@ fn a_second_fan_out_in_the_same_root_never_reuses_a_worker_identity() {
         rows[1].summary.contains("second run"),
         "the second run's own summary is its own row: {rows:?}"
     );
+    // Both runs were session fan-outs: every spawn is stamped depth 1.
+    assert!(
+        rows.iter().all(|row| row.depth == 1),
+        "session fan-out spawns are stamped depth 1: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_fan_out_at_the_nesting_cap_is_refused_before_journaling() {
+    use eve_subagents::MAX_HANDOFF_DEPTH;
+    // A fan-out run by a session already at the cap would spawn past
+    // it: refused up front, with no handoff journal created and no
+    // child started — the refusal is not itself journaled as work.
+    let root = root("depth-cap");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(worker_bin(), vec!["ok".to_string()]).expect("absolute worker"),
+        config(Duration::from_secs(30)),
+    )
+    .with_depth(MAX_HANDOFF_DEPTH);
+    let error = fan
+        .run(&[spec("w1", "too deep")], &StopFlag::new())
+        .expect_err("a fan-out at the cap is refused");
+    assert!(
+        error.to_string().contains("nesting cap"),
+        "the refusal names the cap: {error}"
+    );
+    assert!(
+        !root.join("handoffs").exists(),
+        "nothing was journaled for a refused fan-out"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -521,6 +554,7 @@ fn a_worker_spawned_without_a_terminal_reads_as_running() {
             task: b"a brief".to_vec(),
             context: Vec::new(),
             budget: Default::default(),
+            depth: 1,
         })
         .expect("the spawn is journaled");
     drop(journal);
@@ -553,6 +587,7 @@ fn a_reader_reads_a_journal_a_fan_out_is_still_writing() {
             task: b"a brief".to_vec(),
             context: Vec::new(),
             budget: Default::default(),
+            depth: 1,
         })
         .expect("the spawn is journaled");
 
@@ -587,6 +622,73 @@ fn a_root_that_never_ran_a_fan_out_projects_as_empty_and_creates_nothing() {
     assert!(
         !root.join("handoffs").exists(),
         "reading must not create a journal the session never wrote"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Runs one `record-depth` fan-out and returns the depth the worker saw.
+fn spawned_depth(name: &str, at_depth: u32) -> (PathBuf, String) {
+    let root = root(name);
+    let marker = scratch(name).join("depth.txt");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(
+            worker_bin(),
+            vec![
+                "record-depth".to_string(),
+                "--marker".to_string(),
+                marker.display().to_string(),
+            ],
+        )
+        .expect("absolute worker program"),
+        config(Duration::from_secs(30)),
+    )
+    .with_depth(at_depth);
+    let report = fan
+        .run(&[spec("w1", "report the depth")], &StopFlag::new())
+        .expect("the fan-out runs");
+    assert_eq!(
+        report.results.len(),
+        1,
+        "one worker, one result: {report:?}"
+    );
+    assert!(
+        matches!(report.results[0].outcome, WorkerOutcome::Completed { .. }),
+        "the worker answered: {:?}",
+        report.results[0].outcome
+    );
+    // The record is durable whether or not the parent stamped the depth,
+    // so the assertion is about the file, not the report.
+    let seen = std::fs::read_to_string(&marker).unwrap_or_default();
+    (root, seen)
+}
+
+/// The defect this pins: a fan-out stamped its spawn records with a depth
+/// but never told the worker, so every worker's environment said nothing
+/// and any fan-out a worker ran itself restarted at depth 0. The cap was
+/// real and unreachable at the same time — the journal showed `depth: 1`
+/// on every spawn in the tree.
+#[test]
+fn a_spawned_worker_carries_the_nesting_depth_of_its_own_spawn() {
+    let (root, seen) = spawned_depth("depth-stamped", 0);
+    assert_eq!(
+        seen, "1",
+        "a session-run fan-out stamps its workers depth 1, and the worker \
+         reads that stamp from its environment"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A nested fan-out is the case that only the stamp can get right. The
+/// worker holds the depth it was spawned at, so the fan-out it runs
+/// continues from there instead of from a user session's 0.
+#[test]
+fn a_nested_fan_outs_worker_carries_the_deeper_stamp() {
+    let (root, seen) = spawned_depth("depth-nested", 3);
+    assert_eq!(
+        seen, "4",
+        "a fan-out run at depth 3 stamps its workers 4, and they see it"
     );
     let _ = std::fs::remove_dir_all(root);
 }

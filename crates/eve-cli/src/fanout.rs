@@ -104,7 +104,17 @@ pub fn run(
     // that journals under `chat` attributes its spawn facts and every
     // per-worker terminal to a session the root never had.
     let parent = crate::session::live_session_id(root);
-    let mut fanout = Fanout::new(root, parent, program, session_config());
+    // The nesting depth of the session running this fan-out comes from the
+    // environment, because the only thing that can know it is the parent
+    // process: a user session declares nothing and is depth 0, and a
+    // worker a fan-out already started carries the depth it was stamped
+    // with. Unset or unparsable is a user session rather than an error --
+    // a fan-out run by hand at a terminal has no parent to declare one.
+    let depth = std::env::var(eve_fanout::FANOUT_DEPTH_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let mut fanout = Fanout::new(root, parent, program, session_config()).with_depth(depth);
     fanout.run(workers, stop).map_err(|error| error.to_string())
 }
 

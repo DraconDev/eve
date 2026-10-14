@@ -30,7 +30,7 @@ use eve_core::{BranchId, SessionId};
 use eve_plugin_api::MAX_FRAME_BYTES;
 use eve_subagents::{
     ChildError, ChildEvent, ChildRuntime, ChildTicket, HandoffBudget, HandoffCoordinator,
-    HandoffError, HandoffJournal, HandoffRecord, HandoffRequest, JournalConfig,
+    HandoffError, HandoffJournal, HandoffRecord, HandoffRequest, JournalConfig, MAX_HANDOFF_DEPTH,
 };
 use eve_supervise::cancel::{CancelSession, WorkId, WorkOutcome};
 use eve_supervise::{SuperviseConfig, Supervisor};
@@ -43,6 +43,18 @@ use std::time::Duration;
 /// The call every worker answers. A worker that is not asked this question
 /// has nothing to do with a fan-out.
 pub const RUN_METHOD: &str = "subagent/run";
+/// Environment variable carrying the nesting depth of the session running
+/// a fan-out, stamped into every worker a fan-out starts.
+///
+/// The name is the contract, and it is read on the host side by the crate
+/// that turns an operator's fan-out request into a [`Fanout`]: it sets
+/// [`Fanout::with_depth`] from this variable so a worker that hosts a
+/// session and runs a fan-out of its own continues the chain instead of
+/// restarting at depth 0. Unset or unparsable means a user session, which
+/// is depth 0. This crate owns the name because this crate is the one that
+/// writes it -- a reader that guessed the literal would drift from the
+/// writer, and the depth guard would silently stop binding.
+pub const FANOUT_DEPTH_ENV: &str = "EVE_FANOUT_DEPTH";
 /// Worker-reported code: the brief could not be read.
 pub const ERR_BRIEF: i32 = -32_010;
 /// Worker-reported code: the worker's own turn failed or was refused.
@@ -369,6 +381,9 @@ impl FanoutReport {
 pub struct WorkerStatus {
     /// Durable worker identity.
     pub child_session: String,
+    /// Depth stamped on the worker's spawn record (0 for records
+    /// written before depth stamping).
+    pub depth: u32,
     /// `running` until a terminal record exists.
     pub state: WorkerState,
     /// Bounded summary of a completed worker.
@@ -410,6 +425,7 @@ pub struct Fanout {
     branch: BranchId,
     program: WorkerProgram,
     config: FanoutConfig,
+    depth: u32,
 }
 
 impl Fanout {
@@ -426,7 +442,23 @@ impl Fanout {
             branch: BranchId::new("b").expect("static branch id"),
             program,
             config,
+            depth: 0,
         }
+    }
+
+    /// Sets the nesting depth of the session running this fan-out
+    /// (0 = a user session). Every spawn record is stamped
+    /// `depth + 1`; a fan-out whose own depth reaches
+    /// [`MAX_HANDOFF_DEPTH`] is refused before anything is
+    /// journaled or started.
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// The depth this fan-out's spawns will be stamped with.
+    pub fn spawn_depth(&self) -> u32 {
+        self.depth + 1
     }
 
     /// The session root the handoff journal and worker roots live under.
@@ -451,6 +483,16 @@ impl Fanout {
         workers: &[WorkerSpec],
         stop: &StopFlag,
     ) -> Result<FanoutReport, FanoutError> {
+        // Depth is refused before the journal opens: a fan-out at
+        // the nesting cap leaves no spawn records and starts no
+        // children, so the refusal itself is not journaled as work.
+        if self.depth >= MAX_HANDOFF_DEPTH {
+            return Err(FanoutError::Invalid(format!(
+                "fan-out at depth {} would spawn depth {}, past the nesting cap of {MAX_HANDOFF_DEPTH}",
+                self.depth,
+                self.depth + 1,
+            )));
+        }
         let mut coordinator = self.open_coordinator()?;
         // Worker identity continues across runs in the same session root, so
         // a second fan-out never overwrites the first run's projected row.
@@ -474,6 +516,7 @@ impl Fanout {
                 context: entry.spec.context.clone(),
                 review_prompt: Vec::new(),
                 budget: self.config.budget,
+                depth: self.depth + 1,
             };
             let child_dir = self.child_journal_dir(&entry.child);
             let started = ensure_dir(&child_dir)
@@ -514,7 +557,16 @@ impl Fanout {
         let mut never_started: Vec<(SessionId, String)> = Vec::new();
         for item in begun.iter_mut() {
             let plugin = item.entry.plugin();
-            let session = CancelSession::new(Supervisor::new(self.config.supervise.clone()));
+            // The child's session is one level deeper than this fan-out, and
+            // it inherits that depth through its environment. Without the
+            // stamp the chain resets at every level: each nested fan-out
+            // reads a user-session depth 0, stamps its workers 1, and the
+            // cap refuses nothing but a depth the journal already shows as
+            // 1 -- so the guard is real but never reached.
+            let session = CancelSession::new(
+                Supervisor::new(self.config.supervise.clone())
+                    .with_child_env(FANOUT_DEPTH_ENV, self.spawn_depth().to_string()),
+            );
             let started = session
                 .supervisor()
                 .lock()
@@ -673,7 +725,11 @@ pub fn read_workers(root: &Path, parent: &SessionId) -> Result<Vec<WorkerStatus>
         std::collections::BTreeMap::new();
     for record in records {
         match record {
-            HandoffRecord::Spawned { child_session, .. } => {
+            HandoffRecord::Spawned {
+                child_session,
+                depth,
+                ..
+            } => {
                 let child = child_session.to_string();
                 if !rows.contains_key(&child) {
                     order.push(child.clone());
@@ -681,6 +737,7 @@ pub fn read_workers(root: &Path, parent: &SessionId) -> Result<Vec<WorkerStatus>
                         child.clone(),
                         WorkerStatus {
                             child_session: child,
+                            depth,
                             state: WorkerState::Running,
                             summary: String::new(),
                             reason: String::new(),
