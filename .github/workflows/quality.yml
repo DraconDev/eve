@@ -13,7 +13,7 @@ jobs:
     # + 590 = 8450s over all six steps, including the tmux install, so 20
     # minutes made the 3300s/3600s gates below unreachable and SIGKILLed a
     # full-suite run that the per-gate budgets say should fit.
-    timeout-minutes: 140
+    timeout-minutes: 150
     steps:
       - name: Check out sources
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

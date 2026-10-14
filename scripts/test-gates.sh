@@ -170,8 +170,21 @@ if not block:
     sys.exit(1)
 for m in re.finditer(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', block.group(1), re.S | re.M):
     job, body = m.group(1), m.group(2)
+    # First `timeout-minutes:` in the body is the job-level bound; any later
+    # matches are step-level `timeout-minutes:` keys (they appear under the
+    # `steps:` list, after the job-level key in the YAML order). The job's
+    # own bound has already been captured by `bound` above; the step-level
+    # values are a separate kind of per-step bound and must be added to the
+    # inline `timeout` harvest so the sum reflects what the runtime actually
+    # enforces. A step that carries both an inline `timeout` and a step-level
+    # `timeout-minutes:` would be double-counted, but that combination is a
+    # config error and summing is the conservative reading: the larger of
+    # the two is what the runtime respects, so over-summing keeps the bound
+    # above the worst case.
     bound = re.search(r'timeout-minutes:\s*(\d+)', body)
-    steps = [int(x) for x in re.findall(r'timeout --kill-after=\d+s (\d+)s', body)]
+    step_inline = [int(x) for x in re.findall(r'timeout --kill-after=\d+s (\d+)s', body)]
+    step_minutes = [int(x) * 60 for x in re.findall(r'timeout-minutes:\s*(\d+)', body)[1:]]
+    steps = step_inline + step_minutes
     if not bound:
         print(f"  job {job}: declares no timeout-minutes, so nothing bounds it",
               file=sys.stderr)
@@ -211,6 +224,24 @@ if [[ $status != 1 ]] || ! grep -Fq 'not above its 3300s of step bounds' "$work/
 fi
 negatives=$((negatives + 1))
 echo 'PASS negative deadline gate: a 20-minute job over a 3300s step is refused'
+# Same invariant, different per-step bound shape: a step that declares
+# `timeout-minutes: N` (not an inline `timeout`) must count toward the sum
+# too. The previous `deadline_check` harvested only inline `timeout`
+# commands, so a step with `timeout-minutes: 10` and a 5-minute job bound
+# would have been reported as PASS when the runtime would SIGKILL the
+# step long before the job bound ever fires. This fixture pins the
+# step-level `timeout-minutes:` half of the invariant.
+printf 'jobs:\n  probe:\n    timeout-minutes: 5\n    steps:\n      - timeout-minutes: 10\n        run: echo hi\n' \
+    > "$work/too-small-step-bound.yml"
+status=0
+deadline_check "$work/too-small-step-bound.yml" 2> "$work/deadline.log" || status=$?
+if [[ $status != 1 ]] || ! grep -Fq 'not above its 600s of step bounds' "$work/deadline.log"; then
+    cat "$work/deadline.log"
+    echo "Unexpected deadline result: got $status expected 1" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative deadline gate: a step-level timeout-minutes counts toward the sum'
 # The other half of the invariant: a job that declares a bound but no step
 # bounds is only allowed to skip the sum check by saying so in writing.
 printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: echo hi\n' \
