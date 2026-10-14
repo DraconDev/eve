@@ -295,7 +295,8 @@ fn main() {
         | CommandId::Hotkeys
         | CommandId::Session
         | CommandId::Quit
-        | CommandId::Goal => {
+        | CommandId::Goal
+        | CommandId::Cancel => {
             eprintln!(
                 "{}",
                 CommandError::Unavailable {
@@ -355,6 +356,39 @@ fn run_fanout(args: &[String]) {
         std::process::exit(1);
     });
     let stop = eve_fanout::StopFlag::new();
+    // SIGINT (Ctrl-C) is the headless / CLI cancel documented at
+    // `docs/design/subagent-fanout-v0.md:169-173`. The handler raises
+    // the local stop flag; the supervision layer's
+    // `stop_fanout_watch` thread inside `fanout::run` polls it
+    // every 20 ms and drives the cooperative cancel + bounded
+    // kill ladder for every worker, so the report that follows
+    // carries the per-worker `Unknown` cancel terminal the
+    // subagent-fanout doc promises. The handler is installed
+    // after the pre-run validation above so a refused run does
+    // not leave a stale SIGINT installer behind, and it runs on
+    // its own thread (the `Signals` iterator blocks on `read`)
+    // so the signal is read promptly and forwarded to the stop
+    // flag without blocking the main thread.
+    let stop_for_signal = stop.clone();
+    match signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
+        Ok(mut signals) => {
+            std::thread::Builder::new()
+                .name("eve-fanout-sigint".into())
+                .spawn(move || {
+                    // The first signal is what we want; subsequent
+                    // SIGINTs are no-ops because the stop flag is
+                    // idempotent, and the iterator stays open until
+                    // the process exits.
+                    if signals.forever().next().is_some() {
+                        stop_for_signal.raise();
+                    }
+                })
+                .ok();
+        }
+        Err(error) => eprintln!(
+            "eve fanout: cannot install SIGINT handler: {error}; Ctrl-C will exit the process instead of cancelling the run"
+        ),
+    }
     let report =
         fanout::run(root, &launch, &fanout::specs(count, &task), &stop).unwrap_or_else(|error| {
             eprintln!("eve fanout: {error}");
@@ -2478,6 +2512,17 @@ fn run_tui(root: &Path) {
                     needs_redraw = true;
                 }
             }
+        }
+        // Fan-out worker thread settlement: `/fanout` runs the
+        // supervision layer on a worker thread so the main loop
+        // stays responsive, and the report lands via this poll
+        // rather than via the blocking call returning. The poll
+        // returns `true` only when a settled fan-out's report was
+        // posted; every other iteration it is a single
+        // `is_finished()` atomic read, so the cost on the idle path
+        // is one cache line per frame.
+        if chat.poll_fanout() {
+            needs_redraw = true;
         }
         // The transcript's height is what a page is, and the rows above
         // it are how far the transcript reaches back, so the view is told

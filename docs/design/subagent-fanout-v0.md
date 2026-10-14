@@ -162,10 +162,14 @@ guesses that a dead fan-out's worker is still working.
 - **Cancellation is bounded, not instant.** A worker mid-call is signalled,
   then killed after the grace, and its effects are journaled as unknown --
   never a fabricated success. Cancellation is the trigger (the retired
-  workbench's Cancel button raised it; a headless/CLI cancel does now):
-  a fan-out owns its session for the whole run, so the route raises the
-  run's stop handle before it tries the session lock. (Ctrl-C in an
-  interactive session exits the session; it does not stop a fan-out.)
+  workbench's Cancel button raised it; the session `Esc` key and the
+  `/cancel` slash command raise it now, and the headless `eve fanout`
+  CLI installs a SIGINT handler that does the same): a fan-out owns
+  its session for the whole run, so the route raises the run's stop
+  handle before it tries the session lock. (Ctrl-C in an interactive
+  session still always quits, the same way it does in every other
+  state — it is the operator's emergency stop and the surface
+  must never trap it.)
 - **No stamped depth, no budget carving, no streaming.** A worker cannot
   spawn (it refuses session-command briefs, and its approval catalog is not
   staged), but no `max_depth` is stamped on the spawn record; a child's

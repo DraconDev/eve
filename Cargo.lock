@@ -469,7 +469,9 @@ dependencies = [
  "eve-supervise",
  "eve-test-support",
  "eve-tui",
+ "libc",
  "ratatui",
+ "signal-hook",
 ]
 
 [[package]]

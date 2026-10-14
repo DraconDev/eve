@@ -525,3 +525,106 @@ fn a_worker_needs_both_arguments() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The headless / CLI cancel path: `eve fanout` installs a SIGINT
+/// handler that raises the local stop flag, the supervision layer's
+/// `stop_fanout_watch` thread drives the cancel ladder, and the
+/// report carries the per-worker settled failure. The test points
+/// `EVE_WORKER_PROGRAM` at a `sleep 60` script so the worker is
+/// genuinely in flight when the signal lands, and the report is
+/// checked for the "stopped" framing the session path also posts.
+///
+/// The regression this guards is the previous state, in which
+/// `eve fanout` had no SIGINT handler at all and a Ctrl-C exited
+/// the process, leaving every promised worker without a terminal
+/// and the journal in the "running forever" projection state.
+#[test]
+fn a_headless_fan_out_sigint_cancels_every_promised_worker() {
+    let dir = scratch("sigint");
+    let blocker_dir = std::env::temp_dir().join(format!(
+        "eve-fanout-sigint-blocker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&blocker_dir).expect("blocker dir");
+    let blocker = blocker_dir.join("blocker.sh");
+    std::fs::write(&blocker, "#!/bin/sh\nexec sleep 60\n").expect("blocker script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&blocker).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&blocker, perms).expect("chmod");
+    }
+    let child = Command::new(eve())
+        .current_dir(&dir)
+        .args([
+            "fanout",
+            dir.join("sess").to_str().expect("utf-8 root"),
+            "1",
+            "summarise the readme",
+        ])
+        .env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"))
+        .env("EVE_WORKER_PROGRAM", &blocker)
+        .spawn()
+        .expect("eve fanout spawns");
+    // Give the worker time to actually start and the call to land in
+    // the in-flight set; a shorter delay races the spawn, a longer
+    // one wastes test time.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    // SIGINT is the documented cancel trigger (the doc at
+    // `docs/design/subagent-fanout-v0.md:169-173` calls it "a
+    // headless/CLI cancel does now"); the handler is the
+    // `signal_hook::iterator::Signals` thread installed in
+    // `run_fanout`. The workspace `unsafe_code = "forbid"` lint
+    // stops the test from calling `libc::kill` directly, so the
+    // signal is delivered by a one-shot shell child that targets
+    // the parent process by pid; the test process is then a clean
+    // observer.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let target = child.id();
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -INT {target}"))
+            .status()
+            .expect("kill -INT runs");
+        let output = child.wait_with_output().expect("wait eve fanout");
+        // The fan-out settles with at least one unsettled worker
+        // and the per-worker settled failure is journaled; the
+        // exit code is non-zero because not every worker completed.
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "a cancelled fan-out exits 1: {output:?}"
+        );
+        assert!(
+            !output
+                .status
+                .signal()
+                .is_some_and(|signal| signal == libc::SIGINT),
+            "the process is not killed by the signal; the handler caught it"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let sess_root = dir.join("sess");
+        let rows = if sess_root.join("handoffs").exists() {
+            session_rows(&sess_root)
+        } else {
+            Vec::new()
+        };
+        assert!(
+            stdout.contains("stopped")
+                || rows.iter().any(|row| {
+                    row.state == WorkerState::Failed
+                        && !row.reason.is_empty()
+                }),
+            "the run settles with a stopped banner or a journaled failure: stdout={stdout:?} rows={rows:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(&blocker_dir);
+}

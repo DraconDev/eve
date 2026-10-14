@@ -114,6 +114,7 @@ pub enum CommandId {
     Quit,
     Goal,
     Fanout,
+    Cancel,
     Worker,
     Eval,
     Goals,
@@ -165,6 +166,7 @@ impl CommandId {
             Self::Quit => "quit",
             Self::Goal => "goal",
             Self::Fanout => "fanout",
+            Self::Cancel => "cancel",
             Self::Worker => "worker",
             Self::Eval => "eval",
             Self::Goals => "goals",
@@ -935,6 +937,18 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve fanout <session-root> <workers> <task words...>; /fanout <workers> <task words...>",
         ),
         spec(
+            CommandId::Cancel,
+            &["stop"],
+            CommandCategory::Session,
+            // Session-only: the argv form is `eve fanout`, which owns its
+            // own stop flag and is cancelled by SIGINT in the CLI, not by
+            // a slash command. The keyboard path is also covered: `Esc`
+            // raises the same stop flag while a fan-out is in flight.
+            CommandSurface::Session,
+            "cancel the in-flight fan-out (no-op if none is running)",
+            "/cancel",
+        ),
+        spec(
             CommandId::Worker,
             &[],
             CommandCategory::Session,
@@ -1043,6 +1057,13 @@ fn spec(
             false,
         ),
         CommandId::Fanout => ("<workers> <task words...>", CommandTrust::Builtin, false),
+        // No arguments: the run being cancelled is the one the session
+        // started, and there is no other fan-out to name. Builtin and
+        // not destructive: it raises a stop flag, the supervision
+        // layer's cancel ladder settles the workers, and the run
+        // journal ends with `Unknown` terminals — the run is
+        // already in flight, so no new state is being created.
+        CommandId::Cancel => ("", CommandTrust::Builtin, false),
         CommandId::Worker => (
             "--session-root <dir> --session <id>",
             CommandTrust::Builtin,

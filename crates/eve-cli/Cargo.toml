@@ -34,10 +34,24 @@ eve-tui = { path = "../eve-tui" }
 # and the restoration guard.
 ratatui = "0.29"
 crossterm = "0.28.1"
+# Headless SIGINT for `eve fanout`: the keyboard cancel path lives in
+# the TUI driver, so the CLI is the only place that needs an actual
+# signal handler, and `signal-hook` is the vendor-kept crate the lock
+# file already points at. The handler raises the fan-out's local stop
+# flag; the supervision layer's `stop_fanout_watch` thread inside
+# `fanout::run` does the rest.
+signal-hook = "0.3"
 
 [dev-dependencies]
 eve-subagents = { path = "../eve-subagents" }
 eve-test-support = { path = "../eve-test-support" }
+# The SIGINT-cancel test only needs the `libc::SIGINT` constant for its
+# exit-status assertion; the signal itself is delivered by a one-shot
+# `kill -INT <pid>` shell child because the workspace `unsafe_code =
+# "forbid"` lint forbids calling `libc::kill` directly. Vendored
+# already and pulled in by the lock file, so adding it here is a
+# no-op for the offline build.
+libc = "0.2"
 
 [lints]
 workspace = true

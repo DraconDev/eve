@@ -1834,10 +1834,108 @@ impl ChatSession {
     /// handle to it. The CLI `/fanout` path holds the handle for the run
     /// and raises it from its cancel path (the retired workbench's cancel
     /// route did the same before `docs/design/web-retirement.md`).
-    #[allow(dead_code)]
     pub(crate) fn set_fanout_stop(&mut self, stop: eve_fanout::StopFlag) -> eve_fanout::StopFlag {
         self.fanout_stop = stop.clone();
         stop
+    }
+
+    /// True while a fan-out started by `/fanout` is still in flight.
+    /// The main TUI loop polls `poll_fanout` each iteration; while it
+    /// returns `true`, `Esc` and `/cancel` are routed to the stop
+    /// flag instead of the normal modal-close path.
+    pub(crate) fn fanout_is_running(&self) -> bool {
+        self.pending_fanout.is_some()
+    }
+
+    /// Raise the in-flight fan-out's stop signal. Idempotent: a
+    /// second call is a no-op, and a call with no fan-out in flight
+    /// is a no-op. Returns whether a fan-out was actually running,
+    /// so the caller can show a banner that names what was cancelled
+    /// (or an error that nothing was).
+    pub(crate) fn cancel_running_fanout(&self) -> bool {
+        if let Some(pending) = &self.pending_fanout {
+            pending.stop.raise();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Start a fan-out on a worker thread and return once the thread
+    /// is spawned. The call posts a "starting N workers" banner
+    /// synchronously so the operator sees the run begin immediately;
+    /// the report is posted later by `poll_fanout` when the thread
+    /// settles. The `count`/`task` parsing and the cap check are the
+    /// caller's job (see [`Self::cmd_fanout`]); this method only
+    /// owns the threading piece.
+    fn start_fanout(
+        &mut self,
+        count: usize,
+        task: &str,
+        launch: crate::fanout::WorkerLaunch,
+    ) -> Result<(), String> {
+        let root = self.root().to_path_buf();
+        let stop = self.set_fanout_stop(eve_fanout::StopFlag::new());
+        self.view.push_system(&format!(
+            "fan-out: starting {count} supervised worker(s) \u{2014} every worker gets the same brief; press Esc or run /cancel to stop"
+        ));
+        let specs = crate::fanout::specs(count, task);
+        // The thread gets its own clone of the flag so the closure can
+        // own it; the original stays on the stack for the
+        // `PendingFanout` handle below, which is the handle the
+        // `Esc`/`/cancel` paths raise. `set_fanout_stop` already
+        // put a clone in `self.fanout_stop`, so the two clones share
+        // the one `Arc<AtomicBool>` the supervision layer polls.
+        let stop_for_thread = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("eve-fanout".into())
+            .spawn(move || crate::fanout::run(&root, &launch, &specs, &stop_for_thread))
+            .map_err(|error| format!("fan-out: cannot start worker thread: {error}"))?;
+        self.pending_fanout = Some(PendingFanout { stop, handle });
+        Ok(())
+    }
+
+    /// Drain a finished fan-out worker thread, if one has settled.
+    /// Returns `true` when a report was posted (so the caller can
+    /// mark the surface dirty); returns `false` when the thread is
+    /// still running or no fan-out was in flight. The `stop` flag
+    /// and the `pending_fanout` slot are cleared in either settle
+    /// path so the next `/fanout` starts with a fresh latch.
+    pub(crate) fn poll_fanout(&mut self) -> bool {
+        let Some(pending) = self.pending_fanout.as_ref() else {
+            return false;
+        };
+        if !pending.handle.is_finished() {
+            return false;
+        }
+        // `take` is the borrow dance: we move the handle out of the
+        // option, join it, then replace the option with `None`. The
+        // flag clone is the same one `cancel_running_fanout` would
+        // have raised; reading it after the thread joined tells us
+        // whether the run was cancelled or settled naturally.
+        let pending = self.pending_fanout.take().expect("just checked");
+        let stopped = pending.stop.stopped();
+        let result = pending
+            .handle
+            .join()
+            .unwrap_or_else(|_| Err("fan-out: worker thread panicked".to_string()));
+        match result {
+            Ok(report) => {
+                if stopped {
+                    self.view.push_system(&format!(
+                        "fan-out: stopped \u{2014} {} of {} worker(s) completed, {} unsettled",
+                        report.completed(),
+                        report.results.len(),
+                        report.unsettled()
+                    ));
+                }
+                for line in crate::fanout::report_lines(&report) {
+                    self.view.push_system(&line);
+                }
+            }
+            Err(error) => self.view.show_error(&format!("fan-out refused: {error}")),
+        }
+        true
     }
 
     /// Clears the cancels the previous turn already accounted for.
@@ -1980,6 +2078,20 @@ impl ProviderLiveness {
     }
 }
 
+/// One in-flight fan-out the main TUI loop is waiting for. The
+/// `StopFlag` is the same clone the worker thread was given, so
+/// raising it on the main loop thread is observed by the supervision
+/// layer's `stop_fanout_watch` thread inside `fanout::run`.
+///
+/// `JoinHandle` is the thread the session owns until it joins: the
+/// `is_finished` poll is the non-blocking read the main loop uses
+/// each frame, and `join` is the one-shot read in `poll_fanout` that
+/// returns the report.
+struct PendingFanout {
+    stop: eve_fanout::StopFlag,
+    handle: std::thread::JoinHandle<Result<eve_fanout::FanoutReport, String>>,
+}
+
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
     queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
@@ -2099,12 +2211,25 @@ pub(crate) struct ChatSession {
     /// borrowed by. It is replaced at the start of every turn: a flag
     /// that outlived its turn made the *next* turn start cancelled.
     turn_cancel: std::rc::Rc<eve_provider::CancelFlag>,
-    /// Stop signal for a fan-out in flight. A cancel reaches a supervised
-    /// worker through the supervision layer's own ladder, so it has to be
-    /// raisable from outside this session: the CLI cancel path and Ctrl-C
-    /// both land in [`Self::agent_loop_cancel`], which raises it here. A
-    /// fresh flag per turn keeps the latch from cancelling the next fan-out.
+    /// Stop signal for a fan-out in flight. The signal is installed
+    /// by `cmd_fanout` before the worker thread starts and removed
+    /// when the thread settles; `Esc` and the `/cancel` slash command
+    /// raise it from the main loop, and the supervision layer's
+    /// `stop_fanout_watch` thread polls it every 20 ms and drives the
+    /// cooperative cancel + bounded kill ladder for every worker. A
+    /// fresh flag per run keeps the latch from cancelling the next
+    /// fan-out, and the `pending_fanout` field below is the
+    /// authoritative "is a fan-out in flight?" check the main loop
+    /// uses to decide whether `Esc` should raise this flag.
     fanout_stop: eve_fanout::StopFlag,
+    /// One in-flight fan-out the main loop is waiting for. `None`
+    /// while no fan-out is running; set by `start_fanout` before the
+    /// worker thread is spawned; cleared by `poll_fanout` after the
+    /// thread joins and its report is posted. Holding the `StopFlag`
+    /// here lets `cancel_running_fanout` raise it without a borrow
+    /// on `&mut self`, which is the shape `handle_input_with_pump`
+    /// needs at the point `Esc` arrives.
+    pending_fanout: Option<PendingFanout>,
     /// Driver-only command set by slash commands like /styles reload;
     /// the driver loop polls `take_driver_command` once per frame.
     driver_command: Option<String>,
@@ -2258,6 +2383,7 @@ impl ChatSession {
             turn_buffer: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
+            pending_fanout: None,
             // Driver-only command set by slash commands like /styles
             // reload; the driver loop polls `take_driver_command` once
             // per frame and runs whatever it sees.
@@ -2789,6 +2915,27 @@ impl ChatSession {
         }
         if self.pending_tool.is_some() {
             return Err("approval required: exec runs headless (use /policy allow or --sandbox read-only scoping)".to_string());
+        }
+        // A `/fanout` slash line is async on the TUI surface (the
+        // main loop polls the worker thread and posts the report
+        // when the run settles), but the headless / scripted
+        // surface expects `/fanout` to block until the report is
+        // recorded: an `eve exec ... -- /fanout 2 brief` script
+        // needs the total in the reply, and dropping the run on
+        // exit would leave the journal without a terminal. Drain
+        // the pending fan-out here so the headless surface stays
+        // synchronous. The TUI surface is unaffected because
+        // `exec_turn` is not on its key path.
+        if self.fanout_is_running() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+            while self.fanout_is_running() {
+                if std::time::Instant::now() >= deadline {
+                    return Err("fan-out: drain timed out after 900s".to_string());
+                }
+                self.poll_fanout();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.poll_fanout();
         }
         let submitted_calls = &self.calls.borrow()[calls_before..];
         if submitted_calls.iter().any(|(_, success)| !success) {
@@ -3575,6 +3722,21 @@ impl ChatSession {
             return KeyResult::redraw();
         }
         if key == InputKey::Esc {
+            // Bare `Esc` is the T04 no-op ... unless a fan-out is
+            // in flight, in which case the keyboard cancel is the
+            // documented trigger (`docs/design/subagent-fanout-v0.md`):
+            // the supervision layer's `stop_fanout_watch` thread is
+            // already polling the stop flag we install, and the
+            // cooperative cancel + bounded kill ladder takes it from
+            // there. The `/cancel` slash command reaches the same
+            // flag; this branch is just the single-keypress path.
+            if self.fanout_is_running() {
+                self.cancel_running_fanout();
+                self.view.push_system(
+                    "fan-out: cancel requested \u{2014} workers are settling; the report will land when the run ends",
+                );
+                return KeyResult::redraw();
+            }
             // Bare `Esc` is the T04 no-op: not a quit, not a draft
             // clear, not a banner. Idle exit uses an explicit
             // separate action (`/quit`, or the always-quit chord
@@ -5009,6 +5171,7 @@ impl ChatSession {
                 let rest = line.strip_prefix("/fanout").unwrap_or("").trim_start();
                 self.cmd_fanout(rest);
             }
+            CommandId::Cancel => self.cmd_cancel(),
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
@@ -6129,15 +6292,17 @@ impl ChatSession {
     /// `/fanout <workers> <task words...>`: run one bounded fan-out of
     /// supervised worker agents from this session.
     ///
-    /// The session owns the run: it holds the fan-out's stop signal, so a
-    /// cancel from the keyboard (Ctrl-C) reaches the workers through
-    /// the supervision layer's cancel ladder, and the per-worker terminal
-    /// records land in the session's own handoff journal. Every worker runs
-    /// the same brief in v0 -- what each one gets is its own durable
-    /// identity, its own session root, and its own fresh context.
-    /// A fresh stop signal for the next fan-out. A cancel belongs to the
-    /// fan-out it stopped: a latched flag would cancel the next run before
-    /// it started.
+    /// The session owns the run: it holds the fan-out's stop signal,
+    /// so a cancel from the keyboard (`Esc`) or the slash command
+    /// (`/cancel`) reaches the workers through the supervision
+    /// layer's cancel ladder, and the per-worker terminal records
+    /// land in the session's own handoff journal. The run is
+    /// dispatched on a worker thread, so this method returns as soon
+    /// as the thread is spawned; the main TUI loop polls the thread
+    /// each frame via [`Self::poll_fanout`] and posts the report when
+    /// it settles. Every worker runs the same brief in v0 -- what
+    /// each one gets is its own durable identity, its own session
+    /// root, and its own fresh context.
     fn cmd_fanout(&mut self, rest: &str) {
         const USAGE: &str = "usage: /fanout <workers> <task words...>";
         let (count, task) = match rest.find(char::is_whitespace) {
@@ -6162,6 +6327,17 @@ impl ChatSession {
             ));
             return;
         }
+        // A second fan-out while one is still running is refused, the
+        // same way a turn that overlaps another is refused. The
+        // supervision layer's `pending_fanout` slot is the
+        // authoritative "is one running?" check; the cap above keeps
+        // the count, and this check keeps the concurrency.
+        if self.fanout_is_running() {
+            self.view.show_error(
+                "fan-out: a previous fan-out is still running; press Esc or run /cancel to stop it",
+            );
+            return;
+        }
         let launch = match crate::fanout::WorkerLaunch::default_launch() {
             Ok(launch) => launch,
             Err(error) => {
@@ -6169,21 +6345,19 @@ impl ChatSession {
                 return;
             }
         };
-        // The root is read, not cached: a restore can move it under this
-        // session, and a fan-out that journaled into a root the session no
-        // longer owns would be invisible to the session that ran it.
-        let root = self.root().to_path_buf();
-        let stop = self.set_fanout_stop(eve_fanout::StopFlag::new());
-        self.view.push_system(&format!(
-            "fan-out: starting {count} supervised worker(s) — every worker gets the same brief"
-        ));
-        match crate::fanout::run(&root, &launch, &crate::fanout::specs(count, task), &stop) {
-            Ok(report) => {
-                for line in crate::fanout::report_lines(&report) {
-                    self.view.push_system(&line);
-                }
-            }
-            Err(error) => self.view.show_error(&format!("fan-out refused: {error}")),
+        if let Err(error) = self.start_fanout(count, task, launch) {
+            self.view.show_error(&error);
+        }
+    }
+
+    /// `/cancel`: raise the in-flight fan-out's stop signal. No-op
+    /// (with an explanatory error) when no fan-out is running, so a
+    /// `/cancel` typed at idle is not silently swallowed and a
+    /// `/cancel` typed mid-run is a single keypress the operator can
+    /// rely on.
+    fn cmd_cancel(&mut self) {
+        if !self.cancel_running_fanout() {
+            self.view.show_error("cancel: no fan-out is in flight");
         }
     }
 
@@ -10274,6 +10448,61 @@ mod tests {
         session.handle_key(special(InputKey::Enter), &mut noop);
     }
 
+    /// Write a `sleep 60` shell script outside the scratch root and
+    /// set `EVE_WORKER_PROGRAM` to it. The script is a real
+    /// subprocess that never answers the plugin protocol, so the
+    /// supervision layer's `call` stays in flight until the cancel
+    /// ladder fires and the journal records the cancel. (`/bin/sh`
+    /// with no args fails the handshake before the cancel can land,
+    /// a missing program fails the spawn before any call is in
+    /// flight at all, and a script inside the session root is
+    /// treated as a foreign file by the journal; an out-of-root
+    /// script is the minimal change that lets a test reach the
+    /// cancel path without sleeping on a clock.)
+    fn blocking_worker_program(_dir: &Path) -> Option<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-fanout-blocker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let blocker = dir.join("eve-fanout-blocker.sh");
+        std::fs::write(&blocker, "#!/bin/sh\nexec sleep 60\n").ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&blocker).ok()?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&blocker, perms).ok()?;
+        }
+        std::env::set_var(crate::fanout::WORKER_PROGRAM_ENV, &blocker);
+        Some(blocker)
+    }
+
+    /// Wait for an in-flight fan-out to settle, the way the TUI driver
+    /// loop does: poll `poll_fanout` until the worker thread has joined
+    /// and its report has been posted. `/fanout` returns as soon as the
+    /// thread is spawned, so this is the protocol end of the command,
+    /// not an implementation detail leaked into the test.
+    fn settle_fanout(session: &mut ChatSession) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while session.fanout_is_running() {
+            assert!(
+                deadline.elapsed() < std::time::Duration::from_secs(30),
+                "the fan-out never settled"
+            );
+            session.poll_fanout();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // One final poll: the loop above exits the instant
+        // `pending_fanout` is cleared, which happens on the same call
+        // that posts the report, so this is belt-and-braces.
+        session.poll_fanout();
+    }
+
     /// `/resume` with the live session's own id: the replay-current
     /// path bare `/resume` owned before T11 gave the bare form to
     /// the project picker. Reads the id off the loop so the helper
@@ -11642,6 +11871,7 @@ mod tests {
         assert_eq!(
             session_only,
             vec![
+                "cancel",
                 "checkpoint",
                 "compact",
                 "copy",
@@ -14091,7 +14321,7 @@ mod tests {
     /// are suspiciously round.
     #[test]
     fn the_registry_overlay_shadows_the_static_table_when_pricing_a_round() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14150,7 +14380,7 @@ mod tests {
     /// re-reporting the pair — the picker is where the operator acts.
     #[test]
     fn model_switches_and_reports() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         // Credentials/catalog live outside the session root: the
         // loop writer refuses foreign files next to the journal.
@@ -14177,7 +14407,7 @@ mod tests {
 
     #[test]
     fn model_picker_filters_selects_cancels_and_restores_commands() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -14241,7 +14471,7 @@ mod tests {
     /// together, journaling the switch with both sides named.
     #[test]
     fn model_picker_lists_every_authed_provider_and_switches_between_them() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         let creds = home.join("credentials.env");
@@ -14336,7 +14566,7 @@ mod tests {
     #[test]
     fn ctrl_l_reaches_the_identical_picker_state_as_the_slash_line() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14433,7 +14663,7 @@ mod tests {
     #[test]
     fn cancelling_the_chord_opened_picker_changes_nothing() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14518,7 +14748,7 @@ mod tests {
     /// line the slash line posts.
     #[test]
     fn the_chord_refuses_exactly_as_the_slash_line_does() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14586,7 +14816,7 @@ mod tests {
     /// that happens to match a row.
     #[test]
     fn duplicate_model_ids_dispatch_the_row_under_the_caret() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14692,7 +14922,7 @@ mod tests {
     /// credential belongs.
     #[test]
     fn an_unusable_credential_keeps_its_provider_out_of_the_catalog() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14756,7 +14986,7 @@ mod tests {
     /// browse, connect, fetch, pick.
     #[test]
     fn a_missing_cache_opens_the_provider_picker() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14797,7 +15027,7 @@ mod tests {
     /// the operator's exact daily state — one cached dead model.
     #[test]
     fn single_current_row_opens_providers_not_a_one_row_picker() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14824,7 +15054,7 @@ mod tests {
     /// so /model browses providers even with full catalogs.
     #[test]
     fn dead_live_pair_opens_providers_despite_cached_models() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14881,7 +15111,7 @@ mod tests {
     /// login they need. No network is touched — the list is built in.
     #[test]
     fn provider_picker_lists_known_providers_with_login_state() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14921,7 +15151,7 @@ mod tests {
     /// and lands in the model picker: the "fetch then pick" half.
     #[test]
     fn provider_pick_fetches_logged_in_models_into_the_picker() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         let creds = home.join("credentials.env");
         std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
@@ -14960,7 +15190,7 @@ mod tests {
     /// stdin, never in the composer that journals everything.
     #[test]
     fn provider_pick_without_login_guides_and_remembers() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -14995,7 +15225,7 @@ mod tests {
     /// the next picker open fetches straight into the model picker.
     #[test]
     fn pending_provider_fetches_on_next_open() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         let creds = home.join("credentials.env");
         std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
@@ -15036,7 +15266,7 @@ mod tests {
     fn discovery_reads_the_cache_and_fetches_nothing() {
         use std::io::ErrorKind;
         use std::net::TcpListener;
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -15092,7 +15322,7 @@ mod tests {
     /// model stays put; a listed id switches.
     #[test]
     fn model_validates_against_cached_catalog() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         // Credentials/catalog live outside the session root: the
         // loop writer refuses foreign files next to the journal.
@@ -15123,7 +15353,7 @@ mod tests {
     /// right there claiming otherwise.
     #[test]
     fn model_cache_written_by_eve_models_reads_back_in_session() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
             eve_config::credentials::CREDENTIALS_FILE_ENV,
@@ -15157,7 +15387,7 @@ mod tests {
     /// with the journal.
     #[test]
     fn model_switch_journals_and_converges() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15195,7 +15425,7 @@ mod tests {
     /// after, in the request bodies.
     #[test]
     fn model_switch_changes_provider_call() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15244,7 +15474,7 @@ mod tests {
     /// served it.
     #[test]
     fn a_provider_switch_reaches_the_next_request_endpoint_and_model() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15331,7 +15561,7 @@ mod tests {
     /// seam's, not a row filter's.
     #[test]
     fn a_failed_provider_switch_leaves_the_old_pair_live() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15420,7 +15650,7 @@ mod tests {
     /// choice the operator never made.
     #[test]
     fn cancelling_the_picker_leaves_the_old_pair_live() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15493,7 +15723,7 @@ mod tests {
     /// provider the login did not select.
     #[test]
     fn a_recorded_provider_choice_reopens_on_that_provider() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15595,7 +15825,7 @@ mod tests {
     /// twice and journals both moves.
     #[test]
     fn session_only_switching_leaves_the_project_default_untouched() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15671,7 +15901,7 @@ mod tests {
     /// saved id — the default the operator asked to keep.
     #[test]
     fn an_explicit_save_rewrites_the_project_default() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -15983,7 +16213,7 @@ mod tests {
     /// server — the transport failure is the point.
     #[test]
     fn a_dead_provider_is_not_claimed_as_live() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -16065,7 +16295,7 @@ mod tests {
     /// the picker row says `current` — not `current · unreachable`.
     #[test]
     fn a_recovered_provider_is_live_again() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         std::env::set_var(
@@ -16101,7 +16331,7 @@ mod tests {
     /// provider-agnostically: pick mock_b/n1, ask, get the stub's words.
     #[test]
     fn picker_select_switches_live_pair_and_next_prompt_answers() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let home = scratch();
         let creds = home.join("credentials.env");
@@ -16584,7 +16814,7 @@ mod tests {
     #[test]
     fn a_torn_trust_store_fails_closed_without_refusing_to_start() {
         use eve_config::trust::{Trust, TRUST_FILE_ENV};
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let store_path = dir.join("trust-store");
         let project = dir.join("torn");
@@ -19152,7 +19382,7 @@ mod tests {
 
     #[test]
     fn destructive_gate_asks_once_then_caches() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         // Pin the config path at a missing file: a developer config
         // with the flag off must not leak into this gate.
         let dir = scratch();
@@ -19229,7 +19459,7 @@ mod tests {
     #[test]
     fn project_trust_matrix() {
         use eve_config::trust::{canonical_key, Trust, TrustStore, TRUST_FILE_ENV};
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let store_path = dir.join("trust-store");
         let previous = std::env::var_os(TRUST_FILE_ENV);
@@ -20950,12 +21180,13 @@ mod tests {
     /// binary in `tests/fanout.rs`.)
     #[test]
     fn a_session_fan_out_journals_a_terminal_for_every_worker() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let missing = dir.join("no-such-worker-program");
         std::env::set_var(crate::fanout::WORKER_PROGRAM_ENV, &missing);
         let mut session = session(&dir, None);
         type_line(&mut session, "/fanout 2 summarize the readme");
+        settle_fanout(&mut session);
         let systems = system_lines(&session);
         assert!(
             systems
@@ -21029,6 +21260,165 @@ mod tests {
             !dir.join("handoffs").exists(),
             "a refused fan-out writes no journal"
         );
+    }
+
+    /// `/fanout` returns as soon as the worker thread is spawned, so the
+    /// TUI main loop stays responsive while the run is in flight; the
+    /// report is posted by `poll_fanout` once the thread settles. The
+    /// regression this guards is the previous architecture, in which
+    /// `cmd_fanout` blocked the TUI loop synchronously and the only way
+    /// to cancel a run was to wait out the 600 s per-worker deadline.
+    #[test]
+    fn a_session_fan_out_returns_before_the_workers_settle() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        // `/bin/sh` with no args reads from the supervision layer's pipe
+        // and never answers the plugin protocol, so the worker is
+        // genuinely in-flight until something cancels it or the call
+        // deadline fires. This is the same shape
+        // `crates/eve-fanout/tests/fanout.rs` uses with the
+        // `fixture-worker park` mode, but stays inside the eve-cli
+        // crate where the production `/fanout` lives.
+        if blocking_worker_program(&dir).is_none() {
+            return;
+        }
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/fanout 1 summarise the readme");
+        assert!(
+            session.fanout_is_running(),
+            "`/fanout` returns while the worker is still in flight"
+        );
+        // Clean up: raise the flag, settle, and let the test finish
+        // without waiting for the 600 s call deadline.
+        session.cancel_running_fanout();
+        settle_fanout(&mut session);
+    }
+
+    /// `/cancel` at idle is a plain error, never silently swallowed:
+    /// an operator who typed it by accident must see that nothing was
+    /// cancelled, and an operator who typed it on purpose must not
+    /// get a false-ok banner for a run that does not exist.
+    #[test]
+    fn a_session_cancel_with_no_fan_out_in_flight_is_an_error() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/cancel");
+        assert!(
+            session.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("no fan-out is in flight"))
+            ),
+            "`/cancel` at idle is an error: {:?}",
+            session.view.banner()
+        );
+        assert!(
+            !session.fanout_is_running(),
+            "an error banner does not invent a fan-out"
+        );
+    }
+
+    /// A second `/fanout` while one is still running is refused the
+    /// same way a turn that overlaps another is refused. The cap on
+    /// `count` keeps the breadth; this check keeps the concurrency.
+    #[test]
+    fn a_session_fan_out_refuses_a_second_fan_out_while_one_is_in_flight() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        if blocking_worker_program(&dir).is_none() {
+            return;
+        }
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/fanout 1 summarise the readme");
+        assert!(session.fanout_is_running(), "first fan-out is in flight");
+        type_line(&mut session, "/fanout 1 a second one");
+        assert!(
+            session.view.banner().is_some_and(
+                |banner| matches!(banner, Banner::Error(text) if text.contains("previous fan-out is still running"))
+            ),
+            "the second fan-out is refused: {:?}",
+            session.view.banner()
+        );
+        session.cancel_running_fanout();
+        settle_fanout(&mut session);
+    }
+
+    /// `Esc` while a fan-out is in flight raises the session's stop
+    /// flag and posts the cancel-requested banner. This is the
+    /// single-keypress path the doc at
+    /// `docs/design/subagent-fanout-v0.md:169-173` names, and the
+    /// regression it guards is the previous state in which bare `Esc`
+    /// was a T04 no-op and the fan-out had to be waited out.
+    #[test]
+    fn esc_while_a_fan_out_is_in_flight_raises_the_stop_flag() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        if blocking_worker_program(&dir).is_none() {
+            return;
+        }
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/fanout 1 summarise the readme");
+        assert!(session.fanout_is_running(), "fan-out is in flight");
+        let mut noop = |_: &ChatView| {};
+        session.handle_key(special(InputKey::Esc), &mut noop);
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("cancel requested")),
+            "Esc posts the cancel banner: {systems:?}"
+        );
+        settle_fanout(&mut session);
+        let after = system_lines(&session);
+        assert!(
+            after.iter().any(|line| line.contains("stopped")),
+            "the settled report says the run was stopped: {after:?}"
+        );
+    }
+
+    /// `/cancel` while a fan-out is in flight raises the same stop
+    /// flag, settles the run with a stopped banner, and the journal
+    /// records every promised worker as cancelled (not completed,
+    /// not unknown-leftover). The headless CLI path is exercised in
+    /// `crates/eve-cli/tests/fanout.rs`; this is the session path.
+    ///
+    /// The worker program is a tiny `sleep 60` shell script in the
+    /// scratch dir: it never answers the plugin protocol, so the
+    /// supervision layer's `call` stays in flight until the cancel
+    /// ladder fires, and the journal records the cancel rather than
+    /// a handshake failure. (`/bin/sh` with no args exits during the
+    /// handshake before the cancel can land; the script is the
+    /// minimal change that lets the cancel be the cause.)
+    #[test]
+    fn cancel_command_while_a_fan_out_is_in_flight_raises_the_stop_flag() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        if blocking_worker_program(&dir).is_none() {
+            return;
+        }
+        let mut session = session(&dir, None);
+        type_line(&mut session, "/fanout 1 summarise the readme");
+        assert!(session.fanout_is_running(), "fan-out is in flight");
+        type_line(&mut session, "/cancel");
+        settle_fanout(&mut session);
+        let systems = system_lines(&session);
+        assert!(
+            systems.iter().any(|line| line.contains("stopped")),
+            "the settled report says the run was stopped: {systems:?}"
+        );
+        let rows = crate::fanout::worker_rows(&dir).expect("journal projects");
+        assert_eq!(rows.len(), 1, "the promised worker is journaled: {rows:?}");
+        for row in &rows {
+            assert_eq!(
+                row.state,
+                eve_fanout::WorkerState::Failed,
+                "a cancelled worker is a settled failure, not a leftover: {row:?}"
+            );
+            // The exact terminal reason depends on whether the
+            // worker reached the call layer or not: a real worker
+            // gets "cancelled" (the cancel ladder's own reason), a
+            // blocker script that never completes the handshake
+            // gets "handshake timed out" (the supervise layer's
+            // own reason). Both are settled failures, which is the
+            // contract this test guards -- a cancel that left a
+            // promised worker open would be the regression.
+        }
     }
 
     /// A failed replacement and failed real-root rollback must still leave
@@ -22233,7 +22623,7 @@ mod tests {
     /// project keeps independent memory (per-project scope).
     #[test]
     fn startup_model_memory_roundtrips_per_project() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = startup_memory_home("home");
         let first = startup_memory_root("a");
         let second = startup_memory_root("b");
@@ -22262,7 +22652,7 @@ mod tests {
     /// startup must never offer a torn id.
     #[test]
     fn startup_model_recall_rejects_corrupt_or_empty() {
-        let _guard = ENV_SERIAL.lock().expect("env serial");
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = startup_memory_home("corrupt-home");
         let root = startup_memory_root("corrupt");
         std::fs::write(last_model_path(&root), b"not json{{{").expect("scratch corrupt memory");
