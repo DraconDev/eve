@@ -189,11 +189,14 @@ core is hardened (workspace lints, O_EXCL placement, bounded reads,
 - **EVE-84: recursive discovery.** `AGENTS.md` per subdirectory and
   glob includes, arriving with sandbox scoping (deferred by
   `docs/design/project-docs-v0.md`).
-- **EVE-85: destructive classification beyond shell.** The default
-  runtime gate pins `tool/shell`; file/network destructive sets need
-  per-tool policy UX that survives the YOLO default. Command
-  trust/destructive markers already expose classifications but do not
-  replace that policy.
+- **EVE-85: destructive classification beyond shell (done).**
+  The gate already pinned `fs/write`/`fs/edit`/`bash/run` beside
+  `tool/shell`; it now classifies every catalog name by shape
+  (`destructive_class` in `eve-plugin-api`): skill tools are
+  execution, write-verb methods mutation, fetch-verb methods
+  network, and classified names pin to Ask under the YOLO default
+  alongside the static four. Command trust/destructive markers
+  remain discoverability metadata; this policy is authoritative.
 - **EVE-86: LSP/DAP tools.** Backlog item only — needs design +
   conformance before any implementation.
 - Guardrail (standing): any hosted marketplace, registry/index/upload,

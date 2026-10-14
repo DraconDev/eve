@@ -572,6 +572,17 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         self.gate.set_default(rule);
     }
 
+    /// Arms or disarms the shape-based destructive gate (EVE-85)
+    /// on the held policy. When on and the default is `Allow`,
+    /// classified catalog names pin to `Ask` without a per-tool
+    /// entry, so dynamic catalogs (skills, local plugins, future
+    /// ABI methods) route through the gate alongside the static
+    /// four. The gate is suppressed under non-`Allow` defaults.
+    /// See [`eve_plugin_api::approval::ApprovalPolicy::with_destructive_gate`].
+    pub fn set_approval_destructive_gate(&mut self, on: bool) {
+        self.gate.set_destructive_gate(on);
+    }
+
     /// Pins one tool's approval rule mid-session (per-tool
     /// overrides survive default changes).
     pub fn set_approval_tool_rule(&mut self, tool: &str, rule: PolicyRule) {

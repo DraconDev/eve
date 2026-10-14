@@ -292,11 +292,76 @@ pub enum PolicyRule {
     Deny,
 }
 
+/// Why a tool name is destructive (EVE-85): the policy UX classes
+/// the default gate pins to `Ask`. Classification is by wire name
+/// alone, so dynamic catalogs (skills, local plugins, future ABI
+/// methods) are covered without a host-side list to keep in sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestructiveClass {
+    /// Arbitrary code runs: shell, script, and `run`/`exec` methods.
+    Execution,
+    /// Durable state changes: write/edit/delete-style methods.
+    Mutation,
+    /// Outbound requests: fetch/post-style methods.
+    Network,
+}
+
+/// Classifies one tool name for the destructive gate, or `None`
+/// when the name is read-only by shape. The method is the segment
+/// after the last `/`:
+///
+/// - `tool/shell` is execution (the host shell has no namespace);
+/// - every `skill/<skill>/<tool>` is execution — a skill tool runs
+///   a bundled script whatever its local name says;
+/// - methods `run`/`exec` are execution, `write`/`edit`/`delete`/
+///   `remove`/`rename`/`mkdir`/`create`/`apply`/`commit`/`push`
+///   are mutation, and `fetch`/`post`/`put`/`request`/`upload`
+///   are network.
+///
+/// Anything else (`fs/read`, `git/status`, `git/log`, …) is not
+/// classified. A name that hides its effect behind a read-only
+/// verb is a lying catalog entry; classification is a policy
+/// prompt, never a sandbox claim.
+pub fn destructive_class(tool: &str) -> Option<DestructiveClass> {
+    if tool == "tool/shell" {
+        return Some(DestructiveClass::Execution);
+    }
+    // Other host `tool/` names keep their existing explicit seams
+    // (`tool/edit` is user-invoked with a preview, and model calls
+    // to it are forced through the prompt host-side); the verb
+    // rules below are for ABI catalog names.
+    if tool.starts_with("tool/") {
+        return None;
+    }
+    let namespace = tool.split('/').next().unwrap_or_default();
+    if namespace == "skill" {
+        return Some(DestructiveClass::Execution);
+    }
+    let method = tool.rsplit('/').next().unwrap_or_default();
+    match method {
+        "run" | "exec" => Some(DestructiveClass::Execution),
+        "write" | "edit" | "delete" | "remove" | "rename" | "mkdir" | "create" | "apply"
+        | "commit" | "push" => Some(DestructiveClass::Mutation),
+        "fetch" | "post" | "put" | "request" | "upload" => Some(DestructiveClass::Network),
+        _ => None,
+    }
+}
+
 /// Approval policy: a default plus per-tool overrides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalPolicy {
     pub default: PolicyRule,
     pub per_tool: BTreeMap<String, PolicyRule>,
+    /// Shape-based destructive gate (EVE-85). When on and `default`
+    /// is `Allow`, every name classified by [`destructive_class`]
+    /// pins to `Ask` without a per-tool entry, so dynamic catalog
+    /// names (skills, local plugins, future ABI methods) route
+    /// through the gate alongside the static four. The flag is a
+    /// policy-level switch: arming/disarming flips the gate for
+    /// every classified name at once, and is suppressed under
+    /// non-`Allow` defaults so classification never widens `Deny`
+    /// to `Ask` or narrows `Ask`.
+    pub destructive_gate: bool,
 }
 
 impl ApprovalPolicy {
@@ -304,6 +369,7 @@ impl ApprovalPolicy {
         Self {
             default,
             per_tool: BTreeMap::new(),
+            destructive_gate: false,
         }
     }
 
@@ -312,8 +378,34 @@ impl ApprovalPolicy {
         self
     }
 
+    /// Arms or disarms the shape-based destructive gate. When on
+    /// and the default is `Allow`, classified names pin to `Ask`
+    /// without a per-tool entry (see [`Self::rule_for`]).
+    /// Disarming restores the default for every classified name.
+    pub fn with_destructive_gate(mut self, on: bool) -> Self {
+        self.destructive_gate = on;
+        self
+    }
+
+    /// Resolves the rule for one tool: explicit per-tool overrides
+    /// win in both directions; otherwise, when the destructive gate
+    /// is on and the default is `Allow`, a name classified by
+    /// [`destructive_class`] resolves to `Ask` (so dynamic catalogs
+    /// pin alongside the static four under the YOLO default);
+    /// otherwise the default applies. Classification never relaxes
+    /// a non-`Allow` default, so a classified name cannot widen
+    /// `Deny` to `Ask` or narrow `Ask`.
     pub fn rule_for(&self, tool: &str) -> PolicyRule {
-        self.per_tool.get(tool).copied().unwrap_or(self.default)
+        if let Some(rule) = self.per_tool.get(tool).copied() {
+            return rule;
+        }
+        if self.destructive_gate
+            && self.default == PolicyRule::Allow
+            && destructive_class(tool).is_some()
+        {
+            return PolicyRule::Ask;
+        }
+        self.default
     }
 
     /// Whether a per-tool override exists, regardless of its value:
@@ -644,6 +736,12 @@ impl ApprovalGate {
     /// stay). Prior records stand — the log is append-only truth.
     pub fn set_default(&mut self, rule: PolicyRule) {
         self.policy.default = rule;
+    }
+
+    /// Arms or disarms the shape-based destructive gate on the
+    /// held policy. See [`ApprovalPolicy::with_destructive_gate`].
+    pub fn set_destructive_gate(&mut self, on: bool) {
+        self.policy.destructive_gate = on;
     }
 
     /// Pins one tool's rule mid-session (the destructive-ask gate).

@@ -19,7 +19,18 @@ this executable policy remains authoritative.
   `true`).** While the default is Allow, `tool/shell`, `fs/edit`,
   `fs/write`, and `bash/run` stay Ask. `tool/shell` covers the
   arbitrary-command vector; the other three are the executable
-  destructive set used by the current loadout. Grants cache per
+  destructive set used by the current loadout. Since EVE-85 the
+  pinned set is classified by wire-name shape
+  (`eve_plugin_api::approval::destructive_class`): every skill
+  tool is execution, write/edit/delete-style methods are
+  mutation, fetch/post-style methods are network, and any
+  catalog name in those classes pins alongside the static four —
+  so dynamic catalogs (skills, local plugins, future ABI
+  methods) are covered without a host list to drift. Read-only
+  names never pin, and classification is a prompt, not a sandbox
+  claim: a catalog entry that hides its effect behind a
+  read-only verb is lying, and the gate cannot see through it.
+  Grants cache per
   session and survive restarts through persisted approvals, so the
   cost is one `y` per classified operation until the session grant
   applies. `/policy allow` cannot relax this by accident — only

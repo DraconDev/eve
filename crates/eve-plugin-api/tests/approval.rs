@@ -1242,3 +1242,140 @@ fn descriptor_and_field_names_hold_the_registry_name_rule() {
         );
     }
 }
+
+/// EVE-85: destructive classification is by wire-name shape, so
+/// dynamic catalogs are covered without a host-side list. Read-only
+/// names stay unclassified; every shipped destructive name and the
+/// dynamic classes (skills, future fs/git/network methods) classify.
+#[test]
+fn destructive_classification_covers_dynamic_catalogs() {
+    use eve_plugin_api::approval::{destructive_class, DestructiveClass};
+    // Shipped names.
+    assert_eq!(
+        destructive_class("tool/shell"),
+        Some(DestructiveClass::Execution)
+    );
+    assert_eq!(
+        destructive_class("bash/run"),
+        Some(DestructiveClass::Execution)
+    );
+    assert_eq!(
+        destructive_class("fs/write"),
+        Some(DestructiveClass::Mutation)
+    );
+    assert_eq!(
+        destructive_class("fs/edit"),
+        Some(DestructiveClass::Mutation)
+    );
+    // Dynamic catalogs: a skill tool runs a script whatever its
+    // local name claims, and future ABI methods classify by verb.
+    assert_eq!(
+        destructive_class("skill/notes/summarize"),
+        Some(DestructiveClass::Execution),
+        "a skill tool is execution even under a read-only-sounding name"
+    );
+    assert_eq!(
+        destructive_class("git/push"),
+        Some(DestructiveClass::Mutation)
+    );
+    assert_eq!(
+        destructive_class("http/fetch"),
+        Some(DestructiveClass::Network)
+    );
+    // Read-only by shape: no class, no pin.
+    for name in [
+        "fs/read",
+        "fs/list",
+        "git/status",
+        "git/diff",
+        "git/log",
+        "tool/edit",
+    ] {
+        assert_eq!(destructive_class(name), None, "{name} stays unclassified");
+    }
+}
+
+/// EVE-85: with the destructive gate on and the default `Allow`,
+/// the shape-based classifier pins classified names to `Ask`
+/// without a per-tool entry, so dynamic catalog names route
+/// through the gate alongside the static four. Per-tool rules win
+/// in both directions; the gate is suppressed under non-`Allow`
+/// defaults so classification never widens `Deny` to `Ask`.
+#[test]
+fn destructive_gate_pins_classified_names_under_allow() {
+    use eve_plugin_api::approval::{
+        destructive_class, ApprovalPolicy, DestructiveClass, PolicyRule,
+    };
+    // Sanity: the four shipped destructive names classify, the
+    // dynamic ones the docs promise also classify, and read-only
+    // names do not.
+    assert_eq!(
+        destructive_class("tool/shell"),
+        Some(DestructiveClass::Execution)
+    );
+    assert_eq!(
+        destructive_class("git/push"),
+        Some(DestructiveClass::Mutation)
+    );
+    assert_eq!(
+        destructive_class("http/fetch"),
+        Some(DestructiveClass::Network)
+    );
+    assert_eq!(
+        destructive_class("skill/notes/summarize"),
+        Some(DestructiveClass::Execution)
+    );
+    assert_eq!(destructive_class("fs/read"), None);
+
+    // Gate on, default `Allow`: classified names pin to `Ask`;
+    // the static four are all classified, so a fresh policy pins
+    // them implicitly without a per-tool entry.
+    let policy = ApprovalPolicy::new(PolicyRule::Allow).with_destructive_gate(true);
+    for name in [
+        "tool/shell",
+        "fs/edit",
+        "fs/write",
+        "bash/run",
+        "git/push",
+        "http/fetch",
+        "skill/notes/summarize",
+    ] {
+        assert_eq!(
+            policy.rule_for(name),
+            PolicyRule::Ask,
+            "{name} classifies Ask"
+        );
+        assert!(!policy.has_tool_rule(name), "{name} has no per-tool entry");
+    }
+    // Read-only names stay at the default.
+    for name in ["fs/read", "git/status", "git/log", "tool/edit"] {
+        assert_eq!(
+            policy.rule_for(name),
+            PolicyRule::Allow,
+            "{name} stays Allow"
+        );
+    }
+
+    // Per-tool rule wins in both directions: a parked `Allow`
+    // override and a parked `Deny` override both beat classification.
+    let policy = policy
+        .with_rule("git/push".into(), PolicyRule::Allow)
+        .with_rule("http/fetch".into(), PolicyRule::Deny);
+    assert_eq!(policy.rule_for("git/push"), PolicyRule::Allow);
+    assert!(policy.has_tool_rule("git/push"));
+    assert_eq!(policy.rule_for("http/fetch"), PolicyRule::Deny);
+
+    // Gate off: classification is suppressed; the default applies
+    // to every classified name, so dynamic catalogs run unprompted
+    // — exactly the hole the gate exists to close.
+    let policy = ApprovalPolicy::new(PolicyRule::Allow);
+    assert_eq!(policy.rule_for("git/push"), PolicyRule::Allow);
+    assert_eq!(policy.rule_for("skill/notes/summarize"), PolicyRule::Allow);
+
+    // Non-`Allow` defaults suppress the gate: a classified name
+    // never widens `Deny` to `Ask`, and never narrows `Ask`.
+    let policy = ApprovalPolicy::new(PolicyRule::Deny).with_destructive_gate(true);
+    assert_eq!(policy.rule_for("git/push"), PolicyRule::Deny);
+    let policy = ApprovalPolicy::new(PolicyRule::Ask).with_destructive_gate(true);
+    assert_eq!(policy.rule_for("git/push"), PolicyRule::Ask);
+}

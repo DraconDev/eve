@@ -80,6 +80,15 @@ const EDIT_DIFF_MAX: usize = 8 << 10;
 /// an explicit `policy.destructive_ask = false` remains the operator's
 /// choice for loadout subprocess operations.
 const DESTRUCTIVE_TOOLS: [&str; 4] = [SHELL_TOOL, "fs/edit", "fs/write", "bash/run"];
+/// Whether the named tool is destructive for the prompt's
+/// "destructive" badge. The runtime gate's `Ask` pin is
+/// shape-based (EVE-85, `eve_plugin_api::approval::destructive_class`),
+/// so the prompt marks the same set; a classified catalog name
+/// shows the destructive badge even when it is not in the static
+/// four.
+fn is_destructive_tool_name(name: &str) -> bool {
+    eve_plugin_api::approval::destructive_class(name).is_some()
+}
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
 const PERMISSION_DETAIL_MAX: usize = 2048;
@@ -2638,28 +2647,29 @@ impl ChatSession {
     /// Headless exec release: the invoking command line authorizes
     /// shell for this run because no human can answer a prompt.
     /// Sandbox scoping still refuses before approval, so read-only
-    /// stays refused and workspace stays contained.
+    /// stays refused and workspace stays contained. The gate is
+    /// shape-based (EVE-85), so removing the per-tool pin would
+    /// leave `tool/shell` classified `Ask`; an explicit per-tool
+    /// `Allow` pin is needed to beat the classifier, and the headless
+    /// exec run is short-lived so the pin persisting for its
+    /// lifetime is correct.
     pub(crate) fn authorize_shell_for_exec(&mut self) {
-        self.agent_loop.clear_approval_tool_rule(SHELL_TOOL);
+        self.agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
     }
 
     /// Applies one approval default plus the destructive-ask gate.
     /// Under the default Allow policy, writes and arbitrary commands
-    /// remain Ask when the gate is enabled. Other defaults own every
-    /// tool, so `/policy deny` can never be relaxed by a pin.
+    /// remain Ask when the gate is enabled; under any other default
+    /// the gate is suppressed so classification never relaxes `Deny`
+    /// or narrows `Ask`. The gate is shape-based (EVE-85), so a
+    /// single flag covers the static four and every classified
+    /// dynamic catalog name at once.
     fn apply_policy_rule(&mut self, rule: PolicyRule) {
         self.agent_loop.set_approval_default(rule);
         self.policy_rule = rule;
-        if self.destructive_ask && rule == PolicyRule::Allow {
-            for tool in DESTRUCTIVE_TOOLS {
-                self.agent_loop
-                    .set_approval_tool_rule(tool, PolicyRule::Ask);
-            }
-        } else {
-            for tool in DESTRUCTIVE_TOOLS {
-                self.agent_loop.clear_approval_tool_rule(tool);
-            }
-        }
+        self.agent_loop
+            .set_approval_destructive_gate(self.destructive_ask && rule == PolicyRule::Allow);
     }
 
     /// Applies the stored project-trust decision to the loaded docs:
@@ -3468,15 +3478,15 @@ impl ChatSession {
             .as_ref()
             .map(|active| active.catalog().clone())
             .unwrap_or_default();
-        let mut policy = eve_plugin_api::approval::ApprovalPolicy::new(
+        // The gate is shape-based (EVE-85): a single flag covers the
+        // static four and every classified dynamic catalog name at
+        // once, so no per-tool pin list is constructed or maintained
+        // here. `apply_policy_rule` arms/disarms the gate on every
+        // `/policy` change and session open.
+        let policy = eve_plugin_api::approval::ApprovalPolicy::new(
             eve_plugin_api::approval::PolicyRule::Allow,
-        );
-        if destructive_ask {
-            for tool in DESTRUCTIVE_TOOLS {
-                policy =
-                    policy.with_rule(tool.to_string(), eve_plugin_api::approval::PolicyRule::Ask);
-            }
-        }
+        )
+        .with_destructive_gate(destructive_ask);
         AgentLoop::open(
             &root.join("segments"),
             session_id,
@@ -4132,7 +4142,7 @@ impl ChatSession {
             // the destructive mark when the tool is in the set. The
             // gate caches the grant for the session, so the prompt
             // must not read like a single call.
-            let destructive = DESTRUCTIVE_TOOLS.contains(&pending.name.as_str());
+            let destructive = is_destructive_tool_name(&pending.name);
             self.view.show_permission(
                 &self.pending_tool.as_ref().expect("pending tool").name,
                 &detail,
@@ -4416,7 +4426,7 @@ impl ChatSession {
                 rule_pin: None,
                 diff_base,
             });
-            let destructive = DESTRUCTIVE_TOOLS.contains(&name);
+            let destructive = is_destructive_tool_name(name);
             self.view.show_permission(name, &detail, true, destructive);
             return;
         }
