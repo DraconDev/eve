@@ -596,6 +596,14 @@ impl Fanout {
                     Err(HandoffError::Child(reason)) if killed_unknown => WorkerOutcome::Unknown {
                         reason: bounded(&reason),
                     },
+                    // A journal write failure leaves no terminal on the
+                    // parent ledger, so `Failed` (which promises a durable
+                    // terminal in its doc) would be claiming a fact the
+                    // disk refused to record. `Unsettled` exists for exactly
+                    // this case and is only produced here for that reason.
+                    Err(HandoffError::Journal(error)) => WorkerOutcome::Unsettled {
+                        reason: bounded(&error.to_string()),
+                    },
                     Err(error) => WorkerOutcome::Failed {
                         reason: bounded(&error.to_string()),
                     },
