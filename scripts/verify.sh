@@ -37,6 +37,22 @@ gate() {
         check) run check cargo check --workspace --locked --offline ;;
         # `--examples` matters: the deny-warnings bar must cover every shipped
         # target, and R4 put the eval corpus recorder there.
+        # `--tests` is deliberately excluded: cargo's `[lints]` model has no
+        # per-target filter, and clippy's restriction group brings a host of
+        # default-warn lints the workspace neither sets nor can scope to a
+        # target class. The workspace's own comment on
+        # `[workspace.lints.clippy]` -- "test-only fixtures may use
+        # unwrap/expect for concise assertions" -- is an intent the gate
+        # does not enforce, because enforcing it for production code while
+        # leaving tests exempt needs either a per-crate
+        # `cfg_attr(test, allow(...))` for each restriction lint (invasive,
+        # drifts across lints and crates) or a per-crate decision about
+        # which lints apply to fixtures before the flag changes.
+        # Measured at HEAD: eve-core fails 87, eve-install 31, eve-supervise
+        # 19, eve-plugin-api 17, eve-frontend 14, eve-fanout 0 errors
+        # under `cargo clippy -p <crate> --tests -- -D warnings`. The gap
+        # is repo-wide and pre-existing; widening the gate turns on every
+        # crate's test lints at once and fails the build.
         clippy) run clippy cargo clippy --workspace --lib --bins --examples --locked --offline -- -D warnings && run clippy-build-scripts bash scripts/clippy-build-scripts.sh ;;
         test) run test cargo test --workspace --locked --offline ;;
         # Lint coverage is a manifest invariant, not a code one: a crate that
