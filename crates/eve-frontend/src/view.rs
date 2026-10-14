@@ -318,11 +318,11 @@ impl CommandPalette {
                     // matching nothing dispatches the typed query as
                     // a direct jump — the session refuses unknown
                     // ids, so a dispatch here is always safe.
-                    if self
-                        .commands
-                        .iter()
-                        .all(|command| command.surface == "session")
-                    {
+                    // One predicate, not two: `is_session_picker()`
+                    // already holds the guard `all()` alone lacks, that an
+                    // empty row set matches every `all()` vacuously and
+                    // would send an empty palette down the resume arm.
+                    if self.is_session_picker() {
                         if let Some(entry) = self.selected() {
                             let line = format!("/resume {}", entry.name);
                             self.close();

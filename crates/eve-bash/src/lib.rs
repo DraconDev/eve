@@ -455,7 +455,9 @@ pub fn run_command(
     workdir: Option<&Path>,
     cancel: &CancelState,
 ) -> Result<Vec<u8>, RpcError> {
-    run_command_reporting(command, timeout, workdir, cancel).map(|report| report.output)
+    let mut cmd = std::process::Command::new(SHELL);
+    cmd.arg("-c").arg(command);
+    spawn_reporting(&mut cmd, timeout, workdir, cancel).map(|report| report.output)
 }
 
 /// `run_command` that also reports whether saturation killed the command.
@@ -467,9 +469,51 @@ pub fn run_command_reporting(
     cancel: &CancelState,
 ) -> Result<CommandReport, RpcError> {
     let mut cmd = std::process::Command::new(SHELL);
-    cmd.arg("-c")
-        .arg(command)
-        .stdin(std::process::Stdio::null())
+    cmd.arg("-c").arg(command);
+    spawn_reporting(&mut cmd, timeout, workdir, cancel)
+}
+
+/// Runs one argv-exact command under the same deadline, cancel,
+/// saturation, and process-group rules as `run_command_reporting`,
+/// with no shell in the path.
+///
+/// A host that already holds an argv — a `tar` binary plus its flags, a
+/// compiler plus its flags — has no shell syntax to honor. Handing those
+/// operands to `/bin/sh -c` re-parses every one of them: a path containing
+/// a space is split, a `;` starts a new command, and an operator-supplied
+/// bundle path becomes an injection surface. Quoting each operand back
+/// (`exec '...' '...'`) is a second copy of the shell's lexer that is right
+/// for the common operand and wrong for one that itself contains a quote.
+/// argv delivery is exact for every operand, which is what
+/// `Command::new(program).args(args)` already did.
+///
+/// `eve-install`'s `run_tar` and cargo-plugin build moved from that argv
+/// spawn to a concatenated `exec ...` string in `e5db42a1`, which restored
+/// the shell's splitting for paths that worked before the change.
+pub fn run_argv_reporting(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    workdir: Option<&Path>,
+    cancel: &CancelState,
+) -> Result<CommandReport, RpcError> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    spawn_reporting(&mut cmd, timeout, workdir, cancel)
+}
+
+/// The shared spawn for both entry points: pipe setup, deadline, cancel,
+/// output cap, and settle. Keeping the bounds in one place is what stops
+/// the shell path and the argv path from drifting apart — an argv runner
+/// must be exactly as bounded as the shell one, not a bare
+/// `Command::output()` that blocks forever.
+fn spawn_reporting(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    workdir: Option<&Path>,
+    cancel: &CancelState,
+) -> Result<CommandReport, RpcError> {
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = workdir {

@@ -221,6 +221,25 @@ print(f"FIX entries checked: {checked}")
 print(f"DECIDED entries: {decided}")
 print(f"unchecked entries: {unchecked}")
 
+# A checked box this gate cannot parse is a claim it never examined. Failing
+# closed only when ZERO entries matched is what let one mis-formatted line
+# disappear: 163 checked FIX lines existed, 162 were checked, and the PASS
+# line verified nothing about the one that did not match. Count them instead,
+# so a reworded entry has to look like a gap rather than like a silence.
+fix_lines = [line for line in ledger_lines if line.startswith("- [x] FIX:")]
+unparsed = [line for line in fix_lines if not pat.match(line)]
+if unparsed:
+    failures.append(
+        f"{len(unparsed)} of {len(fix_lines)} checked FIX line(s) do not match "
+        "the attribution pattern, so this gate verified nothing about them; "
+        "write it as '- [x] FIX: SEVERITY: <what> (files) — fixed in <commit>': "
+        + " | ".join(row[:96] for row in unparsed)
+    )
+print(
+    f"checked FIX lines matching the pattern: "
+    f"{len(fix_lines) - len(unparsed)} of {len(fix_lines)}"
+)
+
 if checked == 0:
     failures.append(
         "no '- [x] FIX:' entry matched the attribution pattern, so this "

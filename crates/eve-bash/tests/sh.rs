@@ -6,7 +6,7 @@
 use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, METHODS};
 use eve_core::ids::PluginId;
 use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn bin() -> PathBuf {
@@ -1005,4 +1005,51 @@ fn bash_timeout_ms_honours_both_ends_of_its_range_and_its_default() {
         Ok(b"hi\n".to_vec()),
         "an omitted timeout_ms falls back to the default"
     );
+}
+
+/// An argv-exact spawn delivers an operand containing a space verbatim.
+///
+/// `run_command` hands its string to `/bin/sh -c`, which splits `my
+/// plugins.tar.gz` into two words and `cat` then opens a file that does
+/// not exist. The host that legitimately owns an operator-chosen path
+/// (`eve plugin add <bundle>`, scratch dirs) must not lose that operand,
+/// so the argv runner — same deadline, same group kill, same output cap,
+/// no shell — is what `eve-install` uses for `tar` and the cargo build.
+///
+/// Both the workdir and the operand carry a space here, so the test
+/// fails the moment either is re-parsed as shell text.
+#[test]
+fn an_argv_with_a_space_runs_verbatim_in_a_workdir_with_a_space() {
+    let scratch = std::env::temp_dir().join(format!("eve-bash-argv-{}", std::process::id()));
+    let spaced = scratch.join("store dir");
+    std::fs::create_dir_all(&spaced).expect("scratch dir");
+    std::fs::write(spaced.join("my plugins.tar.gz"), b"payload").expect("fixture");
+
+    let report = eve_bash::run_argv_reporting(
+        Path::new("cat"),
+        &["my plugins.tar.gz"],
+        Duration::from_secs(15),
+        Some(&spaced),
+        &eve_bash::CancelState::new(),
+    )
+    .expect("cat a spaced operand inside a spaced workdir");
+
+    assert_eq!(report.output, b"payload", "the operand survived verbatim");
+    assert!(!report.saturated, "the listing was not killed at the cap");
+
+    // The bound is shared, not waived for the argv path: a program that
+    // never exits dies at the deadline instead of hanging the caller.
+    let timed_out = eve_bash::run_argv_reporting(
+        Path::new("sh"),
+        &["-c", "sleep 60"],
+        Duration::from_millis(300),
+        None,
+        &eve_bash::CancelState::new(),
+    );
+    assert!(
+        timed_out.is_err(),
+        "the argv runner keeps the deadline the shell runner has"
+    );
+
+    std::fs::remove_dir_all(&scratch).ok();
 }

@@ -39,8 +39,14 @@ gate() {
         # target, and R4 put the eval corpus recorder there.
         clippy) run clippy cargo clippy --workspace --lib --bins --examples --locked --offline -- -D warnings && run clippy-build-scripts bash scripts/clippy-build-scripts.sh ;;
         test) run test cargo test --workspace --locked --offline ;;
+        # Lint coverage is a manifest invariant, not a code one: a crate that
+        # restates `[lints]` instead of inheriting it can silently stop
+        # receiving a workspace level. `crates/eve-core` must restate (its
+        # pty test needs `unsafe_code = allow`), so the invariant is checked
+        # rather than enforced by convention.
+        lints) run lints bash scripts/check-crate-lints.sh ;;
         msrv) msrv_toolchain="$(sed -n 's/^rust-version *= *"\([^"]*\)"/\1/p' Cargo.toml | head -1)"; run msrv cargo +"$msrv_toolchain" check --workspace --locked --offline ;;
-        *) echo 'Usage: bash scripts/verify.sh [all|fmt|check|clippy|test|msrv]' >&2; return 2 ;;
+        *) echo 'Usage: bash scripts/verify.sh [all|fmt|check|clippy|test|msrv|lints]' >&2; return 2 ;;
     esac
 }
 if (( $# > 1 )); then
@@ -48,7 +54,7 @@ if (( $# > 1 )); then
     exit 2
 fi
 if [[ ${1:-all} == all ]]; then
-    for name in fmt check clippy test msrv; do gate "$name"; done
+    for name in fmt check clippy test msrv lints; do gate "$name"; done
 else
     gate "$1"
 fi

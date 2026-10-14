@@ -6,7 +6,7 @@
 //! Build scripts run only after explicit operator approval; nothing
 //! else in a plugin tree ever executes.
 
-use eve_bash::{run_command_reporting, CancelState};
+use eve_bash::{run_argv_reporting, run_command_reporting, CancelState};
 use eve_core::ids::PluginId;
 use eve_core::lock::{LockError, SessionLock};
 use eve_plugin_api::approval::ToolDescriptor;
@@ -1337,18 +1337,18 @@ impl Installer {
         // `tar` is the one subprocess in the prebuilt-install path, so an
         // unbounded `Command::output()` here is where an operator-supplied
         // binary that hangs can stall the whole install and buffer an
-        // arbitrarily large listing. Bounded like every other spawn.
-        let mut command = String::from("exec ");
-        command.push_str(&tar_binary.display().to_string());
-        for arg in args {
-            command.push(' ');
-            command.push_str(arg);
-        }
-        let report = run_command_reporting(&command, ARCHIVE_TIMEOUT, None, &CancelState::new())
-            .map_err(|e| InstallError::Archive {
-                name: name.to_string(),
-                reason: head_line(&format!("{e:?}")),
-            })?;
+        // arbitrarily large listing. Bounded like every other spawn — and
+        // argv-exact: `tar_binary` plus the `-C` and tarball operands are
+        // operator-supplied paths, so re-parsing them through `/bin/sh -c`
+        // split any one containing a space. The argv runner keeps the
+        // deadline, the process-group kill, and the output cap while
+        // delivering each operand as exactly one argument.
+        let report =
+            run_argv_reporting(tar_binary, args, ARCHIVE_TIMEOUT, None, &CancelState::new())
+                .map_err(|e| InstallError::Archive {
+                    name: name.to_string(),
+                    reason: head_line(&format!("{e:?}")),
+                })?;
         if report.saturated {
             return Err(InstallError::Archive {
                 name: name.to_string(),
@@ -1649,19 +1649,20 @@ impl Installer {
         // an unbounded `Command::output()` here blocked an install forever
         // on a build that hung and buffered unbounded stdout/stderr, while
         // `docs/community/plugin-guide.md:109` promises "Build timeout: 30
-        // seconds" for the whole install path.
-        let mut command = String::from("exec ");
-        command.push_str(&cargo_binary.display().to_string());
-        for arg in &args {
-            command.push(' ');
-            command.push_str(arg);
-        }
-        let report =
-            run_command_reporting(&command, BUILD_TIMEOUT, Some(&scratch), &CancelState::new())
-                .map_err(|e| InstallError::Cargo {
-                    name: name.to_string(),
-                    head: head_line(&format!("{e:?}")),
-                })?;
+        // seconds" for the whole install path. Argv-exact for the same
+        // reason as `run_tar`: the scratch dir and the plugin dir the
+        // operator names are paths, not shell text.
+        let report = run_argv_reporting(
+            cargo_binary,
+            &args,
+            BUILD_TIMEOUT,
+            Some(&scratch),
+            &CancelState::new(),
+        )
+        .map_err(|e| InstallError::Cargo {
+            name: name.to_string(),
+            head: head_line(&format!("{e:?}")),
+        })?;
         // A kill at the output cap is the only outcome the race reports as
         // a result, and it means the build never produced a binary: the
         // bytes are a prefix, so approval must not read them as success.
