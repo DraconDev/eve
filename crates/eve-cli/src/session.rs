@@ -5644,19 +5644,158 @@ impl ChatSession {
         }
     }
 
+    /// Resolves where [`Self::cmd_export`] writes, and why it may
+    /// not be the session root.
+    ///
+    /// **Why the root is refused.** `quota::classify`
+    /// (`crates/eve-core/src/quota.rs`) matches only the names the
+    /// core itself creates — `seg-*.evej`, `*.recovery`, `*.lock`,
+    /// `snap-*`, `*.tmp`/session-state scratch, `*.cache` — and every
+    /// other name is a foreign file that refuses the open for the
+    /// rest of the session's life. That is the pinned, intended
+    /// behaviour (`crates/eve-core/tests/quota.rs`), not a bug to be
+    /// relaxed here: the budget is an admission rule, never a read
+    /// rule, and an owner can always export what was written, so an
+    /// export that lands in the root is both unaccounted (it would
+    /// charge the budget it is meant to relieve) and fatal (the next
+    /// open is refused). Hence the target must be outside.
+    ///
+    /// **How a path is judged.** The root is canonicalized once and
+    /// the target is resolved through the filesystem the same way
+    /// `/import` resolves an input (`cmd_import`): an absolute
+    /// operand is taken verbatim, a relative one is joined onto the
+    /// root, and the *parent* is canonicalized before the leaf is
+    /// re-joined, because the target does not exist yet and so
+    /// `canonicalize` cannot follow it directly. Canonicalizing the
+    /// parent is what catches a symlink planted as the output
+    /// directory. A relative operand therefore always lands in the
+    /// root and is always refused — that is reported as a refusal
+    /// with the reason and the default path, not silently relocated,
+    /// because moving a file the operator named is the kind of
+    /// surprise this command exists to avoid.
+    ///
+    /// **The default.** `<root>` is named after its session
+    /// (`.eve-chat`, `.eve-chat-1`, ...), and its parent is the
+    /// project directory that already holds the root, so the default
+    /// is `<root>.export.jsonl` next to it. Naming it after the root
+    /// rather than a bare `export.jsonl` keeps two sessions that
+    /// share a parent directory from colliding — the exporter refuses
+    /// rather than overwrites, and a bare name would turn the second
+    /// session's first export into a refusal about a file the
+    /// operator never wrote.
+    fn export_target(&self, requested: Option<&str>) -> Result<PathBuf, String> {
+        let root = std::fs::canonicalize(&self.root)
+            .map_err(|error| format!("export: session root unavailable: {error}"))?;
+        let target = match requested {
+            Some(raw) => {
+                let candidate = {
+                    let raw_path = std::path::Path::new(raw);
+                    if raw_path.is_absolute() {
+                        raw_path.to_path_buf()
+                    } else {
+                        root.join(raw_path)
+                    }
+                };
+                let Some(leaf) = candidate.file_name().map(|s| s.to_os_string()) else {
+                    return Err(format!("export: {raw:?} has no file name to write"));
+                };
+                // The deepest ancestor that already exists. An empty
+                // parent means a bare file name joined onto the root,
+                // which is the root itself.
+                let parent = {
+                    let mut dir = candidate.parent();
+                    loop {
+                        match dir {
+                            Some(p) if p.as_os_str().is_empty() => dir = None,
+                            Some(p) if p.exists() => break Some(p),
+                            Some(p) => dir = p.parent(),
+                            None => break None,
+                        }
+                    }
+                };
+                let Some(parent) = parent else {
+                    return Err(format!("export: {raw:?} has no directory to write into"));
+                };
+                let parent = std::fs::canonicalize(parent).map_err(|error| {
+                    format!("export: {raw:?} cannot resolve output directory: {error}")
+                })?;
+                parent.join(leaf)
+            }
+            None => {
+                let Some(parent) = root.parent() else {
+                    return Err(
+                        "export: the session root is a filesystem root, so there is no "
+                            .to_string()
+                            + "directory beside it; pass an explicit path outside it",
+                    );
+                };
+                let Some(stem) = root.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                    return Err(
+                        "export: the session root has no name; pass an explicit path".to_string(),
+                    );
+                };
+                parent.join(format!("{stem}.export.jsonl"))
+            }
+        };
+        if target.starts_with(&root) {
+            return Err(match requested {
+                Some(raw) => format!(
+                    "export: {raw:?} resolves to {}, inside the session root {}, which the quota ledger refuses to open — a file there makes every later session open fail. Pass an absolute path outside the root, or run /export with no argument (defaults to {})",
+                    target.display(),
+                    root.display(),
+                    self.default_export_hint(&root).display(),
+                ),
+                None => format!(
+                    "export: the default target {} is inside the session root {}; pass an absolute path outside it",
+                    target.display(),
+                    root.display()
+                ),
+            });
+        }
+        Ok(target)
+    }
+
+    /// The default export path, for naming it inside a refusal.
+    fn default_export_hint(&self, root: &std::path::Path) -> std::path::PathBuf {
+        let stem = root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "session".to_string());
+        root.parent()
+            .unwrap_or(root)
+            .join(format!("{stem}.export.jsonl"))
+    }
+
     /// `/export [path]`: write the journal to a JSONL file.
     ///
-    /// The path defaults to `<session_root>/export.jsonl`. The
-    /// exporter is the single point that decides whether to
+    /// The exporter is the single point that decides whether to
     /// overwrite (it doesn't) and whether to leave a temp file
     /// behind (it doesn't). A second export to the same path
     /// is refused with `ExportError::TargetExists`; the
     /// exporter's panic-safe guard removes the temp on every
     /// error path including a panic mid-replay.
+    ///
+    /// Nothing about the *target* is left to the caller: an export
+    /// may never land inside the session root. The root is
+    /// core-managed — `quota::classify` refuses to open a session
+    /// whose root holds a file it cannot classify, and that refusal
+    /// is the pinned design (`the_session_root_scan_charges_each_file_class`
+    /// and `foreign_file_refuses_open`) — while the budget is an
+    /// admission rule, never a read rule, so the owner can always
+    /// export what was written (`docs/design/quota-accounting-v0.md`:
+    /// external exports are explicitly *outside* the core-managed
+    /// budget). Both clauses hold only if the target resolves
+    /// outside the root, so the default is a sibling of the root and
+    /// an explicit path that resolves inside it is refused with the
+    /// reason rather than silently leaving an unopenable session
+    /// behind. See [`Self::export_target`].
     fn cmd_export(&mut self, path: Option<&str>) {
-        let out_path = match path {
-            Some(p) => self.root.join(p),
-            None => self.root.join("export.jsonl"),
+        let out_path = match self.export_target(path) {
+            Ok(path) => path,
+            Err(error) => {
+                self.view.show_error(&error);
+                return;
+            }
         };
         let session = self.agent_loop.session_id();
         // The journal lives under `<root>/segments/`. Every other
@@ -12566,29 +12705,67 @@ mod tests {
     }
 
     /// `/export` writes a JSONL file containing the journal's
-    /// records. The first call on a fresh session exports an
-    /// empty journal as an empty file (the test session has no
-    /// turns yet); the report says `0 record(s)` and the file
-    /// exists. The "equals the journal's" clause is the
-    /// `count_records` side of the contract; the CLI side proves
-    /// the handler wires the seam up.
+    /// records, and the default lands *outside* the session root.
+    ///
+    /// The root half is the contract `QuotaLedger` enforces at open:
+    /// a foreign name in the root refuses every later open
+    /// (`classify` returns `Corrupt("foreign file in session root")
+    /// for anything that is not a core-managed name), so an export
+    /// that lands there is a successful command followed by a dead
+    /// session. The reopen half is the regression guard — the test
+    /// this replaces asserted the bytes and never reopened the
+    /// session, which is exactly why that defect was invisible.
+    ///
+    /// The report says `0 record(s)` because this session has no
+    /// turns yet, and the journal-side `count_records` agreement is
+    /// what the `0` stands for.
     #[test]
-    fn export_on_an_empty_session_writes_an_empty_file() {
+    fn export_defaults_outside_the_root_and_the_session_reopens() {
         let dir = scratch();
-        let mut chat = session(&dir, None);
-        chat.run_slash("/export");
-        let text = chat.view.copy_text();
+        let session_id = {
+            let mut chat = session(&dir, None);
+            chat.run_slash("/export");
+            let text = chat.view.copy_text();
+            assert!(
+                text.contains("export: wrote 0 record(s)"),
+                "the report line lands: {text}"
+            );
+            chat.agent_loop.session_id().clone()
+        };
+        // The default is a sibling of the root: the root's own name
+        // plus `.export.jsonl`, in the root's parent directory.
+        let expected = default_export_path(&dir);
         assert!(
-            text.contains("export: wrote 0 record(s)"),
-            "the report line lands: {text}"
+            expected.exists(),
+            "the default output path {expected:?} was created"
         );
-        let out = dir.join("export.jsonl");
-        assert!(out.exists(), "the default output path was created");
-        let body = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            !dir.join("export.jsonl").exists(),
+            "nothing was written into the session root"
+        );
+        let body = std::fs::read_to_string(&expected).unwrap();
         assert!(body.is_empty(), "an empty journal exports empty");
+        // The point of the whole fix: the session opens again.
+        let mut reopened = session(&dir, None);
+        assert_eq!(
+            reopened.agent_loop.session_id(),
+            &session_id,
+            "the same session reopens after the export"
+        );
+        // And it can still export. The first file is removed first
+        // because the exporter refuses rather than overwrites, which
+        // is the contract `export_to_an_existing_path_is_refused`
+        // pins on its own.
+        std::fs::remove_file(&expected).unwrap();
+        reopened.run_slash("/export");
+        let text = reopened.view.copy_text();
+        assert!(
+            text.contains(&format!("wrote 0 record(s) to {}", expected.display())),
+            "the reopened session still exports: {text}"
+        );
     }
 
-    /// `/export` to a second time at the same path is refused.
+    /// `/export` a second time at the same path is refused.
     /// The contract is "refused rather than overwriting"; the
     /// test asserts the error line and that the file's first
     /// contents survive untouched.
@@ -12599,7 +12776,7 @@ mod tests {
         chat.run_slash("/export");
         // Write a sentinel byte into the file. If the second
         // export were to overwrite, the sentinel would be gone.
-        let out = dir.join("export.jsonl");
+        let out = default_export_path(&dir);
         std::fs::write(&out, b"SENTINEL\n").unwrap();
         chat.run_slash("/export");
         let text = chat.view.copy_text();
@@ -12612,13 +12789,14 @@ mod tests {
     }
 
     /// `/export [path]` with an explicit path puts the file
-    /// there and reports the path back. The default lives at
-    /// `<root>/export.jsonl`; the explicit form is just a join.
+    /// there and reports the path back. The path has to be
+    /// outside the session root; the absolute form below lives in
+    /// its own directory beside the root.
     #[test]
     fn export_with_an_explicit_path_lands_there() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        let target = dir.join("my-export.jsonl");
+        let target = outside_the_root(&dir).join("my-export.jsonl");
         chat.run_slash(&format!("/export {}", target.display()));
         let text = chat.view.copy_text();
         assert!(
@@ -12626,6 +12804,135 @@ mod tests {
             "the report names the explicit path: {text}"
         );
         assert!(target.exists(), "the explicit path was created");
+    }
+
+    /// A target that resolves inside the session root is refused
+    /// before any write, and the session still opens afterwards.
+    ///
+    /// Both halves are the defect. A relative operand is joined
+    /// onto the root, so this is the shape an operator reaches for
+    /// first (`/export inside.jsonl`); the refusal has to name the
+    /// reason and the way out, because the operator's intent —
+    /// "write me a file" — is legitimate and needs redirecting
+    /// rather than denying.
+    #[test]
+    fn export_into_the_session_root_is_refused_and_keeps_the_session_openable() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/export inside.jsonl");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("inside the session root") && text.contains("refuses to open"),
+            "the refusal names the reason: {text}"
+        );
+        assert!(
+            text.contains("no argument"),
+            "the refusal offers the default as the way out: {text}"
+        );
+        assert!(
+            !dir.join("inside.jsonl").exists(),
+            "no file was written into the root"
+        );
+        drop(chat);
+        // Reopening is what the defect broke, so it is the proof.
+        let mut reopened = session(&dir, None);
+        reopened.run_slash("/export");
+        assert!(
+            reopened
+                .view
+                .copy_text()
+                .contains("export: wrote 0 record(s)"),
+            "the session still opens and exports after the refusal"
+        );
+    }
+
+    /// A symlink planted as the output directory is resolved
+    /// before the containment check, so a path that *looks* like it
+    /// escapes the root but points into it is refused too.
+    /// Canonicalizing the parent is what catches this: the target
+    /// does not exist yet, so only its ancestors can be resolved.
+    #[test]
+    #[cfg(unix)]
+    fn export_through_a_symlinked_output_directory_is_refused() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let outside = outside_the_root(&dir);
+        let link = outside.join("into-root");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        chat.run_slash(&format!("/export {}", link.join("sneaky.jsonl").display()));
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("inside the session root"),
+            "the symlink was resolved before the check: {text}"
+        );
+        assert!(
+            !dir.join("sneaky.jsonl").exists(),
+            "no file was written through the symlink"
+        );
+    }
+
+    /// An export written outside the root leaves no foreign name
+    /// in the root: neither the output itself nor the
+    /// `.name.tmp.<nanos>` sibling `temp_path_for` derives from the
+    /// target's parent. This is the interrupted-export half of the
+    /// same defect — an interrupted export used to leave the same
+    /// unopenable state behind as a completed one.
+    ///
+    /// The assertion is on the two *shapes* an export can leave
+    /// rather than on an allow-list of core-managed names, because
+    /// the root legitimately holds locks, caches and the segments
+    /// directory and re-deriving that set here would only re-state
+    /// `quota::classify`. The observable that matters — that nothing
+    /// in the root is foreign — is proved by the reopen at the end,
+    /// which is exactly what a foreign name would break.
+    #[test]
+    fn an_export_outside_the_root_leaves_no_foreign_name_in_the_root() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.run_slash("/export");
+        drop(chat);
+        let offenders: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                let export_shaped = name.ends_with(".jsonl")
+                    || name.ends_with(".tmp")
+                    || (name.starts_with('.') && name.contains(".tmp."));
+                export_shaped.then_some(name)
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "no export output or export temp file lands in the root: {offenders:?}"
+        );
+        // The observable a foreign name breaks.
+        let _reopened = session(&dir, None);
+    }
+
+    /// Where `/export` with no argument writes, so the tests above
+    /// name one place instead of repeating the join.
+    fn default_export_path(dir: &Path) -> PathBuf {
+        dir.parent()
+            .expect("scratch root has a parent")
+            .join(format!(
+                "{}.export.jsonl",
+                dir.file_name().unwrap().to_string_lossy()
+            ))
+    }
+
+    /// A directory that exists and is outside the session root, for
+    /// explicit-path tests that must not write into the root.
+    fn outside_the_root(dir: &Path) -> PathBuf {
+        let parent = dir
+            .parent()
+            .expect("scratch root has a parent")
+            .to_path_buf();
+        let target = parent.join(format!(
+            "{}-explicit",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&target).unwrap();
+        target
     }
 
     /// `/export` is in the session surface list. The fixture

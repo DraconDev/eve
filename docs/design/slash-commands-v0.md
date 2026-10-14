@@ -84,13 +84,34 @@ priority.
   `Cargo.lock`. The end-to-end pty proof lives in
   `crates/eve-core/tests/copy_seam_pty.rs`.
 - `/export [path]` — walk the journal and write it as JSONL
-  via `eve_core::export::export_session_jsonl`. The path
-  defaults to `<session_root>/export.jsonl`. The exporter
+  via `eve_core::export::export_session_jsonl`. The target may
+  never be inside the session root. `quota::classify` refuses to
+  open a session whose root holds a name it does not recognize
+  (`Corrupt("foreign file in session root")"), and that refusal is
+  the pinned design, while the budget is an admission rule and never
+  a read rule — so an export that lands in the root is both
+  unaccounted and fatal: the command succeeds and the next open
+  fails, with no in-product repair. The target therefore resolves
+  *outside* the root, and a path that canonicalizes into it is
+  refused with the reason and the way out rather than silently
+  relocated. With no argument the target defaults to
+  `<session_root>.export.jsonl` — the root's own name in the root's
+  parent directory, which is the project directory holding
+  `.eve-chat`, and named after the root so two sessions sharing a
+  parent cannot collide on one bare name. An explicit path is
+  resolved the way `/import` resolves its input: absolute operands
+  verbatim, relative ones joined onto the root (which is always
+  refused, there being no safe path under the root), with the
+  parent canonicalized before the leaf is re-joined so a symlink
+  planted as the output directory cannot smuggle a file in. The
+  exporter
   refuses a second call to the same path
   (`ExportError::TargetExists`), writes to a sibling temp file
   with `create_new` (O_EXCL), and renames atomically on
   success; a panic-safe `TempGuard` removes the temp on every
-  error path so no `.<name>.tmp.*` file is left behind. The
+  error path so no `.<name>.tmp.*` file is left behind — and
+  because that sibling shares the target's parent, an interrupted
+  export leaves no foreign name in the root either. The
   record count in the report equals the journal's
   (`count_records` is the canary). The exporter never
   re-encodes — each line is the journal's raw envelope bytes
