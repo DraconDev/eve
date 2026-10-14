@@ -478,22 +478,40 @@ fn spawn_fs(root: &Path) -> (Supervisor, eve_core::ids::PluginId) {
 }
 
 /// A clean profile allowlists exactly the loadout set with no extra
-/// configuration: lifecycle state and effective config agree.
+/// configuration: lifecycle state and effective config agree. The
+/// source of truth is `dist/loadout/default.json`; the test derives
+/// the expected set from the manifest, writes a config that lists
+/// exactly those names, and asserts the resolved `plugins_allow`
+/// matches the loadout set element-for-element (sorted). A hardcoded
+/// name list or a count would let a retired surface like `tui` slip
+/// back in unnoticed, and would let a renamed member drift past the
+/// gate.
 #[test]
 fn loadout_clean_profile_needs_no_extra_config() {
     let root = profile("config");
     let user = root.join("config-user");
+    let manifest = loadout_manifest();
+    let mut expected: Vec<String> = match manifest.get("members") {
+        Some(JVal::Arr(items)) => items
+            .iter()
+            .filter_map(|item| item.get("name").and_then(JVal::as_str).map(str::to_string))
+            .collect(),
+        _ => panic!("loadout names a members array"),
+    };
+    expected.sort();
+    let allow = expected.join(",");
     write_config(
         &user,
-        "provider.model = mock-chat\nprovider.api_key_env = EVE_TEST_API_KEY\nplugins.allow = core,fs,bash,git,provider,skills,tui\n",
+        &format!(
+            "provider.model = mock-chat\nprovider.api_key_env = EVE_TEST_API_KEY\nplugins.allow = {allow}\n"
+        ),
     );
     let mut config = Config::default();
     config.load(&user, LayerKind::User).expect("config loads");
-    for name in ["core", "fs", "bash", "git", "provider", "skills"] {
-        config.require_plugin(name).expect("loadout member allowed");
-    }
     let effective = config.resolve().expect("profile resolves");
-    assert_eq!(effective.plugins_allow.len(), 7, "{effective:?}");
+    let mut actual = effective.plugins_allow.clone();
+    actual.sort();
+    assert_eq!(actual, expected, "{effective:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
