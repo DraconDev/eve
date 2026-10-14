@@ -3,7 +3,8 @@
 //! child lifetimes.
 //!
 //! This is **not a sandbox**: children inherit the host's environment,
-//! working directory, file descriptors, and user id. Caps bound host
+//! working directory, file descriptors, and user id, plus any extra
+//! pairs the owner set with [`Supervisor::with_child_env`]. Caps bound host
 //! pipes, never child allocation; termination is best-effort kill. See
 //! `docs/design/subprocess-supervision-v0.md`.
 
@@ -457,6 +458,11 @@ impl RunningChild {
 pub struct Supervisor {
     config: SuperviseConfig,
     children: BTreeMap<PluginId, RunningChild>,
+    /// Extra environment pairs layered onto every child this supervisor
+    /// starts, on top of the inherited host environment. The host
+    /// environment is the baseline, so a pair here overrides one name and
+    /// leaves the rest untouched.
+    child_env: Vec<(String, String)>,
 }
 
 impl Supervisor {
@@ -464,7 +470,26 @@ impl Supervisor {
         Self {
             config,
             children: BTreeMap::new(),
+            child_env: Vec::new(),
         }
+    }
+
+    /// Sets one extra environment pair for every child this supervisor
+    /// starts, replacing any pair already set under the same name.
+    ///
+    /// A host that must tell a child something about the fan-out it came
+    /// from -- the nesting depth, so the child's own fan-outs see the
+    /// bound -- sets it here once, before the spawn. Doing it by writing
+    /// the parent's own environment would be process-global mutation that
+    /// outlives the call and races with nothing in particular; doing it by
+    /// argv would put a state value in the argument vector, where the
+    /// worker has to opt in to reading it.
+    pub fn with_child_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into();
+        let value = value.into();
+        self.child_env.retain(|(existing, _)| *existing != key);
+        self.child_env.push((key, value));
+        self
     }
 
     pub fn config(&self) -> &SuperviseConfig {
@@ -521,7 +546,13 @@ impl Supervisor {
                 plugin: plugin.clone(),
             });
         }
-        let mut running = start_child(&plugin, program, args, self.config.stderr_cap_bytes)?;
+        let mut running = start_child(
+            &plugin,
+            program,
+            args,
+            &self.child_env,
+            self.config.stderr_cap_bytes,
+        )?;
         let outcome = handshake(&plugin, &mut running, &self.config.handshake_deadline);
         match outcome {
             Ok(()) => {
@@ -866,6 +897,7 @@ fn start_child(
     plugin: &PluginId,
     program: &Path,
     args: &[String],
+    env: &[(String, String)],
     stderr_cap: usize,
 ) -> Result<RunningChild, SuperviseError> {
     let mut command = Command::new(program);
@@ -874,6 +906,9 @@ fn start_child(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
     #[cfg(unix)]
     {
         // Own process group: the kill paths signal the group, so anything

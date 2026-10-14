@@ -337,6 +337,33 @@ fn main() {
             write_frame(&mut out, &reply);
             std::process::exit(0);
         }
+        // Handshake, write the values of two environment variables the
+        // host names, and exit. Two keys rather than one because the
+        // property under test is layering, not presence: the extra pair a
+        // supervisor carries must arrive *alongside* the inherited host
+        // environment, not instead of it. A host that cleared the
+        // environment before setting its pair would still deliver the
+        // stamped key and lose everything else, which no assertion on the
+        // stamped key alone would catch.
+        "record-env" => {
+            let _protocol = serve_handshake(&mut input, &mut out);
+            let marker = std::env::args()
+                .nth(2)
+                .expect("record-env takes a marker path");
+            let first = std::env::args()
+                .nth(3)
+                .expect("record-env takes a first key");
+            let second = std::env::args()
+                .nth(4)
+                .expect("record-env takes a second key");
+            let body = format!(
+                "{}\n{}\n",
+                std::env::var(&first).unwrap_or_default(),
+                std::env::var(&second).unwrap_or_default()
+            );
+            std::fs::write(marker, body).expect("record-env writes what the child saw");
+            std::process::exit(0);
+        }
         other => {
             eprintln!("unknown fixture mode {other:?}");
             std::process::exit(65);

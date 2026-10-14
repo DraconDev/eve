@@ -745,3 +745,41 @@ fn shutting_down_an_unregistered_plugin_reports_nothing_happened() {
         "no children means no reports"
     );
 }
+
+#[test]
+fn a_child_env_pair_layers_onto_the_inherited_host_environment() {
+    let bin = fixture();
+    let inherited = "PATH";
+    let stamped = "EVE_SUPERVISE_CHILD_ENV_PROBE";
+    let record = std::env::temp_dir().join(format!(
+        "eve-supervise-env-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let mut supervised = Supervisor::new(test_config()).with_child_env(stamped, "set-by-the-host");
+    let child_args = vec![
+        "record-env".to_string(),
+        record.display().to_string(),
+        inherited.to_string(),
+        stamped.to_string(),
+    ];
+    supervised.spawn(pid("p-env"), &bin, &child_args).unwrap();
+    // The child records and exits, so the handshake already proved it ran.
+    supervised.shutdown_all();
+    let seen = std::fs::read_to_string(&record).expect("the child recorded its environment");
+    let mut lines = seen.lines();
+    let inherited_seen = lines.next().unwrap_or_default();
+    let stamped_seen = lines.next().unwrap_or_default();
+    assert!(
+        !inherited_seen.is_empty(),
+        "the inherited host environment still reaches the child: {inherited_seen:?}"
+    );
+    assert_eq!(
+        stamped_seen, "set-by-the-host",
+        "the host's pair is layered on top of it"
+    );
+    let _ = std::fs::remove_file(&record);
+}
