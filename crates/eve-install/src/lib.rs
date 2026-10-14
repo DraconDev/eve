@@ -439,6 +439,18 @@ fn clean_relpath(raw: &str) -> Option<String> {
 /// Plugin names also become one store directory. `PluginId` is a
 /// wire identifier and permits `/`, so the lifecycle adds this stricter
 /// single-component boundary before any name is joined to disk.
+///
+/// The reserved list is the store's own metadata: a plugin named
+/// `enabled` would have `install_parsed` park the operator's
+/// enabled-set file into `.backup/enabled` and then rename staging on
+/// top of `<store>/enabled`, leaving a directory where the file must
+/// live. From there every `write_enabled` fails and `read_enabled_set`
+/// would either (pre-fix) silently swallow `IsADirectory` or (with
+/// the defense-in-depth below) surface a typed error, but in either
+/// case the operator's enabled set is destroyed with no diagnostic.
+/// Reserving the names at the gate is the only fix that closes the
+/// class; the reservation is checked before the directory ever exists
+/// and so costs nothing on the hot path.
 fn validate_store_name(name: &str) -> Result<(), InstallError> {
     let invalid = |reason: &str| InstallError::Manifest {
         name: name.to_string(),
@@ -453,8 +465,23 @@ fn validate_store_name(name: &str) -> Result<(), InstallError> {
     {
         return Err(invalid("plugin name must be one store-directory component"));
     }
+    if RESERVED_STORE_NAMES.contains(&name) {
+        return Err(invalid(&format!(
+            "plugin name {name:?} is reserved by the store; pick a different name"
+        )));
+    }
     Ok(())
 }
+
+/// Names the plugin store itself owns. A plugin that picked one of
+/// these would either collide with a metadata file or directory the
+/// store creates on every install (the backup directory in particular
+/// is joined onto the plugin name, so `name == ".backup"` would also
+/// alias the backup path). The list is the single source of truth
+/// that `validate_store_name` checks against and the store's
+/// `const`s are derived from it; keeping them aligned is the whole
+/// reason the gate exists.
+const RESERVED_STORE_NAMES: &[&str] = &[ENABLED_NAME, STAGING_DIR, BACKUP_DIR, PINS_DIR, LOCK_NAME];
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -749,14 +776,80 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<(), std::io::Error> {
     }
     Ok(())
 }
-fn read_enabled_set(dir: &Path) -> BTreeSet<String> {
-    fs::read_to_string(dir.join(ENABLED_NAME))
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Reads the enabled set, distinguishing a legitimately missing
+/// file from any other I/O problem. The previous shape returned
+/// `BTreeSet<String>` and used `.unwrap_or_default()` on every error,
+/// so an `enabled` *file* that became a *directory* (because a prior
+/// install aliased the name onto the store) silently produced an
+/// empty set, every `write_enabled` failed, and the operator lost
+/// their enabled plugins with no diagnostic.
+///
+/// `Ok(empty)` is still the right answer for a fresh store: the
+/// enabled file is created on the first enable and read at
+/// `status` / `list` / runtime-load, and a missing file is the
+/// legitimate "nothing enabled yet" state. Anything else — a
+/// directory, a permission error, a corrupted blob — is a
+/// `ReadEnabledError` the caller can surface. The four call sites
+/// use a uniform `.unwrap_or_else` that logs to stderr; the
+/// function itself returns the typed value so the test can assert
+/// on the discrimination without depending on stderr capture.
+fn read_enabled_set(dir: &Path) -> Result<BTreeSet<String>, ReadEnabledError> {
+    let path = dir.join(ENABLED_NAME);
+    match fs::read_to_string(&path) {
+        Ok(body) => Ok(body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(ReadEnabledError {
+            path,
+            source: error,
+        }),
+    }
+}
+
+/// Why the enabled-set file could not be read as a set. The
+/// `path` is included so the warning names the exact file the
+/// operator can `ls`; the `source` is the raw `io::Error` so callers
+/// (and tests) can branch on `ErrorKind` if they need to.
+#[derive(Debug)]
+pub(crate) struct ReadEnabledError {
+    path: PathBuf,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for ReadEnabledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "enabled set at {} is unreadable ({}): the store is in an inconsistent state",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for ReadEnabledError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Shared fallback for the four call sites: on a `ReadEnabledError`,
+/// log a one-line warning and return the empty set so `list` /
+/// `status` / runtime-load stay infallible (the public types do not
+/// carry an error path for an unreadable enabled file; the diagnostic
+/// is the warning). The set is the right answer for `status`-shaped
+/// questions that only ask "is *this* plugin enabled?" because the
+/// manifest is still the source of truth for that — the enabled
+/// file only narrows the answer.
+fn read_enabled_set_or_warn(dir: &Path) -> BTreeSet<String> {
+    read_enabled_set(dir).unwrap_or_else(|error| {
+        eprintln!("warning: {error}");
+        BTreeSet::new()
+    })
 }
 
 fn parse_installed_manifest(dir: &Path, name: &str) -> Result<Manifest, InstallError> {
@@ -914,14 +1007,14 @@ impl PluginInspector {
         Ok(status_from_manifest(
             name,
             &manifest,
-            &read_enabled_set(&self.dir),
+            &read_enabled_set_or_warn(&self.dir),
         ))
     }
 
     /// Read-only listing sorted by name. Invalid trees remain visible
     /// with a bounded diagnostic rather than silently disappearing.
     pub fn list(&self) -> Vec<PluginStatus> {
-        let enabled = read_enabled_set(&self.dir);
+        let enabled = read_enabled_set_or_warn(&self.dir);
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -951,7 +1044,7 @@ impl PluginInspector {
         if allow.is_empty() {
             return Ok(Vec::new());
         }
-        let enabled = read_enabled_set(&self.dir);
+        let enabled = read_enabled_set_or_warn(&self.dir);
         let mut names: Vec<String> = enabled
             .into_iter()
             .filter(|name| allow.contains(name))
@@ -1129,7 +1222,7 @@ impl Installer {
     }
 
     fn enabled_set(&self) -> BTreeSet<String> {
-        read_enabled_set(&self.dir)
+        read_enabled_set_or_warn(&self.dir)
     }
 
     fn write_enabled(&self, set: &BTreeSet<String>) -> Result<(), InstallError> {
@@ -2331,5 +2424,139 @@ mod tests {
             "nothing outside the project is copied"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `validate_store_name` reserves the store's own metadata
+    /// names. A plugin named `enabled` would have `install_parsed`
+    /// park the operator's enabled-set file into `.backup/enabled`
+    /// and then rename staging on top of `<store>/enabled`, leaving
+    /// a directory where the file must live. The reservation list
+    /// is the single source of truth: every name the store itself
+    /// creates is blocked.
+    #[test]
+    fn validate_store_name_reserves_metadata_names() {
+        for reserved in [ENABLED_NAME, STAGING_DIR, BACKUP_DIR, PINS_DIR, LOCK_NAME] {
+            let result = validate_store_name(reserved);
+            assert!(
+                matches!(result, Err(InstallError::Manifest { ref name, ref reason })
+                    if name == reserved && reason.contains("reserved")),
+                "{reserved:?} should be reserved by the store, got {result:?}"
+            );
+        }
+    }
+
+    /// The reserved set is the *only* thing the gate adds: a normal
+    /// single-component name that does not collide still passes.
+    /// This pins that the gate did not over-reach into PluginId
+    /// territory.
+    #[test]
+    fn validate_store_name_lets_normal_names_through() {
+        for name in ["ok", "p-1", "p_2", "P3", "p.4"] {
+            validate_store_name(name)
+                .unwrap_or_else(|error| panic!("{name:?} should pass the gate, got {error:?}"));
+        }
+    }
+
+    /// `install_local` is the public entry point most operators
+    /// reach for. A reserved name must error before any directory
+    /// is created, which is the durable fix: the collision class
+    /// never reaches disk.
+    #[test]
+    fn install_local_refuses_a_reserved_name_before_creating_anything() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-reserved-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let source = dir.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join(MANIFEST_NAME),
+            br#"{"name":"enabled","version":"1.0.0","files":[]}"#,
+        )
+        .unwrap();
+        // The operator already has an enabled file at the store
+        // root — the very file a colliding install would have
+        // moved into `.backup/enabled`. A real `Installer::open`
+        // would create the store, so seed the file *before* the
+        // call site: this proves the refusal runs before the
+        // rename that would destroy the operator's set.
+        std::fs::create_dir_all(&dir).unwrap();
+        let enabled_before = b"good-plugin\n";
+        std::fs::write(dir.join(ENABLED_NAME), enabled_before).unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // We need an Installer; the simplest is to open an
+            // empty store and call install_local. That path also
+            // runs validate_store_name, so the reservation fires
+            // before any staging or commit.
+            let (mut installer, _report) = Installer::open(&dir).expect("installer opens");
+            installer.install_local(ENABLED_NAME, &source, &InstallOpts::default())
+        }));
+        let error = outcome
+            .expect("install_local does not panic")
+            .expect_err("a reserved name is refused");
+        assert!(
+            matches!(error, InstallError::Manifest { ref name, .. } if name == ENABLED_NAME),
+            "the refusal names the reserved name, got {error:?}"
+        );
+        // The store is unchanged *by the install*: the gate ran
+        // before any rename, so the operator's enabled file was
+        // never moved into `.backup/enabled` and no plugin dir
+        // appeared at `<store>/enabled`. The staging dir is
+        // created by `Installer::open` itself, so it is not a
+        // signal of install progress.
+        assert!(
+            !dir.join(ENABLED_NAME).exists() || dir.join(ENABLED_NAME).is_file(),
+            "no plugin dir replaced the operator's enabled file"
+        );
+        assert!(
+            !dir.join(BACKUP_DIR).join(ENABLED_NAME).exists(),
+            "the operator's enabled file was not parked into the backup dir"
+        );
+        // The file the operator had is still there with the bytes
+        // they wrote — the whole point of the gate.
+        let after = std::fs::read(dir.join(ENABLED_NAME)).expect("enabled file still exists");
+        assert_eq!(after, enabled_before, "the operator's enabled set survived");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `read_enabled_set` discriminates the two failure shapes. A
+    /// missing file is the legitimate "nothing enabled yet" state;
+    /// a directory at the same path (the post-collision shape the
+    /// finding describes) is a typed error the caller can surface.
+    #[test]
+    fn read_enabled_set_distinguishes_missing_from_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-read-enabled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing file: Ok(empty), no error.
+        let set = read_enabled_set(&dir).expect("a missing enabled file is Ok");
+        assert!(set.is_empty(), "a fresh store has an empty enabled set");
+        // A normal file: Ok(set).
+        std::fs::write(dir.join(ENABLED_NAME), b"p1\np2\n\np3\n").unwrap();
+        let set = read_enabled_set(&dir).expect("a readable enabled file is Ok");
+        assert_eq!(
+            set,
+            ["p1", "p2", "p3"].into_iter().map(String::from).collect()
+        );
+        // A directory at the same path: Err (the post-collision
+        // shape). The previous shape silently returned an empty
+        // set, which is the "permanently destroying the enabled
+        // set without a diagnostic" the finding calls out.
+        std::fs::remove_file(dir.join(ENABLED_NAME)).unwrap();
+        std::fs::create_dir(dir.join(ENABLED_NAME)).unwrap();
+        let error =
+            read_enabled_set(&dir).expect_err("a directory where a file must live is an error");
+        assert_eq!(error.path, dir.join(ENABLED_NAME));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
