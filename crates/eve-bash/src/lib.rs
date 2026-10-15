@@ -340,12 +340,18 @@ pub struct CancelState {
     /// Set by the spawned `child.wait()` thread once the OS has
     /// reaped the child. After that, the stored pid is free to be
     /// recycled to a different process, so any group signal must not
-    /// fire — a recycled pid's group id is not ours. This matches
-    /// `eve-supervise/src/lib.rs:411-419` and
-    /// `eve-git/src/lib.rs:418`, which gate `kill_process_group` on
-    /// the same liveness check. `Arc` so the spawned wait thread can
-    /// set it without a fresh `Mutex`.
+    /// fire — a recycled pid's group id is not ours. `Arc` so the
+    /// spawned wait thread and the output pumps can both reach it
+    /// without a second lock.
     reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The `Child`, shared so a signal site can run the pre-reap
+    /// `try_wait()` check that `eve-supervise/src/lib.rs:411-419`
+    /// uses, then signal while the pid is still ours. A post-reap
+    /// flag alone is weaker: the flag is set *after* `wait()`
+    /// returns, which is the moment the pid becomes recyclable, so
+    /// a load-then-signal could interleave in that window. The
+    /// `Child` behind the mutex is what makes the check pre-reap.
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
 }
 
 impl CancelState {
@@ -357,6 +363,12 @@ impl CancelState {
     /// A flag the cancel path can read without a fresh mutex.
     fn reaped(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.reaped.clone()
+    }
+
+    /// The shared `Child`, for the waiter thread to install and for
+    /// the signal sites to reach through [`Self::kill_if_live`].
+    fn child(&self) -> std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> {
+        self.child.clone()
     }
 
     /// Whether the spawned `child.wait()` thread has reaped the child.
@@ -374,34 +386,121 @@ impl CancelState {
         self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Supervisor-requested cancel: flag first, then group-kill
-    /// whatever pid is stored (if any). The signal runs only if the
-    /// child has not yet been reaped; a recycled pid is never
-    /// signalled.
-    pub fn cancel(&self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        if self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        if let Ok(guard) = self.pid.lock() {
-            if let Some(pid) = *guard {
-                kill_group(pid);
-            }
-        }
+    /// Installs an already-reaped `Child` plus its pid, for the
+    /// discriminating recycled-pid regression test in `tests/sh.rs`.
+    ///
+    /// This is the state a raced waiter leaves behind: `wait()` has
+    /// returned (so the OS may already have recycled the pid), but
+    /// the `Child` handle is still installed because the caller
+    /// kept it. The test needs to construct that state without
+    /// racing a real `spawn_reporting`, which is why this setter
+    /// exists rather than the test reaching into private fields.
+    ///
+    /// `#[doc(hidden)]` test-support, as with the two helpers above:
+    /// a production caller that already reaped a child has no signal
+    /// to make, and an unreaped one goes through `set_pid` plus the
+    /// shared handle `spawn_reporting` installs.
+    #[doc(hidden)]
+    pub fn install_reaped_child(&self, child: std::process::Child, pid: u32) {
+        *lock_child(&self.child) = Some(child);
+        *self.pid.lock().expect("pid lock") = Some(pid);
+        self.mark_reaped();
+    }
+
+    /// Installs a still-running `Child` plus its pid, for the
+    /// discriminating recycled-pid regression test in `tests/sh.rs`.
+    /// `#[doc(hidden)]` companion to [`Self::install_reaped_child`]:
+    /// cell two of the regression matrix proves the gate is not
+    /// vacuous by checking that a live child *is* signalled.
+    #[doc(hidden)]
+    pub fn install_live_child(&self, child: std::process::Child, pid: u32) {
+        *lock_child(&self.child) = Some(child);
+        *self.pid.lock().expect("pid lock") = Some(pid);
     }
 
     /// Records the spawned pgid; kills immediately when a cancel
-    /// already landed, if the child has not yet been reaped.
+    /// already landed. The signal goes through [`Self::kill_if_live`],
+    /// so a cancel that lands before the `Child` is installed still
+    /// falls back to the reaped flag.
     pub fn set_pid(&self, pid: u32) {
         let kill = {
             let mut guard = self.pid.lock().expect("pid lock");
             *guard = Some(pid);
             self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
         };
-        if kill && !self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
-            kill_group(pid);
+        if kill {
+            self.kill_if_live();
         }
+    }
+
+    /// Signals the child's process group only while the pid is still
+    /// ours. This is the single gate every signal site goes through.
+    ///
+    /// The check is pre-reap, exactly the rule
+    /// `eve-supervise/src/lib.rs:411-419` states and enforces:
+    /// `try_wait()` on a `Child` the waiter has not yet reaped means
+    /// the OS still holds the pid, so `kill_process_group` cannot hit
+    /// whatever recycled it. A plain `reaped` flag would be weaker,
+    /// because the flag is set *after* `wait()` returns — the moment
+    /// the pid becomes recyclable — so a load-then-signal could
+    /// interleave inside that window. When no `Child` is installed
+    /// yet (cancel raced `set_pid`) the reaped flag is the only
+    /// available check, and a false signal there is bounded by the
+    /// pid not yet being killable.
+    ///
+    /// After the signal the child is killed so it cannot linger, and
+    /// the waiter thread's `wait()` returns promptly.
+    /// Supervisor-requested cancel, and the settle from the deadline
+    /// and saturation paths: flag first, then the guarded group-kill.
+    ///
+    /// The gate is pre-reap — `try_wait()` on the shared `Child`,
+    /// under its mutex — so a pid the waiter has already reaped is
+    /// never signalled. `eve-supervise/src/lib.rs:411-419` enforces
+    /// the same rule for the same reason.
+    ///
+    /// Holding the mutex across the check *and* the signal is what
+    /// closes the recycled-pid window: the waiter never holds this
+    /// mutex across a blocking `wait()` (it polls `try_wait`
+    /// instead), so the lock is only ever held for the length of a
+    /// `waitpid(WNOHANG)` and a `killpg`. A signal that arrives
+    /// between the child's exit and the waiter's next poll finds
+    /// `try_wait()` already reporting the exit, so it returns
+    /// without signalling.
+    pub fn kill_if_live(&self) {
+        if self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = lock_child(&self.child);
+        match guard.as_mut() {
+            Some(child) => {
+                if child.try_wait().ok().flatten().is_some() {
+                    // Already exited: the OS is free to recycle the
+                    // pid, so the group id may no longer be ours.
+                    return;
+                }
+                let pid = child.id();
+                kill_group(pid);
+                let _ = child.kill();
+            }
+            // The `Child` is absent only before `set_pid` installs
+            // it (cancel raced spawn) or after the waiter took it
+            // for a final reap, where `reaped` is already true and
+            // the fast path above has returned.
+            None => {
+                let pid = *self.pid.lock().expect("pid lock");
+                if let Some(pid) = pid {
+                    kill_group(pid);
+                }
+            }
+        }
+    }
+
+    /// Supervisor-requested cancel: flag first, then the guarded
+    /// group-kill.
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.kill_if_live();
     }
 
     /// Whether a cancel landed.
@@ -421,19 +520,105 @@ struct Shared {
     saturated: bool,
 }
 
+/// The type the signal sites and the waiter thread share.
+type SharedChild = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+/// Locks the shared `Child`, recovering from poisoning so a panic
+/// in one thread cannot strand the child handle.
+fn lock_child(child: &SharedChild) -> std::sync::MutexGuard<'_, Option<std::process::Child>> {
+    match child.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Signals the child's process group only while the pid is still
+/// ours, and reports whether a signal was attempted.
+///
+/// The check is the pre-reap `try_wait()` rule
+/// `eve-supervise/src/lib.rs:411-419` states and enforces: a `Child`
+/// the waiter has not yet reaped means the OS still holds the pid, so
+/// `kill_process_group` cannot hit whatever process recycles it. The
+/// `try_wait` and the signal happen under the same lock, and the
+/// child is killed underneath it, so the pid cannot be recycled
+/// between the check and the signal.
+///
+/// A post-reap flag alone is weaker, and the difference is not
+/// pedantic: the flag is set *after* `wait()` returns, which is the
+/// moment the OS is free to recycle the pid, so a load-then-signal
+/// can interleave inside exactly the window this closes. This is why
+/// the `Child` is shared rather than a flag the waiter sets.
+#[cfg(unix)]
+fn kill_group_if_live(child: &SharedChild) -> bool {
+    let mut guard = lock_child(child);
+    let Some(child) = guard.as_mut() else {
+        // Installed only by `spawn_reporting`; a signal before that
+        // is the pid-only path the caller owns.
+        return false;
+    };
+    if child.try_wait().ok().flatten().is_some() {
+        // Already exited: the OS is free to recycle the pid.
+        return true;
+    }
+    let pid = child.id();
+    kill_group(pid);
+    let _ = child.kill();
+    true
+}
+
+#[cfg(not(unix))]
+fn kill_group_if_live(child: &SharedChild) -> bool {
+    // No group to signal; still report so the caller treats the
+    // child as handled rather than falling through to the pid path.
+    let _ = lock_child(child);
+    true
+}
+
+/// Counter of group signals attempted, for the discriminating
+/// regression test in `tests/sh.rs`. It counts *attempts*, not
+/// deliveries: `kill_process_group`'s return is deliberately
+/// discarded, so a probe on the child cannot distinguish a signal
+/// that was sent from one that found nothing. A test counter is
+/// what makes the gate's behaviour observable.
+#[doc(hidden)]
+pub static GROUP_SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reads the group-signal counter. The counter is test-only
+/// bookkeeping that no production path reads, so exposing it costs
+/// nothing; it is marked `#[doc(hidden)]` accordingly.
+#[doc(hidden)]
+pub fn group_signals() -> usize {
+    GROUP_SIGNALS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Resets the group-signal counter to zero. `#[doc(hidden)]` test
+/// bookkeeping, as with [`group_signals`].
+#[doc(hidden)]
+pub fn reset_group_signals() {
+    GROUP_SIGNALS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Sends `SIGKILL` to the whole process group. ESRCH (already gone)
 /// is fine; the return is informational only.
 #[cfg(unix)]
 fn kill_group(pid: u32) {
+    GROUP_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(pid) = Pid::from_raw(pid as i32) {
         let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {}
+fn kill_group(_pid: u32) {
+    GROUP_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = _pid;
+}
 
-fn pump(mut pipe: impl Read + Send + 'static, shared: Arc<Mutex<Shared>>, pid: u32, stderr: bool) {
+fn pump(
+    mut pipe: impl Read + Send + 'static,
+    shared: Arc<Mutex<Shared>>,
+    child: SharedChild,
+    stderr: bool,
+) {
     let mut chunk = [0u8; 8192];
     loop {
         let read = pipe.read(&mut chunk);
@@ -454,7 +639,17 @@ fn pump(mut pipe: impl Read + Send + 'static, shared: Arc<Mutex<Shared>>, pid: u
         if read > room || guard.out.len() >= MAX_OUTPUT_BYTES {
             guard.saturated = true;
             drop(guard);
-            kill_group(pid);
+            // Saturation kill, gated the same way every other
+            // signal site is: `kill_group_if_live` runs the pre-reap
+            // `try_wait` check under the child lock. The pump holds a
+            // `u32` copy of nothing — it shares the `Child`, so a pid
+            // the waiter has already reaped cannot be signalled by
+            // the pump either. The DECIDED entry's note that the
+            // saturation child is "by definition still producing
+            // output" describes the read, not the kill; between the
+            // read and the kill the child can exit, be reaped and be
+            // recycled, which is exactly the window this closes.
+            kill_group_if_live(&child);
         }
     }
 }
@@ -559,12 +754,22 @@ fn spawn_reporting(
         // application-level unsafe block.
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(io)?;
+    let child = cmd.spawn().map_err(io)?;
     let pid = child.id();
+    // Install the `Child` behind the shared mutex before any signal
+    // site can run, so every kill goes through a pre-reap `try_wait`
+    // under one lock. The stdio pipes are taken through the same
+    // guard: the pumps own the readers, the waiter owns the `Child`.
+    let child_arc = cancel.child();
+    let (stdout, stderr) = {
+        let mut guard = lock_child(&child_arc);
+        *guard = Some(child);
+        let installed = guard.as_mut().expect("child just installed");
+        let stdout = installed.stdout.take().expect("stdout piped");
+        let stderr = installed.stderr.take().expect("stderr piped");
+        (stdout, stderr)
+    };
     cancel.set_pid(pid);
-    let reaped = cancel.reaped();
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
     let shared = Arc::new(Mutex::new(Shared {
         out: Vec::new(),
         stderr_open: false,
@@ -572,17 +777,45 @@ fn spawn_reporting(
     }));
     let out_pump = {
         let shared = Arc::clone(&shared);
-        std::thread::spawn(move || pump(stdout, shared, pid, false))
+        let child = Arc::clone(&child_arc);
+        std::thread::spawn(move || pump(stdout, shared, child, false))
     };
     let err_pump = {
         let shared = Arc::clone(&shared);
-        std::thread::spawn(move || pump(stderr, shared, pid, true))
+        let child = Arc::clone(&child_arc);
+        std::thread::spawn(move || pump(stderr, shared, child, true))
     };
     let (status_tx, status_rx) = std::sync::mpsc::channel();
+    let waiter_child = Arc::clone(&child_arc);
+    let reaped_flag = cancel.reaped();
     std::thread::spawn(move || {
-        let status = child.wait();
-        reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = status_tx.send(status);
+        // Poll `try_wait` instead of blocking in `wait()`.
+        // `eve-supervise/src/lib.rs:879-892` waits the same way, and
+        // for the same reason this crate must: a blocking `wait()`
+        // here would hold the child mutex for the child's entire
+        // lifetime, and every signal site needs that mutex to run
+        // its own pre-reap `try_wait()` before signalling. The
+        // cancel and deadline paths would then block behind the
+        // waiter until the child exited on its own, which is exactly
+        // what they exist to prevent.
+        //
+        // The poll interval sets how long a reaped child's pid can
+        // remain inside `Child` before `reaped` is set — see
+        // [`CancelState::kill_if_live`] for why the gate closes that
+        // window regardless.
+        const REAP_POLL: Duration = Duration::from_millis(5);
+        let status = loop {
+            let polled = {
+                let mut guard = lock_child(&waiter_child);
+                guard.as_mut().map_or(Ok(None), |child| child.try_wait())
+            };
+            if let Ok(Some(status)) = polled {
+                break status;
+            }
+            std::thread::sleep(REAP_POLL);
+        };
+        reaped_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = status_tx.send(Ok(status));
     });
     match status_rx.recv_timeout(timeout) {
         Ok(Ok(status)) => {
@@ -621,15 +854,14 @@ fn spawn_reporting(
             Err(io(error))
         }
         Err(_) => {
-            // recv_timeout fired: by the time we get here the
-            // `child.wait()` thread is racing to finish, and may
-            // already have done so — the pid is then free to be
-            // recycled to a different process. Gate the group signal
-            // on the reaped flag the wait thread sets; a recycled
-            // pid's group id is not ours to signal.
-            if !cancel.reaped.load(std::sync::atomic::Ordering::SeqCst) {
-                kill_group(pid);
-            }
+            // recv_timeout fired. The gate is pre-reap: the `Child`
+            // is still installed (the waiter holds it through the
+            // shared mutex), so `kill_if_live` runs `try_wait` under
+            // that lock and only signals a pid the OS still holds.
+            // The flag-first fast path matters because the waiter
+            // may already have reaped and simply not yet returned
+            // from `wait()`.
+            cancel.kill_if_live();
             // SIGKILL cannot be caught: the waiter thread's send is
             // now prompt, so this recv is bounded by process death,
             // not by the original deadline. The outer timeout caps

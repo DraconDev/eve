@@ -231,7 +231,13 @@ pub fn run_skill_tool(
     // write honor a deadline, and killing the child on timeout is
     // what releases the thread.
     if let Some(stdin) = child.stdin.take() {
-        write_stdin_deadline(stdin, params_json.as_bytes(), timeout, &mut child, script.clone())?;
+        write_stdin_deadline(
+            stdin,
+            params_json.as_bytes(),
+            timeout,
+            &mut child,
+            script.clone(),
+        )?;
     }
     let (sender, receiver) = mpsc::channel();
     spawn_drain(child.stdout.take(), MAX_SCRIPT_OUTPUT_BYTES, sender.clone());

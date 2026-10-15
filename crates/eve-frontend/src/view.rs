@@ -2923,6 +2923,7 @@ mod export_tests {
     }
 }
 
+#[cfg(test)]
 mod line_fit_tests {
     use super::{display_width, StatusSnapshot};
 
@@ -3069,6 +3070,7 @@ mod line_fit_tests {
     }
 }
 
+#[cfg(test)]
 mod diff_view_tests {
     use super::DiffView;
 

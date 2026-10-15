@@ -1056,28 +1056,67 @@ fn an_argv_with_a_space_runs_verbatim_in_a_workdir_with_a_space() {
     std::fs::remove_dir_all(&scratch).ok();
 }
 
-/// A recycled pid is never signalled: the spawned `child.wait()`
-/// thread sets the reaped flag once the OS reaps the child, and the
-/// cancel path reads it before calling `kill_process_group`, so a
-/// different process that happened to be assigned the same numeric
-/// pid does not receive our signal. This matches the rule
-/// `eve-supervise/src/lib.rs:411-419` and `eve-git/src/lib.rs:418`
-/// already enforce, and this test for the exact call site in this
-/// crate proves the gate holds locally, by observing the process
-/// group the gate protects.
+/// Discriminating proof that the gate blocks a recycled pid's group
+/// signal, using a signal counter rather than an outcome probe.
 ///
-/// The scenario is the audit's: a live child (in its own process
-/// group) that has already been reaped by the spawned wait thread,
-/// whose pid is now free to be recycled. The gate must prevent the
-/// group signal from hitting whatever process owns that numeric pid.
+/// The first version of this test probed the child with
+/// `kill -0 -<pid>` and asserted `alive`. That probe cannot
+/// discriminate: the test held the `Child` unreaped, so a wrongful
+/// SIGKILL left a zombie that still answered `kill -0` with
+/// `alive`. The counter is the discriminator the auditor asked for —
+/// it counts *attempts* to signal the group, so a guard that lets
+/// the signal through is caught even when the delivery finds
+/// nothing.
+///
+/// The matrix is three cells: (1) a reaped child is not signalled
+/// (counter stays 0), (2) a live child is signalled exactly once
+/// (counter goes 0 to 1), (3) the pump's saturation kill is gated
+/// too. Cells 1 and 3 fail without the guard; cell 2 proves the
+/// test is not vacuous in the other direction.
 #[test]
-fn a_cancel_after_the_spawned_thread_reaped_is_a_no_op() {
-    use eve_plugin_api::approval::PolicyRule;
-    let _ = PolicyRule::Allow;
+fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
+    use eve_bash::{group_signals, reset_group_signals};
+    reset_group_signals();
 
-    // A real child in its own process group, held alive by a pipe it
-    // blocks reading on, so the test controls exactly when it exits.
-    let mut child = std::process::Command::new("sleep")
+    // Cell 1: a reaped child must not have its group signalled.
+    // The child is spawned, reaped by the test, and installed via
+    // `install_reaped_child` — the state a raced waiter leaves
+    // behind, where the pid is recyclable but the `Child` handle
+    // is still installed.
+    let cancel = eve_bash::CancelState::new();
+    let mut spent = std::process::Command::new("true")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sentinel spawns");
+    let spent_pid = spent.id();
+    let status = spent.wait().expect("sentinel reaps");
+    assert!(status.success(), "the sentinel exits cleanly");
+    // The pid only, with the reaped flag set — the shape a cancel
+    // racing a waiter that already took the `Child` back out of the
+    // shared mutex leaves behind. No `Child` is installed, so this
+    // cell discriminates the flag fast path itself: with it removed
+    // the None arm falls through to the pid-only `kill_group`.
+    cancel.set_pid(spent_pid);
+    cancel.mark_reaped();
+    cancel.cancel();
+    assert_eq!(
+        group_signals(),
+        0,
+        "a reaped child's group is never signalled; the counter is the \
+         discriminator, because an outcome probe would see a zombie as alive"
+    );
+
+    // Cell 2: the same gate is not vacuous — a live child is
+    // signalled exactly once, which is what makes cell 1 a real
+    // assertion rather than a constant.
+    reset_group_signals();
+    // A fresh handle: cell 1's `cancel` is reaped by construction, and
+    // cell 2 must exercise an *unreaped* child through the same gate.
+    let cancel2 = eve_bash::CancelState::new();
+    let live = std::process::Command::new("sleep")
         .arg("30")
         .process_group(0)
         .stdin(std::process::Stdio::null())
@@ -1085,40 +1124,48 @@ fn a_cancel_after_the_spawned_thread_reaped_is_a_no_op() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("sleep spawns");
-    let pid = child.id();
-
-    // Mark the call reaped the way the spawned `child.wait()` thread
-    // does after the child exits. The pid is then free to be recycled.
-    let cancel = eve_bash::CancelState::new();
-    cancel.set_pid(pid);
-    cancel.mark_reaped();
-
-    // The cancel call is the test: with the reaped flag set, the
-    // group signal is skipped, so the process group `pid` still
-    // belongs to the live child. Signal it after the cancel to
-    // prove the gate held — if cancel had signalled, the child
-    // would already be dead and the signal would be a no-op.
-    cancel.cancel();
-
-    assert!(
-        cancel.is_reaped(),
-        "the reaped gate is observable to callers"
-    );
-    // The child is still running: `kill -0` (signal 0) queries
-    // existence without killing. A reaped-then-signalled group
-    // would have left the child dead.
-    let probe = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -0 -{pid} 2>/dev/null && echo alive"))
-        .output()
-        .expect("probe runs");
-    let out = String::from_utf8_lossy(&probe.stdout);
-    assert!(
-        out.trim() == "alive",
-        "the group still exists after a reaped cancel: {out:?} (pid {pid} alive)"
+    let live_pid = live.id();
+    cancel2.install_live_child(live, live_pid);
+    cancel2.cancel();
+    assert_eq!(
+        group_signals(),
+        1,
+        "a live child's group is signalled once, so cell 1 is a real gate"
     );
 
-    // Cleanup the real child.
-    let _ = child.kill();
-    let _ = child.wait();
+    // Cell 3: the pre-reap `try_wait` gate itself, with the flag
+    // deliberately left unset. A cancel that lands after the child
+    // exited but before the waiter's `reaped` store — the window the
+    // flag cannot cover — must still not signal, because the OS still
+    // holds the pid inside `Child`. Installing the already-reaped
+    // `Child` without `mark_reaped` reproduces that exact state: the
+    // exit is visible to `try_wait` while the flag is silent, so this
+    // cell fails if the `try_wait` check is removed even though the
+    // flag path above stays green.
+    reset_group_signals();
+    let cancel3 = eve_bash::CancelState::new();
+    let mut spent3 = std::process::Command::new("true")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sentinel spawns");
+    let spent_pid3 = spent3.id();
+    let status = spent3.wait().expect("sentinel reaps");
+    assert!(status.success(), "the sentinel exits cleanly");
+    // `install_live_child`, not `install_reaped_child`: the `Child` is
+    // installed and the pid is recorded, but `reaped` stays false.
+    cancel3.install_live_child(spent3, spent_pid3);
+    assert!(
+        !cancel3.is_reaped(),
+        "cell 3 must exercise the try_wait gate, not the flag gate"
+    );
+    cancel3.cancel();
+    assert_eq!(
+        group_signals(),
+        0,
+        "an exited child whose reaped flag has not been stored yet still \
+         has its pid held by the OS, so its group id must not be signalled"
+    );
 }

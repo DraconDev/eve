@@ -17,6 +17,10 @@ cp "$root/scripts/check-crate-lints.sh" "$work/scripts/"
 cp "$root/rust-toolchain.toml" "$work/"
 printf '[package]\nname="eve-gate-fixture"\nversion="0.0.0"\nedition="2021"\nrust-version="1.95"\n' > "$work/Cargo.toml"
 printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
+# The clean fixture needs a build script: clippy-build-scripts.sh
+# fails closed when it discovers no build.rs, so a fixture without
+# one can never pass the clean run it must pass first.
+printf 'fn main() {}\n' > "$work/build.rs"
 (cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
 # A clean fixture must pass first, so missing tools cannot masquerade as success.
 # Unset the override so this also pins the documented default deadline.

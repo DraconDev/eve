@@ -208,7 +208,10 @@ fn drive_error_and_decode(code: i64, message: &str) -> eve_plugin_api::framing::
     let call =
         "{\"id\":\"c1\",\"jsonrpc\":\"2.0\",\"method\":\"tool/echo\",\"params\":{\"data\":\"aGk=\"}}\n";
     let (exit, out) = drive_error(&format!("{HANDSHAKE}{call}"), code, message);
-    assert_eq!(exit, 0, "the loop must stay alive after a reply_error: {out}");
+    assert_eq!(
+        exit, 0,
+        "the loop must stay alive after a reply_error: {out}"
+    );
     let frame_line = out
         .lines()
         .nth(1)
@@ -350,10 +353,7 @@ fn reply_error_passes_through_i32_range_code() {
 /// would poison the connection.
 #[test]
 fn reply_error_combined_round_trip_with_realistic_path() {
-    let frame = drive_error_and_decode(
-        -32603,
-        r#"open "/etc/hosts\n" failed: bad path"#,
-    );
+    let frame = drive_error_and_decode(-32603, r#"open "/etc/hosts\n" failed: bad path"#);
     let eve_plugin_api::framing::Payload::Result { id, outcome } = &frame.payload else {
         panic!("expected a Result payload, got {:?}", frame.payload);
     };

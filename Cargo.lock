@@ -669,6 +669,9 @@ dependencies = [
 [[package]]
 name = "eve-plugin-sdk"
 version = "0.1.0"
+dependencies = [
+ "eve-plugin-api",
+]
 
 [[package]]
 name = "eve-plugin-wasm"

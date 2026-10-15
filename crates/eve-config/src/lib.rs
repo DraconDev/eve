@@ -689,8 +689,7 @@ impl Config {
         let (merged_allow, _) = self.raw("plugins.allow");
         let mut disabled = Vec::new();
         for name in split_names(&merged_allow) {
-            if !user_allow_names.iter().any(|allowed| allowed == &name)
-                && !disabled.contains(&name)
+            if !user_allow_names.iter().any(|allowed| allowed == &name) && !disabled.contains(&name)
             {
                 disabled.push(name);
             }

@@ -2753,9 +2753,7 @@ mod tests {
 
         // Remove the plugin. The fix is that this also drops
         // the pin file.
-        let outcome = installer
-            .remove("pinned-plugin")
-            .expect("remove succeeds");
+        let outcome = installer.remove("pinned-plugin").expect("remove succeeds");
         assert_eq!(outcome, RemoveOutcome::Removed);
         assert!(
             !pin_path.exists(),

@@ -340,8 +340,12 @@ mod store_tests {
             "a malformed key is refused, not silently dropped: {error:?}"
         );
         let error = store
-            .set("/tmp/a
-/tmp/b".to_string(), Trust::Never)
+            .set(
+                "/tmp/a
+/tmp/b"
+                    .to_string(),
+                Trust::Never,
+            )
             .expect_err("a key carrying a newline is refused at the prompt");
         assert!(
             matches!(error, TrustError::Malformed { .. }),
@@ -356,8 +360,8 @@ mod store_tests {
         // `key = word` is refused by `canonical_key` itself, not at `save`.
         let bad = dir.join("name = never");
         std::fs::create_dir(&bad).expect("setup");
-        let error = canonical_key(&bad)
-            .expect_err("a path whose canonical form carries `=` is refused");
+        let error =
+            canonical_key(&bad).expect_err("a path whose canonical form carries `=` is refused");
         assert!(
             error.contains("="),
             "the refusal names the offending character: {error}"

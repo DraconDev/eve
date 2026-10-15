@@ -161,7 +161,9 @@ closing the chat gap.
 
 - Cross-platform runners (aarch64 Linux, macOS, Windows) with the
   same smoke contract; the 8-hour soak for real; docs site;
-  `cargo install eve` as the headline channel.
+  `cargo install --path crates/eve-cli` from a local checkout as
+  the headline channel (no crates.io publication — see
+  `docs/design/beta-exit-v0.md`).
 
 ## Phase 6 — Plugin program follow-ups (EVE-81+)
 

@@ -1088,7 +1088,10 @@ fn production_style_load_reports_project_suggested_but_disabled_plugins() {
     let root = scratch("disabled-suggestions");
     let user = root.join("user");
     let project = root.join("project");
-    write(&user, "provider.model = user-model\nplugins.allow = alpha\n");
+    write(
+        &user,
+        "provider.model = user-model\nplugins.allow = alpha\n",
+    );
     write(&project, "plugins.allow = alpha,beta,gamma\n");
 
     let mut config = Config::default();
@@ -1185,7 +1188,9 @@ fn user_plugin_settings_passes_when_only_project_has_plugins_dir() {
     // no directory and does not raise the absolute-path error.
     // `resolve()` still checks the merged value, but that path is
     // out of scope for the production call sites under audit.
-    let settings = config.user_plugin_settings().expect("user_plugin_settings passes");
+    let settings = config
+        .user_plugin_settings()
+        .expect("user_plugin_settings passes");
     assert!(
         settings.dir.is_none(),
         "project-layer plugins.dir is dropped when user layer is silent: {settings:?}"

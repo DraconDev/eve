@@ -709,6 +709,56 @@ fn decode_edit(args: &[u8]) -> Result<Edit, &'static str> {
 /// view: a helper that also decided what the screen should show would be
 /// two responsibilities, and the one thing the diff must never be is a
 /// diff of an edit that did not land.
+/// Temp-name sequence for [`write_edit_atomic`]; the process id in the
+/// name keeps concurrent eve processes out of each other's counter space.
+static EDIT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomic replacement of a user file an edit just rewrote: exclusive
+/// temp sibling, write, fsync, rename. A crash or ENOSPC mid-write
+/// leaves the original bytes untouched instead of a truncated file,
+/// and the rename is the single visible transition. The original
+/// file's permissions are copied onto the temp before the rename so
+/// an edit never widens or drops the mode. The parent dir sync after
+/// the rename is best-effort: the edit has already landed visibly, so
+/// reporting a sync failure would claim a failure that did not happen.
+fn write_edit_atomic(path: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write as _;
+    let target = std::path::Path::new(path);
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent: &std::path::Path = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let permissions = std::fs::metadata(target).map(|meta| meta.permissions())?;
+    for _ in 0..100 {
+        let seq = EDIT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = parent.join(format!(".eve-edit-{}-{seq}.tmp", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let landed = (|| -> Result<(), std::io::Error> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            std::fs::set_permissions(&temp, permissions.clone())?;
+            drop(file);
+            std::fs::rename(&temp, target)
+        })();
+        if landed.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        landed?;
+        let _ = sync_dir(parent);
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "edit temp file contention",
+    ))
+}
+
 fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     if edit.old.is_empty() {
         return Err(format!(
@@ -741,7 +791,10 @@ fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
     if bytes.contains(&0) {
         return Err(format!("tool/edit {}: binary file, not edited", edit.path));
     }
-    let current = String::from_utf8_lossy(&bytes).into_owned();
+    // Strict UTF-8: a lossy decode written back would silently rewrite
+    // invalid bytes as U+FFFD, corrupting a file the anchor matched in.
+    let current = String::from_utf8(bytes)
+        .map_err(|_| format!("tool/edit {}: binary file, not edited", edit.path))?;
     match current.matches(&edit.old).count() {
         0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
         1 => {}
@@ -753,7 +806,7 @@ fn apply_edit(edit: &Edit) -> Result<AppliedEdit, String> {
         }
     }
     let updated = current.replacen(&edit.old, &edit.new, 1);
-    std::fs::write(&edit.path, updated.as_bytes())
+    write_edit_atomic(&edit.path, updated.as_bytes())
         .map_err(|error| format!("tool/edit {}: write failed: {error}", edit.path))?;
     let mut diff = eve_frontend::view::render_unified_diff(&edit.path, &current, &updated);
     if diff.len() > EDIT_DIFF_MAX {
@@ -1717,7 +1770,8 @@ fn stage_edit(edit: &Edit) -> Result<(String, String), String> {
     if bytes.contains(&0) {
         return Err(format!("tool/edit {}: binary file, not edited", edit.path));
     }
-    let current = String::from_utf8_lossy(&bytes).into_owned();
+    let current = String::from_utf8(bytes)
+        .map_err(|_| format!("tool/edit {}: binary file, not edited", edit.path))?;
     match current.matches(&edit.old).count() {
         0 => return Err(format!("tool/edit {}: anchor not found", edit.path)),
         1 => {}
@@ -6608,19 +6662,36 @@ impl ChatSession {
             .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
         let entries = eve_config::credentials::load_file(&path)
             .map_err(|error| format!("live provider configuration unavailable: {error}"))?;
-        let creds = eve_config::credentials::resolve(&entries, provider)
-            .map_err(|error| format!("{provider}: {error} — run `eve login {provider}` first"))?;
-        let url = if creds.base_url.trim().is_empty() {
+        // Key-optional local servers resolve with an empty key when
+        // nothing is stored; every other provider fails closed on the
+        // credentials error, which is where fixing it belongs.
+        let resolved = eve_config::credentials::resolve(&entries, provider);
+        let (api_key, base_url, provider_name) = match &resolved {
+            Ok(creds) => (
+                creds.api_key.clone(),
+                creds.base_url.clone(),
+                creds.provider.clone(),
+            ),
+            Err(_) if eve_provider::key_optional(provider) => {
+                (String::new(), String::new(), provider.to_string())
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{provider}: {error} — run `eve login {provider}` first"
+                ));
+            }
+        };
+        let url = if base_url.trim().is_empty() {
             eve_provider::default_base_url(provider).ok_or_else(|| {
                 format!(
                     "no base URL stored for {provider} — `eve login {provider} <base-url>` first"
                 )
             })?
         } else {
-            creds.base_url.trim()
+            base_url.trim()
         };
         eve_provider::OpenAiAdapter::with_shape(
-            &eve_provider::ProviderConfig::new(url, &creds.api_key, &creds.provider),
+            &eve_provider::ProviderConfig::new(url, &api_key, &provider_name),
             eve_provider::shape_for_provider(provider),
         )
         .map_err(|error| format!("{provider}: {error}"))
@@ -6895,6 +6966,12 @@ impl ChatSession {
     /// entries plus process env — the same rule the model picker uses
     /// to decide which catalogs to offer).
     fn provider_logged_in(&self, name: &str) -> bool {
+        // Local servers (ollama, lmstudio, loopback) need no credential:
+        // they count as logged in so the picker fetches from them
+        // directly instead of demanding a login that can never succeed.
+        if eve_provider::key_optional(name) {
+            return true;
+        }
         let entries = eve_config::credentials::default_path()
             .ok()
             .and_then(|path| eve_config::credentials::load_file(&path).ok())
@@ -11872,6 +11949,9 @@ mod tests {
     /// that would otherwise be silent.
     #[test]
     fn only_the_table_destructive_commands_are_warned_about() {
+        // Closed set over a listing that can include contributed
+        // commands: hold the same env lock the contrib fixtures use.
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/");
@@ -11921,6 +12001,11 @@ mod tests {
     /// blast radius of three commands.
     #[test]
     fn the_trust_levels_the_table_lists_are_assigned_to_the_right_commands() {
+        // The listing includes contributed commands discovered from
+        // EVE_CHAT_COMMANDS_DIR, which sibling fixtures set under this
+        // lock: without it, a parallel contrib fixture leaks a
+        // `commands/*` row into this closed-set assertion.
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let mut session = session(&dir, None);
         type_line(&mut session, "/");
@@ -19940,6 +20025,78 @@ mod tests {
         );
     }
 
+    /// Non-UTF-8 (non-NUL) bytes refuse as binary in both edit paths
+    /// and leave the file byte-identical: a lossy decode written back
+    /// would silently replace the invalid bytes with U+FFFD.
+    #[test]
+    fn edit_refuses_non_utf8_without_rewriting() {
+        let files = scratch();
+        let file = files.join("latin.bin");
+        let original: &[u8] = b"caf\xe9 anchor\n";
+        std::fs::write(&file, original).expect("fixture writes");
+        let edit = Edit {
+            path: file.display().to_string(),
+            old: "anchor".to_string(),
+            new: "ANCHOR".to_string(),
+        };
+        for label in ["apply_edit", "preview_edit"] {
+            let refused = match label {
+                "apply_edit" => apply_edit(&edit).map(|_| ()),
+                _ => preview_edit(&edit).map(|_| ()),
+            };
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error: &String| error.contains("binary file")),
+                "{label}: non-UTF-8 refuses as binary: {refused:?}"
+            );
+            assert_eq!(
+                std::fs::read(&file).expect("reads"),
+                original,
+                "{label}: refused edit leaves bytes untouched"
+            );
+        }
+    }
+
+    /// An applied edit replaces the file atomically: new bytes land,
+    /// permissions survive the rename, and no temp sibling is left.
+    #[test]
+    fn edit_applies_atomically_preserving_permissions() {
+        let files = scratch();
+        let file = files.join("mode.txt");
+        std::fs::write(&file, "before\n").expect("fixture writes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                .expect("fixture chmod");
+        }
+        let edit = Edit {
+            path: file.display().to_string(),
+            old: "before".to_string(),
+            new: "after".to_string(),
+        };
+        apply_edit(&edit).expect("edit applies");
+        assert_eq!(std::fs::read_to_string(&file).expect("reads"), "after\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "rename keeps the original mode");
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&files)
+            .expect("list")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".eve-edit-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp siblings left: {leftovers:?}");
+    }
+
     /// Missing and ambiguous anchors refuse before dispatch: loud
     /// banner, file untouched, nothing journaled.
     #[test]
@@ -23115,7 +23272,10 @@ mod tests {
         // file is gone, new file exists with the right bytes, and
         // the lock sidecar is untouched.
         let kept = std::fs::read(journal.join("seg-001.evej")).unwrap();
-        assert_eq!(kept, b"new-bytes-001", "kept file is overwritten atomically");
+        assert_eq!(
+            kept, b"new-bytes-001",
+            "kept file is overwritten atomically"
+        );
         assert!(
             !journal.join("seg-obsolete.evej").exists(),
             "obsolete file is removed after the swap"
@@ -23138,17 +23298,18 @@ mod tests {
         // leftover and complete the operation.
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(staging.join("half-written"), b"partial").unwrap();
-        let snapshot2: Vec<(String, Vec<u8>)> = vec![(
-            "seg-003.evej".to_string(),
-            b"new-bytes-003".to_vec(),
-        )];
+        let snapshot2: Vec<(String, Vec<u8>)> =
+            vec![("seg-003.evej".to_string(), b"new-bytes-003".to_vec())];
         let files2: Vec<(String, &[u8])> = snapshot2
             .iter()
             .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
             .collect();
         rewrite_journal(&journal, &files2).expect("rewrite recovers from stale staging");
         let recovered = std::fs::read(journal.join("seg-003.evej")).unwrap();
-        assert_eq!(recovered, b"new-bytes-003", "the recovery call completes the swap");
+        assert_eq!(
+            recovered, b"new-bytes-003",
+            "the recovery call completes the swap"
+        );
         assert!(
             !staging.exists(),
             "the stale staging dir is cleaned up by the recovery call"

@@ -277,10 +277,11 @@ substrate is experimental; no authoring tier implies sandboxing:
 | WASM (future) | Experimental component substrate; no public authoring flow yet | Not available in v0 |
 
 `eve plugin <new|dev|trace|package|add|update|list|status|remove|approve-build|enable|disable|loadout>` is the complete local plugin command family. The exact install and approval examples are illustrative leaf syntax; the production command family is what this gate derives. `eve plugin loadout` prints the first-party bundle (core, fs,
-bash, git, provider, skills) with pinned versions: proof
-that built-ins stay behind the same v0 ABI you use — nothing is
-reserved. Your tools run under the host's policy seam (§1 layer
-3): Allow/Ask/Deny per tool, with headless callers denying Ask
+bash, git, provider, skills) with pinned versions. The subprocess
+members (fs, bash, git) speak the same v0 ABI you use; the library
+members (core, provider, skills) are linked into the `eve` binary
+and are not replaceable through the protocol. Your tools run
+under the host's policy seam (§1 layer 3): Allow/Ask/Deny per tool, with headless callers denying Ask
 instead of prompting. The host safety posture (YOLO default, the
 shell gate, project trust, and the absence of shipped sandboxing)
 is stated in `docs/design/safety-yolo-v0.md`; your plugin inherits

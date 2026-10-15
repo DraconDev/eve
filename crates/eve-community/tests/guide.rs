@@ -165,6 +165,14 @@ fn guide_states_exact_limits_and_codes() {
         text.contains("Remote git installation is disabled"),
         "guide states remote installation is disabled"
     );
+    assert!(
+        text.contains("not replaceable through the protocol"),
+        "guide states library loadout members are not ABI-replaceable"
+    );
+    assert!(
+        !text.contains("nothing is\nreserved"),
+        "guide must not claim all built-ins are unreserved"
+    );
     let registry = CommandRegistry::builtins().expect("command registry builds");
     let plugin_usage = registry
         .spec(CommandId::Plugin)

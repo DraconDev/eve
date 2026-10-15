@@ -86,10 +86,8 @@ impl ScenarioReport {
         // entry in `missing` means no process was reachable at
         // all, so every resource verdict that depends on the
         // owned tree fails too.
-        let rss_measured =
-            !missing.contains(&"rss_bytes") && !missing.contains(&"tree");
-        let cpu_measured =
-            !missing.contains(&"cpu_ticks") && !missing.contains(&"tree");
+        let rss_measured = !missing.contains(&"rss_bytes") && !missing.contains(&"tree");
+        let cpu_measured = !missing.contains(&"cpu_ticks") && !missing.contains(&"tree");
         let fds_measured = !missing.contains(&"fds") && !missing.contains(&"tree");
         let verdicts = vec![
             (
@@ -236,7 +234,10 @@ mod tests {
             Vec::new(),
         );
         assert!(report.passed(), "a clean run with no missing probes passes");
-        assert!(report.missing.is_empty(), "no missing probes on a clean run");
+        assert!(
+            report.missing.is_empty(),
+            "no missing probes on a clean run"
+        );
         for (name, ok) in &report.verdicts {
             assert!(*ok, "clean run verdict {name} should be pass, got FAIL");
         }
@@ -455,7 +456,10 @@ mod tests {
                 .map(|(_, ok)| *ok)
                 .expect("verdict row exists")
         };
-        assert!(!verdict_for("idle_cpu"), "idle_cpu fails on cpu_ticks missing");
+        assert!(
+            !verdict_for("idle_cpu"),
+            "idle_cpu fails on cpu_ticks missing"
+        );
         assert!(verdict_for("rss_growth"), "rss_growth is unaffected");
         assert!(verdict_for("fds_flat"), "fds_flat is unaffected");
     }
@@ -490,7 +494,10 @@ mod tests {
             None,
             Vec::new(),
         );
-        assert!(!report.passed(), "an rss_growth_pct of 15.0 breaches the 10% threshold");
+        assert!(
+            !report.passed(),
+            "an rss_growth_pct of 15.0 breaches the 10% threshold"
+        );
         let verdict_for = |name: &str| -> bool {
             report
                 .verdicts

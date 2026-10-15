@@ -715,7 +715,8 @@ impl OpenAiAdapter {
                 let size = usize::from_str_radix(size_text, 16)
                     .map_err(|_| transport("bad chunk size"))?;
                 if size == 0 {
-                    let crlf = conn.take_exact(2)
+                    let crlf = conn
+                        .take_exact(2)
                         .map_err(|error| cancel_wins(error, cancel))?;
                     if crlf != b"\r\n" {
                         return Err(ProviderError::Protocol("bad chunk framing".to_string()));
@@ -744,7 +745,8 @@ impl OpenAiAdapter {
                     }
                     left -= piece.len();
                 }
-                let crlf = conn.take_exact(2)
+                let crlf = conn
+                    .take_exact(2)
                     .map_err(|error| cancel_wins(error, cancel))?;
                 if crlf != b"\r\n" {
                     return Err(ProviderError::Protocol("bad chunk framing".to_string()));

@@ -669,9 +669,10 @@ fn empty_status() -> std::process::ExitStatus {
 const LOADOUT_MANIFEST: &str = include_str!("../../../dist/loadout/default.json");
 
 /// One named loadout member: a version-pinned first-party plugin.
-/// `kind` is `"library"` (a crate the `eve` binary links) or
-/// `"subprocess"` (a spawned binary speaking protocol v0 — the same
-/// ABI third-party plugins use, so nothing is reserved).
+/// `kind` is `"library"` (a crate the `eve` binary links; not
+/// replaceable through the protocol) or `"subprocess"` (a spawned
+/// binary speaking protocol v0 — the same ABI third-party plugins
+/// use).
 pub struct LoadoutMember {
     pub name: String,
     pub crate_name: String,

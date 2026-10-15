@@ -74,10 +74,12 @@ composable underneath.
   boundary is the supported execution boundary and the differentiator.
   The WASM substrate is experimental and is not yet an authoring tier.
 - No verbatim code from Pi, `dsh`, or `omp`: reimplement behind Eve's
-  contracts; `dsh`/`omp` are MIT but Eve's license is undecided, and
-  Pi's license was not verified.
+  contracts; `dsh`/`omp` are MIT; Eve's license is AGPL-3.0-only
+  (decided, EVE-81: `Cargo.toml` declares `AGPL-3.0-only` and the
+  tracked `LICENSE` is AGPL-3.0), and Pi's license was not verified
+  — so no verbatim borrowing regardless.
 - No weakening of existing gates: `verify.sh` (fmt/check/clippy/test/
-  msrv) and `test-gates.sh` must pass throughout; offline-first builds stay.
+  msrv/lints) and `test-gates.sh` must pass throughout; offline-first builds stay.
 - Not in this plan: LSP/DAP tools (backlog item only), hosted
   multi-user/fleet execution, full driver replacement, recursive
   subagent runtime beyond EVE-37's design-only scope.
@@ -264,10 +266,9 @@ whatever ships.
 
 ## Open Questions
 
-- None that block planning. License choice for Eve (needed before any
-  upstream borrowing beyond ideas) and the exact default-loadout tool
-  list are recorded as Unit 7/11 decisions for the author, not plan
-  gaps.
+- None that block planning. Eve's license is decided (AGPL-3.0-only,
+  EVE-81); the exact default-loadout tool list is recorded as a
+  Unit 7/11 decision for the author, not a plan gap.
 
 ## Sources
 

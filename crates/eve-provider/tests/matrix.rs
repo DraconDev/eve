@@ -12,8 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use eve_provider::{
-    default_base_url, shape_for_provider, ApiShape, CancelFlag, ChatMessage, ChatRequest, ChatRole,
-    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState, Usage,
+    default_base_url, key_optional, shape_for_provider, ApiShape, CancelFlag, ChatMessage,
+    ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError,
+    SseStreamState, Usage,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -232,6 +233,18 @@ fn default_base_urls_are_documented_https() {
     );
     for (provider, url) in table {
         assert_eq!(default_base_url(provider), *url, "{provider}");
+    }
+}
+
+#[test]
+fn key_optional_covers_only_local_providers() {
+    // The picker and adapter rely on this to connect to local servers
+    // with no stored key; hosted vendors must still demand a login.
+    for provider in ["ollama", "lmstudio", "loopback"] {
+        assert!(key_optional(provider), "{provider} needs no key");
+    }
+    for provider in ["openai", "anthropic", "gemini", "my-proxy"] {
+        assert!(!key_optional(provider), "{provider} needs a key");
     }
 }
 
@@ -755,7 +768,7 @@ fn a_chunked_stream_cancel_wins_over_a_quiet_provider() {
 /// was only exercised with zero messages, which is the degenerate case:
 /// a system-only request is what actually distinguishes it.
 #[test]
-fn anthropic_tool_history_is_refused_not_mapped_to_user() {
+fn anthropic_tool_history_is_correlated_not_mapped_to_user() {
     let msg = |role: ChatRole, content: &str, tool_call_id: Option<&str>| ChatMessage {
         role,
         content: content.to_string(),
@@ -777,8 +790,8 @@ fn anthropic_tool_history_is_refused_not_mapped_to_user() {
     let tool_result = req(vec![msg(ChatRole::Tool, "42", Some("call_1"))]);
     let reason = why(anthropic.chat_body("m", &tool_result));
     assert!(
-        reason.contains("tool history") && reason.contains("out of scope"),
-        "a tool result is refused as tool history, not mapped: {reason:?}"
+        reason.contains("no assistant turn announced"),
+        "an orphan tool result is refused, not mapped to user: {reason:?}"
     );
 
     // The refusal holds even when the tool turn would by itself have
@@ -789,19 +802,21 @@ fn anthropic_tool_history_is_refused_not_mapped_to_user() {
         msg(ChatRole::Tool, "42", Some("call_1")),
     ]);
     assert!(
-        why(anthropic.chat_body("m", &mixed)).contains("tool history"),
-        "the tool guard runs before the non-system check"
+        why(anthropic.chat_body("m", &mixed)).contains("no assistant turn announced"),
+        "the correlation guard runs before the non-system check"
     );
 
     // A bare `Tool` role is refused with no correlation id too, so the
-    // guard is not merely riding on `tool_call_id`.
+    // guard is not merely riding on announced calls.
     let uncorrelated = req(vec![msg(ChatRole::Tool, "42", None)]);
-    assert!(why(anthropic.chat_body("m", &uncorrelated)).contains("tool history"));
+    assert!(why(anthropic.chat_body("m", &uncorrelated)).contains("lacks tool_call_id"));
 
-    // Gemini shares the guard and the same unreachable arm, and names
-    // itself in the refusal.
+    // Gemini shares the correlation guard and names itself in the refusal.
     let reason = why(shape_for_provider("gemini").chat_body("m", &tool_result));
-    assert!(reason.contains("gemini tool history"), "got {reason:?}");
+    assert!(
+        reason.contains("gemini") && reason.contains("announced"),
+        "got {reason:?}"
+    );
 
     // A plain user turn still maps to "user", so what is refused above
     // is tool history and not conversation.
@@ -1074,9 +1089,8 @@ fn gemini_two_calls_in_one_sse_line_get_distinct_indices() {
 }
 
 #[test]
-fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
+fn matrix_shapes_render_tools_and_reject_bad_ids_loudly() {
     use eve_provider::{ChatRequest, ChatRole, ToolDef};
-    let shape = shape_for_provider("anthropic");
     let with_tools = ChatRequest {
         model: "m".to_string(),
         messages: vec![eve_provider::ChatMessage {
@@ -1091,9 +1105,22 @@ fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
             parameters_json: "{}".to_string(),
         }],
     };
-    assert!(shape.chat_body("m", &with_tools).is_err());
+    // Both non-OpenAI shapes render tool definitions; a bad tool
+    // schema is still refused loudly at render time.
+    for provider in ["anthropic", "gemini"] {
+        let shape = shape_for_provider(provider);
+        assert!(
+            shape.chat_body("m", &with_tools).is_ok(),
+            "{provider} renders tool definitions"
+        );
+        let mut bad_schema = with_tools.clone();
+        bad_schema.tools[0].parameters_json = "not json".to_string();
+        assert!(
+            shape.chat_body("m", &bad_schema).is_err(),
+            "{provider} refuses a bad tool schema"
+        );
+    }
     let shape = shape_for_provider("gemini");
-    assert!(shape.chat_body("m", &with_tools).is_err());
     assert!(shape.chat_path("", "../escape").is_err());
     assert!(shape.chat_path("", "ok-model_1.2").is_ok());
     // Empty turns are refused before any socket opens.
@@ -1601,11 +1628,13 @@ fn openai_misplaced_tool_history_errors_loudly() {
     }
 }
 
-/// Follow-up history to Anthropic/Gemini fails before any byte
-/// is sent — never a silent text downgrade that would drop
-/// tool results the model must observe.
+/// Follow-up history to Anthropic/Gemini renders as native tool
+/// blocks (tool_use/tool_result, functionCall/functionResponse) —
+/// never a silent text downgrade that would drop tool results the
+/// model must observe. Orphan results still fail before any byte
+/// is sent.
 #[test]
-fn non_openai_shapes_reject_tool_history_loudly() {
+fn non_openai_shapes_render_correlated_tool_history() {
     use eve_provider::WireToolCall;
     let history = ChatRequest {
         model: "m".to_string(),
@@ -1636,9 +1665,22 @@ fn non_openai_shapes_reject_tool_history_loudly() {
         tools: Vec::new(),
     };
     for provider in ["anthropic", "gemini"] {
-        let error = shape_for_provider(provider)
+        let body = shape_for_provider(provider)
             .chat_body("m", &history)
-            .expect_err("tool history rejected");
+            .expect("correlated tool history renders");
+        let native = if provider == "anthropic" {
+            body.contains("\"type\":\"tool_use\"") && body.contains("\"type\":\"tool_result\"")
+        } else {
+            body.contains("\"functionCall\"") && body.contains("\"functionResponse\"")
+        };
+        assert!(native, "{provider} renders native tool blocks: {body}");
+        // The same history with the announcing assistant turn removed
+        // is an orphan and is refused before any byte is sent.
+        let mut orphan = history.clone();
+        orphan.messages.remove(1);
+        let error = shape_for_provider(provider)
+            .chat_body("m", &orphan)
+            .expect_err("orphan tool history rejected");
         assert!(matches!(error, ProviderError::Protocol(_)), "got {error:?}");
     }
 }

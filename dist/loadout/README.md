@@ -5,9 +5,10 @@ core + fs, bash, git, provider, and skills (the terminal surface draws
 through `eve-cli`, not a loadout member).
 
 - Definition: [`default.json`](default.json) — machine-readable, versions
-  pinned to the workspace crates. Nothing here is reserved: the
-  `subprocess` members speak the same protocol v0 ABI third-party
-  plugins use, and the bundle conformance gate proves it.
+  pinned to the workspace crates. The `subprocess` members speak
+  the same protocol v0 ABI third-party plugins use, and the bundle
+  conformance gate proves it; the `library` members are linked into
+  `eve` and are not replaceable through the protocol.
 - `kind = "library"` members are crates the `eve` binary links
   (version-pinned only). `kind = "subprocess"` members are spawned
   binaries (version-pinned **and** ABI-checked).
