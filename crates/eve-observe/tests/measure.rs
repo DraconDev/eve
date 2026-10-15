@@ -570,3 +570,98 @@ fn a_process_whose_fd_dir_is_unreadable_is_reported_not_counted_zero() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A non-owned process with an unreadable `/proc/<pid>/fd` does
+/// not poison the soak gate. The owned-tree filter is what the
+/// audit asks the missing-probe set to be scoped to: the
+/// `snapshot_tree` walk has to enumerate every pid in
+/// `/proc` to find the owned tree, and other users' processes
+/// (or kernel threads with no `/fd` subdir) regularly have
+/// unreadable per-pid subdirs. The fix marks a probe as
+/// missing only when the failing pid is in the owned tree,
+/// so a clean run on an honest host is not gated by foreign
+/// unreadable fd tables.
+#[test]
+fn a_foreign_unreadable_fd_does_not_mark_the_owned_tree_missing() {
+    let root = scratch_root("foreign-fd");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+    // Owned-tree root: full stat, plus an `fd` dir with one entry
+    // so count_fds returns Some(1) and the probe is clean.
+    std::fs::write(entry.join("comm"), "owner").expect("comm");
+    let mut fields: [u64; 22] = [0; 22];
+    fields[1] = 1; // ppid
+    fields[11] = 3; // utime
+    fields[12] = 4; // stime
+    fields[17] = 5; // num_threads
+    fields[21] = 1024; // rss pages
+    let after_comm: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match index {
+            0 => "S".to_string(),
+            _ => value.to_string(),
+        })
+        .collect();
+    std::fs::write(
+        entry.join("stat"),
+        format!("{} (owner) {}\n", pid, after_comm.join(" ")),
+    )
+    .expect("stat");
+    let fd_dir = entry.join("fd");
+    std::fs::create_dir_all(&fd_dir).expect("fd dir");
+    std::fs::write(fd_dir.join("0"), b"x").expect("fd entry");
+
+    // Foreign process: parented at pid 1 (init), so the ppid
+    // chain cannot walk from `pid` to it. The stat is
+    // readable (so the loop captures the pid) but there is no
+    // `fd` subdir, so `count_fds` returns None. Before the
+    // ownership-scoped fix this would have made the soak gate
+    // report `missing: fds` even though the owned tree's
+    // measurements were honest.
+    let foreign_pid = pid.wrapping_add(1);
+    let foreign_entry = proc.join(foreign_pid.to_string());
+    std::fs::create_dir_all(&foreign_entry).expect("foreign entry");
+    let mut foreign_fields: [u64; 22] = [0; 22];
+    foreign_fields[1] = 1; // ppid=1, never attributed to `pid`
+    foreign_fields[11] = 1;
+    foreign_fields[12] = 1;
+    foreign_fields[17] = 1;
+    foreign_fields[21] = 1;
+    let foreign_after_comm: Vec<String> = foreign_fields
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match index {
+            0 => "S".to_string(),
+            _ => value.to_string(),
+        })
+        .collect();
+    std::fs::write(
+        foreign_entry.join("stat"),
+        format!("{foreign_pid} (foreign) {}\n", foreign_after_comm.join(" ")),
+    )
+    .expect("foreign stat");
+    // No `fd` dir for the foreign process.
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    assert!(
+        snapshot.missing.is_empty(),
+        "the foreign unreadable fd is not in the owned tree, so the missing list is empty: {:?}",
+        snapshot.missing
+    );
+    let me = snapshot
+        .processes
+        .iter()
+        .find(|process| process.pid == pid)
+        .expect("the owner is in its own tree");
+    assert_eq!(me.fds, Some(1), "the owner's fds are measured");
+    let text = render_tree(&snapshot);
+    assert!(
+        text.contains("missing: none"),
+        "the rendered report shows no missing probes: {text}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}

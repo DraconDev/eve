@@ -271,18 +271,25 @@ fn the_rendered_report_carries_every_column_the_gate_reads() {
         );
     }
 
-    // The one column nothing populates. This assertion is written to fail
-    // if the field ever starts carrying real content, so the moment
-    // someone populates it the report and this fixture disagree in the
-    // open rather than in review.
+    // The honesty column: a clean run carries an empty `missing`
+    // list, the `missing_measurements` verdict row is `pass`, and
+    // the rendered report shows `missing: none`. If a fixture ever
+    // exercises a scenario where the underlying `/proc` probe
+    // failed (full `/proc` unreadability, a `hidepid`-masked host,
+    // or a per-metric probe returning `None`), this is where the
+    // report becomes `overall: FAIL`: the `missing` list is
+    // populated, the three resource verdicts cross-link to the
+    // missing probes, and the `missing_measurements` row is
+    // `FAIL`. The `passed()` gate is the binary sum of these,
+    // so a `missing` that is non-empty cannot be silently
+    // averaged away by zero measurements.
     assert!(
         good.missing.is_empty(),
-        "nothing populates `missing` today, so it renders empty: {:?}; \\
-         when it starts carrying real omissions this fixture should say so",
+        "a clean run populates no missing probes: {:?}",
         good.missing
     );
     assert!(
         rendered.contains("missing: none"),
-        "and the rendered report shows it as empty: {rendered:.500}"
+        "and the rendered report shows the column as empty: {rendered:.500}"
     );
 }

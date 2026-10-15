@@ -85,14 +85,28 @@ fn count_fds(proc_dir: &Path, pid: u32) -> Option<u64> {
 }
 
 /// Snapshots the owned tree under `proc_dir` rooted at `root_pid`.
+///
+/// Per-metric probe results are only counted as `missing` when the
+/// process they belong to lands in the owned tree. Walking every
+/// pid in `/proc` (which is what this function does to find the
+/// owned tree) is unavoidable, but other users' processes and
+/// kernel threads frequently have unreadable `/proc/<pid>/fd`
+/// even on an honest host — those pids are not in the soak's
+/// owned tree and reporting them as `missing: fds` would gate a
+/// clean run false. The owned-tree filter is therefore applied
+/// to the missing-probe set as well, so the `missing` list the
+/// soak gate sees reflects only the probes the soak actually
+/// depends on.
 pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
-    let mut missing: HashSet<&'static str> = HashSet::new();
+    let mut fds_missing_pids: HashSet<u32> = HashSet::new();
     let mut by_pid: HashMap<u32, (u32, ProcessSample)> = HashMap::new();
 
     let entries = std::fs::read_dir(proc_dir);
     if entries.is_err() {
-        missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
-        return empty(root_pid, missing);
+        return empty(
+            root_pid,
+            HashSet::from(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]),
+        );
     }
     let mut any_stat = false;
     for entry in entries.expect("proc dir readable").flatten() {
@@ -111,7 +125,7 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         any_stat = true;
         let fds = count_fds(proc_dir, pid);
         if fds.is_none() {
-            missing.insert("fds");
+            fds_missing_pids.insert(pid);
         }
         by_pid.insert(
             pid,
@@ -130,8 +144,10 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         );
     }
     if !any_stat {
-        missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
-        return empty(root_pid, missing);
+        return empty(
+            root_pid,
+            HashSet::from(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]),
+        );
     }
 
     // Attribute descendants of root_pid (inclusive) via ppid links.
@@ -144,6 +160,21 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
                 grown = true;
             }
         }
+    }
+    // Missing-probe set: only count probes that belong to owned
+    // pids. `/proc` lists every visible process; non-owned
+    // processes regularly have unreadable per-pid subdirs (other
+    // users' fd tables, kernel threads with no /fd, etc.) and
+    // those are not the soak's problem. The owned tree is built
+    // from pids whose `stat` is readable, so an owned pid that
+    // misses `fds` is the only signal the soak depends on.
+    let mut missing: HashSet<&'static str> = HashSet::new();
+    if owned.is_empty() {
+        // The root pid is not in any reachable ppid chain: the
+        // tree is unattributable from the snapshotter's view.
+        missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
+    } else if fds_missing_pids.iter().any(|pid| owned.contains(pid)) {
+        missing.insert("fds");
     }
     let mut processes: Vec<ProcessSample> = by_pid
         .into_values()
