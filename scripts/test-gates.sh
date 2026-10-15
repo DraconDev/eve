@@ -20,10 +20,10 @@ printf '#[test]\nfn baseline() {}\n' > "$work/src/lib.rs"
 (cd "$work" && "$timer" --kill-after=5s 120s cargo +1.95 generate-lockfile --offline)
 # A clean fixture must pass first, so missing tools cannot masquerade as success.
 # Unset the override so this also pins the documented default deadline.
-# The clean run is a full five-gate pass, so its bound must exceed the sum
-# of the per-gate budgets (5 x 600s) for the same reason the outer bound in
+# The clean run is a full six-gate pass, so its bound must exceed the sum
+# of the per-gate budgets (6 x 600s) for the same reason the outer bound in
 # docs/development.md and CI does.
-env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 3300s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
+env -u EVE_GATE_TIMEOUT_SECONDS "$timer" --kill-after=5s 3900s bash "$work/scripts/verify.sh" >"$work/clean.log" 2>&1
 grep -Fq 'GATE test (deadline 600s + 5s kill grace)' "$work/clean.log" || {
     cat "$work/clean.log"
     echo 'clean fixture did not use the 600-second default test deadline' >&2
@@ -155,7 +155,7 @@ ledger_expect_pass "$work/annotated-ledger.md" "a per-file annotation is accepte
 # to skip this check entirely, which is the one case where the invariant stops
 # being checked at all. The real workflow must satisfy the invariant, and a
 # fixture that violates each clause must fail -- otherwise "the outer deadline
-# covers five gates" is a claim no gate can check.
+# covers six gates" is a claim no gate can check.
 EXEMPTION='deadline-check: no-step-bounds'
 deadline_check() {
     python3 - "$EXEMPTION" "$1" <<'PYEOF'
@@ -213,17 +213,17 @@ if [[ $status != 0 ]]; then
     exit 1
 fi
 echo 'PASS: CI job bounds exceed their step-bound sums, or say why they cannot'
-printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: timeout --kill-after=5s 3300s bash scripts/verify.sh\n' \
+printf 'jobs:\n  probe:\n    timeout-minutes: 20\n    steps:\n      - run: timeout --kill-after=5s 3900s bash scripts/verify.sh\n' \
     > "$work/too-small-job.yml"
 status=0
 deadline_check "$work/too-small-job.yml" 2> "$work/deadline.log" || status=$?
-if [[ $status != 1 ]] || ! grep -Fq 'not above its 3300s of step bounds' "$work/deadline.log"; then
+if [[ $status != 1 ]] || ! grep -Fq 'not above its 3900s of step bounds' "$work/deadline.log"; then
     cat "$work/deadline.log"
     echo "Unexpected deadline result: got $status expected 1" >&2
     exit 1
 fi
 negatives=$((negatives + 1))
-echo 'PASS negative deadline gate: a 20-minute job over a 3300s step is refused'
+echo 'PASS negative deadline gate: a 20-minute job over a 3900s step is refused'
 # Same invariant, different per-step bound shape: a step that declares
 # `timeout-minutes: N` (not an inline `timeout`) must count toward the sum
 # too. The previous `deadline_check` harvested only inline `timeout`

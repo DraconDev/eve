@@ -32,10 +32,10 @@ re-vendor commands do not cover it.
 
 ```sh
 # The outer bound must exceed the sum of the per-gate budgets: `verify.sh`
-# runs five gates at 600s each, so a bound below 3000s kills a run that is
+# runs six gates at 600s each, so a bound below 3600s kills a run that is
 # still progressing and then reports it as a failure.
-timeout --kill-after=5s 3300s bash scripts/verify.sh
-timeout --kill-after=5s 3600s bash scripts/test-gates.sh
+timeout --kill-after=5s 3900s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 Use `gtimeout` for the outer command on macOS. Scripts resolve their own workspace
@@ -52,7 +52,7 @@ cargo build -p eve-cli --offline   # refreshes target/debug/eve in place
 ```
 
 `verify.sh` defaults to all
-five gates in order: `fmt`, `check`, `clippy`, `test`, `msrv`; a single selector is
+six gates in order: `fmt`, `check`, `clippy`, `test`, `msrv`, `lints`; a single selector is
 also accepted. It prints each result and exits on the first failure with that
 command's status, without piping output through commands that mask failures.
 All Cargo invocations have a 600-second default deadline plus 5-second
