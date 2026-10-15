@@ -95,7 +95,29 @@ for member in members:
 failures: list[str] = []
 inherited = 0
 restating: list[str] = []
+# Every declared member must actually be examined. The loop below drops a
+# member whose `Cargo.toml` is missing or unreadable (the `.is_file()`
+# filter), and nothing counts the drop — so a renamed, mistyped, or
+# not-yet-created member path is silently unchecked and the PASS at the
+# end is a claim about a strict subset rather than about the members.
+# That is the same fail-open the ledger gate guards for its own entries:
+# a checked line whose cited commit is gone reports as coverage, not as a
+# gap. The declared set and the examined set must agree, or the gate has
+# proven nothing about the difference.
+examined: list[Path] = []
+unexamined: list[Path] = []
 for manifest in sorted(p for p in expanded if (p / "Cargo.toml").is_file()):
+    examined.append(manifest)
+if len(examined) != len(expanded):
+    unexamined = sorted(set(expanded) - set(examined))
+    print(
+        "FAIL: member path(s) declare no readable Cargo.toml, so their lint "
+        "coverage was never checked:"
+    )
+    for path in unexamined:
+        print(f"  {(path / 'Cargo.toml').relative_to(root).as_posix()}")
+    sys.exit(1)
+for manifest in examined:
     rel = manifest / "Cargo.toml"
     label = rel.relative_to(root).as_posix()
     body = rel.read_text()
