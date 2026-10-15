@@ -30,27 +30,37 @@ the runner, reviewer, approval policy, and process containment.
 
 ## Follow-up supervision extensions: depth, concurrency, budget
 
-The following controls are the next extension of this design, not part of the
-EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
+The following controls extend this design past the EVE-63 bounded handoff
+slice. Depth is shipped; concurrency and budget are the next extension.
+Every one of them is parent-enforced, and the depth chain is enforced by a
+stamped counter rather than by the absence of one:
 
-- Depth: children of children are allowed only while `depth <
-  max_depth` (default 1 — a child may not spawn by default). Depth is
+- Depth: a child of depth `d` may spawn only while `d` is below
+  `MAX_HANDOFF_DEPTH` (4, `crates/eve-subagents/src/lib.rs`). Depth is
   stamped on the spawn record and on the `ChildStarted` record the
   parent writes into the child session's handoff journal before the
-  child starts; a spawn request arriving at the cap is refused before
-  any process exists, with the refusal journaled as the child's
-  terminal (`refused-depth`, no session created). The child reads
-  its depth from the journal, not from a variable in its own
-  environment, so the cap is parent-enforced: a worker that can
-  start any process can clear its own env but cannot rewrite the
-  record its parent wrote. The audit trail is the parent's
-  `Spawned` record, which carries the same depth the child was
-  stamped with; a child that lies about its depth is durably
-  recorded against the real one.
-  **Held in the shipped fan-out by construction rather than by a cap:** a
-  worker is a headless `eve worker` process whose approval catalog is never
-  staged and which refuses a brief that is a session command, so it cannot
-  start a nested fan-out. The stamped `max_depth` is still future work.
+  child starts; every spawn record carries `depth + 1`, so a fan-out
+  running at depth `d` stamps its children `d + 1`.
+  **Shipped:** `Fanout::with_depth` re-exports the value the journal
+  already carries, and `Fanout::run` refuses before the journal opens
+  when `self.depth >= MAX_HANDOFF_DEPTH`, returning
+  `FanoutError::Invalid` naming the cap
+  (`a_fan_out_at_the_nesting_cap_is_refused_before_journaling`). The
+  refusal is a session error line, not a journaled terminal: no spawn
+  record, no session dir and no process come into existence, so there
+  is nothing to journal a `refused-depth` record *for*. What the
+  parent does hold is the durable `Spawned` record, which carries the
+  same depth the child was stamped with — a child that lies about its
+  depth is recorded against the real one — and the child reads that
+  record rather than a variable in its own environment, so the cap
+  is parent-enforced: a worker that can start any process can clear
+  its own env but cannot rewrite the record its parent wrote.
+  **Held by construction *and* by the cap:** a worker is a headless
+  `eve worker` process whose approval catalog is never staged and which
+  refuses a brief that is a session command, so it cannot start a nested
+  fan-out at all — and that absence is now backed by a stamped counter
+  that refuses the spawn before it exists, rather than being the only
+  thing holding the property.
 - Concurrency: at most `max_children` live children per parent
   (default 4). Beyond the cap the parent queues (bounded queue,
   default 16) or refuses — never silently drops, never unbounded
@@ -169,12 +179,18 @@ fan-out begins every child before it settles any
 can replay the handoff journal while it is still being written
 (`a_reader_reads_a_journal_a_fan_out_is_still_writing`).
 
-1. Depth refusal: spawn at the cap journals `refused-depth` with no
-   session dir created and no process spawned. **Future** — no
-   `refused-depth` record exists and no cap is stamped. What holds the
-   property today is absence, not a counter: a child refuses a brief
-   that is a session command
-   (`a_worker_refuses_a_brief_that_is_a_session_command`).
+1. Depth refusal: spawn at the cap is refused before the journal opens, with
+   no session dir created and no process spawned. **Shipped** — a cap is
+   stamped (`MAX_HANDOFF_DEPTH`, 4) on every spawn record and re-read by
+   every worker from the journal rather than from its environment, and
+   `Fanout::run` returns `FanoutError::Invalid` naming the cap
+   (`a_fan_out_at_the_nesting_cap_is_refused_before_journaling`). The
+   refusal is not itself journaled as work, so no `refused-depth` record
+   exists and none is planned — what a reader needs to see is the parent's
+   `Spawned` record, which carries the depth the child was stamped with.
+   A child refuses a brief that is a session command
+   (`a_worker_refuses_a_brief_that_is_a_session_command`), which is what
+   also holds the property by construction.
 2. Concurrency cap: `max_children + 1` concurrent spawns queue or
    refuse per config; overflow refuses loudly with the brief hash.
    **Partly shipped** — the fan-out refuses rather than queues, before
