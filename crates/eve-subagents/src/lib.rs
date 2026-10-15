@@ -48,7 +48,12 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 /// Maximum fan-out nesting depth stamped on a spawn record. A
 /// session-run fan-out stamps depth 1; a fan-out run by a depth-4
 /// session is refused, so worker-spawning can never recurse
-/// without bound even once workers gain session commands.
+/// without bound even once workers gain session commands. The cap
+/// is parent-enforced via the `ChildStarted` record the parent writes
+/// into the child session's handoff journal before the child starts:
+/// the child reads its depth from that record, not from a variable in
+/// its own environment, so a worker that can start any process can
+/// clear its own env but cannot rewrite the stamp its parent wrote.
 pub const MAX_HANDOFF_DEPTH: u32 = 4;
 
 /// Default segment/quota settings for a handoff journal. Hosts may provide a
@@ -321,6 +326,11 @@ pub enum HandoffRecord {
     ChildStarted {
         child_session: SessionId,
         parent_session: SessionId,
+        /// Nesting depth the parent stamped on this child
+        /// (matches the `Spawned` `depth` for the same child;
+        /// the child reads this back to learn its own depth
+        /// without trusting its own environment).
+        depth: u32,
     },
     /// Child produced a bounded terminal result.
     ChildCompleted {
@@ -633,6 +643,7 @@ impl HandoffCoordinator {
         if let Err(error) = child.append(&HandoffRecord::ChildStarted {
             child_session: request.child_session.clone(),
             parent_session: self.parent.session().clone(),
+            depth: request.depth,
         }) {
             self.record_parent_failure(&request.child_session, FailureStage::Spawn, &error)?;
             return Err(error);
@@ -998,10 +1009,12 @@ fn fields(record: &HandoffRecord) -> Vec<(&'static str, String)> {
         HandoffRecord::ChildStarted {
             child_session,
             parent_session,
+            depth,
         } => {
             out.push(("kind", "child-started".to_string()));
             out.push(("child", hex(child_session.as_str().as_bytes())));
             out.push(("parent", hex(parent_session.as_str().as_bytes())));
+            out.push(("depth", depth.to_string()));
         }
         HandoffRecord::ChildCompleted {
             child_session,
@@ -1124,6 +1137,10 @@ fn decode_record(body: &[u8]) -> Option<HandoffRecord> {
         "child-started" => Some(HandoffRecord::ChildStarted {
             child_session: id(&map, "child")?,
             parent_session: id(&map, "parent")?,
+            // Records written before depth stamping have no field;
+            // a missing depth reads as 0, which is the user-session
+            // reading the cap was designed around.
+            depth: number(&map, "depth").unwrap_or(0),
         }),
         "child-completed" => Some(HandoffRecord::ChildCompleted {
             child_session: id(&map, "child")?,
@@ -2057,6 +2074,7 @@ mod tests {
         let record = HandoffRecord::ChildStarted {
             child_session: id("child-1"),
             parent_session: id("parent-1"),
+            depth: 1,
         };
         journal.append(&record).expect("the first append commits");
         // A symlink beside the journal makes the settle rescan fail

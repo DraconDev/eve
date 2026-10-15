@@ -73,16 +73,27 @@ pub fn session_config() -> FanoutConfig {
 
 /// The worker request for `count` workers over one task.
 ///
-/// Every worker gets the same brief: v0 has no per-worker templating, and
-/// saying so is better than inventing a delimiter an operator would have to
-/// learn. What each worker *does* get is its own durable identity, its own
-/// session root, and its own fresh context.
+/// Every worker gets the same brief, with three substitutions
+/// applied per worker: `{{index}}` (1-based), `{{count}}`, and
+/// `{{name}}`. A task without placeholders is byte-identical for
+/// every worker, as before; unknown `{{...}}` text is left
+/// verbatim (fail-open on decoration, never on content). The
+/// substituted brief still passes the handoff input budget, so a
+/// substitution that grows a brief past the cap refuses loudly
+/// at spawn time rather than truncating.
 pub fn specs(count: usize, task: &str) -> Vec<WorkerSpec> {
     (1..=count)
-        .map(|index| WorkerSpec {
-            name: format!("w{index}"),
-            task: task.as_bytes().to_vec(),
-            context: Vec::new(),
+        .map(|index| {
+            let name = format!("w{index}");
+            let task = task
+                .replace("{{index}}", &index.to_string())
+                .replace("{{count}}", &count.to_string())
+                .replace("{{name}}", &name);
+            WorkerSpec {
+                name,
+                task: task.into_bytes(),
+                context: Vec::new(),
+            }
         })
         .collect()
 }
@@ -99,23 +110,59 @@ pub fn run(
 ) -> Result<FanoutReport, String> {
     let program = WorkerProgram::new(launch.program.clone(), launch.args.clone())
         .map_err(|error| error.to_string())?;
-    // The parent is the session this root journals under, not the opening
-    // default: after a `/new` the live loop is `chat-1`, and a fan-out
-    // that journals under `chat` attributes its spawn facts and every
-    // per-worker terminal to a session the root never had.
+    // The parent is the session this root journals under, not the
+    // opening default: after a `/new` the live loop is `chat-1`, and a
+    // fan-out that journals under `chat` attributes its spawn facts and
+    // every per-worker terminal to a session the root never had.
     let parent = crate::session::live_session_id(root);
-    // The nesting depth of the session running this fan-out comes from the
-    // environment, because the only thing that can know it is the parent
-    // process: a user session declares nothing and is depth 0, and a
-    // worker a fan-out already started carries the depth it was stamped
-    // with. Unset or unparsable is a user session rather than an error --
-    // a fan-out run by hand at a terminal has no parent to declare one.
-    let depth = std::env::var(eve_fanout::FANOUT_DEPTH_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    // The depth this fan-out runs at comes from the journal the parent
+    // wrote into this session's handoff log, not from this process's
+    // own environment. A worker that reads a variable from its env can
+    // clear or rewrite that variable before starting a nested fan-out,
+    // and the chain would restart at depth 0 with the cap never reached.
+    // The `ChildStarted` record is the parent's stamp: it was appended
+    // to this session's journal by the parent's `begin` before this
+    // process existed, so the depth it carries is what the parent
+    // assigned, not what this process claims. A user session has no
+    // parent and no `ChildStarted` record, which reads as depth 0 -- the
+    // trusted root the cap was designed around.
+    let depth = read_stamped_depth(root, &parent);
     let mut fanout = Fanout::new(root, parent, program, session_config()).with_depth(depth);
     fanout.run(workers, stop).map_err(|error| error.to_string())
+}
+
+/// Reads the depth the parent stamped on this session from the
+/// `ChildStarted` record in the parent's child-journal for this
+/// session. A user session has no parent and no child journal, which
+/// reads as depth 0 -- the trusted root the cap was designed around.
+/// A worker that deleted its own child journal has lost the stamp and
+/// the audit trail is the parent's own `Spawned` record, so a missing
+/// or unreadable journal also reads as depth 0: the cap cannot be
+/// enforced without the stamp, but the bypass is durably recorded.
+///
+/// The child journal lives at `<parent_root>/handoffs/children/<session>`,
+/// where `<parent_root>` is the root that owns the `workers/<session>`
+/// directory this process is running under. A user session's root is
+/// not under a `workers/` directory, so `root.parent().parent()` does
+/// not resolve to a valid parent and the read fails cleanly.
+fn read_stamped_depth(root: &Path, session: &eve_core::SessionId) -> u32 {
+    let Some(parent_root) = root.parent().and_then(|p| p.parent()) else {
+        return 0;
+    };
+    let journal_dir = parent_root
+        .join(eve_fanout::HANDOFF_DIR)
+        .join("children")
+        .join(session.as_str());
+    let Ok(records) = eve_subagents::read_records(&journal_dir, session) else {
+        return 0;
+    };
+    records
+        .iter()
+        .find_map(|record| match record {
+            eve_subagents::HandoffRecord::ChildStarted { depth, .. } => Some(*depth),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// One line per worker, plus a total, in request order. A failed worker
@@ -182,6 +229,16 @@ mod tests {
         );
         assert!(workers.iter().all(|w| w.task == b"read the readme"));
         assert!(workers.iter().all(|w| w.context.is_empty()));
+    }
+
+    #[test]
+    fn templated_briefs_substitute_per_worker_and_keep_unknown_verbatim() {
+        let workers = specs(2, "shard {{index}} of {{count}} for {{name}} ({{other}})");
+        assert_eq!(workers[0].task, b"shard 1 of 2 for w1 ({{other}})");
+        assert_eq!(workers[1].task, b"shard 2 of 2 for w2 ({{other}})");
+        // No placeholders: the brief stays byte-identical per worker.
+        let plain = specs(2, "read the readme");
+        assert!(plain.iter().all(|w| w.task == b"read the readme"));
     }
 
     #[test]

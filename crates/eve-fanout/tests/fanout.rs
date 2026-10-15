@@ -692,3 +692,56 @@ fn a_nested_fan_outs_worker_carries_the_deeper_stamp() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The defect this pins: a worker that can clear the env var that
+/// used to carry the depth can restart the chain at depth 0 with the
+/// cap never reached. The fix moves the stamp from the env to the
+/// handoff journal (the `ChildStarted` record the parent wrote into
+/// the worker's child journal), so a worker that clears its own env
+/// still sees the correct depth -- the stamp is the parent's
+/// authority, not a variable in the worker's own process.
+#[test]
+fn a_worker_that_clears_its_own_environment_still_sees_the_stamped_depth() {
+    let root = root("depth-journal-cleared-env");
+    let marker = scratch("depth-journal-cleared-env").join("depth.txt");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(
+            worker_bin(),
+            vec![
+                "record-depth".to_string(),
+                "--marker".to_string(),
+                marker.display().to_string(),
+            ],
+        )
+        .expect("absolute worker program"),
+        config(Duration::from_secs(30)),
+    )
+    .with_depth(2);
+    // Clear the env before spawning, so a worker that still read
+    // `EVE_FANOUT_DEPTH` would see nothing and write "". The stamp
+    // now lives in the journal, so the worker reads it from there.
+    let previous = std::env::var("EVE_FANOUT_DEPTH").ok();
+    std::env::remove_var("EVE_FANOUT_DEPTH");
+    let report = fan
+        .run(&[spec("w1", "report the depth")], &StopFlag::new())
+        .expect("the fan-out runs");
+    match previous {
+        Some(value) => std::env::set_var("EVE_FANOUT_DEPTH", value),
+        None => {}
+    }
+    assert_eq!(
+        report.results.len(),
+        1,
+        "one worker, one result: {report:?}"
+    );
+    let seen = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert_eq!(
+        seen, "3",
+        "a fan-out at depth 2 stamps its workers 3 in the journal; \
+         clearing the env does not change that, because the stamp is \
+         in the parent's child journal, not in the worker's env"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

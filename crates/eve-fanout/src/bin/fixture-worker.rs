@@ -9,12 +9,13 @@
 //! appends is parsed and refused when it is malformed, exactly as a real
 //! worker would: a fan-out that pointed this fixture at the wrong place
 //! must fail loudly, not answer the wrong brief.
-use eve_fanout::{Brief, ERR_BRIEF, FANOUT_DEPTH_ENV, RUN_METHOD};
+use eve_fanout::{Brief, ERR_BRIEF, RUN_METHOD};
 use eve_plugin_api::{
     decode_frame, encode_frame, Frame, FrameKind, Payload, PluginProtocol, RpcError,
     MAX_FRAME_BYTES,
 };
 use std::io::{BufRead, Read, Write};
+use std::path::Path;
 
 const MAX_LINE: u64 = 1_048_576;
 
@@ -97,6 +98,42 @@ fn brief_echo(_method: &str, params: &[u8]) -> Result<Vec<u8>, RpcError> {
     let task = String::from_utf8_lossy(&brief.task);
     let first = task.lines().next().unwrap_or_default();
     Ok(format!("worker done: {first}\n").into_bytes())
+}
+
+/// Reads the depth the parent stamped on this worker from the
+/// `ChildStarted` record in the parent's child-journal for this
+/// worker. A user session has no parent and no child journal, which
+/// reads as depth 0 -- the trusted root the cap was designed around.
+/// A worker that deleted its own child journal has lost the stamp and
+/// the audit trail is the parent's own `Spawned` record, so a missing
+/// or unreadable journal also reads as depth 0: the fixture is here
+/// to verify the stamp is wired, not to police what the stamp says.
+///
+/// The child journal lives at `<parent_root>/handoffs/children/<session>`,
+/// where `<parent_root>` is the root that owns the `workers/<session>`
+/// directory this process is running under.
+fn read_stamped_depth(root: &Path, session: &str) -> String {
+    let Some(parent_root) = root.parent().and_then(|p| p.parent()) else {
+        return String::new();
+    };
+    let Ok(session_id) = eve_core::SessionId::new(session) else {
+        return String::new();
+    };
+    let journal_dir = parent_root
+        .join(eve_fanout::HANDOFF_DIR)
+        .join("children")
+        .join(session);
+    let Ok(records) = eve_subagents::read_records(&journal_dir, &session_id) else {
+        return String::new();
+    };
+    records
+        .iter()
+        .find_map(|record| match record {
+            eve_subagents::HandoffRecord::ChildStarted { depth, .. } => Some(*depth),
+            _ => None,
+        })
+        .unwrap_or(0)
+        .to_string()
 }
 
 /// Cooperative cancel: park until `eve/cancel` arrives, then settle the
@@ -223,19 +260,31 @@ fn main() {
             cancel_ack(&mut input, &mut out, &marker);
         }
         // Handshake, record the depth the parent stamped into this worker's
-        // environment, and exit. An empty file means the parent stamped
-        // nothing, which is the whole defect this mode exists to catch: the
-        // fan-out depth guard reads a variable only the parent can set, so
-        // an unwired stamp leaves every nested fan-out believing it is the
-        // first one.
+        // handoff journal, and exit. An empty file means the parent
+        // stamped nothing, which is the whole defect this mode exists to
+        // catch: the fan-out depth guard reads a record only the parent
+        // can write, so an unwired stamp leaves every nested fan-out
+        // believing it is the first one. Reading from the journal
+        // (rather than from a variable in this worker's own environment)
+        // is what makes the stamp parent-enforced -- a worker that
+        // clears its own env cannot clear the journal record its
+        // parent wrote.
         "record-depth" => {
             let marker = args.marker.expect("record-depth takes a --marker path");
+            let session_root = args
+                .session_root
+                .as_deref()
+                .expect("record-depth needs --session-root");
+            let session = args
+                .session
+                .as_deref()
+                .expect("record-depth needs --session");
             let mut protocol = serve_handshake(&mut input, &mut out);
             // Written before the call is read, so a missing stamp stays
             // distinguishable from a worker that never ran at all: an empty
             // file means the parent stamped nothing, a missing file means
             // nobody started.
-            let depth = std::env::var(FANOUT_DEPTH_ENV).unwrap_or_default();
+            let depth = read_stamped_depth(Path::new(session_root), session);
             std::fs::write(marker, depth).expect("record-depth writes the depth it saw");
             let Some(line) = read_line(&mut input, "fixture reads call") else {
                 std::process::exit(0);

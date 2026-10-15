@@ -46,15 +46,6 @@ pub const RUN_METHOD: &str = "subagent/run";
 /// Environment variable carrying the nesting depth of the session running
 /// a fan-out, stamped into every worker a fan-out starts.
 ///
-/// The name is the contract, and it is read on the host side by the crate
-/// that turns an operator's fan-out request into a [`Fanout`]: it sets
-/// [`Fanout::with_depth`] from this variable so a worker that hosts a
-/// session and runs a fan-out of its own continues the chain instead of
-/// restarting at depth 0. Unset or unparsable means a user session, which
-/// is depth 0. This crate owns the name because this crate is the one that
-/// writes it -- a reader that guessed the literal would drift from the
-/// writer, and the depth guard would silently stop binding.
-pub const FANOUT_DEPTH_ENV: &str = "EVE_FANOUT_DEPTH";
 /// Worker-reported code: the brief could not be read.
 pub const ERR_BRIEF: i32 = -32_010;
 /// Worker-reported code: the worker's own turn failed or was refused.
@@ -654,16 +645,16 @@ impl Fanout {
         let mut never_started: Vec<(SessionId, String)> = Vec::new();
         for item in begun.iter_mut() {
             let plugin = item.entry.plugin();
-            // The child's session is one level deeper than this fan-out, and
-            // it inherits that depth through its environment. Without the
-            // stamp the chain resets at every level: each nested fan-out
-            // reads a user-session depth 0, stamps its workers 1, and the
-            // cap refuses nothing but a depth the journal already shows as
-            // 1 -- so the guard is real but never reached.
-            let session = CancelSession::new(
-                Supervisor::new(self.config.supervise.clone())
-                    .with_child_env(FANOUT_DEPTH_ENV, self.spawn_depth().to_string()),
-            );
+            // The child's depth is stamped in its own handoff journal by
+            // the parent's `begin` (the `ChildStarted` record carries the
+            // depth the parent assigned). The child reads it back from
+            // there when it runs a fan-out of its own -- the env channel
+            // was a variable in the child's own environment, so a worker
+            // that can start any process could clear it and restart the
+            // chain at depth 0. The journal is the parent's authority,
+            // not the child's, so a worker can lie about what it reads
+            // but the lie is durably recorded against the real depth.
+            let session = CancelSession::new(Supervisor::new(self.config.supervise.clone()));
             let started = session
                 .supervisor()
                 .lock()

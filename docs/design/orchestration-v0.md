@@ -35,9 +35,18 @@ EVE-63 bounded handoff slice. When implemented, they remain parent-enforced:
 
 - Depth: children of children are allowed only while `depth <
   max_depth` (default 1 — a child may not spawn by default). Depth is
-  stamped on the spawn record; a spawn request arriving at the cap is
-  refused before any process exists, with the refusal journaled as
-  the child's terminal (`refused-depth`, no session created).
+  stamped on the spawn record and on the `ChildStarted` record the
+  parent writes into the child session's handoff journal before the
+  child starts; a spawn request arriving at the cap is refused before
+  any process exists, with the refusal journaled as the child's
+  terminal (`refused-depth`, no session created). The child reads
+  its depth from the journal, not from a variable in its own
+  environment, so the cap is parent-enforced: a worker that can
+  start any process can clear its own env but cannot rewrite the
+  record its parent wrote. The audit trail is the parent's
+  `Spawned` record, which carries the same depth the child was
+  stamped with; a child that lies about its depth is durably
+  recorded against the real one.
   **Held in the shipped fan-out by construction rather than by a cap:** a
   worker is a headless `eve worker` process whose approval catalog is never
   staged and which refuses a brief that is a session command, so it cannot

@@ -29,6 +29,7 @@ eve-goals = { path = "../eve-goals" }
 eve-fanout = { path = "../eve-fanout" }
 eve-queue = { path = "../eve-queue" }
 eve-eval = { path = "../eve-eval" }
+eve-subagents = { path = "../eve-subagents" }
 eve-tui = { path = "../eve-tui" }
 # The driver owns the terminal handle; eve-tui owns layout, render
 # and the restoration guard.
@@ -43,7 +44,6 @@ crossterm = "0.28.1"
 signal-hook = "0.3"
 
 [dev-dependencies]
-eve-subagents = { path = "../eve-subagents" }
 eve-test-support = { path = "../eve-test-support" }
 # The SIGINT-cancel test only needs the `libc::SIGINT` constant for its
 # exit-status assertion; the signal itself is delivered by a one-shot
