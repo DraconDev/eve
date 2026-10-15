@@ -6,6 +6,8 @@
 use eve_bash::{descriptors, manifest, CANCEL_EVENT, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, METHODS};
 use eve_core::ids::PluginId;
 use eve_supervise::{CallFailure, SuperviseConfig, Supervisor};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1052,4 +1054,71 @@ fn an_argv_with_a_space_runs_verbatim_in_a_workdir_with_a_space() {
     );
 
     std::fs::remove_dir_all(&scratch).ok();
+}
+
+/// A recycled pid is never signalled: the spawned `child.wait()`
+/// thread sets the reaped flag once the OS reaps the child, and the
+/// cancel path reads it before calling `kill_process_group`, so a
+/// different process that happened to be assigned the same numeric
+/// pid does not receive our signal. This matches the rule
+/// `eve-supervise/src/lib.rs:411-419` and `eve-git/src/lib.rs:418`
+/// already enforce, and this test for the exact call site in this
+/// crate proves the gate holds locally, by observing the process
+/// group the gate protects.
+///
+/// The scenario is the audit's: a live child (in its own process
+/// group) that has already been reaped by the spawned wait thread,
+/// whose pid is now free to be recycled. The gate must prevent the
+/// group signal from hitting whatever process owns that numeric pid.
+#[test]
+fn a_cancel_after_the_spawned_thread_reaped_is_a_no_op() {
+    use eve_plugin_api::approval::PolicyRule;
+    let _ = PolicyRule::Allow;
+
+    // A real child in its own process group, held alive by a pipe it
+    // blocks reading on, so the test controls exactly when it exits.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("sleep spawns");
+    let pid = child.id();
+
+    // Mark the call reaped the way the spawned `child.wait()` thread
+    // does after the child exits. The pid is then free to be recycled.
+    let cancel = eve_bash::CancelState::new();
+    cancel.set_pid(pid);
+    cancel.mark_reaped();
+
+    // The cancel call is the test: with the reaped flag set, the
+    // group signal is skipped, so the process group `pid` still
+    // belongs to the live child. Signal it after the cancel to
+    // prove the gate held — if cancel had signalled, the child
+    // would already be dead and the signal would be a no-op.
+    cancel.cancel();
+
+    assert!(
+        cancel.is_reaped(),
+        "the reaped gate is observable to callers"
+    );
+    // The child is still running: `kill -0` (signal 0) queries
+    // existence without killing. A reaped-then-signalled group
+    // would have left the child dead.
+    let probe = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 -{pid} 2>/dev/null && echo alive"))
+        .output()
+        .expect("probe runs");
+    let out = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        out.trim() == "alive",
+        "the group still exists after a reaped cancel: {out:?} (pid {pid} alive)"
+    );
+
+    // Cleanup the real child.
+    let _ = child.kill();
+    let _ = child.wait();
 }

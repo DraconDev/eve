@@ -337,6 +337,15 @@ pub fn parse_params(raw: &[u8]) -> Result<Params, RpcError> {
 pub struct CancelState {
     pid: Mutex<Option<u32>>,
     cancelled: std::sync::atomic::AtomicBool,
+    /// Set by the spawned `child.wait()` thread once the OS has
+    /// reaped the child. After that, the stored pid is free to be
+    /// recycled to a different process, so any group signal must not
+    /// fire — a recycled pid's group id is not ours. This matches
+    /// `eve-supervise/src/lib.rs:411-419` and
+    /// `eve-git/src/lib.rs:418`, which gate `kill_process_group` on
+    /// the same liveness check. `Arc` so the spawned wait thread can
+    /// set it without a fresh `Mutex`.
+    reaped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CancelState {
@@ -345,11 +354,36 @@ impl CancelState {
         Self::default()
     }
 
+    /// A flag the cancel path can read without a fresh mutex.
+    fn reaped(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.reaped.clone()
+    }
+
+    /// Whether the spawned `child.wait()` thread has reaped the child.
+    /// Public for the recycled-pid regression test in `tests/sh.rs`,
+    /// and useful to callers that want to know if a group signal could
+    /// hit a recycled pid.
+    pub fn is_reaped(&self) -> bool {
+        self.reaped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Marks the child as reaped. The spawned `child.wait()` thread
+    /// uses this through the `Arc` handle from [`Self::reaped`];
+    /// other callers should not need it.
+    pub fn mark_reaped(&self) {
+        self.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Supervisor-requested cancel: flag first, then group-kill
-    /// whatever pid is stored (if any).
+    /// whatever pid is stored (if any). The signal runs only if the
+    /// child has not yet been reaped; a recycled pid is never
+    /// signalled.
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Ok(guard) = self.pid.lock() {
             if let Some(pid) = *guard {
                 kill_group(pid);
@@ -358,14 +392,14 @@ impl CancelState {
     }
 
     /// Records the spawned pgid; kills immediately when a cancel
-    /// already landed.
+    /// already landed, if the child has not yet been reaped.
     pub fn set_pid(&self, pid: u32) {
         let kill = {
             let mut guard = self.pid.lock().expect("pid lock");
             *guard = Some(pid);
             self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
         };
-        if kill {
+        if kill && !self.reaped.load(std::sync::atomic::Ordering::SeqCst) {
             kill_group(pid);
         }
     }
@@ -528,6 +562,7 @@ fn spawn_reporting(
     let mut child = cmd.spawn().map_err(io)?;
     let pid = child.id();
     cancel.set_pid(pid);
+    let reaped = cancel.reaped();
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let shared = Arc::new(Mutex::new(Shared {
@@ -546,6 +581,7 @@ fn spawn_reporting(
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let status = child.wait();
+        reaped.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = status_tx.send(status);
     });
     match status_rx.recv_timeout(timeout) {
@@ -585,7 +621,15 @@ fn spawn_reporting(
             Err(io(error))
         }
         Err(_) => {
-            kill_group(pid);
+            // recv_timeout fired: by the time we get here the
+            // `child.wait()` thread is racing to finish, and may
+            // already have done so — the pid is then free to be
+            // recycled to a different process. Gate the group signal
+            // on the reaped flag the wait thread sets; a recycled
+            // pid's group id is not ours to signal.
+            if !cancel.reaped.load(std::sync::atomic::Ordering::SeqCst) {
+                kill_group(pid);
+            }
             // SIGKILL cannot be caught: the waiter thread's send is
             // now prompt, so this recv is bounded by process death,
             // not by the original deadline. The outer timeout caps
