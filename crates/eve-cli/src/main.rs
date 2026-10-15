@@ -3392,7 +3392,10 @@ fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
         Ok(response) if response.status == 200 => {
             match parse_registry_ids(provider, &response.body) {
                 Ok(ids) if !ids.is_empty() => {
-                    session::write_model_cache(provider, &ids);
+                    session::write_model_cache(provider, &ids).unwrap_or_else(|error| {
+                        eprintln!("catalog cache write: {error}");
+                        std::process::exit(1);
+                    });
                     session::write_catalog_meta(provider, now_unix_secs(), url);
                     let rates = extract_overlay_rates(provider, &response.body);
                     if !rates.is_empty() {
@@ -3590,7 +3593,10 @@ fn run_models(provider: &str, force_refresh: bool) {
         std::process::exit(1);
     });
     let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-    session::write_model_cache(provider, &ids);
+    session::write_model_cache(provider, &ids).unwrap_or_else(|error| {
+        eprintln!("catalog cache write: {error}");
+        std::process::exit(1);
+    });
     for id in &ids {
         println!("{id}");
     }

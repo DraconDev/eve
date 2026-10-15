@@ -6916,12 +6916,31 @@ impl ChatSession {
         match adapter.list_models() {
             Ok(models) => {
                 let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
-                write_model_cache(name, &ids);
-                self.view.push_system(&format!(
-                    "{} model(s) cached for {name} — pick one",
-                    ids.len()
-                ));
-                self.open_model_picker()
+                match write_model_cache(name, &ids) {
+                    Ok(()) => {
+                        self.view.push_system(&format!(
+                            "{} model(s) cached for {name} — pick one",
+                            ids.len()
+                        ));
+                        self.open_model_picker()
+                    }
+                    Err(error) => {
+                        // The cache write failed (read-only `~/.config/eve`,
+                        // full disk, immutable bit) after the model fetch
+                        // itself succeeded. The neighbouring fetch-failure
+                        // arm degrades to a view line; the cache write must
+                        // do the same — killing the process would abandon
+                        // the session's journal and `ui-state`. The fetched
+                        // ids are still in memory; the operator can pick
+                        // one and the live pair will list it on the next
+                        // round, and `/model` will retry the cache write.
+                        self.view.push_system(&format!(
+                            "models fetch succeeded for {name} but cache write failed: {error} — \
+                             check the key with `eve auth check {name}` and disk space in `~/.config/eve`"
+                        ));
+                        KeyResult::redraw()
+                    }
+                }
             }
             Err(error) => {
                 self.view.push_system(&format!(
@@ -8018,7 +8037,15 @@ pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::Hash
 /// Writes the `{"ids": [...]}` cache both catalog paths share.
 /// Registry and vendor agree on bytes so `/model` and the web
 /// never care which refresh wrote them.
-pub(crate) fn write_model_cache(provider: &str, ids: &[String]) {
+///
+/// Returns the I/O error to the caller — the live session
+/// call site degrades to a view line, and the one-shot `eve
+/// models` paths surface it through their existing
+/// `eprintln` + `exit(1)` shell. The function itself does
+/// not call `std::process::exit` so a cache write failure
+/// cannot kill a running session from inside the TUI
+/// event loop.
+pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Result<()> {
     let mut cached = String::from("{\"ids\":[");
     for (index, id) in ids.iter().enumerate() {
         if index > 0 {
@@ -8032,15 +8059,10 @@ pub(crate) fn write_model_cache(provider: &str, ids: &[String]) {
     cached.push_str("]}");
     let cache = catalog_path(provider);
     if let Some(parent) = cache.parent() {
-        std::fs::create_dir_all(parent).unwrap_or_else(|error| {
-            eprintln!("catalog cache dir: {error}");
-            std::process::exit(1);
-        });
+        std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&cache, cached).unwrap_or_else(|error| {
-        eprintln!("catalog cache write: {error}");
-        std::process::exit(1);
-    });
+    std::fs::write(&cache, cached)?;
+    Ok(())
 }
 
 /// Pricing overlay path: registry price rows for one provider,
@@ -15501,7 +15523,7 @@ mod tests {
             "m1".to_string(),
             "model with spaces & \"quotes\"".to_string(),
         ];
-        write_model_cache("mock", &ids);
+        write_model_cache("mock", &ids).expect("write_model_cache writes the cache");
         assert_eq!(
             read_catalog("mock"),
             ids,
@@ -15509,7 +15531,7 @@ mod tests {
         );
         // Dashed providers land in the underscored file the picker
         // reads, or the picker would show a stale cache forever.
-        write_model_cache("mock-b", &ids);
+        write_model_cache("mock-b", &ids).expect("write_model_cache writes the cache");
         assert_eq!(
             read_catalog("mock-b"),
             ids,
@@ -15518,6 +15540,50 @@ mod tests {
         assert!(
             home.as_path().join("catalog-mock_b.json").is_file(),
             "the dashed provider lands in the underscored file the picker reads"
+        );
+    }
+
+    /// A cache-write failure from inside a live session must return
+    /// an `Err` to the caller — not `std::process::exit(1)`. The
+    /// pre-fix `write_model_cache` called `eprintln` + `exit(1)` on
+    /// every I/O failure, which from a Ctrl+L "fetching models for
+    /// <provider>" hit would kill the whole `eve` process mid-turn:
+    /// no `agent_loop` drop, no `persist_ui_state`, the journal
+    /// abandoned. The function now returns `Result`, the live
+    /// call site degrades to a view line, and the one-shot
+    /// `eve models` paths surface it through their existing
+    /// `eprintln` + `exit(1)` shell.
+    ///
+    /// The test makes the cache's parent directory un-creatable by
+    /// placing a regular file at the path the catalog dir would
+    /// resolve to. `create_dir_all` then fails with `NotADirectory`
+    /// and the function must surface it as `Err`, not as a process
+    /// exit — the assertion that the live process is still alive
+    /// is implicit: if the function still called `exit(1)`, this
+    /// test would terminate the test runner instead of returning.
+    #[test]
+    fn write_model_cache_returns_an_error_on_a_failed_write_instead_of_exiting() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let scratch = scratch();
+        // Place a regular file where the catalog dir's `create_dir_all`
+        // would land. Any sub-path of the scratch is fine; the
+        // function joins the catalog dir onto the scratch's child,
+        // so the catalog's parent is the regular file we just
+        // wrote.
+        let blocker = scratch.as_path().join("a_regular_file");
+        std::fs::write(&blocker, b"a regular file, not a directory").expect("blocker writes");
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            blocker.join("credentials.env"),
+        );
+        let ids = vec!["m1".to_string()];
+        // If the function still called `exit(1)` on a write failure,
+        // the test would terminate here. The `Err` return is the
+        // contract the live call site depends on.
+        let outcome = write_model_cache("mock", &ids);
+        assert!(
+            outcome.is_err(),
+            "cache write under a non-directory parent must return Err, not exit"
         );
     }
 
