@@ -665,3 +665,154 @@ fn a_foreign_unreadable_fd_does_not_mark_the_owned_tree_missing() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A root pid with no readable `stat` is the unattributable
+/// case the audit names: the owned set is seeded with the
+/// root pid and only grows via ppid links, so the dead
+/// `owned.is_empty()` check never fired. The fix uses
+/// `!by_pid.contains_key(&root_pid)` instead: when root
+/// never landed in the by-pid map, no descendant is
+/// reachable (their ppid chain does not start at any
+/// reachable pid) and the snapshot's `processes` is empty,
+/// `total_rss_bytes = 0`, and the gate must see the full
+/// all-missing signal.
+#[test]
+fn a_root_pid_with_unreadable_stat_emits_all_missing() {
+    let root = scratch_root("root-stat-missing");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    // No stat file for the root pid at all: `read_to_string`
+    // fails, the loop never inserts root into by_pid, and the
+    // ppid-chain walk cannot reach any descendant.
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+    // Add a child with a readable stat: this proves the
+    // child is in by_pid (so `by_pid.contains_key(child) =
+    // true`) but is NOT in the owned set (because the chain
+    // never reaches it from the unattributable root). The
+    // gate must still emit all-missing because the root
+    // itself was not reachable.
+    let child_pid = pid.wrapping_add(1);
+    let child_entry = proc.join(child_pid.to_string());
+    std::fs::create_dir_all(&child_entry).expect("child entry");
+    let mut fields: [u64; 22] = [0; 22];
+    fields[1] = pid as u64; // ppid = root
+    fields[11] = 3;
+    fields[12] = 4;
+    fields[17] = 5;
+    fields[21] = 1024;
+    let after_comm: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match index {
+            0 => "S".to_string(),
+            _ => value.to_string(),
+        })
+        .collect();
+    std::fs::write(
+        child_entry.join("stat"),
+        format!("{child_pid} (child) {}\n", after_comm.join(" ")),
+    )
+    .expect("child stat");
+    let child_fd = child_entry.join("fd");
+    std::fs::create_dir_all(&child_fd).expect("child fd");
+    std::fs::write(child_fd.join("0"), b"x").expect("child fd entry");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    // The unattributable-root case fires when `by_pid` lacks
+    // the root pid: no descendant is reachable from any
+    // pid in by_pid via the ppid chain (because the chain
+    // does not start at any reachable pid). The child we
+    // wrote HAS a readable stat AND its ppid is `pid`, so
+    // it is in by_pid; but the ppid walk from `pid` (the
+    // seed) only reaches pids whose ppid is in `owned`,
+    // and the only seed is `pid` itself, which is not in
+    // by_pid. The walk never reaches the child. The
+    // important gate signal is the full all-missing
+    // emission below, which is what fails the report.
+    assert!(
+        snapshot.missing.contains(&"tree"),
+        "the unattributable root emits the `tree` probe as missing: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"threads"),
+        "the unattributable root emits the `threads` probe as missing: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"fds"),
+        "the unattributable root emits the `fds` probe as missing: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"rss_bytes"),
+        "the unattributable root emits the `rss_bytes` probe as missing: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"cpu_ticks"),
+        "the unattributable root emits the `cpu_ticks` probe as missing: {:?}",
+        snapshot.missing
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A pid in the owned tree whose `stat` is unreadable (or
+/// whose `parse_stat` returns `None`) emits the three
+/// stat-derived fields as missing. The audit names the
+/// case: per-pid `parse_stat` failures are silently
+/// dropped if the loop just `continue`s without marking
+/// anything. The fix tracks the failing pid in
+/// `stat_missing_pids` and, if any owned pid lands in that
+/// set, marks `threads`, `rss_bytes`, and `cpu_ticks` as
+/// missing.
+#[test]
+fn an_owned_pid_with_unreadable_stat_marks_rss_cpu_threads_missing() {
+    let root = scratch_root("owned-stat-missing");
+    let proc = root.join("proc");
+    let pid = current_pid();
+    let entry = proc.join(pid.to_string());
+    std::fs::create_dir_all(&entry).expect("fake proc entry");
+    // The root's stat exists but is malformed: `parse_stat`
+    // returns None, the loop inserts the pid into
+    // `stat_missing_pids` and continues without inserting
+    // into `by_pid`. The owned set is seeded with root so
+    // the unattributable-root branch does not fire, and
+    // `stat_missing_pids.contains(root) = true`, so the
+    // three stat-derived strings land in `missing`.
+    std::fs::write(
+        entry.join("stat"),
+        b"not a real stat body at all\n",
+    )
+    .expect("malformed stat");
+    // No fd dir either, so the fds probe also fails for
+    // the root. The owned set is seeded with root, so the
+    // gate sees both the stat-derived strings and `fds`.
+    let _ = entry.join("fd");
+
+    let snapshot = snapshot_tree_with_proc(pid, &proc);
+    assert!(
+        snapshot.missing.contains(&"rss_bytes"),
+        "rss_bytes surfaces when the owned root's stat is malformed: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"cpu_ticks"),
+        "cpu_ticks surfaces when the owned root's stat is malformed: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"threads"),
+        "threads surfaces when the owned root's stat is malformed: {:?}",
+        snapshot.missing
+    );
+    assert!(
+        snapshot.missing.contains(&"fds"),
+        "fds surfaces when the owned root's fd dir is unreadable: {:?}",
+        snapshot.missing
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}

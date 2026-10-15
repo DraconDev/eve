@@ -1,6 +1,7 @@
 //! Scenario runner: sustained load, lag/resync observation,
 //! snapshot failure, and quota saturation under one report.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -205,8 +206,11 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     // and the `.unwrap_or(0)` here is correct because the gate
     // is upstream — `ScenarioReport::evaluate`
     // (`crates/eve-soak/src/report.rs`) cross-links the resource
-    // verdicts with `warm.missing` and `end.missing` and fails
-    // the run when a probe was absent. The fallback to 0 is the
+    // verdicts with `missing`, where `missing` is the union of
+    // `warm.missing`, `end.missing`, `before.missing`, and any
+    // per-pid tick-Nones from `sample_ticks` (built by
+    // `union_missing` at the call site). The gate fails the
+    // run when the union is non-empty. The fallback to 0 is the
     // honest "we did not measure" value the gate then refuses to
     // count as a pass.
     let fds_start = warm
@@ -309,9 +313,16 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     // gate that catches this is upstream in
     // `ScenarioReport::evaluate`: the `idle_cpu` verdict is now
     // `cpu_measured && idle_cpu_pct < threshold`, where
-    // `cpu_measured = !end.missing.contains(&"cpu_ticks")`. The
-    // 0.0 below is the honest "we did not measure" placeholder the
-    // gate then refuses to count.
+    // `cpu_measured = !missing.contains(&"cpu_ticks")` and
+    // `missing` is the union of `warm.missing`, `end.missing`,
+    // `before.missing`, and any per-pid tick-Nones from
+    // `sample_ticks` (built by `union_missing` further below).
+    // The `before` snapshot's missing list is the direct signal
+    // for the idle window; the tick-Nones add an extra signal
+    // for pids whose `stat` was readable in `before.processes`
+    // but whose tick sample was unreadable in either window.
+    // The 0.0 below is the honest "we did not measure"
+    // placeholder the gate then refuses to count.
     let owned: Vec<u32> = before.processes.iter().map(|p| p.pid).collect();
     let ticks_before = sample_ticks(&owned);
     std::thread::sleep(QUIESCE);
@@ -324,6 +335,8 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     }
     // Fraction of one core accrued while idle, in percent.
     let idle_cpu_pct = (delta as f64) / TICKS_PER_SECOND / QUIESCE.as_secs_f64() * 100.0;
+
+    let missing = union_missing(&warm, &end, &before, &ticks_before, &ticks_after);
 
     // Snapshot failure first: oversize skips before any I/O.
     let store = SnapshotStore::open(&root.join("core.snapshots")).expect("store opens");
@@ -497,7 +510,7 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
         clean_shutdown,
         storage,
         first_rejection,
-        end.missing,
+        missing,
     )
 }
 
@@ -515,4 +528,181 @@ pub fn fixture_good_path() -> PathBuf {
 /// Exposes the segments dir helper for report tests.
 pub fn _segments_dir(root: &Path) -> PathBuf {
     root.join("segments")
+}
+
+/// Unions every probe-failure signal the soak scenario can
+/// produce into the single `Vec<&'static str>` the gate
+/// consumes. The scenario takes three snapshots — `warm`
+/// (post-warmup baseline), `end` (close of load), and
+/// `before` (open of the idle window) — and the
+/// `sample_ticks` calls in the idle window. Each can fail
+/// independently: a transient `/proc` hiccup, a child that
+/// exits between snapshots, a `parse_stat` regression, a
+/// per-pid tick-read failure. Only the union covers the
+/// audit's failure sequence, because any one of them can
+/// set a measurement to the silent-zero placeholder
+/// (`rss_warm = 0`, `fds_start = 0`, `fds_end = 0`, `delta
+/// = 0`, `idle_cpu_pct = 0.0`) that the gate must then
+/// refuse to count as a pass.
+///
+/// The tick path's per-pid `None`s are added too: a pid
+/// whose tick sample is unreadable in either the before or
+/// after window contributes 0 to the idle delta and would
+/// otherwise silently pass with `idle_cpu_pct = 0.0`. The
+/// output is sorted so the rendered `missing: ...` line is
+/// stable for tests and reviewer eyes, and the duplicates
+/// that come from three snapshots agreeing on the same
+/// probe name are collapsed.
+pub fn union_missing(
+    warm: &eve_observe::process::TreeSnapshot,
+    end: &eve_observe::process::TreeSnapshot,
+    before: &eve_observe::process::TreeSnapshot,
+    ticks_before: &[(u32, Option<u64>)],
+    ticks_after: &[(u32, Option<u64>)],
+) -> Vec<&'static str> {
+    let mut missing: BTreeSet<&'static str> = BTreeSet::new();
+    missing.extend(warm.missing.iter().copied());
+    missing.extend(end.missing.iter().copied());
+    missing.extend(before.missing.iter().copied());
+    for ((_, was), (_, now)) in ticks_before.iter().zip(ticks_after.iter()) {
+        if was.is_none() || now.is_none() {
+            // A pid whose tick sample was unreadable in
+            // either window: the per-pid cpu_ticks probe is
+            // not trustworthy for that pid, and the soak's
+            // idle delta is a partial sum over the owned
+            // tree. The gate must see the missing signal.
+            missing.insert("cpu_ticks");
+        }
+    }
+    missing.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::union_missing;
+    use eve_observe::process::TreeSnapshot;
+
+    fn empty_snapshot() -> TreeSnapshot {
+        TreeSnapshot {
+            root_pid: 1,
+            processes: Vec::new(),
+            missing: Vec::new(),
+            total_rss_bytes: 0,
+        }
+    }
+
+    /// The audit's named failure sequence on a single snapshot
+    /// is preserved by the union: a `warm` failure alone is
+    /// enough to fail the gate even if `end` and `before`
+    /// come back clean.
+    #[test]
+    fn a_warm_snapshot_failure_alone_makes_the_gate_fail() {
+        let warm = TreeSnapshot {
+            missing: vec!["rss_bytes", "fds", "cpu_ticks", "threads", "tree"],
+            ..empty_snapshot()
+        };
+        let end = empty_snapshot();
+        let before = empty_snapshot();
+        let missing = union_missing(&warm, &end, &before, &[], &[]);
+        assert!(
+            missing.contains(&"rss_bytes"),
+            "warm's rss_bytes failure surfaces in the union: {missing:?}"
+        );
+        assert!(
+            missing.contains(&"fds"),
+            "warm's fds failure surfaces in the union: {missing:?}"
+        );
+        assert!(
+            !missing.is_empty(),
+            "the union of one failing snapshot is non-empty: {missing:?}"
+        );
+    }
+
+    /// The idle path's per-pid tick-None is a probe failure
+    /// even when no `TreeSnapshot` was missing. The audit
+    /// specifically names the path: `sample_ticks` returning
+    /// `None` for a pid leaves `delta` unchanged, and the
+    /// gate must see the missing signal.
+    #[test]
+    fn a_tick_none_in_either_window_marks_cpu_ticks_missing() {
+        let warm = empty_snapshot();
+        let end = empty_snapshot();
+        let before = empty_snapshot();
+        // The before window reads the root pid successfully;
+        // the after window cannot (e.g. the pid exited
+        // between snapshots, or `/proc/<pid>/stat` became
+        // unreadable).
+        let ticks_before: Vec<(u32, Option<u64>)> = vec![(42, Some(10))];
+        let ticks_after: Vec<(u32, Option<u64>)> = vec![(42, None)];
+        let missing = union_missing(&warm, &end, &before, &ticks_before, &ticks_after);
+        assert!(
+            missing.contains(&"cpu_ticks"),
+            "tick None in the after window surfaces as missing: {missing:?}"
+        );
+    }
+
+    /// Symmetric to the after-None case: a tick None in the
+    /// before window alone is enough to surface the missing
+    /// signal. The two `Option`s are independently
+    /// trustworthy, so the union is conservative on either
+    /// side.
+    #[test]
+    fn a_tick_none_in_the_before_window_alone_marks_cpu_ticks_missing() {
+        let warm = empty_snapshot();
+        let end = empty_snapshot();
+        let before = empty_snapshot();
+        let ticks_before: Vec<(u32, Option<u64>)> = vec![(42, None)];
+        let ticks_after: Vec<(u32, Option<u64>)> = vec![(42, Some(15))];
+        let missing = union_missing(&warm, &end, &before, &ticks_before, &ticks_after);
+        assert!(
+            missing.contains(&"cpu_ticks"),
+            "tick None in the before window surfaces as missing: {missing:?}"
+        );
+    }
+
+    /// Three snapshots with disjoint missing lists: the union
+    /// carries the full set. This is the cross-snapshot
+    /// contract the audit names — a transient `warm`
+    /// failure alone, a `before` failure alone, and a tick
+    /// failure in the idle window all add up to a single
+    /// load-bearing `missing` argument to the gate.
+    #[test]
+    fn the_union_collects_every_signal_across_all_three_snapshots_and_ticks() {
+        let warm = TreeSnapshot {
+            missing: vec!["rss_bytes"],
+            ..empty_snapshot()
+        };
+        let end = TreeSnapshot {
+            missing: vec!["fds"],
+            ..empty_snapshot()
+        };
+        let before = TreeSnapshot {
+            missing: vec!["threads"],
+            ..empty_snapshot()
+        };
+        let ticks_before: Vec<(u32, Option<u64>)> = vec![(7, Some(1))];
+        let ticks_after: Vec<(u32, Option<u64>)> = vec![(7, None)];
+        let missing = union_missing(&warm, &end, &before, &ticks_before, &ticks_after);
+        assert!(missing.contains(&"rss_bytes"), "warm signal: {missing:?}");
+        assert!(missing.contains(&"fds"), "end signal: {missing:?}");
+        assert!(missing.contains(&"threads"), "before signal: {missing:?}");
+        assert!(missing.contains(&"cpu_ticks"), "tick signal: {missing:?}");
+        assert_eq!(missing.len(), 4, "no spurious duplicates: {missing:?}");
+    }
+
+    /// A clean run on an honest host produces an empty
+    /// union: every snapshot is clean, every tick sample
+    /// reads back `Some(_)`, the gate sees an empty
+    /// `missing` and passes on the missing-axis as well as
+    /// the threshold axis.
+    #[test]
+    fn a_clean_run_unions_to_an_empty_missing_list() {
+        let warm = empty_snapshot();
+        let end = empty_snapshot();
+        let before = empty_snapshot();
+        let ticks_before: Vec<(u32, Option<u64>)> = vec![(1, Some(10)), (2, Some(20))];
+        let ticks_after: Vec<(u32, Option<u64>)> = vec![(1, Some(11)), (2, Some(22))];
+        let missing = union_missing(&warm, &end, &before, &ticks_before, &ticks_after);
+        assert!(missing.is_empty(), "clean run -> empty union: {missing:?}");
+    }
 }

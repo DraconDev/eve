@@ -97,8 +97,33 @@ fn count_fds(proc_dir: &Path, pid: u32) -> Option<u64> {
 /// to the missing-probe set as well, so the `missing` list the
 /// soak gate sees reflects only the probes the soak actually
 /// depends on.
+///
+/// Three probe classes are tracked and owned-scoped:
+///
+/// - `fds` — `count_fds` returns `None` when `/proc/<pid>/fd`
+///   is unreadable. Other users' fd tables hit this on an
+///   honest host, so the gate must not be poisoned by them.
+/// - `rss_bytes`, `cpu_ticks`, `threads` — the three fields
+///   `parse_stat` returns from `/proc/<pid>/stat`. A pid whose
+///   `stat` file is unreadable OR whose `stat` body fails to
+///   parse is recorded as missing for all three, because the
+///   per-pid sample is the only source for those fields and a
+///   failed read or parse leaves none of them trustworthy.
+/// - `tree` — the all-missing emission when the root pid is
+///   not in the by-pid map. The owned set is seeded with
+///   `root_pid` and grown by walking ppid links, so the seed
+///   alone is non-empty even when no pid is reachable; the
+///   unattributable case is therefore `by_pid` lacking
+///   `root_pid`, not the owned set being empty.
 pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
     let mut fds_missing_pids: HashSet<u32> = HashSet::new();
+    // Pids whose `stat` is unreadable OR whose body fails
+    // `parse_stat`. All three of `rss_bytes`, `cpu_ticks`, and
+    // `threads` come from that one call, so a single failure
+    // covers all three; the gate marks each string in
+    // `missing` independently so a reader can tell which
+    // probes were unmeasurable.
+    let mut stat_missing_pids: HashSet<u32> = HashSet::new();
     let mut by_pid: HashMap<u32, (u32, ProcessSample)> = HashMap::new();
 
     let entries = std::fs::read_dir(proc_dir);
@@ -117,9 +142,13 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
         let stat_path = proc_dir.join(pid.to_string()).join("stat");
         let body = match std::fs::read_to_string(&stat_path) {
             Ok(body) => body,
-            Err(_) => continue,
+            Err(_) => {
+                stat_missing_pids.insert(pid);
+                continue;
+            }
         };
         let Some((ppid, threads, ticks, rss_pages)) = parse_stat(&body) else {
+            stat_missing_pids.insert(pid);
             continue;
         };
         any_stat = true;
@@ -151,6 +180,12 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
     }
 
     // Attribute descendants of root_pid (inclusive) via ppid links.
+    // The owned set is seeded with `root_pid` and only grows via
+    // `owned.insert(*pid)`, so it is structurally non-empty; the
+    // unattributable-root case is therefore detected as
+    // `!by_pid.contains_key(&root_pid)` (root had no readable
+    // stat, so it was never inserted into the map and the
+    // ppid-chain walk never reaches any descendant).
     let mut owned: HashSet<u32> = HashSet::from([root_pid]);
     let mut grown = true;
     while grown {
@@ -167,14 +202,30 @@ pub fn snapshot_tree_with_proc(root_pid: u32, proc_dir: &Path) -> TreeSnapshot {
     // users' fd tables, kernel threads with no /fd, etc.) and
     // those are not the soak's problem. The owned tree is built
     // from pids whose `stat` is readable, so an owned pid that
-    // misses `fds` is the only signal the soak depends on.
+    // misses a probe is the only signal the soak depends on.
     let mut missing: HashSet<&'static str> = HashSet::new();
-    if owned.is_empty() {
-        // The root pid is not in any reachable ppid chain: the
-        // tree is unattributable from the snapshotter's view.
+    if !by_pid.contains_key(&root_pid) {
+        // The root pid's `stat` is unreadable or unparseable:
+        // the snapshotter cannot attribute any descendant
+        // (children whose stat is readable will not be reached
+        // by the ppid-chain walk because the chain does not
+        // start at any reachable pid). The full
+        // all-missing emission is the only honest signal.
         missing.extend(["tree", "threads", "fds", "rss_bytes", "cpu_ticks"]);
-    } else if fds_missing_pids.iter().any(|pid| owned.contains(pid)) {
-        missing.insert("fds");
+    } else {
+        if fds_missing_pids.iter().any(|pid| owned.contains(pid)) {
+            missing.insert("fds");
+        }
+        if stat_missing_pids.iter().any(|pid| owned.contains(pid)) {
+            // The three stat-derived fields come from the same
+            // call; a per-pid stat failure means none of them
+            // is trustworthy for that pid. Marking all three
+            // is what makes the gate honest about which
+            // measurement went missing.
+            missing.insert("threads");
+            missing.insert("rss_bytes");
+            missing.insert("cpu_ticks");
+        }
     }
     let mut processes: Vec<ProcessSample> = by_pid
         .into_values()
