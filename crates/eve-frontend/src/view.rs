@@ -2231,8 +2231,19 @@ impl DiffView {
     /// declined diff never applied, so `/diff` must not show it later.
     /// The overlay's open state is the caller's (rejection closes,
     /// approval leaves it on the applied change).
+    ///
+    /// `scroll` is reset to zero alongside the truncation, matching
+    /// `show` and `open` — a scroll the caller set against the old,
+    /// longer row list now points past the end of the new list, and
+    /// `draw_diff`'s `.skip(scroll)` would render a blank body and a
+    /// nonsense position label. The cheap, consistent fix is the
+    /// same reset the other entry points use, so any caller that
+    /// shrinks without closing (today: none in the workspace; the
+    /// one caller at `crates/eve-cli/src/session.rs:4170` does close
+    /// after) still gets a sane view.
     pub fn truncate_rows(&mut self, len: usize) {
         self.rows.truncate(len);
+        self.scroll = 0;
     }
 
     pub fn close(&mut self) {
@@ -3055,5 +3066,66 @@ mod line_fit_tests {
         assert_eq!(display_width("中aあ"), 5);
         // Empty: 0.
         assert_eq!(display_width(""), 0);
+    }
+}
+
+mod diff_view_tests {
+    use super::DiffView;
+
+    /// `truncate_rows` shrinks the row list, but the audit found it
+    /// left `scroll` untouched. A scroll the caller set against the
+    /// old, longer row list now points past the end of the new list,
+    /// and `draw_diff`'s `.skip(scroll)` (`crates/eve-tui/src/render.rs:91`)
+    /// turns the stale offset into a blank body and a nonsense
+    /// position label. The fix resets `scroll` to 0 alongside the
+    /// truncation, matching `show` and `open` (`view.rs:2214, 2231`).
+    /// This test pins the contract end-to-end.
+    #[test]
+    fn truncate_rows_resets_a_stale_scroll_so_the_render_window_still_fits() {
+        let mut diff = DiffView::default();
+        // Build a multi-row diff. `show` resets scroll to 0.
+        diff.show(
+            "a.txt",
+            "old1\nold2\nold3\nold4\n",
+            "new1\nnew2\nnew3\nnew4\n",
+        );
+        // Push the scroll past row 0 using `scroll_to(row, height)`
+        // with `height = 1`, which gives `reach = rows.len() - 0`,
+        // so the clamp upper is the row count and the target is
+        // accepted. With `scroll_by(3, 100)`, `reach(100)` is
+        // `rows.len() - 99` which saturates to 0 and clamps the
+        // target to 0, so `scroll_by` is a no-op — `scroll_to`
+        // is the right tool here.
+        diff.scroll_to(2, 1);
+        let before = diff.scroll();
+        assert!(before > 0, "fixture sanity: scroll must move: {before}");
+
+        // Now shrink the row list without closing. The fix resets
+        // scroll to 0; the old code left it at the stale value, so
+        // `draw_diff`'s `.skip(scroll)` would render a blank body.
+        // Truncate to 0 rows: a scroll that was 2 is now stale
+        // because there are zero rows, and `.skip(2)` on an empty
+        // iterator is a blank body with the audit's "nonsense
+        // position label".
+        diff.truncate_rows(0);
+        assert_eq!(
+            diff.scroll(),
+            0,
+            "truncate_rows must reset a now-stale scroll: got {}",
+            diff.scroll()
+        );
+        assert_eq!(diff.rows().len(), 0, "rows were truncated to 0");
+    }
+
+    /// The reset is symmetric: `truncate_rows` from a scroll=0 view
+    /// is a no-op for scroll, and truncating to the current length
+    /// is a no-op for rows.
+    #[test]
+    fn truncate_rows_is_a_noop_for_scroll_when_scroll_was_already_zero() {
+        let mut diff = DiffView::default();
+        diff.show("a.txt", "x\ny\nz\n", "1\n2\n3\n");
+        assert_eq!(diff.scroll(), 0, "fixture sanity: show resets scroll");
+        diff.truncate_rows(2);
+        assert_eq!(diff.scroll(), 0, "scroll stays 0 when it was already 0");
     }
 }
