@@ -140,9 +140,24 @@ impl TrustStore {
         self.entries.get(canonical).copied()
     }
 
-    /// Records a decision for a canonical project path.
-    pub fn set(&mut self, canonical: String, trust: Trust) {
+    /// Records a decision for a canonical project path. The key is
+    /// validated at the prompt, not at `save`: an answer carrying a
+    /// newline or `=` would otherwise be silently dropped from the
+    /// file at the next `save` (`load` splits on the first `=` and on
+    /// newlines, which aliased one project's decision onto another
+    /// or made the whole store unreadable). Returning `Result` here
+    /// makes that refuse loud and at the call site — the operator
+    /// sees "decision refused" before the prompt closes, not a
+    /// silently absent entry on the next run.
+    pub fn set(&mut self, canonical: String, trust: Trust) -> Result<(), TrustError> {
+        if canonical.contains('\n') || canonical.contains('=') {
+            return Err(TrustError::Malformed {
+                path: std::path::PathBuf::new(),
+                line: 0,
+            });
+        }
         self.entries.insert(canonical, trust);
+        Ok(())
     }
 
     /// Forgets the decision for a canonical project path.
@@ -240,7 +255,12 @@ impl TrustStore {
 }
 
 /// Canonical store key for a project dir: the resolved absolute
-/// path, so a symlinked entry and its target decide once.
+/// path, so a symlinked entry and its target decide once. The result
+/// is validated at the prompt, not at `save`: a resolved path that
+/// happens to contain `=` or a newline would otherwise be silently
+/// dropped at the next `save` (it cannot round-trip through
+/// `key = word`), so a canonicalized key that is not a safe
+/// `canonical_key` is refused here instead.
 pub fn canonical_key(dir: &Path) -> Result<String, String> {
     let absolute = if dir.is_absolute() {
         dir.to_path_buf()
@@ -252,6 +272,15 @@ pub fn canonical_key(dir: &Path) -> Result<String, String> {
     std::fs::canonicalize(&absolute)
         .map(|resolved| resolved.display().to_string())
         .map_err(|error| format!("project dir unreachable: {error}"))
+        .and_then(|key| {
+            if key.contains('\n') || key.contains('=') {
+                Err(format!(
+                    "project dir canonical key cannot round-trip the store: {key}"
+                ))
+            } else {
+                Ok(key)
+            }
+        })
 }
 
 #[cfg(test)]
@@ -288,6 +317,50 @@ mod store_tests {
         assert!(
             matches!(error, TrustError::Malformed { .. }),
             "refused as a malformed store: {error:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `set` refuses a malformed key at the prompt, not at the
+    /// next `save`: a key carrying `=` or a newline would otherwise be
+    /// silently dropped from the file on `load` (`load` splits on the
+    /// first `=` and on newlines). Returning `Result` here makes the
+    /// refusal loud and immediate — the operator sees "decision
+    /// refused" before the prompt closes, not a silently absent entry
+    /// on the next run.
+    #[test]
+    fn set_refuses_a_malformed_key_at_the_prompt() {
+        let dir = temp("prompt-refuse");
+        let mut store = TrustStore::default();
+        let error = store
+            .set("/tmp/a = never".to_string(), Trust::Always)
+            .expect_err("a key carrying `=` is refused at the prompt");
+        assert!(
+            matches!(error, TrustError::Malformed { .. }),
+            "a malformed key is refused, not silently dropped: {error:?}"
+        );
+        let error = store
+            .set("/tmp/a
+/tmp/b".to_string(), Trust::Never)
+            .expect_err("a key carrying a newline is refused at the prompt");
+        assert!(
+            matches!(error, TrustError::Malformed { .. }),
+            "a newline key is refused, not silently dropped: {error:?}"
+        );
+        assert!(
+            store.entries.is_empty(),
+            "refused sets must not leave a partial entry behind: {:?}",
+            store.entries
+        );
+        // Canonical-key refusal: a resolved path that cannot round-trip
+        // `key = word` is refused by `canonical_key` itself, not at `save`.
+        let bad = dir.join("name = never");
+        std::fs::create_dir(&bad).expect("setup");
+        let error = canonical_key(&bad)
+            .expect_err("a path whose canonical form carries `=` is refused");
+        assert!(
+            error.contains("="),
+            "the refusal names the offending character: {error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

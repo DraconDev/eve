@@ -7187,7 +7187,12 @@ impl ChatSession {
                     _ => None,
                 };
                 match decision {
-                    Some(trust) => store.set(key.clone(), trust),
+                    Some(trust) => {
+                        if let Err(error) = store.set(key.clone(), trust) {
+                            self.view.push_system(&format!("decision refused: {error}"));
+                            return;
+                        }
+                    }
                     None => store.forget(&key),
                 }
                 match store.save(&store_path) {
@@ -19761,7 +19766,10 @@ mod tests {
         // dependency on the heartbeat tick.
         let dir2 = scratch();
         let mut fresh = session(&dir2, None);
-        assert!(fresh.destructive_ask, "gate still defaults on across sessions");
+        assert!(
+            fresh.destructive_ask,
+            "gate still defaults on across sessions"
+        );
         assert!(
             fresh.posture_line().contains("destructive gate"),
             "fresh session re-arms the gate; line: {}",
@@ -19795,8 +19803,12 @@ mod tests {
         let project_always = fixture("always");
         let project_open = fixture("open");
         let mut store = TrustStore::load(&store_path).expect("empty store loads");
-        store.set(canonical_key(&project_never).expect("keys"), Trust::Never);
-        store.set(canonical_key(&project_always).expect("keys"), Trust::Always);
+        store
+            .set(canonical_key(&project_never).expect("keys"), Trust::Never)
+            .expect("set never");
+        store
+            .set(canonical_key(&project_always).expect("keys"), Trust::Always)
+            .expect("set always");
         store.save(&store_path).expect("store saves");
 
         // The session root stays clean: fixtures live beside it,
