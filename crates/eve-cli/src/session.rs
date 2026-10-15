@@ -7258,7 +7258,6 @@ impl ChatSession {
     }
 
     /// Restores the named snapshot byte-exact: drops the loop,
-    /// Restores the named snapshot byte-exact: drops the loop,
     /// writes the snapshot files back over the journals it covers
     /// (removing anything newer), reopens the loop through the one
     /// construction path, and rebuilds the view from the journal.
