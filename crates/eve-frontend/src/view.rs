@@ -290,6 +290,11 @@ impl CommandPalette {
         self.selected
     }
     pub fn set_commands(&mut self, commands: Vec<PaletteCommand>) {
+        // Dropping the stash is what keeps a live picker's rows from being
+        // silently restored over the new ones when it closes. Callers that
+        // open a picker use `open_models`/`open_providers`, which stash on
+        // purpose; this is the plain replacement the palette itself uses.
+        self.saved_commands = None;
         self.commands = commands;
         self.query.clear();
         self.selected = 0;
@@ -319,8 +324,16 @@ impl CommandPalette {
         let kind = self
             .selected()
             .map(|row| row.kind())
-            .or_else(|| self.row_kind())
-            .unwrap_or(RowKind::Command);
+            .or_else(|| self.row_kind());
+        // A picker whose rows the query emptied has no row to point at, and
+        // reading no kind off it must not land in the command arm: the typed
+        // text would dispatch as an unknown slash line, or `/help`, instead
+        // of the picker's own nothing. `saved_commands` is the fact that a
+        // picker is open, so this guard is the picker's own no-op.
+        if kind.is_none() && self.saved_commands.is_some() {
+            return PaletteAction::Updated;
+        }
+        let kind = kind.unwrap_or(RowKind::Command);
         match kind {
             RowKind::Theme => self.enter_theme(),
             RowKind::Provider => self.enter_provider(),
@@ -2807,5 +2820,42 @@ mod export_tests {
         let mut view = SessionView::new();
         view.push_user("name\tvalue\nsecond line");
         assert_eq!(view.copy_text(), "you: name\tvalue\nsecond line\n");
+    }
+
+    /// An empty picker's Enter must not fall into the command arm.
+    /// Reachable through `open_resume_picker` when `list_saved_sessions`
+    /// yields no rows: the typed text would dispatch as an unknown
+    /// slash line (e.g. `/resume foo` -> `/foo`, or empty -> `/help`)
+    /// instead of the picker's own nothing. `saved_commands.is_some()`
+    /// is the fact that a picker is open, so the guard in `enter_action`
+    /// returns `PaletteAction::Updated` -- no dispatch, no slash line.
+    #[test]
+    fn an_empty_pickers_enter_does_not_dispatch_a_slash_line() {
+        let mut palette = CommandPalette::new(Vec::new());
+        // Open a session picker with zero rows: the resume modal
+        // when there are no saved sessions to list.
+        palette.open_models(Vec::new());
+        assert!(
+            palette.is_model_picker(),
+            "a picker is open, so the palette knows it"
+        );
+        // Simulate the operator typing a query that the picker
+        // has no rows to match -- the same shape `list_saved_sessions`
+        // producing zero entries produces.
+        palette.query = "anything".to_string();
+        let action = palette.enter_action();
+        assert_eq!(
+            action,
+            PaletteAction::Updated,
+            "an empty picker Enter is the picker's own no-op, not a command dispatch: {action:?}"
+        );
+        // Empty query too: the previous code dispatched `/help` here.
+        palette.query.clear();
+        let action = palette.enter_action();
+        assert_eq!(
+            action,
+            PaletteAction::Updated,
+            "an empty picker with no query is the picker's own no-op: {action:?}"
+        );
     }
 }
