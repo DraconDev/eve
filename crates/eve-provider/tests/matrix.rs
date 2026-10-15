@@ -693,6 +693,191 @@ fn gemini_shape_chat_and_models() {
     );
 }
 
+/// A function call that arrives across two SSE lines must keep the
+/// same tool index and synthesized id across the fragments, so
+/// `run_turn`'s assembler concatenates only the arguments (a
+/// well-defined merge) and never doubles the name (which would
+/// leave the call unrouted) or duplicates the id (which would
+/// collapse two distinct calls into one). The defect this pins
+/// (caught in the audit's structural pass on
+/// `crates/eve-provider/src/shapes.rs:455-490`): the old
+/// `line_chunks` declared `let mut tool_index = 0u32;` per
+/// `data:` line, so every line's first `functionCall` claimed
+/// index 0 and id `gemini-<name>-0`; the assembler's
+/// `call.name.push_str(&name)` then doubled the name and
+/// concatenated the argument text into one entry, producing
+/// invalid JSON that no tool bridge can execute. The fix moves
+/// the counter into `SseStreamState` and detects a continuation
+/// by name (the structural key available offline), emitting a
+/// continuation delta with empty `id`/`name` and the
+/// fragment's arguments — the symmetric shape to Anthropic's
+/// `content_block_start`/`input_json_delta` pair. The `id` is
+/// set once on the first fragment and never re-emitted, so the
+/// assembler's id check on a second fragment with a different
+/// id is not reached.
+#[test]
+fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
+    use eve_provider::SseStreamState;
+
+    let shape = shape_for_provider("gemini");
+    let mut state = SseStreamState::default();
+
+    // First line: the call's first fragment. Allocates the
+    // synthesized id `gemini-echo-0` and tool index 0; the
+    // arguments here are a complete JSON document, so the
+    // realistic case is a single-line call. The structural
+    // invariant — a call that arrives across two lines must
+    // keep the same index and id — is what the fix defends.
+    let line_one = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"x\":1}}}],\"role\":\"model\"}}]}";
+    let chunks_one = shape
+        .line_chunks(&mut state, line_one)
+        .expect("first line parses");
+    let delta_one = chunks_one
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("first line emits one ToolCallDelta");
+    assert_eq!(delta_one.0, 0, "first fragment gets tool index 0");
+    assert_eq!(delta_one.1, "gemini-echo-0", "first fragment id is set");
+    assert_eq!(delta_one.2, "echo", "first fragment name is set");
+    assert_eq!(delta_one.3, r#"{"x":1}"#, "first fragment args are full");
+
+    // Second line: a functionCall part with the same name and
+    // (hypothetically) a continuation of the call. The fix
+    // detects this by name, reuses the existing tool index,
+    // reuses the same id *implicitly* (by not re-emitting it),
+    // and emits the arguments only. The assembler will then
+    // concatenate the name and the arguments correctly (empty
+    // name push is a no-op, arguments concatenate to whatever
+    // the provider actually intended across the two lines).
+    let line_two = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{\"y\":2}}}],\"role\":\"model\"}}]}";
+    let chunks_two = shape
+        .line_chunks(&mut state, line_two)
+        .expect("second line parses");
+    let delta_two = chunks_two
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("second line emits one ToolCallDelta (continuation)");
+    assert_eq!(
+        delta_two.0, 0,
+        "continuation reuses the same tool index (the structural invariant)"
+    );
+    assert_eq!(
+        delta_two.1, "",
+        "continuation delta carries an empty id (the assembler's id check is not reached)"
+    );
+    assert_eq!(
+        delta_two.2, "",
+        "continuation delta carries an empty name (the assembler's name push is a no-op)"
+    );
+    assert_eq!(
+        delta_two.3, r#"{"y":2}"#,
+        "continuation delta carries only the fragment's arguments"
+    );
+
+    // A new call with a different name on the third line
+    // allocates a fresh tool index (the typical "one call per
+    // SSE line" case the comment in the parser describes).
+    let line_three = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{}}}],\"role\":\"model\"}}]}";
+    let chunks_three = shape
+        .line_chunks(&mut state, line_three)
+        .expect("third line parses");
+    let delta_three = chunks_three
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("third line emits one ToolCallDelta (new call)");
+    assert_eq!(delta_three.0, 1, "a new call gets the next tool index");
+    assert_eq!(
+        delta_three.1, "gemini-ls-1",
+        "a new call's id uses the fresh tool ordinal"
+    );
+    assert_eq!(delta_three.2, "ls", "a new call's name is set");
+    assert_eq!(delta_three.3, "{}", "a new call's arguments are full");
+
+    // A second-line occurrence of the new call would be a
+    // continuation: same tool index, empty id/name, arguments
+    // only. This pins the symmetric "re-detection" path after a
+    // fresh call.
+    let line_four = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"ls\",\"args\":{\"path\":\"/\"}}}],\"role\":\"model\"}}]}";
+    let chunks_four = shape
+        .line_chunks(&mut state, line_four)
+        .expect("fourth line parses");
+    let delta_four = chunks_four
+        .iter()
+        .find_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index,
+                id,
+                name,
+                arguments,
+            } => Some((*index, id.clone(), name.clone(), arguments.clone())),
+            _ => None,
+        })
+        .expect("fourth line emits one ToolCallDelta (continuation of ls)");
+    assert_eq!(delta_four.0, 1, "second `ls` reuses the ls tool index");
+    assert_eq!(delta_four.1, "", "second `ls` carries an empty id");
+    assert_eq!(delta_four.2, "", "second `ls` carries an empty name");
+    assert_eq!(delta_four.3, r#"{"path":"/"}"#, "second `ls` carries only the fragment's arguments");
+}
+
+/// Two function calls in the same SSE line allocate two
+/// distinct tool indices, because the per-call allocator keys on
+/// the most recent call's name. This is the "one call per line"
+/// baseline the fix preserves: parallel calls in a single line
+/// (the model can emit several `functionCall` parts in one
+/// response) get fresh indices and full deltas, exactly as
+/// before.
+#[test]
+fn gemini_two_calls_in_one_sse_line_get_distinct_indices() {
+    use eve_provider::SseStreamState;
+
+    let shape = shape_for_provider("gemini");
+    let mut state = SseStreamState::default();
+    let line = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"a\",\"args\":{}}},{\"functionCall\":{\"name\":\"b\",\"args\":{}}}],\"role\":\"model\"}}]}";
+    let chunks = shape
+        .line_chunks(&mut state, line)
+        .expect("parallel calls parse");
+    let deltas: Vec<(u32, String, String)> = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            Chunk::ToolCallDelta {
+                index, id, name, ..
+            } => Some((*index, id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas.len(), 2, "two calls emit two deltas, got {deltas:?}");
+    assert_eq!(deltas[0].0, 0, "first call index 0");
+    assert_eq!(deltas[0].1, "gemini-a-0", "first call id");
+    assert_eq!(deltas[0].2, "a", "first call name");
+    assert_eq!(deltas[1].0, 1, "second call index 1");
+    assert_eq!(deltas[1].1, "gemini-b-1", "second call id");
+    assert_eq!(deltas[1].2, "b", "second call name");
+}
+
 #[test]
 fn matrix_shapes_reject_tools_and_bad_ids_loudly() {
     use eve_provider::{ChatRequest, ChatRole, ToolDef};

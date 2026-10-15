@@ -12,10 +12,14 @@
 //! OpenAI-compatible endpoint), `Anthropic` (Messages API),
 //! `Gemini` (`streamGenerateContent` with `alt=sse`).
 //!
-//! v0 text-turn scope: Anthropic `input_json` deltas and Gemini
-//! `functionCall` parts are ignored — the adapter surfaces text,
-//! usage, and finish reasons. Advertising tools to those shapes is
-//! a loud `Protocol` error, never a silent drop.
+//! Tool scope: all three shapes advertise tools and render tool
+//! history (OpenAI `tool_calls`, Anthropic `tool_use`/`tool_result`
+//! blocks, Gemini `functionCall`/`functionResponse` parts), and the
+//! parsers surface streamed calls as `Chunk::ToolCallDelta` —
+//! Anthropic via `content_block_start`/`input_json_delta`, Gemini
+//! via complete `functionCall` parts (Gemini does not fragment
+//! arguments). Malformed or uncorrelated history is a loud
+//! `Protocol` error at render time, never a silent text downgrade.
 
 use crate::json::{self, JVal};
 use crate::provider::{
@@ -99,6 +103,14 @@ pub fn default_base_url(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a provider connects with no stored key: local
+/// endpoints that need no credential (`ollama`, `lmstudio`)
+/// and the offline smoke provider (`loopback`). `/login`
+/// connects these directly instead of demanding a paste.
+pub fn key_optional(provider: &str) -> bool {
+    matches!(provider, "ollama" | "lmstudio" | "loopback")
+}
+
 /// Every provider the picker can offer, in display order: canonical
 /// name plus default endpoint (`None` = custom endpoint, the operator
 /// supplies the URL at login). Single source of truth — the match arms
@@ -133,12 +145,46 @@ pub fn known_providers() -> Vec<(&'static str, Option<&'static str>)> {
     ]
 }
 
-/// Per-event state for typed SSE streams (Anthropic): the most
-/// recent `event:` field value, empty when none seen yet.
+/// Per-event state for typed SSE streams (Anthropic and Gemini).
+/// The Anthropic `last_event` field is the most recent `event:`
+/// value; the `tool_blocks` map is the content-block index →
+/// tool-call index translation the Anthropic path needs. The
+/// Gemini `gemini_tool_index` and `gemini_last_tool_name` fields
+/// are the symmetric counterpart: Gemini has no `event:` lines
+/// and no server-assigned per-call index, so a per-line
+/// `tool_index` declared inside `line_chunks` would let a
+/// function call that spans two SSE lines collide on the same
+/// index and synthesized id (`gemini-<name>-0`). The
+/// `run_turn` assembler in `eve-cli` then concatenates the
+/// name and arguments (invalid JSON, call cannot execute).
+/// A turn-level counter plus the last-seen call's name lets
+/// the parser detect a continuation (same name as the most
+/// recent functionCall part) and emit a continuation delta
+/// (empty `id`/`name`, arguments only), exactly mirroring
+/// Anthropic's `content_block_start`/`input_json_delta` pair.
 #[derive(Debug, Default)]
 pub struct SseStreamState {
     /// Last `event:` value (`""` = bare `data:` stream).
     pub last_event: String,
+    /// Anthropic content-block index → tool-call index. Content
+    /// blocks interleave text and `tool_use`, so block indexes are
+    /// not contiguous among tool calls; the assembler downstream
+    /// requires tool indexes contiguous from 0, so tool blocks are
+    /// renumbered here in arrival order.
+    tool_blocks: Vec<(u32, u32)>,
+    /// Gemini turn-level tool-call counter. The current call's
+    /// tool index is `gemini_tool_index` *after* the increment
+    /// that allocated it, so the next call gets a fresh index
+    /// even when the previous call's arguments are still being
+    /// streamed.
+    gemini_tool_index: u32,
+    /// Gemini name of the most recent functionCall part. A new
+    /// functionCall part with the same name is treated as a
+    /// continuation of the most recent call (its arguments are
+    /// the same call's arguments, just on a later SSE line);
+    /// a different name allocates a fresh tool index. `None`
+    /// before the first functionCall part of the turn.
+    gemini_last_tool_name: Option<String>,
 }
 
 impl ApiShape {
@@ -185,123 +231,14 @@ impl ApiShape {
     }
 
     /// Chat request body for one shape. Tool schemas are validated
-    /// as JSON before embedding (OpenAI shape); Anthropic and
-    /// Gemini shapes reject advertised tools loudly — v0 speaks
-    /// text turns to them, never a silent tool drop.
+    /// as JSON before embedding on every shape; tool history is
+    /// rendered per-vendor (see the module doc) with the same
+    /// placement/correlation rules the OpenAI shape enforces.
     pub fn chat_body(&self, model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
         match self {
             ApiShape::OpenAi => openai_body(model, request),
-            ApiShape::Anthropic => {
-                if !request.tools.is_empty() {
-                    return Err(ProviderError::Protocol(
-                        "anthropic tool_use is out of scope in v0".to_string(),
-                    ));
-                }
-                reject_tool_history(request, "anthropic")?;
-                let mut system = String::new();
-                let mut messages = String::from("[");
-                let mut first = true;
-                let mut turns = 0;
-                for message in &request.messages {
-                    match message.role {
-                        crate::provider::ChatRole::System => {
-                            if !system.is_empty() {
-                                system.push('\n');
-                            }
-                            system.push_str(&message.content);
-                        }
-                        crate::provider::ChatRole::User
-                        | crate::provider::ChatRole::Assistant
-                        | crate::provider::ChatRole::Tool => {
-                            if !first {
-                                messages.push(',');
-                            }
-                            first = false;
-                            turns += 1;
-                            let role = match message.role {
-                                crate::provider::ChatRole::Assistant => "assistant",
-                                _ => "user",
-                            };
-                            messages.push_str("{\"role\":");
-                            messages.push_str(&json::esc(role));
-                            messages.push_str(",\"content\":");
-                            messages.push_str(&json::esc(&message.content));
-                            messages.push('}');
-                        }
-                    }
-                }
-                messages.push(']');
-                if turns == 0 {
-                    return Err(ProviderError::Protocol(
-                        "anthropic needs at least one user/assistant message".to_string(),
-                    ));
-                }
-                let mut out = String::from("{\"model\":");
-                out.push_str(&json::esc(model));
-                out.push_str(",\"max_tokens\":");
-                out.push_str(&ANTHROPIC_DEFAULT_MAX_TOKENS.to_string());
-                out.push_str(",\"stream\":true,\"system\":");
-                out.push_str(&json::esc(&system));
-                out.push_str(",\"messages\":");
-                out.push_str(&messages);
-                out.push('}');
-                Ok(out)
-            }
-            ApiShape::Gemini => {
-                if !request.tools.is_empty() {
-                    return Err(ProviderError::Protocol(
-                        "gemini function calling is out of scope in v0".to_string(),
-                    ));
-                }
-                reject_tool_history(request, "gemini")?;
-                let mut system = String::new();
-                let mut contents = String::from("[");
-                let mut first = true;
-                let mut turns = 0;
-                for message in &request.messages {
-                    match message.role {
-                        crate::provider::ChatRole::System => {
-                            if !system.is_empty() {
-                                system.push('\n');
-                            }
-                            system.push_str(&message.content);
-                        }
-                        crate::provider::ChatRole::User
-                        | crate::provider::ChatRole::Assistant
-                        | crate::provider::ChatRole::Tool => {
-                            if !first {
-                                contents.push(',');
-                            }
-                            first = false;
-                            turns += 1;
-                            let role = match message.role {
-                                crate::provider::ChatRole::Assistant => "model",
-                                _ => "user",
-                            };
-                            contents.push_str("{\"role\":");
-                            contents.push_str(&json::esc(role));
-                            contents.push_str(",\"parts\":[{\"text\":");
-                            contents.push_str(&json::esc(&message.content));
-                            contents.push_str("}]}");
-                        }
-                    }
-                }
-                contents.push(']');
-                if turns == 0 {
-                    return Err(ProviderError::Protocol(
-                        "gemini needs at least one user/model content".to_string(),
-                    ));
-                }
-                let mut out = String::from("{\"contents\":");
-                out.push_str(&contents);
-                if !system.is_empty() {
-                    out.push_str(",\"system_instruction\":{\"parts\":[{\"text\":");
-                    out.push_str(&json::esc(&system));
-                    out.push_str("}]}");
-                }
-                out.push('}');
-                Ok(out)
-            }
+            ApiShape::Anthropic => anthropic_body(model, request),
+            ApiShape::Gemini => gemini_body(request),
         }
     }
 
@@ -400,18 +337,21 @@ impl ApiShape {
 
     /// One SSE line → chunks. Blank/comment/unknown-field lines map
     /// to none; `data:` payloads must be exactly one JSON document.
-    /// Anthropic dispatches on the last `event:` value and ignores
-    /// non-text deltas (`input_json` tool deltas are v0-out-of-scope,
-    /// documented, never surfaced as text).
+    /// Anthropic dispatches on the last `event:` value: text deltas
+    /// surface as text, `tool_use` blocks surface as tool-call
+    /// deltas (id/name on `content_block_start`, argument fragments
+    /// on `input_json_delta`, indexed by content-block index).
     pub fn line_chunks(
         &self,
-        state: &SseStreamState,
+        state: &mut SseStreamState,
         line: &[u8],
     ) -> Result<Vec<Chunk>, ProviderError> {
         match self {
             ApiShape::OpenAi => openai_chunks(line),
             ApiShape::Anthropic => {
-                if state.last_event != "content_block_delta" && state.last_event != "message_delta"
+                if state.last_event != "content_block_start"
+                    && state.last_event != "content_block_delta"
+                    && state.last_event != "message_delta"
                 {
                     return Ok(Vec::new());
                 }
@@ -426,14 +366,65 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
-                if state.last_event == "content_block_delta" {
+                if state.last_event == "content_block_start" {
+                    if let Some(block) = value.get("content_block") {
+                        if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                            let block_index =
+                                value.get("index").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+                            let index = state.tool_blocks.len() as u32;
+                            state.tool_blocks.push((block_index, index));
+                            chunks.push(Chunk::ToolCallDelta {
+                                index,
+                                id: block
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                name: block
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                arguments: String::new(),
+                            });
+                        }
+                    }
+                } else if state.last_event == "content_block_delta" {
                     if let Some(delta) = value.get("delta") {
-                        if delta.get("type").and_then(|t| t.as_str()) == Some("text_delta") {
-                            if let Some(fragment) = delta.get("text").and_then(|t| t.as_str()) {
-                                if !fragment.is_empty() {
-                                    chunks.push(Chunk::Text(fragment.to_string()));
+                        match delta.get("type").and_then(|t| t.as_str()) {
+                            Some("text_delta") => {
+                                if let Some(fragment) = delta.get("text").and_then(|t| t.as_str()) {
+                                    if !fragment.is_empty() {
+                                        chunks.push(Chunk::Text(fragment.to_string()));
+                                    }
                                 }
                             }
+                            Some("input_json_delta") => {
+                                if let Some(fragment) =
+                                    delta.get("partial_json").and_then(|t| t.as_str())
+                                {
+                                    if !fragment.is_empty() {
+                                        let block_index = value
+                                            .get("index")
+                                            .and_then(|n| n.as_u64())
+                                            .unwrap_or(0)
+                                            as u32;
+                                        let index = state
+                                            .tool_blocks
+                                            .iter()
+                                            .find(|(block, _)| *block == block_index)
+                                            .map(|(_, tool)| *tool)
+                                            .unwrap_or(block_index);
+                                        chunks.push(Chunk::ToolCallDelta {
+                                            index,
+                                            id: String::new(),
+                                            name: String::new(),
+                                            arguments: fragment.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 } else if let Some(delta) = value.get("delta") {
@@ -492,6 +483,16 @@ impl ApiShape {
                     if let Some(content) = candidate.get("content") {
                         if let Some(parts) = content.get("parts") {
                             let mut index = 0;
+                            // Track whether this line carried any
+                            // functionCall part, so the trailing
+                            // `finishReason` line that follows can
+                            // still map STOP to `Stop` (the ToolCalls
+                            // finish is emitted here, not on the
+                            // finishReason line, because Gemini's
+                            // `STOP` after a function call is a
+                            // normal end-of-turn, not a tool-call
+                            // signal).
+                            let mut local_tool_count = 0u32;
                             while let Some(part) = parts.nth(index) {
                                 index += 1;
                                 if let Some(fragment) = part.get("text").and_then(|t| t.as_str()) {
@@ -499,6 +500,74 @@ impl ApiShape {
                                         chunks.push(Chunk::Text(fragment.to_string()));
                                     }
                                 }
+                                if let Some(call) = part.get("functionCall") {
+                                    let name = call
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let mut arguments = String::new();
+                                    if let Some(args) = call.get("args") {
+                                        write_json_value(&mut arguments, args);
+                                    } else {
+                                        arguments.push_str("{}");
+                                    }
+                                    // A functionCall part whose name
+                                    // matches the most recent part's
+                                    // name is a continuation of the
+                                    // same call across SSE lines.
+                                    // (Gemini's docs claim arguments
+                                    // are atomic, but the structural
+                                    // invariant must hold regardless
+                                    // — a per-line `tool_index`
+                                    // would let the assembler in
+                                    // `run_turn` concatenate the name
+                                    // and arguments under a
+                                    // duplicated id.) Continuation
+                                    // deltas mirror the Anthropic
+                                    // `content_block_delta` /
+                                    // `input_json_delta` shape:
+                                    // empty `id` and `name`, the
+                                    // full `arguments` payload.
+                                    if state.gemini_last_tool_name.as_deref() == Some(name.as_str())
+                                    {
+                                        let tool_index = state.gemini_tool_index - 1;
+                                        chunks.push(Chunk::ToolCallDelta {
+                                            index: tool_index,
+                                            id: String::new(),
+                                            name: String::new(),
+                                            arguments,
+                                        });
+                                    } else {
+                                        let tool_index = state.gemini_tool_index;
+                                        state.gemini_tool_index += 1;
+                                        state.gemini_last_tool_name = Some(name.clone());
+                                        // Gemini issues no call id;
+                                        // the synthesized id is
+                                        // stable for the turn (name +
+                                        // tool ordinal) and
+                                        // round-trips through history,
+                                        // where functionResponse
+                                        // matches by name via the
+                                        // announced map.
+                                        chunks.push(Chunk::ToolCallDelta {
+                                            index: tool_index,
+                                            id: format!("gemini-{name}-{tool_index}"),
+                                            name,
+                                            arguments,
+                                        });
+                                    }
+                                    local_tool_count += 1;
+                                }
+                            }
+                            if local_tool_count > 0 {
+                                // A functionCall part is terminal for
+                                // the Gemini turn: say so now, because
+                                // the trailing finishReason line maps
+                                // STOP to Stop. The adapter keeps the
+                                // first ToolCalls finish, so the deltas
+                                // above are never disowned by it.
+                                chunks.push(Chunk::Finish(FinishReason::ToolCalls));
                             }
                         }
                     }
@@ -544,31 +613,71 @@ impl ApiShape {
     }
 }
 
-/// Rejects tool history on shapes that never see it: a
-/// follow-up carrying tool messages, correlation ids, or echoed
-/// calls to Anthropic/Gemini fails loudly, never as a silent text
-/// downgrade (which would drop results the model must observe).
-fn reject_tool_history(request: &ChatRequest, shape: &str) -> Result<(), ProviderError> {
+/// Placement and correlation rules shared by the Anthropic and
+/// Gemini renderers (the OpenAI renderer enforces the same rules
+/// inline): correlation ids ride tool messages only, echoed calls
+/// ride assistant messages only, and a tool message must answer a
+/// call the immediately preceding assistant turn announced.
+/// Returns the announced id → name map (Gemini's
+/// `functionResponse` matches by name, not id).
+fn validate_tool_history<'a>(
+    request: &'a ChatRequest,
+    shape: &str,
+) -> Result<std::collections::BTreeMap<&'a str, &'a str>, ProviderError> {
+    let mut announced: Vec<(&str, &str)> = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
     for message in &request.messages {
-        if message.role == ChatRole::Tool
-            || message.tool_call_id.is_some()
-            || !message.tool_calls.is_empty()
-        {
-            return Err(ProviderError::Protocol(format!(
-                "{shape} tool history is out of scope in v0"
-            )));
+        match message.role {
+            ChatRole::Tool => {
+                let Some(call_id) = message.tool_call_id.as_deref() else {
+                    return Err(ProviderError::Protocol(format!(
+                        "{shape} tool message lacks tool_call_id"
+                    )));
+                };
+                check_wire_id(call_id, shape)?;
+                if !message.tool_calls.is_empty() {
+                    return Err(ProviderError::Protocol(format!(
+                        "{shape} tool message must not carry tool_calls"
+                    )));
+                }
+                if !announced.iter().any(|(id, _)| *id == call_id) {
+                    return Err(ProviderError::Protocol(format!(
+                        "{shape} tool message answers call {call_id:?}, which no assistant turn announced"
+                    )));
+                }
+            }
+            ChatRole::Assistant => {
+                if message.tool_call_id.is_some() {
+                    return Err(ProviderError::Protocol(format!(
+                        "{shape} assistant message must not carry tool_call_id"
+                    )));
+                }
+                announced.clear();
+                for call in &message.tool_calls {
+                    check_wire_call(call, shape)?;
+                    announced.push((call.id.as_str(), call.name.as_str()));
+                    names.insert(call.id.as_str(), call.name.as_str());
+                }
+            }
+            ChatRole::System | ChatRole::User => {
+                if message.tool_call_id.is_some() || !message.tool_calls.is_empty() {
+                    return Err(ProviderError::Protocol(format!(
+                        "{shape} system/user message must not carry tool history"
+                    )));
+                }
+            }
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 /// Re-validates one echoed id at render time: non-empty,
 /// bounded, no control bytes.
-fn check_wire_id(id: &str) -> Result<(), ProviderError> {
+fn check_wire_id(id: &str, shape: &str) -> Result<(), ProviderError> {
     if id.is_empty() || id.len() > MAX_WIRE_TOOL_ID_BYTES || id.chars().any(|c| c.is_control()) {
-        return Err(ProviderError::Protocol(
-            "openai tool history carries an invalid call id".to_string(),
-        ));
+        return Err(ProviderError::Protocol(format!(
+            "{shape} tool history carries an invalid call id"
+        )));
     }
     Ok(())
 }
@@ -576,22 +685,332 @@ fn check_wire_id(id: &str) -> Result<(), ProviderError> {
 /// Re-validates one echoed call at render time. Ids and names
 /// are non-empty, bounded, control-free; arguments stay bounded
 /// (they render as an escaped string, never verbatim JSON).
-fn check_wire_call(call: &WireToolCall) -> Result<(), ProviderError> {
-    check_wire_id(&call.id)?;
+fn check_wire_call(call: &WireToolCall, shape: &str) -> Result<(), ProviderError> {
+    check_wire_id(&call.id, shape)?;
     if call.name.is_empty()
         || call.name.len() > MAX_WIRE_TOOL_NAME_BYTES
         || call.name.chars().any(|c| c.is_control())
     {
-        return Err(ProviderError::Protocol(
-            "openai tool history carries an invalid call name".to_string(),
-        ));
+        return Err(ProviderError::Protocol(format!(
+            "{shape} tool history carries an invalid call name"
+        )));
     }
     if call.arguments.len() > MAX_WIRE_TOOL_ARGUMENT_BYTES {
-        return Err(ProviderError::Protocol(
-            "openai tool history carries over-long call arguments".to_string(),
-        ));
+        return Err(ProviderError::Protocol(format!(
+            "{shape} tool history carries over-long call arguments"
+        )));
     }
     Ok(())
+}
+
+/// Validates echoed call arguments as a JSON object and returns
+/// the text to embed verbatim as Anthropic `input` / Gemini
+/// `args`. Empty arguments mean `{}` (a no-argument call).
+fn tool_arguments_object(call: &WireToolCall, shape: &str) -> Result<String, ProviderError> {
+    if call.arguments.trim().is_empty() {
+        return Ok("{}".to_string());
+    }
+    let value = json::parse(call.arguments.as_bytes()).map_err(|e| {
+        ProviderError::Protocol(format!("{shape} tool call {:?} arguments: {e}", call.name))
+    })?;
+    if !matches!(value, JVal::Obj(_)) {
+        return Err(ProviderError::Protocol(format!(
+            "{shape} tool call {:?} arguments are not a JSON object",
+            call.name
+        )));
+    }
+    Ok(call.arguments.clone())
+}
+
+/// Serializes a parsed response value back to JSON text (Gemini
+/// `functionCall.args` arrives parsed; the loop assembler consumes
+/// raw argument text). Bounded by the response cap upstream.
+fn write_json_value(out: &mut String, value: &JVal) {
+    match value {
+        JVal::Null => out.push_str("null"),
+        JVal::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        JVal::Int(number) => out.push_str(&number.to_string()),
+        JVal::Float(number) => out.push_str(&number.to_string()),
+        JVal::Str(text) => out.push_str(&json::esc(text)),
+        JVal::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_value(out, item);
+            }
+            out.push(']');
+        }
+        JVal::Obj(pairs) => {
+            out.push('{');
+            for (i, (key, item)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json::esc(key));
+                out.push(':');
+                write_json_value(out, item);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Builds the Anthropic Messages body: system text is lifted out,
+/// assistant calls render as `tool_use` content blocks, and each
+/// run of consecutive tool results renders as one user turn of
+/// `tool_result` blocks (Anthropic requires alternating roles, so
+/// parallel results share the turn that answers them).
+fn anthropic_body(model: &str, request: &ChatRequest) -> Result<String, ProviderError> {
+    validate_tool_history(request, "anthropic")?;
+    let mut system = String::new();
+    let mut messages = String::from("[");
+    let mut first = true;
+    let mut turns = 0usize;
+    let mut i = 0usize;
+    while i < request.messages.len() {
+        let message = &request.messages[i];
+        match message.role {
+            ChatRole::System => {
+                if !system.is_empty() {
+                    system.push('\n');
+                }
+                system.push_str(&message.content);
+                i += 1;
+            }
+            ChatRole::User => {
+                if !first {
+                    messages.push(',');
+                }
+                first = false;
+                turns += 1;
+                messages.push_str("{\"role\":\"user\",\"content\":");
+                messages.push_str(&json::esc(&message.content));
+                messages.push('}');
+                i += 1;
+            }
+            ChatRole::Assistant => {
+                if !first {
+                    messages.push(',');
+                }
+                first = false;
+                turns += 1;
+                messages.push_str("{\"role\":\"assistant\",\"content\":");
+                if message.tool_calls.is_empty() {
+                    messages.push_str(&json::esc(&message.content));
+                } else {
+                    messages.push('[');
+                    let mut block_first = true;
+                    if !message.content.is_empty() {
+                        messages.push_str("{\"type\":\"text\",\"text\":");
+                        messages.push_str(&json::esc(&message.content));
+                        messages.push('}');
+                        block_first = false;
+                    }
+                    for call in &message.tool_calls {
+                        if !block_first {
+                            messages.push(',');
+                        }
+                        block_first = false;
+                        messages.push_str("{\"type\":\"tool_use\",\"id\":");
+                        messages.push_str(&json::esc(&call.id));
+                        messages.push_str(",\"name\":");
+                        messages.push_str(&json::esc(&call.name));
+                        messages.push_str(",\"input\":");
+                        messages.push_str(&tool_arguments_object(call, "anthropic")?);
+                        messages.push('}');
+                    }
+                    messages.push(']');
+                }
+                messages.push('}');
+                i += 1;
+            }
+            ChatRole::Tool => {
+                if !first {
+                    messages.push(',');
+                }
+                first = false;
+                turns += 1;
+                messages.push_str("{\"role\":\"user\",\"content\":[");
+                let mut block_first = true;
+                while i < request.messages.len() && request.messages[i].role == ChatRole::Tool {
+                    let result = &request.messages[i];
+                    if !block_first {
+                        messages.push(',');
+                    }
+                    block_first = false;
+                    messages.push_str("{\"type\":\"tool_result\",\"tool_use_id\":");
+                    messages.push_str(&json::esc(
+                        result.tool_call_id.as_deref().unwrap_or_default(),
+                    ));
+                    messages.push_str(",\"content\":");
+                    messages.push_str(&json::esc(&result.content));
+                    messages.push('}');
+                    i += 1;
+                }
+                messages.push_str("]}");
+            }
+        }
+    }
+    messages.push(']');
+    if turns == 0 {
+        return Err(ProviderError::Protocol(
+            "anthropic needs at least one user/assistant message".to_string(),
+        ));
+    }
+    let mut out = String::from("{\"model\":");
+    out.push_str(&json::esc(model));
+    out.push_str(",\"max_tokens\":");
+    out.push_str(&ANTHROPIC_DEFAULT_MAX_TOKENS.to_string());
+    out.push_str(",\"stream\":true,\"system\":");
+    out.push_str(&json::esc(&system));
+    out.push_str(",\"messages\":");
+    out.push_str(&messages);
+    if !request.tools.is_empty() {
+        out.push_str(",\"tools\":[");
+        for (i, tool) in request.tools.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json::parse(tool.parameters_json.as_bytes()).map_err(|e| {
+                ProviderError::Protocol(format!("bad tool schema for {:?}: {e}", tool.name))
+            })?;
+            out.push_str("{\"name\":");
+            out.push_str(&json::esc(&tool.name));
+            out.push_str(",\"description\":");
+            out.push_str(&json::esc(&tool.description));
+            out.push_str(",\"input_schema\":");
+            out.push_str(&tool.parameters_json);
+            out.push('}');
+        }
+        out.push(']');
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// Builds the Gemini `streamGenerateContent` body: assistant
+/// calls render as `functionCall` parts on a `model` turn, and
+/// each run of consecutive tool results renders as one user turn
+/// of `functionResponse` parts named via the announced map.
+fn gemini_body(request: &ChatRequest) -> Result<String, ProviderError> {
+    let names = validate_tool_history(request, "gemini")?;
+    let mut system = String::new();
+    let mut contents = String::from("[");
+    let mut first = true;
+    let mut turns = 0usize;
+    let mut i = 0usize;
+    while i < request.messages.len() {
+        let message = &request.messages[i];
+        match message.role {
+            ChatRole::System => {
+                if !system.is_empty() {
+                    system.push('\n');
+                }
+                system.push_str(&message.content);
+                i += 1;
+            }
+            ChatRole::User => {
+                if !first {
+                    contents.push(',');
+                }
+                first = false;
+                turns += 1;
+                contents.push_str("{\"role\":\"user\",\"parts\":[{\"text\":");
+                contents.push_str(&json::esc(&message.content));
+                contents.push_str("}]}");
+                i += 1;
+            }
+            ChatRole::Assistant => {
+                if !first {
+                    contents.push(',');
+                }
+                first = false;
+                turns += 1;
+                contents.push_str("{\"role\":\"model\",\"parts\":[");
+                let mut part_first = true;
+                if !message.content.is_empty() || message.tool_calls.is_empty() {
+                    contents.push_str("{\"text\":");
+                    contents.push_str(&json::esc(&message.content));
+                    contents.push('}');
+                    part_first = false;
+                }
+                for call in &message.tool_calls {
+                    if !part_first {
+                        contents.push(',');
+                    }
+                    part_first = false;
+                    contents.push_str("{\"functionCall\":{\"name\":");
+                    contents.push_str(&json::esc(&call.name));
+                    contents.push_str(",\"args\":");
+                    contents.push_str(&tool_arguments_object(call, "gemini")?);
+                    contents.push_str("}}");
+                }
+                contents.push_str("]}");
+                i += 1;
+            }
+            ChatRole::Tool => {
+                if !first {
+                    contents.push(',');
+                }
+                first = false;
+                turns += 1;
+                contents.push_str("{\"role\":\"user\",\"parts\":[");
+                let mut part_first = true;
+                while i < request.messages.len() && request.messages[i].role == ChatRole::Tool {
+                    let result = &request.messages[i];
+                    if !part_first {
+                        contents.push(',');
+                    }
+                    part_first = false;
+                    let call_id = result.tool_call_id.as_deref().unwrap_or_default();
+                    let name = names.get(call_id).copied().unwrap_or_default();
+                    contents.push_str("{\"functionResponse\":{\"name\":");
+                    contents.push_str(&json::esc(name));
+                    contents.push_str(",\"response\":{\"result\":");
+                    contents.push_str(&json::esc(&result.content));
+                    contents.push_str("}}}");
+                    i += 1;
+                }
+                contents.push_str("]}");
+            }
+        }
+    }
+    contents.push(']');
+    if turns == 0 {
+        return Err(ProviderError::Protocol(
+            "gemini needs at least one user/model content".to_string(),
+        ));
+    }
+    let mut out = String::from("{\"contents\":");
+    out.push_str(&contents);
+    if !system.is_empty() {
+        out.push_str(",\"system_instruction\":{\"parts\":[{\"text\":");
+        out.push_str(&json::esc(&system));
+        out.push_str("}]}");
+    }
+    if !request.tools.is_empty() {
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[");
+        for (i, tool) in request.tools.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json::parse(tool.parameters_json.as_bytes()).map_err(|e| {
+                ProviderError::Protocol(format!("bad tool schema for {:?}: {e}", tool.name))
+            })?;
+            out.push_str("{\"name\":");
+            out.push_str(&json::esc(&tool.name));
+            out.push_str(",\"description\":");
+            out.push_str(&json::esc(&tool.description));
+            out.push_str(",\"parameters\":");
+            out.push_str(&tool.parameters_json);
+            out.push('}');
+        }
+        out.push_str("]}]");
+    }
+    out.push('}');
+    Ok(out)
 }
 
 /// Builds the OpenAI `chat/completions` body. `stream: true` and
@@ -624,7 +1043,7 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
                         "openai tool message lacks tool_call_id".to_string(),
                     ));
                 };
-                check_wire_id(call_id)?;
+                check_wire_id(call_id, "openai")?;
                 if !message.tool_calls.is_empty() {
                     return Err(ProviderError::Protocol(
                         "openai tool message must not carry tool_calls".to_string(),
@@ -644,7 +1063,7 @@ fn openai_body(model: &str, request: &ChatRequest) -> Result<String, ProviderErr
                 }
                 announced.clear();
                 for call in &message.tool_calls {
-                    check_wire_call(call)?;
+                    check_wire_call(call, "openai")?;
                     announced.push(call.id.as_str());
                 }
             }
