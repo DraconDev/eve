@@ -200,6 +200,15 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     let pid = std::process::id();
     let warm = snapshot_tree(pid);
     let rss_warm = warm.total_rss_bytes;
+    // Silent-zero on a missing probe: a fully unreadable `/proc`
+    // returns `total_rss_bytes = 0` and `warm.missing` non-empty,
+    // and the `.unwrap_or(0)` here is correct because the gate
+    // is upstream — `ScenarioReport::evaluate`
+    // (`crates/eve-soak/src/report.rs`) cross-links the resource
+    // verdicts with `warm.missing` and `end.missing` and fails
+    // the run when a probe was absent. The fallback to 0 is the
+    // honest "we did not measure" value the gate then refuses to
+    // count as a pass.
     let fds_start = warm
         .processes
         .iter()
@@ -254,6 +263,16 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     // End-of-load resource capture (children still alive).
     let end = snapshot_tree(pid);
     let rss_end = end.total_rss_bytes;
+    // Silent-zero on a missing probe: a fully unreadable `/proc`
+    // sets `rss_warm = 0`, so the `if rss_warm == 0 { 0.0 }` arm
+    // fires here, and the run would otherwise compare `0.0 < 10.0`
+    // and pass. The gate that catches this is upstream in
+    // `ScenarioReport::evaluate`
+    // (`crates/eve-soak/src/report.rs`): the `rss_growth` verdict
+    // is now `rss_measured && rss_growth_pct < threshold`, where
+    // `rss_measured = !end.missing.contains(&"rss_bytes")`. The
+    // `0.0` value below is the honest "we did not measure"
+    // placeholder the gate then refuses to count.
     let rss_growth_pct = if rss_warm == 0 {
         0.0
     } else {
@@ -265,6 +284,15 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
         .find(|p| p.pid == pid)
         .and_then(|p| p.fds)
         .unwrap_or(0);
+    // Silent-zero on a missing probe: `count_fds` returning `None`
+    // for the root pid flips `fds_start`/`fds_end` to 0 and
+    // `fd_growth` to 0, so the run would otherwise compare
+    // `0 <= 0` and pass. The gate that catches this is upstream
+    // in `ScenarioReport::evaluate`: the `fds_flat` verdict is
+    // now `fds_measured && fd_growth <= threshold`, where
+    // `fds_measured = !end.missing.contains(&"fds")` and the
+    // missing list is owned-tree-scoped in
+    // `snapshot_tree_with_proc` (`crates/eve-observe/src/process.rs`).
     let fd_growth = fds_end.saturating_sub(fds_start) as i64;
 
     // Quiescent window: owned-tree CPU while nothing is asked to work.
@@ -274,6 +302,16 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     let before = snapshot_tree(pid);
     // Idle window uses the lightweight tick sampler: a full tree scan
     // costs ~30ms of CPU and would bill the apparatus to the subject.
+    // Silent-zero on a missing probe: a fully unreadable `/proc`
+    // returns `before.processes = []` and `before.missing` non-empty,
+    // so `owned` is empty, the tick delta is 0, and `idle_cpu_pct`
+    // would otherwise be 0.0 and compare `0.0 < 1.0` to pass. The
+    // gate that catches this is upstream in
+    // `ScenarioReport::evaluate`: the `idle_cpu` verdict is now
+    // `cpu_measured && idle_cpu_pct < threshold`, where
+    // `cpu_measured = !end.missing.contains(&"cpu_ticks")`. The
+    // 0.0 below is the honest "we did not measure" placeholder the
+    // gate then refuses to count.
     let owned: Vec<u32> = before.processes.iter().map(|p| p.pid).collect();
     let ticks_before = sample_ticks(&owned);
     std::thread::sleep(QUIESCE);
@@ -426,6 +464,17 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // The `end.missing` here is the load-bearing argument: a
+    // probe-level failure (e.g. unreadable `/proc` returning
+    // `missing = ["tree", "threads", "fds", "rss_bytes",
+    // "cpu_ticks"]`, or a per-metric `count_fds` failure) is
+    // propagated to `ScenarioReport::evaluate`, which cross-links
+    // the three resource verdicts with the missing list and
+    // refuses to print `overall: pass` on a run that did not
+    // measure. The missing list is owned-tree-scoped in
+    // `snapshot_tree_with_proc`
+    // (`crates/eve-observe/src/process.rs`) so foreign unreadable
+    // fd tables on an honest host do not poison the gate.
     ScenarioReport::evaluate(
         scenario.name,
         thresholds,
