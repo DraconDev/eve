@@ -437,12 +437,11 @@ impl ApiShape {
                                 "end_turn" | "stop_sequence" => FinishReason::Stop,
                                 "max_tokens" => FinishReason::Length,
                                 "tool_use" => FinishReason::ToolCalls,
-                                other => {
-                                    return Err(ProviderError::Protocol(format!(
-                                        "unknown stop_reason: {}",
-                                        sanitize(other)
-                                    )));
-                                }
+                                // Documented safety/content verdicts
+                                // (`refusal`, `pause_turn`) become
+                                // `Refused`, not `Protocol`; only an
+                                // undocumented reason is wire error.
+                                other => return Err(anthropic_finish_reason_error(other)),
                             }));
                         }
                     }
@@ -579,12 +578,14 @@ impl ApiShape {
                             chunks.push(Chunk::Finish(match reason {
                                 "STOP" => FinishReason::Stop,
                                 "MAX_TOKENS" => FinishReason::Length,
-                                other => {
-                                    return Err(ProviderError::Protocol(format!(
-                                        "gemini finish: {}",
-                                        sanitize(other)
-                                    )));
-                                }
+                                // Documented blocked/refused reasons
+                                // (`SAFETY`, `RECITATION`,
+                                // `MALFORMED_FUNCTION_CALL`,
+                                // `TOO_MANY_TOOL_CALLS`,
+                                // `IMAGE_SAFETY`) become `Refused`,
+                                // not `Protocol`; only an undocumented
+                                // reason is wire error.
+                                other => return Err(gemini_finish_reason_error(other)),
                             }));
                         }
                     }
@@ -1231,12 +1232,11 @@ fn openai_chunks(line: &[u8]) -> Result<Vec<Chunk>, ProviderError> {
                     "stop" => FinishReason::Stop,
                     "length" => FinishReason::Length,
                     "tool_calls" => FinishReason::ToolCalls,
-                    other => {
-                        return Err(ProviderError::Protocol(format!(
-                            "unknown finish_reason: {}",
-                            sanitize(other)
-                        )));
-                    }
+                    // Documented safety verdict
+                    // (`content_filter`) becomes `Refused`, not
+                    // `Protocol`; only an undocumented
+                    // reason is wire error.
+                    other => return Err(openai_finish_reason_error(other)),
                 }));
             }
         }
@@ -1309,4 +1309,68 @@ fn sanitize(head: &str) -> String {
         }
     }
     out
+}
+
+/// Finish-reason classification for one shape.
+///
+/// Three age-old whitelists mapped every documented
+/// blocked/filtered/refused finish reason to
+/// `ProviderError::Protocol`, whose Display text ("provider
+/// protocol: …") reads as a corrupted stream, and whose
+/// `retryable` verdict is "deterministic, never retried".
+/// A safety-filtered answer and a garbled SSE frame therefore
+/// produced the same diagnostic and the same journal entry.
+///
+/// This helper splits the two outcomes apart: the documented
+/// safety/content verdicts become
+/// [`ProviderError::Refused`] (the provider's own token,
+/// sanitized), and only a genuinely *undocumented* reason
+/// stays `Protocol`. `retryable` still declines to retry a
+/// `Refused` — the operator has to change the request, not
+/// repeat it — but the caller can now tell "the provider
+/// blocked this answer" from "the stream was garbled".
+///
+/// `refused` is the per-shape set of documented
+/// blocked/filtered/refusal tokens; `other` is the raw reason
+/// string. The returned `Display` text is the
+/// operator-facing message.
+fn finish_reason_error(refused: &[&str], other: &str) -> ProviderError {
+    if refused.contains(&other) {
+        ProviderError::Refused(sanitize(other))
+    } else {
+        ProviderError::Protocol(format!(
+            "unknown reason {sanitized}",
+            sanitized = sanitize(other)
+        ))
+    }
+}
+
+/// Anthropic documents `refusal` and `pause_turn` beyond the
+/// three mapped reasons; both are safety/content verdicts, not
+/// wire corruption, and land in `Refused`.
+fn anthropic_finish_reason_error(reason: &str) -> ProviderError {
+    finish_reason_error(&["refusal", "pause_turn"], reason)
+}
+
+/// Gemini documents `SAFETY`, `RECITATION`,
+/// `MALFORMED_FUNCTION_CALL`, `TOO_MANY_TOOL_CALLS`, and
+/// `IMAGE_SAFETY` beyond the two mapped reasons; all are
+/// blocked/refused outcomes, not wire corruption.
+fn gemini_finish_reason_error(reason: &str) -> ProviderError {
+    finish_reason_error(
+        &[
+            "SAFETY",
+            "RECITATION",
+            "MALFORMED_FUNCTION_CALL",
+            "TOO_MANY_TOOL_CALLS",
+            "IMAGE_SAFETY",
+        ],
+        reason,
+    )
+}
+
+/// OpenAI documents `content_filter` beyond the three mapped
+/// reasons; it is a blocked answer, not wire corruption.
+fn openai_finish_reason_error(reason: &str) -> ProviderError {
+    finish_reason_error(&["content_filter"], reason)
 }

@@ -4001,6 +4001,26 @@ impl ChatSession {
                         self.persist_ui_state();
                         return;
                     }
+                    Err(eve_provider::ProviderError::Refused(reason)) => {
+                        // A blocked or filtered answer is a content
+                        // verdict, not a provider failure: the
+                        // transport, the credentials, and the wire all
+                        // worked, the answer was refused. So this
+                        // neither journals a provider failure nor
+                        // claims the live pair is dead — the pre-fix
+                        // reading (the same `Protocol` string a
+                        // garbled stream produced) did both and sent
+                        // the operator to `eve login` for a safety
+                        // filter. The reason token is the provider's
+                        // own, so "reword the request" is actionable.
+                        self.view.show_error(&format!(
+                            "{} blocked this answer: {} — reword it, or /model switches",
+                            provider.name, reason
+                        ));
+                        self.update_status("provider", "blocked");
+                        self.persist_ui_state();
+                        return;
+                    }
                     Err(error) => {
                         self.note_provider_failure(&error);
                         self.view

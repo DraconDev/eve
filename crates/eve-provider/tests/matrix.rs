@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eve_provider::{
     default_base_url, shape_for_provider, ApiShape, CancelFlag, ChatMessage, ChatRequest, ChatRole,
-    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError,
+    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -840,7 +840,10 @@ fn gemini_function_call_spanning_two_sse_lines_keeps_stable_index_and_id() {
     assert_eq!(delta_four.0, 1, "second `ls` reuses the ls tool index");
     assert_eq!(delta_four.1, "", "second `ls` carries an empty id");
     assert_eq!(delta_four.2, "", "second `ls` carries an empty name");
-    assert_eq!(delta_four.3, r#"{"path":"/"}"#, "second `ls` carries only the fragment's arguments");
+    assert_eq!(
+        delta_four.3, r#"{"path":"/"}"#,
+        "second `ls` carries only the fragment's arguments"
+    );
 }
 
 /// Two function calls in the same SSE line allocate two
@@ -1446,4 +1449,173 @@ fn non_openai_shapes_reject_tool_history_loudly() {
             .expect_err("tool history rejected");
         assert!(matches!(error, ProviderError::Protocol(_)), "got {error:?}");
     }
+}
+
+/// Feeds one SSE line pair (an `event:` header line plus its
+/// `data:` payload) through the shape's parser the way the real
+/// stream loop does: `is_terminal_line` absorbs the event header
+/// and records `last_event`, then `line_chunks` reads the
+/// payload. Gemini and OpenAI have no `event:` header, so the
+/// event line is absent and only the payload is fed.
+fn parse_line_pair(
+    shape: &ApiShape,
+    state: &mut SseStreamState,
+    event_line: Option<&str>,
+    data_line: &str,
+) -> Result<Vec<Chunk>, ProviderError> {
+    let cancel = CancelFlag::new();
+    if let Some(event) = event_line {
+        shape
+            .is_terminal_line(state, event.as_bytes(), &cancel)
+            .expect("event header parses");
+    }
+    shape.line_chunks(state, data_line.as_bytes())
+}
+
+/// A documented blocked/refused/filtered finish reason must be a
+/// distinguishable outcome, not the same `Protocol` string a
+/// garbled SSE frame produces. The defect this pins (caught in
+/// the audit's structural pass on
+/// `crates/eve-provider/src/shapes.rs:406-418,505-517,1158-1170`):
+/// three narrow finish-reason whitelists sent Anthropic
+/// `refusal` / `pause_turn`, Gemini `SAFETY` / `RECITATION` /
+/// `MALFORMED_FUNCTION_CALL` / `TOO_MANY_TOOL_CALLS` /
+/// `IMAGE_SAFETY`, and OpenAI `content_filter` into the same
+/// `other =>` arm as a genuinely unknown reason. An operator
+/// whose answer a safety filter blocked got "provider protocol:
+/// unknown stop_reason: refusal" — a corrupt-wire diagnostic —
+/// and the journal could not tell it from a garbled stream.
+/// `ProviderError::Refused` separates them: same non-retryable
+/// verdict (repeating a blocked request cannot succeed — the
+/// operator has to change it), different taxonomy, different
+/// `Display`.
+///
+/// An *undocumented* reason still stays `Protocol`: a peer that
+/// sends a finish reason no vendor documents is a protocol
+/// violation, not a safety verdict, and must not be laundered
+/// into the permissive bucket.
+#[test]
+fn documented_blocked_finish_reasons_are_refused_not_protocol() {
+    let shape = shape_for_provider("anthropic");
+    for reason in ["refusal", "pause_turn"] {
+        let data = format!("data: {{\"delta\":{{\"stop_reason\":\"{reason}\"}}}}\n");
+        let error = parse_line_pair(
+            &shape,
+            &mut SseStreamState::default(),
+            Some("event: message_delta"),
+            &data,
+        )
+        .expect_err("a blocked stop_reason is an error");
+        assert_eq!(
+            error,
+            ProviderError::Refused(reason.to_string()),
+            "anthropic {reason} is Refused, not Protocol"
+        );
+    }
+
+    let shape = shape_for_provider("gemini");
+    for reason in [
+        "SAFETY",
+        "RECITATION",
+        "MALFORMED_FUNCTION_CALL",
+        "TOO_MANY_TOOL_CALLS",
+        "IMAGE_SAFETY",
+    ] {
+        let data = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[]}},\"finishReason\":\"{reason}\"}}]}}\n"
+        );
+        let error = parse_line_pair(&shape, &mut SseStreamState::default(), None, &data)
+            .expect_err("a blocked finishReason is an error");
+        assert_eq!(
+            error,
+            ProviderError::Refused(reason.to_string()),
+            "gemini {reason} is Refused, not Protocol"
+        );
+    }
+
+    let shape = shape_for_provider("openai");
+    let data = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n";
+    let error = parse_line_pair(&shape, &mut SseStreamState::default(), None, data)
+        .expect_err("a filtered finish_reason is an error");
+    assert_eq!(
+        error,
+        ProviderError::Refused("content_filter".to_string()),
+        "openai content_filter is Refused, not Protocol"
+    );
+}
+
+/// The other half of the split: a finish reason no vendor
+/// documents is a protocol violation and stays `Protocol`,
+/// sanitized, so a malformed peer cannot smuggle tokens into
+/// the diagnostic. This guards against the fix over-widening:
+/// the permissive bucket only holds documented safety verdicts,
+/// never arbitrary provider text.
+#[test]
+fn undocumented_finish_reasons_stay_protocol() {
+    let shape = shape_for_provider("anthropic");
+    let data = "data: {\"delta\":{\"stop_reason\":\"mystery_whitelist_gap\"}}\n";
+    let error = parse_line_pair(
+        &shape,
+        &mut SseStreamState::default(),
+        Some("event: message_delta"),
+        data,
+    )
+    .expect_err("an undocumented stop_reason is an error");
+    assert_eq!(
+        error,
+        ProviderError::Protocol("unknown reason mystery_whitelist_gap".to_string()),
+        "undocumented anthropic reason stays Protocol"
+    );
+
+    let shape = shape_for_provider("gemini");
+    let data =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"WHATEVER\"}]}\n";
+    let error = parse_line_pair(&shape, &mut SseStreamState::default(), None, data)
+        .expect_err("an undocumented finishReason is an error");
+    assert_eq!(
+        error,
+        ProviderError::Protocol("unknown reason WHATEVER".to_string()),
+        "undocumented gemini reason stays Protocol"
+    );
+
+    let shape = shape_for_provider("openai");
+    let data = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"boss_fight\"}]}\n";
+    let error = parse_line_pair(&shape, &mut SseStreamState::default(), None, data)
+        .expect_err("an undocumented finish_reason is an error");
+    assert_eq!(
+        error,
+        ProviderError::Protocol("unknown reason boss_fight".to_string()),
+        "undocumented openai reason stays Protocol"
+    );
+}
+
+/// `Display` reads as a content verdict, not wire corruption: an
+/// operator whose turn was safety-filtered sees "provider
+/// refused or filtered the answer", not "provider protocol".
+/// The `Refused` payload is the provider's own token (sanitized
+/// to printable ASCII), so the reason reaches the journal and
+/// the operator can act on it.
+#[test]
+fn refused_displays_as_a_content_verdict_not_wire_corruption() {
+    let refused = ProviderError::Refused("SAFETY".to_string());
+    let shown = refused.to_string();
+    assert!(
+        shown.contains("refused or filtered"),
+        "Refused reads as a content verdict: {shown:?}"
+    );
+    assert!(
+        shown.contains("SAFETY"),
+        "the provider's own token survives into the message: {shown:?}"
+    );
+    assert!(
+        !shown.contains("protocol"),
+        "Refused must not read as wire corruption: {shown:?}"
+    );
+
+    // Control: a `Protocol` error keeps its corrupt-wire reading.
+    let garbled = ProviderError::Protocol("unknown reason boss_fight".to_string());
+    assert!(
+        garbled.to_string().contains("protocol"),
+        "Protocol still reads as wire corruption: {garbled}"
+    );
 }

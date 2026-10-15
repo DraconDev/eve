@@ -67,13 +67,34 @@ loudly if the guess is wrong.
 
 ## SSE dialects and terminal conditions
 
+`ProviderError::Refused` is the shipped answer to "the provider
+blocked this, the wire is fine": every documented safety,
+recitation, or content-filter finish reason maps to it, with the
+provider's own token carried along, and it renders as
+`provider refused or filtered the answer: <token>` rather than
+`provider protocol: …`. An *undocumented* finish reason stays
+`Protocol` — a peer that sends a reason no vendor documents is a
+protocol violation, not a safety verdict. `retryable` declines to
+retry a `Refused` exactly as it declines a `Protocol` (repeating
+a blocked request gets the same verdict), so the retry loop is
+unchanged; what the operator and the journal see is not. Pinned
+by `documented_blocked_finish_reasons_are_refused_not_protocol`,
+`undocumented_finish_reasons_stay_protocol`,
+`refused_displays_as_a_content_verdict_not_wire_corruption`, and
+`a_filtered_finish_reason_is_refused_not_protocol_and_is_not_retried`.
+
 - OpenAI-family: `data:` JSON (`delta.content`,
   `finish_reason`, `usage`), `data: [DONE]` ends the turn;
-  `event:`/`id:`/`retry:` lines ignored.
+  `event:`/`id:`/`retry:` lines ignored. `finish_reason`:
+  `stop`→`Stop`, `length`→`Length`, `tool_calls`→`ToolCalls`,
+  `content_filter`→`Refused`, anything *undocumented*
+  →`Protocol`.
 - Anthropic: typed events dispatched on the last `event:`
   value — `content_block_delta` (`text_delta.text` → text),
   `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
   `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
+  `refusal`/`pause_turn`→`Refused`; anything *undocumented*
+  →`Protocol`;
   `usage.input/output_tokens` → `Usage` with total 0, never
   recomputed (`anthropic_usage_total_stays_zero_and_is_never_recomputed`),
   `message_stop` ends the turn (cancel wins ties, matching
@@ -88,8 +109,10 @@ loudly if the guess is wrong.
   usage silently instead of failing. `Usage::total_tokens` is the
   *provider-reported* total by contract, never a derived one.
 - Gemini: `data:` JSON (`candidates[0].content.parts[].text`;
-  `finishReason`: `STOP`→`Stop`, `MAX_TOKENS`→`Length`, anything
-  else → `Protocol`; `usageMetadata` maps directly). No
+  `finishReason`: `STOP`→`Stop`, `MAX_TOKENS`→`Length`,
+  `SAFETY`/`RECITATION`/`MALFORMED_FUNCTION_CALL`/
+  `TOO_MANY_TOOL_CALLS`/`IMAGE_SAFETY`→`Refused`, anything
+  *undocumented* →`Protocol`; `usageMetadata` maps directly). No
   terminal marker: close after the finish reason ends the turn
   (exact-length and close-delimited tails both honor this);
   close without a finish reason is `Transport` truncation.

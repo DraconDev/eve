@@ -174,7 +174,11 @@ fn retryable(error: &ProviderError) -> bool {
         ProviderError::Status { code, .. } => *code == 429 || *code >= 500,
         // Protocol errors are deterministic; a cancelled turn must
         // never silently restart (the caller owns retry policy).
-        ProviderError::Protocol(_) | ProviderError::Cancelled => false,
+        // A Refused (blocked/filtered) answer is also
+        // deterministic — repeating the same request gets the
+        // same verdict — but it is a content outcome, not wire
+        // corruption; the caller surfaces it differently.
+        ProviderError::Protocol(_) | ProviderError::Cancelled | ProviderError::Refused(_) => false,
     }
 }
 
@@ -1321,5 +1325,53 @@ mod tests {
         assert_eq!(seen, 0);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(hits.load(Ordering::SeqCst), 1, "4xx fails fast");
+    }
+
+    /// The audit's failure sequence, pinned end to end: a
+    /// safety-filtered answer must surface as
+    /// [`ProviderError::Refused`] — a content verdict — not as
+    /// the `Protocol` string a garbled SSE frame produces.
+    /// `retryable` keeps both non-retryable (repeating a blocked
+    /// request cannot succeed), so the turn loop hits the
+    /// fail-fast path either way; what changes is what the
+    /// operator and the journal are told. Before the fix,
+    /// `finish_reason: "content_filter"` matched the `other =>`
+    /// arm and produced
+    /// `Protocol("unknown finish_reason: content_filter")`.
+    #[test]
+    fn a_filtered_finish_reason_is_refused_not_protocol_and_is_not_retried() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let base = serve_multi(2, Arc::clone(&hits), |_, stream| {
+            let body = format!(
+                "{}{}",
+                sse_data(r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#),
+                sse_data(r#"{"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#),
+            );
+            reply(&mut *stream, &body);
+        });
+        let mut seen = 0;
+        let error = stream_turn(
+            &adapter(&base),
+            "mock",
+            "hi",
+            1 << 20,
+            &mut |event| match event {
+                TurnEvent::Fragment(_) => seen += 1,
+                TurnEvent::Retry => panic!("a filtered answer must never retry"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::Refused("content_filter".to_string()),
+            "content_filter is a content verdict, not wire corruption"
+        );
+        assert_eq!(seen, 1, "the partial fragment still streams out");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a filtered answer fails fast, exactly as the Protocol reading did"
+        );
     }
 }

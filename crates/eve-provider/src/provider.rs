@@ -206,8 +206,20 @@ pub enum ProviderError {
     /// reason, clean `[DONE]` without a finish reason, oversize
     /// line or body. A well-formed peer that misbehaves is a
     /// content verdict: never retried. (Truncation — EOF without
-    /// `[DONE]` — is `Transport`, not this.)
+    /// `[DONE]` — is `Transport`, not this.) An *undocumented*
+    /// finish reason lands here; a documented blocked, filtered,
+    /// or refused one lands in [`ProviderError::Refused`].
     Protocol(String),
+    /// The provider refused, filtered, or blocked the answer:
+    /// a documented safety/content verdict, not corrupt wire.
+    /// Carries the provider's own reason token
+    /// (`SAFETY`, `content_filter`, `refusal`, …), sanitized.
+    /// Distinct from `Protocol` so the caller can say "the
+    /// provider blocked this answer" instead of "the stream
+    /// was garbled"; still never retried (retrying the same
+    /// blocked request cannot succeed — the operator has to
+    /// change it).
+    Refused(String),
     /// Cancel flag observed mid-stream. The caller decides whether
     /// to retry; the adapter never retries on its own.
     Cancelled,
@@ -222,6 +234,9 @@ impl fmt::Display for ProviderError {
                 write!(f, "provider status {code}: {head}")
             }
             ProviderError::Protocol(detail) => write!(f, "provider protocol: {detail}"),
+            ProviderError::Refused(reason) => {
+                write!(f, "provider refused or filtered the answer: {reason}")
+            }
             ProviderError::Cancelled => write!(f, "provider cancelled"),
         }
     }
