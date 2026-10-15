@@ -567,8 +567,19 @@ impl Fanout {
     /// `depth + 1`; a fan-out whose own depth reaches
     /// [`MAX_HANDOFF_DEPTH`] is refused before anything is
     /// journaled or started.
+    ///
+    /// The value is clamped to the cap. A depth comes from the
+    /// journal's `ChildStarted` record, which is durable bytes a host
+    /// can read but not always fully trust, so without a bound a
+    /// corrupt or hand-edited record would surface as
+    /// `fan-out at depth 4294967295 would spawn depth 0, past the nesting
+    /// cap of 4` — a number the operator cannot act on, and a wrapping
+    /// `+ 1` that makes the message say something false. Clamping keeps
+    /// the value in the message the largest the cap can speak about
+    /// and keeps the refusal fail-closed: a depth at the cap is still
+    /// refused, only with a number that names a real bound.
     pub fn with_depth(mut self, depth: u32) -> Self {
-        self.depth = depth;
+        self.depth = depth.min(MAX_HANDOFF_DEPTH);
         self
     }
 
@@ -604,7 +615,10 @@ impl Fanout {
         // children, so the refusal itself is not journaled as work.
         if self.depth >= MAX_HANDOFF_DEPTH {
             return Err(FanoutError::Invalid(format!(
-                "fan-out at depth {} would spawn depth {}, past the nesting cap of {MAX_HANDOFF_DEPTH}",
+                "fan-out at depth {} would spawn depth {}, past the nesting cap of {MAX_HANDOFF_DEPTH} \
+                 (this session's nesting depth comes from the ChildStarted record its parent \
+                 stamped into this session's handoff journal, so the record is the cause — inspect \
+                 or rebase that journal rather than the fan-out you just asked for)",
                 self.depth,
                 self.depth + 1,
             )));

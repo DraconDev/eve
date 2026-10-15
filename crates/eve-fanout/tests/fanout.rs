@@ -341,6 +341,59 @@ fn a_fan_out_at_the_nesting_cap_is_refused_before_journaling() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// An out-of-range depth is bounded by the cap and the refusal names
+/// its source, so a corrupt or hand-edited `ChildStarted` record
+/// cannot turn every top-level fan-out into a number the operator
+/// cannot act on.
+///
+/// A depth reaches `Fanout::with_depth` from the session's handoff
+/// journal, which is durable bytes a host can read but not always
+/// fully trust. Unbounded, a record reading `depth = u32::MAX`
+/// produced "fan-out at depth 4294967295 would spawn depth 0, past
+/// the nesting cap of 4" — a wrapped `+ 1` that made the message
+/// say something false, and no hint that the journal, not the
+/// fan-out the operator just asked for, was the cause.
+#[test]
+fn an_out_of_range_depth_is_bounded_and_the_refusal_names_its_source() {
+    use eve_subagents::MAX_HANDOFF_DEPTH;
+    let root = root("depth-clamp");
+    let mut fan = Fanout::new(
+        &root,
+        parent(),
+        WorkerProgram::new(worker_bin(), vec!["ok".to_string()]).expect("absolute worker"),
+        config(Duration::from_secs(30)),
+    )
+    .with_depth(u32::MAX);
+    // Bounded before the stamp, so the refused request is the cap
+    // rather than the wrapped `cap + 1`.
+    assert_eq!(
+        fan.spawn_depth(),
+        MAX_HANDOFF_DEPTH + 1,
+        "an out-of-range depth is bounded to the cap"
+    );
+    let error = fan
+        .run(&[spec("w1", "too deep")], &StopFlag::new())
+        .expect_err("a fan-out at the cap is refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("nesting cap"),
+        "the refusal still names the cap: {text}"
+    );
+    assert!(
+        text.contains(&format!("depth {MAX_HANDOFF_DEPTH} ")),
+        "the refused depth is the cap, not the wrapped value: {text}"
+    );
+    assert!(
+        text.contains("ChildStarted"),
+        "the refusal names where the depth came from: {text}"
+    );
+    assert!(
+        text.contains("handoff journal"),
+        "the refusal points at the record, not the fan-out that was asked for: {text}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_killed_worker_is_settled_failed_rather_than_left_open() {
     // The worker dies on the call line: the parent cannot get a reply, and
