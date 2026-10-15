@@ -8,7 +8,13 @@
 # Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
 # Colors: black red green yellow blue magenta cyan white gray darkgray
-#         lightred lightgreen lightyellow lightblue lightmagenta lightcyan.
+#         lightred lightgreen lightyellow lightblue lightmagenta lightcyan
+#         reset (the terminal's own default — "no color at all")
+#
+# `fg`/`bg` are per-field overlays: a role that omits the key keeps
+# the color above. `reset` is the escape that removes one, so a
+# monochrome theme can say `fg = "reset"` where a theme would
+# otherwise just leave the key out and inherit this file's colors.
 
 # Transcript — user lines pop, assistant is clean white, system is
 # clearly secondary. The bold on user is what tells you "this is

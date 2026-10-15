@@ -114,13 +114,24 @@ impl StyleSpec {
     }
 }
 
-/// The sixteen named colors ratatui's palette distinguishes from
-/// `Rgb`. The set is closed: anything else is `Rgb`, which the
+/// The fifteen named colors ratatui's palette distinguishes from
+/// `Rgb`, plus the `Reset` escape that forces the terminal's own
+/// default. The set is closed: anything else is `Rgb`, which the
 /// user can express as a `#rrggbb` string and we do not currently
 /// support (the parser refuses it and keeps the default). New
 /// variants here need a matching TOML spelling.
+///
+/// [`NamedColor::Reset`] is not a palette color; it is the only
+/// spelling for "no color at all". A theme that wants to be
+/// monochrome needs it, because the grammar's `None` means
+/// "inherit whatever the default table set", which is how a
+/// monochrome theme otherwise picks up the default `Cyan`/
+/// `Green`/`DarkGray` and stops being monochrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedColor {
+    /// The terminal's own default for the slot: the escape hatch a
+    /// monochrome theme uses to paint no color at all.
+    Reset,
     Black,
     Red,
     Green,
@@ -140,10 +151,10 @@ pub enum NamedColor {
 }
 
 impl NamedColor {
-    /// Parse one of the sixteen names (case-insensitive, dash or
-    /// underscore between words). `None` means the user typed
-    /// something else; the caller keeps the default color for the
-    /// field.
+    /// Parse one of the sixteen colors plus the `reset` escape
+    /// (case-insensitive, dash or underscore between words).
+    /// `None` means the user typed something else; the caller keeps
+    /// the default color for the field.
     fn parse(name: &str) -> Option<Self> {
         use NamedColor::*;
         // Lowercase, then drop every separator the doc advertises:
@@ -153,6 +164,11 @@ impl NamedColor {
         // types both have to resolve to the same color.
         let normalized = name.to_ascii_lowercase().replace(['-', '_', ' '], "");
         Some(match normalized.as_str() {
+            // The "no color at all" escape. A monochrome theme
+            // cannot be written without it: the overlay's `None`
+            // inherits the default table's color, so suppressing
+            // that color needs a value the parse can carry.
+            "reset" => Reset,
             "black" => Black,
             "red" => Red,
             "green" => Green,
@@ -178,6 +194,7 @@ impl From<NamedColor> for Color {
     fn from(color: NamedColor) -> Self {
         use Color::*;
         match color {
+            NamedColor::Reset => Reset,
             NamedColor::Black => Black,
             NamedColor::Red => Red,
             NamedColor::Green => Green,
@@ -669,6 +686,77 @@ mod tests {
         ] {
             assert!(names.contains(&role), "defaults() lacks {role}");
         }
+    }
+
+    /// `reset` is the grammar's only spelling for "no color at
+    /// all", and a monochrome theme cannot be written without it.
+    /// Pinned here so a future refactor that drops the variant —
+    /// or that maps it to a real palette entry instead of ratatui's
+    /// `Color::Reset` — fails the gate instead of silently
+    /// repainting `/styles mono` with the default table's colors.
+    #[test]
+    fn reset_parses_and_resolves_to_the_terminal_default() {
+        assert_eq!(NamedColor::parse("reset"), Some(NamedColor::Reset));
+        assert_eq!(NamedColor::parse("RESET"), Some(NamedColor::Reset));
+        assert_eq!(NamedColor::parse("re-set"), Some(NamedColor::Reset));
+        assert_eq!(NamedColor::parse("re_set"), Some(NamedColor::Reset));
+        // The ratatui mapping is the point: `Color::Reset` means
+        // "the terminal's own default", not a named palette slot.
+        let resolved: Color = NamedColor::Reset.into();
+        assert_eq!(
+            resolved,
+            Color::Reset,
+            "reset must resolve to ratatui's Reset (the terminal default), not a color"
+        );
+        // `/styles show` prints the file spelling so the operator
+        // sees it written as they would type it.
+        let spec = StyleSpec {
+            fg: Some(NamedColor::Reset),
+            ..StyleSpec::blank()
+        };
+        assert_eq!(spec.describe(), "fg=reset");
+    }
+
+    /// The mechanism `/styles mono` depends on: an overlay that
+    /// names `fg = "reset"` must *replace* the default table's
+    /// color, not lose to it. The overlay's `None` inherits — which
+    /// is exactly how mono silently picked up the default
+    /// `Cyan`/`Green`/`DarkGray` — so only a `Some` can clear it.
+    /// This is the assertion that fails on the pre-fix grammar,
+    /// where no spelling could carry "no color" at all.
+    #[test]
+    fn an_overlay_reset_clears_the_default_color_instead_of_inheriting_it() {
+        let defaults = Roles::defaults();
+        // `tool_done` is colored by default (`Green`), so it is a
+        // witness that the overlay won rather than that nothing
+        // was set.
+        assert_eq!(
+            defaults.tool_done.fg,
+            Some(NamedColor::Green),
+            "the default table colors tool_done, so it can witness the override"
+        );
+        let (overlay, errors) = parse_overlay_with_errors(
+            "tool_done = { fg = \"reset\" }\ntool_running = { fg = \"reset\", bg = \"reset\" }\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let merged = defaults.merged_with_overlay(overlay);
+        assert_eq!(
+            merged.tool_done.fg,
+            Some(NamedColor::Reset),
+            "reset overrides the default color rather than inheriting Green"
+        );
+        assert_eq!(merged.tool_running.fg, Some(NamedColor::Reset));
+        assert_eq!(merged.tool_running.bg, Some(NamedColor::Reset));
+        // A role the overlay never named keeps its default color:
+        // the overlay is still partial.
+        assert_eq!(merged.tool_failed.fg, defaults.tool_failed.fg);
+        // And the resolved style really carries no palette color.
+        let style = merged.tool_done.resolve(Style::default());
+        assert_eq!(
+            style.fg,
+            Some(Color::Reset),
+            "the resolved style paints the terminal default"
+        );
     }
 
     #[test]

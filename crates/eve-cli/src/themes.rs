@@ -425,4 +425,93 @@ mod tests {
         );
         assert!(matches!(merged.banner.bold, Some(true)));
     }
+
+    /// The monochrome theme must actually be monochrome. Its file
+    /// header promises "no color at all", and before `fg = "reset"`
+    /// existed that promise was unkeepable: the overlay's `None`
+    /// inherits the default table's color, so every role Mono left
+    /// unnamed picked up the default `Cyan`/`Green`/`DarkGray`/`Gray`
+    /// and `/styles mono` silently came back colored. Nothing caught
+    /// it because every other theme fixture asserted a color it
+    /// *expected*, and only mono's assertion was "nothing".
+    ///
+    /// This walks all fourteen roles and demands both slots resolve
+    /// to the terminal default rather than to a palette entry, so a
+    /// future `fg = "reset"` dropped from any one role — or a
+    /// default-table color added without mono noticing — fails here.
+    ///
+    /// Modifiers are deliberately unasserted: mono keeps
+    /// bold/italic/reverse for hierarchy, and this finding is about
+    /// color only.
+    #[test]
+    fn the_mono_theme_paints_no_color_on_any_role() {
+        use eve_tui::styles::NamedColor;
+        let theme = BUILTIN_THEMES
+            .iter()
+            .find(|theme| theme.name == "mono")
+            .expect("mono ships");
+        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
+        assert!(errors.is_empty(), "mono has parse errors: {errors:?}");
+        // The overlay has to actually carry the roles: a file that
+        // parsed to an empty overlay would pass the color check by
+        // inheriting nothing while also styling nothing.
+        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+        for (role, spec) in merged.iter() {
+            assert_eq!(
+                spec.fg,
+                Some(NamedColor::Reset),
+                "mono {role} still names a foreground palette color: {spec:?}"
+            );
+            assert_eq!(
+                spec.bg,
+                Some(NamedColor::Reset),
+                "mono {role} still names a background palette color: {spec:?}"
+            );
+        }
+        // The contrast that makes the loop above meaningful: the
+        // same walk over an unmerged `Roles::defaults()` finds real
+        // palette colors, so "all reset" is a property mono adds
+        // rather than a property of a table that had none.
+        let defaults = eve_tui::styles::Roles::defaults();
+        let colored: Vec<&str> = defaults
+            .iter()
+            .filter(|(_, spec)| matches!(spec.fg, Some(NamedColor::Reset)))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            colored.len() < 14,
+            "the default table colors at least one role, so mono's reset is an override"
+        );
+    }
+
+    /// `fg = "reset"` survives the round trip through the file the
+    /// loader actually writes. `write_active_theme` copies the
+    /// built-in body into `styles.toml`, `/styles <name>` reloads
+    /// through `apply_styles_text`, and the two are separate parses —
+    /// so a body that only parsed once would ship a theme that
+    /// colors itself on the second read. Parsing the emitted file is
+    /// the assertion.
+    #[test]
+    fn the_mono_theme_survives_a_write_and_reparse_round_trip() {
+        use eve_tui::styles::NamedColor;
+        let scratch = eve_test_support::scratch::scratch("mono-theme-round-trip");
+        seed_themes_dir(&scratch).expect("seed is idempotent");
+        let theme_path = scratch.join("mono.toml");
+        let styles = scratch.join("styles.toml");
+        let written = write_active_theme(&styles, &theme_path, "mono")
+            .expect("mono is written to styles.toml");
+        // The emitted body is what the reload path reads back.
+        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&written);
+        assert!(errors.is_empty(), "re-parsed mono has errors: {errors:?}");
+        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
+        let still_colored: Vec<&str> = merged
+            .iter()
+            .filter(|(_, spec)| !matches!(spec.fg, Some(NamedColor::Reset)))
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            still_colored.is_empty(),
+            "roles that lost their reset after the round trip: {still_colored:?}"
+        );
+    }
 }
