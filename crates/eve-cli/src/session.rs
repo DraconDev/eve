@@ -11987,17 +11987,20 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["exec", "fanout", "help", "resume"],
+            vec!["fanout", "help", "resume"],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "eval", "goals", "list", "login", "logout", "models", "plugin",
-                "queue", "replay", "run", "skills", "tui", "usage", "version", "web", "worker"
+                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
+                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
+                "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
-             command and exists to be typed at a shell"
+             command and exists to be typed at a shell, and `exec` is here \
+             because its own session dispatch arm refuses it — advertising \
+             it on the session surface was the drift"
         );
         assert_eq!(
             session_only,

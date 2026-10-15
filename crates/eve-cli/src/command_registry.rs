@@ -628,7 +628,19 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Exec,
             &[],
             CommandCategory::Session,
-            CommandSurface::Both,
+            // Argv, not `Both`: `CommandSurface::Both` grants the session
+            // side too, so `session_specs()` would list `exec` in the
+            // generated help overlay and the palette, and typing `/exec`
+            // would then hit the "command is not available in an
+            // interactive session" refusal arm. The surface is the
+            // advertisement, so an argv-only command must be advertised
+            // as argv-only — a headless `eve exec` run is what the
+            // command is for, and a human typing `/exec` inside a live
+            // session is the same category error as `/queue` or
+            // `/worker`. `exec_surface_is_argv_only` pins this, because
+            // flipping the surface back is exactly the drift that made
+            // `/export` a hole before its own fix.
+            CommandSurface::Argv,
             "run one headless turn",
             "eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>",
         ),
@@ -1262,5 +1274,56 @@ mod tests {
             !names.contains(&"login") && !names.contains(&"plugin"),
             "argv-only commands stay out of the session catalog: {names:?}"
         );
+    }
+
+    /// A command's surface is its advertisement, so the two halves of
+    /// the catalog are pinned here rather than asserted loosely: adding
+    /// a command, or flipping one surface, must move the expected list
+    /// deliberately.
+    ///
+    /// The audit found `/export` advertised on the session surface while
+    /// session dispatch refused it, then reported `/login` as the same
+    /// hole. `/login` was already argv-only and correctly excluded; the
+    /// real remaining instance of the class was `/exec`, which carried
+    /// `CommandSurface::Both` and so appeared in the generated help
+    /// overlay and the palette, only to fall into the refusal arm
+    /// "command is not available in an interactive session". `/exec` is
+    /// now argv-only, and this test pins the complete split so the
+    /// surface cannot drift back without a conscious edit here.
+    #[test]
+    fn the_command_surface_split_is_pinned_so_the_session_help_never_advertises_a_refusal() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+
+        let mut argv_only: Vec<&str> = registry
+            .specs
+            .values()
+            .filter(|spec| spec.surface == CommandSurface::Argv)
+            .map(|spec| spec.canonical)
+            .collect();
+        argv_only.sort_unstable();
+        assert_eq!(
+            argv_only,
+            [
+                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
+                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
+                "worker",
+            ],
+            "the argv-only set is exact: a command added here must have a \
+             session-side handler, and flipping one in must update this \
+             list on purpose"
+        );
+
+        let session: Vec<&str> = registry
+            .session_specs()
+            .into_iter()
+            .map(|spec| spec.canonical)
+            .collect();
+        for name in &argv_only {
+            assert!(
+                !session.contains(name),
+                "{name} is argv-only, so it must not be advertised on the \
+                 session surface: {session:?}"
+            );
+        }
     }
 }
