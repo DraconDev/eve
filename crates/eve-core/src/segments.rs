@@ -433,10 +433,6 @@ pub struct SegmentSet {
     config: SegmentConfig,
     summaries: Vec<SegmentSummary>,
     active: SessionWriter<File>,
-    /// Global durable high-water across all segments. This is distinct
-    /// from `written_high`: relaxed appends may be flushed before they
-    /// become durable.
-    high: Option<Sequence>,
     /// Highest physically written sequence, including relaxed frames
     /// awaiting an explicit or threshold commit. Used for parent links;
     /// never exposed as durable high-water.
@@ -513,11 +509,7 @@ impl SegmentSet {
     /// Commits relaxed pending frames on the active head. Sealed segments are
     /// always committed before sealing, so replay never meets pending tails.
     pub fn commit(&mut self) -> Result<Option<Sequence>, WriterError> {
-        let through = self.active.commit()?;
-        if through.is_some() {
-            self.high = through;
-        }
-        Ok(through)
+        self.active.commit()
     }
 
     /// Appends one envelope, rolling over first when the frame would exceed
@@ -580,11 +572,6 @@ impl SegmentSet {
         // Err against truthful sequencing instead of leaving stale
         // cursors that would admit a duplicate retry.
         self.written_high = Some(event.sequence);
-        match &ack {
-            Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
-            Ack::GroupDurable(receipt) => self.high = Some(receipt.through()),
-            Ack::FlushedNotDurable(_) => {}
-        }
         let head = self.summaries.last_mut().expect("head after rollover");
         head.bytes = head
             .bytes
@@ -1169,11 +1156,6 @@ impl SegmentSet {
         // Err against truthful sequencing instead of leaving stale
         // cursors and summaries (mirrors `append`).
         self.written_high = Some(event.sequence);
-        match &ack {
-            Ack::Durable(receipt) => self.high = Some(receipt.sequence()),
-            Ack::GroupDurable(receipt) => self.high = Some(receipt.through()),
-            Ack::FlushedNotDurable(_) => {}
-        }
         let head = self.summaries.last_mut().expect("head after rollover");
         head.bytes = head
             .bytes
@@ -1304,7 +1286,6 @@ impl LockedSegmentWriter {
                     bytes,
                 }],
                 active,
-                high: None,
                 written_high: None,
                 ledger,
                 calls: HashMap::new(),
@@ -1440,7 +1421,6 @@ impl LockedSegmentWriter {
             config,
             summaries: checked,
             active: head.expect("head writer"),
-            high,
             written_high: high,
             ledger,
             calls: HashMap::new(),
