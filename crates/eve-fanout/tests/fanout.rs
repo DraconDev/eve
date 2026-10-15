@@ -745,3 +745,82 @@ fn a_worker_that_clears_its_own_environment_still_sees_the_stamped_depth() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Every worker receives the full per-worker budget: there is no
+/// fan-out-wide aggregate to carve from, and the "stamped depth, no
+/// budget carving" contract in `docs/design/subagent-fanout-v0.md` is
+/// what ships.
+///
+/// An audit scout reported a `parent_budget` field on `FanoutConfig`
+/// as "implemented but inert — no host can ever set it", and claimed
+/// `min(per-worker, parent/count)` never binds because only a unit
+/// test can reach the branch. That field never existed. This test is
+/// the durable proof of the contract the scout misread: with a
+/// *distinctive* budget and four workers, each worker's `Spawned`
+/// journal record carries that budget byte for byte. If a
+/// `parent_budget` field and an aggregate carve were ever added, this
+/// test fails — which is exactly the regression it exists to catch,
+/// because the carve would divide the budget and each worker would
+/// settle for a quarter of what it asked for.
+#[test]
+fn every_worker_receives_the_full_per_worker_budget_with_no_aggregate_carve() {
+    let root = root("budget-no-carve");
+    // A budget that no default and no arithmetic coincidence could
+    // produce: an aggregate carve over four workers would have to
+    // divide this, and division by four of these numbers is not an
+    // integer, so any carve shows up as a mismatch below.
+    let budget = eve_subagents::HandoffBudget {
+        max_input_bytes: 60_001,
+        max_output_bytes: 30_007,
+        max_turns: 9,
+        max_tool_calls: 17,
+        max_events: 129,
+        max_review_bytes: 9_001,
+    };
+
+    let mut settings = config(Duration::from_secs(30));
+    settings.budget = budget;
+    let mut fan = fanout(&root, "ok", settings);
+    let report = fan
+        .run(
+            &[
+                spec("w1", "read the readme"),
+                spec("w2", "read the changelog"),
+                spec("w3", "read the licence"),
+                spec("w4", "read the notice"),
+            ],
+            &StopFlag::new(),
+        )
+        .expect("the fan-out runs");
+    assert_eq!(report.results.len(), 4, "one result per worker");
+
+    // The journal is the contract: every `Spawned` record carries the
+    // handoff request the parent actually sent, budget included.
+    let mut journal = eve_subagents::HandoffJournal::open(
+        &root.join("handoffs"),
+        parent(),
+        BranchId::new("b").expect("static id"),
+        Default::default(),
+    )
+    .expect("the handoff journal reopens");
+    let records = journal.records().expect("records replay");
+    drop(journal);
+
+    let spawned: Vec<&eve_subagents::HandoffBudget> = records
+        .iter()
+        .filter_map(|record| match record {
+            eve_subagents::HandoffRecord::Spawned { budget, .. } => Some(budget),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned.len(), 4, "four spawns, one per worker: {records:?}");
+    for (index, seen) in spawned.iter().enumerate() {
+        assert_eq!(
+            **seen, budget,
+            "worker {index} was promised the full per-worker budget; \
+             a parent aggregate carve would have split it: {seen:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}

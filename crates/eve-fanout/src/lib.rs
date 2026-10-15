@@ -312,6 +312,30 @@ impl WorkerProgram {
 }
 
 /// Fan-out bounds. Every one of them is checked before a child exists.
+///
+/// There is deliberately **no fan-out-wide aggregate budget**. One field
+/// carrying a parent quota that workers carve from would be a second,
+/// looser bound on the same spend, and
+/// [`docs/design/subagent-fanout-v0.md`](../docs/design/subagent-fanout-v0.md)
+/// states the contract directly under "Stamped depth, no budget carving, no
+/// streaming": *"A child's spend is not carved from a parent quota"*, and
+/// names aggregate budgeting a deferred follow-up in
+/// [`orchestration-v0.md`](../docs/design/orchestration-v0.md) rather than
+/// shipped behavior. So N workers each receive the full
+/// [`HandoffBudget`] below, never `budget / N`.
+///
+/// An audit scout once reported a `parent_budget` field here as "implemented
+/// but inert — no host can ever set it". That field never existed in this
+/// crate: `git log -S parent_budget -- crates/` is empty across the whole
+/// history, the survey tree it claimed to read (`682552379`) contains zero
+/// occurrences of `parent_budget` *or* the `carved_budget` helper its
+/// evidence quoted, and the doc sentence it quoted ("A parent field too small
+/// to give every worker at least 1 refuses the fan-out before journaling")
+/// exists nowhere in `crates/`, `docs/`, or `dist/`. The finding was a
+/// hallucination built from the design doc's *deferred* follow-up. This note
+/// is the durable record, so the same survey cannot re-derive it: if you
+/// are looking for an aggregate budget to fix, the fix is to read this
+/// comment and stop.
 #[derive(Debug, Clone)]
 pub struct FanoutConfig {
     /// How many worker calls may be in flight at once. Always clamped to
@@ -321,6 +345,10 @@ pub struct FanoutConfig {
     /// reaps the child, and the worker settles failed.
     pub call_deadline: Duration,
     /// Per-worker handoff bounds (input, output, turns, tools, events).
+    /// Applied to every worker at full strength: there is no parent
+    /// aggregate to carve from, so a fan-out of eight workers is bounded
+    /// eight times over by this one value rather than once over by an
+    /// aggregate. See the struct note.
     pub budget: HandoffBudget,
     /// Journal bounds for the handoff parent and child records.
     pub journal: JournalConfig,
