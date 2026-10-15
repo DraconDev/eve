@@ -492,6 +492,58 @@ fn a_content_length_truncation_is_refused_not_misclassified_as_stop() {
     );
 }
 
+/// The defect this pins: `read_sse`'s chunked branch used to
+/// propagate read failures raw instead of through `cancel_wins`, so
+/// a cancel that raced a quiet provider over a chunked stream was
+/// reported as the transport error it raced with, and `turn.rs`
+/// classified the result as retryable `Transport` and paid a
+/// 100 ms backoff plus two more socket opens for a turn the
+/// operator stopped. The content-length branch already wrapped
+/// every read through `cancel_wins`; the chunked branch had three
+/// reads that bypassed it (the chunk-size line, the CRLF after
+/// the `0` terminator, and the CRLF after each chunk's data).
+///
+/// The mock declares `Transfer-Encoding: chunked`, writes the
+/// terminating `0` chunk's size line, and then closes the
+/// connection without sending the final CRLF. The client reads
+/// the size line, sees size 0, calls `take_exact(2)` for the
+/// trailing CRLF, and gets EOF. Without the fix, the error is
+/// `Transport("connection closed mid-body")` and the cancel is
+/// invisible. With the fix, the cancel flag wins and the error
+/// is `Cancelled`.
+#[test]
+fn a_chunked_stream_cancel_wins_over_a_quiet_provider() {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n"
+    )
+    .into_bytes();
+    let mock = serve(move |_, stream| {
+        stream.write_all(&response).unwrap();
+        stream.flush().unwrap();
+        // Dropping the stream on closure return closes the TCP
+        // connection: the client has the terminating chunk's
+        // size line but no trailing CRLF, so the next
+        // `take_exact(2)` gets EOF on the CRLF read.
+    });
+    let adapter = shaped(&mock, "openai", "");
+    let cancel = CancelFlag::new();
+    // The cancel is set before the read, so when the transport
+    // error fires on the trailing-CRLF read, `cancel_wins` must
+    // convert it to `Cancelled`. Without the fix, the error is
+    // `Transport("connection closed mid-body")` and `turn.rs`
+    // treats it as a retryable provider failure.
+    cancel.cancel();
+    let mut chunks = Vec::new();
+    let outcome = adapter.stream(&request(), &cancel, &mut |chunk| chunks.push(chunk));
+    let reason = outcome.expect_err("a cancel on a quiet chunked stream is a cancel");
+    assert!(
+        matches!(reason, ProviderError::Cancelled),
+        "a cancel that races a quiet provider over a chunked stream \
+         is reported as `Cancelled`, not as the transport error it \
+         raced with: {reason:?}"
+    );
+}
+
 /// `docs/design/provider-matrix-v0.md` said that for Anthropic
 /// "`tool` maps to `user`". It does not. `reject_tool_history` runs
 /// before the message loop and refuses any message carrying a `Tool`

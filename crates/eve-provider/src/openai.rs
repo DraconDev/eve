@@ -696,13 +696,27 @@ impl OpenAiAdapter {
         let synthesize_marker_less = synthesize_marker_less_close;
         if chunked {
             loop {
-                let line = Self::read_until(conn, b"\r\n", 256)?;
+                // Every read on this branch passes through
+                // `cancel_wins`, so a cancel that races a quiet
+                // provider over a chunked stream is reported as
+                // `Cancelled`, not as the idle timeout it raced
+                // with. The content-length branch below does the
+                // same; the chunked branch used to skip it on three
+                // reads (the chunk-size line, the trailing CRLF
+                // after the `0` terminator, and the CRLF after each
+                // chunk's data), and `turn.rs` then classified the
+                // resulting transport error as retryable, paying a
+                // 100 ms backoff plus two more socket opens for a
+                // turn the operator stopped.
+                let line = Self::read_until(conn, b"\r\n", 256)
+                    .map_err(|error| cancel_wins(error, cancel))?;
                 let line = std::str::from_utf8(&line).map_err(|_| transport("bad chunk size"))?;
                 let size_text = line.split(';').next().unwrap_or("").trim();
                 let size = usize::from_str_radix(size_text, 16)
                     .map_err(|_| transport("bad chunk size"))?;
                 if size == 0 {
-                    let crlf = conn.take_exact(2)?;
+                    let crlf = conn.take_exact(2)
+                        .map_err(|error| cancel_wins(error, cancel))?;
                     if crlf != b"\r\n" {
                         return Err(ProviderError::Protocol("bad chunk framing".to_string()));
                     }
@@ -730,7 +744,8 @@ impl OpenAiAdapter {
                     }
                     left -= piece.len();
                 }
-                let crlf = conn.take_exact(2)?;
+                let crlf = conn.take_exact(2)
+                    .map_err(|error| cancel_wins(error, cancel))?;
                 if crlf != b"\r\n" {
                     return Err(ProviderError::Protocol("bad chunk framing".to_string()));
                 }
