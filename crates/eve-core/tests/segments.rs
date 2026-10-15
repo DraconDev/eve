@@ -1657,3 +1657,82 @@ fn list_files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out.sort();
     out
 }
+
+/// The live session is the one the directory most recently wrote
+/// under, not the lexicographically first one. `sessions_in_dir`
+/// sorts, so a root holding an older `chat` and a newer `s-m2`
+/// had `.next()` name the stale id — and the fan-out attributed
+/// its spawn facts and every per-worker terminal to a session
+/// the root never had. The audit's point is that "first" is not
+/// "live"; the newest segment's mtime is.
+#[test]
+fn live_session_in_dir_answers_the_newest_session_not_the_first_sorted_one() {
+    use eve_core::envelope::{encode_envelope, EventEnvelope, EventKind};
+    use eve_core::journal::Journal;
+    use eve_core::segments::{live_session_in_dir, sessions_in_dir};
+    use eve_core::{BranchId, SchemaVersion, Sequence, SessionId};
+    use std::fs::File;
+
+    /// One segment file carrying one header and one frame for `id`.
+    /// `Journal::create` writes the header, so the file's session
+    /// is exactly what `peek_session` reads back.
+    fn segment(set_dir: &std::path::Path, file: &str, id: &str) {
+        let path = set_dir.join(file);
+        let mut journal = Journal::create(
+            File::create(&path).expect("segment creates"),
+            SessionId::new(id).expect("static id"),
+        )
+        .expect("header writes");
+        let event = EventEnvelope {
+            session: SessionId::new(id).expect("static id"),
+            branch: BranchId::new("b").expect("static id"),
+            sequence: Sequence::new(1).expect("static seq"),
+            parent: None,
+            kind: EventKind::Message,
+            call: None,
+            plugin: None,
+            schema: SchemaVersion::V0,
+            payload: vec![7; 40],
+        };
+        journal
+            .append(&encode_envelope(&event).into_bytes())
+            .expect("frame appends");
+    }
+
+    let set_dir = dir("live-newest").join("set.segments");
+    std::fs::create_dir_all(&set_dir).expect("set dir");
+
+    // Two sessions in one root: the lexicographically smaller is
+    // the STALE one left by an earlier run, and the larger is the
+    // live one. `LockedSegmentWriter` refuses a foreign session, so
+    // the fixture writes the segment files directly — the state
+    // `sessions_in_dir` exists to describe.
+    segment(&set_dir, "seg-000000.evej", "chat");
+    segment(&set_dir, "seg-000001.evej", "s-m2");
+
+    // Ordering made explicit rather than dependent on write timing:
+    // the stale session's segment is stamped well into the past.
+    let stale_times = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(set_dir.join("seg-000000.evej"))
+        .expect("stale segment opens")
+        .set_times(stale_times)
+        .expect("stale segment stamps");
+
+    // The trap the audit names: the sorted-first session is the
+    // stale one, so reading "first" answers about the wrong session.
+    let (sorted, _) = sessions_in_dir(&set_dir);
+    assert_eq!(
+        sorted.first().map(|id| id.as_str()),
+        Some("chat"),
+        "fixture sanity: the stale session sorts first: {sorted:?}"
+    );
+
+    assert_eq!(
+        live_session_in_dir(&set_dir).map(|id| id.as_str().to_string()),
+        Some("s-m2".to_string()),
+        "the live session is the one most recently written, not the first sorted"
+    );
+}

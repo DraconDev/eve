@@ -200,6 +200,65 @@ pub fn sessions_in_dir(dir: &Path) -> (Vec<SessionId>, u64) {
     (sessions, skipped)
 }
 
+/// The session a segment directory most recently wrote under: the one
+/// whose newest segment file has the newest modification time.
+///
+/// `sessions_in_dir` answers "which sessions are here", sorted by
+/// name. That is the wrong question for a caller that needs the
+/// *live* one. A root reached by `/new` holds both `chat` (the session
+/// before the switch) and `chat-1` (the one after it), and
+/// lexicographic order puts `chat` first — so taking the first of the
+/// sorted list names the stale id, and a fan-out journals its spawn
+/// facts and every per-worker terminal under a session the root never
+/// had. The audit's point is exactly that "first" is not "live".
+///
+/// A tie on modification time resolves to the later name, so the
+/// answer is deterministic and consistent with `sessions_in_dir`'s
+/// ordering. Returns `None` when the directory cannot be read or holds
+/// no readable segment, letting the caller fall back to the id a fresh
+/// open would use.
+pub fn live_session_in_dir(dir: &Path) -> Option<SessionId> {
+    use std::time::SystemTime;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    let mut best: Option<(SystemTime, SessionId)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let is_segment = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| parse_segment_index(name).is_some());
+        if !is_segment {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(session) = Journal::<File>::peek_session(&path) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some((best_time, best_id)) => {
+                modified > *best_time
+                    || (modified == *best_time && session.as_str() > best_id.as_str())
+            }
+        };
+        if replace {
+            best = Some((modified, session));
+        }
+    }
+    best.map(|(_, session)| session)
+}
+
 /// Host bound for one admitted call's output payload; must be > 0.
 /// The output earmark covers this many bytes plus frame framing, so an
 /// admitted call always has somewhere to put a maximal answer.

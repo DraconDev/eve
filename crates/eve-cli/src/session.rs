@@ -5735,15 +5735,17 @@ pub(crate) fn list_saved_sessions(current: &std::path::Path) -> Vec<SavedSession
 /// `/new` gives a session a sibling root that journals as `chat-1`, and
 /// a `/resume` can leave either id in a root, so a hardcoded `chat`
 /// answers about a session the root never wrote. The journal itself is
-/// the truth, and the root's file name is the fallback for one that has
-/// not written yet. `INITIAL_SESSION_ID` is the last resort, for a root
-/// whose name is not a legal session id.
+/// the truth — and specifically the *live* session, not the
+/// lexicographically first one: `sessions_in_dir` sorts, so a root
+/// holding both `chat` and `chat-1` (or `chat` and `s-m2` after a
+/// headless run under an explicit id) has its stale id sorted first.
+/// Reading the first of that list is what the earlier `e5db42a1`
+/// direction tried to fix by reading the journal at all; "first" is
+/// still not "live", so the root's newest segment decides. The
+/// opening default is the last resort, for a root that has not written
+/// yet or whose name is not a legal session id.
 pub(crate) fn live_session_id(root: &Path) -> eve_core::SessionId {
-    if let Some(id) = eve_core::segments::sessions_in_dir(&root.join("segments"))
-        .0
-        .into_iter()
-        .next()
-    {
+    if let Some(id) = eve_core::segments::live_session_in_dir(&root.join("segments")) {
         return id;
     }
     // No records yet: the caller is about to write the first one, so use
