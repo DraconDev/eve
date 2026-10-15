@@ -505,7 +505,44 @@ fn read_all(
             }
         }
     }
+    if head_declares_chunked(&out) {
+        return Err(McpError::Protocol(format!(
+            "http {server}: chunked transfer-encoding is not supported"
+        )));
+    }
     Ok(out)
+}
+
+/// True when the raw reply's head declares
+/// `transfer-encoding: chunked`.
+///
+/// The documented contract in `read_all` says chunked transfer is
+/// refused; until this check existed nothing enforced it, so a chunked
+/// reply reached the SSE line parser whole, where each chunk-size line
+/// and inter-chunk CRLF can split a JSON payload across lines. The
+/// results are the two misleading diagnostics the audit names —
+/// `Protocol: SSE event is not JSON` for a well-formed reply, or a
+/// false `Timeout: no reply for id` when a split drops the payload
+/// entirely.
+///
+/// Split out of `read_all` so the refusal is unit-testable without a
+/// socket: the audit's point is exactly that a documented-but-
+/// unimplemented refusal was invisible to the suite.
+///
+/// The scan is bounded — HTTP headers are small, and the cap is far
+/// below `read_all`'s reply-byte cap, so a long SSE stream cannot make
+/// the check expensive. A head that never completes (no `\r\n\r\n`
+/// within the cap) is not reported as chunked; the parser downstream
+/// rejects it on its own terms.
+fn head_declares_chunked(raw: &[u8]) -> bool {
+    const HEAD_SCAN_LIMIT: usize = 16384;
+    let scan = &raw[..raw.len().min(HEAD_SCAN_LIMIT)];
+    let Some(split) = scan.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&scan[..split]).to_ascii_lowercase();
+    head.lines()
+        .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"))
 }
 
 #[cfg(test)]
@@ -534,5 +571,59 @@ mod tests {
         // cannot carry injection bytes.
         assert!(parse_target("http://ho st:8080/mcp", "s").is_err());
         assert!(parse_target("http://127.0.0.1:8080/mcp", "s").is_ok());
+    }
+
+    /// `read_all`'s doc says "chunked transfer is refused", and until
+    /// this check existed nothing enforced it: no
+    /// `transfer-encoding` was inspected anywhere in the file, so a
+    /// chunked reply reached the SSE line parser whole. These pins
+    /// make the refusal real and unit-testable without a socket —
+    /// which is the gap the audit found, since the refusal was
+    /// invisible to the suite.
+    #[test]
+    fn head_declares_chunked_sees_the_refusal_and_passes_identity() {
+        // The audit's reachable reply: a well-formed chunked body
+        // whose chunk-size lines and inter-chunk CRLFs would split
+        // the JSON payload across SSE lines, yielding
+        // `Protocol: SSE event is not JSON` — or a false
+        // `Timeout: no reply for id` if the split drops it.
+        let chunked = b"HTTP/1.1 200 OK\r\nserver: fixture\r\ntransfer-encoding: chunked\r\ncontent-type: text/event-stream\r\n\r\n2a\r\nevent: message\ndata: {\"id\":1}\n\n\r\n0\r\n\r\n";
+        assert!(
+            head_declares_chunked(chunked),
+            "a chunked head must be refused rather than misparsed"
+        );
+
+        // Identity: the fixture path `read_all` already supports.
+        let identity =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/event-stream\r\n\r\nWiki";
+        assert!(
+            !head_declares_chunked(identity),
+            "an identity reply must not be refused"
+        );
+
+        // Header-name case and extra whitespace around the value are
+        // folded so a case-varying server is still refused.
+        let mixed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  CHUNKED \r\n\r\n0\r\n\r\n";
+        assert!(
+            head_declares_chunked(mixed),
+            "header case and value whitespace must not bypass the refusal"
+        );
+
+        // A head that never completes inside the scan cap is not
+        // reported as chunked; the downstream parser rejects it on
+        // its own terms rather than on a guessed header.
+        let unterminated = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n";
+        assert!(
+            !head_declares_chunked(unterminated),
+            "an unterminated head must not be guessed at"
+        );
+
+        // A `transfer-encoding` that is not chunked (identity values,
+        // future codings) must pass, so the refusal is specific.
+        let not_chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: identity\r\n\r\nWiki";
+        assert!(
+            !head_declares_chunked(not_chunked),
+            "only chunked is refused"
+        );
     }
 }
