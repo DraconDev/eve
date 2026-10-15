@@ -882,8 +882,7 @@ fn run_provider(
     }
     match outcome {
         Ok(Ok(body)) => {
-            let body_text = String::from_utf8_lossy(&body);
-            if event_kind(&body).as_deref() == Some("finish") && body_text.contains("cancelled") {
+            if finish_reason_cancelled(&body) {
                 pass(name, "poll walk, terminal, and cancel-ack close the stream")
             } else {
                 fail(
@@ -915,6 +914,30 @@ fn provider_cancel_ack(body: &[u8]) -> bool {
     };
     let text = text.trim();
     text == "{\"cancelled\":true}"
+}
+
+/// True iff `body` is a `finish` event whose `reason` member is
+/// exactly `"cancelled"`. The wire format
+/// (`crates/eve-provider-host/src/wire.rs:461`) emits
+/// `{"event":"finish","reason":"<value>"}` and `parse_event`
+/// (`:344`) accepts only `"stop"`, `"length"`, `"tool_calls"`, or
+/// `"cancelled"` for `reason`, so the runner must compare the
+/// member exactly. A whole-body substring check
+/// (`body.contains("cancelled")`) would accept any `finish` event
+/// that happens to mention the word somewhere — e.g.
+/// `{"event":"finish","reason":"stop","note":"uncancelled"}` or
+/// `{"event":"finish","reason":"error","detail":"cancelled by server"}` —
+/// and the post-cancel close would silently pass for a plugin
+/// that never actually cancelled.
+fn finish_reason_cancelled(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let text = text.trim();
+    if event_kind(text.as_bytes()).as_deref() != Some("finish") {
+        return false;
+    }
+    json_string_member(text, "reason").as_deref() == Some("cancelled")
 }
 
 fn json_string_at(bytes: &[u8], text: &str, start: usize) -> Option<(String, usize)> {
@@ -1131,7 +1154,7 @@ mod tests {
     //! by `provider poll` — a false gate failure aimed at exactly
     //! the third-party audience this runner exists for.
 
-    use super::{json_string_member, skip_json_value};
+    use super::{finish_reason_cancelled, json_string_member, skip_json_value};
 
     /// Flat nested object: the case the bug broke.
     #[test]
@@ -1273,5 +1296,91 @@ mod tests {
     fn json_string_member_rejects_duplicate_top_level_member() {
         let text = r#"{"event":"text","event":"finish"}"#;
         assert_eq!(json_string_member(text, "event"), None);
+    }
+
+    // ---- finish_reason_cancelled -------------------------------------
+
+    /// The contract: a `finish` event with `reason: "cancelled"`
+    /// is the only shape that proves cancel actually closed the
+    /// stream. The good fixture
+    /// (`crates/eve-conformance/src/bin/fixture-good.rs:166-168`)
+    /// emits exactly this body after `provider/cancel`, so the
+    /// happy path must still pass.
+    #[test]
+    fn finish_reason_cancelled_accepts_cancelled_reason() {
+        let body = br#"{"event":"finish","reason":"cancelled"}"#;
+        assert!(finish_reason_cancelled(body));
+    }
+
+    /// The bug the finding names: a `finish` event whose body
+    /// merely *contains* the word "cancelled" — but whose
+    /// `reason` is something else — must not pass. Before the
+    /// fix, the whole-body substring check accepted
+    /// `{"event":"finish","reason":"stop","note":"uncancelled"}`
+    /// because the body text contained the substring
+    /// "cancelled" (inside "uncancelled"). After the fix, the
+    /// runner compares the `reason` member exactly, so a
+    /// `stop` reason with a `note` field that happens to
+    /// mention "cancelled" is correctly rejected.
+    #[test]
+    fn finish_reason_cancelled_rejects_finish_with_other_reason() {
+        let body = br#"{"event":"finish","reason":"stop","note":"uncancelled"}"#;
+        assert!(!finish_reason_cancelled(body));
+    }
+
+    /// The second example the finding names: a `finish` event
+    /// with `reason: "error"` whose `detail` field mentions
+    /// "cancelled" must not pass. Before the fix, the
+    /// whole-body substring check accepted this because the
+    /// body text contained "cancelled" (inside the `detail`
+    /// string). After the fix, the runner compares the
+    /// `reason` member exactly.
+    #[test]
+    fn finish_reason_cancelled_rejects_finish_with_error_reason() {
+        let body = br#"{"event":"finish","reason":"error","detail":"cancelled by server"}"#;
+        assert!(!finish_reason_cancelled(body));
+    }
+
+    /// A `finish` event with no `reason` member at all must
+    /// not pass. The wire format
+    /// (`crates/eve-provider-host/src/wire.rs:461`) always
+    /// emits a `reason`, so a missing `reason` is a
+    /// contract violation.
+    #[test]
+    fn finish_reason_cancelled_rejects_finish_without_reason() {
+        let body = br#"{"event":"finish"}"#;
+        assert!(!finish_reason_cancelled(body));
+    }
+
+    /// A non-`finish` event must not pass, even if its body
+    /// contains the word "cancelled" somewhere. The runner
+    /// already checks the event kind in the poll walk, so
+    /// this is defense-in-depth: a `text` event whose payload
+    /// happens to mention "cancelled" must not be treated as
+    /// a cancel close.
+    #[test]
+    fn finish_reason_cancelled_rejects_non_finish_event() {
+        let body = br#"{"event":"text","data":"cancelled"}"#;
+        assert!(!finish_reason_cancelled(body));
+    }
+
+    /// A malformed body (not valid UTF-8) must not pass. The
+    /// function returns `false` on `from_utf8` failure.
+    #[test]
+    fn finish_reason_cancelled_rejects_invalid_utf8() {
+        let body: &[u8] = &[0xff, 0xfe, 0xfd];
+        assert!(!finish_reason_cancelled(body));
+    }
+
+    /// A `finish` event with `reason: "stop"` (the normal
+    /// terminal reason, not the cancel reason) must not pass.
+    /// This is the case the runner sees on the last poll of
+    /// a non-cancelled walk, so it's the most important
+    /// negative case: the runner must not treat a normal
+    /// stop as a cancel close.
+    #[test]
+    fn finish_reason_cancelled_rejects_finish_with_stop_reason() {
+        let body = br#"{"event":"finish","reason":"stop"}"#;
+        assert!(!finish_reason_cancelled(body));
     }
 }
