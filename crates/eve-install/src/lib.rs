@@ -501,6 +501,25 @@ fn sync_dir_checked(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Clamps a staging directory to owner-only access immediately after
+/// creation: a permissive umask must not leave staged bytes writable
+/// by another account between the copy and the commit rename. Same
+/// hardening the skill install path carries; a same-user co-writer on
+/// the store root is out of scope there and here (the installer lock
+/// already serializes Eve's own writers).
+fn clamp_staging_dir(staging: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(staging, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = staging;
+        Ok(())
+    }
+}
+
 /// Writes a sibling scratch file with O_EXCL, syncs it, renames it
 /// into place, and syncs the containing directory. Unique names plus
 /// create_new prevent concurrent writers and planted symlinks.
@@ -1986,6 +2005,10 @@ impl Installer {
             });
         }
         fs::create_dir(&staging).map_err(|e| self.io("create staging", e))?;
+        if let Err(error) = clamp_staging_dir(&staging) {
+            fs::remove_dir_all(&staging).ok();
+            return Err(self.io("clamp staging", error));
+        }
         let intent = format!("{{\"name\":{name:?},\"version\":{:?}}}", manifest.version);
         fs::write(staging.join(INTENT_NAME), intent.as_bytes())
             .map_err(|e| self.io("write intent", e))?;
@@ -2422,6 +2445,30 @@ fn render_manifest(manifest: &Manifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn staging_clamp_is_owner_only_even_under_a_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "eve-install-clamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let staging = root.join("plugin.123");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        clamp_staging_dir(&staging).expect("clamp succeeds");
+        let mode = std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "staging is owner-only after the clamp: {mode:o}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn relpath_gate() {
