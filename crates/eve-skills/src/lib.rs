@@ -594,6 +594,19 @@ impl SkillInstaller {
             });
         }
         fs::create_dir(&staging).map_err(|error| io_error(&staging, error))?;
+        // The staging directory sits inside the operator-writable
+        // install root, so it must not be writable by other users: a
+        // same-user write is unavoidable on a shared root, but a
+        // different account must not be able to swap a script between
+        // the copy and the rename.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(io_error(&staging, error));
+            }
+        }
         let copy_result = copy_install_files(source, &staging, &files);
         if let Err(error) = copy_result {
             let _ = fs::remove_dir_all(&staging);
@@ -612,6 +625,17 @@ impl SkillInstaller {
                 path: staging,
                 reason: "staged skill changed during install".to_string(),
             });
+        }
+        // Byte-level revalidation, immediately before the rename — the
+        // last moment the staged tree is still ours to refuse.
+        // `same_skill` above compares parsed declarations only, so it is
+        // satisfied by any content that still parses to the same
+        // manifest; this step is what makes the contract's word
+        // "revalidate" mean bytes rather than shape. On any failure the
+        // staging tree is removed and nothing is installed.
+        if let Err(error) = verify_staged_tree(source, &staging, &files) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
         }
 
         let backup = self
@@ -816,6 +840,104 @@ fn copy_install_files(
             return Err(SkillError::InstallTarget {
                 path: input,
                 reason: "resource changed during copy".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Byte-for-byte revalidation of the staged tree against the source
+/// enumeration, run immediately before the rename that installs it.
+///
+/// This is the step the module contract's word "revalidate" was missing.
+/// `same_skill` compares parsed declarations — name, description,
+/// allowed tools, tool params, `run`, `instructions` — and never reads a
+/// resource or script body, so a content swap inside the staging tree
+/// parses to the same manifest and passes. `collect_install_files_inner`
+/// recorded only `(relative_path, len)` and `copy_install_files` compared
+/// only the copied length, so a same-length swap passed there too. The
+/// failure that motivated this: something with write access to the
+/// install root replaces `tools/run.sh` inside
+/// `.eve-skill-staging-<pid>-<stamp>/` after the copy and before the
+/// rename; the swap is indistinguishable to both existing checks, the
+/// rename installs it, and the next `run_skill_tool` execs the
+/// substituted script with the host's inherited environment.
+///
+/// Two properties are checked, because a swap is not the only way a
+/// staged tree can stop matching its source:
+///
+/// - the file *set* must be identical. Re-enumerating the staged tree
+///   catches both a swapped file and an extra file added to staging
+///   that the source enumeration never recorded — which a byte
+///   comparison over the recorded list alone would miss.
+/// - every file's *bytes* must be identical. Compared one file at a
+///   time, so memory is bounded by one [`MAX_RESOURCE_BYTES`] file
+///   rather than the whole [`MAX_INSTALL_BYTES`] install.
+///
+/// Reachability of the underlying race is narrow — it needs local write
+/// access to the install root, so this is hardening rather than a live
+/// hole — but the check is what makes the refusal possible at all, and
+/// it is cheap: a bounded read of two small trees.
+fn verify_staged_tree(
+    source: &Path,
+    staging: &Path,
+    files: &[(PathBuf, u64)],
+) -> Result<(), SkillError> {
+    // Re-enumerate from the staged side. `collect_install_files` returns
+    // a deterministic order (per-directory sorted, depth-first), so the
+    // two vectors line up; sorting by path first makes the comparison
+    // independent of that ordering contract.
+    let staged = collect_install_files(staging)?;
+    let mut expected: Vec<(&PathBuf, u64)> = files
+        .iter()
+        .map(|(relative, len)| (relative, *len))
+        .collect();
+    let mut actual: Vec<(&PathBuf, u64)> = staged
+        .iter()
+        .map(|(relative, len)| (relative, *len))
+        .collect();
+    expected.sort_by(|left, right| left.0.cmp(right.0));
+    actual.sort_by(|left, right| left.0.cmp(right.0));
+    if expected.len() != actual.len() {
+        return Err(SkillError::InstallTarget {
+            path: staging.to_path_buf(),
+            reason: format!(
+                "staged tree holds {} files where the source enumerated {}",
+                actual.len(),
+                expected.len()
+            ),
+        });
+    }
+    for ((expected_relative, expected_len), (actual_relative, actual_len)) in
+        expected.iter().zip(actual.iter())
+    {
+        if expected_relative != actual_relative {
+            return Err(SkillError::InstallTarget {
+                path: staging.to_path_buf(),
+                reason: format!(
+                    "staged tree holds {} where the source enumerated {}",
+                    actual_relative.display(),
+                    expected_relative.display()
+                ),
+            });
+        }
+        if expected_len != actual_len {
+            return Err(SkillError::InstallTarget {
+                path: staging.join(actual_relative),
+                reason: "staged resource length differs from the source".to_string(),
+            });
+        }
+    }
+    // Same file set, same lengths: now compare the bytes themselves.
+    for (relative, _) in files {
+        let input = source.join(relative);
+        let output = staging.join(relative);
+        let expected_bytes = fs::read(&input).map_err(|error| io_error(&input, error))?;
+        let staged_bytes = fs::read(&output).map_err(|error| io_error(&output, error))?;
+        if expected_bytes != staged_bytes {
+            return Err(SkillError::InstallTarget {
+                path: output,
+                reason: "staged resource bytes differ from the source".to_string(),
             });
         }
     }
@@ -2109,5 +2231,139 @@ mod tests {
             SkillError::Catalog(CatalogError::UnknownTool { .. })
         ));
         assert!(registry.is_empty());
+    }
+
+    /// The staging tree is the trust boundary between the source and
+    /// the rename. `same_skill` reads declarations only; without
+    /// `verify_staged_tree` a same-length content swap inside staging
+    /// would parse to the same manifest and pass. The next four tests
+    /// pin the four cases the function exists to catch — the same
+    /// `bytes`, the different `len`, the extra file, and the
+    /// unmodified happy path — against the source enumeration.
+    ///
+    /// To exercise `verify_staged_tree` directly the test builds a
+    /// source tree and a staging tree by hand and passes the file
+    /// list through, rather than driving `install_local` end-to-end.
+    /// Driving end-to-end would require a hook between the copy and
+    /// the rename; the byte comparison itself is the real seam the
+    /// audit demanded, and the direct test pins it.
+    #[test]
+    fn verify_staged_tree_swallows_a_same_length_content_swap() {
+        let root = temp("verify-swap");
+        let source = root.join("source");
+        let staging = root.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+
+        // The shape the audit names: a `tools/run.sh` whose length
+        // the existing length-only check (`copy_install_files`
+        // compares `copied != expected_len`) cannot see, and whose
+        // contents the manifest-only revalidation does not read.
+        fs::create_dir_all(source.join("tools")).unwrap();
+        // Fixed-length buffers so the swap is genuinely same-length.
+        let source_bytes: Vec<u8> = (0..64).map(|i| b'a' + (i % 26)).collect();
+        let staged_bytes: Vec<u8> = source_bytes
+            .iter()
+            .map(|byte| byte.wrapping_add(1))
+            .collect();
+        assert_eq!(source_bytes.len(), staged_bytes.len());
+        fs::create_dir_all(staging.join("tools")).unwrap();
+        fs::write(source.join("tools/run.sh"), &source_bytes).unwrap();
+        fs::write(staging.join("tools/run.sh"), &staged_bytes).unwrap();
+
+        let files = vec![(PathBuf::from("tools/run.sh"), source_bytes.len() as u64)];
+        let error = verify_staged_tree(&source, &staging, &files)
+            .expect_err("a same-length byte swap must fail revalidation");
+        let reason = match error {
+            SkillError::InstallTarget { reason, .. } => reason,
+            other => panic!("expected InstallTarget, got {other:?}"),
+        };
+        assert!(
+            reason.contains("staged resource bytes differ"),
+            "the error names what the audit named: {reason}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_staged_tree_catches_a_length_change_in_a_staged_file() {
+        let root = temp("verify-length");
+        let source = root.join("source");
+        let staging = root.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(source.join("notes.md"), b"original 12").unwrap();
+        fs::write(staging.join("notes.md"), b"EVIL 1234 bytes now").unwrap();
+
+        let files = vec![(PathBuf::from("notes.md"), 12u64)];
+        let error = verify_staged_tree(&source, &staging, &files)
+            .expect_err("a length change must fail revalidation");
+        let reason = match error {
+            SkillError::InstallTarget { reason, .. } => reason,
+            other => panic!("expected InstallTarget, got {other:?}"),
+        };
+        assert!(
+            reason.contains("staged resource bytes differ")
+                || reason.contains("staged resource length differs"),
+            "the error names the byte-or-length mismatch: {reason}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_staged_tree_catches_an_extra_file_added_to_staging() {
+        let root = temp("verify-extra");
+        let source = root.join("source");
+        let staging = root.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(source.join("skill.md"), b"x").unwrap();
+        fs::write(staging.join("skill.md"), b"x").unwrap();
+        // The attacker drops a new file into staging after the
+        // copy. The recorded list iterates over the source side
+        // only, so without a re-enumeration check the extra file
+        // would not be compared and would install with the skill.
+        fs::create_dir_all(staging.join("tools")).unwrap();
+        fs::write(staging.join("tools/extra.sh"), b"#!/bin/sh\n").unwrap();
+
+        let files = vec![(PathBuf::from("skill.md"), 1u64)];
+        let error = verify_staged_tree(&source, &staging, &files)
+            .expect_err("an extra file in staging must fail revalidation");
+        let reason = match error {
+            SkillError::InstallTarget { reason, .. } => reason,
+            other => panic!("expected InstallTarget, got {other:?}"),
+        };
+        assert!(
+            reason.contains("staged tree holds"),
+            "the error names the file-set mismatch: {reason}"
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn verify_staged_tree_accepts_an_unmodified_tree() {
+        let root = temp("verify-ok");
+        let source = root.join("source");
+        let staging = root.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(source.join("skill.md"), b"manifest").unwrap();
+        fs::write(staging.join("skill.md"), b"manifest").unwrap();
+        fs::create_dir_all(source.join("tools")).unwrap();
+        fs::create_dir_all(staging.join("tools")).unwrap();
+        fs::write(source.join("tools/run.sh"), b"#!/bin/sh\n").unwrap();
+        fs::write(staging.join("tools/run.sh"), b"#!/bin/sh\n").unwrap();
+
+        let files = vec![
+            (PathBuf::from("skill.md"), 8u64),
+            (PathBuf::from("tools/run.sh"), 10u64),
+        ];
+        verify_staged_tree(&source, &staging, &files)
+            .expect("an unmodified staging tree passes revalidation");
+
+        fs::remove_dir_all(&root).ok();
     }
 }
