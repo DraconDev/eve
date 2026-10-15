@@ -750,7 +750,7 @@ impl StatusSnapshot {
                 .map(|(_, (_, text))| text.clone())
                 .collect::<Vec<_>>()
                 .join(" · ");
-            if line.chars().count() <= width {
+            if display_width(&line) <= width {
                 return line;
             }
             if keep.iter().filter(|kept| **kept).count() <= 1 {
@@ -763,6 +763,58 @@ impl StatusSnapshot {
             }
         }
     }
+}
+
+/// Display width of one Unicode code point in terminal columns.
+///
+/// `eve-frontend` does not depend on `unicode-width` (only `eve-core`)
+/// and cannot import `eve_tui::layout`, so the column count is
+/// computed locally against the UAX-11 East Asian Wide + Fullwidth
+/// ranges the audit names. The set covers CJK Unified Ideographs
+/// (U+4E00–U+9FFF) and the common extension blocks, Hangul Jamo +
+/// Syllables, Hiragana, Katakana, CJK Compatibility Ideographs,
+/// Fullwidth Forms, and the common emoji blocks. It is not the full
+/// UAX-11 table (the real table also tags some uncommon scripts and
+/// legacy blocks East Asian Wide that this subset omits), and a
+/// future audit that runs into one of those should swap this for
+/// `unicode-width`. The audit's reachable trigger — a provider name
+/// or model id containing a CJK ideograph — is covered, and the
+/// regression test pins the exact set the strip depends on.
+fn char_width(c: char) -> usize {
+    let cp = c as u32;
+    if is_wide(cp) {
+        2
+    } else {
+        1
+    }
+}
+
+fn is_wide(cp: u32) -> bool {
+    matches!(cp,
+        0x1100..=0x115F |   // Hangul Jamo
+        0x2329..=0x232A |   // Angle / corner brackets
+        0x2E80..=0x303E |   // CJK Radicals .. CJK Symbols
+        0x3041..=0x33FF |   // Hiragana .. CJK Compat
+        0x3400..=0x4DBF |   // CJK Ext A
+        0x4E00..=0x9FFF |   // CJK Unified (the main block)
+        0xA000..=0xA4CF |   // Yi
+        0xAC00..=0xD7A3 |   // Hangul Syllables
+        0xF900..=0xFAFF |   // CJK Compat Ideographs
+        0xFE30..=0xFE4F |   // CJK Compat Forms
+        0xFF00..=0xFF60 |   // Fullwidth Forms
+        0xFFE0..=0xFFE6 |   // Fullwidth Signs
+        0x1F300..=0x1F64F | // Misc Symbols & Pictographs .. Emoticons
+        0x1F900..=0x1F9FF | // Supplemental symbols & pictographs
+        0x20000..=0x2FFFD | // CJK Ext B–F + Compat
+        0x30000..=0x3FFFD) // CJK Ext G
+}
+
+/// Display width of a string in terminal columns. Wide code points
+/// count as two, narrow as one — the same column count `eve-tui`
+/// uses elsewhere, so the strip and the renderer that draws it
+/// agree on what "fits" means.
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
 }
 
 /// True when the rendered field text belongs on the bottom strip —
@@ -2857,5 +2909,151 @@ mod export_tests {
             PaletteAction::Updated,
             "an empty picker with no query is the picker's own no-op: {action:?}"
         );
+    }
+}
+
+mod line_fit_tests {
+    use super::{display_width, StatusSnapshot};
+
+    /// The strip's fit check is the only path between the snapshot's
+    /// fitted wording and the renderer's `Paragraph` clip, and the
+    /// rest of the surface measures width in display columns. The
+    /// old `line.chars().count()` agreed with a terminal only when
+    /// every glyph was narrow; one wide ideograph was worth 1 char
+    /// and 2 columns, so a strip the old check said fit could be up
+    /// to N columns wider than the terminal — and the `Paragraph`
+    /// clip at the last cell then removed the tail of the live
+    /// `provider/model` pair, the one field the drop order exists
+    /// to keep standing. This test pins the contract: a provider
+    /// name with a CJK ideograph makes the strip one column too
+    /// narrow, and the fit check now sees that and drops the cap
+    /// fields that don't fit, leaving the pair.
+    #[test]
+    fn a_wide_glyph_in_a_provider_name_makes_the_strip_drop_a_field() {
+        // `ranked_fields` formats each field as `"<label> <value>"`
+        // so the values are just the names and the labels come
+        // from the formatter. The pair is `"<provider>/<model>"`
+        // with no spaces, so a CJK provider + CJK model is 4
+        // ideographs + 1 slash = 5 chars / 2*4 + 1 = 9 cols.
+        let wide = StatusSnapshot {
+            provider: "中文".into(),
+            model: "模型".into(),
+            policy: "ask".into(),
+            trust: "trusted".into(),
+            ..StatusSnapshot::default()
+        };
+        // Cap fields in display order (`is_cap_field`):
+        //   "trust trusted"   — 13 chars / 13 cols
+        //   "policy ask"      — 10 chars / 10 cols
+        //   "中文/模型"        —  5 chars /  9 cols
+        // Joined: "trust trusted · policy ask · 中文/模型"
+        //   chars: 13 + 3 + 10 + 3 + 5        = 34
+        //   cols:  13 + 3 + 10 + 3 + 9        = 38
+        // At width 35 the old check (chars) said the full strip
+        // fit; the new check (cols) sees 38 > 35 and drops cap
+        // fields until the survivors fit. The drop order is trust,
+        // then policy, then the live pair.
+        let full = wide
+            .ranked_fields()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        assert!(
+            full.chars().count() <= 35,
+            "fixture sanity: chars().count() must be <= 35 so the old              code returned the full strip; got chars={} cols={}: {full:?}",
+            full.chars().count(),
+            display_width(&full)
+        );
+        assert!(
+            display_width(&full) > 35,
+            "fixture sanity: display_width must be > 35 so the new code              drops a field; got chars={} cols={}: {full:?}",
+            full.chars().count(),
+            display_width(&full)
+        );
+
+        // The fix: at width 35, the cap fields (13 + 10 cols) plus
+        // the live pair (9 cols) plus separators (6 cols) is 38
+        // cols > 35, so the fit drops trust, then policy, keeping
+        // the live pair. The renderer no longer clips.
+        let fitted = wide.line_fit(35);
+        assert!(
+            fitted.contains("中文/模型"),
+            "the live pair must survive the fit: {fitted:?}"
+        );
+        assert!(
+            !fitted.contains("trust trusted"),
+            "the fit must drop trust before the live pair: {fitted:?}"
+        );
+        assert!(
+            display_width(&fitted) <= 35,
+            "the fitted line must fit in 35 display columns, not 35              chars: got cols={} for {fitted:?}",
+            display_width(&fitted)
+        );
+    }
+
+    /// ASCII-only setups are unaffected by the fix: char count and
+    /// display width agree, so the drop decisions are identical
+    /// to the old code.
+    #[test]
+    fn ascii_only_strips_are_unaffected_by_the_column_aware_fit() {
+        let snap = StatusSnapshot {
+            loadout: "coding".into(),
+            provider: "loopback".into(),
+            model: "gpt-x".into(),
+            policy: "policy ask".into(),
+            trust: "trust trusted".into(),
+            ..StatusSnapshot::default()
+        };
+        for width in [20, 40, 80] {
+            let fitted = snap.line_fit(width);
+            let cols = display_width(&fitted);
+            // For ASCII, display_width equals char count, so a
+            // strip that fits in `width` chars by definition fits
+            // in `width` columns too. Width 10 is skipped because
+            // it is narrower than the live pair itself (14 cols),
+            // and `line_fit` correctly returns the pair even when
+            // it does not fit (the single-kept-field guard).
+            assert!(
+                cols <= width,
+                "ASCII strip must fit in {width} cols: got {cols} for {fitted:?}"
+            );
+            assert!(
+                fitted.chars().count() <= width,
+                "ASCII strip must also fit in {width} chars: {} for {fitted:?}",
+                fitted.chars().count()
+            );
+        }
+    }
+
+    /// The display_width helper itself, pinned for the wide set the
+    /// audit names. This is what a future audit hits first if a
+    /// regression creeps in through a `char` literal change or a
+    /// dropped range. The values are exactly the UAX-11 column
+    /// counts for the listed code points.
+    #[test]
+    fn display_width_counts_wide_and_narrow_code_points_per_uax_11() {
+        // Narrow: 1 column each.
+        assert_eq!(display_width("a"), 1);
+        assert_eq!(display_width("Z"), 1);
+        assert_eq!(display_width(" "), 1);
+        assert_eq!(display_width("\"hi\""), 4);
+        // Wide: 2 columns each — the audit's reachable trigger.
+        assert_eq!(display_width("中"), 2);
+        assert_eq!(display_width("あ"), 2);
+        assert_eq!(display_width("한"), 2);
+        assert_eq!(display_width("한글"), 4);
+        // CJK main block: U+4E00..=U+9FFF.
+        assert_eq!(display_width("\u{4e00}"), 2);
+        assert_eq!(display_width("\u{9fff}"), 2);
+        // Fullwidth ASCII: U+FF01..=U+FF5E.
+        assert_eq!(display_width("\u{ff21}"), 2);
+        assert_eq!(display_width("\u{ff5e}"), 2);
+        // Emoji blocks.
+        assert_eq!(display_width("\u{1f600}"), 2);
+        // Mixed: 2 + 1 + 2 = 5.
+        assert_eq!(display_width("中aあ"), 5);
+        // Empty: 0.
+        assert_eq!(display_width(""), 0);
     }
 }
