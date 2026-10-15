@@ -81,6 +81,10 @@ impl<W: Write> Plugin<W> {
     }
 
     pub fn reply(&mut self, id: &str, raw: &[u8]) {
+        // The host codec refuses any inbound id that is not a `token`,
+        // so emitting one would poison the connection with a frame the
+        // consumer cannot decode. Refuse loudly here instead.
+        assert!(token(id), "reply id {id:?} is not a token the host accepts");
         self.emit(&format!(
             "{{\"id\":\"{id}\",\"jsonrpc\":\"2.0\",\"result\":{{\"data\":\"{}\"}}}}",
             encode64(raw)
@@ -104,6 +108,9 @@ impl<W: Write> Plugin<W> {
         // cannot emit frames the consuming side refuses.
         let message = sanitize_error_message(message);
         let code = clamp_error_code(code);
+        // Same producing-side bar as `reply`: the codec refuses a
+        // non-token id, so never emit one.
+        assert!(token(id), "reply id {id:?} is not a token the host accepts");
         self.emit(&format!(
             "{{\"error\":{{\"code\":{code},\"message\":\"{message}\"}},\"id\":\"{id}\",\"jsonrpc\":\"2.0\"}}"
         ));
@@ -534,6 +541,9 @@ fn run_inner<R: Read, W: Write>(mut input: R, output: W, handler: &mut impl Hand
         match incoming(text, handshaked) {
             Ok(Incoming::Handshake { id }) => {
                 handshaked = true;
+                // `incoming` already enforced `token(&id)`; assert the
+                // invariant at the emit site so the two cannot drift.
+                assert!(token(&id), "reply id {id:?} is not a token the host accepts");
                 plug.emit(&format!(
                     "{{\"id\":\"{id}\",\"jsonrpc\":\"2.0\",\"result\":{{\"protocol\":\"{PROTOCOL}\"}}}}"
                 ));
@@ -644,4 +654,36 @@ pub fn decode64(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plug() -> Plugin<Vec<u8>> {
+        Plugin { out: Vec::new() }
+    }
+
+    #[test]
+    fn reply_emits_a_token_id_frame() {
+        let mut plug = plug();
+        plug.reply("abc-1", b"hi");
+        let line = String::from_utf8(plug.out).expect("frame is UTF-8");
+        assert!(
+            line.contains("\"id\":\"abc-1\""),
+            "token id survives the emit: {line}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a token the host accepts")]
+    fn reply_refuses_a_non_token_id() {
+        plug().reply("bad\"id", b"hi");
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a token the host accepts")]
+    fn reply_error_refuses_a_non_token_id() {
+        plug().reply_error("bad\nid", 0, "ok");
+    }
 }
