@@ -2820,12 +2820,29 @@ impl ChatSession {
 
     /// Whether the destructive gate is armed: destructive tools ask
     /// even under the Allow default. Shared by both formatters.
+    /// The session cache is consulted too — `ApprovalGate::check_ask`
+    /// inserts a tool into `session_approvals` on a `y` grant, after
+    /// which the next dispatch is silent (the rule stays `Ask`, but
+    /// the cache is what determines whether a prompt fires). The
+    /// posture line is the honesty surface named in
+    /// `docs/design/safety-yolo-v0.md`, so any destructive tool
+    /// already granted in the session cache is a tool the gate is
+    /// *not* asking about right now, and the gate is not "armed" in
+    /// the sense the posture claims. The check therefore looks at
+    /// both: every destructive tool is `Ask` per the rule AND
+    /// none of them have been granted for this session.
     fn destructive_gate(&self) -> bool {
-        self.destructive_ask
-            && self.policy_rule == PolicyRule::Allow
-            && DESTRUCTIVE_TOOLS
-                .iter()
-                .all(|tool| self.agent_loop.approval_rule(tool) == PolicyRule::Ask)
+        if !self.destructive_ask {
+            return false;
+        }
+        if self.policy_rule != PolicyRule::Allow {
+            return false;
+        }
+        let session_grants = self.agent_loop.session_approvals();
+        DESTRUCTIVE_TOOLS.iter().all(|tool| {
+            self.agent_loop.approval_rule(tool) == PolicyRule::Ask
+                && !session_grants.iter().any(|granted| granted == tool)
+        })
     }
 
     /// One-line safety posture: what prompts, what the project
@@ -19650,6 +19667,101 @@ mod tests {
         assert!(
             session.view.permission().is_none(),
             "no prompt when the flag is off"
+        );
+        match previous {
+            Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
+            None => std::env::remove_var(eve_config::CONFIG_FILE_ENV),
+        }
+    }
+
+    /// The posture line is the honesty surface named in
+    /// `docs/design/safety-yolo-v0.md`. Once the operator has
+    /// granted a destructive tool for the session (e.g. answered
+    /// `y` to `!echo …`), the next dispatch of that tool runs
+    /// silently through the session cache. The gate has been
+    /// *bypassed* for that tool, not armed: a posture line that
+    /// still claims "loadout writes + shell ask (destructive
+    /// gate)" overstates what is prompting and is the
+    /// doc/code drift this test guards. The contract: the
+    /// posture drops the "destructive gate" suffix the moment
+    /// any destructive tool is in `session_approvals()`, and
+    /// returns it when the cache is empty again (a fresh
+    /// session, or a `eve --reset-state` rebuild).
+    #[test]
+    fn destructive_gate_posture_line_drops_the_ask_suffix_once_a_tool_is_session_cached() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let previous = std::env::var_os(eve_config::CONFIG_FILE_ENV);
+        std::env::set_var(eve_config::CONFIG_FILE_ENV, dir.join("no-such-config"));
+        // First session: prime the cache by answering `y` to a
+        // shell prompt, then capture the post-grant posture.
+        {
+            let mut chat = session(&dir, None);
+            assert!(chat.destructive_ask, "gate defaults on");
+            // Fresh session: the gate is armed and the posture line
+            // names it. This is the same surface the welcome and
+            // /status read, so the wording is the contract.
+            assert!(
+                chat.destructive_gate(),
+                "fresh session with the flag on and Allow default arms the gate"
+            );
+            assert!(
+                chat.posture_line().contains("destructive gate"),
+                "fresh posture names the gate so the operator knows what is prompting; line: {}",
+                chat.posture_line()
+            );
+            // Operator answers `y` to a shell prompt — the session
+            // cache now holds `SHELL_TOOL`. The rule stays `Ask`
+            // (the existing test pins that), but the gate is no
+            // longer armed for that tool: subsequent dispatches
+            // run through the cache.
+            type_line(&mut chat, "!echo gated-hi");
+            type_line(&mut chat, "y");
+            assert!(
+                chat.agent_loop
+                    .session_approvals()
+                    .iter()
+                    .any(|tool| tool == SHELL_TOOL),
+                "y-grant puts shell into the session cache"
+            );
+            // The rule is still `Ask` for shell (pin survives a
+            // grant), so a posture that only looked at rules would
+            // still say "destructive gate". The fix makes the
+            // posture look at the cache too: shell is no longer
+            // prompting for this session, so the suffix goes.
+            assert_eq!(
+                chat.agent_loop.approval_rule(SHELL_TOOL),
+                PolicyRule::Ask,
+                "rule stays Ask; the cache is what made the prompt silent"
+            );
+            assert!(
+                !chat.destructive_gate(),
+                "a session-cached destructive tool means the gate is not armed for it"
+            );
+            assert!(
+                !chat.posture_line().contains("destructive gate"),
+                "posture must drop the ask suffix once a destructive tool is session-cached; line: {}",
+                chat.posture_line()
+            );
+            // `chat` drops here, releasing the journal lock so
+            // the second `session(...)` call can acquire it for
+            // the cross-session re-arm check.
+        }
+        // After a clean rebuild (no session cache, no flag, no
+        // rules) the posture returns to its fresh-state wording
+        // — the gate is armed again because nothing in this
+        // session has been granted. A fresh `dir` is used so
+        // the journal lock from the dropped session is not a
+        // race condition under the existing `session()` retry
+        // loop, which would otherwise be a fragile timing
+        // dependency on the heartbeat tick.
+        let dir2 = scratch();
+        let mut fresh = session(&dir2, None);
+        assert!(fresh.destructive_ask, "gate still defaults on across sessions");
+        assert!(
+            fresh.posture_line().contains("destructive gate"),
+            "fresh session re-arms the gate; line: {}",
+            fresh.posture_line()
         );
         match previous {
             Some(value) => std::env::set_var(eve_config::CONFIG_FILE_ENV, value),
