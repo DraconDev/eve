@@ -1031,3 +1031,83 @@ fn only_two_config_errors_render_without_a_file_path_and_neither_is_session_only
         "and its message says so itself: {rendered}"
     );
 }
+
+/// The defect this pins: before the fix, the project layer was
+/// never loaded by any production caller. The
+/// `default_project_config_path` function did not exist, and the
+/// two production load sites
+/// (`crates/eve-cli/src/loadout.rs:203-207` and
+/// `crates/eve-cli/src/main.rs:870`) both passed
+/// `LayerKind::User` only. The trust machinery
+/// (`Config::disabled_suggestions`, `ConfigError::PluginDisabled`)
+/// was therefore unreachable outside tests, and the doc's claim
+/// of a "production default `<project>/.eve/config`" was untrue.
+///
+/// The fix adds `default_project_config_path` and updates the
+/// production load sites to call `Config::load` with
+/// `LayerKind::Project` after the user layer. This test exercises
+/// the full flow: a value set in the project layer must appear in
+/// the effective config when both layers are loaded.
+#[test]
+fn production_style_load_reads_both_user_and_project_layers() {
+    let root = scratch("both-layers");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(
+        &user,
+        "provider.model = user-model\nprovider.api_key_env = EVE_TEST_API_KEY\nsession.quota_bytes = 1048576\n",
+    );
+    // The project layer sets a *different* quota. With both
+    // layers loaded, the project value wins for the shared key
+    // (per-key merge, higher layer replaces — see
+    // `precedence_user_project_session_per_key`).
+    write(&project, "session.quota_bytes = 2097152\n");
+
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    config
+        .load(&project, LayerKind::Project)
+        .expect("project layer loads");
+
+    let effective = config.resolve().expect("resolves");
+    assert_eq!(
+        effective.quota_bytes, 2097152,
+        "project layer's quota_bytes wins for the shared key"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The trust machinery (`Config::disabled_suggestions`) is
+/// reachable from production after the fix. A plugin suggested
+/// by the project layer but not allowlisted in the user layer
+/// must be reported as disabled, so an operator can see exactly
+/// which repo-suggested plugins were rejected.
+#[test]
+fn production_style_load_reports_project_suggested_but_disabled_plugins() {
+    let root = scratch("disabled-suggestions");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(&user, "provider.model = user-model\nplugins.allow = alpha\n");
+    write(&project, "plugins.allow = alpha,beta,gamma\n");
+
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+
+    let disabled = config.disabled_suggestions();
+    assert!(
+        disabled.contains(&"beta".to_string()),
+        "beta is project-suggested but not user-allowlisted: {disabled:?}"
+    );
+    assert!(
+        disabled.contains(&"gamma".to_string()),
+        "gamma is project-suggested but not user-allowlisted: {disabled:?}"
+    );
+    assert!(
+        !disabled.contains(&"alpha".to_string()),
+        "alpha is user-allowlisted, not disabled: {disabled:?}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}

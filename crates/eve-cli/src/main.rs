@@ -874,6 +874,12 @@ fn user_plugin_settings() -> Result<(std::path::PathBuf, Vec<String>), String> {
             eve_config::LayerKind::User,
         )
         .map_err(|error| format!("user plugin config failed: {error}"))?;
+    config
+        .load(
+            &eve_config::default_project_config_path(),
+            eve_config::LayerKind::Project,
+        )
+        .map_err(|error| format!("project plugin config failed: {error}"))?;
     let settings = config
         .user_plugin_settings()
         .map_err(|error| format!("user plugin config failed: {error}"))?;

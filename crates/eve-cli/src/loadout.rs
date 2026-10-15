@@ -193,9 +193,16 @@ pub(crate) fn production_supervise_config() -> SuperviseConfig {
     }
 }
 
-/// Load only the user layer: local plugin paths and allow names are an
-/// operator trust decision. Provider resolution and credentials are
-/// intentionally not part of this inert read.
+/// Load the user and project layers: local plugin paths and
+/// allow names are an operator trust decision (user layer), and
+/// the project layer may suggest plugins but those suggestions
+/// never execute unless the user layer also allowlists them
+/// (`docs/design/config-secrets-v0.md`, "No automatic execution
+/// of repo-suggested plugins"). A missing project file is an
+/// empty layer (the same fail-closed default as a missing user
+/// file), so callers treat a missing project file as "no project
+/// config" without erroring. Provider resolution and credentials
+/// are intentionally not part of this inert read.
 pub(crate) fn load_local_plugin_config(
     config_path: &Path,
 ) -> Result<Option<LocalPluginConfig>, String> {
@@ -203,6 +210,12 @@ pub(crate) fn load_local_plugin_config(
     config
         .load(config_path, LayerKind::User)
         .map_err(|error| format!("user plugin config failed: {error}"))?;
+    config
+        .load(
+            &eve_config::default_project_config_path(),
+            LayerKind::Project,
+        )
+        .map_err(|error| format!("project plugin config failed: {error}"))?;
     let settings = config
         .user_plugin_settings()
         .map_err(|error| format!("user plugin config failed: {error}"))?;

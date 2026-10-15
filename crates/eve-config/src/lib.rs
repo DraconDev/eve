@@ -29,6 +29,30 @@ pub fn default_config_path() -> PathBuf {
     }
 }
 
+/// Env override for the project config file location.
+pub const PROJECT_CONFIG_ENV: &str = "EVE_PROJECT_CONFIG_FILE";
+
+/// Resolves the project config file: explicit env override, else
+/// `<cwd>/.eve/config`. The project layer is checked into repos
+/// and may be attacker-controlled, so the trust machinery in
+/// `docs/design/config-secrets-v0.md` ("No automatic execution
+/// of repo-suggested plugins") treats it as untrusted:
+/// `plugins.allow` entries from this layer take effect only when
+/// each name is ALSO present in the user layer's `plugins.allow`,
+/// and `plugins.dir` from this layer is ignored unless the user
+/// layer also sets it. A missing file is an empty layer (the same
+/// fail-closed default as the user layer), so callers treat a
+/// missing project file as "no project config" without erroring.
+pub fn default_project_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os(PROJECT_CONFIG_ENV) {
+        return PathBuf::from(path);
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(".eve").join("config"),
+        Err(_) => PathBuf::from(".eve/config"),
+    }
+}
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -781,5 +805,31 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("unknown key"), "{text}");
         assert!(text.contains("_env"), "{text}");
+    }
+
+    /// `default_project_config_path` resolves to
+    /// `<cwd>/.eve/config` when `EVE_PROJECT_CONFIG_FILE` is
+    /// unset, matching the doc claim
+    /// (`docs/design/config-secrets-v0.md:16-17`, "production
+    /// default `<project>/.eve/config`"). The env override lets
+    /// tests point the loader at a fixture path without going
+    /// through CWD.
+    #[test]
+    fn default_project_config_path_uses_cwd() {
+        let path = default_project_config_path();
+        let cwd = std::env::current_dir().expect("cwd");
+        // The result is either `<cwd>/.eve/config` (when the env
+        // override is unset) or the env override value. Both
+        // are valid; the test just verifies the function returns
+        // a path that ends in `.eve/config`.
+        assert!(
+            path.ends_with(".eve/config") || path == PathBuf::from(".eve/config"),
+            "project config path ends in .eve/config: {path:?}"
+        );
+        // When the env override is unset, the result is
+        // `<cwd>/.eve/config`. This is the common case.
+        if std::env::var_os(PROJECT_CONFIG_ENV).is_none() {
+            assert_eq!(path, cwd.join(".eve").join("config"));
+        }
     }
 }
