@@ -349,7 +349,8 @@ impl ApiShape {
         match self {
             ApiShape::OpenAi => openai_chunks(line),
             ApiShape::Anthropic => {
-                if state.last_event != "content_block_start"
+                if state.last_event != "message_start"
+                    && state.last_event != "content_block_start"
                     && state.last_event != "content_block_delta"
                     && state.last_event != "message_delta"
                 {
@@ -366,7 +367,42 @@ impl ApiShape {
                 let value = json::parse(text.as_bytes())
                     .map_err(|e| ProviderError::Protocol(format!("bad SSE JSON: {e}")))?;
                 let mut chunks = Vec::new();
-                if state.last_event == "content_block_start" {
+                if state.last_event == "message_start" {
+                    // `message_start` carries the input-side usage
+                    // (input_tokens plus cache_creation_input_tokens
+                    // and cache_read_input_tokens when prompt caching
+                    // is in play); the Messages API puts no total here
+                    // and `output_tokens` is the eventual running
+                    // count emitted on `message_delta`, not here.
+                    // Reading `input_tokens` only from this event —
+                    // never from `message_delta` — keeps the prompt
+                    // total stable across multiple `message_delta`
+                    // events and matches the real wire, which never
+                    // sends `input_tokens` on `message_delta`.
+                    if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
+                        if !matches!(usage, JVal::Null) {
+                            let cache_creation = usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let cache_read = usage
+                                .get("cache_read_input_tokens")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0);
+                            let prompt = usage
+                                .get("input_tokens")
+                                .and_then(|n| n.as_u64())
+                                .unwrap_or(0)
+                                .saturating_add(cache_creation)
+                                .saturating_add(cache_read);
+                            chunks.push(Chunk::Usage(Usage {
+                                prompt_tokens: prompt,
+                                completion_tokens: 0,
+                                total_tokens: 0,
+                            }));
+                        }
+                    }
+                } else if state.last_event == "content_block_start" {
                     if let Some(block) = value.get("content_block") {
                         if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
                             let block_index =
@@ -445,16 +481,20 @@ impl ApiShape {
                             }));
                         }
                     }
-                    // Usage arrives on message_delta; Anthropic
-                    // reports no total, so total stays 0 (never
-                    // recomputed — see the Usage contract).
+                    // Usage arrives on `message_delta` with only
+                    // `output_tokens` (the running completion count
+                    // up to this point in the stream); the input
+                    // side is read from `message_start` above, never
+                    // here, so the prompt total stays stable across
+                    // the stream and the `output_tokens` running
+                    // count surfaces as `completion_tokens` without
+                    // `input_tokens` being double-counted. Anthropic
+                    // reports no total; `total_tokens` stays 0
+                    // (never recomputed — see the Usage contract).
                     if let Some(usage) = value.get("usage") {
                         if !matches!(usage, JVal::Null) {
                             chunks.push(Chunk::Usage(Usage {
-                                prompt_tokens: usage
-                                    .get("input_tokens")
-                                    .and_then(|n| n.as_u64())
-                                    .unwrap_or(0),
+                                prompt_tokens: 0,
                                 completion_tokens: usage
                                     .get("output_tokens")
                                     .and_then(|n| n.as_u64())

@@ -90,23 +90,41 @@ by `documented_blocked_finish_reasons_are_refused_not_protocol`,
   `content_filter`→`Refused`, anything *undocumented*
   →`Protocol`.
 - Anthropic: typed events dispatched on the last `event:`
-  value — `content_block_delta` (`text_delta.text` → text),
+  value — `message_start` (carries `message.usage.input_tokens`
+  and the prompt-cache fields `cache_creation_input_tokens` /
+  `cache_read_input_tokens`; all three fold into
+  `Usage::prompt_tokens`),
+  `content_block_delta` (`text_delta.text` → text),
   `message_delta` (`stop_reason`: `end_turn`/`stop_sequence`→
   `Stop`, `max_tokens`→`Length`, `tool_use`→`ToolCalls`;
   `refusal`/`pause_turn`→`Refused`; anything *undocumented*
-  →`Protocol`;
-  `usage.input/output_tokens` → `Usage` with total 0, never
-  recomputed (`anthropic_usage_total_stays_zero_and_is_never_recomputed`),
+  →`Protocol`; `usage.output_tokens` → `Usage::completion_tokens`),
   `message_stop` ends the turn (cancel wins ties, matching
-  `[DONE]`).
+  `[DONE]`). `Usage::total_tokens` stays 0, never recomputed
+  (`anthropic_usage_total_stays_zero_and_is_never_recomputed`):
+  the Messages API reports no total, and synthesizing
+  `prompt + completion` would double-count when the turn loop
+  sums `total_tokens` into session totals.
 
-  The zero is a per-dialect decision, not a field that is always
-  dropped: `input_tokens: 3, output_tokens: 5` yields total 0 on the
-  Anthropic wire and total 8 on the OpenAI wire carrying
-  `total_tokens: 8`, and both are asserted side by side. That
-  matters because turn accounting sums `total_tokens` into session
-  totals, so summing a dialect that reports no total would inflate
-  usage silently instead of failing. `Usage::total_tokens` is the
+  The Anthropic wire splits the prompt/completion counters
+  across two events: `input_tokens` (plus cache fields) on
+  `message_start.message.usage`, and `output_tokens` on
+  `message_delta.usage`. Reading `input_tokens` only from
+  `message_start` and `output_tokens` only from `message_delta`
+  matches the real wire; reading `input_tokens` from
+  `message_delta` would either decode as 0 (the live API never
+  puts it there) or double-count the prompt side. The contrast
+  with OpenAI is the same per-dialect decision:
+  `input_tokens: 3, output_tokens: 5` from the Anthropic
+  `message_start` + `message_delta` pair yields
+  `prompt_tokens: 3, completion_tokens: 5, total_tokens: 0`,
+  and the same 3/5 on the OpenAI wire with a reported total
+  yields `prompt_tokens: 3, completion_tokens: 5,
+  total_tokens: 8`; both are asserted side by side in
+  `anthropic_usage_total_stays_zero_and_is_never_recomputed`.
+  That matters because turn accounting sums `total_tokens`
+  into session totals, so a dialect that reports no total must
+  not be silently summed. `Usage::total_tokens` is the
   *provider-reported* total by contract, never a derived one.
 - Gemini: `data:` JSON (`candidates[0].content.parts[].text`;
   `finishReason`: `STOP`→`Stop`, `MAX_TOKENS`→`Length`,

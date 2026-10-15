@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eve_provider::{
     default_base_url, shape_for_provider, ApiShape, CancelFlag, ChatMessage, ChatRequest, ChatRole,
-    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState,
+    Chunk, FinishReason, OpenAiAdapter, ProviderConfig, ProviderError, SseStreamState, Usage,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -123,6 +123,27 @@ fn text_of(chunks: &[Chunk]) -> String {
             _ => None,
         })
         .collect()
+}
+
+/// Sum every `Chunk::Usage` the turn produced. Mirrors the
+/// accumulator in `crates/eve-cli/src/turn.rs:365-368`, which
+/// `saturating_add`s prompt/completion/total across all Usage
+/// chunks in the stream. Anthropic emits one Usage on
+/// `message_start` (prompt total) and one on `message_delta`
+/// (completion total); reading only the first Usage would
+/// discard the completion side.
+fn total_usage(chunks: &[Chunk]) -> Usage {
+    let mut total = Usage::default();
+    for chunk in chunks {
+        if let Chunk::Usage(usage) = chunk {
+            total.prompt_tokens = total.prompt_tokens.saturating_add(usage.prompt_tokens);
+            total.completion_tokens = total
+                .completion_tokens
+                .saturating_add(usage.completion_tokens);
+            total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+        }
+    }
+    total
 }
 
 fn shaped(base: &Mock, provider: &str, prefix: &str) -> OpenAiAdapter {
@@ -285,13 +306,13 @@ fn deepseek_and_xai_ride_the_openai_shape() {
 fn anthropic_shape_chat_and_models() {
     let sse = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":3}}}\n\n",
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello, \"}}\n\n",
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
@@ -303,13 +324,14 @@ fn anthropic_shape_chat_and_models() {
     let (chunks, outcome) = collect(&adapter, &request());
     assert_eq!(outcome, Ok(FinishReason::Stop));
     assert_eq!(text_of(&chunks), "Hello, world");
-    assert!(
-        chunks.iter().any(|chunk| matches!(
-            chunk,
-            Chunk::Usage(usage)
-                if usage.prompt_tokens == 3 && usage.completion_tokens == 5
-        )),
-        "usage mapped, got {chunks:?}"
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 3,
+        "input_tokens on message_start must surface (the pre-fix parser read 0 here)"
+    );
+    assert_eq!(
+        usage.completion_tokens, 5,
+        "output_tokens on message_delta surfaces as completion_tokens"
     );
     let raw = mock.request.recv_timeout(RECV_BOUND).expect("request sent");
     assert!(
@@ -362,31 +384,41 @@ fn anthropic_shape_chat_and_models() {
 }
 
 /// `docs/design/provider-matrix-v0.md` specifies that an Anthropic
-/// `message_delta`'s `usage.input/output_tokens` maps to a `Usage`
-/// "with total 0, never recomputed", because Anthropic reports no
-/// total.
+/// stream's `usage` maps to a `Usage` "with total 0, never
+/// recomputed", because Anthropic reports no total.
 ///
-/// `anthropic_shape_chat_and_models` guards the mapped pair with
-/// `prompt_tokens == 3 && completion_tokens == 5` and never looks at
-/// `total_tokens`, so its guard is satisfied by 8 just as well as by
-/// 0. A well-meaning `total_tokens: prompt + completion` would have
-/// passed it - and `eve-cli`'s turn accounting sums `total_tokens` into
-/// every session total, so the regression would surface as inflated
-/// usage rather than as a failure.
+/// The fixture mirrors the real Anthropic Messages API wire shape:
+/// `input_tokens` arrives on `message_start.message.usage` (the
+/// input side, fixed for the turn), and `output_tokens` arrives
+/// on the `message_delta.usage` (the running completion count).
+/// A previous version of this test put `input_tokens` on the
+/// `message_delta` payload instead, which is not what Anthropic
+/// sends; the parser was matching the test, not the wire, and
+/// every real Anthropic turn was journaling `prompt_tokens = 0`.
 ///
-/// The contrast matters more than the constant: the same 3/5 numbers
-/// on the OpenAI wire, where a total *is* reported, must come through
-/// as 8. Pinning one without the other would let "0" pass as a global
-/// plumbing failure instead of a per-dialect decision.
+/// `anthropic_usage_total_stays_zero_and_is_never_recomputed`
+/// guards the mapped pair with
+/// `prompt_tokens == 3 && completion_tokens == 5` and never looks
+/// at `total_tokens`, so its guard is satisfied by 8 just as well
+/// as by 0. A well-meaning `total_tokens: prompt + completion`
+/// would have passed it - and `eve-cli`'s turn accounting sums
+/// `total_tokens` into every session total, so the regression
+/// would surface as inflated usage rather than as a failure.
+///
+/// The contrast matters more than the constant: the same 3/5
+/// numbers on the OpenAI wire, where a total *is* reported, must
+/// come through as 8. Pinning one without the other would let "0"
+/// pass as a global plumbing failure instead of a per-dialect
+/// decision.
 #[test]
 fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
     let anthropic_sse = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":3}}}\n\n",
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
@@ -397,17 +429,14 @@ fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
     let adapter = shaped(&mock, "anthropic", "");
     let (chunks, outcome) = collect(&adapter, &request());
     assert_eq!(outcome, Ok(FinishReason::Stop));
-    let usage = chunks
-        .iter()
-        .find_map(|chunk| match chunk {
-            Chunk::Usage(usage) => Some(usage),
-            _ => None,
-        })
-        .expect("the turn reports usage");
-    assert_eq!(usage.prompt_tokens, 3, "input_tokens maps to prompt");
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 3,
+        "input_tokens on message_start maps to prompt"
+    );
     assert_eq!(
         usage.completion_tokens, 5,
-        "output_tokens maps to completion"
+        "output_tokens on message_delta maps to completion"
     );
     assert_eq!(
         usage.total_tokens, 0,
@@ -429,18 +458,181 @@ fn anthropic_usage_total_stays_zero_and_is_never_recomputed() {
     let adapter = shaped(&mock, "openai", "");
     let (chunks, outcome) = collect(&adapter, &request());
     assert_eq!(outcome, Ok(FinishReason::Stop));
-    let usage = chunks
-        .iter()
-        .find_map(|chunk| match chunk {
-            Chunk::Usage(usage) => Some(usage),
-            _ => None,
-        })
-        .expect("the turn reports usage");
+    let usage = total_usage(&chunks);
     assert_eq!(usage.prompt_tokens, 3);
     assert_eq!(usage.completion_tokens, 5);
     assert_eq!(
         usage.total_tokens, 8,
         "a provider-reported total is carried through, not discarded"
+    );
+}
+
+/// Regression: the Anthropic `prompt_tokens` counter must surface
+/// from the wire, not silently decode as zero on a real stream. The
+/// real Messages API puts `input_tokens` on `message_start.message.usage`
+/// and only `output_tokens` on `message_delta.usage`. A previous
+/// parser read `input_tokens` from the `message_delta` arm only,
+/// so every real Anthropic turn was journaling
+/// `prompt_tokens = 0` and pricing the prompt side of the call at
+/// zero.
+///
+/// This test exercises the exact wire shape — `message_start`
+/// carries the prompt total, `message_delta` carries the
+/// completion total — and asserts both fields are populated, so
+/// any future regression that drops `message_start` from the
+/// Anthropic dispatch gate, or that moves the `input_tokens`
+/// read back to the `message_delta` arm, fails here.
+///
+/// The contrast with `usage_without_message_start_stays_zero_on_anthropic`
+/// is the point: a stream that omits `message_start` entirely
+/// (or that arrives before the client has set `state.last_event`)
+/// must still surface `prompt_tokens = 0` rather than
+/// synthesizing a number, so the zero is a decision about the
+/// stream shape, not a parser bug.
+#[test]
+fn anthropic_prompt_tokens_come_from_message_start_not_message_delta() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":47}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 47,
+        "input_tokens on message_start must surface as prompt_tokens (was 0 before the audit's fix)"
+    );
+    assert_eq!(
+        usage.completion_tokens, 12,
+        "output_tokens on message_delta must surface as completion_tokens"
+    );
+    assert_eq!(
+        usage.total_tokens, 0,
+        "Anthropic reports no total, so it stays 0"
+    );
+}
+
+/// Counterpart of `anthropic_prompt_tokens_come_from_message_start_not_message_delta`:
+/// a stream that omits `message_start` (e.g. a peer that begins
+/// directly with `content_block_delta`) must surface
+/// `prompt_tokens = 0` rather than synthesizing a number from
+/// the absence. The `output_tokens` from `message_delta` still
+/// surfaces as `completion_tokens`. This pins the "missing field
+/// decodes as 0" semantic and prevents a future over-correction
+/// from inventing a prompt total out of thin air.
+#[test]
+fn usage_without_message_start_stays_zero_on_anthropic() {
+    let anthropic_sse = concat!(
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 0,
+        "no message_start means no prompt total — zero is the honest read, not a synthesized number"
+    );
+    assert_eq!(
+        usage.completion_tokens, 7,
+        "output_tokens on message_delta still surfaces as completion_tokens"
+    );
+}
+
+/// Counterpart of `anthropic_prompt_tokens_come_from_message_start_not_message_delta`:
+/// a stream whose `message_delta.usage` carries `input_tokens`
+/// (i.e. a peer that mimics the pre-fix fixture shape) must NOT
+/// count that `input_tokens` toward `prompt_tokens`; the prompt
+/// total still comes from `message_start`. The pre-fix parser
+/// summed both events' `input_tokens`, which would have
+/// double-counted and inflated the prompt total. The
+/// `message_delta` arm now reads only `output_tokens`, so
+/// `input_tokens` on a `message_delta` is dropped silently
+/// (Anthropic never sends it; a peer that does is a wire-error
+/// that the parser cannot correct).
+#[test]
+fn anthropic_drops_input_tokens_on_message_delta_to_avoid_double_counting() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":47}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":999,\"output_tokens\":12}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 47,
+        "input_tokens on message_delta is not counted; the prompt total comes from message_start only"
+    );
+    assert_eq!(
+        usage.completion_tokens, 12,
+        "output_tokens on message_delta still surfaces as completion_tokens"
+    );
+}
+
+/// Anthropic prompt-caching fields arrive alongside `input_tokens`
+/// on `message_start.message.usage` and must be folded into
+/// `prompt_tokens` so the billing code in
+/// `cost_estimate_usd_micro` charges for the cached input. The
+/// `message_delta` arm never reports cache fields on the real
+/// wire, so the cache read lives entirely on `message_start`.
+#[test]
+fn anthropic_prompt_caching_fields_fold_into_prompt_tokens() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":30}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (chunks, outcome) = collect(&adapter, &request());
+    assert_eq!(outcome, Ok(FinishReason::Stop));
+    let usage = total_usage(&chunks);
+    assert_eq!(
+        usage.prompt_tokens, 60,
+        "10 input + 20 cache_creation + 30 cache_read = 60 prompt tokens, all from message_start"
+    );
+    assert_eq!(
+        usage.completion_tokens, 4,
+        "output_tokens on message_delta is the completion total"
     );
 }
 
