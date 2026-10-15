@@ -42,7 +42,8 @@ session.quota_bytes = 1073741824
 ```
 
 - Keys are exactly the documented set below; anything else is
-  `UnknownKey`. Sections are `provider`, `plugins`, `session`.
+  `UnknownKey`. Sections are `provider`, `plugins`, `session`,
+  `policy`.
 - Values: bare strings (no quoting, no escapes), integers
   (`0-9+` only), booleans (`true`/`false`). Surrounding
   whitespace trimmed; inner whitespace kept verbatim.
@@ -90,7 +91,16 @@ load, exactly as `connect_timeout_ms` behaves),
 comma-separated plugin names), `plugins.dir` (default empty;
 absolute directory holding plugin binaries),
 `session.quota_bytes` (default 1073741824 = 1 GiB, minimum
-1048576).
+1048576), `policy.destructive_ask` (default `true`; when
+`false`, the destructive-tool Ask pins the repo advertises are
+cleared at session start so every destructive `RunPolicy::Allow`
+promotes to `AllowDestructive` without a per-tool confirmation
+— see `crates/eve-cli/src/session.rs:2525-2533` and the
+`Destructive-ask gate` block at `crates/eve-cli/src/session.rs:2237-2242`).
+The default is `true` and stays `true` unless an operator
+explicitly sets `policy.destructive_ask = false`; the gate is
+documented here precisely so the flag is audit-visible rather
+than an undocumented switch.
 
 Validation (`InvalidValue`, naming the key and the constraint):
 
@@ -104,6 +114,10 @@ Validation (`InvalidValue`, naming the key and the constraint):
   minimum inclusive. Pinned by
   `both_timeouts_are_ranged_and_quota_has_an_inclusive_floor`.
 - `plugins.dir`, when set, must be absolute.
+- `policy.destructive_ask` must parse as a boolean (`true` or
+  `false`); any other value is `InvalidValue`. The default is
+  `true`, so a config that omits the key still has the gate
+  on.
 - `api_key = <literal>` is not a setting at all: any key ending
   in `api_key`, `secret`, `token`, or `password` is `UnknownKey`
   with a hint pointing at the `*_env` form. Raw secrets in config

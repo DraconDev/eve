@@ -749,10 +749,15 @@ impl EffectiveConfig {
     }
 
     /// One-line summary safe for logs (no key material: only the
-    /// variable *name* appears).
+    /// variable *name* appears). `destructive_ask` is included
+    /// because it is a security-relevant gate: when `false`, the
+    /// destructive-tool Ask pins the repo advertises are cleared
+    /// at session start, and a logged config summary that omits
+    /// the field hides the gate's state from the very audit trail
+    /// that would notice the change.
     pub fn redacted_summary(&self) -> String {
         format!(
-            "base_url={} model={} api_key_env=${} connect_timeout_ms={} idle_timeout_ms={} plugins=[{}] plugins_dir={} quota_bytes={}",
+            "base_url={} model={} api_key_env=${} connect_timeout_ms={} idle_timeout_ms={} plugins=[{}] plugins_dir={} quota_bytes={} destructive_ask={}",
             self.base_url,
             self.model,
             self.api_key_env,
@@ -761,6 +766,7 @@ impl EffectiveConfig {
             self.plugins_allow.join(","),
             self.plugins_dir.as_deref().unwrap_or("<unset>"),
             self.quota_bytes,
+            self.destructive_ask,
         )
     }
 }

@@ -288,6 +288,43 @@ fn summaries_and_errors_redact_secrets() {
     assert!(!text.contains(secret), "{text}");
 }
 
+/// The defect this pins: `policy.destructive_ask` is the gate
+/// the repo advertises for destructive tools. When the key is
+/// `false`, the Ask pins are cleared at session start
+/// (`crates/eve-cli/src/session.rs:2525-2533`), so every
+/// destructive `RunPolicy::Allow` promotes to
+/// `AllowDestructive` without a per-tool confirmation.
+/// `EffectiveConfig::redacted_summary` is the one-line summary
+/// the host logs at session start, and omitting the field
+/// from that summary hides the gate's state from the very
+/// audit trail that would notice the change. The fix is to
+/// include `destructive_ask=...` in the summary so a logged
+/// config always shows whether the gate is on or off.
+#[test]
+fn redacted_summary_names_the_destructive_ask_gate() {
+    // Default config: the gate is on.
+    let config = base();
+    let effective: EffectiveConfig = config.resolve().unwrap();
+    let summary = effective.redacted_summary();
+    assert!(
+        summary.contains("destructive_ask=true"),
+        "the default gate state is named in the summary: {summary}"
+    );
+
+    // The operator flips the gate off. The summary must reflect
+    // the change so a logged config is not silent about it.
+    let mut config = base();
+    config
+        .set_session("policy.destructive_ask", "false")
+        .expect("policy.destructive_ask is a known key");
+    let effective: EffectiveConfig = config.resolve().unwrap();
+    let summary = effective.redacted_summary();
+    assert!(
+        summary.contains("destructive_ask=false"),
+        "the operator-set gate state is named in the summary: {summary}"
+    );
+}
+
 #[test]
 fn raw_secrets_unrepresentable_in_config() {
     for key in [
