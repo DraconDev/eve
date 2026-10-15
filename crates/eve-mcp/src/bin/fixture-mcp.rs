@@ -50,6 +50,30 @@ fn main() {
             std::process::exit(1);
         }
 
+        if mode == "stall-refusal" && requests > 1 {
+            // Stop draining stdin entirely and flood server→client
+            // requests, so the client's inline refusals fill the pipe
+            // its unbounded `write_line` writes into. Every refusal
+            // is ~50 bytes and the pipe buffer is 64 KiB, so this
+            // crosses it within ~1300 frames and the next write
+            // blocks — which is the case the deadline-bounded twin
+            // exists for. Bounded so a wedged fixture cannot spin
+            // forever after the client kills it.
+            for i in 0..4000u32 {
+                if writeln!(
+                    stdout,
+                    "{{\"jsonrpc\":\"2.0\",\"id\":\"srv-{i}\",\"method\":\"ping\",\"params\":{{}}}}"
+                )
+                .is_err()
+                {
+                    return;
+                }
+                if stdout.flush().is_err() {
+                    return;
+                }
+            }
+        }
+
         if mode == "probe" && trimmed.contains("\"method\":\"tools/list\"") {
             // Interleave server→client requests before the reply;
             // the client must refuse them inline while awaiting.

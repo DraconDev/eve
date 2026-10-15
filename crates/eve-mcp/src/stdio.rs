@@ -304,7 +304,33 @@ impl StdioConn {
                 }
                 Ok(Incoming::Request { id_json, method }) => {
                     // Inline refusal: no host callback, no authority.
-                    self.write_line(&refuse_line(&id_json, &method)).ok();
+                    // Deadline-bounded exactly like the request write
+                    // above: a peer that has stopped draining stdin
+                    // would otherwise hang this thread on the
+                    // unbounded `write_line` past the operation
+                    // deadline with no kill. That peer is reachable
+                    // precisely here — it already emitted
+                    // `MAX_PENDING_FRAMES` frames (so the read loop
+                    // stopped draining it) and then stopped reading
+                    // stdin. Using `remaining` keeps the refusal on
+                    // the same budget as the wait it interrupts.
+                    match self.write_line_deadline(&refuse_line(&id_json, &method), remaining) {
+                        BoundedWrite::Done => {}
+                        BoundedWrite::Failed(error) => {
+                            let tail = self.stderr_head();
+                            self.kill(&format!("refusal write failed: {error}{tail}"));
+                            return Err(McpError::Transport(format!(
+                                "stdio {server}: refusal write failed (child gone?)"
+                            )));
+                        }
+                        BoundedWrite::TimedOut => {
+                            self.kill("refusal write deadline elapsed");
+                            return Err(McpError::Timeout(format!(
+                                "stdio {server}: refusal write did not drain within {}ms",
+                                deadline.as_millis()
+                            )));
+                        }
+                    }
                 }
                 Ok(Incoming::Notice) => {
                     self.notices += 1;

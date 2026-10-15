@@ -437,6 +437,42 @@ fn stdio_server_authority_probes_are_refused_inline() {
     client.shutdown();
 }
 
+/// The inline refusal is deadline-bounded like the request write
+/// above it. A peer that stops draining stdin — reachable precisely
+/// here, because it has already emitted `MAX_PENDING_FRAMES` and the
+/// read loop stopped draining it — would otherwise hang this thread
+/// on the unbounded `write_line` past `op_deadline` with no kill.
+/// The fixture floods server→client requests without reading stdin,
+/// so the client's refusals fill the pipe and the write blocks; the
+/// bounded twin must time out, kill the child, and surface a typed
+/// error instead of hanging. The whole case is bounded by the op
+/// deadline the test configures, so a regression shows up as a hang
+/// this test cannot survive rather than as a red assertion.
+#[test]
+fn a_stalled_stdin_refusal_times_out_and_kills_instead_of_hanging() {
+    let bin = sibling_bin("fixture-mcp");
+    let bin_str = bin.to_str().expect("utf8 fixture path");
+    let mut client = McpClient::spawn_stdio(
+        "stall",
+        bin_str,
+        &["stall-refusal"],
+        McpConfig {
+            handshake_deadline: Duration::from_secs(5),
+            op_deadline: Duration::from_secs(2),
+        },
+    )
+    .expect("fixture spawns");
+    client.negotiate().expect("handshake");
+    let error = client
+        .list_tools()
+        .expect_err("a peer that never drains stdin must not hang the op");
+    assert!(
+        matches!(error, McpError::Timeout(_) | McpError::Transport(_)),
+        "the stalled refusal surfaces a typed bounded failure: {error}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn mapping_schema_is_lossy_but_exact_at_name_level() {
     // Unknown/compound JSON Schema types degrade to String; the
