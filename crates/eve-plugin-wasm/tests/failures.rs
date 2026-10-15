@@ -411,3 +411,73 @@ fn the_log_sink_is_inclusive_at_its_cap_and_cuts_on_character_boundaries() {
         "a whole line is stored when the room is there"
     );
 }
+
+/// Cross-call contamination guard for the oom field. The limiter
+/// denial recorded in `GuestState::oom` by `memory_growing` (or
+/// `table_growing`) is a *this-call* signal: it must be cleared at
+/// the top of `WasmGuest::call`, otherwise a guest that bumped the
+/// cap on call 1 has the stale `(requested, cap)` poison the
+/// classification of call 2 whenever call 2 traps for an unrelated
+/// reason. The audit named the bug; the fixture's `trap` method
+/// produces the only kind of trap that reaches the oom check
+/// (`Trap::Unreachable` — fuel and interrupt are short-circuited
+/// before the oom arm is read). The old behavior was that call 2
+/// returned `OutOfMemory { requested, cap }` carrying the *stale*
+/// values from call 1, so the host's diagnostics lied about the
+/// cause of the failure for the rest of the guest's lifetime.
+#[test]
+fn a_oom_denial_on_one_call_does_not_poison_the_classification_of_the_next_call() {
+    let cap: usize = 16 << 20;
+    let host = open(
+        &["hog", "trap"],
+        WasmLimits {
+            fuel_per_call: u64::MAX,
+            epoch_ticks: u64::MAX,
+            max_memory_bytes: cap,
+            ..WasmLimits::default()
+        },
+    );
+    let mut guest = host.spawn().expect("instantiates");
+
+    // Call 1: ask for more memory than the cap. The limiter
+    // denies, `memory_growing` records `oom = Some((requested, cap))`,
+    // and the classifier returns `OutOfMemory` with those values.
+    let oversized = (64u64 << 20).to_le_bytes();
+    let denied = match guest.call("hog", &oversized) {
+        Err(WasmError::OutOfMemory {
+            requested,
+            cap: got,
+        }) => (requested, got),
+        other => panic!("oversized hog must be denied as OutOfMemory, got {other:?}"),
+    };
+    assert_eq!(denied.1, cap, "call 1's reported cap is the host cap");
+    assert!(
+        denied.0 > cap,
+        "call 1's reported request exceeds the cap: {} > {}",
+        denied.0,
+        cap
+    );
+
+    // Call 2: the guest does `core::hint::unreachable_unchecked()`.
+    // The host trap is `Trap::Unreachable` (or the
+    // component-model equivalent), which the classifier
+    // does not recognise as OutOfFuel or Interrupt. Without the
+    // oom-clear, the stale `(requested, cap)` from call 1 would
+    // match the oom arm and the host would return
+    // `OutOfMemory { requested: <call 1's request>, cap }` —
+    // a memory message for a guest bug.
+    //
+    // With the fix, the oom is cleared at the top of `call`, the
+    // limiter never sets it (the trap happens before any growth
+    // is requested), and the classifier falls through to
+    // `WasmError::Trap`.
+    match guest.call("trap", b"") {
+        Err(WasmError::Trap(_)) => {}
+        Err(WasmError::OutOfMemory { .. }) => panic!(
+            "call 2's stale oom from call 1 leaked into a non-memory \
+             trap; the cross-call contamination the audit named is \
+             still present"
+        ),
+        other => panic!("a real guest trap must surface as Trap, got {other:?}"),
+    }
+}

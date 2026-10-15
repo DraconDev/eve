@@ -426,6 +426,20 @@ impl WasmGuest<'_> {
                 max: self.host.limits.max_param_bytes,
             });
         }
+        // The limiter denials recorded into `GuestState::oom` by
+        // `memory_growing` / `table_growing` are a *this-call* signal.
+        // A guest that bumped the cap on call 1 must not have that
+        // stale `(requested, cap)` poison the classification of
+        // call 2 when call 2 traps for an unrelated reason — a real
+        // `Trap::Unreachable` from a guest bug, a fuel-backup trap
+        // after a successful allocation, anything that reaches the
+        // oom check without being OutOfFuel or Interrupt. Resetting
+        // here makes the field mean "denial during this call",
+        // matching the module doc's claim that "exhaustion and
+        // cancellation trap out of the guest into typed errors"
+        // rather than hiding every later failure behind the first
+        // call's memory message.
+        self.store.data_mut().oom = None;
         self.store
             .set_fuel(self.host.limits.fuel_per_call)
             .map_err(|e| WasmError::Trap(e.to_string()))?;

@@ -41,6 +41,15 @@ impl exports::eve::plugin::invocation::Guest for Fixture {
             "block" => loop {
                 core::hint::spin_loop();
             },
+            // `Trap::Unreachable` for the host's call-classifier
+            // regression. The only way to make call 2 trap with a
+            // *non-fuel, non-cancel* reason is a guest-side
+            // `unreachable`; `block` traps via fuel/timeout and
+            // short-circuits the classifier before the oom check is
+            // consulted. Kept here so the cross-call contamination
+            // test in `eve-plugin-wasm/tests/failures.rs` has a real
+            // trap to drive.
+            "trap" => unsafe { core::hint::unreachable_unchecked() },
             "hog" => {
                 if params.len() != 8 {
                     return Err("hog needs an 8-byte little-endian count".to_string());
