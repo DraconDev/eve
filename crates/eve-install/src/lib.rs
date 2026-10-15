@@ -2462,11 +2462,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let staging = root.join("plugin.123");
         std::fs::create_dir(&staging).unwrap();
-        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o777))
-            .unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o777)).unwrap();
         clamp_staging_dir(&staging).expect("clamp succeeds");
         let mode = std::fs::metadata(&staging).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "staging is owner-only after the clamp: {mode:o}");
+        assert_eq!(
+            mode, 0o700,
+            "staging is owner-only after the clamp: {mode:o}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

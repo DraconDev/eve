@@ -543,7 +543,10 @@ fn run_inner<R: Read, W: Write>(mut input: R, output: W, handler: &mut impl Hand
                 handshaked = true;
                 // `incoming` already enforced `token(&id)`; assert the
                 // invariant at the emit site so the two cannot drift.
-                assert!(token(&id), "reply id {id:?} is not a token the host accepts");
+                assert!(
+                    token(&id),
+                    "reply id {id:?} is not a token the host accepts"
+                );
                 plug.emit(&format!(
                     "{{\"id\":\"{id}\",\"jsonrpc\":\"2.0\",\"result\":{{\"protocol\":\"{PROTOCOL}\"}}}}"
                 ));
