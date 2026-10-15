@@ -317,9 +317,16 @@ pub struct Config {
     /// Snapshot of the user layer's `plugins.allow`: per-key merge
     /// would let a project layer overwrite this evidence, so the
     /// trust decision always reads the snapshot, never the merge.
-    user_allow: Vec<String>,
+    /// The 1-based file line of the `plugins.allow` entry is
+    /// tracked alongside the names so a `ConfigError::InvalidValue`
+    /// raised against a user-layer value can name the user file
+    /// and line, not the merged (possibly project) value's path.
+    user_allow: (Vec<String>, u32),
     /// Snapshot of the user layer's `plugins.dir`, same reason.
-    user_dir: Option<String>,
+    /// The 1-based line of the entry is tracked so the absolute-path
+    /// check can report the user file's own path/line, not the
+    /// merged (possibly project) value's path.
+    user_dir: Option<(String, u32)>,
 }
 
 impl Default for Config {
@@ -328,7 +335,7 @@ impl Default for Config {
             values: HashMap::new(),
             user_path: None,
             project_path: None,
-            user_allow: Vec::new(),
+            user_allow: (Vec::new(), 0),
             user_dir: None,
         };
         config.values.insert(
@@ -383,9 +390,11 @@ impl Config {
         for entry in entries {
             if kind == LayerKind::User {
                 match entry.key.as_str() {
-                    "plugins.allow" => self.user_allow = split_names(&entry.value),
+                    "plugins.allow" => {
+                        self.user_allow = (split_names(&entry.value), entry.line);
+                    }
                     "plugins.dir" if !entry.value.is_empty() => {
-                        self.user_dir = Some(entry.value.clone())
+                        self.user_dir = Some((entry.value.clone(), entry.line));
                     }
                     "plugins.dir" => self.user_dir = None,
                     _ => {}
@@ -571,9 +580,37 @@ impl Config {
                 format!("must be at least {MIN_QUOTA_BYTES}"),
             ));
         }
-        let (dir, _) = self.raw("plugins.dir");
-        if !dir.is_empty() && !Path::new(&dir).is_absolute() {
-            return Err(self.invalid("plugins.dir", "must be an absolute path".to_string()));
+        // The absolute-path check has two paths:
+        //  - When the user layer sets `plugins.dir` (captured in
+        //    `self.user_dir`), the error must name the user file's
+        //    own path and line — NOT the merged (possibly project)
+        //    value's path/line. If the project layer is loaded with
+        //    a valid `plugins.dir`, the merged triple would
+        //    otherwise misattribute a user-file violation to
+        //    `<project>/.eve/config`.
+        //  - When only the project or session layer sets
+        //    `plugins.dir` (so `self.user_dir` is `None`), the
+        //    merged triple is correct: the violation really is in
+        //    the project/session file (and the no-auto-exec rule
+        //    then drops the value from the effective config, but
+        //    the parse-time check still reports the violation).
+        if let Some((ref dir, line)) = self.user_dir {
+            if !Path::new(dir).is_absolute() {
+                return Err(ConfigError::InvalidValue {
+                    path: self
+                        .user_path
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("<user>")),
+                    key: "plugins.dir".to_string(),
+                    line: if line == 0 { None } else { Some(line) },
+                    reason: "must be an absolute path".to_string(),
+                });
+            }
+        } else {
+            let (dir, _) = self.raw("plugins.dir");
+            if !dir.is_empty() && !Path::new(&dir).is_absolute() {
+                return Err(self.invalid("plugins.dir", "must be an absolute path".to_string()));
+            }
         }
         let (api_key_env, _) = self.raw("provider.api_key_env");
         if api_key_env.is_empty() {
@@ -585,14 +622,16 @@ impl Config {
         // No-auto-exec: the effective binary directory always comes
         // from the user-layer snapshot; project/session suggestions
         // are dropped even though they win the per-key merge.
-        let plugins_dir = self.user_dir.clone();
+        let plugins_dir = self.user_dir.as_ref().map(|(d, _)| d.clone());
         // No-auto-exec: project/session allowlist entries count only
         // when the user-layer snapshot allowlists the same name.
-        let user_set = &self.user_allow;
+        let (user_allow_names, _) = &self.user_allow;
         let (merged_allow, _) = self.raw("plugins.allow");
         let mut plugins_allow = Vec::new();
         for name in split_names(&merged_allow) {
-            if user_set.iter().any(|allowed| allowed == &name) && !plugins_allow.contains(&name) {
+            if user_allow_names.iter().any(|allowed| allowed == &name)
+                && !plugins_allow.contains(&name)
+            {
                 plugins_allow.push(name);
             }
         }
@@ -613,33 +652,46 @@ impl Config {
     /// Provider settings are intentionally not resolved here. Project
     /// and session suggestions cannot change either trust fact.
     pub fn user_plugin_settings(&self) -> Result<PluginSettings, ConfigError> {
+        // The absolute-path check is on the user-layer value, so the
+        // error must name the user file's own path and line — not
+        // the merged (possibly project) value's path/line. If the
+        // project layer is loaded with a valid `plugins.dir`, the
+        // merged triple would otherwise misattribute a user-file
+        // violation to `<project>/.eve/config`.
+        let (allow, _allow_line) = self.user_allow.clone();
         let dir = self
             .user_dir
             .clone()
-            .map(PathBuf::from)
-            .map(|path| {
-                if path.is_absolute() {
-                    Ok(path)
+            .map(|(path, line)| {
+                if Path::new(&path).is_absolute() {
+                    Ok(PathBuf::from(path))
                 } else {
-                    Err(self.invalid("plugins.dir", "must be an absolute path".to_string()))
+                    Err(ConfigError::InvalidValue {
+                        path: self
+                            .user_path
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("<user>")),
+                        key: "plugins.dir".to_string(),
+                        line: if line == 0 { None } else { Some(line) },
+                        reason: "must be an absolute path".to_string(),
+                    })
                 }
             })
             .transpose()?;
-        Ok(PluginSettings {
-            dir,
-            allow: self.user_allow.clone(),
-        })
+        Ok(PluginSettings { dir, allow })
     }
 
     /// Names of project/session-suggested plugins that resolved to
     /// disabled for lack of user-layer allowlisting. Useful for
     /// actionable diagnostics alongside [`ConfigError::PluginDisabled`].
     pub fn disabled_suggestions(&self) -> Vec<String> {
-        let user_set = &self.user_allow;
+        let (user_allow_names, _) = &self.user_allow;
         let (merged_allow, _) = self.raw("plugins.allow");
         let mut disabled = Vec::new();
         for name in split_names(&merged_allow) {
-            if !user_set.iter().any(|allowed| allowed == &name) && !disabled.contains(&name) {
+            if !user_allow_names.iter().any(|allowed| allowed == &name)
+                && !disabled.contains(&name)
+            {
                 disabled.push(name);
             }
         }

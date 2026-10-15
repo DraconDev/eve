@@ -1111,3 +1111,85 @@ fn production_style_load_reports_project_suggested_but_disabled_plugins() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The defect this pins: `Config::user_plugin_settings` validated
+/// the user-layer `plugins.dir` but reported the violation through
+/// `self.invalid(...)`, which derives path/line from the *merged*
+/// triple. Once the project layer is loaded by
+/// `load_local_plugin_config`, a project file with a valid
+/// `plugins.dir` makes the merged triple point at the project
+/// file, so a user-layer `plugins.dir` violation was misreported
+/// as if it lived in `<project>/.eve/config` (the auditor's
+/// "blocking defect" in the falsification pass). The fix stores
+/// the user-layer `plugins.dir` line alongside the value and
+/// reports the user file's own path/line.
+///
+/// Repro: user `plugins.dir = relative/path` (invalid) and
+/// project `plugins.dir = /tmp/absolute-good` (valid). The
+/// error must name the user file, not the project file.
+#[test]
+fn user_plugin_settings_error_names_user_file_not_project_file() {
+    let root = scratch("attr-user-vs-project");
+    let user = root.join("user");
+    let project = root.join("project");
+    write(
+        &user,
+        "provider.model = mock-chat\nprovider.api_key_env = EVE_TEST_API_KEY\nplugins.dir = relative/path\n",
+    );
+    write(
+        &project,
+        "plugins.dir = /tmp/absolute-good\nplugins.allow = alpha\n",
+    );
+
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+
+    let error = config.user_plugin_settings().unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains(&user.display().to_string()),
+        "error names the user file: {text}"
+    );
+    assert!(
+        !text.contains(&project.display().to_string()),
+        "error does NOT name the project file: {text}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// When only the project layer sets an invalid `plugins.dir` and
+/// the user layer does not, the merged-value path in `resolve`
+/// is the correct attribution (the violation really is in the
+/// project file). The user-layer path in `user_plugin_settings`
+/// is not reached because `self.user_dir` is `None`.
+#[test]
+fn user_plugin_settings_passes_when_only_project_has_plugins_dir() {
+    let root = scratch("only-project-plugins-dir");
+    let user = root.join("user");
+    let project = root.join("project");
+    // User file has no `plugins.dir` at all.
+    write(
+        &user,
+        "provider.model = mock-chat\nprovider.api_key_env = EVE_TEST_API_KEY\n",
+    );
+    write(&project, "plugins.dir = relative/from-project\n");
+
+    let mut config = Config::default();
+    config.load(&user, LayerKind::User).unwrap();
+    config.load(&project, LayerKind::Project).unwrap();
+
+    // The no-auto-exec rule drops the project-layer `plugins.dir`
+    // when the user layer is silent, so `user_plugin_settings` sees
+    // no directory and does not raise the absolute-path error.
+    // `resolve()` still checks the merged value, but that path is
+    // out of scope for the production call sites under audit.
+    let settings = config.user_plugin_settings().expect("user_plugin_settings passes");
+    assert!(
+        settings.dir.is_none(),
+        "project-layer plugins.dir is dropped when user layer is silent: {settings:?}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
