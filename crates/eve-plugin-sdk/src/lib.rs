@@ -88,6 +88,22 @@ impl<W: Write> Plugin<W> {
     }
 
     pub fn reply_error(&mut self, id: &str, code: i64, message: &str) {
+        // The consuming codec at `crates/eve-plugin-api/src/framing.rs`
+        // validates `message` with `token(&error.message, 1024)` and
+        // parses `code` as `i32`. A plugin that echoes user input
+        // into an error message — a path or command containing
+        // `"`, a newline, a byte above 0x7e, or more than 1024
+        // bytes — makes `decode_frame` return `Malformed` or
+        // `InvalidValue`, `FrameDecoder` sets `failed` permanently,
+        // and the host kills and reaps the child and fails the
+        // call as a protocol violation rather than a correlated
+        // error. The guide's contract
+        // (`docs/community/plugin-guide.md:150-162`) is that an
+        // error answer keeps the child alive. The fix is to
+        // clamp/validate in `reply_error` so the producing side
+        // cannot emit frames the consuming side refuses.
+        let message = sanitize_error_message(message);
+        let code = clamp_error_code(code);
         self.emit(&format!(
             "{{\"error\":{{\"code\":{code},\"message\":\"{message}\"}},\"id\":\"{id}\",\"jsonrpc\":\"2.0\"}}"
         ));
@@ -359,6 +375,63 @@ fn token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| (32..=126).contains(&byte) && byte != b'"' && byte != b'\\')
+}
+
+/// The maximum length of an error message, matching the consuming
+/// codec's `token(&error.message, 1024)` check at
+/// `crates/eve-plugin-api/src/framing.rs:130`.
+const ERROR_MESSAGE_MAX: usize = 1024;
+
+/// The replacement byte for characters that fail the
+/// `token(..., 1024)` check (control bytes, bytes above 0x7e,
+/// and the JSON string delimiters `"` and `\`). The consuming
+/// codec's check is `byte in 32..=126 && byte != b'"' && byte != b'\\'`,
+/// so `?` (0x3f) is the natural substitution: it is printable,
+/// not a delimiter, and reads as a clear "this character was
+/// sanitized" marker.
+const ERROR_MESSAGE_REPLACEMENT: char = '?';
+
+/// Sanitize an error message so the produced frame passes the
+/// consuming codec's `token(..., 1024)` check. Characters that
+/// fail the check are replaced with `?`, and the result is
+/// truncated to `ERROR_MESSAGE_MAX` bytes. An empty message
+/// is replaced with `"error"` so the consuming codec's
+/// `!s.is_empty()` check (framing.rs:95) still passes.
+fn sanitize_error_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len().min(ERROR_MESSAGE_MAX));
+    for byte in message.bytes() {
+        if out.len() >= ERROR_MESSAGE_MAX {
+            break;
+        }
+        if (32..=126).contains(&byte) && byte != b'"' && byte != b'\\' {
+            out.push(byte as char);
+        } else {
+            out.push(ERROR_MESSAGE_REPLACEMENT);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("error");
+    }
+    out
+}
+
+/// Clamp an error code to the consuming codec's `i32` range.
+/// The SDK exposes `code` as `i64` because the JSON-RPC spec
+/// allows it, but the host parses it as `i32`
+/// (`crates/eve-plugin-api/src/framing.rs:340-350`). A value
+/// outside `i32` would make `decode_frame` return
+/// `FrameError::InvalidValue("code")` and poison the
+/// connection. The clamp is saturating, not wrapping, so a
+/// plugin that passes `i64::MAX` gets `i32::MAX` (the closest
+/// representable value), and `i64::MIN` gets `i32::MIN`.
+fn clamp_error_code(code: i64) -> i32 {
+    if code > i32::MAX as i64 {
+        i32::MAX
+    } else if code < i32::MIN as i64 {
+        i32::MIN
+    } else {
+        code as i32
+    }
 }
 
 fn data(value: JsonValue) -> Result<Vec<u8>, ()> {
