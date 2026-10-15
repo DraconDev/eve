@@ -2229,9 +2229,18 @@ impl Installer {
         let _guard = self.lock()?;
         let current = self.dir.join(name);
         let backup = self.dir.join(BACKUP_DIR).join(name);
+        let pin = self.dir.join(PINS_DIR).join(name);
         let existed = current.exists();
         if !existed {
-            // Still scrub a stray enabled entry and retained backup.
+            // Still scrub a stray enabled entry, retained backup,
+            // and pin file. The pin file is the one that would
+            // otherwise survive a `remove` and turn the next
+            // `add`/`update` into a permanent `PinViolation` with
+            // no CLI command to clear it (the pin subsystem is
+            // only reachable through the library). `Installer::open`
+            // never sweeps `.pins` either, so a stray pin
+            // installed by hand has the same lifetime. Drop it
+            // here so `remove` is the single, complete teardown.
             let mut set = self.enabled_set();
             if set.remove(name) {
                 self.write_enabled(&set)?;
@@ -2239,6 +2248,10 @@ impl Installer {
             if backup.exists() {
                 fs::remove_dir_all(&backup).map_err(|e| self.io("remove retained backup", e))?;
                 sync_dir(&self.dir.join(BACKUP_DIR));
+            }
+            if pin.exists() {
+                fs::remove_file(&pin).map_err(|e| self.io("remove pin", e))?;
+                sync_dir(&self.dir.join(PINS_DIR));
             }
             return Ok(RemoveOutcome::Absent);
         }
@@ -2249,6 +2262,10 @@ impl Installer {
         if backup.exists() {
             fs::remove_dir_all(&backup).map_err(|e| self.io("remove retained backup", e))?;
             sync_dir(&self.dir.join(BACKUP_DIR));
+        }
+        if pin.exists() {
+            fs::remove_file(&pin).map_err(|e| self.io("remove pin", e))?;
+            sync_dir(&self.dir.join(PINS_DIR));
         }
         fs::remove_dir_all(&current).map_err(|e| self.io("remove tree", e))?;
         sync_dir(&self.dir);
@@ -2682,5 +2699,130 @@ mod tests {
         let after = std::fs::read(&dir).expect("the regular file is untouched");
         assert_eq!(after, b"not a directory\n", "no sibling was created");
         let _ = std::fs::remove_file(&dir);
+    }
+
+    /// The defect this pins: a pin written by `Installer::pin`
+    /// (or a stray `.pins/<name>` file left by hand) used to
+    /// survive `remove`. The next `add`/`update` at any other
+    /// version would fail with `PinViolation` and the operator
+    /// had no CLI command to clear the pin, so the plugin was
+    /// effectively stuck. `remove` now drops the pin file the
+    /// same way it scrubs the `enabled` set and the retained
+    /// backup — the three pieces of per-plugin state the store
+    /// owns — so a removed plugin leaves no trace that would
+    /// block a future install.
+    #[test]
+    fn remove_drops_the_pin_file_so_a_fresh_install_is_not_blocked() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-remove-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Install v1.0.0 of a plugin.
+        let source_v1 = dir.join("src-v1");
+        std::fs::create_dir_all(&source_v1).unwrap();
+        std::fs::write(source_v1.join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            source_v1.join(MANIFEST_NAME),
+            br#"{"name":"pinned-plugin","version":"1.0.0","entry":"tool","files":[{"path":"tool","sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"}]}"#,
+        )
+        .unwrap();
+        let (mut installer, _report) = Installer::open(&dir).expect("installer opens");
+        installer
+            .install_local("pinned-plugin", &source_v1, &InstallOpts::default())
+            .expect("v1 installs");
+
+        // Pin v1.0.0. Without the fix, this pin file would
+        // survive `remove` and block every future install at a
+        // different version.
+        installer
+            .pin("pinned-plugin", "1.0.0")
+            .expect("pin succeeds");
+        let pin_path = dir.join(PINS_DIR).join("pinned-plugin");
+        assert!(
+            pin_path.exists(),
+            "the pin file was written: {}",
+            pin_path.display()
+        );
+
+        // Remove the plugin. The fix is that this also drops
+        // the pin file.
+        let outcome = installer
+            .remove("pinned-plugin")
+            .expect("remove succeeds");
+        assert_eq!(outcome, RemoveOutcome::Removed);
+        assert!(
+            !pin_path.exists(),
+            "remove drops the pin file: {}",
+            pin_path.display()
+        );
+        assert!(
+            !dir.join("pinned-plugin").exists(),
+            "the plugin tree is gone"
+        );
+
+        // The proof: a fresh install at v2.0.0 succeeds. Without
+        // the fix, `check_pin` would see the surviving `.pins/pinned-plugin`
+        // file and refuse with `PinViolation`.
+        let source_v2 = dir.join("src-v2");
+        std::fs::create_dir_all(&source_v2).unwrap();
+        std::fs::write(source_v2.join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            source_v2.join(MANIFEST_NAME),
+            br#"{"name":"pinned-plugin","version":"2.0.0","entry":"tool","files":[{"path":"tool","sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"}]}"#,
+        )
+        .unwrap();
+        let outcome = installer
+            .install_local("pinned-plugin", &source_v2, &InstallOpts::default())
+            .expect("v2 installs at a different version after remove");
+        assert!(
+            matches!(outcome, InstallOutcome::Installed { ref version } if version == "2.0.0"),
+            "v2 is installed fresh, not blocked by a stale pin: {outcome:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same fix for the `Absent` branch: a stray pin file
+    /// left by hand (no plugin tree, no enabled entry, no
+    /// backup) is also dropped on `remove`, so the operator
+    /// has a way to clear a hand-edited pin without reaching
+    /// into `.pins` directly.
+    #[test]
+    fn remove_drops_a_stray_pin_file_even_when_no_plugin_tree_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "eve-install-remove-stray-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (installer, _report) = Installer::open(&dir).expect("installer opens");
+        let pin_path = dir.join(PINS_DIR).join("stray-plugin");
+        std::fs::create_dir_all(pin_path.parent().unwrap()).unwrap();
+        std::fs::write(&pin_path, b"1.0.0\n").unwrap();
+        assert!(pin_path.exists(), "the stray pin file is seeded");
+
+        let mut installer = installer;
+        let outcome = installer
+            .remove("stray-plugin")
+            .expect("remove of a missing plugin still succeeds");
+        assert_eq!(outcome, RemoveOutcome::Absent);
+        assert!(
+            !pin_path.exists(),
+            "the stray pin file is dropped on the Absent branch: {}",
+            pin_path.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
