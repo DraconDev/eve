@@ -13211,6 +13211,52 @@ mod tests {
         let _reopened = session(&dir, None);
     }
 
+    /// `..` traversal in the export path is resolved before the
+    /// containment check, so a path that *looks* like it escapes
+    /// the root via `..` lands at the resolved path, not the
+    /// traversal path. Canonicalizing the parent is what catches
+    /// this: the target does not exist yet, so only its ancestors
+    /// can be resolved. The test uses a `..` traversal from
+    /// inside the root to reach a sibling directory beside the
+    /// root's parent, which is the same shape an operator reaches
+    /// for first when the shell expands a path they did not
+    /// realize was relative.
+    #[test]
+    fn export_through_dotdot_traversal_lands_at_the_resolved_path() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        // Create a sibling directory beside the root, then use a
+        // `..` traversal from inside the root to reach it. The
+        // scratch root lives at `<temp>/<name>`, so `..` from
+        // inside the root lands in `<temp>`, and the sibling
+        // is `<temp>/<name>-explicit/dotdot-target`.
+        let sibling = outside_the_root(&dir).join("dotdot-target");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let target = sibling.join("dotdot.jsonl");
+        // Remove any leftover from a previous run; the exporter
+        // refuses to overwrite, which is the contract
+        // `export_to_an_existing_path_is_refused` pins.
+        let _ = std::fs::remove_file(&target);
+        // From inside `dir`, `../<root-name>-explicit/dotdot-target/dotdot.jsonl`
+        // resolves to the sibling directory after the parent
+        // is canonicalized.
+        let traversal = format!(
+            "../{}-explicit/dotdot-target/dotdot.jsonl",
+            dir.file_name().unwrap().to_string_lossy()
+        );
+        chat.run_slash(&format!("/export {traversal}"));
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains(&format!("wrote 0 record(s) to {}", target.display())),
+            "the report names the resolved path, not the traversal: {text}"
+        );
+        assert!(target.exists(), "the resolved path was created");
+        assert!(
+            !dir.join("dotdot.jsonl").exists(),
+            "no file was written through the literal traversal path"
+        );
+    }
+
     /// Where `/export` with no argument writes, so the tests above
     /// name one place instead of repeating the join.
     fn default_export_path(dir: &Path) -> PathBuf {
