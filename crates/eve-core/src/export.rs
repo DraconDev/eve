@@ -239,6 +239,26 @@ pub fn export_session_jsonl(
         message: format!("rename from {} failed: {error}", temp_path.display()),
     })?;
 
+    // Sync the parent directory: the rename wrote a directory
+    // entry, but the entry is only durable once the directory's
+    // own data hits disk. Without this sync, a crash between
+    // the rename and the sync leaves a reported-written export
+    // that the directory no longer names, and the temp guard
+    // (already disarmed below) cannot recover it. Every other
+    // file-creating path in this crate treats the parent
+    // directory sync as mandatory namespace rule
+    // (`journal.rs::sync_file_and_namespace_continuing`,
+    // `session_state.rs` modeling the failure as
+    // `DirSyncUnconfirmed`, `snapshots.rs`, `segments.rs`);
+    // the export path is the one that was missing it.
+    crate::lock::sync_parent(out_path).map_err(|error| ExportError::Io {
+        path: out_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+        message: format!("parent directory sync after rename failed: {error}"),
+    })?;
+
     // Disarm the guard: the temp is now the target, and we
     // must not remove it on drop.
     guard.disarm();
@@ -498,6 +518,46 @@ mod tests {
         assert_eq!(report.records_written, 0);
         let body = fs::read_to_string(&out).unwrap();
         assert!(body.is_empty(), "an empty journal exports empty");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The defect this pins: an export into a fresh directory
+    /// (or any directory whose rename entry has not hit disk)
+    /// used to report success and then disappear on crash, because
+    /// the rename was never durable — the parent directory's
+    /// own data was not synced. The fix adds
+    /// `crate::lock::sync_parent(out_path)` after the rename,
+    /// matching `snapshots.rs`, `session_state.rs`, and
+    /// `journal.rs::sync_file_and_namespace_continuing`. The
+    /// test exercises a fresh directory (the very case the
+    /// finding names) and asserts the export is observable on
+    /// disk after the call returns.
+    #[test]
+    fn an_export_into_a_fresh_directory_is_durable_after_rename() {
+        let root = fresh_dir("fresh-dir");
+        let journal = journal_of(&root);
+        // The outdir is created fresh by `outdir_of`; the
+        // export's `fs::rename` writes a directory entry into
+        // it, and the new `sync_parent` makes that entry
+        // durable. Without the sync, a crash between the rename
+        // and the sync would leave the directory not knowing
+        // about the file.
+        let outdir = outdir_of(&root);
+        let session = SessionId::new("s-fresh").unwrap();
+        write_envelope_segment(&journal, &session, &[envelope(&session, 1, "durable")]);
+        let out = outdir.join("export.jsonl");
+        let report = export_session_jsonl(&journal, &session, &out).expect("exports");
+        assert_eq!(report.records_written, 1);
+        // The file is observable on disk after the call returns.
+        // The sync_parent call is what guarantees this across a
+        // crash; the test cannot simulate a crash, but it
+        // asserts the post-condition the fix is designed to
+        // maintain: the export is a real file in the directory,
+        // not a temp that a crash would orphan.
+        let body = fs::read_to_string(&out).expect("export is on disk");
+        let decoded = crate::envelope::decode_envelope(body.trim().as_bytes())
+            .expect("exported line decodes as an envelope");
+        assert_eq!(decoded.sequence, Sequence::new(1).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 }
