@@ -966,9 +966,16 @@ fn skip_json_value(bytes: &[u8], text: &str, start: usize) -> Option<usize> {
     match first {
         b'"' => json_string_at(bytes, text, start).map(|(_, end)| end),
         b'{' | b'[' => {
+            // The opening brace/bracket is consumed by `start + 1`
+            // but must be counted in the matching depth, otherwise
+            // the first closer at depth 0 trips the "wrong closer"
+            // guard and a flat nested object/array returns `None`
+            // — which makes every conformant provider event that
+            // carries a structured payload (e.g. `{"x":1}` as a
+            // value) look broken to `provider poll`.
             let mut pos = start + 1;
-            let mut object_depth = 0usize;
-            let mut array_depth = 0usize;
+            let mut object_depth = if first == b'{' { 1 } else { 0 };
+            let mut array_depth = if first == b'[' { 1 } else { 0 };
             while pos < bytes.len() {
                 match bytes[pos] {
                     b'"' => {
@@ -978,9 +985,14 @@ fn skip_json_value(bytes: &[u8], text: &str, start: usize) -> Option<usize> {
                     b'{' => object_depth += 1,
                     b'[' => array_depth += 1,
                     b'}' => {
-                        if first == b'[' || array_depth != 0 {
-                            return None;
-                        }
+                        // A `}` closes an object. It is valid only
+                        // when we are currently inside one — that
+                        // is, when `object_depth > 0`. The earlier
+                        // check `first == b'['` was too strict: it
+                        // rejected a `}` inside a nested object
+                        // that lives inside an array, which is
+                        // exactly the case the `[{"a":1},{"b":2}]`
+                        // payload in the finding exercises.
                         if object_depth == 0 {
                             return None;
                         }
@@ -990,9 +1002,15 @@ fn skip_json_value(bytes: &[u8], text: &str, start: usize) -> Option<usize> {
                         }
                     }
                     b']' => {
-                        if first == b'{' || object_depth != 0 {
-                            return None;
-                        }
+                        // A `]` closes an array. It is valid only
+                        // when we are currently inside one — that
+                        // is, when `array_depth > 0`. The earlier
+                        // check `first == b'{' || object_depth != 0`
+                        // was too strict: it rejected a `]` inside
+                        // a nested array that lives inside an
+                        // object, which is exactly the case the
+                        // `tags:["a"]` payload in the finding
+                        // exercises.
                         if array_depth == 0 {
                             return None;
                         }
@@ -1038,7 +1056,6 @@ fn json_string_member(text: &str, key: &str) -> Option<String> {
     }
     let mut pos = 1usize;
     let mut found: Option<String> = None;
-    let mut expect_key = true;
     loop {
         pos = skip_json_space(bytes, pos);
         if bytes.get(pos) == Some(&b'}') {
@@ -1047,9 +1064,6 @@ fn json_string_member(text: &str, key: &str) -> Option<String> {
             } else {
                 None
             };
-        }
-        if !expect_key {
-            return None;
         }
         let (name, end) = json_string_at(bytes, text, pos)?;
         pos = skip_json_space(bytes, end);
@@ -1072,7 +1086,6 @@ fn json_string_member(text: &str, key: &str) -> Option<String> {
         match bytes.get(pos) {
             Some(b',') => {
                 pos += 1;
-                expect_key = true;
             }
             Some(b'}') => {
                 return if skip_json_space(bytes, pos + 1) == bytes.len() {
@@ -1100,4 +1113,165 @@ fn event_kind(body: &[u8]) -> Option<String> {
         return None;
     }
     Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the JSON skip/extract helpers.
+    //!
+    //! These pin the `skip_json_value` fix: before the fix, a
+    //! flat nested object or array returned `None` because the
+    //! opening brace/bracket was consumed by `start + 1` but
+    //! never counted in the matching depth, so the first closer
+    //! at depth 0 tripped the "wrong closer" guard. Every
+    //! conformant provider event carrying a structured payload
+    //! (`{"event":"text","delta":{"x":1}}`,
+    //! `{"event":"usage","usage":{"prompt":10}}`,
+    //! `{"event":"text","tags":["a"]}`) was reported as broken
+    //! by `provider poll` — a false gate failure aimed at exactly
+    //! the third-party audience this runner exists for.
+
+    use super::{json_string_member, skip_json_value};
+
+    /// Flat nested object: the case the bug broke.
+    #[test]
+    fn skip_json_value_handles_flat_nested_object() {
+        let text = r#"{"x":1}"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Flat nested array: the other case the bug broke.
+    #[test]
+    fn skip_json_value_handles_flat_nested_array() {
+        let text = r#"[1,2]"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Empty object: edge case the original code handled but
+    /// the fix must not regress.
+    #[test]
+    fn skip_json_value_handles_empty_object() {
+        let text = r#"{}"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Empty array: edge case the original code handled but
+    /// the fix must not regress.
+    #[test]
+    fn skip_json_value_handles_empty_array() {
+        let text = r#"[]"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Nested object inside an object: the bug would have
+    /// returned `None` at the inner closing brace.
+    #[test]
+    fn skip_json_value_handles_nested_object_inside_object() {
+        let text = r#"{"a":{"b":2}}"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Nested array inside an object: same family of case.
+    #[test]
+    fn skip_json_value_handles_nested_array_inside_object() {
+        let text = r#"{"a":[1,2,3]}"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Object inside an array: the bug would have miscounted
+    /// the `}` because the outer container is `[`.
+    #[test]
+    fn skip_json_value_handles_object_inside_array() {
+        let text = r#"[{"a":1},{"b":2}]"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), Some(text.len()));
+    }
+
+    /// Mismatched closer is still rejected: an object opened
+    /// with `{` must not be closed by `]`, even after the fix.
+    #[test]
+    fn skip_json_value_rejects_mismatched_closer() {
+        let text = r#"[1,2}"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), None);
+    }
+
+    /// Unterminated value is still rejected: the loop must
+    /// return `None` when it walks off the end without finding
+    /// the matching closer.
+    #[test]
+    fn skip_json_value_rejects_unterminated_object() {
+        let text = r#"{"x":1"#;
+        let bytes = text.as_bytes();
+        assert_eq!(skip_json_value(bytes, text, 0), None);
+    }
+
+    /// The end-to-end case the finding names: a correct
+    /// plugin answering `{"event":"text","delta":{"x":1}}`
+    /// must be accepted by `json_string_member`. Before the
+    /// fix, `skip_json_value` returned `None` on the inner
+    /// `{"x":1}`, so the whole `json_string_member` returned
+    /// `None`, and `event_kind` reported the plugin as broken.
+    #[test]
+    fn json_string_member_accepts_event_with_nested_object_value() {
+        let text = r#"{"event":"text","delta":{"x":1}}"#;
+        assert_eq!(json_string_member(text, "event"), Some("text".to_string()));
+    }
+
+    /// The second case the finding names: a correct plugin
+    /// answering `{"event":"usage","usage":{"prompt":10}}`
+    /// must be accepted.
+    #[test]
+    fn json_string_member_accepts_event_with_usage_object() {
+        let text = r#"{"event":"usage","usage":{"prompt":10}}"#;
+        assert_eq!(json_string_member(text, "event"), Some("usage".to_string()));
+    }
+
+    /// The third case the finding names: a correct plugin
+    /// answering `{"event":"text","tags":["a"]}` must be
+    /// accepted.
+    #[test]
+    fn json_string_member_accepts_event_with_nested_array_value() {
+        let text = r#"{"event":"text","tags":["a"]}"#;
+        assert_eq!(json_string_member(text, "event"), Some("text".to_string()));
+    }
+
+    /// The contract is unchanged for nested lookalikes: an
+    /// `event` member that is not at the top level must not
+    /// be returned. Before the fix, the fixture
+    /// `provider-nested-event` (which sends
+    /// `{"data":{"event":"text"},"other":1}`) failed for the
+    /// wrong reason (the inner `{"event":"text"}` could not
+    /// be skipped). After the fix, it fails for the right
+    /// reason: the top-level object has no `event` member.
+    #[test]
+    fn json_string_member_rejects_nested_event_lookalike() {
+        let text = r#"{"data":{"event":"text"},"other":1}"#;
+        assert_eq!(json_string_member(text, "event"), None);
+    }
+
+    /// Trailing bytes after the closing `}` are still
+    /// rejected, so the `provider-trailing-event` fixture
+    /// (which sends `{"event":"text"} {"event":"text"}`)
+    /// continues to fail with the same diagnostic.
+    #[test]
+    fn json_string_member_rejects_trailing_bytes() {
+        let text = r#"{"event":"text"} {"event":"text"}"#;
+        assert_eq!(json_string_member(text, "event"), None);
+    }
+
+    /// Duplicate top-level members are still rejected: the
+    /// `if found.is_some()` guard in the key-match branch
+    /// must survive the `expect_key` removal.
+    #[test]
+    fn json_string_member_rejects_duplicate_top_level_member() {
+        let text = r#"{"event":"text","event":"finish"}"#;
+        assert_eq!(json_string_member(text, "event"), None);
+    }
 }
