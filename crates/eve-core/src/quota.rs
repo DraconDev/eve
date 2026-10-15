@@ -46,7 +46,39 @@ pub struct CategoryUsage {
     pub caches: u64,
 }
 
+/// Which of the six accounted categories one file belongs to.
+///
+/// The category set is the single point of truth shared by the ledger
+/// walk ([`QuotaLedger::refresh`]) and every harness that mirrors it,
+/// so a name can never be `temp` for one walk and foreign for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Segments,
+    Recovery,
+    Locks,
+    Snapshots,
+    Temp,
+    Caches,
+}
+
 impl CategoryUsage {
+    /// Charges `files` files of `bytes` accounted bytes to `category`.
+    ///
+    /// The only way a category is ever written, so a harness counting
+    /// both files and bytes charges them in one call and cannot bump
+    /// a file count without its bytes.
+    pub fn charge(&mut self, category: Category, files: u64, bytes: u64) {
+        let slot = match category {
+            Category::Segments => &mut self.segments,
+            Category::Recovery => &mut self.recovery,
+            Category::Locks => &mut self.locks,
+            Category::Snapshots => &mut self.snapshots,
+            Category::Temp => &mut self.temp,
+            Category::Caches => &mut self.caches,
+        };
+        *slot = slot.saturating_add(files.saturating_add(bytes));
+    }
+
     fn total(self) -> u64 {
         self.segments
             .saturating_add(self.recovery)
@@ -57,7 +89,12 @@ impl CategoryUsage {
     }
 }
 
-fn is_session_state_scratch(name: &str) -> bool {
+/// True for the uniquely named scratch file a crashed
+/// [`crate::session_state::save`] leaves behind: `.session.cache.tmp.<pid>.<seq>`,
+/// built from [`crate::session_state::SESSION_STATE_FILENAME`]. These are
+/// accounted as `temp`, never refused as foreign, because a killed save
+/// is a normal crash leftover the budget must still count.
+pub fn is_session_state_scratch(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix(".session.cache.tmp.") else {
         return false;
     };
@@ -71,36 +108,44 @@ fn is_session_state_scratch(name: &str) -> bool {
         && sequence.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn classify(name: &str) -> Result<fn(&mut CategoryUsage, u64), WriterError> {
+/// Classifies one file name into its accounted category.
+///
+/// The authoritative classifier. [`QuotaLedger::refresh`] uses it, and so
+/// does `eve-observe`'s storage walk, which is what makes the
+/// "mirrors the ledger walk" claim checkable rather than aspirational.
+/// A name this refuses is refused by both walks, and a `.session.cache.tmp.*`
+/// crash leftover is `temp` for both.
+pub fn classify_name(name: &str) -> Result<Category, WriterError> {
     if name.starts_with("seg-") && name.ends_with(".evej") {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.segments = usage.segments.saturating_add(cost);
-        })
+        Ok(Category::Segments)
     } else if name.ends_with(".recovery") {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.recovery = usage.recovery.saturating_add(cost);
-        })
+        Ok(Category::Recovery)
     } else if name.ends_with(".lock") {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.locks = usage.locks.saturating_add(cost);
-        })
+        Ok(Category::Locks)
     } else if name.starts_with("snap-") {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.snapshots = usage.snapshots.saturating_add(cost);
-        })
+        Ok(Category::Snapshots)
     } else if name.ends_with(".tmp") || is_session_state_scratch(name) {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.temp = usage.temp.saturating_add(cost);
-        })
+        Ok(Category::Temp)
     } else if name.ends_with(".cache") {
-        Ok(|usage: &mut CategoryUsage, cost| {
-            usage.caches = usage.caches.saturating_add(cost);
-        })
+        Ok(Category::Caches)
     } else {
         Err(WriterError::Journal(JournalError::Corrupt(
             "foreign file in session root",
         )))
     }
+}
+
+/// Classifies one file name into its accounted category, charging it.
+///
+/// Thin wrapper over [`classify_name`] for the ledger walk, which wants
+/// "classify and charge" in one fallible step.
+fn classify_and_charge(
+    name: &str,
+    usage: &mut CategoryUsage,
+    cost: u64,
+) -> Result<(), WriterError> {
+    usage.charge(classify_name(name)?, 0, cost);
+    Ok(())
 }
 
 /// Live budget ledger: disk truth from [`QuotaLedger::scan`] plus
@@ -161,9 +206,7 @@ impl QuotaLedger {
                 .ok_or(WriterError::Journal(JournalError::Corrupt(
                     "foreign file in session root",
                 )))?;
-            let charge = classify(name)?;
-            let len = entry.metadata()?.len();
-            charge(usage, accounted_len(len));
+            classify_and_charge(name, usage, accounted_len(entry.metadata()?.len()))?;
         }
         Ok(())
     }

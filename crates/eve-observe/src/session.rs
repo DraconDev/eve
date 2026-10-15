@@ -62,7 +62,18 @@ pub fn snapshot_storage(
         .saturating_add(usage.caches);
     let reserved_bytes = ledger.total().saturating_sub(on_disk);
     let (files, bytes) = count_by_category(root).map_err(|error| error.to_string())?;
-    debug_assert_eq!(bytes, usage, "category walk matches ledger truth");
+    // The two walks must agree, and this is the check that says so — a
+    // release build must not publish a `bytes` total that disagrees with
+    // the ledger's own disk truth. This used to be a `debug_assert_eq!`,
+    // which compiled out of exactly the build the soak runs, so a
+    // disagreement would have published silently. It is an `Err` now:
+    // a storage metric the harness cannot vouch for is a failed
+    // measurement, never a plausible-looking number.
+    if bytes != usage {
+        return Err(format!(
+            "storage walk disagrees with the ledger: walk={bytes:?} ledger={usage:?}"
+        ));
+    }
     Ok(StorageSnapshot {
         files,
         bytes,
@@ -77,11 +88,26 @@ pub fn snapshot_storage(
 fn count_by_category(
     root: &Path,
 ) -> Result<(CategoryUsage, CategoryUsage), Box<dyn std::error::Error>> {
-    use eve_core::quota::accounted_len;
+    use eve_core::quota::{accounted_len, classify_name};
     let mut files = CategoryUsage::default();
     let mut bytes = CategoryUsage::default();
-    // Mirrors the ledger walk: directories are traversed (never
-    // classified), symlinks and unknown names refuse the scan.
+    // Mirrors the ledger walk by *sharing* its classifier: the name →
+    // category decision is [`classify_name`], the one the ledger's own
+    // walk calls, so the two can never disagree about which names are
+    // foreign. Directories are traversed (never classified), symlinks
+    // and non-UTF-8 names refuse the scan — the same rules, in the same
+    // order, as [`eve_core::quota::QuotaLedger::refresh`].
+    //
+    // This walk previously carried its own copy of the name match that
+    // tested only `.ends_with(".tmp")`, so a crashed
+    // `eve_core::session_state::save`'s scratch file
+    // `.session.cache.tmp.<pid>.<seq>` was `temp` for the ledger and
+    // `foreign file in session root` for this one. `snapshot_storage`
+    // ran the ledger first and this walk second over the same root, so
+    // the storage metric failed precisely when the root held the crash
+    // leftover it exists to count — and the caller mapped that to the
+    // string `"scan refused: foreign file in session root"` with no test
+    // to notice.
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if depth > 16 {
@@ -97,28 +123,19 @@ fn count_by_category(
                 stack.push((entry.path(), depth + 1));
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let len = entry.metadata()?.len();
-            let cost = accounted_len(len);
-            let bump = |slot_files: &mut u64, slot_bytes: &mut u64| {
-                *slot_files += 1;
-                *slot_bytes = slot_bytes.saturating_add(cost);
-            };
-            if name.starts_with("seg-") && name.ends_with(".evej") {
-                bump(&mut files.segments, &mut bytes.segments);
-            } else if name.ends_with(".recovery") {
-                bump(&mut files.recovery, &mut bytes.recovery);
-            } else if name.ends_with(".lock") {
-                bump(&mut files.locks, &mut bytes.locks);
-            } else if name.starts_with("snap-") {
-                bump(&mut files.snapshots, &mut bytes.snapshots);
-            } else if name.ends_with(".tmp") {
-                bump(&mut files.temp, &mut bytes.temp);
-            } else if name.ends_with(".cache") {
-                bump(&mut files.caches, &mut bytes.caches);
-            } else {
-                return Err("foreign file in session root".into());
-            }
+            let name = entry
+                .file_name()
+                .to_str()
+                .ok_or("foreign file in session root")?
+                .to_string();
+            let category = classify_name(&name)
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
+            let cost = accounted_len(entry.metadata()?.len());
+            // One charge per category for the file count, one for the
+            // bytes: `charge` adds `files + bytes` into the slot, so the
+            // two walks stay consistent by construction.
+            files.charge(category, 1, 0);
+            bytes.charge(category, 0, cost);
         }
     }
     Ok((files, bytes))

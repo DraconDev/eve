@@ -261,6 +261,82 @@ fn the_observe_walk_and_the_quota_ledger_agree_category_by_category() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A crashed `eve_core::session_state::save` leaves a uniquely named
+/// scratch file — `.session.cache.tmp.<pid>.<seq>` — behind, and that
+/// shape is `temp` for the ledger's classifier
+/// (`eve_core::quota::classify_name` accepts it via
+/// `is_session_state_scratch`). `snapshot_storage` runs the ledger scan
+/// and then its own walk over the same root, so the two must agree about
+/// this leftover in particular: it is the crash-leftover the EVE-49
+/// storage metric exists to count, and it is precisely what the walk must
+/// not refuse.
+///
+/// `count_by_category` used to carry its own copy of the name match that
+/// tested only `.ends_with(".tmp")`, so this file was `temp` for the
+/// ledger and `foreign file in session root` for the walk. The soak
+/// scenario maps that error to the string
+/// `"scan refused: foreign file in session root"` for the whole storage
+/// line — silently, because no test planted the shape. This test plants
+/// the exact shape `eve_core::session_state::save` writes and asserts the
+/// scan succeeds, counts the leftover as `temp` on both walks, and agrees
+/// with the ledger's own accounting.
+#[test]
+fn an_orphaned_session_state_scratch_file_is_temp_not_foreign() {
+    let root = scratch_root("state-scratch-orphan");
+    // The shape a killed save leaves: `.session.cache.tmp.<pid>.<seq>`,
+    // built in `eve_core::session_state::save` from
+    // `SESSION_STATE_FILENAME`. A real pid and sequence, so the
+    // classifier's digit-only checks are exercised rather than a bare
+    // prefix match.
+    let orphan = root.join(format!(
+        ".session.cache.tmp.{}.{}",
+        std::process::id(),
+        7u32,
+    ));
+    std::fs::write(&orphan, vec![3u8; 96]).expect("orphan scratch");
+    // One ordinary segment so the snapshot carries more than a single
+    // category, which is what makes a whole-tree comparison meaningful.
+    std::fs::write(root.join("seg-0001.evej"), vec![0u8; 64]).expect("segment");
+
+    let snapshot = snapshot_storage(&root, 1 << 30, 0)
+        .expect("an orphan scratch file is a crash leftover, not a foreign file");
+    let ledger = eve_core::quota::QuotaLedger::scan(
+        eve_core::quota::QuotaConfig {
+            budget_bytes: 1 << 30,
+        },
+        &root,
+    )
+    .expect("the ledger accepts the same leftover");
+    let usage = ledger.usage();
+
+    // `temp`, on both sides, and equal — the walk no longer refuses what
+    // the ledger counts.
+    assert_eq!(
+        snapshot.files.temp, 1,
+        "the orphan scratch is one temp file for the walk"
+    );
+    assert_eq!(
+        snapshot.bytes.temp,
+        eve_core::quota::accounted_len(96),
+        "the orphan scratch's accounted bytes are charged to temp: {:?}",
+        snapshot.bytes.temp,
+    );
+    assert_eq!(
+        snapshot.bytes.temp, usage.temp,
+        "the walk and the ledger agree on the orphan scratch"
+    );
+    // The scratch counters the harness publishes are the ones the report
+    // prints, so they must be non-zero now rather than silently dropped.
+    assert_eq!(snapshot.scratch_files, 1, "the scratch file count sees it");
+    assert_eq!(
+        snapshot.scratch_bytes,
+        eve_core::quota::accounted_len(96),
+        "the scratch byte count sees it"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// `ProcessSample::name` is documented as "Basename of the executable
 /// (never a full path)", and the module promises reports carry
 /// "processes by basename". Nothing enforces either: `read_name` copies
@@ -782,11 +858,7 @@ fn an_owned_pid_with_unreadable_stat_marks_rss_cpu_threads_missing() {
     // the unattributable-root branch does not fire, and
     // `stat_missing_pids.contains(root) = true`, so the
     // three stat-derived strings land in `missing`.
-    std::fs::write(
-        entry.join("stat"),
-        b"not a real stat body at all\n",
-    )
-    .expect("malformed stat");
+    std::fs::write(entry.join("stat"), b"not a real stat body at all\n").expect("malformed stat");
     // No fd dir either, so the fds probe also fails for
     // the root. The owned set is seeded with root, so the
     // gate sees both the stat-derived strings and `fds`.
