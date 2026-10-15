@@ -20,10 +20,27 @@ command -v clippy-driver >/dev/null 2>&1 || {
     echo 'clippy-driver required for the build-script lint' >&2
     exit 2
 }
+# A `find` that discovers nothing leaves the loop body unrun, so the
+# script would still exec `cargo check` and exit green while proving
+# nothing about build scripts. That is the fail-open already repaired
+# once in this repo, for `dist/smoke.sh`'s notices coverage, where a
+# zero-count comparison passed vacuously — and the consequences are
+# the same shape here: the `--lib --bins` gate is what this script
+# exists to supplement, so a silent zero means the one thing this gate
+# adds goes unchecked. The count is asserted before the exec, so a
+# renamed, moved, or pattern-broken `build.rs` is a failure.
+build_scripts=()
 while IFS= read -r build; do
     [ -n "$build" ] || continue
+    build_scripts+=("$build")
+done < <(find . -name build.rs -not -path './target/*' -not -path './vendor/*' -not -path './.git/*' | LC_ALL=C sort)
+if [[ ${#build_scripts[@]} -eq 0 ]]; then
+    echo 'clippy-build-scripts.sh: no build.rs discovered under the workspace; the build-script lint would prove nothing' >&2
+    exit 2
+fi
+for build in "${build_scripts[@]}"; do
     echo "clippy build script: $build"
     touch -- "$build"
-done < <(find . -name build.rs -not -path './target/*' -not -path './vendor/*' -not -path './.git/*' | LC_ALL=C sort)
+done
 export RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/clippy-deny-warnings.sh"
 exec cargo check --workspace --lib --bins --locked --offline
