@@ -2786,13 +2786,40 @@ fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
     }
 }
 
+/// What `eve login` does with the pasted line: keyless providers
+/// (`eve_provider::key_optional`) connect with nothing stored, so an
+/// empty paste is a connect, not a refusal; every other provider
+/// needs a stored key, so an empty paste refuses. A pasted key is
+/// always stored, even for a keyless provider.
+#[derive(Debug, PartialEq, Eq)]
+enum LoginKeyAction {
+    ConnectKeyless,
+    StoreKey,
+    RefuseEmpty,
+}
+
+fn login_key_action(provider: &str, key: &str) -> LoginKeyAction {
+    if !key.is_empty() {
+        return LoginKeyAction::StoreKey;
+    }
+    if eve_provider::key_optional(provider) {
+        LoginKeyAction::ConnectKeyless
+    } else {
+        LoginKeyAction::RefuseEmpty
+    }
+}
+
 /// `eve login <provider> [base-url]`: reads the key from stdin (one
 /// line — pipe or redirect, never argv, which leaks via `ps`) and
 /// stores it mode-0600. Prints names only, never the key.
 fn run_login(provider: &str, base_url: Option<&str>) {
     use std::io::{IsTerminal, Read};
     if std::io::stdin().is_terminal() {
-        eprintln!("paste the {provider} API key, then Enter (Ctrl-D to abort):");
+        if eve_provider::key_optional(provider) {
+            eprintln!("{provider} needs no stored key: press Enter to connect directly, or paste a key to store it (Ctrl-D to abort):");
+        } else {
+            eprintln!("paste the {provider} API key, then Enter (Ctrl-D to abort):");
+        }
     }
     let mut input = String::new();
     std::io::stdin()
@@ -2803,9 +2830,16 @@ fn run_login(provider: &str, base_url: Option<&str>) {
         });
     let key = input.lines().next().unwrap_or_default().trim().to_string();
     drop(input);
-    if key.is_empty() {
-        eprintln!("empty key: nothing stored");
-        std::process::exit(1);
+    match login_key_action(provider, &key) {
+        LoginKeyAction::ConnectKeyless => {
+            println!("{provider} connects with no stored key");
+            return;
+        }
+        LoginKeyAction::RefuseEmpty => {
+            eprintln!("empty key: nothing stored");
+            std::process::exit(1);
+        }
+        LoginKeyAction::StoreKey => {}
     }
     let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
         eprintln!("credentials path: {error}");
@@ -3605,6 +3639,41 @@ fn run_models(provider: &str, force_refresh: bool) {
         ids.len(),
         session::catalog_path(provider).display()
     );
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::login_key_action;
+    use super::LoginKeyAction;
+
+    #[test]
+    fn empty_paste_connects_keyless_and_refuses_keyed() {
+        for provider in ["ollama", "lmstudio", "loopback"] {
+            assert_eq!(
+                login_key_action(provider, ""),
+                LoginKeyAction::ConnectKeyless,
+                "{provider} connects with no stored key"
+            );
+        }
+        for provider in ["openai", "anthropic", "my-proxy"] {
+            assert_eq!(
+                login_key_action(provider, ""),
+                LoginKeyAction::RefuseEmpty,
+                "{provider} still demands a paste"
+            );
+        }
+    }
+
+    #[test]
+    fn pasted_key_always_stores() {
+        for provider in ["ollama", "openai"] {
+            assert_eq!(
+                login_key_action(provider, "sk-test"),
+                LoginKeyAction::StoreKey,
+                "{provider} stores a pasted key"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
