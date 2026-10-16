@@ -177,7 +177,13 @@ fn take_bytes<'b>(input: &mut &'b [u8], len: usize) -> Option<&'b [u8]> {
 
 fn encode_payload(state: &CoreResumeState) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(state.calls.len() as u64 as u32).to_le_bytes());
+    // Fail loud, never wrap: a count above u32::MAX would decode as a
+    // different count and poison the resume with a wrong-length read.
+    // Unreachable in practice (every call journals bytes against the
+    // quota budget), so firing names a corrupt in-memory state.
+    let count = u32::try_from(state.calls.len())
+        .expect("snapshot call count fits u32: journal quota bounds calls far below");
+    out.extend_from_slice(&count.to_le_bytes());
     for call in &state.calls {
         put_u16(&mut out, call.id.as_str().len());
         out.extend_from_slice(call.id.as_str().as_bytes());
@@ -564,5 +570,37 @@ impl SnapshotStore {
             calls,
             relaxed: relaxed_raw[0] != 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_call(id: &str) -> SnapshotCall {
+        SnapshotCall {
+            id: crate::CallId::new(id).expect("call id"),
+            branch: crate::BranchId::new("b").expect("branch"),
+            outcome: crate::segments::CallOutcome::Settled,
+        }
+    }
+
+    #[test]
+    fn encode_payload_writes_the_exact_call_count() {
+        let state = CoreResumeState {
+            covered: crate::Sequence::FIRST,
+            calls: vec![
+                snapshot_call("c-1"),
+                snapshot_call("c-2"),
+                snapshot_call("c-3"),
+            ],
+            relaxed: false,
+        };
+        let bytes = encode_payload(&state);
+        assert_eq!(
+            &bytes[..4],
+            &3u32.to_le_bytes(),
+            "the count field is exactly the call count, never wrapped"
+        );
     }
 }
