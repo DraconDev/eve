@@ -445,12 +445,23 @@ impl ApiShape {
                                             .and_then(|n| n.as_u64())
                                             .unwrap_or(0)
                                             as u32;
+                                        // A delta for a block no `content_block_start`
+                                        // announced is a wire error, never a guess:
+                                        // falling back to the content-block index
+                                        // would attach arguments to the wrong
+                                        // renumbered tool call (or a phantom
+                                        // one), corrupting execution silently.
                                         let index = state
                                             .tool_blocks
                                             .iter()
                                             .find(|(block, _)| *block == block_index)
                                             .map(|(_, tool)| *tool)
-                                            .unwrap_or(block_index);
+                                            .ok_or_else(|| {
+                                                ProviderError::Protocol(format!(
+                                                    "unannounced Anthropic content block {block_index}: \
+                                                     no content_block_start announced it"
+                                                ))
+                                            })?;
                                         chunks.push(Chunk::ToolCallDelta {
                                             index,
                                             id: String::new(),

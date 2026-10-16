@@ -1853,3 +1853,32 @@ fn refused_displays_as_a_content_verdict_not_wire_corruption() {
         "Protocol still reads as wire corruption: {garbled}"
     );
 }
+
+/// An `input_json_delta` for a content block no `content_block_start`
+/// announced must fail loudly, never attach to a guessed tool index:
+/// the old `unwrap_or(block_index)` fallback read the content-block
+/// index as a renumbered tool index, so fragments landed on the wrong
+/// call (or a phantom one) and corrupted execution silently.
+#[test]
+fn anthropic_unannounced_block_delta_errors_loudly() {
+    let anthropic_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":3}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"get\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\"\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(anthropic_sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "anthropic", "");
+    let (_chunks, outcome) = collect(&adapter, &request());
+    assert!(
+        matches!(outcome, Err(ProviderError::Protocol(_))),
+        "unannounced block delta is a loud protocol error, got {outcome:?}"
+    );
+}
