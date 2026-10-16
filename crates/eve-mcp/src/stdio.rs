@@ -49,7 +49,6 @@ pub struct StdioConn {
     incoming: Receiver<Incoming>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     dead: Option<String>,
-    notices: u64,
     pid: u32,
 }
 
@@ -124,7 +123,6 @@ impl StdioConn {
             incoming,
             stderr_tail,
             dead: None,
-            notices: 0,
             pid,
         })
     }
@@ -332,9 +330,7 @@ impl StdioConn {
                         }
                     }
                 }
-                Ok(Incoming::Notice) => {
-                    self.notices += 1;
-                }
+                Ok(Incoming::Notice) => {}
                 Ok(Incoming::Eof(detail)) => {
                     self.kill(&format!("child EOF: {detail}"));
                     return Err(McpError::Transport(format!(
@@ -546,5 +542,28 @@ mod tests {
     fn spawn_refuses_relative_binary() {
         let error = StdioConn::spawn("s", "relative/bin", &[]).unwrap_err();
         assert!(matches!(error, McpError::Transport(_)), "{error}");
+    }
+
+    /// The notice flood gate is connection-total: past
+    /// MAX_NOTICES_PER_OP lifetime notices the reader drops them
+    /// instead of queueing, while responses keep flowing.
+    #[test]
+    fn notice_gate_binds_per_connection_not_per_operation() {
+        let mut feed = Vec::new();
+        for _ in 0..(MAX_NOTICES_PER_OP + 1) {
+            feed.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n");
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4096);
+        read_loop(std::io::Cursor::new(feed), sender);
+        let mut notices = 0u64;
+        while let Ok(item) = receiver.try_recv() {
+            if matches!(item, Incoming::Notice) {
+                notices += 1;
+            }
+        }
+        assert_eq!(
+            notices as usize, MAX_NOTICES_PER_OP,
+            "exactly the cap is forwarded, the rest dropped"
+        );
     }
 }

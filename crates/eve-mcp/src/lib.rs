@@ -35,8 +35,11 @@ pub const MAX_RESULT_BYTES: usize = 65_536;
 pub const MAX_STDERR_TAIL_BYTES: usize = 8192;
 /// Cap on a remote error message kept in diagnostics.
 pub const MAX_ERROR_HEAD_CHARS: usize = 1024;
-/// Cap on server notifications counted per operation; past it
-/// further notices are counted only, never queued.
+/// Cap on server notifications forwarded per connection; past it
+/// further notices are dropped, never queued. The reader thread owns
+/// no per-operation signal, so the bound is connection-total, not
+/// per-call: a server past 1024 lifetime notices goes quiet on the
+/// diagnostic channel while responses keep flowing.
 pub const MAX_NOTICES_PER_OP: usize = 1024;
 /// Frames buffered between calls. The reader thread is the only producer
 /// and the host drains the queue inside a call, so an unbounded channel
