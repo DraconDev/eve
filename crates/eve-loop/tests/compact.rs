@@ -769,3 +769,62 @@ fn a_hole_in_the_view_yields_a_non_contiguous_summary_header() {
         "and the header claims it anyway: first=2 last=4"
     );
 }
+
+/// Foreign-only drops never reach the hook: a large plugin-owned
+/// custom entry outside the budget keeps `dropped_events >= 1` on
+/// every turn, but no compaction pass may cover it, so the post-commit
+/// pass must skip the second replay instead of walking the journal
+/// twice per turn forever. FailPolicy makes any hook call observable
+/// as a failure count. (Sequence 1 is force-protected in the walk,
+/// so the dropped foreign entry sits at sequence 2 behind a small
+/// sequence-1 entry while the turn text still fits the budget.)
+#[test]
+fn foreign_only_drops_never_reach_the_hook() {
+    let dir = root("foreign-only-drops");
+    let set_dir = dir.join("run.segments");
+    let mut writer = LockedSegmentWriter::create_or_recover_with_quota(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .unwrap()
+    .0;
+    let foreign = |sequence: u64, parent: Option<u64>, bytes: usize| eve_core::EventEnvelope {
+        session: session(),
+        branch: branch("b"),
+        sequence: eve_core::Sequence::new(sequence).unwrap(),
+        parent: parent.map(|seq| eve_core::Sequence::new(seq).unwrap()),
+        kind: EventKind::Custom,
+        call: None,
+        plugin: Some(eve_core::PluginId::new("attacker").unwrap()),
+        schema: eve_core::SchemaVersion::V0,
+        payload: vec![b'f'; bytes],
+    };
+    writer
+        .append(&eve_core::encode_envelope(&foreign(1, None, 10)).into_bytes())
+        .unwrap();
+    writer
+        .append(&eve_core::encode_envelope(&foreign(2, Some(1), 200)).into_bytes())
+        .unwrap();
+    drop(writer);
+    let mut loopy = open_loop(
+        &set_dir,
+        branch("b"),
+        64,
+        Box::new(FailPolicy),
+        turns(&[b"one"]),
+    );
+    let report = loopy.run(0).expect("run completes");
+    assert_eq!(report.outcome, Some(RunOutcome::Completed));
+    assert_eq!(report.compactions_done, 0, "nothing eligible to cover");
+    assert_eq!(
+        report.compactions_failed, 0,
+        "the hook is never reached for foreign-only drops"
+    );
+}

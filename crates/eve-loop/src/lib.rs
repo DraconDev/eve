@@ -760,6 +760,22 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             return Ok(());
         }
         let included: HashSet<u64> = window.included.iter().map(|e| e.sequence.get()).collect();
+        // The window counts every out-of-budget event as dropped,
+        // including foreign custom entries no compaction pass may
+        // cover. A second full replay that can only discard its pass
+        // is pure per-turn cost, so skip it unless an eligible event
+        // actually fell out of view. This is an in-memory count over
+        // the first walk's events, never a third replay.
+        let eligible_dropped = events
+            .iter()
+            .filter(|event| {
+                !included.contains(&event.sequence.get())
+                    && !foreign.contains(&event.sequence.get())
+            })
+            .count();
+        if eligible_dropped == 0 {
+            return Ok(());
+        }
         // Second walk, only when something actually fell out of view:
         // collects the dropped eligible prefix plus bounded detail.
         let cap = self.config.admission.max_output_bytes as usize;
