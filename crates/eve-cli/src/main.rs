@@ -45,7 +45,7 @@ fn usage() -> ! {
     eprintln!(
         "       eve skills run <skill> <tool> [skill-root] [--params <json>] [--timeout <secs>]"
     );
-    eprintln!("       eve plugin new <name> <dir>");
+    eprintln!("       eve plugin new <name> <dir> [--lang rust|typescript|python]");
     eprintln!("       eve plugin dev [dir] [--watch]");
     eprintln!("       eve plugin trace <binary> <frames-file> [--timeout <secs>]");
     eprintln!("       eve plugin package [--release] <project-dir> <out-dir> [--cargo-bin <path>] [--tar-bin <path>] [--target <triple>]");
@@ -1427,14 +1427,28 @@ fn run_plugin(mut args: impl Iterator<Item = String>) -> ! {
     };
     match action.as_str() {
         "new" => {
-            let (name, dir, extra) = (args.next(), args.next(), args.next());
+            let (name, dir) = (args.next(), args.next());
             let (Some(name), Some(dir)) = (name, dir) else {
                 usage();
             };
-            if extra.is_some() {
-                usage();
+            // Optional trailing `--lang <rust|typescript|python>`;
+            // anything else is a usage error, never silently ignored.
+            let mut lang = plugin::PluginLang::Rust;
+            let mut rest: Vec<String> = args.collect();
+            while !rest.is_empty() {
+                let flag = rest.remove(0);
+                if flag != "--lang" || rest.is_empty() {
+                    usage();
+                }
+                lang = match plugin::PluginLang::parse(&rest.remove(0)) {
+                    Ok(lang) => lang,
+                    Err(error) => {
+                        eprintln!("plugin new failed: {error}");
+                        std::process::exit(1);
+                    }
+                };
             }
-            match plugin::scaffold(Path::new(&dir), &name) {
+            match plugin::scaffold_lang(Path::new(&dir), &name, lang) {
                 Ok(written) => {
                     println!(
                         "scaffolded plugin {name} in {dir} ({} files)",

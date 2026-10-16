@@ -37,7 +37,9 @@ eve plugin list                              # lifecycle state
 
 `dev --watch` re-runs on source change; `update`/`remove`/
 `enable`/`disable` manage the store. No registry, no upload, no
-network at any step.
+network at any step. `new` scaffolds Rust unless `--lang
+typescript|python` names another starter; `dev` detects the
+language from the scaffold, so no flag is needed there.
 
 ## 1. Trust classes
 

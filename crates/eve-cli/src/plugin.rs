@@ -2,18 +2,22 @@
 //!
 //! Three subcommands over the frozen v0 ABI:
 //!
-//! - `plugin new <name> <dir>` scaffolds a standalone zero-dependency
-//!   Rust plugin from the embedded starter template (same bytes as
-//!   `templates/plugin-rust`, enforced by the sync test below).
-//! - `plugin dev <dir> [--watch]` builds the plugin offline and runs
+//! - `plugin new <name> <dir> [--lang rust|typescript|python]`
+//!   scaffolds a standalone zero-dependency plugin from the embedded
+//!   starter template (same bytes as `templates/plugin-<lang>`,
+//!   enforced by the sync tests below). Rust is the default.
+//! - `plugin dev <dir> [--watch]` builds the plugin offline (cargo for
+//!   Rust; the hermetic SDK unit suite for TypeScript/Python) and runs
 //!   the binary-agnostic conformance checks (protocol + lifecycle);
-//!   `--watch` re-runs on any source change via mtime polling.
+//!   `--watch` re-runs on any source change via mtime polling. The
+//!   language is detected from the scaffold markers, never flagged.
 //! - `plugin trace <binary> <frames-file> [--timeout <secs>]`
 //!   replays raw frames through a plugin binary and prints a
 //!   timestamped transcript (`C>P` host-to-plugin, `P>C` reverse).
 //!
 //! Everything here is offline and deterministic. The only ambient
-//! dependencies are `cargo` (for `dev`) and the target binary itself.
+//! dependencies are the language toolchains (`cargo` for Rust `dev`,
+//! `node`/`python3` for TypeScript/Python `dev`) and the target itself.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -32,6 +36,25 @@ const TEMPLATE_README: &str = include_str!("../../../templates/plugin-rust/READM
 const TEMPLATE_TEST_SH: &str = include_str!("../../../templates/plugin-rust/test.sh");
 
 const TEMPLATE_PACKAGE: &str = "eve-echo-tool";
+
+// TypeScript starter template: byte-identical with
+// `templates/plugin-typescript` (see the sync test at the bottom).
+const TS_SDK: &str = include_str!("../../../templates/plugin-typescript/eve_sdk.mjs");
+const TS_PLUGIN: &str = include_str!("../../../templates/plugin-typescript/plugin.mjs");
+const TS_TEST_SDK: &str = include_str!("../../../templates/plugin-typescript/test_eve_sdk.mjs");
+const TS_PACKAGE_JSON: &str = include_str!("../../../templates/plugin-typescript/package.json");
+const TS_README: &str = include_str!("../../../templates/plugin-typescript/README.md");
+const TS_TEST_SH: &str = include_str!("../../../templates/plugin-typescript/test.sh");
+
+const TS_PACKAGE: &str = "eve-echo-tool-ts";
+
+// Python starter template: byte-identical with
+// `templates/plugin-python` (see the sync test at the bottom).
+const PY_SDK: &str = include_str!("../../../templates/plugin-python/eve_sdk.py");
+const PY_PLUGIN: &str = include_str!("../../../templates/plugin-python/plugin.py");
+const PY_TEST_SDK: &str = include_str!("../../../templates/plugin-python/test_eve_sdk.py");
+const PY_README: &str = include_str!("../../../templates/plugin-python/README.md");
+const PY_TEST_SH: &str = include_str!("../../../templates/plugin-python/test.sh");
 
 /// Plugin/project name rule (mirrors the skill-name shape): lowercase
 /// ASCII alphanumeric segments separated by single hyphens.
@@ -57,9 +80,32 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Scaffolds a standalone plugin crate into `dest`. Refuses a
-/// non-empty destination. Returns the written files.
-pub fn scaffold(dest: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+/// Scaffold language: Rust (the default), TypeScript, or Python.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginLang {
+    Rust,
+    TypeScript,
+    Python,
+}
+
+impl PluginLang {
+    /// Parses `--lang <lang>`; anything else is a usage error, never a
+    /// silent default — scaffolding the wrong language wastes a build.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "rust" => Ok(PluginLang::Rust),
+            "typescript" | "ts" => Ok(PluginLang::TypeScript),
+            "python" | "py" => Ok(PluginLang::Python),
+            _ => Err(format!(
+                "unknown --lang {text:?}: expected rust, typescript, or python"
+            )),
+        }
+    }
+}
+
+/// Scaffolds a standalone plugin in the given language into `dest`.
+/// Refuses a non-empty destination. Returns the written files.
+pub fn scaffold_lang(dest: &Path, name: &str, lang: PluginLang) -> Result<Vec<PathBuf>, String> {
     validate_name(name)?;
     if dest.exists() {
         let occupied = std::fs::read_dir(dest)
@@ -70,18 +116,42 @@ pub fn scaffold(dest: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
             return Err(format!("refusing non-empty destination {}", dest.display()));
         }
     }
-    let src = dest.join("src");
-    std::fs::create_dir_all(&src)
-        .map_err(|error| format!("cannot create {}: {error}", src.display()))?;
-    let cargo = TEMPLATE_CARGO.replace(TEMPLATE_PACKAGE, name);
-    let files: [(&str, String); 6] = [
-        ("Cargo.toml", cargo),
-        ("rust-toolchain.toml", TEMPLATE_TOOLCHAIN.to_string()),
-        ("README.md", TEMPLATE_README.to_string()),
-        ("test.sh", TEMPLATE_TEST_SH.to_string()),
-        ("src/sdk.rs", TEMPLATE_SDK.to_string()),
-        ("src/main.rs", TEMPLATE_MAIN.to_string()),
-    ];
+    std::fs::create_dir_all(dest)
+        .map_err(|error| format!("cannot create {}: {error}", dest.display()))?;
+    let files: Vec<(&str, String)> = match lang {
+        PluginLang::Rust => {
+            let src = dest.join("src");
+            std::fs::create_dir_all(&src)
+                .map_err(|error| format!("cannot create {}: {error}", src.display()))?;
+            let cargo = TEMPLATE_CARGO.replace(TEMPLATE_PACKAGE, name);
+            vec![
+                ("Cargo.toml", cargo),
+                ("rust-toolchain.toml", TEMPLATE_TOOLCHAIN.to_string()),
+                ("README.md", TEMPLATE_README.to_string()),
+                ("test.sh", TEMPLATE_TEST_SH.to_string()),
+                ("src/sdk.rs", TEMPLATE_SDK.to_string()),
+                ("src/main.rs", TEMPLATE_MAIN.to_string()),
+            ]
+        }
+        PluginLang::TypeScript => {
+            let package = TS_PACKAGE_JSON.replace(TS_PACKAGE, name);
+            vec![
+                ("package.json", package),
+                ("README.md", TS_README.to_string()),
+                ("test.sh", TS_TEST_SH.to_string()),
+                ("eve_sdk.mjs", TS_SDK.to_string()),
+                ("plugin.mjs", TS_PLUGIN.to_string()),
+                ("test_eve_sdk.mjs", TS_TEST_SDK.to_string()),
+            ]
+        }
+        PluginLang::Python => vec![
+            ("README.md", PY_README.to_string()),
+            ("test.sh", PY_TEST_SH.to_string()),
+            ("eve_sdk.py", PY_SDK.to_string()),
+            ("plugin.py", PY_PLUGIN.to_string()),
+            ("test_eve_sdk.py", PY_TEST_SDK.to_string()),
+        ],
+    };
     let mut written = Vec::with_capacity(files.len());
     for (rel, body) in files {
         let path = dest.join(rel);
@@ -162,7 +232,138 @@ fn manifest_name(dir: &Path) -> Result<String, String> {
 }
 
 /// One build + conformance iteration over a scaffolded plugin dir.
+/// The language is detected from the scaffold markers — `Cargo.toml`
+/// for Rust, `plugin.mjs` for TypeScript, `plugin.py` for Python — so
+/// `dev` follows whatever `new --lang` wrote without a flag to drift.
 pub fn dev_once(dir: &Path) -> DevReport {
+    if dir.join("Cargo.toml").is_file() {
+        return dev_rust(dir);
+    }
+    if dir.join("plugin.mjs").is_file() {
+        return dev_script(dir, "node", "test_eve_sdk.mjs", "plugin.mjs");
+    }
+    if dir.join("plugin.py").is_file() {
+        return dev_script(dir, "python3", "test_eve_sdk.py", "plugin.py");
+    }
+    DevReport {
+        build_ok: false,
+        build_log: format!(
+            "dev: {} is not a scaffolded plugin dir \
+             (no Cargo.toml, plugin.mjs, or plugin.py)",
+            dir.display()
+        ),
+        conformance: String::new(),
+        conformance_ok: false,
+    }
+}
+
+/// Runs a hermetic SDK unit suite (stdlib only, no subprocess) and
+/// returns its combined output. This is the script-language analogue
+/// of the cargo build: it proves the scaffold's own code before the
+/// conformance suite talks to it.
+fn run_sdk_suite(interp: &str, file: &str, dir: &Path) -> Result<String, String> {
+    let output = Command::new(interp)
+        .arg(file)
+        .current_dir(dir)
+        .output()
+        .map_err(|error| format!("cannot run {interp}: {error} (is it installed?)"))?;
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        log.push_str(&stderr);
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "{interp} {file} failed in {}:\n{}",
+            dir.display(),
+            tail_lines(&log, 20)
+        ));
+    }
+    Ok(log)
+}
+
+/// Resolves `name` against PATH the way a shell would (first
+/// executable match wins). Returns the absolute path or nothing.
+fn resolve_on_path(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(name);
+    if path.components().count() > 1 {
+        return std::fs::canonicalize(path).ok();
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            if let Ok(absolute) = std::fs::canonicalize(candidate) {
+                return Some(absolute);
+            }
+        }
+    }
+    None
+}
+
+/// One SDK-suite + conformance iteration over a TypeScript or Python
+/// scaffold: same protocol+lifecycle bar as Rust, through the
+/// interpreter instead of a compiled binary (the conformance suite
+/// is binary-agnostic by design).
+fn dev_script(dir: &Path, interp: &str, sdk_test: &str, entry: &str) -> DevReport {
+    let build_log = match run_sdk_suite(interp, sdk_test, dir) {
+        Ok(log) => log,
+        Err(error) => {
+            return DevReport {
+                build_ok: false,
+                build_log: error,
+                conformance: String::new(),
+                conformance_ok: false,
+            };
+        }
+    };
+    // The conformance child inherits our cwd, which is wherever the
+    // author stands — not necessarily `dir` — so the entry travels
+    // as an absolute path, the way the Rust binary path does.
+    let absolute = match std::fs::canonicalize(dir.join(entry)) {
+        Ok(path) => path,
+        Err(error) => {
+            return DevReport {
+                build_ok: true,
+                build_log,
+                conformance: format!(
+                    "dev: cannot resolve {} in {}: {error}",
+                    entry,
+                    dir.display()
+                ),
+                conformance_ok: false,
+            };
+        }
+    };
+    // The conformance runner never searches PATH, so the interpreter
+    // is resolved here — and a missing toolchain fails with its name,
+    // not a spawn error.
+    let resolved = match resolve_on_path(interp) {
+        Some(path) => path,
+        None => {
+            return DevReport {
+                build_ok: true,
+                build_log,
+                conformance: format!("dev: cannot resolve {interp} on PATH (is it installed?)"),
+                conformance_ok: false,
+            };
+        }
+    };
+    let target = eve_conformance::PluginTarget::new(resolved, vec![absolute.display().to_string()]);
+    let suite = eve_conformance::Suite::new(eve_conformance::RunnerConfig::default())
+        .protocol()
+        .lifecycle();
+    let report = suite.run(&target);
+    DevReport {
+        build_ok: true,
+        build_log,
+        conformance_ok: report.ok(),
+        conformance: report.render(&target),
+    }
+}
+
+/// One cargo build + conformance iteration over a Rust scaffold.
+fn dev_rust(dir: &Path) -> DevReport {
     let build_log = match cargo_build(dir) {
         Ok(log) => log,
         Err(error) => {
@@ -952,7 +1153,7 @@ mod tests {
     #[test]
     fn scaffold_writes_renamed_standalone_crate() {
         let dest = scratch("scaffold");
-        let written = scaffold(&dest, "my-tool").expect("scaffolds");
+        let written = scaffold_lang(&dest, "my-tool", PluginLang::Rust).expect("scaffolds");
         assert_eq!(written.len(), 6);
         let cargo = std::fs::read_to_string(dest.join("Cargo.toml")).expect("manifest");
         assert!(cargo.contains("name = \"my-tool\""), "{cargo}");
@@ -961,6 +1162,114 @@ mod tests {
         assert!(!cargo.contains("[dependencies]"), "{cargo}");
         let sdk = std::fs::read_to_string(dest.join("src/sdk.rs")).expect("sdk");
         assert_eq!(sdk, TEMPLATE_SDK);
+    }
+
+    #[test]
+    fn embedded_typescript_and_python_templates_match_files() {
+        let ts_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates/plugin-typescript");
+        for (embedded, rel) in [
+            (TS_SDK, "eve_sdk.mjs"),
+            (TS_PLUGIN, "plugin.mjs"),
+            (TS_TEST_SDK, "test_eve_sdk.mjs"),
+            (TS_PACKAGE_JSON, "package.json"),
+            (TS_README, "README.md"),
+            (TS_TEST_SH, "test.sh"),
+        ] {
+            let on_disk =
+                std::fs::read_to_string(ts_root.join(rel)).expect("template file readable");
+            assert_eq!(embedded, on_disk, "embedded {rel} drifted from templates/");
+        }
+        let py_root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../templates/plugin-python");
+        for (embedded, rel) in [
+            (PY_SDK, "eve_sdk.py"),
+            (PY_PLUGIN, "plugin.py"),
+            (PY_TEST_SDK, "test_eve_sdk.py"),
+            (PY_README, "README.md"),
+            (PY_TEST_SH, "test.sh"),
+        ] {
+            let on_disk =
+                std::fs::read_to_string(py_root.join(rel)).expect("template file readable");
+            assert_eq!(embedded, on_disk, "embedded {rel} drifted from templates/");
+        }
+    }
+
+    #[test]
+    fn scaffold_lang_writes_typescript_and_python_starters() {
+        let ts = scratch("scaffold-ts");
+        let written = scaffold_lang(&ts, "my-ts-tool", PluginLang::TypeScript).expect("scaffolds");
+        assert_eq!(written.len(), 6);
+        let package = std::fs::read_to_string(ts.join("package.json")).expect("manifest");
+        assert!(package.contains("\"my-ts-tool\""), "{package}");
+        assert!(!package.contains(TS_PACKAGE));
+        let sdk = std::fs::read_to_string(ts.join("eve_sdk.mjs")).expect("sdk");
+        assert_eq!(sdk, TS_SDK);
+        assert!(ts.join("plugin.mjs").is_file());
+        assert!(ts.join("test_eve_sdk.mjs").is_file());
+
+        let py = scratch("scaffold-py");
+        let written = scaffold_lang(&py, "my-py-tool", PluginLang::Python).expect("scaffolds");
+        assert_eq!(written.len(), 5);
+        let plugin = std::fs::read_to_string(py.join("plugin.py")).expect("plugin");
+        assert_eq!(plugin, PY_PLUGIN);
+        let sdk = std::fs::read_to_string(py.join("eve_sdk.py")).expect("sdk");
+        assert_eq!(sdk, PY_SDK);
+
+        // Name validation and occupancy apply to every language.
+        assert!(scaffold_lang(&ts, "Bad Name", PluginLang::TypeScript).is_err());
+        assert!(scaffold_lang(&py, "my-py-tool", PluginLang::Python).is_err());
+        let _ = std::fs::remove_dir_all(&ts);
+        let _ = std::fs::remove_dir_all(&py);
+    }
+
+    #[test]
+    fn plugin_lang_parses_and_rejects() {
+        assert_eq!(PluginLang::parse("rust").expect("rust"), PluginLang::Rust);
+        assert_eq!(
+            PluginLang::parse("typescript").expect("typescript"),
+            PluginLang::TypeScript
+        );
+        assert_eq!(PluginLang::parse("ts").expect("ts"), PluginLang::TypeScript);
+        assert_eq!(
+            PluginLang::parse("python").expect("python"),
+            PluginLang::Python
+        );
+        assert_eq!(PluginLang::parse("py").expect("py"), PluginLang::Python);
+        assert!(PluginLang::parse("wasm").is_err());
+        assert!(PluginLang::parse("").is_err());
+    }
+
+    #[test]
+    fn dev_once_runs_typescript_and_python_scaffolds_green() {
+        for (tag, lang) in [
+            ("dev-ts", PluginLang::TypeScript),
+            ("dev-py", PluginLang::Python),
+        ] {
+            let dest = scratch(tag);
+            scaffold_lang(&dest, "echo-tool", lang).expect("scaffolds");
+            let report = dev_once(&dest);
+            assert!(
+                report.ok(),
+                "{tag:?} scaffold goes green: build={} conformance={}\nbuild log:\n{}\nconformance:\n{}",
+                report.build_ok,
+                report.conformance_ok,
+                report.build_log,
+                report.conformance
+            );
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+    }
+
+    #[test]
+    fn dev_once_refuses_a_dir_with_no_scaffold_markers() {
+        let dest = scratch("dev-bare");
+        std::fs::create_dir_all(&dest).expect("mkdir");
+        let report = dev_once(&dest);
+        assert!(!report.ok());
+        assert!(!report.build_ok);
+        assert!(report.build_log.contains("not a scaffolded plugin dir"));
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]
@@ -983,7 +1292,7 @@ mod tests {
         let dest = scratch("occupied");
         std::fs::create_dir_all(&dest).expect("mkdir");
         std::fs::write(dest.join("existing.txt"), "mine").expect("seed");
-        assert!(scaffold(&dest, "my-tool").is_err());
+        assert!(scaffold_lang(&dest, "my-tool", PluginLang::Rust).is_err());
         assert!(!dest.join("Cargo.toml").exists());
         let _ = std::fs::remove_dir_all(&dest);
     }
