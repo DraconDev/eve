@@ -2055,7 +2055,10 @@ impl Installer {
         // declared-but-unapproved stays Pending through reopen.
         sync_dir(&self.dir);
         if backup.exists() && !keep_backup {
-            fs::remove_dir_all(&backup).map_err(|e| self.io("drop backup", e))?;
+            // Best-effort: the commit above already succeeded, so a
+            // cleanup failure must not report the install as failed
+            // (the next open() sweeps a backup whose current is valid).
+            fs::remove_dir_all(&backup).ok();
             sync_dir(&self.dir);
         }
         let old_version = old.map(|m| m.version);

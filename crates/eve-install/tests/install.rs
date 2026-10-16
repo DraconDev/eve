@@ -1215,3 +1215,80 @@ fn oversize_files_manifests_and_file_counts_are_refused_before_any_copy() {
         "so the extra file was never staged"
     );
 }
+
+/// A committed install stays committed when the follow-up backup
+/// cleanup fails: the backup dir is made read-only so the drop
+/// cannot unlink, and the replace must still report success (the
+/// next open sweeps a backup whose current is valid).
+#[test]
+#[cfg(unix)]
+fn committed_replace_survives_backup_cleanup_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("backup-cleanup");
+    let plugins = root.join("plugins");
+    let mut installer = open(&plugins);
+    // v1 ships a subdirectory: parking renames it (parent perms
+    // only), but the later recursive drop must unlink inside it.
+    let v1 = make_source(
+        &root,
+        "alpha",
+        "0.1.0",
+        &[("bin/tool", "tool v1\n"), ("data/blob", "v1-data\n")],
+        None,
+    );
+    installer
+        .install_local("alpha", &v1, &opts(false))
+        .expect("v1 installs");
+    // Read-only the parked subtree's interior, so the backup drop
+    // fails while the park and commit renames succeed.
+    std::fs::set_permissions(
+        plugins.join("alpha/data"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .expect("interior read-only");
+    let v2 = make_source(
+        &root,
+        "alpha",
+        "0.2.0",
+        &[("bin/tool", "tool v2\n"), ("data/blob", "v2-data\n")],
+        None,
+    );
+    let outcome = installer.install_local("alpha", &v2, &opts(true));
+    assert_eq!(
+        outcome,
+        Ok(InstallOutcome::Replaced {
+            old_version: "0.1.0".to_string(),
+            version: "0.2.0".to_string()
+        }),
+        "the commit reports success even though the backup drop failed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(plugins.join("alpha/bin/tool")).unwrap(),
+        "tool v2\n",
+        "the new version is live"
+    );
+    assert!(
+        plugins.join(".backup").join("alpha").exists(),
+        "the undroppable backup is retained, not half-removed"
+    );
+    // Restored perms let the next open sweep it, since the current
+    // manifest is valid.
+    let mut stack = vec![plugins.join(".backup").join("alpha")];
+    while let Some(dir) = stack.pop() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).ok();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    let (reopened, report) = Installer::open(&plugins).expect("reopen works");
+    assert!(
+        !plugins.join(".backup").join("alpha").exists(),
+        "open sweeps the leftover backup"
+    );
+    assert!(report.dropped_backup.contains(&"alpha".to_string()));
+    drop(reopened);
+}
