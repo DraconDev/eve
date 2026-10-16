@@ -485,8 +485,10 @@ const ROLES: &[(&str, &str)] = &[
 /// ```
 ///
 /// Unknown roles (typos) are rejected with the offending name and the
-/// list of known roles. Malformed lines are skipped past — the file
-/// is partial so a typo in one role does not wipe the other thirteen.
+/// list of known roles. Only lines without `=` are skipped past; a
+/// bad value or an unknown role is an error, and `parse_overlay`
+/// discards the whole overlay on the first one — a typo in one role
+/// does not silently wipe the others, it loudly refuses the file.
 /// Lines that fail to parse are reported via [`parse_overlay_with_errors`].
 pub fn parse_overlay(text: &str) -> Result<RolesOverlay, String> {
     let (overlay, errors) = parse_overlay_with_errors(text);
@@ -662,6 +664,31 @@ mod tests {
                 "{variant} is case-insensitive"
             );
         }
+    }
+
+    /// The corrected contract: only `=`-less lines are skipped; an
+    /// unknown role or bad value is an error that discards the whole
+    /// overlay, loudly naming the offender.
+    #[test]
+    fn overlay_refuses_loudly_except_for_equals_less_lines() {
+        let error = parse_overlay("user = { bold = true }\ntypo_role = { bold = true }\n")
+            .expect_err("unknown role refuses the file");
+        assert!(
+            error.contains("typo_role"),
+            "the refusal names the offender: {error}"
+        );
+        let (overlay, errors) = parse_overlay_with_errors(
+            "user = { bold = true }\nthis line has no equals\n",
+        );
+        assert!(errors.is_empty(), "an equals-less line is skipped: {errors:?}");
+        assert_eq!(
+            overlay.user,
+            Some(StyleSpec {
+                bold: Some(true),
+                ..StyleSpec::blank()
+            }),
+            "the good line still applies"
+        );
     }
 
     #[test]
