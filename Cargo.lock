@@ -461,6 +461,7 @@ dependencies = [
  "eve-goals",
  "eve-install",
  "eve-loop",
+ "eve-mcp",
  "eve-plugin-api",
  "eve-provider",
  "eve-queue",
