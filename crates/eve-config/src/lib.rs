@@ -429,9 +429,44 @@ impl Config {
 
     /// Load one file layer. A missing file means an empty layer;
     /// anything else unreadable, oversize, mis-permissioned or
-    /// malformed is an error. Unix group/other access bits refuse
-    /// the file before parsing.
+    /// malformed is an error. The metadata gate (size, then Unix
+    /// group/other bits) runs before the content is ever read; a
+    /// post-read size recheck covers growth between stat and read.
     pub fn load(&mut self, path: &Path, kind: LayerKind) -> Result<(), ConfigError> {
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        if metadata.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::TooLarge {
+                path: path.to_path_buf(),
+                bytes: metadata.len(),
+            });
+        }
+        // Content gates apply to regular files: anything else (a
+        // directory, a fifo) takes the historical read path below,
+        // which fails with `Io` exactly as before.
+        if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Err(ConfigError::UnsafePermissions {
+                        path: path.to_path_buf(),
+                        mode,
+                    });
+                }
+            }
+        }
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -449,24 +484,6 @@ impl Config {
                 path: path.to_path_buf(),
                 bytes: bytes.len() as u64,
             });
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .map_err(|error| ConfigError::Io {
-                    path: path.to_path_buf(),
-                    message: error.to_string(),
-                })?
-                .permissions()
-                .mode()
-                & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(ConfigError::UnsafePermissions {
-                    path: path.to_path_buf(),
-                    mode,
-                });
-            }
         }
         let text = String::from_utf8(bytes).map_err(|error| ConfigError::InvalidValue {
             path: path.to_path_buf(),

@@ -1198,3 +1198,29 @@ fn user_plugin_settings_passes_when_only_project_has_plugins_dir() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// Refusal precedence is stat-ordered: an oversize file reports
+/// `TooLarge` even when its mode is also permissive, because the
+/// size gate runs first and neither gate reads the content. A
+/// future reorder toward permissions-first must update this pin
+/// on purpose.
+#[cfg(unix)]
+#[test]
+fn oversize_and_permissive_reports_too_large_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("precedence");
+    let path = root.join("big-and-open");
+    let mut text = String::from("provider.model = ");
+    while (text.len() as u64) < MAX_CONFIG_BYTES + 1 {
+        text.push('x');
+    }
+    text.push('\n');
+    std::fs::write(&path, &text).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut config = Config::default();
+    let error = config.load(&path, LayerKind::User).unwrap_err();
+    assert!(
+        matches!(error, ConfigError::TooLarge { .. }),
+        "size gate precedes the permission gate: {error}"
+    );
+}
