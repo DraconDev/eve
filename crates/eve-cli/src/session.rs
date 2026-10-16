@@ -2827,7 +2827,11 @@ impl ChatSession {
     /// Applies the stored project-trust decision to the loaded docs:
     /// `never` drops foreign docs with a warning, undecided keeps
     /// them with a hint, `always` stays quiet (the posture line
-    /// reports the standing either way).
+    /// reports the standing either way). A store that cannot be read
+    /// resolves to undecided — never a silent grant, never a refusal
+    /// to start — per `docs/design/safety-yolo-v0.md` and the torn-store
+    /// fixture; each error arm says `project trust unchecked` in one
+    /// line so the standing never passes for a recorded decision.
     fn apply_project_trust(&mut self) {
         use eve_config::trust::{canonical_key, default_path, TrustStore};
         let key = match canonical_key(&self.project_dir) {
