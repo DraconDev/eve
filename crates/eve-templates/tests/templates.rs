@@ -113,7 +113,9 @@ fn rust_template_passes_from_clean_dir() {
     let work = clean_dir("rust");
     copy_dir(&templates_root().join("plugin-rust"), &work);
     let status = std::process::Command::new("cargo")
-        .args(["build", "--offline"])
+        // --locked like the author-facing test.sh: the shipped
+        // Cargo.lock must resolve as-is, never silently re-resolve.
+        .args(["build", "--offline", "--locked"])
         .current_dir(&work)
         .status()
         .expect("cargo builds the template");
