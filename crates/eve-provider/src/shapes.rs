@@ -68,8 +68,10 @@ pub fn shape_for_provider(name: &str) -> ApiShape {
 /// Default base URL per known provider (`None` = custom endpoint,
 /// operator must supply the URL at login). Hosted defaults are
 /// `https://` and need the vendored TLS stack, not a proxy; the two
-/// local defaults are plain-`http` loopback, which the transport
-/// allows only for loopback hosts (see `ProviderConfig`).
+/// local defaults are plain-`http` loopback. Non-loopback plain-`http`
+/// is allowed as an operator choice (see `docs/design/provider-v0.md`):
+/// a custom `http://` endpoint carries the key and the prompt in
+/// cleartext, and the operator opts into exactly that at login.
 pub fn default_base_url(provider: &str) -> Option<&'static str> {
     let flat: String = provider
         .chars()
