@@ -252,6 +252,39 @@ fn local_plugin_lifecycle_is_inert_trusted_and_transactional() {
     server.join().unwrap().expect("provider fixture");
     assert!(marker_text(&marker).contains("ok:"), "local child started");
 
+    // Durability is proven by reopening, not by stdout: the tool call
+    // and its R1 follow-up must replay from the journal the exec wrote.
+    let reopened = run_eve(
+        &project,
+        &home,
+        &config,
+        &trust,
+        Some(&marker),
+        None,
+        &[
+            "replay",
+            temp.path()
+                .join("local-session")
+                .join("segments")
+                .to_str()
+                .unwrap(),
+            "chat",
+        ],
+    );
+    assert_success("replay after local tool call", &reopened);
+    let replay_text = String::from_utf8_lossy(&reopened.stdout);
+    for witness in [
+        "call-admitted call=call-local",
+        "call-settled call=call-local",
+        "high-water=",
+    ] {
+        assert!(
+            replay_text.contains(witness),
+            "the journaled tool call replays from disk ({witness}): stdout={replay_text} stderr={}",
+            String::from_utf8_lossy(&reopened.stderr)
+        );
+    }
+
     // A catalog collision is found in the all-in-memory preflight, so
     // neither the local fixture nor a bundled sibling is started.
     let mut installer = Installer::open(&store).unwrap().0;
