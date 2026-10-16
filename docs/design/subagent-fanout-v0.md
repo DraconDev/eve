@@ -156,9 +156,11 @@ guesses that a dead fan-out's worker is still working.
   `/fanout`, which would nest a fan-out inside a worker with no depth cap.
   This is how a worker is prevented from spawning, without a cap that a
   future command could route around.
-- **Same brief per worker in v0.** What each worker gets is its own
-  durable identity, its own session root, and its own fresh context. There
-  is no per-worker templating, and no claim of one.
+- **Per-worker brief templating.** What each worker gets is its own
+  durable identity, its own session root, and its own fresh context,
+  plus three per-worker substitutions in the brief: `{{index}}`
+  (1-based), `{{count}}`, and `{{name}}` (see `specs()` in
+  `crates/eve-cli/src/fanout.rs`; unknown placeholders stay verbatim).
 - **Cancellation is bounded, not instant.** A worker mid-call is signalled,
   then killed after the grace, and its effects are journaled as unknown --
   never a fabricated success. Cancellation is the trigger (the retired

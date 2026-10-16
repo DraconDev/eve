@@ -123,8 +123,10 @@ closing the chat gap.
   carries each outcome (the retired workbench's
   `GET /api/v1/workers` route is documented in
   `docs/design/web-retirement.md`). A killed worker settles as
-  `failed`; it is never left open. Depth stamping, parent-ledger budget
-  carving, and per-worker brief templating remain open.
+  `failed`; it is never left open. Depth stamping and per-worker brief
+  templating have shipped; parent-ledger budget carving remains open
+  (deliberately deferred: a child's spend is not carved from a parent
+  quota).
 - Headless queue runs over ordered work (see
   `docs/design/headless-queue-run-v0.md`): `eve queue run` drives a
   queue file through the existing headless turn — one turn per item in
