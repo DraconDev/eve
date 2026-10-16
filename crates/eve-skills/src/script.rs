@@ -262,13 +262,16 @@ pub fn run_skill_tool(
             }
         }
     };
-    // Drain with grace: orphaned descendants holding pipes open mark
-    // the result truncated instead of hanging the caller.
+    // Drain with one shared grace: orphaned descendants holding pipes
+    // open mark the result truncated instead of hanging the caller. A
+    // per-reader grace would pay REAP_GRACE twice (once per pump) on
+    // every such call; the deadline below bounds the pair together.
+    let drain_deadline = Instant::now() + REAP_GRACE;
     let mut output = Vec::new();
     let mut stderr = Vec::new();
     let mut truncated = false;
     for _ in 0..2 {
-        match receiver.recv_timeout(REAP_GRACE) {
+        match receiver.recv_timeout(drain_deadline.saturating_duration_since(Instant::now())) {
             Ok((is_stdout, mut bytes)) => {
                 if is_stdout {
                     output.append(&mut bytes);
@@ -1035,4 +1038,28 @@ mod tests {
         assert_eq!(result.stderr, "", "the held-open pipe contributes nothing");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
+
+    /// An orphaned grandchild holding the pipes costs one grace, not
+    /// two: the script exits at once while `sleep` keeps both pipes
+    /// open, so each detached pump would burn a full REAP_GRACE under
+    /// a per-reader wait. The shared deadline bounds the pair.
+    #[cfg(unix)]
+    #[test]
+    fn orphaned_grandchild_costs_one_grace_not_two() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
+        let dir = skill_dir("run-orphan", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\nsleep 30 &\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let started = Instant::now();
+        let result =
+            run_skill_tool(&skill, "echo", "{}", Duration::from_secs(60)).expect("returns");
+        let elapsed = started.elapsed();
+        assert!(result.truncated, "orphan-held pipes mark truncation");
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "one shared grace, not two sequential ones: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
 }
+
