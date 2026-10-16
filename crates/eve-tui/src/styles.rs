@@ -238,7 +238,10 @@ pub struct Roles {
 
 impl Roles {
     /// The default spec table. Every field is set, so the renderer
-    /// never sees a `None`-riddled spec.
+    /// never sees a `None`-riddled spec. Hardcoded, not parsed: there
+    /// is no theme file to fail on here, so this constructor cannot
+    /// panic — a future file-backed default must fail soft through
+    /// the overlay loader instead of adding a parse to this path.
     pub fn defaults() -> Self {
         let fg = |color: NamedColor| StyleSpec {
             fg: Some(color),
