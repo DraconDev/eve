@@ -8193,9 +8193,12 @@ pub(crate) fn read_catalog_destructive(provider: &str) -> std::collections::Hash
     set
 }
 
-/// Writes the `{"ids": [...]}` cache both catalog paths share.
-/// Registry and vendor agree on bytes so `/model` and the web
-/// never care which refresh wrote them.
+/// Writes the model-id cache both catalog paths share. The parallel
+/// `destructive` array is preserved across the rewrite: dropping it
+/// would silently erase marks a registry fetch recorded, and the
+/// picker would stop marking those rows. With no marks the file stays
+/// byte-identical `{"ids":[...]}` so `/model` never cares which
+/// refresh wrote it; with marks the array round-trips alongside.
 ///
 /// Returns the I/O error to the caller — the live session
 /// call site degrades to a view line, and the one-shot `eve
@@ -8215,7 +8218,20 @@ pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Resu
         // and `discover_live` silently drops (echo fallback forever).
         cached.push_str(&eve_provider::esc(id));
     }
-    cached.push_str("]}");
+    cached.push_str("]");
+    let mut destructive: Vec<String> = read_catalog_destructive(provider).into_iter().collect();
+    if !destructive.is_empty() {
+        destructive.sort();
+        cached.push_str(",\"destructive\":[");
+        for (index, id) in destructive.iter().enumerate() {
+            if index > 0 {
+                cached.push(',');
+            }
+            cached.push_str(&eve_provider::esc(id));
+        }
+        cached.push(']');
+    }
+    cached.push('}');
     let cache = catalog_path(provider);
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent)?;
@@ -23446,6 +23462,41 @@ mod tests {
         assert!(
             !staging.exists(),
             "the stale staging dir is cleaned up by the recovery call"
+        );
+    }
+
+    /// A catalog rewrite preserves the parallel `destructive` array:
+    /// ids-only rewrites silently erased marks a registry fetch
+    /// recorded. With no marks the file stays byte-identical ids-only.
+    #[test]
+    fn model_cache_rewrite_preserves_destructive_marks() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let home = scratch();
+        let _creds = ScopedEnv::set(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            &home.join("credentials.env"),
+        );
+        std::fs::write(
+            home.join("catalog-mock.json"),
+            r#"{"ids":["m1"],"destructive":["m1"]}"#,
+        )
+        .expect("marked catalog writes");
+        write_model_cache("mock", &["m1".to_string(), "m2".to_string()]).expect("rewrite");
+        assert_eq!(
+            read_catalog("mock"),
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+        assert!(
+            read_catalog_destructive("mock").contains("m1"),
+            "the destructive mark survives the ids rewrite"
+        );
+        std::fs::write(home.join("catalog-mock.json"), r#"{"ids":["m1"]}"#)
+            .expect("unmarked catalog writes");
+        write_model_cache("mock", &["m1".to_string()]).expect("rewrite");
+        assert_eq!(
+            std::fs::read_to_string(home.join("catalog-mock.json")).expect("readable"),
+            r#"{"ids":["m1"]}"#,
+            "with no marks the file stays byte-identical ids-only"
         );
     }
 }
