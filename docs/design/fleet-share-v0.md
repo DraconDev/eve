@@ -132,3 +132,19 @@ code (`share_round_trips_export_verify_and_import`,
 `share_verify_refuses_a_tampered_envelope`,
 `share_verify_refuses_an_unknown_signer`,
 `share_import_stages_verified_tools_and_refuses_the_rest`).
+
+## Operator surface (`eve fleet run|status`)
+
+The library spawns and observes; the CLI is the operator's hands.
+`eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]`
+spawns the fleet (default 4 sessions, 4 turns each, one `fleet/echo`
+fixture tool), joins every session thread, persists each
+`SessionReport` as a row in `<dir>/fleet-status.tsv`, and prints the
+same rows plus a summary line. `eve fleet status --dir <dir>`
+re-reads the persisted rows without touching a journal — an
+inspection never materialises a fleet. Exit 0 is every session
+opened clean, 1 is a run with a failure (or a read that failed), 2
+is a refusal that wrote nothing. Covered end to end with no
+frontend code
+(`fleet_run_renders_one_row_per_session_and_status_replays_them`
+plus refusal and virgin-dir negatives).

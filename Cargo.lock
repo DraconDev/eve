@@ -455,6 +455,7 @@ dependencies = [
  "eve-core",
  "eve-eval",
  "eve-fanout",
+ "eve-fleet",
  "eve-frontend",
  "eve-fs",
  "eve-git",

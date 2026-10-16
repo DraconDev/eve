@@ -5784,6 +5784,9 @@ impl ChatSession {
             // A worker is what a fan-out starts. A human typing `/worker`
             // would start a supervised child nobody is holding a handle to.
             | CommandId::Worker
+            // A fleet owns its session roots and journals them headless;
+            // typing `/fleet` inside a live session is a category error.
+            | CommandId::Fleet
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -13262,9 +13265,9 @@ mod tests {
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
-                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
-                "worker"
+                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "login", "logout",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
+                "web", "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \

@@ -29,6 +29,7 @@ eve-bash = { path = "../eve-bash" }
 eve-git = { path = "../eve-git" }
 eve-goals = { path = "../eve-goals" }
 eve-fanout = { path = "../eve-fanout" }
+eve-fleet = { path = "../eve-fleet" }
 eve-queue = { path = "../eve-queue" }
 eve-eval = { path = "../eve-eval" }
 eve-subagents = { path = "../eve-subagents" }

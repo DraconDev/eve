@@ -14,6 +14,7 @@
 
 mod command_contrib;
 mod fanout;
+mod fleet;
 mod goals;
 mod loadout;
 mod mcp;
@@ -36,6 +37,8 @@ fn usage() -> ! {
     );
     eprintln!("       eve usage [session-root]");
     eprintln!("       eve fanout <session-root> <workers> <task words...>");
+    eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]");
+    eprintln!("       eve fleet status --dir <dir>");
     eprintln!("       eve worker --session-root <dir> --session <id>");
     eprintln!("       eve login <provider> [base-url] < key.txt");
     eprintln!("       eve login --oauth <provider> --device-url <u> --token-url <u> --client-id <id> [--scope <s>]");
@@ -270,6 +273,7 @@ fn main() {
         CommandId::Share => share::run(args.collect()),
         CommandId::Goals => goals::run(args.collect()),
         CommandId::Queue => queue::run(args.collect()),
+        CommandId::Fleet => fleet::run(args.collect()),
         CommandId::Fanout => {
             let rest: Vec<String> = args.collect();
             run_fanout(&rest);

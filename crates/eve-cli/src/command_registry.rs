@@ -115,6 +115,7 @@ pub enum CommandId {
     Goal,
     Fanout,
     Cancel,
+    Fleet,
     Worker,
     Eval,
     Goals,
@@ -168,6 +169,7 @@ impl CommandId {
             Self::Quit => "quit",
             Self::Goal => "goal",
             Self::Fanout => "fanout",
+            Self::Fleet => "fleet",
             Self::Cancel => "cancel",
             Self::Worker => "worker",
             Self::Eval => "eval",
@@ -953,6 +955,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve fanout <session-root> <workers> <task words...>; /fanout <workers> <task words...>",
         ),
         spec(
+            CommandId::Fleet,
+            &[],
+            CommandCategory::Session,
+            // Argv-only: a fleet owns its session roots and journals
+            // them headless; there is no live session to stage one
+            // into, and status reads persisted rows, not a journal.
+            CommandSurface::Argv,
+            "run a headless fleet of sessions; render its text rows",
+            "eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] | eve fleet status --dir <dir>",
+        ),
+        spec(
             CommandId::Cancel,
             &["stop"],
             CommandCategory::Session,
@@ -1097,6 +1110,7 @@ fn spec(
             false,
         ),
         CommandId::Fanout => ("<workers> <task words...>", CommandTrust::Builtin, false),
+        CommandId::Fleet => ("", CommandTrust::Builtin, false),
         // No arguments: the run being cancelled is the one the session
         // started, and there is no other fan-out to name. Builtin and
         // not destructive: it raises a stop flag, the supervision
@@ -1337,9 +1351,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
-                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
-                "worker",
+                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "login", "logout",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
+                "web", "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \
