@@ -2658,6 +2658,10 @@ impl ChatSession {
             )),
         }
         session.apply_project_trust();
+        // EVE-83: the trust standing gates contributed commands, so
+        // enforce it before the first paint (the constructor built the
+        // index while trust was still undecided).
+        let _ = session.enforce_contrib_trust();
         session.update_status("startup", "ready");
         // One summary line is the whole first paint: model, loadout,
         // docs, approvals, trust. The per-area announces it replaces
@@ -2694,6 +2698,38 @@ impl ChatSession {
             Ok(config) => (config, None),
             Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
         }
+    }
+
+    /// Whether contributed prompt-asset commands may load: the EVE-83
+    /// rule is that `/trust never` drops them exactly like foreign
+    /// docs, since a repo-local command body is model-visible prompt
+    /// text from the same untrusted source.
+    fn contrib_allowed(&self) -> bool {
+        self.trust != Some(eve_config::trust::Trust::Never)
+    }
+
+    /// The contrib index this trust standing permits: full discovery,
+    /// or empty under `never`. Every projection site (open, `/reload`,
+    /// trust transitions) routes through here so no path can show a
+    /// command the dispatch refuses.
+    fn trusted_contrib_index(&self) -> crate::command_contrib::ContribIndex {
+        if self.contrib_allowed() {
+            Self::build_contrib_index(&self.project_dir)
+        } else {
+            crate::command_contrib::ContribIndex::default()
+        }
+    }
+
+    /// Rebuild the contrib index for the current trust standing and
+    /// re-project the palette rows. Called after `apply_project_trust`
+    /// at open and on every `/trust` transition, so `never` clears
+    /// dispatch, help, and palette together while `always`/`forget`
+    /// re-discovers from disk. Returns the reload-line fragment for
+    /// callers that already speak (the `/trust` handler); open drops
+    /// it, since the trust standing has its own line.
+    fn enforce_contrib_trust(&mut self) -> Option<String> {
+        self.contrib = self.trusted_contrib_index();
+        self.refresh_palette_commands()
     }
 
     /// Discover contributed prompt-asset commands under one explicit
@@ -5180,6 +5216,10 @@ impl ChatSession {
         if !name.contains('/') {
             return None;
         }
+        // EVE-83: distrusted projects contribute nothing to dispatch.
+        if !self.contrib_allowed() {
+            return None;
+        }
         let body = self.contrib.resolve(name)?;
         // The T12 surface rule: argv never resolves a contributed
         // command, but argv is the caller's responsibility. Here we
@@ -5301,7 +5341,12 @@ impl ChatSession {
                 // with the same `/owner/command — summary [markers]`
                 // shape the registry uses for builtins.
                 let mut help_text = self.commands.help().trim_end().to_string();
-                let contrib_help = self.contrib.help_text();
+                // EVE-83: distrusted projects contribute no help section.
+                let contrib_help = if self.contrib_allowed() {
+                    self.contrib.help_text()
+                } else {
+                    String::new()
+                };
                 if !contrib_help.is_empty() {
                     help_text.push('\n');
                     help_text.push_str(&contrib_help);
@@ -5507,7 +5552,7 @@ impl ChatSession {
                 )
             })
             .collect();
-        let contrib = Self::build_contrib_index(&self.project_dir);
+        let contrib = self.trusted_contrib_index();
         let contributed = contrib.palette_commands().len();
         rows.extend(contrib.palette_commands());
         let total = rows.len();
@@ -6908,7 +6953,10 @@ impl ChatSession {
     /// of help text is a gesture the operator stops pressing.
     fn show_help_overlay(&mut self) {
         let mut entries = self.commands.help_entries();
-        entries.extend(self.contrib.help_entries());
+        // EVE-83: distrusted projects contribute no overlay rows.
+        if self.contrib_allowed() {
+            entries.extend(self.contrib.help_entries());
+        }
         self.view.show_help(entries);
     }
 
@@ -7284,6 +7332,17 @@ impl ChatSession {
                 }
                 self.trust = decision;
                 self.refresh_project_docs();
+                // EVE-83: a trust transition re-gates contributed
+                // commands alongside the docs (a model picker holds
+                // borrowed palette rows, so refresh waits for it like
+                // `/reload` does).
+                if !self.view.palette().is_model_picker() {
+                    if let Some(fragment) = self.enforce_contrib_trust() {
+                        self.view.push_system(&fragment);
+                    }
+                } else {
+                    self.contrib = self.trusted_contrib_index();
+                }
                 self.update_status("session", "ready");
             }
             Some(other) => self
@@ -12623,6 +12682,80 @@ mod tests {
             ),
             "argv refuses a contributed name: {argv:?}"
         );
+    }
+
+    /// EVE-83: `/trust never` drops contributed commands everywhere
+    /// dispatch, help, and palette read them — exactly like foreign
+    /// docs, since a repo-local command body is model-visible prompt
+    /// text from the same untrusted source. `/trust always` brings
+    /// them back by re-discovering from disk.
+    #[test]
+    fn trust_never_drops_contributed_commands_everywhere() {
+        use eve_config::trust::{canonical_key, Trust, TrustStore, TRUST_FILE_ENV};
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let scope = dir.join("commands");
+        std::fs::create_dir_all(&scope).expect("scope dir");
+        std::fs::write(
+            scope.join("review.md"),
+            "# review\n> Review the diff.\n---\nLook at {args}.\n",
+        )
+        .expect("asset writes");
+        let _scope_guard = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let store_path = dir.join("trust");
+        let mut store = TrustStore::load(&store_path).expect("empty store loads");
+        store
+            .set(canonical_key(&project).expect("keys"), Trust::Never)
+            .expect("set never");
+        store.save(&store_path).expect("store saves");
+        let previous = std::env::var_os(TRUST_FILE_ENV);
+        std::env::set_var(TRUST_FILE_ENV, &store_path);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("session root exists");
+        let mut chat = session(&root, None);
+        chat.project_dir = project.clone();
+        chat.apply_project_trust();
+        let _ = chat.enforce_contrib_trust();
+        assert_eq!(chat.trust, Some(Trust::Never));
+        assert!(
+            chat.try_resolve_contrib("/commands/review the diff")
+                .is_none(),
+            "never refuses dispatch"
+        );
+        assert!(
+            chat.view
+                .palette_commands()
+                .iter()
+                .all(|row| row.category != "contrib"),
+            "never clears the palette rows"
+        );
+        assert!(
+            chat.contrib.help_text().is_empty(),
+            "never clears the help section"
+        );
+        // The `/trust always` transition re-discovers from disk:
+        // dispatch, palette, and help come back together.
+        type_line(&mut chat, "/trust always");
+        assert_eq!(chat.trust, Some(Trust::Always));
+        let (name, body) = chat
+            .try_resolve_contrib("/commands/review the diff")
+            .expect("always restores dispatch");
+        assert_eq!(name, "commands/review");
+        assert_eq!(body, "Look at the diff.");
+        assert!(
+            chat.view
+                .palette_commands()
+                .iter()
+                .any(|row| row.name == "commands/review"),
+            "always restores the palette row"
+        );
+        if let Some(value) = previous {
+            std::env::set_var(TRUST_FILE_ENV, value);
+        } else {
+            std::env::remove_var(TRUST_FILE_ENV);
+        }
     }
 
     /// T13: identical-shadow dedupe and same-owner + same-name +
