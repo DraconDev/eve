@@ -1909,3 +1909,26 @@ fn every_shape_truncates_models_at_the_shared_bound() {
         assert_eq!(ids[1023].id, "m-1023");
     }
 }
+
+/// A JSON document fragmented across two `data:` lines is refused,
+/// not concatenated: the parser's contract is one JSON document per
+/// `data:` line (stricter than the SSE spec; no known provider
+/// fragments payloads this way).
+#[test]
+fn split_json_across_data_lines_is_refused_not_concatenated() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\n",
+        "data: \"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mock = serve(move |_, stream| {
+        stream.write_all(&sse_response(sse)).unwrap();
+        stream.flush().unwrap();
+    });
+    let adapter = shaped(&mock, "openai", "");
+    let (_chunks, outcome) = collect(&adapter, &request());
+    assert!(
+        matches!(outcome, Err(ProviderError::Protocol(_))),
+        "fragmented data lines are a loud protocol error, got {outcome:?}"
+    );
+}

@@ -334,7 +334,13 @@ impl ApiShape {
     }
 
     /// One SSE line → chunks. Blank/comment/unknown-field lines map
-    /// to none; `data:` payloads must be exactly one JSON document.
+    /// to none. Each `data:` line must hold exactly one JSON document:
+    /// an event fragmented across several `data:` lines is refused as
+    /// malformed instead of concatenated. That is stricter than the SSE
+    /// spec (which joins multi-line data with newlines), and it is the
+    /// enforced contract: no known provider fragments payloads this way,
+    /// and a `data:` line that is not one JSON document is a `Protocol`
+    /// error, never a silent half-parse.
     /// Anthropic dispatches on the last `event:` value: text deltas
     /// surface as text, `tool_use` blocks surface as tool-call
     /// deltas (id/name on `content_block_start`, argument fragments
