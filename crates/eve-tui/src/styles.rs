@@ -677,10 +677,12 @@ mod tests {
             error.contains("typo_role"),
             "the refusal names the offender: {error}"
         );
-        let (overlay, errors) = parse_overlay_with_errors(
-            "user = { bold = true }\nthis line has no equals\n",
+        let (overlay, errors) =
+            parse_overlay_with_errors("user = { bold = true }\nthis line has no equals\n");
+        assert!(
+            errors.is_empty(),
+            "an equals-less line is skipped: {errors:?}"
         );
-        assert!(errors.is_empty(), "an equals-less line is skipped: {errors:?}");
         assert_eq!(
             overlay.user,
             Some(StyleSpec {
