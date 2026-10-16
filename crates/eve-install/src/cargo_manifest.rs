@@ -20,8 +20,8 @@
 //! explicit (`remove` the file first), never silent.
 
 use super::{
-    clean_relpath, hex_bytes, parse_manifest_bytes, render_manifest, InstallError, Manifest,
-    ManifestFile, MANIFEST_NAME, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
+    atomic_write, clean_relpath, hex_bytes, parse_manifest_bytes, render_manifest, InstallError,
+    Manifest, ManifestFile, MANIFEST_NAME, MAX_FILES, MAX_FILE_BYTES, MAX_MANIFEST_BYTES,
 };
 use eve_core::ids::PluginId;
 use sha2::{Digest, Sha256};
@@ -252,7 +252,10 @@ fn derive_cargo_manifest(project_dir: &Path) -> Result<PathBuf, InstallError> {
     };
     let rendered = render_manifest(&manifest);
     let destination = project_dir.join(MANIFEST_NAME);
-    fs::write(&destination, rendered.as_bytes())
+    // Atomic like every other store write: a crash, ENOSPC, or EIO
+    // mid-write must leave the previous manifest (or its absence)
+    // intact, never a truncated file that poisons later installs.
+    atomic_write(&destination, rendered.as_bytes())
         .map_err(|error| InstallError::Io(format!("write {MANIFEST_NAME}: {error}")))?;
     Ok(destination)
 }
@@ -739,6 +742,43 @@ mod tests {
         assert!(text.contains("\"version\":\"3.1.4\""), "{text}");
         // `files` defaulted to the entry.
         assert!(text.contains("\"path\":\"run.sh\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Regeneration replaces atomically by rename: the inode changes.
+    /// An in-place `fs::write` truncation would keep the inode — and a
+    /// crash mid-truncation would leave a half-written manifest that
+    /// poisons every later install in the project.
+    #[test]
+    #[cfg(unix)]
+    fn regeneration_replaces_atomically_by_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = project(
+            "atomic",
+            FILE_PROJECT,
+            &[("run.sh", "x"), ("README.md", "y")],
+        );
+        materialize_cargo_manifest(&dir).expect("first");
+        let manifest = dir.join("eve-plugin.json");
+        let before = std::fs::metadata(&manifest).expect("meta").ino();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let bumped = FILE_PROJECT.replace("0.2.0", "0.3.0");
+        std::fs::write(dir.join("Cargo.toml"), bumped).expect("bump");
+        materialize_cargo_manifest(&dir).expect("regenerates");
+        let after = std::fs::metadata(&manifest).expect("meta").ino();
+        assert_ne!(
+            before, after,
+            "rename swaps the inode; truncation would keep it"
+        );
+        let scratch: Vec<_> = std::fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            scratch.is_empty(),
+            "no atomic scratch survives the swap: {scratch:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
