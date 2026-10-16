@@ -263,6 +263,14 @@ impl SnapshotStore {
         let old_costs = self.snapshot_costs();
         ledger.reserve(new_cost)?;
         let tmp = self.tmp_path(state.covered.get());
+        // A crashed publish leaves its deterministic scratch behind
+        // (`create_new` fails on it), which would block every retry at
+        // this covered sequence forever. The name is ours alone for
+        // this call, so a pre-existing file is definitionally stale:
+        // remove it before the reservation-protected create.
+        if tmp.exists() {
+            fs::remove_file(&tmp).map_err(crate::writer::WriterError::Io)?;
+        }
         let publish = self.publish_reserved(&tmp, &bytes, state.covered.get());
         match publish {
             Ok(()) => {
@@ -362,7 +370,11 @@ impl SnapshotStore {
             }
             let name = entry.file_name();
             let name = name.to_str().unwrap_or("");
-            if name.starts_with("snap-") && name.ends_with(".snap") {
+            // Superseded `.snap` files plus stale scratch from a killed
+            // publish at an older covered sequence: deterministic names,
+            // never a live file once this publish committed (its own tmp
+            // was just renamed away).
+            if name.starts_with("snap-") && (name.ends_with(".snap") || name.ends_with(".tmp")) {
                 if let Ok(metadata) = fs::metadata(&path) {
                     if fs::remove_file(&path).is_ok() {
                         removed = removed.saturating_add(accounted_len(metadata.len()));

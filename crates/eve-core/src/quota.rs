@@ -122,10 +122,13 @@ pub fn classify_name(name: &str) -> Result<Category, WriterError> {
         Ok(Category::Recovery)
     } else if name.ends_with(".lock") {
         Ok(Category::Locks)
+    } else if name.ends_with(".tmp") || is_session_state_scratch(name) {
+        // Scratch before snapshots: `snap-<covered>.tmp` matches both
+        // arms, and a crashed publish's leftover must charge to `temp`
+        // (swept, retried) rather than `snapshots` (kept, blocking).
+        Ok(Category::Temp)
     } else if name.starts_with("snap-") {
         Ok(Category::Snapshots)
-    } else if name.ends_with(".tmp") || is_session_state_scratch(name) {
-        Ok(Category::Temp)
     } else if name.ends_with(".cache") {
         Ok(Category::Caches)
     } else {

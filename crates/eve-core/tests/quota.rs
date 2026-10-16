@@ -516,10 +516,10 @@ fn foreign_file_refuses_open() {
 ///
 /// The classifier is an ordered chain and the *first* matching arm wins,
 /// which is not visible from the name alone. `snap-000009.tmp` matches both
-/// the `snap-` prefix and the `.tmp` suffix, and the `snap-` arm comes
-/// first — so snapshot scratch charges to **snapshots**, not `temp`. That is
-/// defensible (publication reserves against the snapshot category, and a
-/// scratch file is snapshot space) but it is an ordering fact, and
+/// the `snap-` prefix and the `.tmp` suffix, and the `.tmp` arm comes
+/// first — so snapshot scratch charges to **temp**, not `snapshots`.
+/// That is load-bearing (a crashed publish's leftover is swept and
+/// retried, never kept as a snapshot that blocks its own retry), and
 /// reordering the arms would move a file between buckets with no other
 /// visible effect. Pinning each name to its bucket is what makes such a
 /// reorder loud.
@@ -591,16 +591,16 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
     );
     assert_eq!(
         after.snapshots,
-        usage.snapshots + cost(53) + cost(71),
-        "a published snapshot charges to snapshots — and so does snapshot \
-         scratch, because the classifier tests the snap- prefix before the \
-         .tmp suffix and the first matching arm wins"
+        usage.snapshots + cost(53),
+        "a published snapshot charges to snapshots; snapshot scratch no \
+         longer does, because the classifier tests the .tmp suffix before \
+         the snap- prefix and the first matching arm wins"
     );
     assert_eq!(
         after.temp,
-        usage.temp + cost(97) + cost(113),
-        "session-state scratch and a plain .tmp charge to temp, while a \
-         snap-*.tmp never reaches the .tmp arm at all"
+        usage.temp + cost(71) + cost(97) + cost(113),
+        "snapshot scratch charges to temp alongside session-state scratch \
+         and a plain .tmp"
     );
     assert_eq!(
         after.caches, usage.caches,

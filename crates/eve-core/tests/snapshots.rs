@@ -428,7 +428,7 @@ fn corrupted_snapshot_falls_back_to_replay() {
 }
 
 #[test]
-fn failed_publication_keeps_prior_snapshot_and_journal() {
+fn stale_scratch_is_swept_so_retry_publishes() {
     let dir = root("failed-pub");
     let raws = lifecycle_frames(&dir.join("set.segments"));
     let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
@@ -443,32 +443,30 @@ fn failed_publication_keeps_prior_snapshot_and_journal() {
     let refs: Vec<&[u8]> = extended.iter().map(Vec::as_slice).collect();
     let second = reduce_resume_state(refs, false).unwrap();
     assert_eq!(second.covered.get(), 8);
-    // Squat the scratch path: creation fails, publication fails closed.
+    // Squat the scratch path: the deterministic stale tmp is swept, so
+    // the retry publishes instead of failing create_new forever.
     std::fs::write(dir.join("core.snapshots/snap-000008.tmp"), vec![7; 4]).unwrap();
-    let available_before = ledger.available();
-    let err = store
+    let outcome = store
         .publish(&second, &session(), &branch(), snap_config(), &mut ledger)
-        .unwrap_err();
-    assert!(
-        matches!(err, WriterError::Io(_)),
-        "squatted scratch must fail publication, got: {err}"
-    );
+        .unwrap();
     assert_eq!(
-        ledger.available(),
-        available_before,
-        "failed publication releases its reservation"
+        outcome,
+        PublishOutcome::Published {
+            covered: Sequence::new(8).unwrap(),
+        },
+        "swept scratch unblocks the retry"
     );
-    // The prior snapshot still loads; the journal is untouched.
+    // The new snapshot loads; the journal is untouched.
     assert_eq!(
         store
             .load(&session(), &branch(), snap_config())
             .unwrap()
-            .expect("prior snapshot survives"),
-        first
+            .expect("retried snapshot loads"),
+        second
     );
     assert!(
         !dir.join("core.snapshots/snap-000008.tmp").exists(),
-        "failed publication discards its scratch"
+        "the retry leaves no scratch behind"
     );
     let mut writer = open_journal(&dir.join("set.segments"));
     let mut count = 0;
@@ -935,11 +933,12 @@ fn publication_sweeps_every_snapshot_name_and_only_the_newest_survives() {
         !snaps.join("snap-9.snap").exists() && !snaps.join("snap-0000ff.snap").exists(),
         "the sweep matches names, not parsed stems: {surviving:?}"
     );
-    // Scratch and unrelated files are not snapshots and are left alone.
+    // Stale snap-*.tmp scratch is swept with the superseded snapshots (a
+    // crashed publish's orphan is reclaimed, never kept blocking); unrelated
+    // files are still left alone.
     assert!(
-        scratch.is_file(),
-        "publication scratch survives the sweep, which is what keeps a crash \\
-         orphan chargeable rather than quietly reclaimed"
+        !scratch.is_file(),
+        "stale publication scratch is swept, never kept blocking",
     );
     assert!(
         bystander.is_file(),
@@ -1765,4 +1764,37 @@ fn a_snapshot_that_no_longer_matches_its_name_or_session_is_refused() {
     // ...and the session it was published under still reads, so the
     // refusal is about the argument rather than the file.
     assert_eq!(covered().unwrap(), Some(7), "which still loads for its own");
+}
+
+/// A killed publish leaves its deterministic scratch behind; the next
+/// publish at the same covered sequence must sweep the stale file and
+/// succeed instead of failing `create_new` forever.
+#[test]
+fn crashed_publish_scratch_does_not_block_retry_at_the_same_covered() {
+    let dir = root("stale-tmp-retry");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    assert_eq!(state.covered.get(), 7);
+    let (store, mut ledger) = open_store(&dir);
+    let snap_dir = dir.join("core.snapshots");
+    std::fs::write(snap_dir.join("snap-000007.tmp"), b"torn bytes").unwrap();
+    let outcome = store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PublishOutcome::Published {
+            covered: Sequence::new(7).unwrap(),
+        },
+        "the stale scratch is swept, not fatal"
+    );
+    assert!(
+        !snap_dir.join("snap-000007.tmp").exists(),
+        "no scratch survives the retry"
+    );
+    assert!(
+        snap_dir.join("snap-000007.snap").exists(),
+        "the retry publishes the snapshot"
+    );
 }
