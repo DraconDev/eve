@@ -10,6 +10,7 @@
 
 pub mod credentials;
 pub mod discover;
+pub mod share_trust;
 pub mod trust;
 
 /// Env override for the user config file location.

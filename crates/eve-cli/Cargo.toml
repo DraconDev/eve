@@ -20,6 +20,7 @@ eve-plugin-api = { path = "../eve-plugin-api" }
 eve-frontend = { path = "../eve-frontend" }
 eve-loop = { path = "../eve-loop" }
 eve-mcp = { path = "../eve-mcp" }
+eve-share = { path = "../eve-share" }
 eve-skills = { path = "../eve-skills" }
 eve-commands = { path = "../eve-commands" }
 eve-supervise = { path = "../eve-supervise" }

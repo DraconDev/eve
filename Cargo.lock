@@ -465,6 +465,7 @@ dependencies = [
  "eve-plugin-api",
  "eve-provider",
  "eve-queue",
+ "eve-share",
  "eve-skills",
  "eve-subagents",
  "eve-supervise",

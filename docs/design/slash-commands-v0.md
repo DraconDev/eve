@@ -71,6 +71,17 @@ priority.
 - `/undo` — reverts the view to before the last user line.
   View-only by design: the journal is append-only truth, so the
   notice names `/resume` (restore) and `/diff` (show the gap).
+- `/share export <file> --key <priv> [--days N] | import <file> |
+  verify <file>` — export signs the shareable slice of the live
+  catalog (loadout tools only — host shell/edit and connected MCP
+  tools are session-local and never travel), import verifies an
+  envelope against the local share-trust keys and stages it into
+  the gated catalog, verify reports without staging. Staging
+  changes the catalog, so import reopens the loop on the untouched
+  journal; a refused import stages nothing. A staged peer tool with
+  no local implementation is offered but refused by name at
+execution — approval is not executability
+  (`share_import_stages_verified_tools_and_refuses_the_rest`).
 - `/mcp connect -- <binary> [args...] | list | disconnect <server>` —
   connect negotiates a stdio MCP server and stages its tools into
   the gated catalog (model-callable under the same approval policy),

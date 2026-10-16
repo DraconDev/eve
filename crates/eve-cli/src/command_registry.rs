@@ -120,6 +120,7 @@ pub enum CommandId {
     Goals,
     Queue,
     Mcp,
+    Share,
 }
 
 impl CommandId {
@@ -173,6 +174,7 @@ impl CommandId {
             Self::Goals => "goals",
             Self::Queue => "queue",
             Self::Mcp => "mcp",
+            Self::Share => "share",
         }
     }
 }
@@ -1016,6 +1018,18 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "probe a stdio MCP server; connect one into this session",
             "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]; /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>",
         ),
+        spec(
+            CommandId::Share,
+            &[],
+            CommandCategory::Session,
+            // Both: headless keygen/export/verify/import plus trust
+            // management at a shell, and export/import/verify of the
+            // shareable catalog inside a session. Trust mutation stays
+            // at the shell — a session reads trust, never edits it.
+            CommandSurface::Both,
+            "share signed tool catalogs with peer operators",
+            "eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...; /share export|import|verify <file>",
+        ),
     ]
 }
 
@@ -1100,6 +1114,7 @@ fn spec(
         // server the operator named on the command line, and without
         // `--call` it invokes nothing at all.
         CommandId::Mcp => ("probe -- <binary> [args...]", CommandTrust::Builtin, false),
+        CommandId::Share => ("export|import|verify <file>", CommandTrust::Builtin, false),
         // Builtin, and not destructive: the repair renames the ledger aside
         // and keeps every byte, so it destroys nothing and needs no approval
         // seam — the operator asked for it by name.

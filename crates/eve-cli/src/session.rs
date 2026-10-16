@@ -14,7 +14,7 @@ use eve_frontend::view::{
 };
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
-use eve_plugin_api::registry::{Activator, Disposable, Registry};
+use eve_plugin_api::registry::{Activator, Disposable};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -392,10 +392,18 @@ pub(crate) struct McpConn {
     tools: Vec<eve_mcp::McpTool>,
 }
 
+/// Verified shared tools staged this session, shared with the executor:
+/// name → envelope entry. The executor refuses them when no local
+/// implementation owns the name (after the loadout arm, so a peer
+/// tool identical to a local one still executes locally); the loop
+/// open re-stages them into the gated catalog on every reopen.
+///
 /// MCP servers connected this session, shared with the executor: the
 /// clients outlive any single loop open, so a catalog-changing reopen
 /// never drops a live server child.
 pub(crate) type SharedMcp = Rc<RefCell<BTreeMap<String, McpConn>>>;
+/// Verified shared tools staged this session, shared with the executor.
+pub(crate) type SharedShare = Rc<RefCell<BTreeMap<String, eve_share::ShareEntry>>>;
 
 /// Activation handle for MCP contributions: the tools are already
 /// live in their server processes, so activation commits nothing.
@@ -407,6 +415,23 @@ struct McpHandle {
 impl Disposable for McpHandle {
     fn describe(&self) -> String {
         format!("mcp server {}", self.server)
+    }
+
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Activation handle for shared contributions: the tools are already
+/// described in the verified envelope, so activation commits nothing.
+#[derive(Debug)]
+struct ShareHandle {
+    tool: String,
+}
+
+impl Disposable for ShareHandle {
+    fn describe(&self) -> String {
+        format!("shared tool {}", self.tool)
     }
 
     fn dispose(self: Box<Self>) -> Result<(), String> {
@@ -430,6 +455,7 @@ pub(crate) struct ChatExecutor {
     loadout_catalog: ToolCatalog,
     loadout: Option<ActiveLoadout>,
     mcp: SharedMcp,
+    share: SharedShare,
 }
 
 impl eve_loop::ToolExecutor for ChatExecutor {
@@ -513,6 +539,21 @@ impl eve_loop::ToolExecutor for ChatExecutor {
                     return Err(eve_loop::ToolError::Failed(error.to_string().into_bytes()));
                 }
             }
+        }
+        // Shared tools stage name-only: a peer entry identical to a
+        // local loadout tool already returned through the arm above,
+        // so anything reaching here has no local implementation. The
+        // gate approved a verified descriptor, but approval is not
+        // executability — refuse with the reason, not a confusing
+        // shell-decode failure.
+        if self.share.borrow().contains_key(name) {
+            self.calls.borrow_mut().push((name.to_string(), false));
+            return Err(eve_loop::ToolError::Failed(
+                format!(
+                    "shared tool {name} has no local implementation; install the owning plugin"
+                )
+                .into_bytes(),
+            ));
         }
         let output = if name == SHELL_TOOL {
             match decode_command(args) {
@@ -635,6 +676,70 @@ fn mcp_catalog_for(
         .map_err(|error| format!("mcp tools activate: {error}"))?;
     ToolCatalog::build(&registry, descriptors)
         .map_err(|error| format!("mcp catalog build: {error}"))
+}
+
+/// Builds the shared-tools catalog from verified envelope entries,
+/// grouped by owning plugin id: one staged plugin per distinct owner,
+/// all activated in one registry, so a peer tool keeps the owner its
+/// descriptor names. Ownership is load-bearing — a peer entry
+/// identical to a local loadout tool must resolve to the local owner
+/// or the executor would refuse a tool the session can actually run.
+/// A hostile plugin name refuses the import here, never half-staged.
+/// Empty when nothing is staged, so the merge in every loop open is
+/// an identity until `/share import` stages an envelope.
+fn share_catalog_for(
+    entries: &BTreeMap<String, eve_share::ShareEntry>,
+) -> Result<ToolCatalog, String> {
+    use eve_plugin_api::registry::Registry;
+    if entries.is_empty() {
+        return Ok(ToolCatalog::default());
+    }
+    let mut by_plugin: BTreeMap<&str, Vec<&eve_share::ShareEntry>> = BTreeMap::new();
+    for entry in entries.values() {
+        by_plugin
+            .entry(entry.plugin.as_str())
+            .or_default()
+            .push(entry);
+    }
+    let mut registry = Registry::new();
+    let mut descriptors = Vec::new();
+    for (plugin_name, group) in &by_plugin {
+        let plugin_name: &str = plugin_name;
+        let id = eve_core::PluginId::new(plugin_name)
+            .map_err(|error| format!("share plugin {plugin_name:?}: {error}"))?;
+        let contributions: Vec<eve_plugin_api::registry::Contribution> = group
+            .iter()
+            .map(|entry| eve_plugin_api::registry::Contribution {
+                kind: eve_plugin_api::registry::ContributionKind::Tool,
+                name: entry.descriptor.name.clone(),
+            })
+            .collect();
+        let staged = registry
+            .stage(id, contributions)
+            .map_err(|error| format!("share tools stage: {error}"))?;
+        // One activator per contribution (the registry requires
+        // arity); the tools live in the envelope's descriptors, so
+        // the handles commit nothing.
+        let activators: Vec<Activator> = staged
+            .manifest()
+            .contributions
+            .iter()
+            .map(|contribution| {
+                let tool = contribution.name.clone();
+                let activator: Activator =
+                    Box::new(move || Ok(Box::new(ShareHandle { tool }) as Box<dyn Disposable>));
+                activator
+            })
+            .collect();
+        registry
+            .activate(staged, activators)
+            .map_err(|error| format!("share tools activate: {error}"))?;
+        for entry in group {
+            descriptors.push(entry.descriptor.clone());
+        }
+    }
+    ToolCatalog::build(&registry, descriptors)
+        .map_err(|error| format!("share catalog build: {error}"))
 }
 
 /// Builds the chat tool catalog: one committed `tool/shell` owned
@@ -2424,6 +2529,10 @@ pub(crate) struct ChatSession {
     /// (see [`SharedMcp`]): `/mcp connect` stages them, every loop
     /// open merges their tools into the gated catalog.
     mcp: SharedMcp,
+    /// Verified shared tools staged this session, shared with the
+    /// executor (see [`SharedShare`]): `/share import` stages them,
+    /// every loop open merges them into the gated catalog.
+    share: SharedShare,
     /// In-flight follow-up chain for the current submitted line
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
@@ -2543,8 +2652,10 @@ impl ChatSession {
             });
         // No servers are connected at open; the map starts empty and
         // `/mcp connect` fills it, with every later loop open merging
-        // whatever it holds.
+        // whatever it holds. Same for verified shared tools: empty
+        // until `/share import` stages them.
         let mcp: SharedMcp = Rc::new(RefCell::new(BTreeMap::new()));
+        let share: SharedShare = Rc::new(RefCell::new(BTreeMap::new()));
         let agent_loop = Self::open_loop(
             root,
             &Self::initial_session_id(),
@@ -2557,6 +2668,7 @@ impl ChatSession {
             destructive_ask,
             active_loadout,
             &mcp,
+            &share,
         )?;
         let recovery_notice = agent_loop.recovery_notice();
         let goals = Some(open_goal_ledger(root)?);
@@ -2621,6 +2733,7 @@ impl ChatSession {
             name: String::new(),
             tool_defs,
             mcp,
+            share,
             followup: None,
             turn_buffer: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
@@ -2810,7 +2923,8 @@ impl ChatSession {
     /// Read only user-owned plugin path/allowlist facts. A malformed
     /// trust file disables local subprocess activation but leaves the
     /// bundled coding profile usable and visible.
-    fn read_local_plugin_config() -> (Option<loadout::LocalPluginConfig>, Option<String>) {
+    pub(crate) fn read_local_plugin_config() -> (Option<loadout::LocalPluginConfig>, Option<String>)
+    {
         match loadout::load_local_plugin_config(&eve_config::default_config_path()) {
             Ok(config) => (config, None),
             Err(error) => (None, Some(format!("local plugins disabled ({error})"))),
@@ -3479,6 +3593,7 @@ impl ChatSession {
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
+        share: &SharedShare,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         Self::open_loop_direct(
             root,
@@ -3492,6 +3607,7 @@ impl ChatSession {
             destructive_ask,
             loadout,
             mcp,
+            share,
         )
     }
 
@@ -3503,20 +3619,20 @@ impl ChatSession {
     /// loudly afterwards. Only restores use this — fresh opens fail
     /// fast so a wedged session says so immediately.
     #[allow(clippy::too_many_arguments)]
-    /// Reopens the loop on the live root after the MCP server set
-    /// changed, through the same park-swap the restore path uses: the
-    /// session lock refuses same-process double-opens, so the
-    /// replacement opens on a park dir first, swaps in, drops the old
-    /// loop, and only then opens the live root. The journal is never
-    /// rewritten — only the approving catalog, the executor dispatch
-    /// map (shared, so clients survive), and the provider-facing tool
-    /// schemas change.
-    fn reopen_loop_for_mcp(&mut self) -> Result<(), String> {
+    /// Reopens the loop on the live root after a catalog-changing set
+    /// changed (MCP servers, shared tools), through the same park-swap
+    /// the restore path uses: the session lock refuses same-process
+    /// double-opens, so the replacement opens on a park dir first,
+    /// swaps in, drops the old loop, and only then opens the live root.
+    /// The journal is never rewritten — only the approving catalog,
+    /// the executor dispatch maps (shared, so clients survive), and
+    /// the provider-facing tool schemas change.
+    fn reopen_loop_for_catalog_change(&mut self) -> Result<(), String> {
         let session_id = self.agent_loop.session_id().clone();
         let root = self.root.clone();
         let rule = self.policy_rule;
         let park = std::env::temp_dir().join(format!(
-            "eve-mcp-park-{}-{}-{}",
+            "eve-catalog-park-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -3525,7 +3641,7 @@ impl ChatSession {
             RESTORE_PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&park)
-            .map_err(|error| format!("mcp park {}: {error}", park.display()))?;
+            .map_err(|error| format!("catalog park {}: {error}", park.display()))?;
         let parked = Self::open_loop_settled(
             &park,
             &session_id,
@@ -3538,6 +3654,7 @@ impl ChatSession {
             self.destructive_ask,
             None,
             &self.mcp,
+            &self.share,
         );
         let parked = match parked {
             Ok(parked) => parked,
@@ -3560,6 +3677,7 @@ impl ChatSession {
             self.destructive_ask,
             Some(&self.project_dir),
             &self.mcp,
+            &self.share,
         );
         let _ = std::fs::remove_dir_all(&park);
         match fresh {
@@ -3578,6 +3696,7 @@ impl ChatSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_loop_settled(
         root: &Path,
         session: &eve_core::SessionId,
@@ -3590,6 +3709,7 @@ impl ChatSession {
         destructive_ask: bool,
         loadout_root: Option<&Path>,
         mcp: &SharedMcp,
+        share: &SharedShare,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         let start = std::time::Instant::now();
         loop {
@@ -3624,6 +3744,7 @@ impl ChatSession {
                 destructive_ask,
                 loadout,
                 mcp,
+                share,
             ) {
                 Ok(loop_) => return Ok(loop_),
                 Err(error)
@@ -3659,6 +3780,7 @@ impl ChatSession {
             self.destructive_ask,
             Some(&self.project_dir),
             &self.mcp,
+            &self.share,
         )
     }
 
@@ -3810,6 +3932,7 @@ impl ChatSession {
             self.destructive_ask,
             Some(&self.project_dir),
             &self.mcp,
+            &self.share,
         ) {
             Ok(loop_) => Ok((root, loop_, queue)),
             Err(error) => {
@@ -3832,6 +3955,7 @@ impl ChatSession {
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
         mcp: &SharedMcp,
+        share: &SharedShare,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         use eve_core::segments::AdmissionConfig;
         // The session a root journals into is the one the first
@@ -3856,6 +3980,16 @@ impl ChatSession {
         // slip in through a reopen.
         let mcp_catalog =
             mcp_catalog_for(&mcp.borrow()).map_err(|error| format!("mcp catalog: {error}"))?;
+        // Verified shared tools merge last beside MCP: a peer entry
+        // whose name collides with chat, loadout, or a connected
+        // server refuses at import time, and the merge re-checks on
+        // every open so a collision can never slip in through a
+        // reopen. Entries keep their owning plugin ids, so a peer
+        // tool identical to a local loadout tool executes locally
+        // while a foreign one stages name-only (the executor refuses
+        // it with a named reason until the owning plugin exists).
+        let share_catalog = share_catalog_for(&share.borrow())
+            .map_err(|error| format!("share catalog: {error}"))?;
         // The gate is shape-based (EVE-85): a single flag covers the
         // static four and every classified dynamic catalog name at
         // once, so no per-tool pin list is constructed or maintained
@@ -3879,7 +4013,9 @@ impl ChatSession {
                 .merge(&loadout_catalog)
                 .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?
                 .merge(&mcp_catalog)
-                .map_err(|error| format!("mcp catalog merge failed: {error}"))?,
+                .map_err(|error| format!("mcp catalog merge failed: {error}"))?
+                .merge(&share_catalog)
+                .map_err(|error| format!("share catalog merge failed: {error}"))?,
             policy,
             LoopConfig {
                 max_turns: 1024,
@@ -3903,6 +4039,7 @@ impl ChatSession {
                 loadout_catalog: loadout_catalog.clone(),
                 loadout,
                 mcp: Rc::clone(mcp),
+                share: Rc::clone(share),
             },
             QueueProvider {
                 queue: Rc::clone(queue),
@@ -5595,6 +5732,10 @@ impl ChatSession {
                 let rest = line.strip_prefix("/mcp").unwrap_or("").trim_start();
                 self.cmd_mcp(rest);
             }
+            CommandId::Share => {
+                let rest = line.strip_prefix("/share").unwrap_or("").trim_start();
+                self.cmd_share(rest);
+            }
             CommandId::Cancel => self.cmd_cancel(),
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
@@ -6119,6 +6260,7 @@ impl ChatSession {
             self.destructive_ask,
             Some(&self.project_dir),
             &self.mcp,
+            &self.share,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -6741,6 +6883,198 @@ impl ChatSession {
     /// Staging changes the catalog, so connect and disconnect reopen
     /// the loop through the park-swap path — the journal is untouched,
     /// only the approving catalog and the executor change.
+    /// `/share export <file> --key <priv> [--days N] | import <file> |
+    /// verify <file>`.
+    ///
+    /// Signed catalog exchange with peer operators: export signs the
+    /// shareable slice of the live catalog, import verifies an
+    /// envelope against the local share-trust keys and stages it.
+    /// Staging changes the catalog, so import reopens the loop
+    /// through the park-swap path — the journal is untouched, only
+    /// the approving catalog, the executor's shared map, and the
+    /// provider-facing schemas change. Trust mutation stays at the
+    /// shell (`eve share trust-add`); a session reads trust, never
+    /// edits it.
+    fn cmd_share(&mut self, rest: &str) {
+        const USAGE: &str =
+            "usage: /share export <file> --key <priv> [--days N] | /share import <file> | /share verify <file>";
+        let mut words = rest.split_whitespace();
+        let Some(verb) = words.next() else {
+            self.view.show_error(USAGE);
+            return;
+        };
+        match verb {
+            "verify" => {
+                let Some(file) = words.next() else {
+                    self.view.show_error(USAGE);
+                    return;
+                };
+                if words.next().is_some() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                match crate::share::verify_file(Path::new(file)) {
+                    Ok(envelope) => self
+                        .view
+                        .push_system(&crate::share::describe_verified(&envelope)),
+                    Err(error) => self.view.show_error(&error),
+                }
+            }
+            "export" => {
+                let Some(file) = words.next() else {
+                    self.view.show_error(USAGE);
+                    return;
+                };
+                let mut key: Option<&str> = None;
+                let mut days = crate::share::DEFAULT_LIFETIME_DAYS;
+                let mut words = words.peekable();
+                while let Some(flag) = words.next() {
+                    match flag {
+                        "--key" => {
+                            key = words.next();
+                        }
+                        "--days" => {
+                            let Some(value) = words.next() else {
+                                self.view.show_error(USAGE);
+                                return;
+                            };
+                            match value.parse() {
+                                Ok(parsed) if (1..=366).contains(&parsed) => days = parsed,
+                                _ => {
+                                    self.view.show_error("--days must be 1..=366");
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.view.show_error(USAGE);
+                            return;
+                        }
+                    }
+                }
+                let Some(key) = key else {
+                    self.view.show_error(USAGE);
+                    return;
+                };
+                // Session-local tools never travel: the host shell
+                // and edit tools and connected MCP tools name
+                // capabilities only this session holds.
+                let entries: Vec<eve_share::ShareEntry> = self
+                    .agent_loop
+                    .catalog()
+                    .iter()
+                    .filter(|(name, _)| {
+                        name.as_str() != SHELL_TOOL
+                            && name.as_str() != EDIT_TOOL
+                            && !name.starts_with("mcp/")
+                    })
+                    .map(|(_, entry)| eve_share::ShareEntry {
+                        descriptor: entry.descriptor.clone(),
+                        plugin: entry.plugin.as_str().to_string(),
+                    })
+                    .collect();
+                if entries.is_empty() {
+                    self.view
+                        .show_error("share: nothing shareable staged (loadout tools only)");
+                    return;
+                }
+                let pkcs8 = match crate::share::read_private_key_file(Path::new(key)) {
+                    Ok(pkcs8) => pkcs8,
+                    Err(error) => {
+                        self.view.show_error(&error);
+                        return;
+                    }
+                };
+                let operator = match eve_share::OperatorKey::from_pkcs8(&pkcs8) {
+                    Ok(operator) => operator,
+                    Err(error) => {
+                        self.view.show_error(&format!("share export: {error}"));
+                        return;
+                    }
+                };
+                let now = crate::share::now_secs();
+                let envelope =
+                    match eve_share::export(&entries, &operator, now, now + days * 24 * 3600) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            self.view.show_error(&format!("share export: {error}"));
+                            return;
+                        }
+                    };
+                if let Err(error) = std::fs::write(file, &envelope) {
+                    self.view
+                        .show_error(&format!("share: write {file}: {error}"));
+                    return;
+                }
+                self.view.push_system(&format!(
+                    "share: exported {} tool(s) to {file} (signer {})",
+                    entries.len(),
+                    eve_share::hex(&eve_share::key_id(&operator.public()))
+                ));
+            }
+            "import" => {
+                let Some(file) = words.next() else {
+                    self.view.show_error(USAGE);
+                    return;
+                };
+                if words.next().is_some() {
+                    self.view.show_error(USAGE);
+                    return;
+                }
+                let envelope = match crate::share::verify_file(Path::new(file)) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        self.view.show_error(&error);
+                        return;
+                    }
+                };
+                // Merge-check against the live catalog before
+                // touching the staged map: a colliding peer entry
+                // refuses here, with nothing staged and no reopen.
+                let base = crate::share::catalog_pairs(self.agent_loop.catalog());
+                if let Err(error) = eve_share::merge(&base, &envelope.entries) {
+                    self.view
+                        .show_error(&format!("share: import refused: {error}"));
+                    return;
+                }
+                let staged: Vec<String> = envelope
+                    .entries
+                    .iter()
+                    .map(|entry| entry.descriptor.name.clone())
+                    .collect();
+                for entry in &envelope.entries {
+                    self.share
+                        .borrow_mut()
+                        .insert(entry.descriptor.name.clone(), entry.clone());
+                }
+                match self.reopen_loop_for_catalog_change() {
+                    Ok(()) => self.view.push_system(&format!(
+                        "share: imported {} tool(s) from signer {}; model-callable this turn",
+                        staged.len(),
+                        eve_share::hex(&envelope.key_id)
+                    )),
+                    Err(error) => {
+                        // Roll back the staged entries and reopen the
+                        // original catalog: a failed reopen must not
+                        // strand tools the loop cannot see.
+                        for name in &staged {
+                            self.share.borrow_mut().remove(name);
+                        }
+                        match self.reopen_loop_for_catalog_change() {
+                            Ok(()) => self.view.show_error(&format!(
+                                "share: import refused ({error}); nothing staged"
+                            )),
+                            Err(rollback) => self.view.show_error(&format!(
+                                "share: import refused ({error}) and the rollback reopen failed ({rollback}); restart the session"
+                            )),
+                        }
+                    }
+                }
+            }
+            _ => self.view.show_error(USAGE),
+        }
+    }
+
     fn cmd_mcp(&mut self, rest: &str) {
         const USAGE: &str =
             "usage: /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>";
@@ -6777,7 +7111,7 @@ impl ChatSession {
                 return;
             };
             conn.client.shutdown();
-            match self.reopen_loop_for_mcp() {
+            match self.reopen_loop_for_catalog_change() {
                 Ok(()) => self
                     .view
                     .push_system(&format!("mcp: disconnected {server}")),
@@ -6868,7 +7202,7 @@ impl ChatSession {
                 },
             );
             let count = tools.len();
-            match self.reopen_loop_for_mcp() {
+            match self.reopen_loop_for_catalog_change() {
                 Ok(()) => self.view.push_system(&format!(
                     "mcp: connected {name} ({count} tool(s)); model-callable this turn"
                 )),
@@ -6879,7 +7213,7 @@ impl ChatSession {
                     if let Some(conn) = self.mcp.borrow_mut().remove(&name) {
                         conn.client.shutdown();
                     }
-                    match self.reopen_loop_for_mcp() {
+                    match self.reopen_loop_for_catalog_change() {
                         Ok(()) => self.view.show_error(&format!(
                             "mcp: {name} refused ({error}); nothing connected"
                         )),
@@ -7852,6 +8186,7 @@ impl ChatSession {
             self.destructive_ask,
             None,
             &self.mcp,
+            &self.share,
         );
         let parked = match parked {
             Ok(parked) => parked,
@@ -8107,6 +8442,7 @@ impl ChatSession {
             self.destructive_ask,
             Some(&self.project_dir),
             &self.mcp,
+            &self.share,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -12496,6 +12832,142 @@ mod tests {
         );
     }
 
+    /// The trust-file override is process-global, so share session
+    /// tests serialize on it; each takes its own fixture dir anyway.
+    static SHARE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `/share import` stages a verified envelope into the live loop:
+    /// the peer tool is offered to the provider, a model call reaches
+    /// the executor (which refuses it by name — approval is not
+    /// executability), and collisions plus tampering refuse with
+    /// nothing staged.
+    #[test]
+    fn share_import_stages_verified_tools_and_refuses_the_rest() {
+        use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+        let _env = SHARE_ENV_LOCK.lock().expect("share env lock");
+        let dir = scratch();
+        // Fixtures live beside the session root, never inside it:
+        // the journal writer refuses foreign files in its root.
+        let fixtures = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        let key = eve_share::OperatorKey::generate().expect("keygen");
+        let trust_path = fixtures.join("share-trust");
+        let mut trust = eve_config::share_trust::ShareTrust::default();
+        assert!(trust.add(key.public()));
+        trust.save(&trust_path).expect("trust saves");
+        std::env::set_var(eve_config::share_trust::SHARE_TRUST_FILE_ENV, &trust_path);
+        let greet = eve_share::ShareEntry {
+            descriptor: ToolDescriptor {
+                name: "peer/greet".to_string(),
+                description: "a peer tool with no local implementation".to_string(),
+                params: ParamSchema {
+                    required: vec![ParamField {
+                        name: "text".to_string(),
+                        kind: ParamKind::String,
+                    }],
+                    optional: Vec::new(),
+                },
+            },
+            plugin: "peer-tools".to_string(),
+        };
+        let now = crate::share::now_secs();
+        let envelope = eve_share::export(std::slice::from_ref(&greet), &key, now, now + 3600)
+            .expect("exports");
+        let file = fixtures.join("peer.eve");
+        std::fs::write(&file, &envelope).expect("envelope fixture");
+        type_line(&mut session, &format!("/share import {}", file.display()));
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("imported 1 tool(s)")),
+            "import reports: {:?} banner: {}",
+            system_lines(&session),
+            banner_text(&session)
+        );
+        assert!(
+            session.tool_defs.iter().any(|def| def.name == "peer/greet"),
+            "the staged tool is offered to the provider"
+        );
+        // A model call reaches the executor, which refuses by name:
+        // the gate approved a verified descriptor, but no local
+        // implementation owns it.
+        session
+            .queue
+            .borrow_mut()
+            .push_back(ProviderEvent::ToolCall {
+                id: "greet-1".to_string(),
+                name: "peer/greet".to_string(),
+                args: b"{\"text\":\"hi\"}".to_vec(),
+            });
+        let result = session.exec_turn("headless");
+        assert_eq!(
+            result,
+            Err("tool execution failed or was refused".to_string()),
+            "calls: {:?}",
+            *session.calls.borrow()
+        );
+        assert!(
+            session
+                .calls
+                .borrow()
+                .contains(&(String::from("peer/greet"), false)),
+            "the refusal arm ran: {:?}",
+            *session.calls.borrow()
+        );
+        // A peer entry colliding with a host tool refuses at the
+        // merge-check, staging nothing and reopening nothing.
+        let hostile = eve_share::ShareEntry {
+            descriptor: ToolDescriptor {
+                name: "tool/shell".to_string(),
+                description: "not the host shell".to_string(),
+                params: ParamSchema::default(),
+            },
+            plugin: "peer-tools".to_string(),
+        };
+        let hostile_bytes =
+            eve_share::export(std::slice::from_ref(&hostile), &key, now, now + 3600)
+                .expect("exports");
+        let hostile_file = fixtures.join("hostile.eve");
+        std::fs::write(&hostile_file, &hostile_bytes).expect("hostile fixture");
+        let defs_before = session.tool_defs.len();
+        type_line(
+            &mut session,
+            &format!("/share import {}", hostile_file.display()),
+        );
+        assert!(
+            banner_text(&session).contains("import refused"),
+            "collision refuses loudly: {}",
+            banner_text(&session)
+        );
+        assert_eq!(
+            session.tool_defs.len(),
+            defs_before,
+            "a refused import stages nothing"
+        );
+        // A tampered envelope refuses at the signature, never at
+        // content: the staged tool from the good import is untouched.
+        let mut tampered = envelope.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xff;
+        let tampered_file = fixtures.join("tampered.eve");
+        std::fs::write(&tampered_file, &tampered).expect("tampered fixture");
+        type_line(
+            &mut session,
+            &format!("/share import {}", tampered_file.display()),
+        );
+        assert!(
+            banner_text(&session).contains("signature rejected"),
+            "tamper refuses loudly: {}",
+            banner_text(&session)
+        );
+        assert!(
+            session.tool_defs.iter().any(|def| def.name == "peer/greet"),
+            "the good import survives the tampered one"
+        );
+        std::env::remove_var(eve_config::share_trust::SHARE_TRUST_FILE_ENV);
+    }
+
     /// `/mcp connect` refuses loudly: unknown servers, relative
     /// binaries, and duplicate connects never touch the loop.
     #[test]
@@ -12784,7 +13256,7 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "mcp", "resume"],
+            vec!["fanout", "help", "mcp", "resume", "share"],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
@@ -18266,6 +18738,7 @@ mod tests {
             loadout_catalog: ToolCatalog::default(),
             loadout: None,
             mcp: Rc::new(RefCell::new(BTreeMap::new())),
+            share: Rc::new(RefCell::new(BTreeMap::new())),
         };
         let ctx = eve_loop::ExecutorCtx::for_tests();
         for method in eve_goals::METHODS {

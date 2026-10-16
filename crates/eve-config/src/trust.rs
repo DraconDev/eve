@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// Env override for the trust file location (tests, portable homes).
 pub const TRUST_FILE_ENV: &str = "EVE_TRUST_FILE";
 const TRUST_FILE_NAME: &str = "trust";
-const TRUST_DIR: &str = "eve";
+pub(crate) const TRUST_DIR: &str = "eve";
 
 /// A stored project-trust decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,57 +201,73 @@ impl TrustStore {
             text.push_str(trust.word());
             text.push('\n');
         }
-        let pid = std::process::id();
-        for _ in 0..100 {
-            let id = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = path.with_extension(format!("{pid}-{id}.tmp"));
-            // The mode is set at create, not after: a `create_new` file
-            // exists 0666 & ~umask until the later chmod, so the stored
-            // decision was briefly group/other-readable under a permissive
-            // umask. `eve-fs` already opens with the mode at create time.
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(TrustError::Io {
-                        path: path.to_path_buf(),
-                        message: error.to_string(),
-                    });
-                }
-            };
-            let write = (|| -> std::io::Result<()> {
-                use std::io::Write;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-                }
-                let mut file = file;
-                file.write_all(text.as_bytes())?;
-                drop(file);
-                std::fs::rename(&tmp, path)?;
-                Ok(())
-            })();
-            if write.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            return write.map_err(|error| TrustError::Io {
+        atomic_save(path, &text)
+    }
+}
+
+/// Atomically persists `text` at `path` through an exclusive sibling
+/// temp file plus rename, with 0600 from creation. Both the
+/// project-trust store and the share-trust keys file persist through
+/// this one dance, so both fail the same way under contention and
+/// neither leaves a half file.
+pub(crate) fn atomic_save(path: &Path, text: &str) -> Result<(), TrustError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| TrustError::Io {
                 path: path.to_path_buf(),
                 message: error.to_string(),
-            });
+            })?;
         }
-        Err(TrustError::Io {
-            path: path.to_path_buf(),
-            message: "temp file contention".to_string(),
-        })
     }
+    let pid = std::process::id();
+    for _ in 0..100 {
+        let id = SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{pid}-{id}.tmp"));
+        // The mode is set at create, not after: a `create_new` file
+        // exists 0666 & ~umask until the later chmod, so the bytes
+        // were briefly group/other-readable under a permissive umask.
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(TrustError::Io {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        let write = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            let mut file = file;
+            file.write_all(text.as_bytes())?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return write.map_err(|error| TrustError::Io {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        });
+    }
+    Err(TrustError::Io {
+        path: path.to_path_buf(),
+        message: "temp file contention".to_string(),
+    })
 }
 
 /// Canonical store key for a project dir: the resolved absolute

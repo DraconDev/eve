@@ -21,6 +21,7 @@ mod oauth;
 mod plugin;
 mod queue;
 mod session;
+mod share;
 mod turn;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
@@ -66,6 +67,7 @@ fn usage() -> ! {
     eprintln!("       eve resume --headless <session-root> <session-id>");
     eprintln!("       eve eval run <fixtures-dir>");
     eprintln!("       eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]");
+    eprintln!("       eve share keygen|export|verify|import|trust-add|trust-list|trust-remove ...");
     eprintln!("       eve goals status [session-root] [--json]");
     eprintln!("       eve goals progress [session-root] [--json]");
     eprintln!("       eve goals cursor [session-root] [--json]");
@@ -265,6 +267,7 @@ fn main() {
             run_eval(Path::new(&dir));
         }
         CommandId::Mcp => mcp::run(args.collect()),
+        CommandId::Share => share::run(args.collect()),
         CommandId::Goals => goals::run(args.collect()),
         CommandId::Queue => queue::run(args.collect()),
         CommandId::Fanout => {

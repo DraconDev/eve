@@ -101,3 +101,34 @@ trust lives in a local `TrustSet` of public keys, never a registry.
 No discovery, no revocation lists, no key rotation protocol: removing
 a pubkey from the local trust file is the revocation story. No frontend
 surface: fleet status renders as text rows for operators who ask.
+
+## Operator surface (`eve share`, `/share`)
+
+The library signs and verifies; the CLI is the operator's hands.
+Trust keys live in `$HOME/.config/eve/share-trust` (overridable via
+`EVE_SHARE_TRUST_FILE`), one hex pubkey per line, managed at the
+shell and read — never edited — from a session:
+
+- `eve share keygen --out <priv> [--pub <pub>]` writes the pair
+  (private PKCS#8 owner-only, public raw 32 bytes).
+- `eve share trust-add <pubkey-file> | trust-list | trust-remove
+  <key-id-or-hex>` curates local trust; removing a key is the
+  revocation story.
+- `eve share export --key <priv> --out <file> [--days N]
+  [--project-dir <dir>]` signs the coding loadout catalog (plus
+  project-local plugins; default lifetime 30 days, max 366).
+- `eve share verify --in <file>` authenticates against local trust
+  and reports signer, window, and entries without staging.
+- `eve share import --in <file> [--project-dir <dir>]` is the
+  headless dry run: verify plus merge-check, reporting what would
+  stage and persisting nothing (a headless run has no live loop).
+- `/share export|import|verify <file>` is the session commit: export
+  signs the shareable slice of the live catalog, import verifies
+  and stages through the normal catalog-build path plus a loop
+  reopen, verify reports.
+
+Round-trip export→verify→import is covered with no central registry
+code (`share_round_trips_export_verify_and_import`,
+`share_verify_refuses_a_tampered_envelope`,
+`share_verify_refuses_an_unknown_signer`,
+`share_import_stages_verified_tools_and_refuses_the_rest`).
