@@ -349,7 +349,9 @@ pub fn load_file(path: &Path) -> Result<CredentialEntries, CredentialsError> {
 
 /// One entry, env-first: process env wins over the file, and
 /// whitespace-only counts as unset. Returns the raw value plus
-/// whether it came from env.
+/// whether it came from env. The returned flag is this module's only
+/// provenance signal: no sibling accessor reports where a value came
+/// from, so callers branch on it rather than re-deriving the answer.
 fn field(entries: &CredentialEntries, provider: &str, suffix: &str) -> (String, bool) {
     let name = key_name(provider, suffix);
     if let Ok(value) = std::env::var(&name) {
