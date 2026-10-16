@@ -962,7 +962,17 @@ impl core::fmt::Display for HandoffError {
 impl std::error::Error for HandoffError {}
 
 fn bounded_string(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
+    // Byte cap at a char boundary: `max` names bytes (see the
+    // MAX_*_BYTES constants), so counting chars would let a non-ASCII
+    // string carry up to 4x the declared bound.
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2097,5 +2107,22 @@ mod tests {
             .expect("the journal advances past the settle failure");
         journal.append(&record).expect("and keeps advancing");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Byte caps bind bytes: 200 two-byte chars must shrink to the
+    /// 512-byte cap, and the cut lands on a char boundary.
+    #[test]
+    fn bounded_string_caps_bytes_not_chars() {
+        let text: String = "\u{00e9}".repeat(200);
+        assert_eq!(text.len(), 400);
+        let cut = bounded_string(&text, 512);
+        assert!(cut.len() <= 512, "byte cap holds: {}", cut.len());
+        assert_eq!(cut.len(), 400, "400 bytes already fit, untouched");
+        let big: String = "\u{00e9}".repeat(300);
+        let cut = bounded_string(&big, 512);
+        assert_eq!(cut.len(), 512, "512-byte cap at the boundary");
+        assert!(cut.is_char_boundary(cut.len()));
+        // The old chars().take(512) kept all 600 bytes here.
+        assert!(big.len() > cut.len());
     }
 }

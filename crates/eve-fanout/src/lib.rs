@@ -916,7 +916,17 @@ fn summary_of(bytes: &[u8]) -> String {
 }
 
 fn bounded(text: &str) -> String {
-    text.chars().take(MAX_SUMMARY_BYTES).collect()
+    // Byte cap at a char boundary, like `bounded_string` in
+    // eve-subagents: MAX_SUMMARY_BYTES names bytes, so counting chars
+    // would let a non-ASCII summary carry up to 4x the bound.
+    if text.len() <= MAX_SUMMARY_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_SUMMARY_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 /// Creates one journal/worker directory chain. The journal lock is a
@@ -1588,5 +1598,16 @@ mod tests {
             runtime.next_event().is_err(),
             "a stream that ends is not a success"
         );
+    }
+
+    /// Summary caps bind bytes: multi-byte chars cannot smuggle past
+    /// MAX_SUMMARY_BYTES, and the cut lands on a char boundary.
+    #[test]
+    fn bounded_caps_bytes_not_chars() {
+        let big: String = "\u{4e2d}".repeat(200);
+        assert!(big.len() > MAX_SUMMARY_BYTES);
+        let cut = bounded(&big);
+        assert!(cut.len() <= MAX_SUMMARY_BYTES, "byte cap holds");
+        assert!(cut.is_char_boundary(cut.len()));
     }
 }

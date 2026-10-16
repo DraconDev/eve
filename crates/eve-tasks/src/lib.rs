@@ -442,6 +442,7 @@ impl TaskManager {
     /// generated-id order. The method never waits and never starts work.
     pub fn poll_completed(&mut self) -> Vec<TaskReport> {
         self.reap_ready();
+        sort_reports_by_generated_id(&mut self.pending);
         self.pending.drain(..).collect()
     }
 
@@ -453,6 +454,7 @@ impl TaskManager {
         loop {
             self.reap_ready();
             if self.tasks.is_empty() {
+                sort_reports_by_generated_id(&mut self.pending);
                 return Ok(self.pending.drain(..).collect());
             }
             if started.elapsed() >= timeout {
@@ -601,6 +603,30 @@ impl Drop for TaskManager {
         // stop. A manager must not block process teardown on untrusted code.
         self.cancel_all();
     }
+}
+
+/// Generated-id order for completion reports: numeric `task-N`
+/// suffixes compare numerically (`task-2` before `task-10`, which
+/// lexicographic map order gets wrong from the tenth task on);
+/// caller-supplied ids without a numeric suffix sort after all
+/// numeric ids, lexicographically among themselves.
+fn id_order(left: &TaskId, right: &TaskId) -> std::cmp::Ordering {
+    match (numeric_suffix(left), numeric_suffix(right)) {
+        (Some(l), Some(r)) => l.cmp(&r).then_with(|| left.as_str().cmp(right.as_str())),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => left.as_str().cmp(right.as_str()),
+    }
+}
+
+fn numeric_suffix(id: &TaskId) -> Option<u64> {
+    id.as_str().strip_prefix("task-")?.parse().ok()
+}
+
+fn sort_reports_by_generated_id(reports: &mut VecDeque<TaskReport>) {
+    let mut sorted: Vec<TaskReport> = reports.drain(..).collect();
+    sorted.sort_by(|a, b| id_order(&a.id, &b.id));
+    reports.extend(sorted);
 }
 
 fn run_worker(work: TaskWork, context: TaskContext, sender: SyncSender<WorkerResult>) {
@@ -1287,5 +1313,36 @@ mod tests {
             .is_ok(),
             "a zero output bound is supported: it retains empty results only"
         );
+    }
+
+    /// Past the tenth task, lexicographic map order (`task-10` before
+    /// `task-2`) would silently mispair reports with submissions. The
+    /// drain sorts by generated numeric id, so the returned order is
+    /// submission order however the reap passes grouped the arrivals.
+    #[test]
+    fn poll_completed_returns_generated_id_order_past_ten() {
+        let mut tasks = TaskManager::new(
+            "session-1",
+            TaskLimits {
+                max_active: 16,
+                max_reports: 16,
+                ..TaskLimits::default()
+            },
+        )
+        .unwrap();
+        for n in 1..=11 {
+            tasks
+                .submit(&format!("w{n}"), |_ctx| Ok(Vec::new()))
+                .unwrap();
+        }
+        let reports = tasks
+            .wait_for_all(Duration::from_secs(5))
+            .expect("complete");
+        let ids: Vec<String> = reports
+            .iter()
+            .map(|report| report.id.as_str().to_string())
+            .collect();
+        let expected: Vec<String> = (1..=11).map(|n| format!("task-{n}")).collect();
+        assert_eq!(ids, expected, "numeric order, not lexicographic");
     }
 }
