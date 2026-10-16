@@ -42,9 +42,13 @@ status_strip = { bold = true, fg = "white" }
 # Same `reverse` note as the approval prompt, and likewise explicit:
 # the overlay merges per-field over defaults whose selected row is
 # `reverse`, so only `reverse = false` actually clears it. The
-# selected row is a solid blue field with white text, matching the
-# file's other solid rows, rather than a swapped blue-on-white field.
-palette_current = { reverse = false, bold = true, fg = "white", bg = "blue" }
+# selected row is a solid white field with black text — not blue:
+# ANSI blue is light on the most-used dark palettes (Rose Pine,
+# Catppuccin, Tokyo Night all render it near #9ccfd8/#89b4fa), so
+# white-on-blue is bright-on-bright there, the same trap this file
+# already fixed for yellow and cyan. Black on white reads on every
+# palette, dark or light.
+palette_current = { reverse = false, bold = true, fg = "black", bg = "white" }
 palette_destructive = { bold = true, fg = "white", bg = "red" }
 palette_foreign = { fg = "gray" }
 

@@ -336,8 +336,9 @@ mod tests {
     }
 
     /// The high-contrast theme's warning states stay legible and its
-    /// solid rows stay solid. White-on-yellow and white-on-cyan are
-    /// bright-on-bright (nominal color without legibility), and
+    /// solid rows stay solid. White-on-yellow, white-on-cyan, and
+    /// white-on-blue are bright-on-bright on common palettes (nominal
+    /// color without legibility), and
     /// `reverse` on an explicit fg/bg pair paints the inverse of
     /// the solid background the file promises — SGR reverse-video
     /// swaps the rendered pair. The `reverse = false` lines are
@@ -367,12 +368,12 @@ mod tests {
         assert_eq!(
             merged.palette_current.reverse,
             Some(false),
-            "selected row keeps its blue field"
+            "selected row keeps its solid field"
         );
         assert_eq!(
             (merged.palette_current.fg, merged.palette_current.bg),
-            (Some(NamedColor::White), Some(NamedColor::Blue)),
-            "selected row stays white on blue"
+            (Some(NamedColor::Black), Some(NamedColor::White)),
+            "selected row stays black on white: ANSI blue is light on Rose Pine, Catppuccin, and Tokyo Night, so white-on-blue is bright-on-bright there"
         );
         assert_eq!(
             merged.approval_prompt.reverse,
