@@ -1222,7 +1222,17 @@ impl Installer {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if path.join(INTENT_NAME).is_file() || tag.starts_with(".gitfetch-") {
+            // Crash scratch from the three dot families the healthy
+            // path cleans itself: a cargo-build copy, a prebuilt
+            // extract, or a rollback aside, all named
+            // `.<kind>-<name>.<pid>` with no intent file. The lock is
+            // held, so no live owner can exist; same-name reuse by a
+            // recycled pid is cleared by each caller's prologue anyway.
+            let is_crash_scratch = [".cargobuild-", ".preextract-", ".rollback-"]
+                .iter()
+                .any(|prefix| tag.starts_with(prefix));
+            if path.join(INTENT_NAME).is_file() || tag.starts_with(".gitfetch-") || is_crash_scratch
+            {
                 fs::remove_dir_all(&path).map_err(io)?;
                 report.discarded_staging.push(tag);
             }
@@ -2875,4 +2885,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// `open` sweeps all three crash-scratch dot families, not just
+/// intent dirs: a killed cargo build, prebuilt extract, or
+/// rollback leaves a full project copy that no later healthy
+/// path removes, so the lock-holding open must reclaim it and
+/// report every tag.
+#[test]
+fn open_sweeps_crash_scratch_families() {
+    let root = std::env::temp_dir().join(format!(
+        "eve-install-sweep-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let staging = root.join(".staging");
+    for tag in [
+        ".cargobuild-alpha.4242",
+        ".preextract-beta.4243",
+        ".rollback-gamma.4244",
+        "delta.4245",
+    ] {
+        std::fs::create_dir_all(staging.join(tag)).expect("scratch dir");
+        std::fs::write(staging.join(tag).join("payload"), b"leftover").expect("leftover");
+    }
+    std::fs::write(staging.join("delta.4245").join("install.intent"), b"{}").expect("intent");
+    // A live staging dir the sweep must not touch.
+    std::fs::create_dir_all(staging.join("epsilon.4246")).expect("live dir");
+    let (_installer, report) = Installer::open(&root).expect("open works");
+    for tag in [
+        ".cargobuild-alpha.4242",
+        ".preextract-beta.4243",
+        ".rollback-gamma.4244",
+        "delta.4245",
+    ] {
+        assert!(!staging.join(tag).exists(), "crash scratch {tag} is swept");
+        assert!(
+            report.discarded_staging.contains(&tag.to_string()),
+            "swept {tag} is reported"
+        );
+    }
+    assert!(
+        staging.join("epsilon.4246").is_dir(),
+        "a staging dir with no intent and no scratch prefix survives"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
