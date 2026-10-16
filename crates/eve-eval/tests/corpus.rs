@@ -77,12 +77,35 @@ fn committed_corpus_replays_green() {
             >= 2
     });
     assert!(multi_call, "the corpus must pin a multi-call turn");
+    // Per-provider floors, not just aggregate ones: a corpus of six
+    // openai fixtures would pass every count above while pinning no
+    // other provider's baseline. Each family named here must hold at
+    // least one committed fixture. (Labels are baseline slots, not wire
+    // coverage: replay drives `ScriptedProvider`, never a wire adapter,
+    // so provider wire parsing stays pinned by the provider matrix
+    // tests. DeepSeek and Grok/xAI are covered by the openai family —
+    // both ride `ApiShape::OpenAi` with no loop-visible distinction.)
+    for family in [
+        "scripted-openai",
+        "scripted-anthropic",
+        "scripted-gemini",
+        "scripted-local",
+    ] {
+        assert!(
+            fixtures.iter().any(|fixture| fixture.provider == family),
+            "the corpus must pin a {family} baseline, got: {:?}",
+            fixtures
+                .iter()
+                .map(|fixture| fixture.provider.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
     // The exact corpus is a fixture set, not a growing pile: a name that
     // is not committed cannot be replayed by anyone else.
     assert_eq!(
         paths.len(),
-        4,
-        "the committed corpus is exactly four fixtures: {paths:?}"
+        6,
+        "the committed corpus is exactly six fixtures: {paths:?}"
     );
     for path in &paths {
         let name = path

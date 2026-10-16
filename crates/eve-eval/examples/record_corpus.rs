@@ -83,6 +83,51 @@ fn corpus() -> Vec<(&'static str, &'static str, &'static str, Vec<ScriptEvent>)>
                 RunEnd,
             ],
         ),
+        // Per-provider labels ride the same scripted loop: replay is
+        // provider-blind (the script drives `ScriptedProvider`, never a
+        // wire adapter), so these pin the loop baseline under each
+        // provider's name rather than wire behavior — wire parsing per
+        // shape is pinned by the provider matrix tests instead.
+        // DeepSeek and Grok/xAI need no fixtures of their own: both
+        // ride `ApiShape::OpenAi`, so the openai fixtures already cover
+        // their loop-visible behavior.
+        (
+            "anthropic-claude-x",
+            "scripted-anthropic",
+            "claude-x",
+            vec![
+                Text(b"working anthropic turn".to_vec()),
+                ToolCall {
+                    id: "call-1".to_string(),
+                    name: "echo".to_string(),
+                    args: b"{}".to_vec(),
+                },
+                TurnEnd,
+                Text(b"anthropic done".to_vec()),
+                RunEnd,
+            ],
+        ),
+        (
+            "gemini-flash-x",
+            "scripted-gemini",
+            "flash-x",
+            vec![
+                Text(b"two gemini calls, one turn".to_vec()),
+                ToolCall {
+                    id: "call-1".to_string(),
+                    name: "echo".to_string(),
+                    args: b"{}".to_vec(),
+                },
+                ToolCall {
+                    id: "call-2".to_string(),
+                    name: "echo".to_string(),
+                    args: b"{}".to_vec(),
+                },
+                TurnEnd,
+                Text(b"gemini both done".to_vec()),
+                RunEnd,
+            ],
+        ),
     ]
 }
 
