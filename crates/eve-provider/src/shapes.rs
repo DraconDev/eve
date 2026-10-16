@@ -24,15 +24,13 @@
 use crate::json::{self, JVal};
 use crate::provider::{
     CancelFlag, ChatRequest, ChatRole, Chunk, FinishReason, ProviderError, Usage, WireToolCall,
-    MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES, MAX_WIRE_TOOL_NAME_BYTES,
+    MAX_MODELS_LISTED, MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES,
+    MAX_WIRE_TOOL_NAME_BYTES,
 };
 
 /// Default cap for Anthropic turns: the Messages API requires an
 /// explicit `max_tokens`, so v0 sends this documented constant.
 pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 4096;
-/// Cap on listed model ids (shared with the OpenAI parser).
-pub const MAX_MODELS_LISTED: u32 = 1024;
-
 /// Wire shape for one vendor family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiShape {
@@ -255,7 +253,7 @@ impl ApiShape {
     /// `{"data": [{"id": …}]}` envelope; Gemini uses
     /// `{"models": [{"name": "models/…"}]}` with the `models/`
     /// prefix stripped. Empty or over-long ids are skipped; the
-    /// list is truncated at 1024.
+    /// list is truncated at `MAX_MODELS_LISTED` (one shared bound).
     pub fn parse_models(&self, body: &[u8]) -> Result<Vec<crate::ModelInfo>, ProviderError> {
         let doc = json::parse(body).map_err(|e| ProviderError::Protocol(e.to_string()))?;
         let (key, strip_prefix) = match self {
@@ -285,7 +283,7 @@ impl ApiShape {
                 continue;
             }
             out.push(crate::ModelInfo { id: id.to_string() });
-            if out.len() >= MAX_MODELS_LISTED as usize {
+            if out.len() >= MAX_MODELS_LISTED {
                 break;
             }
         }

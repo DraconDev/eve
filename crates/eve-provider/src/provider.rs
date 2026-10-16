@@ -48,6 +48,10 @@ pub const MAX_WIRE_TOOL_ID_BYTES: usize = 128;
 pub const MAX_WIRE_TOOL_NAME_BYTES: usize = 128;
 /// Render-time bound for echoed tool-call arguments.
 pub const MAX_WIRE_TOOL_ARGUMENT_BYTES: usize = 64 << 10;
+/// Cap on listed model ids (catalogs beyond this are truncated).
+/// Single source of truth: the OpenAI parser, the shape parsers,
+/// and the pricing overlay all share this bound.
+pub const MAX_MODELS_LISTED: usize = 1024;
 
 /// One provider-issued tool call echoed back in follow-up
 /// history (assistant `tool_calls` array).

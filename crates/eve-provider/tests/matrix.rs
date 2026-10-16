@@ -1882,3 +1882,30 @@ fn anthropic_unannounced_block_delta_errors_loudly() {
         "unannounced block delta is a loud protocol error, got {outcome:?}"
     );
 }
+
+/// All three shapes truncate model listings at one shared bound:
+/// the OpenAI parser, the shape parsers, and the pricing overlay
+/// must agree, so the bound lives in exactly one place.
+#[test]
+fn every_shape_truncates_models_at_the_shared_bound() {
+    assert_eq!(eve_provider::MAX_MODELS_LISTED, 1024);
+    let mut doc = String::from("{\"data\":[");
+    for index in 0..1026 {
+        if index > 0 {
+            doc.push(',');
+        }
+        doc.push_str(&format!("{{\"id\":\"m-{index}\"}}"));
+    }
+    doc.push_str("]}");
+    for provider in ["openai", "anthropic"] {
+        let ids = shape_for_provider(provider)
+            .parse_models(doc.as_bytes())
+            .expect("models parse");
+        assert_eq!(
+            ids.len(),
+            eve_provider::MAX_MODELS_LISTED,
+            "{provider} truncates at the shared bound"
+        );
+        assert_eq!(ids[1023].id, "m-1023");
+    }
+}

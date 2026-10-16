@@ -27,8 +27,9 @@ pub const MAX_HEADER_BYTES: usize = 16 << 10;
 pub const MAX_STATUS_BODY_HEAD: usize = 2048;
 /// `GET /models` body ceiling: ids are short, catalogs are not huge.
 pub const MAX_MODELS_BODY_BYTES: usize = 64 << 10;
-/// Cap on listed model ids (catalogs beyond this are truncated).
-pub const MAX_MODELS_LISTED: usize = 1024;
+/// Cap on listed model ids, shared with the shape parsers and the
+/// pricing overlay (canonical definition in `crate::provider`).
+pub use crate::provider::MAX_MODELS_LISTED;
 
 /// One catalog entry from `GET {base}/models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
