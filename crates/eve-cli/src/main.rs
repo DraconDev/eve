@@ -16,6 +16,7 @@ mod command_contrib;
 mod fanout;
 mod goals;
 mod loadout;
+mod mcp;
 mod oauth;
 mod plugin;
 mod queue;
@@ -64,6 +65,7 @@ fn usage() -> ! {
     eprintln!("       eve list <session-segments-dir>");
     eprintln!("       eve resume --headless <session-root> <session-id>");
     eprintln!("       eve eval run <fixtures-dir>");
+    eprintln!("       eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]");
     eprintln!("       eve goals status [session-root] [--json]");
     eprintln!("       eve goals progress [session-root] [--json]");
     eprintln!("       eve goals cursor [session-root] [--json]");
@@ -262,6 +264,7 @@ fn main() {
             };
             run_eval(Path::new(&dir));
         }
+        CommandId::Mcp => mcp::run(args.collect()),
         CommandId::Goals => goals::run(args.collect()),
         CommandId::Queue => queue::run(args.collect()),
         CommandId::Fanout => {

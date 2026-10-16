@@ -5423,6 +5423,7 @@ impl ChatSession {
             | CommandId::Run
             | CommandId::List
             | CommandId::Eval
+            | CommandId::Mcp
             | CommandId::Goals
             // A queue run drives the session headless with no human in
             // the loop; typing `/queue` inside the session it would

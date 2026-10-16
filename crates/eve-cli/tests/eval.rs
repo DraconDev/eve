@@ -44,7 +44,12 @@ fn eval_run_replays_the_committed_corpus() {
     assert!(stdout.contains("MATCH scripted-openai/gpt-x"), "{stdout}");
     assert!(stdout.contains("MATCH scripted-local/tiny-y"), "{stdout}");
     assert!(
-        stdout.contains("4 passed, 0 failed (4 fixtures)"),
+        stdout.contains("MATCH scripted-anthropic/claude-x"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("MATCH scripted-gemini/flash-x"), "{stdout}");
+    assert!(
+        stdout.contains("6 passed, 0 failed (6 fixtures)"),
         "{stdout}"
     );
 }

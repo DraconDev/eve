@@ -119,6 +119,7 @@ pub enum CommandId {
     Eval,
     Goals,
     Queue,
+    Mcp,
 }
 
 impl CommandId {
@@ -171,6 +172,7 @@ impl CommandId {
             Self::Eval => "eval",
             Self::Goals => "goals",
             Self::Queue => "queue",
+            Self::Mcp => "mcp",
         }
     }
 }
@@ -1002,6 +1004,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "run a queue of headless turns, or read back each outcome",
             "eve queue run <queue-file> [--session-root <dir>] [--name <queue>]; eve queue status [session-root] [--name <queue>] [--json]",
         ),
+        spec(
+            CommandId::Mcp,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a probe drives a server the
+            // operator names headless with no human in the loop, and
+            // its report is for an operator wiring that server up.
+            CommandSurface::Argv,
+            "probe a stdio MCP server: handshake, capabilities, one call",
+            "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]",
+        ),
     ]
 }
 
@@ -1082,6 +1095,10 @@ fn spec(
             false,
         ),
         CommandId::Eval => ("run <fixtures-dir>", CommandTrust::Builtin, false),
+        // Builtin, and not destructive: the probe only talks to a
+        // server the operator named on the command line, and without
+        // `--call` it invokes nothing at all.
+        CommandId::Mcp => ("probe -- <binary> [args...]", CommandTrust::Builtin, false),
         // Builtin, and not destructive: the repair renames the ledger aside
         // and keeps every byte, so it destroys nothing and needs no approval
         // seam — the operator asked for it by name.
@@ -1304,9 +1321,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
-                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
-                "worker",
+                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "mcp",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
+                "web", "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \
