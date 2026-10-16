@@ -888,3 +888,33 @@ fn an_owned_pid_with_unreadable_stat_marks_rss_cpu_threads_missing() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// RSS is pages times the kernel's page size, never a hardcoded
+/// 4096: a pinned proc fixture with 7 resident pages must report
+/// exactly 7 × the host page size, and `rss_bytes` must not be
+/// listed missing.
+#[test]
+fn rss_uses_the_kernel_page_size_not_a_hardcoded_one() {
+    let proc_dir = scratch_root("rss-pages");
+    let pid_dir = proc_dir.join("12345");
+    std::fs::create_dir_all(&pid_dir).expect("pid dir");
+    // stat fields after comm: state ppid ... utime[11] stime[12] ...
+    // threads[17] ... rss-pages[21].
+    std::fs::write(
+        pid_dir.join("stat"),
+        "12345 (fake) R 1 0 0 0 0 0 0 0 0 0 100 200 0 0 0 0 1 0 0 0 7 0\n",
+    )
+    .expect("stat fixture");
+    let snapshot = snapshot_tree_with_proc(12345, &proc_dir);
+    assert!(
+        !snapshot.missing.contains(&"rss_bytes"),
+        "a parsed stat is measured, not missing: {:?}",
+        snapshot.missing
+    );
+    let page = rustix::param::page_size() as u64;
+    assert_eq!(
+        snapshot.total_rss_bytes,
+        7 * page,
+        "7 resident pages at the kernel page size"
+    );
+}

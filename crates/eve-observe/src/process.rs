@@ -40,8 +40,12 @@ pub struct TreeSnapshot {
     pub total_rss_bytes: u64,
 }
 
+/// Host page size in bytes, asked of the kernel rather than assumed:
+/// `/proc/<pid>/stat` reports RSS in pages and never reports the page
+/// size, so a hardcoded 4096 fabricates the metric on hosts with 16
+/// KiB or 64 KiB pages while `missing` claims nothing is missing.
 fn page_size() -> u64 {
-    4096
+    rustix::param::page_size() as u64
 }
 
 /// Parses `/proc/<pid>/stat`: comm may contain spaces/parens, so split
