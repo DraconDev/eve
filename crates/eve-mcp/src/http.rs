@@ -190,10 +190,16 @@ impl HttpConn {
             self.target.port,
             deadline.saturating_sub(started.elapsed()),
         ) {
-            Ok(addr) => match TcpStream::connect_timeout(&addr, deadline) {
-                Ok(s) => stream = Some(s),
-                Err(error) => dial_error = error.to_string(),
-            },
+            Ok(addr) => {
+                // The dial shares the operation's remaining budget:
+                // resolve already spent part of it, so dialing with
+                // the full deadline could spend up to twice it.
+                let remaining = deadline.saturating_sub(started.elapsed());
+                match TcpStream::connect_timeout(&addr, remaining) {
+                    Ok(s) => stream = Some(s),
+                    Err(error) => dial_error = error.to_string(),
+                }
+            }
             Err(error) => return Err(McpError::Transport(format!("http {server}: {}", error))),
         }
         let mut stream = stream.ok_or_else(|| {
@@ -358,8 +364,11 @@ impl HttpConn {
         }
         request.push_str("\r\n");
         request.push_str(line);
-        let addr = resolve_within(&self.target.host, self.target.port, deadline)?;
-        let stream = TcpStream::connect_timeout(&addr, deadline).map_err(|error| {
+        // Resolve and dial share the one operation deadline: each
+        // spends only what the other has left.
+        let dial_budget = deadline.saturating_sub(started.elapsed());
+        let addr = resolve_within(&self.target.host, self.target.port, dial_budget)?;
+        let stream = TcpStream::connect_timeout(&addr, dial_budget).map_err(|error| {
             McpError::Transport(format!("http {}: connect failed: {error}", self.server))
         })?;
         let remaining = deadline.saturating_sub(started.elapsed());
