@@ -6,6 +6,7 @@
 //! lives in `eve-fanout`; this module is the host's half: which program a
 //! worker is, and what an operator is told when one dies.
 
+use crate::session::live_session_id;
 use eve_fanout::{
     Fanout, FanoutConfig, FanoutReport, StopFlag, WorkerOutcome, WorkerProgram, WorkerSpec,
 };
@@ -205,13 +206,14 @@ pub fn report_lines(report: &FanoutReport) -> Vec<String> {
 /// Projects the durable worker record of a session root for a reader (the
 /// CLI fan-out status path; the retired workbench route read it before —
 /// see `docs/design/web-retirement.md`). A root that never ran a fan-out
-/// reads as empty and creates nothing. Covered by the session fan-out
-/// tests; the `allow` is for non-test builds where no production caller
-/// names it yet.
+/// reads as empty and creates nothing. The parent is the root's live
+/// session, not the opening default: a `/new` sibling root whose live id
+/// is `chat-1` reads back its own workers instead of attributing every
+/// row to `chat`. Covered by the session fan-out tests; the `allow` is
+/// for non-test builds where no production caller names it yet.
 #[allow(dead_code)]
 pub fn worker_rows(root: &Path) -> Result<Vec<eve_fanout::WorkerStatus>, String> {
-    let parent =
-        eve_core::SessionId::new("chat").map_err(|error| format!("session identity: {error}"))?;
+    let parent = live_session_id(root);
     eve_fanout::read_workers(root, &parent).map_err(|error| error.to_string())
 }
 
