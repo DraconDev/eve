@@ -10,5 +10,8 @@ Rules: only the build machine's target counts as validated;
 adding a platform means running its runner on that hardware and
 recording the result here. No cross-compilation claims without
 execution. WASM bundle (`eve-wasm-*.tar.gz`) is
-platform-independent and smokes everywhere via the preamble check
-in `dist/smoke.sh`.
+platform-independent and smokes on POSIX runners via the preamble check
+in `dist/smoke.sh`. The Windows runner never smokes: it builds, probes
+`--version`, and checks the install channel only, and `dist/smoke.sh`
+itself requires Bash plus GNU tooling, so there is no Windows smoke path
+in the shipped scripts.

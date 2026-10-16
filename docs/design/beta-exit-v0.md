@@ -104,8 +104,9 @@ this channel.
 
 ## Docs site (`dist/site.sh`)
 
-Python3 stdlib-only generator: walks `docs/*.md` (+ root
-`README` if present), emits one HTML page per file with a
+Python3 stdlib-only generator: walks `docs`, `docs/design`,
+`docs/community`, `docs/release`, `dist`, and `dist/runners`
+(+ root `README` if present), emits one HTML page per file with a
 minimal deterministic markdown subset (headers, code fences,
 lists, paragraphs, inline code), plus an index. Output to
 `dist/site/` (generated, not committed). Served locally with
