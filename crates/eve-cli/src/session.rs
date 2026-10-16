@@ -8222,7 +8222,7 @@ pub(crate) fn write_model_cache(provider: &str, ids: &[String]) -> std::io::Resu
         // and `discover_live` silently drops (echo fallback forever).
         cached.push_str(&eve_provider::esc(id));
     }
-    cached.push_str("]");
+    cached.push(']');
     let mut destructive: Vec<String> = read_catalog_destructive(provider).into_iter().collect();
     if !destructive.is_empty() {
         destructive.sort();
