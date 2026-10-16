@@ -1008,12 +1008,13 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Mcp,
             &[],
             CommandCategory::Session,
-            // Argv-only on purpose: a probe drives a server the
-            // operator names headless with no human in the loop, and
-            // its report is for an operator wiring that server up.
-            CommandSurface::Argv,
-            "probe a stdio MCP server: handshake, capabilities, one call",
-            "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]",
+            // Both: the argv probe drives a named server headless,
+            // while `/mcp` connects one into the live session. The
+            // session verbs never spawn silently — connect names its
+            // binary the way the probe does.
+            CommandSurface::Both,
+            "probe a stdio MCP server; connect one into this session",
+            "eve mcp probe [--call <tool> [--args <json>]] -- <binary> [args...]; /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>",
         ),
     ]
 }
@@ -1321,9 +1322,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "mcp",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
-                "web", "worker",
+                "auth", "chat", "eval", "exec", "goals", "list", "login", "logout", "models",
+                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
+                "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

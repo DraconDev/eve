@@ -14,6 +14,7 @@ use eve_frontend::view::{
 };
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
+use eve_plugin_api::registry::{Activator, Disposable, Registry};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -383,6 +384,36 @@ fn resolve_workspace_edit(root: &std::path::Path, path: &str) -> Result<PathBuf,
     Ok(target)
 }
 
+/// One connected MCP server: the live client plus its negotiated tool
+/// list, cached at connect time so catalog rebuilds never re-list.
+#[derive(Debug)]
+pub(crate) struct McpConn {
+    client: eve_mcp::McpClient,
+    tools: Vec<eve_mcp::McpTool>,
+}
+
+/// MCP servers connected this session, shared with the executor: the
+/// clients outlive any single loop open, so a catalog-changing reopen
+/// never drops a live server child.
+pub(crate) type SharedMcp = Rc<RefCell<BTreeMap<String, McpConn>>>;
+
+/// Activation handle for MCP contributions: the tools are already
+/// live in their server processes, so activation commits nothing.
+#[derive(Debug)]
+struct McpHandle {
+    server: String,
+}
+
+impl Disposable for McpHandle {
+    fn describe(&self) -> String {
+        format!("mcp server {}", self.server)
+    }
+
+    fn dispose(self: Box<Self>) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub(crate) struct ChatExecutor {
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     limits: Rc<RefCell<ShellLimits>>,
@@ -398,6 +429,7 @@ pub(crate) struct ChatExecutor {
     sandbox: Rc<RefCell<Sandbox>>,
     loadout_catalog: ToolCatalog,
     loadout: Option<ActiveLoadout>,
+    mcp: SharedMcp,
 }
 
 impl eve_loop::ToolExecutor for ChatExecutor {
@@ -412,6 +444,35 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         // never present the previous turn's text.
         self.last_output.borrow_mut().clear();
         self.applied_edits.borrow_mut().clear();
+        // MCP tools dispatch before the loadout check: their names
+        // live in the merged loop catalog (so the gate approves them
+        // like any cataloged tool), but no loadout owns them.
+        if let Some(rest) = name.strip_prefix("mcp/") {
+            let server = rest.split('/').next().unwrap_or_default();
+            let mut conns = self.mcp.borrow_mut();
+            let Some(conn) = conns.get_mut(server) else {
+                self.calls.borrow_mut().push((name.to_string(), false));
+                // Unreachable through the loop (the gate denies
+                // tools its catalog no longer lists), but a direct
+                // executor caller still gets a refusal, not a panic.
+                return Err(eve_loop::ToolError::Unavailable(
+                    "MCP server disconnected mid-session",
+                ));
+            };
+            let args_text = std::str::from_utf8(args)
+                .map_err(|_| eve_loop::ToolError::Failed(b"args not UTF-8".to_vec()))?;
+            match conn.client.execute(name, args_text) {
+                Ok(output) => {
+                    self.calls.borrow_mut().push((name.to_string(), true));
+                    *self.last_output.borrow_mut() = output.clone();
+                    return Ok(output);
+                }
+                Err(error) => {
+                    self.calls.borrow_mut().push((name.to_string(), false));
+                    return Err(eve_loop::ToolError::Failed(error.to_string().into_bytes()));
+                }
+            }
+        }
         if name != SHELL_TOOL && name != EDIT_TOOL && self.loadout_catalog.get(name).is_none() {
             self.calls.borrow_mut().push((name.to_string(), false));
             return Err(eve_loop::ToolError::Unavailable(
@@ -528,6 +589,52 @@ impl eve_plugin_api::approval::Approver for OneShot {
             .take()
             .ok_or_else(|| "no pending approval answer".to_string())
     }
+}
+
+/// Builds the MCP tool catalog from the connected servers' cached tool
+/// lists: one staged plugin (`mcp`) with one contribution per mapped
+/// tool, activated once with one handle per contribution (the registry
+/// requires arity). Empty when nothing is connected, so the merge in
+/// every loop open is an identity until `/mcp connect` stages a server.
+fn mcp_catalog_for(
+    conns: &BTreeMap<String, McpConn>,
+) -> Result<eve_plugin_api::approval::ToolCatalog, String> {
+    use eve_plugin_api::registry::Registry;
+    let mut contributions = Vec::new();
+    let mut descriptors = Vec::new();
+    for (server, conn) in conns {
+        for tool in &conn.tools {
+            contributions.push(eve_mcp::contribution(server, tool));
+            descriptors.push(eve_mcp::descriptor(server, tool));
+        }
+    }
+    if contributions.is_empty() {
+        return Ok(ToolCatalog::default());
+    }
+    let mut registry = Registry::new();
+    let id = eve_core::PluginId::new("mcp").expect("static plugin id");
+    let staged = registry
+        .stage(id, contributions)
+        .map_err(|error| format!("mcp tools stage: {error}"))?;
+    // One activator per contribution (the registry requires arity);
+    // the tools already live in their server processes, so the
+    // handles commit nothing.
+    let activators: Vec<Activator> = staged
+        .manifest()
+        .contributions
+        .iter()
+        .map(|contribution| {
+            let server = contribution.name.clone();
+            let activator: Activator =
+                Box::new(move || Ok(Box::new(McpHandle { server }) as Box<dyn Disposable>));
+            activator
+        })
+        .collect();
+    registry
+        .activate(staged, activators)
+        .map_err(|error| format!("mcp tools activate: {error}"))?;
+    ToolCatalog::build(&registry, descriptors)
+        .map_err(|error| format!("mcp catalog build: {error}"))
 }
 
 /// Builds the chat tool catalog: one committed `tool/shell` owned
@@ -2313,6 +2420,10 @@ pub(crate) struct ChatSession {
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
+    /// MCP servers connected this session, shared with the executor
+    /// (see [`SharedMcp`]): `/mcp connect` stages them, every loop
+    /// open merges their tools into the gated catalog.
+    mcp: SharedMcp,
     /// In-flight follow-up chain for the current submitted line
     /// (`None` when no chain runs). A pending approval pauses the
     /// chain in place; the answer resumes or ends it.
@@ -2430,6 +2541,10 @@ impl ChatSession {
                     "test host catalog; subprocess activation is exercised by the production gate"
                         .to_string(),
             });
+        // No servers are connected at open; the map starts empty and
+        // `/mcp connect` fills it, with every later loop open merging
+        // whatever it holds.
+        let mcp: SharedMcp = Rc::new(RefCell::new(BTreeMap::new()));
         let agent_loop = Self::open_loop(
             root,
             &Self::initial_session_id(),
@@ -2441,6 +2556,7 @@ impl ChatSession {
             &sandbox,
             destructive_ask,
             active_loadout,
+            &mcp,
         )?;
         let recovery_notice = agent_loop.recovery_notice();
         let goals = Some(open_goal_ledger(root)?);
@@ -2504,6 +2620,7 @@ impl ChatSession {
             loadout_status,
             name: String::new(),
             tool_defs,
+            mcp,
             followup: None,
             turn_buffer: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
@@ -3361,6 +3478,7 @@ impl ChatSession {
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
+        mcp: &SharedMcp,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         Self::open_loop_direct(
             root,
@@ -3373,6 +3491,7 @@ impl ChatSession {
             sandbox,
             destructive_ask,
             loadout,
+            mcp,
         )
     }
 
@@ -3384,6 +3503,81 @@ impl ChatSession {
     /// loudly afterwards. Only restores use this — fresh opens fail
     /// fast so a wedged session says so immediately.
     #[allow(clippy::too_many_arguments)]
+    /// Reopens the loop on the live root after the MCP server set
+    /// changed, through the same park-swap the restore path uses: the
+    /// session lock refuses same-process double-opens, so the
+    /// replacement opens on a park dir first, swaps in, drops the old
+    /// loop, and only then opens the live root. The journal is never
+    /// rewritten — only the approving catalog, the executor dispatch
+    /// map (shared, so clients survive), and the provider-facing tool
+    /// schemas change.
+    fn reopen_loop_for_mcp(&mut self) -> Result<(), String> {
+        let session_id = self.agent_loop.session_id().clone();
+        let root = self.root.clone();
+        let rule = self.policy_rule;
+        let park = std::env::temp_dir().join(format!(
+            "eve-mcp-park-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duty| duty.as_nanos())
+                .unwrap_or(0),
+            RESTORE_PARK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&park)
+            .map_err(|error| format!("mcp park {}: {error}", park.display()))?;
+        let parked = Self::open_loop_settled(
+            &park,
+            &session_id,
+            &self.queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.applied_edits,
+            &self.sandbox,
+            self.destructive_ask,
+            None,
+            &self.mcp,
+        );
+        let parked = match parked {
+            Ok(parked) => parked,
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&park);
+                return Err(reason);
+            }
+        };
+        let old_loop = std::mem::replace(&mut self.agent_loop, parked);
+        drop(old_loop);
+        let fresh = Self::open_loop_settled(
+            &root,
+            &session_id,
+            &self.queue,
+            &self.calls,
+            &self.shell_limits,
+            &self.shell_output,
+            &self.applied_edits,
+            &self.sandbox,
+            self.destructive_ask,
+            Some(&self.project_dir),
+            &self.mcp,
+        );
+        let _ = std::fs::remove_dir_all(&park);
+        match fresh {
+            Ok(fresh) => {
+                self.agent_loop = fresh;
+                // The provider offers exactly what the new loop
+                // gates: re-derive the schemas from the live catalog
+                // rather than trusting the pre-reopen list.
+                self.tool_defs = provider_tools(self.agent_loop.catalog());
+                // A fresh loop is built Allow, so the operator's rule
+                // is re-applied the way every other reopen does.
+                self.apply_policy_rule(rule);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn open_loop_settled(
         root: &Path,
         session: &eve_core::SessionId,
@@ -3395,6 +3589,7 @@ impl ChatSession {
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout_root: Option<&Path>,
+        mcp: &SharedMcp,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         let start = std::time::Instant::now();
         loop {
@@ -3428,6 +3623,7 @@ impl ChatSession {
                 sandbox,
                 destructive_ask,
                 loadout,
+                mcp,
             ) {
                 Ok(loop_) => return Ok(loop_),
                 Err(error)
@@ -3462,6 +3658,7 @@ impl ChatSession {
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
+            &self.mcp,
         )
     }
 
@@ -3612,6 +3809,7 @@ impl ChatSession {
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
+            &self.mcp,
         ) {
             Ok(loop_) => Ok((root, loop_, queue)),
             Err(error) => {
@@ -3633,6 +3831,7 @@ impl ChatSession {
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
         loadout: Option<ActiveLoadout>,
+        mcp: &SharedMcp,
     ) -> Result<AgentLoop<QueueProvider, ChatExecutor>, String> {
         use eve_core::segments::AdmissionConfig;
         // The session a root journals into is the one the first
@@ -3651,6 +3850,12 @@ impl ChatSession {
             .as_ref()
             .map(|active| active.catalog().clone())
             .unwrap_or_default();
+        // MCP tools merge last: a connected server whose tool name
+        // collides with chat or loadout refuses at connect time, and
+        // the merge re-checks on every open so a collision can never
+        // slip in through a reopen.
+        let mcp_catalog =
+            mcp_catalog_for(&mcp.borrow()).map_err(|error| format!("mcp catalog: {error}"))?;
         // The gate is shape-based (EVE-85): a single flag covers the
         // static four and every classified dynamic catalog name at
         // once, so no per-tool pin list is constructed or maintained
@@ -3672,7 +3877,9 @@ impl ChatSession {
             },
             chat_catalog()
                 .merge(&loadout_catalog)
-                .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?,
+                .map_err(|error| format!("chat/loadout catalog merge failed: {error}"))?
+                .merge(&mcp_catalog)
+                .map_err(|error| format!("mcp catalog merge failed: {error}"))?,
             policy,
             LoopConfig {
                 max_turns: 1024,
@@ -3695,6 +3902,7 @@ impl ChatSession {
                 sandbox: Rc::clone(sandbox),
                 loadout_catalog: loadout_catalog.clone(),
                 loadout,
+                mcp: Rc::clone(mcp),
             },
             QueueProvider {
                 queue: Rc::clone(queue),
@@ -5383,6 +5591,10 @@ impl ChatSession {
                 let rest = line.strip_prefix("/fanout").unwrap_or("").trim_start();
                 self.cmd_fanout(rest);
             }
+            CommandId::Mcp => {
+                let rest = line.strip_prefix("/mcp").unwrap_or("").trim_start();
+                self.cmd_mcp(rest);
+            }
             CommandId::Cancel => self.cmd_cancel(),
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
@@ -5423,7 +5635,6 @@ impl ChatSession {
             | CommandId::Run
             | CommandId::List
             | CommandId::Eval
-            | CommandId::Mcp
             | CommandId::Goals
             // A queue run drives the session headless with no human in
             // the loop; typing `/queue` inside the session it would
@@ -5907,6 +6118,7 @@ impl ChatSession {
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
+            &self.mcp,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -5968,6 +6180,9 @@ impl ChatSession {
         // `persist_ui_state()` would write the old rule into the new root's
         // `session.cache`. `switch_to_session`/`cmd_restore` both re-apply.
         self.apply_policy_rule(self.policy_rule);
+        // Connected MCP servers follow the session object across
+        // `/new`; the offered schemas follow the live catalog.
+        self.tool_defs = provider_tools(self.agent_loop.catalog());
         self.view.push_system(&format!(
             "new session {session} in {root}; {previous} left on disk",
             session = plan.session,
@@ -6518,6 +6733,167 @@ impl ChatSession {
     /// it settles. Every worker runs the same brief in v0 -- what
     /// each one gets is its own durable identity, its own session
     /// root, and its own fresh context.
+    /// `/mcp connect -- <binary> [args...] | list | disconnect <server>`.
+    ///
+    /// Connected servers stage their negotiated tools into the gated
+    /// catalog (so the model can call them under the same approval
+    /// policy as every other tool) and into the executor dispatch map.
+    /// Staging changes the catalog, so connect and disconnect reopen
+    /// the loop through the park-swap path — the journal is untouched,
+    /// only the approving catalog and the executor change.
+    fn cmd_mcp(&mut self, rest: &str) {
+        const USAGE: &str =
+            "usage: /mcp connect -- <binary> [args...] | /mcp list | /mcp disconnect <server>";
+        let rest = rest.trim();
+        if rest == "list" || rest.is_empty() {
+            let conns = self.mcp.borrow();
+            if conns.is_empty() {
+                self.view.push_system("no MCP servers connected");
+            } else {
+                for (name, conn) in conns.iter() {
+                    let tools: Vec<String> = conn
+                        .tools
+                        .iter()
+                        .map(|tool| eve_mcp::mapped_name(name, &tool.name))
+                        .collect();
+                    self.view.push_system(&format!(
+                        "mcp: {name} ({} tool(s)): {}",
+                        tools.len(),
+                        tools.join(", ")
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(server) = rest.strip_prefix("disconnect").map(str::trim) {
+            if server.is_empty() || server.contains(char::is_whitespace) {
+                self.view.show_error(USAGE);
+                return;
+            }
+            let removed = self.mcp.borrow_mut().remove(server);
+            let Some(conn) = removed else {
+                self.view
+                    .show_error(&format!("mcp: no connected server {server:?}"));
+                return;
+            };
+            conn.client.shutdown();
+            match self.reopen_loop_for_mcp() {
+                Ok(()) => self
+                    .view
+                    .push_system(&format!("mcp: disconnected {server}")),
+                Err(error) => self.view.show_error(&format!(
+                    "mcp: disconnected {server} but the loop would not reopen: {error}"
+                )),
+            }
+            return;
+        }
+        if let Some(tail) = rest.strip_prefix("connect").map(str::trim) {
+            let argv: Vec<String> = tail.split_whitespace().map(str::to_string).collect();
+            let parsed = match crate::mcp::parse_probe(argv) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.view.show_error(&format!("mcp connect: {error}"));
+                    return;
+                }
+            };
+            if parsed.call.is_some() {
+                self.view
+                    .show_error("mcp connect takes no --call; connect first, then ask");
+                return;
+            }
+            let name = parsed
+                .binary
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("mcp")
+                .to_string();
+            if self.mcp.borrow().contains_key(&name) {
+                self.view
+                    .show_error(&format!("mcp: server {name:?} is already connected"));
+                return;
+            }
+            let binary = match parsed.binary.to_str() {
+                Some(binary) => binary.to_string(),
+                None => {
+                    self.view
+                        .show_error("mcp connect: server binary is not UTF-8");
+                    return;
+                }
+            };
+            let args: Vec<&str> = parsed.args.iter().map(String::as_str).collect();
+            let mut client =
+                match eve_mcp::McpClient::spawn_stdio(&name, &binary, &args, Default::default()) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        self.view.show_error(&format!(
+                            "mcp: spawn {}: {error}",
+                            parsed.binary.display()
+                        ));
+                        return;
+                    }
+                };
+            if let Err(error) = client.negotiate() {
+                self.view
+                    .show_error(&format!("mcp: handshake with {name}: {error}"));
+                return;
+            }
+            let tools = match client.list_tools() {
+                Ok(tools) => tools,
+                Err(error) => {
+                    self.view
+                        .show_error(&format!("mcp: tools/list on {name}: {error}"));
+                    return;
+                }
+            };
+            // Collision check before committing: a server whose tool
+            // name shadows the live catalog refuses here, with the
+            // spawned child dropped — never half-connected. The
+            // reopen's merge re-checks, so this stays defense in
+            // depth rather than the only guard.
+            for tool in &tools {
+                let mapped = eve_mcp::mapped_name(&name, &tool.name);
+                if self.agent_loop.catalog().get(&mapped).is_some() {
+                    drop(client);
+                    self.view.show_error(&format!(
+                        "mcp: {mapped:?} collides with a cataloged tool; not connected"
+                    ));
+                    return;
+                }
+            }
+            self.mcp.borrow_mut().insert(
+                name.clone(),
+                McpConn {
+                    client,
+                    tools: tools.clone(),
+                },
+            );
+            let count = tools.len();
+            match self.reopen_loop_for_mcp() {
+                Ok(()) => self.view.push_system(&format!(
+                    "mcp: connected {name} ({count} tool(s)); model-callable this turn"
+                )),
+                Err(error) => {
+                    // Roll back the map entry and reopen the
+                    // original catalog: a failed reopen must not
+                    // strand a server the loop cannot see.
+                    if let Some(conn) = self.mcp.borrow_mut().remove(&name) {
+                        conn.client.shutdown();
+                    }
+                    match self.reopen_loop_for_mcp() {
+                        Ok(()) => self.view.show_error(&format!(
+                            "mcp: {name} refused ({error}); nothing connected"
+                        )),
+                        Err(rollback) => self.view.show_error(&format!(
+                            "mcp: {name} refused ({error}) and the rollback reopen failed ({rollback}); restart the session"
+                        )),
+                    }
+                }
+            }
+            return;
+        }
+        self.view.show_error(USAGE);
+    }
+
     fn cmd_fanout(&mut self, rest: &str) {
         const USAGE: &str = "usage: /fanout <workers> <task words...>";
         let (count, task) = match rest.find(char::is_whitespace) {
@@ -7475,6 +7851,7 @@ impl ChatSession {
             &self.sandbox,
             self.destructive_ask,
             None,
+            &self.mcp,
         );
         let parked = match parked {
             Ok(parked) => parked,
@@ -7504,6 +7881,7 @@ impl ChatSession {
                 // Re-apply the restored default through the gate so
                 // the shell pin survives the reopen.
                 self.apply_policy_rule(rule);
+                self.tool_defs = provider_tools(self.agent_loop.catalog());
             }
             Err(reason) => {
                 // The replacement may have failed after partially
@@ -7728,6 +8106,7 @@ impl ChatSession {
             &self.sandbox,
             self.destructive_ask,
             Some(&self.project_dir),
+            &self.mcp,
         ) {
             Ok(fresh) => fresh,
             Err(error) => {
@@ -7756,6 +8135,9 @@ impl ChatSession {
         let old_loop = std::mem::replace(&mut self.agent_loop, fresh_loop);
         drop(old_loop);
         self.root = entry.root.clone();
+        // Connected MCP servers follow the switch; the offered
+        // schemas follow the live catalog.
+        self.tool_defs = provider_tools(self.agent_loop.catalog());
         self.goals = Some(fresh_goals);
         self.checkpoints = fresh_checkpoints;
         // Per-session accumulators reset onto the new journal, as
@@ -12029,6 +12411,116 @@ mod tests {
     /// all the way to three divergences. The report must name #0 and
     /// #1, elide the rest, and never take the mismatch branch.
     #[test]
+    /// `/mcp` drives a real server end to end inside the session:
+    /// connect negotiates fixture-mcp and stages its tools, a model
+    /// turn calling `mcp/fixture-mcp/echo` settles through the same
+    /// gate-and-executor path as every cataloged tool, and disconnect
+    /// unstages. The scripted provider emits the ToolCall the way a
+    /// model would; the loop, gate, and executor cannot tell.
+    #[test]
+    fn mcp_connect_call_and_disconnect_drive_fixture_mcp() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let fixture = eve_test_support::binaries::sibling_bin("fixture-mcp");
+        type_line(
+            &mut session,
+            &format!("/mcp connect -- {} good", fixture.display()),
+        );
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("connected fixture-mcp")),
+            "connect negotiates and reports: {systems:?}"
+        );
+        type_line(&mut session, "/mcp list");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("mcp/fixture-mcp/echo")),
+            "list names the staged tool: {systems:?}"
+        );
+        // The staged tool is offered to the provider: the schemas
+        // re-derived at reopen carry it.
+        assert!(
+            session
+                .tool_defs
+                .iter()
+                .any(|def| def.name == "mcp/fixture-mcp/echo"),
+            "tool_defs offer the staged tool"
+        );
+        // A model turn calling it settles the fixture echo.
+        let turns = vec![sse_tool_turn(
+            "calling echo",
+            "call-1",
+            "mcp/fixture-mcp/echo",
+            "{\"text\":\"alpha-ok\"}",
+        )];
+        let (base_url, _bodies, server) = script_server(turns);
+        session.live = Some(mock_live_on("m1", &base_url));
+        session.submit_with_pump("use the mcp echo", &mut |_: &ChatView| {}, &mut NullPump);
+        server.join().expect("the scripted turn drains");
+        let shown: String = session
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.contains("alpha-ok"),
+            "the fixture echo settles into the view: {shown:?}"
+        );
+        type_line(&mut session, "/mcp disconnect fixture-mcp");
+        let systems = system_lines(&session);
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("disconnected fixture-mcp")),
+            "disconnect reports: {systems:?}"
+        );
+        assert!(
+            !session
+                .tool_defs
+                .iter()
+                .any(|def| def.name == "mcp/fixture-mcp/echo"),
+            "disconnect unstages the tool from the offered schemas"
+        );
+        type_line(&mut session, "/mcp list");
+        assert!(
+            system_lines(&session)
+                .iter()
+                .any(|line| line.contains("no MCP servers connected")),
+            "list is empty again"
+        );
+    }
+
+    /// `/mcp connect` refuses loudly: unknown servers, relative
+    /// binaries, and duplicate connects never touch the loop.
+    #[test]
+    fn mcp_connect_refuses_loudly() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let before = session.tool_defs.len();
+        type_line(&mut session, "/mcp connect -- /nonexistent/fixture-mcp");
+        type_line(&mut session, "/mcp connect -- rel/bin");
+        type_line(&mut session, "/mcp bogus");
+        type_line(&mut session, "/mcp disconnect ghost");
+        assert_eq!(
+            session.tool_defs.len(),
+            before,
+            "refused connects change nothing"
+        );
+        assert!(
+            !session
+                .tool_defs
+                .iter()
+                .any(|def| def.name.starts_with("mcp/")),
+            "no MCP tool staged by a refusal"
+        );
+    }
+
     fn a_diff_reports_at_most_two_divergences_then_elides() {
         let dir = scratch();
         let turns = vec![
@@ -12292,7 +12784,7 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "resume"],
+            vec!["fanout", "help", "mcp", "resume"],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
@@ -17773,6 +18265,7 @@ mod tests {
             })),
             loadout_catalog: ToolCatalog::default(),
             loadout: None,
+            mcp: Rc::new(RefCell::new(BTreeMap::new())),
         };
         let ctx = eve_loop::ExecutorCtx::for_tests();
         for method in eve_goals::METHODS {

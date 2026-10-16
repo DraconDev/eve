@@ -71,6 +71,14 @@ priority.
 - `/undo` — reverts the view to before the last user line.
   View-only by design: the journal is append-only truth, so the
   notice names `/resume` (restore) and `/diff` (show the gap).
+- `/mcp connect -- <binary> [args...] | list | disconnect <server>` —
+  connect negotiates a stdio MCP server and stages its tools into
+  the gated catalog (model-callable under the same approval policy),
+  list names the staged `mcp/<server>/<tool>` entries, disconnect
+  unstages. Staging changes the catalog, so connect and disconnect
+  reopen the loop on the untouched journal; a refused connect
+  changes nothing (`mcp_connect_call_and_disconnect_drive_fixture_mcp`,
+  `mcp_connect_refuses_loudly`).
 - `/copy` — hand the last assistant message to the copy seam
   (`eve_core::copy_seam::copy_to_clipboard`). On a real terminal
   the seam returns an OSC 52 `c` payload; the CLI writes

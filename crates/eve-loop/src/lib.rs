@@ -372,6 +372,10 @@ pub struct AgentLoop<P, E> {
     session: SessionId,
     branch: BranchId,
     gate: ApprovalGate,
+    /// The merged catalog the gate was built from, kept so hosts can
+    /// re-derive provider-facing schemas after a reopen. Cloned at
+    /// open; the gate owns the approving copy.
+    catalog: ToolCatalog,
     executor: E,
     provider: P,
     config: LoopConfig,
@@ -425,7 +429,8 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
             writer,
             session,
             branch,
-            gate: ApprovalGate::new(catalog, policy),
+            gate: ApprovalGate::new(catalog.clone(), policy),
+            catalog,
             executor,
             provider,
             config,
@@ -551,6 +556,14 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// Names currently exposed through the approval catalog.
     pub fn tool_names(&self) -> Vec<String> {
         self.gate.tool_names()
+    }
+
+    /// The merged catalog this loop approves and executes against.
+    /// Hosts re-derive provider-facing schemas from it after any
+    /// reopen, so the offered tools can never drift from the gated
+    /// ones.
+    pub fn catalog(&self) -> &ToolCatalog {
+        &self.catalog
     }
 
     /// Tools approved for this session so far (asked and allowed).
