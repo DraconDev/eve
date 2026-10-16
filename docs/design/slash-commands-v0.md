@@ -62,11 +62,12 @@ priority.
   line is missing or nine, which is the difference between a stale view
   and a broken journal (`a_length_mismatch_reports_both_sides_counts`).
 
-  The excerpt bound and the two-report cap are **not** checked, having
-  been probed: reaching them needs two assistant lines of equal length
-  but different content, and every route through the CLI yields a
-  length mismatch instead, because `/undo` removes a whole exchange.
-  They are a code-level guarantee from here rather than a tested one.
+  The excerpt bound and the two-report cap **are** checked
+  (`a_diff_divergence_is_reported_through_the_excerpt_bound`,
+  `a_diff_reports_at_most_two_divergences_then_elides`): the route is
+  scripted turns plus a view-only `append_chunk` after each one, which
+  diverges the view at equal counts where `/undo` would have produced
+  a length mismatch instead.
 - `/undo` — reverts the view to before the last user line.
   View-only by design: the journal is append-only truth, so the
   notice names `/resume` (restore) and `/diff` (show the gap).

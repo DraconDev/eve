@@ -11893,12 +11893,10 @@ mod tests {
     /// a broken journal. Both sides are asserted, and asserted against
     /// a session whose two are known to differ by exactly one turn.
     ///
-    /// The per-side excerpt bound and the two-report cap are **not**
-    /// pinned, having been probed: reaching them needs two assistant
-    /// lines of equal length but different content, and every route
-    /// through the CLI produces a length mismatch instead, because
-    /// `/undo` removes a whole exchange. They are a code-level
-    /// guarantee from here, not a checked one.
+    /// The per-side excerpt bound and the two-report cap are pinned by
+    /// the two fixtures below, reached through scripted turns plus a
+    /// view-only `append_chunk` after each one — equal counts, where
+    /// every CLI route produces a length mismatch instead.
     #[test]
     fn a_length_mismatch_reports_both_sides_counts() {
         let dir = scratch();
@@ -11941,6 +11939,142 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("view matches journal")),
             "and resuming closes the gap the counts described"
+        );
+    }
+
+    /// `/diff` reports divergent lines through the 120-char `excerpt`
+    /// bound, and the bound is on characters, not bytes.
+    ///
+    /// The unit half pins `excerpt` itself: short text passes through
+    /// untouched, exactly 120 chars carries no ellipsis, and anything
+    /// longer is cut at 120 characters with a `…` marker — including
+    /// multibyte text, where a byte cut would split a character. The
+    /// integration half proves the report path actually uses it: one
+    /// scripted turn journals a 200-char reply, a view-only suffix
+    /// diverges the view at equal counts, and `/diff` shows the
+    /// truncated excerpt rather than the whole line.
+    #[test]
+    fn a_diff_divergence_is_reported_through_the_excerpt_bound() {
+        assert_eq!(excerpt("short"), "short", "short text is untouched");
+        let exactly: String = "a".repeat(120);
+        assert_eq!(
+            excerpt(&exactly),
+            exactly,
+            "exactly 120 chars carries no ellipsis"
+        );
+        let long: String = "b".repeat(121);
+        let cut = excerpt(&long);
+        assert_eq!(
+            cut.chars().count(),
+            121,
+            "121 chars become 120 plus the marker: {cut:?}"
+        );
+        assert!(
+            cut.ends_with('…') && !cut.contains(&long),
+            "the full 121-char text never survives the cut: {cut:?}"
+        );
+        let wide: String = "é".repeat(200);
+        let wide_cut = excerpt(&wide);
+        assert_eq!(
+            wide_cut.chars().count(),
+            121,
+            "multibyte text is cut on a character boundary: {wide_cut:?}"
+        );
+        assert!(
+            wide_cut.ends_with('…'),
+            "and the marker still applies: {wide_cut:?}"
+        );
+
+        let dir = scratch();
+        let reply: String = "c".repeat(200);
+        let turns = vec![sse_text_turn(&reply)];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let mut noop = |_: &ChatView| {};
+        session.submit_with_pump("show me a long line", &mut noop, &mut NullPump);
+        server.join().expect("the scripted turn drains");
+        // Diverge the view without touching the journal: the counts
+        // stay 1-vs-1, so the report must take the excerpt path rather
+        // than the length-mismatch path.
+        session.view.append_chunk("!");
+        type_line(&mut session, "/diff");
+        let systems = system_lines(&session);
+        let divergent = systems
+            .iter()
+            .find(|line| line.contains("divergent assistant"))
+            .unwrap_or_else(|| panic!("a divergence is reported: {systems:?}"));
+        assert!(
+            divergent.contains('…'),
+            "the long line is excerpted, not printed whole: {divergent:?}"
+        );
+        assert!(
+            !divergent.contains(&reply),
+            "the full 200-char reply never reaches the report: {divergent:?}"
+        );
+        assert!(
+            !systems.iter().any(|line| line.contains("mismatch")),
+            "equal counts take the excerpt path, not mismatch: {systems:?}"
+        );
+    }
+
+    /// `/diff` reports at most two divergent lines, then elides the rest.
+    ///
+    /// The design note said this cap was untestable: reaching it needs
+    /// assistant lines of equal count but different content, and every
+    /// CLI route (`/undo` removes a whole exchange) yields a length
+    /// mismatch instead. The route is scripted turns plus a view-only
+    /// `append_chunk` after each one — the journal keeps the streamed
+    /// text, the view carries one char more, and the counts stay equal
+    /// all the way to three divergences. The report must name #0 and
+    /// #1, elide the rest, and never take the mismatch branch.
+    #[test]
+    fn a_diff_reports_at_most_two_divergences_then_elides() {
+        let dir = scratch();
+        let turns = vec![
+            sse_text_turn("alpha one"),
+            sse_text_turn("bravo two"),
+            sse_text_turn("charlie three"),
+        ];
+        let (base_url, _bodies, server) = script_server(turns);
+        let mut session = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let mut noop = |_: &ChatView| {};
+        for prompt in ["first", "second", "third"] {
+            session.submit_with_pump(prompt, &mut noop, &mut NullPump);
+            session.view.append_chunk("!");
+        }
+        server.join().expect("all three scripted turns drain");
+        type_line(&mut session, "/diff");
+
+        let systems = system_lines(&session);
+        let divergent: Vec<&&str> = systems
+            .iter()
+            .filter(|line| line.contains("divergent assistant"))
+            .collect();
+        assert_eq!(
+            divergent.len(),
+            2,
+            "exactly two divergences are reported: {systems:?}"
+        );
+        assert!(
+            divergent[0].contains("divergent assistant #0")
+                && divergent[1].contains("divergent assistant #1"),
+            "they are the first two in order: {systems:?}"
+        );
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("further divergence elided")),
+            "the third divergence is elided, not silent: {systems:?}"
+        );
+        assert!(
+            !systems
+                .iter()
+                .any(|line| line.contains("divergent assistant #2")),
+            "no third report escapes the cap: {systems:?}"
+        );
+        assert!(
+            !systems.iter().any(|line| line.contains("mismatch")),
+            "equal counts reach the cap path, not mismatch: {systems:?}"
         );
     }
 
