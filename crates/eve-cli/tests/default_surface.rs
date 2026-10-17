@@ -275,6 +275,93 @@ fn a_piped_bare_eve_with_eof_quits_quietly() {
     );
 }
 
+/// Approval answers dispatch only after an explicit `yes` at the
+/// process boundary: with the policy set to ask, an edit call prints
+/// its question, `y` applies it, `n` leaves the file alone, and EOF
+/// refuses visibly. Each answer runs in its own session root so the
+/// three outcomes cannot leak into each other.
+#[test]
+fn piped_chat_approvals_need_an_explicit_yes() {
+    for (answer, expect_changed) in [("y\n", true), ("n\n", false)] {
+        let dir = Scratch::new();
+        let session = dir.path().join("sess");
+        let target = dir.path().join("edit.txt");
+        std::fs::write(&target, "before\n").expect("fixture writes");
+        let commands = format!(
+            "/policy ask\n/edit {} :: before :: after\n{answer}",
+            target.display()
+        );
+        let mut child = Command::new(eve())
+            .args(["chat", session.to_str().expect("path")])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("eve runs");
+        child
+            .stdin
+            .take()
+            .expect("piped stdin")
+            .write_all(commands.as_bytes())
+            .expect("commands write");
+        let output = child.wait_with_output().expect("eve runs");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target reads"),
+            if expect_changed {
+                "after\n"
+            } else {
+                "before\n"
+            },
+            "answer {answer:?} decides the edit"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("[y/n]"),
+            "the question is visible on stderr: {stderr:?}"
+        );
+    }
+
+    // EOF with a question pending refuses without granting anything.
+    let dir = Scratch::new();
+    let session = dir.path().join("sess");
+    let target = dir.path().join("edit.txt");
+    std::fs::write(&target, "before\n").expect("fixture writes");
+    let commands = format!(
+        "/policy ask\n/edit {} :: before :: after\n",
+        target.display()
+    );
+    let mut child = Command::new(eve())
+        .args(["chat", session.to_str().expect("path")])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("eve runs");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(commands.as_bytes())
+        .expect("commands write");
+    let output = child.wait_with_output().expect("eve runs");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("target reads"),
+        "before\n",
+        "EOF refuses the edit"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not approved"),
+        "and the refusal is visible: {stderr:?}"
+    );
+    assert!(
+        !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
+        "no escape byte reaches a pipe or a log"
+    );
+}
+
 /// A failed turn does not stop the loop, but it does fail the run:
 /// the error is actionable on stderr, later prompts still settle,
 /// and the exit status is 1.
