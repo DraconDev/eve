@@ -309,6 +309,61 @@ fn cap_output(mut out: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Starts `command` in `repo` with the directory held open across
+/// spawn, returning the hold for the caller to keep alive through
+/// `spawn`: canonicalize makes the checked and used paths the same
+/// object, and on Linux the open fd pins that object's identity —
+/// the child starts in `/proc/self/fd/N`, so a post-open path swap
+/// cannot redirect it. `O_NOFOLLOW` plus the verify-back (the held
+/// fd must resolve to the canonical path just checked) fails closed
+/// when the path stops naming the checked directory at open time.
+///
+/// The hold deliberately carries no `CLOEXEC`: under the
+/// process-group spawn path a `CLOEXEC` hold is closed before the
+/// child's chdir resolves, failing the spawn with `ENOTDIR`. The
+/// parent drops its copy after `spawn` returns; the child inherits
+/// one read-only directory fd alongside a cwd that already pins the
+/// same directory.
+#[cfg(target_os = "linux")]
+fn start_held(
+    command: &mut std::process::Command,
+    repo: &Path,
+) -> Result<Option<std::fs::File>, RpcError> {
+    use rustix::fs::{open, Mode, OFlags};
+    let canonical = std::fs::canonicalize(repo).map_err(io)?;
+    let fd = open(
+        &canonical,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)
+    .map_err(io)?;
+    use std::os::unix::io::AsRawFd;
+    let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    if std::fs::canonicalize(&proc).map_err(io)? != canonical {
+        return Err(io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "repo changed between check and spawn",
+        )));
+    }
+    command.current_dir(&proc);
+    Ok(Some(std::fs::File::from(fd)))
+}
+
+/// Non-Linux fallback: no `/proc/self/fd` to hold through, so the
+/// child starts in the canonical path and there is no hold to keep
+/// (`None`). Checked and used stay the same object; the residual
+/// swap window is documented, not closed.
+#[cfg(not(target_os = "linux"))]
+fn start_held(
+    command: &mut std::process::Command,
+    repo: &Path,
+) -> Result<Option<std::fs::File>, RpcError> {
+    let canonical = std::fs::canonicalize(repo).map_err(io)?;
+    command.current_dir(&canonical);
+    Ok(None)
+}
+
 /// Runs one git verb with lock-free/pager-free/prompt-free flags, a
 /// bounded output take, and a caller deadline.
 ///
@@ -322,10 +377,13 @@ fn cap_output(mut out: Vec<u8>) -> Vec<u8> {
 /// so no surviving helper can hold the call open.
 fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, RpcError> {
     let mut command = std::process::Command::new(git);
+    // Held across spawn (see `start_held`): the binding outlives
+    // `spawn` below, so the child enters the checked directory
+    // itself, not a re-walked path.
+    let _held = start_held(&mut command, repo)?;
     command
         .arg("--no-pager")
         .args(args)
-        .current_dir(repo)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -545,7 +603,10 @@ fn check_repo(params: &Params) -> Result<std::path::PathBuf, RpcError> {
             token_clean(repo, 400)
         )));
     }
-    Ok(path.to_path_buf())
+    // Canonicalize at check time so the validated path and the
+    // spawned-into path are the same object; the spawn site holds
+    // it across the remaining window.
+    std::fs::canonicalize(path).map_err(io)
 }
 
 fn check_timeout(params: &Params) -> Result<Duration, RpcError> {

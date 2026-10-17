@@ -1169,3 +1169,27 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
          has its pid held by the OS, so its group id must not be signalled"
     );
 }
+
+/// A symlinked workdir resolves to its target: canonicalizing at
+/// check time must not reject legitimate links, and the held spawn
+/// lands in the link target rather than failing on the link.
+#[cfg(unix)]
+#[test]
+fn symlinked_workdir_runs_in_target() {
+    let mut supervised = spawn();
+    let root = workspace("linkdir");
+    let target = root.join("real");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+    let out = call(
+        &mut supervised,
+        &format!(
+            r#"{{"command": "pwd", "workdir": "{}"}}"#,
+            root.join("link").display()
+        ),
+    )
+    .expect("symlinked workdir works");
+    let canonical = std::fs::canonicalize(&target).unwrap();
+    assert_eq!(out, format!("{}\n", canonical.display()).into_bytes());
+    let _ = std::fs::remove_dir_all(&root);
+}

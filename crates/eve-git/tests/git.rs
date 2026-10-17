@@ -1167,3 +1167,24 @@ fn git_timeout_ms_honours_its_range_and_default() {
         "an omitted timeout_ms falls back to the default"
     );
 }
+
+/// A symlinked repo path resolves to its target: canonicalizing at
+/// check time must not reject legitimate links, and the held spawn
+/// stats the link target rather than failing on the link.
+#[cfg(unix)]
+#[test]
+fn symlinked_repo_resolves_to_target() {
+    let git = git_binary();
+    let repo = init_repo(&git, "repolink");
+    // A self-link inside the repo: resolves back to the repo itself,
+    // exercising canonicalize without escaping the fixture root.
+    let link = repo.join("repo-link");
+    std::os::unix::fs::symlink(&repo, &link).unwrap();
+    let mut supervised = spawn(&git);
+    let out = status(&mut supervised, &link);
+    assert!(
+        out.starts_with("branch="),
+        "status through a symlinked repo renders: {out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&repo);
+}
