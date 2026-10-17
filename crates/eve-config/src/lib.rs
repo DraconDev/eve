@@ -800,8 +800,8 @@ pub struct EffectiveConfig {
     pub api_key_env: String,
     /// Connect/send deadline in milliseconds.
     pub connect_timeout_ms: u64,
-    /// Idle-read deadline in milliseconds, clamped to
-    /// [`MAX_IDLE_TIMEOUT_MS`].
+    /// Idle-read deadline in milliseconds, refused outside
+    /// `1..=[`MAX_IDLE_TIMEOUT_MS`]`..
     pub idle_timeout_ms: u64,
     /// Enabled plugin names: merged allowlist minus suggestions
     /// the user layer did not allowlist.
