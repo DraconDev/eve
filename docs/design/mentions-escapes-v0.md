@@ -74,18 +74,26 @@ the transcript.
 Refusals (loud banner, turn aborted, nothing journaled): missing
 or unreadable paths (`missing_mention_refuses_loudly`), directories
 and NUL-bearing (binary) files
-(`directory_and_binary_mentions_refused`).
+(`directory_and_binary_mentions_refused`), paths outside the project
+(`mention_outside_the_project_root_is_refused`), and
+well-known secret basenames anywhere
+(`mention_refuses_secret_file_names`).
 No tilde expansion in v0 (`a_mention_never_expands_a_tilde`); relative
-paths resolve against the **process working directory**, not the session
-root (`a_relative_mention_resolves_against_the_working_directory`).
+paths resolve against the **project root** — the launch directory the
+session captures at open — not the journal root
+(`a_relative_mention_resolves_against_the_working_directory`, whose
+working directory is the project root in tests).
 
-The second is four words in the note and was unpinned, and it decides what
-enters the provider-bound text: a mention of `notes.txt` opens the file
-the user sees in their shell, not a same-named file sitting in the
-session's own directory. Session state lives in a per-session scratch
-directory, so the two bases are separable without staging a decoy or
-changing any global state — the fixture names a bare `Cargo.toml`, which
-exists in the working directory and in no session root.
+Mentions inline file content into the provider-bound text with no
+approval prompt, so the project root is the containment boundary: a
+mention can never name a file outside the project, and bearer-shaped
+files (the eve credentials file, `.env` variants, private keys, netrc)
+refuse even inside the root rather than ship secrets to a provider.
+The journal root is never the base: the loop writer refuses foreign
+files next to the journal, so user files cannot live there — scoping
+to it would admit nothing. The fixture for the boundary stages a
+sibling scratch outside the adopted project root in both the absolute
+and the `..` form.
 
 The tilde rule is a security property, not a parsing convenience. `~` is
 where credentials live — `~/.ssh/id_rsa`, `~/.aws/credentials`,

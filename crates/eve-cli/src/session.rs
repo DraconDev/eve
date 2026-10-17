@@ -4373,7 +4373,7 @@ impl ChatSession {
         }
         // Validate mentions before recording the user note. Refused
         // input must not become durable transcript history.
-        let expanded = match expand_mentions(text) {
+        let expanded = match expand_mentions(&self.project_dir, text) {
             Ok(expanded) => expanded,
             Err(error) => {
                 self.view.show_error(&error);
@@ -9492,20 +9492,64 @@ struct Expanded {
 /// when inlined bytes would pass [`MAX_MENTION_TOTAL_BYTES`].
 /// Missing paths, directories, and binary (NUL-bearing) files
 /// refuse the whole turn — a loud error, never silent half-context.
-fn expand_mentions(line: &str) -> Result<Expanded, String> {
+///
+/// Scope: relative tokens resolve against the project `root` (the
+/// launch directory the session captured at open); absolute tokens
+/// are canonicalized and must land inside `root`, so a mention can
+/// never name a file outside the project. Well-known secret basenames (the eve
+/// credentials file, `.env` variants, private keys, netrc) refuse in
+/// or out of the root: mention content ships to the provider with no
+/// approval prompt, so bearer-shaped files are never inlined.
+fn expand_mentions(root: &std::path::Path, line: &str) -> Result<Expanded, String> {
+    let tokens = mention_tokens(line);
+    // No mentions: the project root stays untouched, so a missing or
+    // unavailable root can never refuse a turn that names no file.
+    if tokens.is_empty() {
+        return Ok(Expanded {
+            text: line.to_string(),
+            mentions: Vec::new(),
+        });
+    }
+    let root = std::fs::canonicalize(root)
+        .map_err(|error| format!("mentions: project root unavailable: {error}"))?;
     let mut mentions: Vec<Mention> = Vec::new();
     let mut total: usize = 0;
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for token in mention_tokens(line) {
+    for token in tokens {
         if seen.contains_key(&token) {
             continue;
         }
-        match std::fs::metadata(&token) {
+        let raw = std::path::Path::new(&token);
+        let candidate = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            root.join(raw)
+        };
+        let target =
+            std::fs::canonicalize(&candidate).map_err(|_| format!("@{token}: cannot read file"))?;
+        if !target.starts_with(&root) {
+            return Err(format!("@{token}: escapes the project root"));
+        }
+        let secret = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_secret_file_name);
+        if secret {
+            let name = target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("?");
+            return Err(format!(
+                "@{token}: {name} looks like secret material; \
+                 refusing to inline it into provider context"
+            ));
+        }
+        match std::fs::metadata(&target) {
             Err(_) => return Err(format!("@{token}: cannot read file")),
             Ok(meta) if meta.is_dir() => return Err(format!("@{token}: is a directory")),
             Ok(_) => {}
         }
-        let bytes = std::fs::read(&token).map_err(|_| format!("@{token}: cannot read file"))?;
+        let bytes = std::fs::read(&target).map_err(|_| format!("@{token}: cannot read file"))?;
         if bytes.contains(&0) {
             return Err(format!("@{token}: binary file, not inlined"));
         }
@@ -9534,6 +9578,41 @@ fn expand_mentions(line: &str) -> Result<Expanded, String> {
         text.push_str("\n</file>");
     }
     Ok(Expanded { text, mentions })
+}
+
+/// Basenames that `@mention` never inlines: bearer and private-key
+/// files whose content must not ship to a provider. Matched against
+/// the canonical file name, so a symlink with an innocent name does
+/// not dodge the refusal. Public halves (`*.pub`) are not secrets
+/// and stay admissible.
+fn is_secret_file_name(name: &str) -> bool {
+    if name == eve_config::credentials::CREDENTIALS_FILE_NAME {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.starts_with(".env_")
+        || lower.starts_with(".env-")
+    {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".netrc"
+            | "_netrc"
+            | "credentials"
+            | ".git-credentials"
+    ) {
+        return true;
+    }
+    [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 /// `@path` tokens: `@` at start-of-line or after whitespace, read
@@ -9840,6 +9919,7 @@ mod tests {
         let oversized = write("mixed-0.txt", MAX_MENTION_FILE_BYTES + 4096);
         let exact = write("mixed-1.txt", MAX_MENTION_FILE_BYTES);
         let mut mixed_session = session(&mixed, None);
+        mixed_session.project_dir = files.to_path_buf();
         type_line(
             &mut mixed_session,
             &format!("compare @{oversized} and @{exact}"),
@@ -9866,6 +9946,7 @@ mod tests {
         // admitted and its content inlined.
         let dir = scratch();
         let mut admitted = session(&dir, None);
+        admitted.project_dir = files.to_path_buf();
         type_line(
             &mut admitted,
             &format!("compare @{} and @{}", at_cap(0), at_cap(1)),
@@ -9886,6 +9967,7 @@ mod tests {
         // A third file pushes it past, and that side is still refused.
         let dir = scratch();
         let mut refused = session(&dir, None);
+        refused.project_dir = files.to_path_buf();
         type_line(
             &mut refused,
             &format!("compare @{} @{} and @{}", at_cap(0), at_cap(1), at_cap(2)),
@@ -9963,6 +10045,10 @@ mod tests {
     /// difference decides what enters the provider-bound text: a mention
     /// of `notes.txt` should open the file the user sees in their shell,
     /// not a same-named file sitting in the session's own directory.
+    ///
+    /// (The base is the session's project root, which is the launch
+    /// working directory here — the journal root is never the base, so
+    /// the decoy direction still discriminates.)
     ///
     /// Session state lives in a scratch directory per session, so the
     /// two bases are separable without touching either. The working
@@ -18733,6 +18819,26 @@ mod tests {
         );
     }
 
+    /// A turn naming no file never touches the project root: even a
+    /// missing root admits plain chat. Refusing every turn on an
+    /// unavailable root would turn a mention-scoping guard into a
+    /// whole-session outage, so the root resolves only when a token
+    /// needs it.
+    #[test]
+    fn mention_free_turns_ignore_an_unavailable_project_root() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.project_dir = dir.join("no-such-project");
+        type_line(&mut session, "hi");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant),
+            "chat is unaffected by a missing project root"
+        );
+    }
     /// The four `goal/*` descriptors stay unwired, per
     /// `docs/design/goal-ledger-v0.md`. This is the host half of that
     /// decision: no catalog a session can offer a model carries a goal
@@ -19632,7 +19738,7 @@ mod tests {
         // Charged once it is 32 KiB, inside the 64 KiB budget. Charged
         // per token it would be 96 KiB and this turn would be refused.
         let line = format!("compare @{p} and @{p} and @{p}", p = fat.display());
-        let expanded = expand(&line, "a repeated mention is not a refusal");
+        let expanded = expand(&files, &line, "a repeated mention is not a refusal");
         assert_eq!(
             expanded.mentions.len(),
             1,
@@ -19672,7 +19778,7 @@ mod tests {
             names.push(path.display().to_string());
         }
         let line = format!("compare @{} @{} @{}", names[0], names[1], names[2]);
-        let error = match expand_mentions(&line) {
+        let error = match expand_mentions(&files, &line) {
             Ok(_) => panic!("three distinct capped files pass the total budget"),
             Err(error) => error,
         };
@@ -19686,7 +19792,7 @@ mod tests {
         let small = files.join("small.txt");
         std::fs::write(&small, b"small body\n").expect("fixture writes");
         let line = format!("compare @{p} @{p} @{p}", p = small.display());
-        let expanded = expand(&line, "a repeated small mention admits");
+        let expanded = expand(&files, &line, "a repeated small mention admits");
         assert_eq!(expanded.mentions.len(), 1);
         assert_eq!(expanded.text.matches("small body").count(), 1);
         assert_eq!(expanded.text.matches("<file path=").count(), 1);
@@ -19694,8 +19800,8 @@ mod tests {
 
     /// `expand_mentions` returns a private, `Debug`-less struct, so a
     /// refusal is reported by hand rather than by `expect`.
-    fn expand(line: &str, what: &str) -> Expanded {
-        match expand_mentions(line) {
+    fn expand(root: &std::path::Path, line: &str, what: &str) -> Expanded {
+        match expand_mentions(root, line) {
             Ok(expanded) => expanded,
             Err(error) => panic!("{what}: {error}"),
         }
@@ -19704,11 +19810,16 @@ mod tests {
     #[test]
     fn mention_budgets_refuse_the_turn_and_truncate_the_file() {
         let dir = scratch();
+        // Fixtures live outside the session root (the loop writer
+        // refuses foreign files next to the journal) in their own
+        // scratch, which the sessions below adopt as their project
+        // root: mentions are scoped to the project, not the journal.
         let files = scratch();
+        let mut single = session(&dir, None);
+        single.project_dir = files.to_path_buf();
         // One file past the per-file cap: 40 KiB against a 32 KiB cap.
         let big = files.join("big.txt");
         std::fs::write(&big, "a".repeat(40 * 1024)).expect("fixture writes");
-        let mut single = session(&dir, None);
         type_line(&mut single, &format!("read @{}", big.display()));
         let assistant: Vec<&str> = single
             .view
@@ -19736,14 +19847,14 @@ mod tests {
         // 64 KiB per-turn budget, so the turn must refuse -- before any
         // provider call, so nothing is billed and nothing is journaled.
         let dir = scratch();
-        let files = scratch();
+        let mut warm = session(&dir, None);
+        warm.project_dir = files.to_path_buf();
         let mut names = Vec::new();
         for index in 0..3 {
             let path = files.join(format!("part-{index}.txt"));
             std::fs::write(&path, "a".repeat(40 * 1024)).expect("fixture writes");
             names.push(path.display().to_string());
         }
-        let mut warm = session(&dir, None);
         type_line(
             &mut warm,
             &format!("compare @{} and @{}", names[0], names[1]),
@@ -19752,6 +19863,7 @@ mod tests {
         // A third mention, added on a fresh session so the first turn's
         // echo cannot be mistaken for this refusal.
         let mut refused = session(&dir, None);
+        refused.project_dir = files.to_path_buf();
         type_line(
             &mut refused,
             &format!("read @{} @{} and @{}", names[0], names[1], names[2]),
@@ -19786,14 +19898,18 @@ mod tests {
         );
     }
 
+    /// Mentions inline the session-root file with a budget note: the
+    /// fenced block marks provenance and the view names the inclusion.
+    /// The fixture is written after the session opens, so the quota walk
+    /// at open never sees it.
+    #[test]
     fn mention_inlines_file_with_budget_note() {
         let dir = scratch();
-        // Fixtures live outside the session root: the loop writer
-        // refuses foreign files next to the journal.
         let files = scratch();
+        let mut session = session(&dir, None);
+        session.project_dir = files.to_path_buf();
         let file = files.join("notes.txt");
         std::fs::write(&file, "remember the aardvark").expect("fixture writes");
-        let mut session = session(&dir, None);
         type_line(&mut session, &format!("read @{} please", file.display()));
         let assistant: Vec<&str> = session
             .view
@@ -19842,13 +19958,119 @@ mod tests {
     fn directory_and_binary_mentions_refused() {
         let dir = scratch();
         let files = scratch();
+        let mut session = session(&dir, None);
+        session.project_dir = files.to_path_buf();
+        let sub = files.join("subdir");
+        std::fs::create_dir(&sub).expect("fixture dir");
         let binary = files.join("blob.bin");
         std::fs::write(&binary, [0u8, 1, 2, 3]).expect("fixture writes");
-        let mut session = session(&dir, None);
-        type_line(&mut session, &format!("look @{} ok", files.display()));
+        type_line(&mut session, &format!("look @{} ok", sub.display()));
         assert!(session.view.banner().is_some(), "directory refused");
         type_line(&mut session, &format!("look @{} ok", binary.display()));
         assert!(session.view.banner().is_some(), "binary refused");
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "refused turns journal nothing"
+        );
+    }
+
+    /// A mention naming a file outside the project refuses the turn:
+    /// absolute paths are canonicalized and must stay inside the
+    /// project root, so neither `@/etc/…` nor a `@..` walk out of the
+    /// project can enter provider context. Refused turns journal
+    /// nothing.
+    #[test]
+    fn mention_outside_the_project_root_is_refused() {
+        let dir = scratch();
+        let outside = scratch();
+        let secret = outside.join("outside.txt");
+        std::fs::write(&secret, b"outside body\n").expect("fixture writes");
+        let mut session = session(&dir, None);
+        // The project is the session root here, so the sibling scratch
+        // is outside it in both the absolute and the relative form.
+        session.project_dir = dir.to_path_buf();
+        type_line(&mut session, &format!("read @{} please", secret.display()));
+        let banner = banner_text(&session);
+        assert!(
+            banner.contains("escapes the project root"),
+            "the refusal names the boundary: {banner}"
+        );
+        assert!(
+            !assistant_lines(&session)
+                .iter()
+                .any(|text| text.contains("outside body")),
+            "the outside file never enters context: {:?}",
+            assistant_lines(&session)
+        );
+        assert!(
+            session
+                .view
+                .lines()
+                .iter()
+                .all(|line| line.role != Role::User),
+            "the refused turn journals nothing"
+        );
+        // The relative form walks out the same way and meets the same
+        // refusal: the scratch roots are siblings, so `../<name>` from
+        // the session root lands outside it.
+        let outside_name = outside
+            .file_name()
+            .expect("scratch has a name")
+            .to_string_lossy()
+            .into_owned();
+        type_line(
+            &mut session,
+            &format!("read @../{outside_name}/outside.txt please"),
+        );
+        let banner = banner_text(&session);
+        assert!(
+            banner.contains("escapes the project root"),
+            "a `..` walk out refuses the same way: {banner}"
+        );
+    }
+
+    /// Well-known secret basenames never inline into provider context,
+    /// inside the root or out: the eve credentials file, `.env`
+    /// variants, and private keys refuse with the reason named. The
+    /// refusal fires before any provider call, so bearer material the
+    /// user names explicitly still never ships.
+    #[test]
+    fn mention_refuses_secret_file_names() {
+        let dir = scratch();
+        let files = scratch();
+        let mut session = session(&dir, None);
+        // Secrets refuse even inside the project root, so the fixtures
+        // live in the adopted project — outside the journal root, which
+        // the loop writer guards against foreign files.
+        session.project_dir = files.to_path_buf();
+        for name in [
+            eve_config::credentials::CREDENTIALS_FILE_NAME,
+            ".env",
+            ".env.local",
+            "id_rsa",
+            ".netrc",
+            "deploy.pem",
+        ] {
+            let path = files.join(name);
+            std::fs::write(&path, b"bearer-material\n").expect("fixture writes");
+            type_line(&mut session, &format!("read @{} please", path.display()));
+            let banner = banner_text(&session);
+            assert!(
+                banner.contains("secret material"),
+                "{name} refuses as secret material: {banner}"
+            );
+            assert!(
+                !assistant_lines(&session)
+                    .iter()
+                    .any(|text| text.contains("bearer-material")),
+                "{name} never enters context: {:?}",
+                assistant_lines(&session)
+            );
+        }
         assert!(
             session
                 .view
