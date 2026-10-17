@@ -24,7 +24,7 @@ this run (HEAD `5f7f6cab`).
 
 | Check | Evidence |
 |---|---|
-| Wall-clock | First iter stamp `1792183583` (2026-10-16 20:46:23 UTC) to `SOAK PASS` stamp `1792212373` (2026-10-17 04:46:13 UTC) = 28790s of iter stamps against the 28800s deadline (loop exits when `Instant::now() >= start + 28800s`; the tail stamp lands at the deadline) |
+| Wall-clock | First iter stamp `1792183583` (2026-10-16 20:46:23 UTC) to `SOAK PASS` stamp `1792212373` (2026-10-17 04:46:13 UTC) = 28790s of iter stamps within the 28800s deadline (loop exits when `Instant::now() >= start + 28800s`; stamps mark iteration starts, so the span trails the deadline by the final iteration's runtime, ~10s) |
 | Iterations | 3771 (`soak iter` lines), alternating `single-plugin-baseline` x1886 / `multi-plugin-slow-observer` x1885 |
 | Breaches | 0 `SOAK FAIL` lines; all 3771 iters `overall: pass` (every verdict row green, including `rss_growth`, `idle_cpu`, `fds_flat`, `storage_within_budget`, `saturation_rejects`, `state_survives`, `snapshot_fails_safe`, `snapshot_publishes`, `observer_converges`, `clean_shutdown`, `missing_measurements`) |
 | Accepted ops | 5784728 total across the run |
