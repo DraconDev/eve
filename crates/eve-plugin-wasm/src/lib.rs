@@ -30,8 +30,8 @@
 //! importing anything else fail at [`WasmHost::spawn`].
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use eve_loop::{ExecutorCtx, ToolError, ToolExecutor};
 use wasmtime::component::{bindgen, Component, HasSelf, Linker};
@@ -243,6 +243,15 @@ pub struct WasmHost {
     /// both of which bump this alongside the engine. Lets `spawn`
     /// and `call` size epoch deadlines without overflowing.
     epoch: Arc<AtomicU64>,
+    /// Single-flight gate: at most one guest is past its
+    /// epoch-deadline arming (inside `call`, or inside `spawn`
+    /// instantiation) at a time. Paired with the per-guest
+    /// in-flight flag, this is what makes [`Canceller`] a
+    /// per-guest handle on a host-wide engine epoch: a bump can
+    /// only trap the owner's call, never a sibling guest's.
+    /// `cancel`/`cancel_all` never take this lock — a supervisor
+    /// cancelling a hung guest must not block behind it.
+    call_gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for WasmHost {
@@ -273,6 +282,7 @@ impl WasmHost {
             limits,
             grants,
             epoch: Arc::new(AtomicU64::new(0)),
+            call_gate: Mutex::new(()),
         })
     }
 
@@ -326,12 +336,22 @@ impl WasmHost {
             epoch,
             self.limits.epoch_ticks_per_instantiation,
         ));
+        // Instantiate under the single-flight gate: start code arms
+        // an epoch deadline too, so an unrelated guest's cancel
+        // must not be able to trap it into a spurious refusal.
+        // `cancel_all` deliberately stays outside this gate —
+        // teardown broadcast still interrupts a long instantiation.
+        let _gate = self
+            .call_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let guest = Guest::instantiate(&mut store, &self.component, &linker)
             .map_err(|error| self.classify_spawn_error(&mut store, error))?;
         Ok(WasmGuest {
             host: self,
             store,
             guest,
+            inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -363,6 +383,10 @@ pub struct WasmGuest<'host> {
     host: &'host WasmHost,
     store: Store<GuestState>,
     guest: Guest,
+    /// Armed while this guest holds the host's single-flight gate
+    /// inside `call`: the flag [`Canceller::cancel`] reads before
+    /// bumping the engine epoch.
+    inflight: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for WasmGuest<'_> {
@@ -376,24 +400,48 @@ impl std::fmt::Debug for WasmGuest<'_> {
 
 /// Cloneable cancellation handle for one guest: `Send + Sync`, so a
 /// supervisor thread can fire it while the guest runs elsewhere.
-/// Each `cancel` bumps the engine epoch; an in-flight call traps
-/// with [`Trap::Interrupt`], which classifies as
-/// [`WasmError::Cancelled`]. No call can mistake a guest bug for a
-/// cancel: the epoch only advances through this handle (or
-/// [`WasmHost::cancel_all`]), never through guest code.
+/// Each `cancel` bumps the engine epoch — but only while its owner
+/// holds the host's single-flight gate (i.e. has a call past its
+/// epoch-deadline arming). A cancel for a guest with no in-flight
+/// call does not touch the engine epoch at all, so firing one
+/// guest's handle can never trap a sibling guest's call: the
+/// host-wide epoch stays a per-guest cancellation mechanism.
+/// An in-flight call traps with [`Trap::Interrupt`], which
+/// classifies as [`WasmError::Cancelled`]. No call can mistake a
+/// guest bug for a cancel: the epoch only advances through this
+/// handle (or [`WasmHost::cancel_all`]), never through guest code.
 #[derive(Debug, Clone)]
 pub struct Canceller {
     engine: Engine,
     epoch: Arc<AtomicU64>,
+    inflight: Arc<AtomicBool>,
+}
+
+/// Clears the owner's in-flight flag when the armed region exits,
+/// including by unwind: a stale flag would let a later cancel bump
+/// the epoch with no call armed.
+struct InflightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Canceller {
     /// Fires cancellation for the guest's in-flight call, if any.
-    /// With no in-flight call it only advances the epoch: a harmless
-    /// no-op, and later calls start a fresh generation.
+    /// With no in-flight call it is a pure no-op — unlike the
+    /// pre-scoping shape, it does not even advance the epoch — so
+    /// a later call starts a fresh generation and sibling guests
+    /// are never disturbed. Lock-free: one atomic load, so a
+    /// supervisor never blocks behind the guest it cancels.
     pub fn cancel(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.engine.increment_epoch();
+        if self.inflight.load(Ordering::SeqCst) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            self.engine.increment_epoch();
+        }
     }
 }
 
@@ -403,6 +451,7 @@ impl WasmGuest<'_> {
         Canceller {
             engine: self.host.engine.clone(),
             epoch: Arc::clone(&self.host.epoch),
+            inflight: Arc::clone(&self.inflight),
         }
     }
 
@@ -444,12 +493,30 @@ impl WasmGuest<'_> {
             .set_fuel(self.host.limits.fuel_per_call)
             .map_err(|e| WasmError::Trap(e.to_string()))?;
         let epoch = self.host.epoch.load(Ordering::SeqCst);
+        // Armed region: hold the single-flight gate from deadline
+        // arming through invoke return, with the owner flag set, so
+        // this guest's `Canceller` is the only handle whose bump can
+        // trap this call — a sibling guest's cancel stays a no-op.
+        // The flag clears before the gate releases, so a racing
+        // cancel sees no in-flight call instead of bumping an
+        // already-returned epoch.
+        let _gate = self
+            .host
+            .call_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.store
             .set_epoch_deadline(safe_deadline(epoch, self.host.limits.epoch_ticks));
+        self.inflight.store(true, Ordering::SeqCst);
+        let _armed = InflightGuard {
+            flag: Arc::clone(&self.inflight),
+        };
         let outcome =
             self.guest
                 .eve_plugin_invocation()
                 .call_invoke(&mut self.store, method, params);
+        drop(_armed);
+        drop(_gate);
         match outcome {
             Ok(Ok(bytes)) => {
                 if bytes.len() > self.host.limits.max_result_bytes {

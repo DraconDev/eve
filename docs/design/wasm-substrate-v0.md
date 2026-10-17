@@ -152,7 +152,7 @@ Rules:
    over bytes where the import boundary is the proof.
 3. **Failure parity.** Both surfaces fail typed, never hang:
    EVE-42 pins the WASM side (`eve-plugin-wasm/tests/failures.rs`,
-   9 tests: blocked import, instantiation fuel, invalid guests, memory
+   13 tests: blocked import, instantiation fuel, invalid guests, memory
    cap, cancel generations/broadcast/races, log flood, churn). The
    count was 8 in an earlier draft and the enumeration had quietly
    dropped the instantiation-fuel fixture, which is the one covering a

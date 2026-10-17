@@ -261,6 +261,74 @@ fn concurrent_cancellers_race() {
     });
 }
 
+/// Cancellation scoping: one guest's handle never traps a sibling
+/// guest's in-flight call on the same host.
+///
+/// The engine epoch is host-wide, so an unconditional bump would
+/// trap every armed guest. The single-flight gate plus the owner
+/// flag scope each bump to its owner's call: hammering guest B's
+/// handle while guest A blocks in `block` must leave A blocked
+/// (the loop runs to its cap with `done` unset), and only A's own
+/// handle traps A.
+///
+/// No timing assumption in the passing direction: on the scoped
+/// code every B-cancel is a no-op (B never arms), so the hammer
+/// loop always reaches its cap with A still blocked. On the old
+/// unconditional-bump code the first post-entry bump traps A and
+/// the cap assertion fails — the entered-handshake keeps the
+/// hammer from racing call entry.
+#[test]
+fn cancel_is_scoped_to_the_owning_guest() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let limits = WasmLimits {
+        fuel_per_call: u64::MAX,
+        epoch_ticks: 1,
+        ..WasmLimits::default()
+    };
+    let host = open(&["block"], limits);
+    let mut guest_a = host.spawn().expect("instantiates A");
+    let guest_b = host.spawn().expect("instantiates B");
+    let cancel_a = guest_a.canceller();
+    let cancel_b = guest_b.canceller();
+    let done = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let done_w = Arc::clone(&done);
+        let entered_w = Arc::clone(&entered);
+        scope.spawn(move || {
+            entered_w.store(true, Ordering::SeqCst);
+            let outcome = guest_a.call("block", b"");
+            done_w.store(true, Ordering::SeqCst);
+            assert_eq!(outcome.unwrap_err(), WasmError::Cancelled);
+        });
+        while !entered.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        // Guest B has no in-flight call: these cancels must not
+        // disturb A's blocked call.
+        let mut hammered = 0u32;
+        while !done.load(Ordering::SeqCst) && hammered < 1_000_000 {
+            cancel_b.cancel();
+            hammered += 1;
+        }
+        assert_eq!(
+            hammered, 1_000_000,
+            "B's handle trapped A's in-flight call: cancel is not scoped to its owner"
+        );
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "A's call returned while only B's handle fired"
+        );
+        // A's own handle still traps A: the first bump crosses
+        // the one-tick deadline the call armed at entry.
+        while !done.load(Ordering::SeqCst) {
+            cancel_a.cancel();
+        }
+    });
+}
+
 /// Bounded imports: a 1 MiB log line is truncated into the capped
 /// sink — the call succeeds, the sink never exceeds its cap, and no
 /// oversize host allocation is built.
