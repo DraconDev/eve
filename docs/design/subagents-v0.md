@@ -68,8 +68,8 @@ The supported bounds are:
 
 "Configurable lower" is the operative half of that list: a host may lower
 any bound, and no host may raise one past its cap. `HandoffBudget::validate`
-refuses a configured bound above `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES` or
-`MAX_REVIEW_BYTES`, and refuses a **zero** input or event bound — a zero
+refuses a configured bound above `MAX_INPUT_BYTES`, `MAX_OUTPUT_BYTES`,
+`MAX_REVIEW_BYTES`, `MAX_TURNS`, `MAX_TOOL_CALLS` or `MAX_EVENTS`, and refuses a **zero** input or event bound — a zero
 budget must not read as unlimited, the same hazard as a zero deadline
 reading as "no deadline" in the shell runner. Every one of those checks sits
 before any journal is written

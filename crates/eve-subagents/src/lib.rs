@@ -45,6 +45,20 @@ pub const MAX_REASON_BYTES: usize = 512;
 /// smaller; this cap prevents a caller-selected budget from making one
 /// journal fact unbounded.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+/// Maximum child turns one handoff may allow. The settle loop counts
+/// turns until the budget is exceeded, so an uncapped bound lets a
+/// caller-selected `u32::MAX` stand in for "unbounded"; the cap sits
+/// two orders of magnitude above the default of 8.
+pub const MAX_TURNS: u32 = 1024;
+/// Maximum child tool calls one handoff may allow, for the same
+/// reason: counted, not byte-bounded, so the cap must exist. Well
+/// above the default of 16.
+pub const MAX_TOOL_CALLS: u32 = 8192;
+/// Maximum child stream events one handoff may allow. Each loop
+/// iteration pulls one runtime event, so this cap is the direct bound
+/// on the settle loop; far above the default of 128, far below
+/// `u32::MAX`.
+pub const MAX_EVENTS: u32 = 1_048_576;
 /// Maximum fan-out nesting depth stamped on a spawn record. A
 /// session-run fan-out stamps depth 1; a fan-out run by a depth-4
 /// session is refused, so worker-spawning can never recurse
@@ -134,6 +148,15 @@ impl HandoffBudget {
         }
         if usize::try_from(self.max_review_bytes).unwrap_or(usize::MAX) > MAX_REVIEW_BYTES {
             return Err(HandoffError::Invalid("review bound exceeds handoff cap"));
+        }
+        if self.max_turns > MAX_TURNS {
+            return Err(HandoffError::Invalid("turn bound exceeds handoff cap"));
+        }
+        if self.max_tool_calls > MAX_TOOL_CALLS {
+            return Err(HandoffError::Invalid("tool-call bound exceeds handoff cap"));
+        }
+        if self.max_events > MAX_EVENTS {
+            return Err(HandoffError::Invalid("event bound exceeds handoff cap"));
         }
         Ok(self)
     }
@@ -1619,6 +1642,9 @@ mod tests {
         assert_eq!(MAX_INPUT_BYTES, 64 * 1024, "input: 64 KiB hard cap");
         assert_eq!(MAX_OUTPUT_BYTES, 96 * 1024, "output: 96 KiB hard cap");
         assert_eq!(MAX_REVIEW_BYTES, 96 * 1024, "review: 96 KiB hard cap");
+        assert_eq!(MAX_TURNS, 1024, "turns: hard cap");
+        assert_eq!(MAX_TOOL_CALLS, 8192, "tool calls: hard cap");
+        assert_eq!(MAX_EVENTS, 1_048_576, "events: hard cap");
 
         fn fresh_spawner() -> Spawner {
             Spawner {
@@ -1633,7 +1659,7 @@ mod tests {
         // refusal text). The over-cap value is *one over*, not an absurd
         // number: a guard written `> cap + 1` would refuse every absurd
         // budget and let a real off-by-one through.
-        let caps: [(&str, fn(&mut HandoffBudget, u32), usize, &str); 3] = [
+        let caps: [(&str, fn(&mut HandoffBudget, u32), usize, &str); 6] = [
             (
                 "input",
                 |budget, value| budget.max_input_bytes = value,
@@ -1651,6 +1677,24 @@ mod tests {
                 |budget, value| budget.max_review_bytes = value,
                 MAX_REVIEW_BYTES,
                 "review bound exceeds handoff cap",
+            ),
+            (
+                "turns",
+                |budget, value| budget.max_turns = value,
+                MAX_TURNS as usize,
+                "turn bound exceeds handoff cap",
+            ),
+            (
+                "tool calls",
+                |budget, value| budget.max_tool_calls = value,
+                MAX_TOOL_CALLS as usize,
+                "tool-call bound exceeds handoff cap",
+            ),
+            (
+                "events",
+                |budget, value| budget.max_events = value,
+                MAX_EVENTS as usize,
+                "event bound exceeds handoff cap",
             ),
         ];
         for (label, tune, cap, refusal) in caps {
