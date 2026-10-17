@@ -1174,14 +1174,16 @@ struct PendingTool {
 /// A `/import <path>` that has resolved to a file inside the
 /// session root and is waiting on a `y`/`n` answer. The path
 /// is stored already canonicalized so the commit and cancel
-/// branches both reference the same on-disk target. The root
-/// and the file's record/byte counts are validated at
-/// resolution time; the slot only needs the path because
-/// the commit step re-stats the file by name (a race the
-/// canonicalize already closed).
+/// branches both reference the same on-disk target. The body is
+/// the exact bytes read at resolution time: the commit step never
+/// re-opens the file, so a symlink or file swap between resolution
+/// and the `y` answer cannot redirect the read outside the root
+/// or land content the prompt's quoted counts did not describe.
 struct PendingImport {
     /// Canonical path of the file the user asked to import.
     path: PathBuf,
+    /// Bytes read at resolution time; the commit loads these.
+    body: Vec<u8>,
 }
 
 /// Cap on one follow-up result's output head (8 KiB). Over-cap
@@ -6651,17 +6653,18 @@ impl ChatSession {
         }
         // Capture the line count and total bytes at the
         // moment of resolution so the prompt can quote them
-        // honestly. The file is not read into memory here;
-        // the commit step re-opens it from the canonical
-        // path stored in the slot.
-        let (record_count, byte_count) = match std::fs::read(&target) {
+        // honestly. The bytes are kept in the slot: the commit
+        // step loads them from memory and never re-opens the
+        // file, so the quoted counts are exactly what lands.
+        let (record_count, byte_count, body) = match std::fs::read(&target) {
             Ok(bytes) => {
                 let count = if bytes.is_empty() {
                     0
                 } else {
                     bytes.iter().filter(|b| **b == b'\n').count() as u64
                 };
-                (count, bytes.len() as u64)
+                let len = bytes.len() as u64;
+                (count, len, bytes)
             }
             Err(error) => {
                 self.view
@@ -6669,7 +6672,7 @@ impl ChatSession {
                 return;
             }
         };
-        self.pending_import = Some(PendingImport { path: target });
+        self.pending_import = Some(PendingImport { path: target, body });
         // The permission prompt is the existing modal shape;
         // reusing it keeps the render and the keymap honest
         // with no new overlay or test fixture. The detail
@@ -6680,21 +6683,22 @@ impl ChatSession {
         self.view.show_permission("import", &detail, false, false);
     }
 
-    /// Commit the pending import. The file is read from the
-    /// canonical path the slot stored; the visible transcript
-    /// is cleared and a system line announces the load. The
-    /// view's permission slot is cleared so no stale prompt
-    /// lingers.
+    /// Commit the pending import. The file is loaded from the
+    /// bytes captured at resolution time — the commit performs no
+    /// filesystem read, so nothing the operator was not shown can
+    /// land. The visible transcript is cleared and a system line
+    /// announces the load. The view's permission slot is cleared so
+    /// no stale prompt lingers.
     fn cmd_import_commit(&mut self) {
         let Some(pending) = self.pending_import.take() else {
             return;
         };
-        let body = match std::fs::read_to_string(&pending.path) {
+        let body = match String::from_utf8(pending.body) {
             Ok(body) => body,
             Err(error) => {
                 self.view.clear_permission();
                 self.view.show_error(&format!(
-                    "import: {} read failed: {error}",
+                    "import: {} is not valid UTF-8: {error}",
                     pending.path.display()
                 ));
                 return;
@@ -14946,6 +14950,50 @@ mod tests {
             text.contains("import: loaded 3 line(s)"),
             "the report line lands: {text}"
         );
+    }
+
+    /// Swapping the file between resolution and the `y` answer
+    /// cannot redirect or alter the import: the commit loads the
+    /// resolve-time bytes from the slot and never re-opens the
+    /// path. The fixture resolves content A, replaces the path
+    /// with a symlink to an outside file holding content B,
+    /// answers `y`, and the transcript shows A with no trace of B.
+    #[test]
+    fn import_y_loads_resolve_time_bytes_despite_a_swap() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let target = dir.join("import-swap.jsonl");
+        std::fs::write(&target, b"resolve-time\n").unwrap();
+        // Outside-root payload the swap points at.
+        let outside_parent = dir.parent().expect("scratch has a parent");
+        let outside = outside_parent.join(format!("import-swap-outside-{}", std::process::id()));
+        std::fs::write(&outside, b"swapped-in\n").unwrap();
+
+        chat.run_slash(&format!("/import {}", target.display()));
+        assert!(
+            chat.view.permission().is_some(),
+            "the prompt is open while the file is staged"
+        );
+        // The swap lands after the prompt quoted the file: the
+        // resolved path becomes a symlink to the outside file.
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        chat.handle_key(InputKey::Char('y'), &mut |_| {});
+        assert!(chat.view.permission().is_none(), "y clears the prompt");
+        let text = chat.view.copy_text();
+        assert!(
+            text.contains("resolve-time"),
+            "the resolve-time bytes land: {text}"
+        );
+        assert!(
+            !text.contains("swapped-in"),
+            "the swapped-in outside bytes never land: {text}"
+        );
+        assert!(
+            text.contains("import: loaded 1 line(s)"),
+            "the quoted count is what lands: {text}"
+        );
+        let _ = std::fs::remove_file(&outside);
     }
 
     /// Answering `n` to a pending import leaves the view
