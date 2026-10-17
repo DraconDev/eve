@@ -9,8 +9,10 @@
 //!
 //! Atomicity is the rule the contract names: the target path must
 //! not exist before the export starts, the export writes to a
-//! sibling temp file, and on success the temp is renamed onto the
-//! target. A crash between "temp written" and "rename" leaves a
+//! sibling temp file, and on success the temp is linked onto the
+//! target (create-if-absent: a concurrent publish loses with
+//! `TargetExists`, never by overwrite). A crash between "temp
+//! written" and "link" leaves a
 //! temp file on disk; the exporter guards that with a panic-safe
 //! Drop that removes the temp. A crash before "temp written"
 //! leaves nothing at all (the temp name is allocated but the file
@@ -54,7 +56,7 @@ pub enum ExportError {
     /// overwritten.
     TargetExists(PathBuf),
     /// I/O failure (permissions, missing directory, disk full,
-    /// rename race). The error message includes the failing
+    /// publish race). The error message includes the failing
     /// path and the underlying OS error.
     Io { path: PathBuf, message: String },
     /// The journal could not be replayed. The export temp file,
@@ -87,9 +89,9 @@ impl std::error::Error for ExportError {}
 /// hold even on a panic mid-export: the guard goes out of scope,
 /// `Drop` runs, and the orphan temp is cleaned up.
 ///
-/// The disarming happens after a successful rename — the temp is
-/// no longer a temp at that point (it is the target), so the
-/// guard must not remove it.
+/// The disarming happens after a successful publish — our temp
+/// name is unlinked at that point (the target holds the other
+/// name for the same inode), so the guard must not remove it.
 struct TempGuard {
     path: Option<PathBuf>,
 }
@@ -142,7 +144,10 @@ fn temp_path_for(target: &Path) -> PathBuf {
 ///
 /// Contract:
 /// - `out_path` must not exist; the function refuses with
-///   `ExportError::TargetExists` if it does. This is the
+///   `ExportError::TargetExists` if it does — including when the
+///   target appears after the fast-path check below (a concurrent
+///   racer or a third party): the publish is an atomic
+///   create-if-absent, not a check-then-rename. This is the
 ///   "refused rather than overwriting" rule.
 /// - On success, the file at `out_path` exists and contains
 ///   exactly the records from the journal, one JSON envelope
@@ -213,8 +218,8 @@ pub fn export_session_jsonl(
     .map_err(|error| ExportError::Journal(error.to_string()))?;
 
     // Flush the BufWriter and fsync the file so a crash
-    // between flush and rename does not leave a temp whose
-    // contents were never on disk. The rename then atomically
+    // between flush and link does not leave a temp whose
+    // contents were never on disk. The link then atomically
     // publishes the file; readers who see `out_path` are
     // guaranteed to see the full record set.
     writer.flush().map_err(|error| ExportError::Io {
@@ -230,19 +235,38 @@ pub fn export_session_jsonl(
         message: error.to_string(),
     })?;
 
-    // Atomic rename: the kernel's `rename(2)` replaces the
-    // target atomically. The target is guaranteed not to exist
-    // (we checked at the top), so this is a true create, not
-    // a replace.
-    fs::rename(&temp_path, out_path).map_err(|error| ExportError::Io {
-        path: out_path.to_path_buf(),
-        message: format!("rename from {} failed: {error}", temp_path.display()),
+    // Atomic publish-if-absent: `link(2)` fails with EEXIST when
+    // the target already names a file, so the check at the top is
+    // only a fast path and the link is the rule. Two racers that
+    // both pass the check cannot both publish: the loser gets
+    // `TargetExists`, never a silent overwrite (a POSIX `rename`
+    // would have replaced the winner). The temp lives beside the
+    // target, so the link never crosses filesystems.
+    match fs::hard_link(&temp_path, out_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(ExportError::TargetExists(out_path.to_path_buf()));
+        }
+        Err(error) => {
+            return Err(ExportError::Io {
+                path: out_path.to_path_buf(),
+                message: format!("link {} failed: {error}", temp_path.display()),
+            });
+        }
+    }
+    // The target and the temp are one inode now; removing our
+    // temp name leaves the published file intact. The guard stays
+    // armed across the unlink, so a failed unlink still cleans up
+    // (removing one name never harms the other).
+    fs::remove_file(&temp_path).map_err(|error| ExportError::Io {
+        path: temp_path.clone(),
+        message: error.to_string(),
     })?;
 
-    // Sync the parent directory: the rename wrote a directory
+    // Sync the parent directory: the link wrote a directory
     // entry, but the entry is only durable once the directory's
     // own data hits disk. Without this sync, a crash between
-    // the rename and the sync leaves a reported-written export
+    // the link and the sync leaves a reported-written export
     // that the directory no longer names, and the temp guard
     // (already disarmed below) cannot recover it. Every other
     // file-creating path in this crate treats the parent
@@ -256,11 +280,12 @@ pub fn export_session_jsonl(
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf(),
-        message: format!("parent directory sync after rename failed: {error}"),
+        message: format!("parent directory sync after link failed: {error}"),
     })?;
 
-    // Disarm the guard: the temp is now the target, and we
-    // must not remove it on drop.
+    // Disarm the guard: our temp name is unlinked, and a drop
+    // now must not touch the published target (a second unlink
+    // would only fail harmlessly, but disarmed states intent).
     guard.disarm();
 
     Ok(ExportReport {
@@ -522,24 +547,24 @@ mod tests {
     }
 
     /// The defect this pins: an export into a fresh directory
-    /// (or any directory whose rename entry has not hit disk)
+    /// (or any directory whose link entry has not hit disk)
     /// used to report success and then disappear on crash, because
-    /// the rename was never durable — the parent directory's
+    /// the publish was never durable — the parent directory's
     /// own data was not synced. The fix adds
-    /// `crate::lock::sync_parent(out_path)` after the rename,
+    /// `crate::lock::sync_parent(out_path)` after the link,
     /// matching `snapshots.rs`, `session_state.rs`, and
     /// `journal.rs::sync_file_and_namespace_continuing`. The
     /// test exercises a fresh directory (the very case the
     /// finding names) and asserts the export is observable on
     /// disk after the call returns.
     #[test]
-    fn an_export_into_a_fresh_directory_is_durable_after_rename() {
+    fn an_export_into_a_fresh_directory_is_durable_after_publish() {
         let root = fresh_dir("fresh-dir");
         let journal = journal_of(&root);
         // The outdir is created fresh by `outdir_of`; the
-        // export's `fs::rename` writes a directory entry into
+        // export's `hard_link` writes a directory entry into
         // it, and the new `sync_parent` makes that entry
-        // durable. Without the sync, a crash between the rename
+        // durable. Without the sync, a crash between the link
         // and the sync would leave the directory not knowing
         // about the file.
         let outdir = outdir_of(&root);
@@ -558,6 +583,69 @@ mod tests {
         let decoded = crate::envelope::decode_envelope(body.trim().as_bytes())
             .expect("exported line decodes as an envelope");
         assert_eq!(decoded.sequence, Sequence::new(1).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Concurrent racers elect one winner: threads exporting the
+    /// same session to the same path at once must produce exactly
+    /// one success with the full record set — never two successes,
+    /// never a partial file. The publish is an atomic
+    /// create-if-absent, so a loser that passes the fast-path check
+    /// still gets `TargetExists` from the link (a same-nanos temp
+    /// collision instead surfaces as `Io`, which is also refused,
+    /// never published). The success count is the invariant a
+    /// check-then-rename could not hold: under a replacing rename
+    /// every racer would report success.
+    #[test]
+    fn concurrent_exports_to_the_same_path_elect_one_winner() {
+        use std::sync::Barrier;
+        let root = fresh_dir("race");
+        let journal = journal_of(&root);
+        let outdir = outdir_of(&root);
+        let session = SessionId::new("s-race").unwrap();
+        let records: Vec<_> = (1..=5)
+            .map(|seq| envelope(&session, seq, "raced"))
+            .collect();
+        write_envelope_segment(&journal, &session, &records);
+        let expected = count_records(&journal, &session).expect("counts");
+        assert_eq!(expected, 5);
+        let out = outdir.join("export.jsonl");
+        let racers = 8;
+        let gate = Barrier::new(racers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(racers);
+            for _ in 0..racers {
+                handles.push(scope.spawn(|| {
+                    gate.wait();
+                    export_session_jsonl(&journal, &session, &out)
+                }));
+            }
+            let mut wins = 0u32;
+            for handle in handles {
+                match handle.join().expect("racer joins") {
+                    Ok(report) => {
+                        wins += 1;
+                        assert_eq!(report.records_written, expected);
+                    }
+                    Err(ExportError::TargetExists(_)) => {}
+                    Err(ExportError::Io { .. }) => {}
+                    Err(other) => panic!("racer refused wrongly: {other:?}"),
+                }
+            }
+            assert_eq!(wins, 1, "exactly one racer publishes");
+        });
+        let body = fs::read_to_string(&out).expect("winner published");
+        assert_eq!(body.lines().count() as u64, expected);
+        let leftovers: Vec<_> = fs::read_dir(&outdir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let s = name.to_string_lossy();
+                s.contains(".tmp.") && s.starts_with('.')
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no racer temp remains: {leftovers:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }
