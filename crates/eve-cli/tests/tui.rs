@@ -1,12 +1,11 @@
-//! `eve tui` at the process boundary: the argv contract, the refusal
-//! path when there is no terminal, and the surface the command
-//! advertises.
+//! `eve tui` at the process boundary: the retired-notice contract.
 //!
-//! The layout and render rules are asserted without a pty in the
-//! `eve-tui` crate. What cannot be asserted there is what the binary
-//! does before it ever reaches a terminal: whether it refuses a pipe
-//! instead of filling it with escape sequences, and whether the command
-//! is discoverable. Those are here.
+//! The terminal surface is gone; the name stays so the operator who
+//! types it gets guidance instead of an "unknown command" wall. What
+//! cannot be asserted anywhere but here is what the binary does with
+//! the name: whether it exits non-zero without touching a terminal,
+//! whether it names the replacements, and whether the notice stays
+//! free of escape sequences on a pipe.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,23 +17,22 @@ fn eve() -> PathBuf {
 fn scratch() -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("eve-tui-cli-{}-{id}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("eve-retired-tui-cli-{}-{id}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
 }
 
-/// The refusal is the whole point of this test: a TTY surface invoked
-/// with stdout on a pipe must say so and stop, naming the two surfaces
-/// that do work headlessly. Without the check the run would enter raw
-/// mode (or fail deeper in), and the worst outcome — escape sequences
-/// and cursor moves in a CI log — is invisible until someone reads the
-/// log.
+/// The notice is the whole point of this test: a retired surface must
+/// say so and stop, naming the commands that do work. Without the
+/// check the run could enter raw mode (or fail deeper in), and the
+/// worst outcome — escape sequences and cursor moves in a CI log —
+/// is invisible until someone reads the log.
 ///
 /// The ESC assertion is the part that actually bites: a message on
-/// stderr is easy, and a clean stream with no escape byte is what makes
-/// the refusal trustworthy.
+/// stderr is easy, and a clean stream with no escape byte is what
+/// makes the notice trustworthy.
 #[test]
-fn tui_without_a_tty_refuses_and_writes_no_escape_sequences() {
+fn tui_is_retired_and_writes_no_escape_sequences() {
     let dir = scratch();
     let output = Command::new(eve())
         .arg("tui")
@@ -44,18 +42,15 @@ fn tui_without_a_tty_refuses_and_writes_no_escape_sequences() {
 
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "a TTY surface with no TTY is refused, not attempted"
+        Some(2),
+        "a retired surface is a usage-grade refusal, not an attempt"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("needs a terminal"),
-        "and it says why: {stderr:?}"
-    );
-    for alternative in ["eve exec"] {
+    assert!(stderr.contains("retired"), "and it says why: {stderr:?}");
+    for alternative in ["eve chat", "eve exec"] {
         assert!(
             stderr.contains(alternative),
-            "naming {alternative} as the way to run headlessly: {stderr:?}"
+            "naming {alternative} as the way to run now: {stderr:?}"
         );
     }
     assert!(
@@ -72,7 +67,8 @@ fn tui_without_a_tty_refuses_and_writes_no_escape_sequences() {
 
 /// `eve tui` takes an optional session root and nothing else. Extra
 /// words are a usage error rather than a silently ignored tail, which
-/// is the same rule every other single-argument command follows.
+/// is the same rule every other single-argument command follows —
+/// retired or not, the argv shape still holds.
 #[test]
 fn tui_takes_a_session_root_and_nothing_else() {
     let dir = scratch();
@@ -93,11 +89,12 @@ fn tui_takes_a_session_root_and_nothing_else() {
     );
 }
 
-/// A surface nobody can find is not a surface. `eve --help` is the
-/// discovery path a new command has to appear on, and the argv-only
-/// surface column is how the registry says where it may run.
+/// A retirement nobody can find is not a retirement. `eve --help`
+/// is the discovery path a renamed command has to appear on, and
+/// the argv-only surface column is how the registry says where it
+/// may run.
 #[test]
-fn the_tui_is_discoverable_from_help_and_the_registry() {
+fn the_tui_retirement_is_discoverable_from_help_and_the_registry() {
     let dir = scratch();
     let help = Command::new(eve())
         .arg("--help")
@@ -106,6 +103,10 @@ fn the_tui_is_discoverable_from_help_and_the_registry() {
         .expect("eve runs");
     let text = String::from_utf8_lossy(&help.stdout);
     assert!(text.contains("tui"), "help lists the tui command: {text}");
+    assert!(
+        text.to_lowercase().contains("retired"),
+        "and marks it retired: {text}"
+    );
     assert!(
         !text.contains("\u{1b}"),
         "and plain help stays free of escape bytes"

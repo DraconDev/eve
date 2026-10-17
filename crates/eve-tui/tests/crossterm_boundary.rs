@@ -1,16 +1,20 @@
-//! Init/restore are the only crossterm calls outside event polling, and
-//! this is what holds that sentence true.
+//! The terminal stays inside `eve-tui`, and the active CLI never
+//! touches it.
 //!
-//! `eve-tui` reaches crossterm only through `term.rs`, and the driver
-//! only to poll events. A comment would not hold that: the next feature
-//! that wants a terminal call adds one wherever it is standing, and the
-//! dependency comes back without anyone deciding to add it. So this walks
-//! the sources and fails on the first `crossterm` outside the two modules
-//! the claim names — `term.rs` for init/restore, the driver's event loop
-//! for polling — the same move as
-//! `crates/eve-frontend/tests/view_ownership.rs` (formerly
-//! `crates/eve-web/tests/view_home.rs` until the workbench retirement
-//! in `docs/design/web-retirement.md` step 3 moved it).
+//! Before the plain-CLI migration this held the weaker sentence —
+//! "`eve-tui` reaches crossterm only through `term.rs`, and the
+//! driver only to poll events" — by walking both trees. The driver
+//! half is retired with the terminal surface
+//! (`docs/design/plain-cli-v0.md`): the active `eve-cli` carries no
+//! `crossterm`, no `ratatui`, and no `eve-tui`, not even as a
+//! dev-dependency, and `cargo tree -p eve-cli` must stay free of all
+//! three. A comment would not hold that: the next feature that wants
+//! a terminal call adds one wherever it is standing, and the
+//! dependency comes back without anyone deciding to add it. So this
+//! walks the active CLI sources and fails on the first terminal
+//! reference — while still pinning that init/restore live in exactly
+//! one module of the retired crate, so the reference copy cannot
+//! quietly grow a second terminal owner either.
 
 use std::path::{Path, PathBuf};
 
@@ -41,20 +45,13 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// allowed to name crossterm.
 const TERMINAL_MODULE: &str = "term.rs";
 
-/// A `crossterm::` path outside the event module: init, restore, cursor,
-/// style — anything that is not polling.
-fn non_event_path(line: &str) -> Option<String> {
-    let mut rest = line;
-    while let Some(start) = rest.find("crossterm::") {
-        let after = &rest[start + "crossterm::".len()..];
-        let segment: String = after
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if segment != "event" {
-            return Some(segment);
+/// A terminal-crate reference: crossterm or ratatui by path, or the
+/// retired crate itself by either spelling.
+fn terminal_reference(line: &str) -> Option<String> {
+    for marker in ["crossterm", "ratatui", "eve_tui", "eve-tui"] {
+        if line.contains(marker) {
+            return Some(marker.to_string());
         }
-        rest = after;
     }
     None
 }
@@ -67,74 +64,37 @@ fn short(root: &Path, path: &Path) -> String {
 }
 
 #[test]
-fn only_term_rs_and_event_polling_touch_crossterm() {
+fn the_active_cli_names_no_terminal_crate() {
     let root = workspace();
 
-    // First half: every `crossterm` under `eve-tui/src` lives in `term.rs`.
-    let mut library = Vec::new();
-    rust_sources(
-        &root.join("crates").join("eve-tui").join("src"),
-        &mut library,
-    );
-    assert!(
-        !library.is_empty(),
-        "the walk found eve-tui's sources, so an empty result means it \
-         looked in the wrong place"
-    );
-    let mut term_seen = false;
-    let mut offenders = Vec::new();
-    for path in &library {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let is_terminal_module = path.file_name().is_some_and(|name| name == TERMINAL_MODULE);
-        if is_terminal_module && text.contains("crossterm") {
-            term_seen = true;
-        }
-        if is_terminal_module {
-            continue;
-        }
-        for (number, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            if line.contains("crossterm") {
-                offenders.push(format!("{}:{}: {line}", short(&root, path), number + 1));
-            }
-        }
-    }
-    assert!(
-        term_seen,
-        "term.rs still reaches crossterm: an empty walk would pass the \
-         check below by finding nothing, and this says what it should \
-         have found"
-    );
-
-    // Second half: the driver names crossterm only through `event` — the
-    // polling call and the key/mouse types it delivers. A `terminal`,
-    // `cursor`, or `execute` path here is init/restore leaking out of the
-    // module that owns them.
-    let mut driver = Vec::new();
+    // Every Rust source the active CLI builds or tests: `src` for the
+    // binary and library, `tests` for the process fixtures. A terminal
+    // reference in any of them needs the dependency back, which is the
+    // change this gate exists to refuse.
+    let mut sources = Vec::new();
     rust_sources(
         &root.join("crates").join("eve-cli").join("src"),
-        &mut driver,
+        &mut sources,
+    );
+    rust_sources(
+        &root.join("crates").join("eve-cli").join("tests"),
+        &mut sources,
     );
     assert!(
-        !driver.is_empty(),
-        "the walk found the driver's sources, so an empty result means it \
+        !sources.is_empty(),
+        "the walk found the active CLI sources, so an empty result means it \
          looked in the wrong place"
     );
-    let mut event_seen = false;
-    for path in &driver {
+    let mut offenders = Vec::new();
+    for path in &sources {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for (number, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            if line.contains("crossterm::event") {
-                event_seen = true;
-            }
-            if let Some(segment) = non_event_path(line) {
+            if let Some(marker) = terminal_reference(line) {
                 offenders.push(format!(
-                    "{}:{}: crossterm::{segment} is not event polling: {line}",
+                    "{}:{}: {marker} is a retired terminal reference: {line}",
                     short(&root, path),
                     number + 1
                 ));
@@ -142,24 +102,21 @@ fn only_term_rs_and_event_polling_touch_crossterm() {
         }
     }
     assert!(
-        event_seen,
-        "the driver still polls through crossterm::event: an empty walk \
-         would pass the check below by finding nothing, and this says \
-         what it should have found"
-    );
-
-    assert!(
         offenders.is_empty(),
-        "crossterm is reached through `term.rs` for init/restore and through \
-         `event` for polling, and nowhere else:\n{}",
+        "the plain CLI never names a terminal crate — not crossterm, not \
+         ratatui, not eve-tui, in code or in comments that name code:\n{}",
         offenders.join("\n")
     );
 }
 
 #[test]
 fn init_restore_and_event_polling_are_where_they_should_be() {
-    // The negative check above would pass if init/restore and the polling
-    // call had simply been deleted, so this says where they went.
+    // The negative check above would pass if init/restore had simply
+    // been deleted from the retired crate, so this says where they
+    // went: still exactly one module, still the alternate screen in
+    // and mouse capture out. And the active CLI's end of the retired
+    // contract — the prompt loop plus the printed retirement — is
+    // still where the dispatch puts it.
     let root = workspace();
     let term = std::fs::read_to_string(
         root.join("crates")
@@ -176,15 +133,19 @@ fn init_restore_and_event_polling_are_where_they_should_be() {
         term.contains("DisableMouseCapture"),
         "term.rs releases mouse capture on the way out"
     );
-    let driver = std::fs::read_to_string(
+    let main = std::fs::read_to_string(
         root.join("crates")
             .join("eve-cli")
             .join("src")
             .join("main.rs"),
     )
-    .expect("the driver's main.rs is readable");
+    .expect("the CLI main.rs is readable");
     assert!(
-        driver.contains("event::read()"),
-        "the driver reads events through crossterm's polling call"
+        main.contains("fn run_plain"),
+        "the active CLI runs the plain prompt loop"
+    );
+    assert!(
+        main.contains("is retired"),
+        "and the retired surface still prints its retirement"
     );
 }

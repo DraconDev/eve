@@ -286,10 +286,12 @@ clean exit, early error return, and unwind. The real setup enables
 raw mode and enters the alternate screen; the real teardown leaves
 the alternate screen and disables raw mode, idempotently. A failed
 setup returns the error with no half-state (no guard, no teardown).
-Init/restore are the only crossterm calls outside event polling, held by
-`only_term_rs_and_event_polling_touch_crossterm` in
-`crates/eve-tui/tests/crossterm_boundary.rs`: it walks `eve-tui/src`
-and the driver, and fails on any other crossterm path.
+Init/restore are the only crossterm calls left anywhere near a
+surface: the active CLI names no terminal crate at all
+(`docs/design/plain-cli-v0.md`), held by
+`the_active_cli_names_no_terminal_crate` in
+`crates/eve-tui/tests/crossterm_boundary.rs`: it walks `eve-cli/src`
+and `eve-cli/tests`, and fails on any terminal reference.
 
 ## Compatibility
 

@@ -93,22 +93,10 @@ fn is_destructive_tool_name(name: &str) -> bool {
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
 const PERMISSION_DETAIL_MAX: usize = 2048;
-/// Resume manners: a restored history taller than the transcript
-/// viewport (composer and strip excluded) earns a pointer to
-/// `/compact`. Twenty rows is the 80x24 transcript height, so the
-/// nudge fires exactly when the wall no longer fits on screen.
-///
-/// Measured in rendered rows at an 80-column estimate, not turns: a
-/// single giant turn is hundreds of rows at any width, while twenty
-/// short turns are twenty rows. Narrower terminals only wrap more,
-/// so the estimate undercounts there — the fold finalization with
-/// real geometry covers those, and the nudge never fires late, only
-/// possibly alongside the frame (which carries the same pointer).
+/// Resume manners: a restored history deeper than twenty turns earns a
+/// pointer to `/compact`. Line sessions have no viewport geometry, so
+/// the threshold is turns rather than rendered rows.
 const RESUME_COMPACT_NUDGE_ROWS: usize = 20;
-/// Estimate width for the nudge row count: the conservative floor.
-/// Real terminals are this wide or wider in practice; narrower ones
-/// wrap more rows, which only strengthens the nudge's case.
-const RESUME_NUDGE_ESTIMATE_WIDTH: usize = 80;
 
 /// Displayed command excerpt cap: the rendered `$ command` line
 /// truncates here so executor output always fits the admission
@@ -2577,12 +2565,6 @@ pub(crate) struct ChatSession {
     /// on `&mut self`, which is the shape `handle_input_with_pump`
     /// needs at the point `Esc` arrives.
     pending_fanout: Option<PendingFanout>,
-    /// Driver-only command set by slash commands like /styles reload;
-    /// the driver loop polls `take_driver_command` once per frame.
-    driver_command: Option<String>,
-    /// Palette-refresh fragment set by `/reload`; the driver loop
-    /// takes it with `take_palette_refresh` for its composed line.
-    palette_refresh: Option<String>,
     #[cfg(test)]
     /// Number of deliberate real-root reopen failures for restore
     /// rollback tests. Production has no fault-injection state.
@@ -2741,11 +2723,6 @@ impl ChatSession {
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
             pending_fanout: None,
-            // Driver-only command set by slash commands like /styles
-            // reload; the driver loop polls `take_driver_command` once
-            // per frame and runs whatever it sees.
-            driver_command: None,
-            palette_refresh: None,
             #[cfg(test)]
             restore_open_failures: 0,
             #[cfg(test)]
@@ -2790,11 +2767,6 @@ impl ChatSession {
             // leaves the recovery notices below to explain what
             // follows instead of a frame that cannot prove its claim.
             let loop_id = session.agent_loop.session_id().clone();
-            // Where the replay starts, for the resume fold: everything
-            // from here through the counts row below is replayed head,
-            // and the first `fit_scroll` with real geometry folds it
-            // behind the frame when it stands taller than the viewport.
-            let replay_start = session.view.lines().len();
             let holds_history = {
                 let mut found = false;
                 let probe = eve_core::segments::replay_session_dir(
@@ -2828,29 +2800,18 @@ impl ChatSession {
                             "restored {} user line(s), {} assistant turn(s), {} summar(ies) from journal",
                             stats.users, stats.turns, stats.summaries
                         ));
-                        // The replay stands taller than unknown geometry
-                        // until the first frame measures it: record the
-                        // fold now, settle it in `fit_scroll`. A short
-                        // replay dissolves to verbatim there.
-                        session.view.set_pending_resume_fold(replay_start);
+                        // Line sessions keep replayed history verbatim;
+                        // no frame geometry exists to fold it behind.
                     }
                     // Pi-like resume manners: verbatim replay stays
-                    // untouched, but a wall taller than the viewport
-                    // earns a pointer to the escape hatch — `/compact`
-                    // folds older turns into a summary and reports for
-                    // itself when nothing is eligible. Rows, not turns:
-                    // one giant turn is a wall on its own, and the fold
-                    // frame carries this same pointer once geometry lands.
-                    let replayed_rows: usize = session.view.lines()[replay_start..]
-                        .iter()
-                        .map(|line| {
-                            usize::from(eve_tui::layout::entry_row_count(
-                                line,
-                                RESUME_NUDGE_ESTIMATE_WIDTH,
-                            ))
-                        })
-                        .sum();
-                    if replayed_rows > RESUME_COMPACT_NUDGE_ROWS {
+                    // untouched, but a deep history earns a pointer to
+                    // the escape hatch — `/compact` folds older turns
+                    // into a summary and reports for itself when
+                    // nothing is eligible. Line-oriented sessions have
+                    // no viewport geometry; the threshold is turns, not
+                    // rows.
+                    let replayed_turns: usize = stats.users + stats.turns;
+                    if replayed_turns > RESUME_COMPACT_NUDGE_ROWS {
                         session.view.push_system(
                             "restored history is longer than one screen — /compact folds older turns into a summary",
                         );
@@ -3309,6 +3270,91 @@ impl ChatSession {
         *self.sandbox.borrow_mut() = Sandbox { level, root };
     }
 
+    /// Execute one plain-CLI input, exposing only necessary questions
+    /// and a settled reply. Rendering callbacks deliberately do nothing;
+    /// the CLI never prints provider fragments or live view updates.
+    pub(crate) fn prompt_turn(
+        &mut self,
+        text: &str,
+        pump: &mut dyn TurnPump,
+        answer: &mut dyn FnMut(&str) -> Result<bool, String>,
+    ) -> Result<Option<String>, String> {
+        let first_line = self.view.lines().len();
+        let first_call = self.calls.borrow().len();
+        let mut draw = |_: &ChatView| {};
+        if text.starts_with('/') {
+            if self.run_slash(text).quit {
+                return Ok(None);
+            }
+        } else {
+            self.submit_with_pump(text, &mut draw, pump);
+        }
+        while self.pending_tool.is_some() || self.pending_import.is_some() {
+            let question = self
+                .view
+                .permission()
+                .map(|prompt| prompt.ask())
+                .ok_or_else(|| "pending question has no permission detail".to_string())?;
+            let allowed = match answer(&question) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    // EOF or I/O failure is never consent. Settle the
+                    // refusal before returning the input error.
+                    self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
+                    return Err(error);
+                }
+            };
+            self.handle_input_with_pump(
+                InputKey::Char(if allowed { 'y' } else { 'n' }),
+                &mut draw,
+                pump,
+            );
+        }
+        if self.fanout_is_running() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+            while self.fanout_is_running() {
+                if std::time::Instant::now() >= deadline {
+                    self.cancel_running_fanout();
+                    return Err("fan-out: drain timed out after 900s".to_string());
+                }
+                self.poll_fanout();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            self.poll_fanout();
+        }
+        if self.calls.borrow()[first_call..]
+            .iter()
+            .any(|(_, success)| !success)
+        {
+            return Err("tool execution failed or was refused".to_string());
+        }
+        if let Some(banner) = self.view.banner().cloned() {
+            // Take, not peek: a reported error settles the turn, and
+            // the next prompt starts fresh. Without the clear, a
+            // failed turn would poison every later turn with the
+            // same stale banner.
+            self.view.clear_banner();
+            return Err(match banner {
+                Banner::Error(reason) | Banner::Cancelled(reason) => reason,
+            });
+        }
+        // Never echo an earlier turn as this turn's result.
+        let lines = self.view.lines().get(first_line..).unwrap_or_default();
+        let reply = lines
+            .iter()
+            .rev()
+            .find(|line| line.role == Role::Assistant)
+            .or_else(|| {
+                lines
+                    .iter()
+                    .rev()
+                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
+            })
+            .map(|line| line.text.clone())
+            .ok_or_else(|| "no result recorded; use /help for supported commands".to_string())?;
+        Ok(Some(reply))
+    }
+
     /// One headless turn for `eve exec`: submits without drawing
     /// and reports the outcome as a value. `Ok` carries the last
     /// assistant line; `Err` carries the banner text (refusals,
@@ -3450,7 +3496,7 @@ impl ChatSession {
         }
         let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
         lines.push(
-            "Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit"
+            "type a line to prompt · / commands · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
                 .to_string(),
         );
         lines.push(
@@ -4057,9 +4103,10 @@ impl ChatSession {
         .map_err(|error| format!("compaction attach failed: {error}"))
     }
 
-    /// Routes one transport-neutral input event. The web service does
-    /// not expose terminal events; this method remains the shared
-    /// keyboard/session seam for deterministic clients and tests.
+    /// Routes one transport-neutral input event. Test-only seam:
+    /// the line session drives turns through [`Self::prompt_turn`],
+    /// and unit tests drive keys through this without a terminal.
+    #[cfg(test)]
     pub(crate) fn handle_input(
         &mut self,
         key: InputKey,
@@ -4152,7 +4199,7 @@ impl ChatSession {
             // The panel's *body*, not the region it covers: an overlay
             // draws a border, and a scroll bound computed against the
             // region cannot reach the last page.
-            let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
+            let height = self.view.viewport_height().saturating_sub(2);
             match key {
                 InputKey::Esc | InputKey::Enter => self.view.close_help(),
                 InputKey::Up => self.view.help_mut().scroll_by(-1, height),
@@ -4285,8 +4332,9 @@ impl ChatSession {
         KeyResult::from_redraw(self.view.handle_key(key))
     }
 
-    /// Compatibility wrapper for callers that still name the old
-    /// keyboard method; no TUI/rendering type crosses this boundary.
+    /// Compatibility wrapper for the unit-test key path; no
+    /// TUI/rendering type crosses this boundary.
+    #[cfg(test)]
     pub(crate) fn handle_key(
         &mut self,
         key: InputKey,
@@ -4296,8 +4344,9 @@ impl ChatSession {
     }
 
     /// [`Self::handle_key`] with an explicit input source for any turn
-    /// the key may start. The driver passes the terminal pump;
-    /// [`Self::handle_key`] passes [`NullPump`].
+    /// the key may start. Unit tests pass [`NullPump`]; the retired
+    /// terminal driver passed the terminal pump.
+    #[cfg(test)]
     pub(crate) fn handle_key_with_pump(
         &mut self,
         key: InputKey,
@@ -4896,7 +4945,7 @@ impl ChatSession {
         // The panel's *body*, not the region it covers: an overlay
         // draws a border, and a scroll bound computed against the
         // region cannot reach the last page.
-        let height = eve_tui::layout::overlay_body_height(self.view.viewport_height());
+        let height = self.view.viewport_height().saturating_sub(2);
         match key {
             InputKey::Up => self.view.diff_mut().scroll_by(-1, height),
             InputKey::Down => self.view.diff_mut().scroll_by(1, height),
@@ -5826,52 +5875,39 @@ impl ChatSession {
     }
 
     /// Take the pending driver command and clear it, so each fires once.
-    pub(crate) fn take_driver_command(&mut self) -> Option<String> {
-        self.driver_command.take()
-    }
-
     fn cmd_tools(&mut self) {
         let tools = self.agent_loop.tool_names();
         self.view
             .push_system(&format!("tools ({}): {}", tools.len(), tools.join(", ")));
     }
 
-    /// `/styles [show|reload|reset|list|<name>]` — the session never
-    /// touches the file itself because that is the driver's home, not
-    /// the session's. Bare `/styles` opens the theme picker; `show`
-    /// asks the driver to print the loaded role table; `reload` asks
-    /// it to re-read the file; `reset` asks it to restore defaults;
-    /// `list` asks it to show available themes; a bare name asks it
-    /// to switch themes. The driver reads `take_driver_command` on
-    /// its next iteration and posts one system line per request, so
-    /// the session side stays silent here except for usage errors it
-    /// can answer itself.
+    /// `/styles [show|reload|reset|list|<name>]` — the line session
+    /// has no renderable surface, so a theme switch has no visible
+    /// effect. The slash command stays in the registry because other
+    /// surfaces (the workbench, the archived terminal driver) still
+    /// read it; here it acknowledges with a one-line note rather than
+    /// queuing a `driver_command` that no longer has a consumer.
     fn cmd_styles(&mut self, arg: Option<&str>) {
-        let command = match arg {
-            None => "styles pick".to_string(),
-            Some("show") => "styles show".to_string(),
-            Some("reload") => "styles reload".to_string(),
-            Some("reset") => "styles reset".to_string(),
-            Some("list") => "styles list".to_string(),
-            Some(other) => {
-                // Anything that isn't a reserved subcommand is a
-                // theme name; the driver rejects names that don't
-                // resolve to a file with its own error.
-                format!("styles use {other}")
+        let detail = match arg {
+            None => "no theme picker in the line session: use `eve exec` or a frontend that renders styles",
+            Some("show" | "reload" | "reset" | "list") => {
+                "no live styles surface in the line session; theme files remain in ~/.config/eve/themes/"
+            }
+            Some(name) => {
+                if name.is_empty() {
+                    "theme name is empty"
+                } else {
+                    "theme switch is recorded for renderable surfaces; the line session ignores it"
+                }
             }
         };
-        self.driver_command = Some(command);
+        self.view.push_system(&format!("/styles: {detail}"));
     }
 
-    /// `/reload` — re-read the styles file and the project
-    /// context documents loaded at startup, re-project the palette
-    /// rows from the registry plus the contrib index, and report
-    /// what changed in a single system line. The session is
-    /// inert: the work happens in the driver, which is the
-    /// only place that owns the live `Roles` and the file
-    /// path. The session's job here is to set
-    /// `driver_command = Some("reload")` and let the driver
-    /// poll it on the next loop turn.
+    /// `/reload` — re-project the palette rows from the registry
+    /// plus the contrib index, and report what changed in a single
+    /// system line. The session does the work itself and posts the
+    /// line; there is no driver left to poll a queue.
     ///
     /// The help line for `/reload` says the subprocess ABI
     /// v0 provides no plugin hot-reload: tools and loadouts
@@ -5882,18 +5918,19 @@ impl ChatSession {
     /// hot-reload: no tool, loadout, or model moves. A model
     /// picker holds borrowed rows, so refresh waits for it.
     fn cmd_reload(&mut self) {
-        self.driver_command = Some("reload".to_string());
         if !self.view.palette().is_model_picker() {
-            self.palette_refresh = self.refresh_palette_commands();
+            if let Some(line) = self.refresh_palette_commands() {
+                self.view.push_system(&line);
+            }
         }
     }
 
     /// Re-project the palette rows from the registry plus the contrib
     /// index (pi's `/reload` habit: the menu is the reference for what
     /// is loaded, so it follows discovery instead of freezing at open).
-    /// Returns the reload-line fragment; the driver takes it with
-    /// [`Self::take_palette_refresh`]. Tools, loadouts, and live
-    /// models are untouched — re-listing is not hot-reload.
+    /// Returns the reload-line fragment, which the caller posts as
+    /// its own system line. Tools, loadouts, and live models are
+    /// untouched — re-listing is not hot-reload.
     fn refresh_palette_commands(&mut self) -> Option<String> {
         let commands = match CommandRegistry::builtins() {
             Ok(commands) => commands,
@@ -5922,12 +5959,6 @@ impl ChatSession {
         Some(format!("commands: {total} ({contributed} contributed)"))
     }
 
-    /// Take the pending palette-refresh fragment for the driver's
-    /// composed reload line, so each fires once. See `cmd_reload`.
-    pub(crate) fn take_palette_refresh(&mut self) -> Option<String> {
-        self.palette_refresh.take()
-    }
-
     /// `/hotkeys` — list the keyboard shortcuts currently
     /// bound, distinguishing terminal-owned (the OS
     /// terminal handles the chord and the driver is the
@@ -5942,73 +5973,30 @@ impl ChatSession {
         }
     }
 
-    /// The current key-binding listing. Three sections:
-    /// terminal-owned chords the driver owns, surface keys
-    /// the regular chat owns, and modal-owned bindings for
-    /// every modal the session can stack. When a modal is
-    /// actually open, the surface keys are reported as
-    /// inactive and the modal's bindings are marked
-    /// distinctly so the operator can read the listing and
-    /// know which keys are live.
+    /// The line session's input listing. There are no key bindings
+    /// to list — the terminal owns line discipline, and the session
+    /// only ever sees finished lines — so this names the line
+    /// answers the loop accepts: how to submit, how to leave, and
+    /// how to answer a pending approval or import question. When a
+    /// question is actually pending, its answers are marked
+    /// distinctly so the operator can read the listing and know
+    /// what the next line will do.
     pub fn hotkeys(&self) -> Vec<String> {
-        let palette_open = self.view.palette_is_open();
-        let help_open = self.view.help_is_open();
-        let diff_open = self.view.diff_is_open();
         let tool_open = self.pending_tool.is_some();
         let import_open = self.pending_import.is_some();
-        let mut lines = Vec::new();
-        lines.push("hotkeys (terminal-owned, driver-only):".to_string());
-        lines.push("  Ctrl+C, Ctrl+D — leave the surface".to_string());
-        lines.push("  Esc — close the topmost overlay (when one is open)".to_string());
-        if palette_open {
-            lines.push(
-                "hotkeys (modal-owned, palette is open — surface keys inactive):".to_string(),
-            );
-            lines.push("  Esc — close the palette".to_string());
-            lines.push("  Enter — dispatch the selected command or typed query".to_string());
-            lines.push("  Up, Down — move the selection".to_string());
-            lines.push("  Backspace — delete the last character of the query".to_string());
-            lines.push("  Char — append to the query".to_string());
-            lines.push(
-                "  Left, Right, PageUp, PageDown, Home, End, Shift+Enter, Ctrl+L — ignored"
-                    .to_string(),
-            );
-        } else {
-            lines.push("hotkeys (surface):".to_string());
-            lines.push("  Enter — submit the composer".to_string());
-            lines.push("  Shift+Enter — insert a newline in the draft".to_string());
-            lines.push("  Ctrl+L — open the model picker".to_string());
-            lines.push("  Ctrl+O — open the help overlay".to_string());
-            lines.push("  / — open the command palette (empty composer)".to_string());
-            lines.push("  ! — run a shell escape on submit".to_string());
-            lines.push("  Char — type into the composer".to_string());
-            lines.push("  Backspace — delete the last character".to_string());
-            lines.push("  Up, Down — browse the composer history".to_string());
-            lines.push("  Left, Right — move the caret".to_string());
-            lines.push("  Home, End, PageUp, PageDown — scroll the transcript".to_string());
-            lines.push("  WheelUp, WheelDown — scroll the transcript".to_string());
-            lines.push("  Esc — interrupt a running turn (no-op at idle)".to_string());
-        }
-        lines.push("hotkeys (modal-owned, closed):".to_string());
-        let help_marker = if help_open { " [OPEN]" } else { "" };
-        lines.push(format!(
-            "  ? — open the help overlay{help_marker}; while open: Esc/Enter close, Up/Down/PageUp/PageDown/Home/End scroll"
-        ));
-        let diff_marker = if diff_open { " [OPEN]" } else { "" };
-        lines.push(format!(
-            "  /diff — open the diff overlay{diff_marker}; while open: Esc/Enter close, Up/Down/PageUp/PageDown/Home/End scroll"
-        ));
-        let palette_marker = if palette_open { " [OPEN]" } else { "" };
-        lines.push(format!(
-            "  / — open the command palette{palette_marker}; while open: see above (palette-open case)"
-        ));
+        let mut lines = vec![
+            "input (line session):".to_string(),
+            "  type a line, Enter — submit one prompt; blank lines are skipped".to_string(),
+            "  /quit, or Ctrl-D on an empty line — leave the loop (status 0)".to_string(),
+            "  Ctrl-C — stop the process; the journal recovers the session on reopen".to_string(),
+        ];
         let tool_marker = if tool_open { " [PENDING]" } else { "" };
         lines.push(format!(
-            "  tool approval{tool_marker} — y allows, n denies, Ctrl+C/Ctrl+D quit"
+            "  tool approval{tool_marker} — answer `y` to allow, `n` to deny; anything else re-asks, EOF refuses"
         ));
         let import_marker = if import_open { " [PENDING]" } else { "" };
         lines.push(format!(
-            "  /import prompt{import_marker} — y commits, n cancels, Ctrl+C/Ctrl+D quit"
+            "  /import prompt{import_marker} — answer `y` to commit, `n` to cancel; EOF cancels"
         ));
         lines
     }
@@ -9109,72 +9097,6 @@ pub(crate) fn remember_model(root: &std::path::Path, provider: &str, model: &str
     }
 }
 
-/// How a startup model pick resolved, for the one-line notice.
-pub(crate) enum StartupNote {
-    /// Remembered or typed id verified against the cached catalog.
-    Verified,
-    /// No catalog to check against (mirrors `/model`'s unverified path).
-    Unverified,
-    /// Remembered/typed id rejected by a non-empty catalog; today's
-    /// first-cached default applies instead.
-    FellBackToFirstCached,
-}
-
-/// Pure startup-model choice: `typed` (empty = confirm remembered),
-/// else `remembered`, else the first cached id — validated against
-/// the cached catalog, fully offline. `None` only when there is no
-/// remembered id, no typed id, and an empty catalog (the caller
-/// keeps today's "run `eve models`" error).
-pub(crate) fn pick_startup_model(
-    cached: &[String],
-    remembered: Option<&str>,
-    typed: &str,
-) -> Option<(String, StartupNote)> {
-    let choice = if !typed.is_empty() {
-        typed
-    } else if let Some(memory) = remembered {
-        memory
-    } else {
-        cached.first()?
-    };
-    if cached.is_empty() {
-        return Some((choice.to_string(), StartupNote::Unverified));
-    }
-    if cached.iter().any(|known| known == choice) {
-        return Some((choice.to_string(), StartupNote::Verified));
-    }
-    cached
-        .first()
-        .map(|first| (first.clone(), StartupNote::FellBackToFirstCached))
-}
-
-/// Notice line for a startup model decision, or `None` when the
-/// decision stays silent (a verified remembered id applying exactly
-/// what the prompt offered needs no second line).
-///
-/// The strings are the whole T09 visibility half: a stale memory
-/// names the id it lost and the replacement, and a missing memory
-/// names the bootstrap choice it just saved — neither is silently
-/// used. `apply_startup_model` prints exactly this line.
-pub(crate) fn startup_model_notice(
-    remembered: Option<&str>,
-    id: &str,
-    note: &StartupNote,
-) -> Option<String> {
-    match (remembered, note) {
-        (None, _) => Some(format!(
-            "no project default yet: using {id} (saved as the default)"
-        )),
-        (Some(_), StartupNote::Verified) => None,
-        (Some(_), StartupNote::Unverified) => {
-            Some(format!("no cached catalog: using {id} unverified"))
-        }
-        (Some(memory), StartupNote::FellBackToFirstCached) => {
-            Some(format!("{memory} is not in the cached catalog: using {id}"))
-        }
-    }
-}
-
 /// Wall cap for one `!` shell escape: the child is killed past
 /// this and partial output journals with a timeout note.
 const SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -9765,6 +9687,8 @@ mod tests {
         );
     }
 
+    /// A post-rename directory-sync failure reports saved, never
+
     fn key(code: char) -> InputKey {
         InputKey::Char(code)
     }
@@ -10233,22 +10157,19 @@ mod tests {
         assert!(!answer.is_empty(), "and the turn really ran: {answer:?}");
     }
 
-    /// The TUI's key path answers a pending approval, and deny runs
+    /// The session input path answers a pending approval, and deny runs
     /// nothing.
     ///
-    /// The approval seam is the one place where the terminal surface can
-    /// wedge an operator: the prompt is drawn, and if no key ever
-    /// reaches `handle_input`, the session sits on a paused chain with no
-    /// way out and no error. The TUI therefore owns no key logic of its
-    /// own — every crossterm keystroke becomes the same `InputKey` the
-    /// streamed surface sends, and this drives that translation with a
-    /// real `KeyEvent` rather than a hand-built enum value, because the
-    /// translation is where a TUI-specific bug would live.
+    /// The approval seam is the one place where an operator can get
+    /// wedged: the prompt is shown, and if no answer ever reaches
+    /// `handle_input`, the session sits on a paused chain with no way
+    /// out and no error. Every answer arrives as the same `InputKey`,
+    /// whether it comes from a line prompt or a key, so this drives
+    /// the session input directly with the key values the answers
+    /// take — deny and allow both settle the prompt, and only allow
+    /// dispatches the call.
     #[test]
-    fn the_tui_key_path_answers_a_pending_approval() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    fn the_input_path_answers_a_pending_approval() {
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10268,13 +10189,9 @@ mod tests {
         );
 
         assert!(
-            !crate::tui_step(
-                &mut denied,
-                keystroke(KeyCode::Char('n')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !denied
+                .handle_key_with_pump(InputKey::Char('n'), &mut draw, &mut NullPump)
+                .quit,
             "deny is an answer, not a quit"
         );
         assert!(
@@ -10307,13 +10224,9 @@ mod tests {
             "and it asks again for the second session"
         );
         assert!(
-            !crate::tui_step(
-                &mut allowed,
-                keystroke(KeyCode::Char('y')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !allowed
+                .handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump)
+                .quit,
             "allow is an answer, not a quit"
         );
         assert!(
@@ -10328,40 +10241,6 @@ mod tests {
             assistant_lines(&allowed)
         );
         server.join().expect("server drains");
-    }
-
-    /// Ctrl-C quits from any state, including with an approval pending,
-    /// and it means that in the terminal rather than being a chord the
-    /// TUI forgot. Unmapped chords map to nothing instead of guessing.
-    #[test]
-    fn the_tui_key_path_maps_the_exit_chords_and_drops_the_rest() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(InputKey::ControlC),
-            "ctrl-c is the chord that quits"
-        );
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
-            Some(InputKey::ControlD),
-            "and ctrl-d is the other one an operator has typed into a \
-             shell for twenty years"
-        );
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
-            None,
-            "an unnamed chord is dropped rather than guessed at"
-        );
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)),
-            None,
-            "and a key the surface does not name"
-        );
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
-            Some(InputKey::Char('y')),
-            "while an ordinary character still reaches the composer"
-        );
     }
 
     /// Esc closes an open overlay, never leaves the surface on its own.
@@ -10396,8 +10275,6 @@ mod tests {
     /// gesture the operator stops pressing.
     #[test]
     fn ctrl_o_opens_the_help_overlay_and_does_not_journal_it() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let ctrl_o = || KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10410,7 +10287,9 @@ mod tests {
         let before = session.view.lines().len();
 
         assert!(
-            !crate::tui_step(&mut session, ctrl_o(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::ControlO, &mut draw, &mut NullPump)
+                .quit,
             "Ctrl+O is an answer, not a quit"
         );
         assert!(
@@ -10424,9 +10303,10 @@ mod tests {
         );
 
         // Esc closes it; the operator gets back to an empty transcript.
-        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert!(
-            !crate::tui_step(&mut session, escape, &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc closes the overlay rather than leaving"
         );
         assert!(
@@ -10436,8 +10316,6 @@ mod tests {
     }
 
     fn esc_closes_each_overlay_and_is_a_no_op_when_idle() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10453,7 +10331,9 @@ mod tests {
             "`/help` opens the overlay, so the key it advertises has to work"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with the help overlay open closes it rather than leaving"
         );
         assert!(
@@ -10468,7 +10348,9 @@ mod tests {
             "recording an edit opens the diff"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with the diff panel open closes it rather than leaving"
         );
         assert!(
@@ -10482,102 +10364,10 @@ mod tests {
         // follow-on `both_exit_chords_quit_even_with_an_approval_pending`
         // and `/quit` assertions below pin what *does* leave.
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "bare Esc at idle is a no-op, not a quit"
-        );
-    }
-
-    /// The wheel moves the transcript three rows a notch, and nothing
-    /// else a mouse can do moves anything.
-    ///
-    /// Asserted as **row deltas** rather than "it scrolled", because a
-    /// wheel that moved one row would satisfy the latter: the number is
-    /// the contract, and three is what makes reading back through an
-    /// answer take notches instead of dozens of key presses.
-    ///
-    /// The no-op half matters as much. With capture on, a terminal
-    /// reports clicks, drags and motion too, and every one of them
-    /// arriving as a scroll would make the transcript drift under the
-    /// operator's cursor.
-    #[test]
-    fn the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op() {
-        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-        use eve_frontend::view::{InputKey, WHEEL_ROWS};
-        assert_eq!(WHEEL_ROWS, 3, "the contract's number, stated once");
-
-        let mouse = |kind| MouseEvent {
-            kind,
-            column: 10,
-            row: 4,
-            modifiers: crossterm::event::KeyModifiers::NONE,
-        };
-
-        // The mapping: a notch becomes a direction and nothing else.
-        assert_eq!(
-            crate::tui_mouse_input(mouse(MouseEventKind::ScrollUp)),
-            Some(InputKey::WheelUp)
-        );
-        assert_eq!(
-            crate::tui_mouse_input(mouse(MouseEventKind::ScrollDown)),
-            Some(InputKey::WheelDown)
-        );
-        for kind in [
-            MouseEventKind::Down(MouseButton::Left),
-            MouseEventKind::Up(MouseButton::Left),
-            MouseEventKind::Drag(MouseButton::Left),
-            MouseEventKind::Moved,
-            MouseEventKind::ScrollLeft,
-            MouseEventKind::ScrollRight,
-        ] {
-            assert_eq!(
-                crate::tui_mouse_input(mouse(kind)),
-                None,
-                "{kind:?} is not something this surface acts on"
-            );
-        }
-
-        // And the deltas, driven through the real key path on a session
-        // with more history than the window.
-        let dir = scratch();
-        let mut session = session(&dir, None);
-        for index in 0..80 {
-            session.view.push_user(&format!("line {index}"));
-        }
-        let mut draw = |_: &ChatView| {};
-        eve_tui::layout::fit_scroll(&mut session.view, ratatui::layout::Rect::new(0, 0, 80, 24));
-        assert_eq!(session.view.scroll_offset(), 0, "stuck to the newest rows");
-
-        session.handle_key(InputKey::WheelUp, &mut draw);
-        assert_eq!(
-            session.view.scroll_offset(),
-            WHEEL_ROWS,
-            "one notch up is three rows of history"
-        );
-        session.handle_key(InputKey::WheelUp, &mut draw);
-        assert_eq!(
-            session.view.scroll_offset(),
-            WHEEL_ROWS * 2,
-            "two notches are six, not three-with-a-rounding-error"
-        );
-        session.handle_key(InputKey::WheelDown, &mut draw);
-        assert_eq!(
-            session.view.scroll_offset(),
-            WHEEL_ROWS,
-            "one notch down is three rows back, and the same three"
-        );
-        session.handle_key(InputKey::WheelDown, &mut draw);
-        session.handle_key(InputKey::WheelDown, &mut draw);
-        assert_eq!(
-            session.view.scroll_offset(),
-            0,
-            "and down past the newest row sticks to the bottom rather than              going negative"
-        );
-
-        // An unmapped mouse event reaches nothing, and costs no redraw.
-        assert_eq!(
-            crate::tui_mouse_input(mouse(MouseEventKind::Down(MouseButton::Left))),
-            None,
-            "a click is dropped before the session, so it cannot even force a frame"
         );
     }
 
@@ -10592,8 +10382,6 @@ mod tests {
     /// visible in the same test.
     #[test]
     fn esc_is_not_a_quit_at_idle_but_still_cancels_an_open_approval() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10605,7 +10393,9 @@ mod tests {
         // covered by `both_exit_chords_quit_even_with_an_approval_pending`
         // and the `/quit` slash command.
         assert!(
-            !crate::tui_step(&mut idle, escape(), &mut draw, &mut NullPump).quit,
+            !idle
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "bare Esc at idle is a no-op, not a quit"
         );
 
@@ -10626,7 +10416,9 @@ mod tests {
             "the Ask default leaves an approval on screen"
         );
         assert!(
-            !crate::tui_step(&mut pending, escape(), &mut draw, &mut NullPump).quit,
+            !pending
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with a prompt on screen cancels the call rather than leaving"
         );
         assert!(
@@ -10651,7 +10443,6 @@ mod tests {
     /// pins that the way out is named and reachable.
     #[test]
     fn idle_exit_uses_an_explicit_separate_action() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut draw = |_: &ChatView| {};
 
         // The slash command is the discoverable one — the surface
@@ -10672,11 +10463,10 @@ mod tests {
         // is moving *away* from by splitting the rule, and a chord
         // that no longer quits would be the matching bug in the
         // opposite direction.
-        for (index, code) in [KeyCode::Char('c'), KeyCode::Char('d')]
+        for (index, key) in [InputKey::ControlC, InputKey::ControlD]
             .into_iter()
             .enumerate()
         {
-            let chord = KeyEvent::new(code, KeyModifiers::CONTROL);
             let turns = vec![sse_tool_turn(
                 "running the plan",
                 "call-1",
@@ -10693,13 +10483,80 @@ mod tests {
                 "the Ask default leaves an approval on screen"
             );
             assert!(
-                crate::tui_step(&mut pending, chord, &mut draw, &mut NullPump).quit,
-                "chord {index} leaves the surface even with a prompt up"
+                pending
+                    .handle_key_with_pump(key, &mut draw, &mut NullPump)
+                    .quit,
+                "chord {index} leaves the session even with a prompt up"
             );
             server.join().expect("server drains");
         }
     }
 
+    /// Bare `/` lists the commands instead of erroring.
+    /// A `/` typed on an **empty** composer opens the palette; a `/`
+    /// typed after text is composer text.
+    ///
+    /// The platform doc states the first half — "typing `/` in an
+    /// ordinary composer opens the palette" — and the two fixtures above
+    /// submit a *line*, so they take the Enter branch (`bare_slash_lists_
+    /// commands`) and never reach the keypress path that implements the
+    /// rule. Nothing typed a `/` character into a live composer, so the
+    /// trigger itself was unasserted: an implementation that inserted it
+    /// as text would pass every fixture while the documented behaviour
+    /// quietly stopped.
+    ///
+    /// The second half matters just as much, and is the half a
+    /// "starts_with" refactor gets wrong: with a character already in the
+    /// composer, `/` is part of a path or a sentence, and opening the
+    /// palette there would swallow the keystroke.
+    #[test]
+    fn a_slash_opens_the_palette_only_on_an_empty_composer() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+
+        // On an empty composer the slash opens the palette and is not
+        // inserted as text.
+        assert!(!session.view.palette_is_open(), "the palette starts closed");
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            session.view.palette_is_open(),
+            "typing / on an empty composer opens the palette"
+        );
+        assert_eq!(
+            session.view.input(),
+            "",
+            "and the keystroke is not also inserted as text"
+        );
+
+        // After text, the same keystroke is composer text.
+        session.view.close_palette();
+        for character in "git status".chars() {
+            session.handle_key(InputKey::Char(character), &mut draw);
+        }
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            !session.view.palette_is_open(),
+            "a slash after text does not open the palette: it is part of a path"
+        );
+        assert_eq!(
+            session.view.input(),
+            "git status/",
+            "and it lands in the composer, where the operator typed it"
+        );
+
+        // Back to empty, the rule applies again — so the trigger reads
+        // the composer rather than latching.
+        for _ in 0.."git status/".len() {
+            session.handle_key(InputKey::Backspace, &mut draw);
+        }
+        assert_eq!(session.view.input(), "", "the composer is empty again");
+        session.handle_key(InputKey::Char('/'), &mut draw);
+        assert!(
+            session.view.palette_is_open(),
+            "so a fresh slash opens the palette again"
+        );
+    }
     /// The T04 key-event fixtures: four properties named by the
     /// contract, each proven at the driver level so the routing
     /// survives a future contributor's "let me just shortcut
@@ -10734,8 +10591,6 @@ mod tests {
     ///    `esc_is_not_a_quit_at_idle_but_still_cancels_an_open_approval`.
     #[test]
     fn esc_closes_the_palette_overlay() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10750,7 +10605,9 @@ mod tests {
             "the palette is open before Esc is delivered"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with the palette open closes it rather than leaving"
         );
         assert!(
@@ -10767,8 +10624,6 @@ mod tests {
     /// was written to close.
     #[test]
     fn esc_closes_the_pending_import_prompt() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10785,7 +10640,9 @@ mod tests {
             "the session tracks the pending import, not just the view"
         );
         assert!(
-            !crate::tui_step(&mut chat, escape(), &mut draw, &mut NullPump).quit,
+            !chat
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with the import prompt open cancels it rather than leaving"
         );
         assert!(
@@ -10811,8 +10668,6 @@ mod tests {
     /// broader composer-keymap.
     #[test]
     fn esc_with_a_draft_does_not_quit_and_keeps_the_draft() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10826,7 +10681,9 @@ mod tests {
             "the draft is in the composer before Esc lands"
         );
         assert!(
-            !crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump).quit,
+            !session
+                .handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump)
+                .quit,
             "Esc with a nonempty draft is a no-op, not a quit"
         );
         assert_eq!(
@@ -10962,22 +10819,13 @@ mod tests {
     /// draft with two lines, presses Shift+Enter, and asserts that the
     /// newline is in the composer and no turn was submitted.
     ///
-    /// The Shift+Enter is driven as the keystroke the operator presses
-    /// — a crossterm `KeyEvent` through `tui_step` — because the
-    /// clause is only true if the *driver* maps the shifted Enter to
-    /// the newline action. A driver that dropped the modifier and
-    /// handed the session a plain `Enter` would submit the half-written
-    /// line, and every test that poked `InputKey::ShiftEnter`
-    /// directly would still pass.
+    /// The Shift+Enter arrives as the session's newline action:
+    /// a caller that dropped the modifier and handed the session a
+    /// plain `Enter` would submit the half-written line. (The retired
+    /// terminal driver's key translation is preserved under
+    /// `archive/tui/`; the session only ever sees `InputKey`.)
     #[test]
     fn shift_enter_inserts_a_newline_and_never_submits() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let shifted_enter = || KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
-        assert_eq!(
-            crate::tui_input_key(shifted_enter()),
-            Some(InputKey::ShiftEnter),
-            "the driver maps the shifted Enter to the newline action"
-        );
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -10985,7 +10833,7 @@ mod tests {
         for character in "first line".chars() {
             session.handle_key(InputKey::Char(character), &mut draw);
         }
-        let step = crate::tui_step(&mut session, shifted_enter(), &mut draw, &mut NullPump);
+        let step = session.handle_key_with_pump(InputKey::ShiftEnter, &mut draw, &mut NullPump);
         assert!(!step.quit, "Shift+Enter is not a quit: {step:?}");
         for character in "second line".chars() {
             session.handle_key(InputKey::Char(character), &mut draw);
@@ -11017,30 +10865,22 @@ mod tests {
         );
     }
 
-    /// T05 acceptance, part 2: Up/Down move history selection
-    /// only, they do not scroll the transcript.
+    /// T05 acceptance, part 2: Up/Down browse submitted-line history.
     ///
-    /// The T05 contract names both halves: history-recall is the
-    /// arrow keys' job, and the Pi habit is that pressing Up to
-    /// look at an old line is a thing the user expects to scroll
-    /// *to* a previous prompt, not away from the transcript. The
-    /// transcript is still reachable through the `kk`/`jj`/`gg`/
-    /// `GG` repeat arm, PageUp/PageDown, Home/End, and the wheel.
+    /// History-recall is the arrow keys' job: pressing Up brings back
+    /// an older submitted line, Down moves newer, and Down past the
+    /// newest restores the in-progress draft. Line sessions have no
+    /// viewport, so there is no transcript scroll to disturb — the
+    /// offsets below stay zero because there is nothing to scroll,
+    /// and the recall behaviour is what this pins.
     #[test]
     fn up_and_down_browse_history_without_scrolling_the_transcript() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
         let mut chat = session(&dir, None);
-        // Build a transcript with enough history that scrolling
-        // would be observable, and a history with three submitted
-        // lines so Up/Down have something to do.
-        for index in 1..=8 {
-            chat.view.push_user(&format!("question {index}"));
-            chat.view.push_system(&format!("answer {index}"));
-        }
+        // A history with three submitted lines so Up/Down have
+        // something to do.
         for line in ["alpha", "beta", "gamma"] {
             chat.view.push_history(line.to_string());
         }
@@ -11049,19 +10889,16 @@ mod tests {
         for character in "draft".chars() {
             chat.handle_key(InputKey::Char(character), &mut draw);
         }
-        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 10));
         let before = chat.view.scroll_offset();
         assert!(
             before == 0,
-            "the view is stuck to the newest rows: {before}"
+            "line sessions have no viewport to scroll: {before}"
         );
-        let max = chat.view.max_scroll();
-        assert!(max > 0, "the transcript is tall enough to scroll: {max}");
 
         // Up: history-browse. Scroll is unchanged (per the
         // contract), draft becomes the newest entry, history
         // cursor points at it.
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
+        let step = chat.handle_key_with_pump(InputKey::Up, &mut draw, &mut NullPump);
         assert!(!step.quit, "Up is not a quit: {step:?}");
         assert_eq!(
             chat.view.scroll_offset(),
@@ -11080,18 +10917,13 @@ mod tests {
         );
 
         // Up again: previous entry, scroll still unchanged.
-        crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
+        chat.handle_key_with_pump(InputKey::Up, &mut draw, &mut NullPump);
         assert_eq!(chat.view.scroll_offset(), before, "still no scroll");
         assert_eq!(chat.view.input(), "beta", "the previous entry is up");
         assert_eq!(chat.view.history_index(), Some(1), "cursor moved up");
 
         // Down: the next-newer entry, scroll still unchanged.
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Down),
-            &mut draw,
-            &mut NullPump,
-        );
+        chat.handle_key_with_pump(InputKey::Down, &mut draw, &mut NullPump);
         assert_eq!(chat.view.scroll_offset(), before, "and still no scroll");
         assert_eq!(chat.view.input(), "gamma", "the newer entry is back");
         assert_eq!(chat.view.history_index(), Some(2), "cursor moved down");
@@ -11100,12 +10932,7 @@ mod tests {
         // T05 contract's "the draft survives" half, applied to
         // history-recall's stash. Without the stash, the typed
         // "draft" would be lost the moment the operator went up.
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Down),
-            &mut draw,
-            &mut NullPump,
-        );
+        chat.handle_key_with_pump(InputKey::Down, &mut draw, &mut NullPump);
         assert_eq!(chat.view.scroll_offset(), before, "and still no scroll");
         assert_eq!(
             chat.view.input(),
@@ -11134,8 +10961,6 @@ mod tests {
     /// fixture proves it at the level the property lives.
     #[test]
     fn a_draft_survives_closing_the_palette_with_escape() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
 
         let dir = scratch();
@@ -11175,7 +11000,7 @@ mod tests {
         );
 
         // Escape closes the palette. The draft must not be touched.
-        let step = crate::tui_step(&mut session, escape(), &mut draw, &mut NullPump);
+        let step = session.handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump);
         assert!(!step.quit, "Escape is not a quit: {step:?}");
         assert!(!session.view.palette_is_open(), "and the palette is closed");
         assert_eq!(
@@ -11195,11 +11020,9 @@ mod tests {
     /// asks for.
     #[test]
     fn both_exit_chords_quit_even_with_an_approval_pending() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let chord = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
         let mut draw = |_: &ChatView| {};
 
-        for (index, code) in [KeyCode::Char('c'), KeyCode::Char('d')]
+        for (index, key) in [InputKey::ControlC, InputKey::ControlD]
             .into_iter()
             .enumerate()
         {
@@ -11219,8 +11042,10 @@ mod tests {
                 "the Ask default leaves an approval on screen"
             );
             assert!(
-                crate::tui_step(&mut pending, chord(code), &mut draw, &mut NullPump).quit,
-                "chord {index} leaves the surface even with a prompt up"
+                pending
+                    .handle_key_with_pump(key, &mut draw, &mut NullPump)
+                    .quit,
+                "chord {index} leaves the session even with a prompt up"
             );
             server.join().expect("server drains");
         }
@@ -11258,290 +11083,6 @@ mod tests {
                 Err(error) => panic!("session opens: {error}"),
             }
         }
-    }
-
-    /// The contract's navigation keys reach the view through the same
-    /// handoff everything else uses, and the driver reports the redraw
-    /// the view asks for.
-    ///
-    /// A page is measured in the rows the transcript region actually
-    /// has, which only the driver knows, so the test sets the viewport
-    /// the way the loop does and then presses real `KeyEvent`s.
-    /// The T05 contract: Up/Down browse history without scrolling
-    /// the transcript. The transcript still scrolls through the
-    /// `kk`/`jj`/`gg`/`GG` vim arm, PageUp/PageDown/Home/End, and
-    /// the wheel. The arrow keys were moved off transcript scrolling
-    /// because the Pi habit is history-recall, and an arrow key that
-    /// scrolled a transcript would also be an arrow key the
-    /// composer had to ignore when history was on screen.
-    #[test]
-    fn the_tui_key_path_scrolls_the_transcript_and_reports_the_redraw() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let mut draw = |_: &ChatView| {};
-
-        let dir = scratch();
-        let mut chat = session(&dir, None);
-        // The geometry the loop hands the view before every key, over a
-        // transcript with something to scroll through: the page size and
-        // how far the history reaches back.
-        for index in 1..=8 {
-            chat.view.push_user(&format!("question {index}"));
-            chat.view.push_system(&format!("answer {index}"));
-        }
-        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 10));
-        let page = chat.view.viewport_height();
-        let history = chat.view.max_scroll();
-        assert!(page > 0, "the transcript region has rows: {page}");
-        assert!(
-            history > page,
-            "and the history is taller than it: {history}"
-        );
-
-        // `Up` is the history-browse key under T05. With no history
-        // the call is a no-op: the scroll offset is unchanged, and
-        // the redraw is false because nothing visible moved.
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::Up), &mut draw, &mut NullPump);
-        assert!(!step.quit, "Up is not a quit: {step:?}");
-        assert_eq!(
-            chat.view.scroll_offset(),
-            0,
-            "the arrow key does not scroll the transcript; history-recall is its job"
-        );
-
-        // `kk` is the same gesture: the letter is typed on the first
-        // press, so it is visible, and the repeat hands it back and
-        // scrolls. The transcript is still reachable through the vim
-        // arm, and the page keys, and the wheel.
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('k')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "the first `k` is typed: {step:?}");
-        assert_eq!(chat.view.input(), "k", "and visible in the composer");
-        assert_eq!(chat.view.scroll_offset(), 0, "without scrolling yet");
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('k')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "the repeat scrolls: {step:?}");
-        assert_eq!(chat.view.input(), "", "and hands the letter back");
-        assert_eq!(chat.view.scroll_offset(), 1);
-
-        // A word that starts with a claimed letter is typable: "git".
-        for character in "git status".chars() {
-            crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char(character)),
-                &mut draw,
-                &mut NullPump,
-            );
-        }
-        assert_eq!(chat.view.input(), "git status", "typed in full");
-        assert_eq!(chat.view.scroll_offset(), 1, "and nothing scrolled");
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Enter),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(chat.view.input(), "", "submitted");
-
-        // An arm belongs to the draft it was typed in. Submitting
-        // disarms it, so the next word's first letter is text again even
-        // when it is the letter that armed: "k", Enter, "keep".
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('k')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(chat.view.input(), "k", "the arming letter is visible");
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Enter),
-            &mut draw,
-            &mut NullPump,
-        );
-        for character in "keep".chars() {
-            crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char(character)),
-                &mut draw,
-                &mut NullPump,
-            );
-        }
-        assert_eq!(
-            chat.view.input(),
-            "keep",
-            "a submitted letter does not arm the next word"
-        );
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Enter),
-            &mut draw,
-            &mut NullPump,
-        );
-
-        // Submitting re-sticks: new output wins over scrollback.
-        assert_eq!(
-            chat.view.scroll_offset(),
-            0,
-            "the submitted line pulled it back"
-        );
-
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('k')),
-            &mut draw,
-            &mut NullPump,
-        );
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('k')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(
-            chat.view.scroll_offset(),
-            1,
-            "empty composer, so it scrolls"
-        );
-
-        let before_page = chat.view.scroll_offset();
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::PageUp),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "a page up: {step:?}");
-        assert_eq!(
-            chat.view.scroll_offset(),
-            (before_page + page).min(history),
-            "a page is the viewport the loop measured, and it stops at the top"
-        );
-
-        // The history the driver measured is the top the view can reach.
-        // `Home` used to answer `u16::MAX` — a request only the renderer
-        // could interpret — which left `Down` and `PageDown` subtracting
-        // from a number far above the history: no pixels moved while every
-        // press claimed a frame.
-        let top = chat.view.max_scroll();
-        assert!(top > 0, "this transcript reaches back {top} rows");
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::PageDown),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "a page down: {step:?}");
-        assert_eq!(
-            chat.view.scroll_offset(),
-            (before_page + page).min(history).saturating_sub(page),
-            "and it lands where the page below that window is"
-        );
-
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Home),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(chat.view.scroll_offset(), top, "Home is the top of it");
-        assert!(step.redraw, "and it needs a frame: {step:?}");
-
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Down),
-            &mut draw,
-            &mut NullPump,
-        );
-        // T05: `Down` is the history-recall key, not a transcript
-        // scroll. With no history the call is a no-op, the scroll
-        // offset stays at the top, and the redraw is false because
-        // nothing visible moved. The transcript is still reachable
-        // through the `jj` arm, PageDown, and End below.
-        assert!(!step.quit, "Down is not a quit: {step:?}");
-        assert_eq!(
-            chat.view.scroll_offset(),
-            top,
-            "from the top, `Down` is history-recall — it does not scroll"
-        );
-
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::PageDown),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "and a page down from there: {step:?}");
-        assert_eq!(
-            chat.view.scroll_offset(),
-            top.saturating_sub(page),
-            "is a viewport closer to the newest row"
-        );
-
-        let step = crate::tui_step(&mut chat, keystroke(KeyCode::End), &mut draw, &mut NullPump);
-        assert!(step.redraw, "End re-sticks: {step:?}");
-        assert_eq!(chat.view.scroll_offset(), 0, "and lands on the newest row");
-
-        // Already at the newest row: nothing moved, so nothing to draw.
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Down),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(step, KeyResult::NOTHING, "a scroll that cannot move");
-
-        // A key the surface does not name is dropped, not guessed at,
-        // and it costs no frame.
-        let step = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::F(5)),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(step, KeyResult::NOTHING, "an unnamed key is a no-op");
-    }
-
-    /// A reply that lands while the operator is reading back through the
-    /// transcript pulls the window back to the newest output.
-    #[test]
-    fn a_reply_re_sticks_a_scrolled_transcript() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut draw = |_: &ChatView| {};
-        let dir = scratch();
-        let mut chat = session(&dir, None);
-        for index in 1..=6 {
-            chat.view.push_user(&format!("question {index}"));
-        }
-        // The loop's geometry step: how tall the region is, and how far
-        // the history reaches back above it. Without the second number
-        // there is nowhere for the page key to go.
-        eve_tui::layout::fit_scroll(&mut chat.view, ratatui::layout::Rect::new(0, 0, 40, 8));
-        assert!(
-            chat.view.max_scroll() > 0,
-            "the history is taller than the window"
-        );
-        let step = crate::tui_step(
-            &mut chat,
-            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(step.redraw, "a page up draws: {step:?}");
-        assert!(chat.view.is_scrolled(), "the operator is reading back");
-        chat.view.push_user("second question");
-        assert!(
-            !chat.view.is_scrolled(),
-            "new output wins over scrollback, or the answer scrolls past it"
-        );
     }
 
     /// Types `text` char-by-char through the keystroke path, then Enter.
@@ -13398,41 +12939,29 @@ mod tests {
     }
 
     #[test]
-    fn styles_dispatch_queues_one_driver_command_per_spelling() {
+    fn styles_answers_every_spelling_with_a_line_session_note() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        // Bare `/styles` opens the picker: the driver opens the
-        // palette with theme entries, so the session queues the
-        // request and stays silent itself.
-        chat.run_slash("/styles");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("styles pick"),
-            "bare /styles asks the driver to open the theme picker"
-        );
-        chat.run_slash("/styles show");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("styles show"),
-            "explicit show prints the loaded role table"
-        );
-        chat.run_slash("/styles reload");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("styles reload"),
-            "reload asks the driver to re-read the file"
-        );
-        chat.run_slash("/styles reset");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("styles reset"),
-            "reset asks the driver to restore defaults"
-        );
-        // Each queued command fires once: taking clears it.
-        assert!(
-            chat.take_driver_command().is_none(),
-            "a queued command does not fire twice"
-        );
+        // The line session has no renderable surface, so every
+        // `/styles` spelling answers with the same note instead of
+        // queuing a driver command no consumer would read.
+        for spelling in [
+            "/styles",
+            "/styles show",
+            "/styles reload",
+            "/styles reset",
+            "/styles list",
+            "/styles solarized",
+        ] {
+            chat.run_slash(spelling);
+            assert!(
+                system_lines(&chat)
+                    .iter()
+                    .any(|line| line.contains("/styles:")),
+                "{spelling} answers in the transcript: {:?}",
+                system_lines(&chat)
+            );
+        }
     }
 
     /// `/new` empties the view, changes the session id, and leaves the
@@ -15171,8 +14700,8 @@ mod tests {
     /// reference for what is loaded). The session opens before the
     /// scope exists, so the row is absent; after `/reload` points at
     /// the scope, the row is listed — without reopening, and without
-    /// moving any tool, loadout, or model. The counts ride to the
-    /// driver's composed line via `take_palette_refresh`.
+    /// moving any tool, loadout, or model. The counts land in the
+    /// transcript as the reload's own system line.
     #[test]
     fn reload_reprojects_palette_rows_from_discovery() {
         let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -15204,16 +14733,10 @@ mod tests {
                 .any(|row| row.name == "commands/review"),
             "reload lists the newly discovered command"
         );
-        let fragment = chat.take_palette_refresh();
+        let fragment = system_lines(&chat);
         assert!(
-            fragment
-                .as_deref()
-                .is_some_and(|line| line.contains("1 contributed")),
-            "the driver line gets the counts: {fragment:?}"
-        );
-        assert!(
-            chat.take_palette_refresh().is_none(),
-            "the slot is empty after one poll"
+            fragment.iter().any(|line| line.contains("1 contributed")),
+            "the reload line gets the counts: {fragment:?}"
         );
     }
 
@@ -15222,9 +14745,6 @@ mod tests {
     /// both — the operator never mistakes it for a single safe call.
     #[test]
     fn tool_prompt_states_session_scope_and_destructive_risk() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let turns = vec![sse_tool_turn(
@@ -15246,13 +14766,9 @@ mod tests {
             "scope and risk on screen: {text}"
         );
         assert!(
-            !crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char('n')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !chat
+                .handle_key_with_pump(InputKey::Char('n'), &mut draw, &mut NullPump)
+                .quit,
             "deny is an answer, not a quit"
         );
         server.join().expect("server drains");
@@ -15277,182 +14793,6 @@ mod tests {
         );
     }
 
-    /// `/hotkeys` emits one line per bound key. The
-    /// function returns a vector of lines; the assertion
-    /// is the line count is at least one per known
-    /// binding category and that the surface keys are
-    /// present in the listing.
-    #[test]
-    fn hotkeys_emits_one_line_per_bound_key() {
-        let dir = scratch();
-        let chat = session(&dir, None);
-        let lines = chat.hotkeys();
-        // Terminal-owned: Ctrl+C, Ctrl+D, Esc-close.
-        let joined = lines.join("\n");
-        assert!(
-            joined.contains("Ctrl+C, Ctrl+D"),
-            "the terminal-owned chord is listed: {joined}"
-        );
-        assert!(
-            joined.contains("hotkeys (surface):"),
-            "the surface section is present: {joined}"
-        );
-        assert!(
-            joined.contains("hotkeys (modal-owned, closed):"),
-            "the modal-owned section is present: {joined}"
-        );
-        assert!(
-            joined.contains("Enter — submit"),
-            "Enter appears in the surface section: {joined}"
-        );
-        assert!(
-            joined.contains("Backspace — delete"),
-            "Backspace appears in the surface section: {joined}"
-        );
-        assert!(
-            joined.contains("tool approval"),
-            "the tool approval modal is listed: {joined}"
-        );
-        assert!(
-            joined.contains("/import prompt"),
-            "the /import modal is listed: {joined}"
-        );
-    }
-
-    /// The palette-open case marks the modal-owned
-    /// bindings distinctly. When the palette is open,
-    /// the listing must say "palette is open — surface
-    /// keys inactive" and list the palette's keys as the
-    /// only ones in effect.
-    #[test]
-    fn hotkeys_palette_open_case_marks_modal_owned_bindings_distinctly() {
-        let dir = scratch();
-        let mut chat = session(&dir, None);
-        chat.view.open_palette();
-        let lines = chat.hotkeys();
-        let joined = lines.join("\n");
-        assert!(
-            joined.contains("palette is open"),
-            "the palette-open header lands: {joined}"
-        );
-        assert!(
-            joined.contains("surface keys inactive"),
-            "the surface-inactive marker lands: {joined}"
-        );
-        assert!(
-            joined.contains("Enter — dispatch the selected command"),
-            "the palette's Enter binding lands: {joined}"
-        );
-        assert!(
-            joined.contains("Up, Down — move the selection"),
-            "the palette navigation keys land: {joined}"
-        );
-        // The surface section is not emitted in palette-open
-        // mode: a key that is a no-op for the palette is
-        // reported as "ignored" inside the palette section,
-        // not as a surface binding.
-        assert!(
-            !joined.contains("hotkeys (surface):"),
-            "the surface section is hidden in palette-open mode: {joined}"
-        );
-    }
-
-    /// The palette navigation keys (Up, Down, Enter,
-    /// Esc, Backspace) appear in the listing. The
-    /// contract asks for "at least the palette
-    /// navigation keys appear in the list"; this
-    /// fixture locks the minimum.
-    #[test]
-    fn hotkeys_lists_palette_navigation_keys() {
-        let dir = scratch();
-        let chat = session(&dir, None);
-        let joined = chat.hotkeys().join("\n");
-        // The palette section names the navigation keys
-        // by name, so the assertion is a substring match
-        // for each.
-        assert!(joined.contains("Up"), "Up appears: {joined}");
-        assert!(joined.contains("Down"), "Down appears: {joined}");
-        assert!(joined.contains("Enter"), "Enter appears: {joined}");
-        assert!(joined.contains("Esc"), "Esc appears: {joined}");
-        assert!(joined.contains("Backspace"), "Backspace appears: {joined}");
-    }
-
-    /// T05: the listing names what the composer keys actually do
-    /// after the key normalization.
-    ///
-    /// A listing is a promise about the keymap, and the T05 change
-    /// moved two of the keys it already named: `Up`/`Down` left the
-    /// transcript for the history, and `Shift+Enter` became a binding
-    /// that did not exist. A `/hotkeys` that still read "Up, Down —
-    /// navigate" would send an operator looking for the scroll they
-    /// moved to `kk`/`jj`, so the fixture pins the new lines and the
-    /// scrollers that replaced the arrows.
-    #[test]
-    fn hotkeys_names_the_t05_composer_bindings() {
-        let dir = scratch();
-        let chat = session(&dir, None);
-        let joined = chat.hotkeys().join("\n");
-        assert!(
-            joined.contains("Shift+Enter — insert a newline"),
-            "the newline binding is listed: {joined}"
-        );
-        assert!(
-            joined.contains("Up, Down — browse the composer history"),
-            "the history binding is listed: {joined}"
-        );
-        assert!(
-            joined.contains("Left, Right — move the caret"),
-            "the caret keys are listed on their own: {joined}"
-        );
-        assert!(
-            joined.contains("PageUp, PageDown — scroll the transcript"),
-            "the page keys still reach the transcript: {joined}"
-        );
-
-        // The palette-open case hides the surface section, so the
-        // composer's own Shift+Enter is reported where it lands: named
-        // on the line of keys the modal ignores, which the T06 chord
-        // joined when it started being swallowed there too.
-        let dir = scratch();
-        let mut chat = session(&dir, None);
-        chat.view.open_palette();
-        let joined = chat.hotkeys().join("\n");
-        assert!(
-            joined.contains("Shift+Enter, Ctrl+L — ignored"),
-            "Shift+Enter is ignored while the palette owns the keyboard: {joined}"
-        );
-        assert!(
-            joined.contains("Ctrl+L — ignored"),
-            "and so is the picker chord: the modal top keeps the keyboard: {joined}"
-        );
-    }
-
-    /// T06: the chord is listed where an operator will look for it.
-    ///
-    /// `/hotkeys` is the surface's own account of its keymap, and a
-    /// chord it does not name is a chord nobody discovers — the
-    /// picker would be reachable only by the slash line nobody knows
-    /// to type. The surface section carries the binding; the
-    /// palette-open case carries the "ignored here" half so the two
-    /// sections never contradict each other.
-    #[test]
-    fn hotkeys_names_the_model_picker_chord() {
-        let dir = scratch();
-        let chat = session(&dir, None);
-        let joined = chat.hotkeys().join("\n");
-        assert!(
-            joined.contains("Ctrl+L — open the model picker"),
-            "the chord is listed in the surface section: {joined}"
-        );
-        // Ctrl+C/Ctrl+D stay the only always-quit chords: the picker
-        // chord shares the terminal-owned section's promise that it
-        // never leaves the surface.
-        assert!(
-            !joined.contains("Ctrl+L — leave"),
-            "the chord is not a quit: {joined}"
-        );
-    }
-
     /// `/hotkeys` posts every line of the listing to
     /// the view as a system line. The end-to-end shape:
     /// the slash command dispatches to cmd_hotkeys, the
@@ -15469,23 +14809,53 @@ mod tests {
             .lines()
             .filter(|line| !before.lines().any(|b| b == *line))
             .collect();
-        // The view already has the system status lines on
-        // open; /hotkeys must have added at least one new
-        // line per surface category.
-        assert!(
-            added.iter().any(|line| line.contains("hotkeys (surface):")),
-            "the surface section was pushed: {added:?}"
-        );
+        // The line session's listing names line input, leaving,
+        // and the pending-question answers.
         assert!(
             added
                 .iter()
-                .any(|line| line.contains("hotkeys (modal-owned, closed):")),
-            "the modal-owned section was pushed: {added:?}"
+                .any(|line| line.contains("input (line session):")),
+            "the line-input section was pushed: {added:?}"
         );
         assert!(
-            added.iter().any(|line| line.contains("terminal-owned")),
-            "the terminal-owned section was pushed: {added:?}"
+            added.iter().any(|line| line.contains("/quit")),
+            "leaving is named: {added:?}"
         );
+        assert!(
+            added.iter().any(|line| line.contains("tool approval")),
+            "the approval answers were pushed: {added:?}"
+        );
+    }
+
+    /// `/hotkeys` names the line answers and nothing key-bound: no
+    /// composer, no transcript scroll, no wheel, no chords to leave
+    /// by — the terminal owns line discipline, and Ctrl-C/Ctrl-D are
+    /// process signals, not session keys.
+    #[test]
+    fn hotkeys_lists_line_answers_not_key_bindings() {
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let joined = chat.hotkeys().join("\n");
+        assert!(
+            joined.contains("`y` to allow") && joined.contains("`n` to deny"),
+            "approval answers are named: {joined}"
+        );
+        assert!(
+            joined.contains("Ctrl-D on an empty line"),
+            "EOF-leave is named: {joined}"
+        );
+        for retired in [
+            "composer",
+            "scroll the transcript",
+            "WheelUp",
+            "leave the surface",
+            "driver-only",
+        ] {
+            assert!(
+                !joined.contains(retired),
+                "no retired key binding leaks into the listing: {retired:?} in {joined}"
+            );
+        }
     }
 
     /// The `/reload` help line names the subprocess ABI v0
@@ -15512,26 +14882,20 @@ mod tests {
         );
     }
 
-    /// `/reload` queues a driver command. The session is
-    /// inert: the work happens in the driver, which polls
-    /// `take_driver_command` on its next loop turn. The
-    /// fixture guards the contract that `/reload` reaches
-    /// the driver, not that the driver does the work.
+    /// `/reload` does the re-listing itself and posts one system
+    /// line. There is no driver left to poll a queue, so the fixture
+    /// guards the posted line, not a queued command.
     #[test]
-    fn reload_queues_a_driver_command() {
+    fn reload_posts_its_own_line() {
         let dir = scratch();
         let mut chat = session(&dir, None);
         chat.run_slash("/reload");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("reload"),
-            "/reload queues a 'reload' driver command for the next loop turn"
-        );
-        // A second call is a no-op until the driver polls;
-        // the test asserts the command was consumed.
         assert!(
-            chat.take_driver_command().is_none(),
-            "the slot is empty after one poll"
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("commands:")),
+            "/reload posts its re-listed counts: {:?}",
+            system_lines(&chat)
         );
     }
 
@@ -15611,14 +14975,16 @@ mod tests {
     }
 
     #[test]
-    fn styles_routes_a_theme_name_to_the_use_command() {
+    fn styles_answers_a_theme_name_with_the_line_session_note() {
         let dir = scratch();
         let mut chat = session(&dir, None);
         chat.run_slash("/styles solarized");
-        assert_eq!(
-            chat.take_driver_command().as_deref(),
-            Some("styles use solarized"),
-            "a theme name is queued as a use command; the driver rejects bad names with its own error"
+        assert!(
+            system_lines(&chat)
+                .iter()
+                .any(|line| line.contains("/styles:")),
+            "a theme name answers in the transcript: {:?}",
+            system_lines(&chat)
         );
     }
 
@@ -15640,53 +15006,6 @@ mod tests {
     /// composer, `/` is part of a path or a sentence, and opening the
     /// palette there would swallow the keystroke.
     #[test]
-    fn a_slash_opens_the_palette_only_on_an_empty_composer() {
-        let dir = scratch();
-        let mut session = session(&dir, None);
-        let mut draw = |_: &ChatView| {};
-
-        // On an empty composer the slash opens the palette and is not
-        // inserted as text.
-        assert!(!session.view.palette_is_open(), "the palette starts closed");
-        session.handle_key(InputKey::Char('/'), &mut draw);
-        assert!(
-            session.view.palette_is_open(),
-            "typing / on an empty composer opens the palette"
-        );
-        assert_eq!(
-            session.view.input(),
-            "",
-            "and the keystroke is not also inserted as text"
-        );
-
-        // After text, the same keystroke is composer text.
-        session.view.close_palette();
-        for character in "git status".chars() {
-            session.handle_key(InputKey::Char(character), &mut draw);
-        }
-        session.handle_key(InputKey::Char('/'), &mut draw);
-        assert!(
-            !session.view.palette_is_open(),
-            "a slash after text does not open the palette: it is part of a path"
-        );
-        assert_eq!(
-            session.view.input(),
-            "git status/",
-            "and it lands in the composer, where the operator typed it"
-        );
-
-        // Back to empty, the rule applies again — so the trigger reads
-        // the composer rather than latching.
-        for _ in 0.."git status/".len() {
-            session.handle_key(InputKey::Backspace, &mut draw);
-        }
-        assert_eq!(session.view.input(), "", "the composer is empty again");
-        session.handle_key(InputKey::Char('/'), &mut draw);
-        assert!(
-            session.view.palette_is_open(),
-            "so a fresh slash opens the palette again"
-        );
-    }
 
     /// The terminal palette, driven the way the terminal drives it: real
     /// crossterm key events through `tui_step`, checked in the pixels
@@ -15704,185 +15023,6 @@ mod tests {
     /// Filtering and selection are asserted through the shared view
     /// model rather than re-derived here — the matching rules belong to
     /// `CommandPalette`, and `eve-tui`'s own fixtures compare the drawn
-    /// rows against a bare palette given the same keys.
-    #[test]
-    fn the_terminal_palette_opens_on_an_empty_composer_and_draws() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let dir = scratch();
-        let mut chat = session(&dir, None);
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
-
-        // What `eve_tui::render::draw_in` puts on an 80x24 screen.
-        fn drawn(view: &ChatView) -> String {
-            let backend = TestBackend::new(80, 24);
-            let mut terminal = Terminal::new(backend).expect("test terminal");
-            terminal
-                .draw(|frame| {
-                    eve_tui::render::draw_in(
-                        frame,
-                        view,
-                        frame.area(),
-                        &eve_tui::styles::Roles::defaults(),
-                    )
-                })
-                .expect("frame draws");
-            (0..24)
-                .map(|y| {
-                    (0..80)
-                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                        .collect::<String>()
-                })
-                .collect::<Vec<String>>()
-                .join("\n")
-        }
-
-        let commands = vec![
-            PaletteCommand::new(
-                "diff",
-                "",
-                "show drift",
-                "navigation",
-                "session",
-                "builtin",
-                false,
-            ),
-            PaletteCommand::new(
-                "undo",
-                "",
-                "remove the last exchange",
-                "navigation",
-                "session",
-                "builtin",
-                true,
-            ),
-            PaletteCommand::new(
-                "quiesce",
-                "<plugin>",
-                "halt a plugin",
-                "safety",
-                "session",
-                "builtin",
-                false,
-            ),
-        ];
-        chat.view.set_palette_commands(commands);
-        // The needle is the framed title, not the bare word: the empty
-        // composer now teaches `/ for commands`, so the word alone is
-        // on screen by design (see the eve-tui palette fixtures for the
-        // same sharpening).
-        assert!(
-            !drawn(&chat.view).contains("commands ─"),
-            "no palette before a keystroke asks for one"
-        );
-
-        let mut draw = |_: &ChatView| {};
-
-        // After text, `/` is a path or a sentence, not a trigger.
-        for character in "git status".chars() {
-            crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char(character)),
-                &mut draw,
-                &mut NullPump,
-            );
-        }
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('/')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(
-            !chat.view.palette_is_open(),
-            "a slash after text does not open the palette through the TUI either"
-        );
-        assert_eq!(chat.view.input(), "git status/", "it is composer text");
-
-        // Back to empty, the same keystroke opens it — through the real
-        // event translation, not a hand-built enum value.
-        for _ in 0.."git status/".len() {
-            crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Backspace),
-                &mut draw,
-                &mut NullPump,
-            );
-        }
-        assert_eq!(chat.view.input(), "", "the composer is empty again");
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Char('/')),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(
-            chat.view.palette_is_open(),
-            "and the TUI driver opens the palette on an empty composer"
-        );
-
-        // Open is not the same as visible.
-        let screen = drawn(&chat.view);
-        assert!(
-            screen.contains("commands") && screen.contains("/diff"),
-            "the open palette is on screen:\n{screen}"
-        );
-        assert!(
-            !screen.contains("git status"),
-            "and the composer draft it did not take is not drawn in its place:\n{screen}"
-        );
-
-        // Filter, select, close — each step visible on the surface.
-        for character in "nav".chars() {
-            crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char(character)),
-                &mut draw,
-                &mut NullPump,
-            );
-        }
-        assert_eq!(
-            chat.view
-                .palette()
-                .filtered()
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["diff", "undo"],
-            "the shared palette filtered the query"
-        );
-        let screen = drawn(&chat.view);
-        assert!(screen.contains("/nav"), "the query is drawn: {screen}");
-        assert!(
-            !screen.contains("/quiesce"),
-            "and the command the query excludes is not on screen: {screen}"
-        );
-
-        crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::Down),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert_eq!(
-            chat.view.palette().selected_index(),
-            1,
-            "Down moved the shared selection"
-        );
-
-        crate::tui_step(&mut chat, keystroke(KeyCode::Esc), &mut draw, &mut NullPump);
-        assert!(
-            !chat.view.palette_is_open(),
-            "Esc closes the palette rather than leaving the surface"
-        );
-        let screen = drawn(&chat.view);
-        assert!(
-            !screen.contains("commands ─") && !screen.contains("/undo"),
-            "and the closed palette draws nothing:\n{screen}"
-        );
-    }
 
     #[test]
     fn bare_slash_lists_commands() {
@@ -16218,14 +15358,13 @@ mod tests {
     /// the selected row, which is the `current` entry the picker puts
     /// first.
     ///
-    /// The chord is driven as the keystroke the operator presses: a
-    /// crossterm `KeyEvent` with CONTROL through `tui_step`, so the
-    /// driver's mapping is inside the claim. A driver that dropped
-    /// the modifier would deliver an ordinary `l`, which is a letter
-    /// in the draft and no picker at all.
+    /// The key arrives as the session's picker chord: a caller that
+    /// dropped the modifier would deliver an ordinary `l`, which is a
+    /// letter in the draft and no picker at all. (The retired
+    /// terminal driver's key translation is preserved under
+    /// `archive/tui/`; the session only ever sees `InputKey`.)
     #[test]
     fn ctrl_l_reaches_the_identical_picker_state_as_the_slash_line() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
@@ -16238,12 +15377,6 @@ mod tests {
         )
         .expect("catalog writes");
 
-        assert_eq!(
-            crate::tui_input_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
-            Some(InputKey::ControlL),
-            "the driver names the chord rather than dropping the modifier"
-        );
-
         // The slash-line session: the state of record.
         let mut draw = |_: &ChatView| {};
         let slash = scratch();
@@ -16253,15 +15386,10 @@ mod tests {
         let rows = by_slash.view.palette().commands().to_vec();
         let selected = by_slash.view.palette_selected().cloned();
 
-        // The chord session, over the same catalogs: one keystroke.
+        // The key session, over the same catalogs: one key.
         let chord = scratch();
         let mut by_chord = session(&chord, Some(mock_live("m1")));
-        let step = crate::tui_step(
-            &mut by_chord,
-            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
-            &mut draw,
-            &mut NullPump,
-        );
+        let step = by_chord.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
         assert!(!step.quit, "Ctrl+L is not a quit: {step:?}");
         assert!(step.redraw, "and the picker is a frame: {step:?}");
         assert!(
@@ -16322,7 +15450,6 @@ mod tests {
     /// open.
     #[test]
     fn cancelling_the_chord_opened_picker_changes_nothing() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let home = scratch();
         std::env::set_var(
@@ -16347,12 +15474,7 @@ mod tests {
         // at all.
         let before_default = recall_model(&dir);
 
-        crate::tui_step(
-            &mut chat,
-            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
-            &mut draw,
-            &mut NullPump,
-        );
+        chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
         assert!(chat.view.palette_is_open(), "the picker opened");
         assert_eq!(
             chat.view.input(),
@@ -16360,12 +15482,7 @@ mod tests {
             "the draft is still under the picker"
         );
 
-        let step = crate::tui_step(
-            &mut chat,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            &mut draw,
-            &mut NullPump,
-        );
+        let step = chat.handle_key_with_pump(InputKey::Esc, &mut draw, &mut NullPump);
         assert!(!step.quit, "Escape cancels, it does not leave: {step:?}");
         assert!(!chat.view.palette_is_open(), "the picker is closed");
         assert_eq!(
@@ -17644,16 +16761,15 @@ mod tests {
             system_lines(&chat)
         );
 
-        // The next session offers the saved pair first: the pure
-        // startup choice resolves the recalled id against the
-        // catalog without further input.
-        let cached = vec!["m1".to_string(), "m2".to_string()];
-        let (id, note) =
-            pick_startup_model(&cached, Some("m2"), "").expect("the saved id resolves");
-        assert_eq!(id, "m2", "the saved pair is offered first");
-        assert!(
-            matches!(note, StartupNote::Verified),
-            "against the cached catalog, verified"
+        // The next session re-reads the saved pair through the same
+        // `recall_model` path the line session uses: a fresh session
+        // would surface the pair through `/model <id>` as the
+        // remembered choice.
+        let recalled = recall_model(&dir);
+        assert_eq!(
+            recalled,
+            Some(("mock".to_string(), "m2".to_string())),
+            "the saved pair is the next session's memory"
         );
     }
 
@@ -17843,13 +16959,12 @@ mod tests {
         assert_eq!(lines.len(), 5, "the first paint is five rows: {lines:?}");
     }
 
-    /// The keybinding line names only gestures Eve actually binds.
+    /// The input hint line names only answers the line session
+    /// actually accepts.
     ///
-    /// The previous line advertised `esc interrupt` and `ctrl+o more`
-    /// copied from the references while Eve had neither — a surface
-    /// that claims a key that does nothing is the same defect as a
-    /// broken first paint. Each gesture here is checked against the
-    /// shipped `hotkeys()` list, so removing a binding fails this
+    /// A hint that claims a key that does nothing is the same defect
+    /// as a broken first paint. Each answer here is checked against
+    /// the shipped `hotkeys()` list, so removing an answer fails this
     /// fixture rather than quietly lying to the operator.
     #[test]
     fn the_keybinding_line_names_only_bound_gestures() {
@@ -17857,19 +16972,12 @@ mod tests {
         let fresh = session(&dir, None);
         let keys_line = system_lines(&fresh)
             .into_iter()
-            .find(|line| line.contains("Enter send"))
-            .unwrap_or_else(|| panic!("the keybinding line is present"));
+            .find(|line| line.contains("type a line to prompt"))
+            .unwrap_or_else(|| panic!("the input hint line is present"));
         let bound = fresh.hotkeys().join("\n");
-        // Every chord the line names must appear in the shipped
-        // hotkeys list, which is generated from the real key handler.
-        for gesture in [
-            "Enter",
-            "/ commands",
-            "! bash",
-            "Ctrl+L",
-            "Ctrl+O",
-            "Ctrl+C",
-        ] {
+        // Every answer the line names must appear in the shipped
+        // hotkeys list, which is generated from the real input path.
+        for gesture in ["/ commands", "/quit", "`y`", "`n`"] {
             let bound_name = gesture.split_whitespace().next().unwrap_or(gesture);
             assert!(
                 bound.contains(bound_name),
@@ -17877,8 +16985,8 @@ mod tests {
             );
         }
         assert!(
-            keys_line.contains("Enter send"),
-            "the line names submit: {keys_line:?}"
+            keys_line.contains("type a line to prompt"),
+            "the line names submitting: {keys_line:?}"
         );
     }
 
@@ -18162,7 +17270,7 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("/compact folds older turns into a summary"),),
-            "a wall taller than the viewport earns the pointer: {lines:?}"
+            "a deep resume earns the pointer: {lines:?}"
         );
     }
 
@@ -18191,77 +17299,21 @@ mod tests {
         );
     }
 
-    /// A tall replay records its fold at open: the first `fit_scroll`
-    /// with real geometry settles it behind the frame, and the frame
-    /// carries the folded counts plus the escape pointer.
+    /// A deep history earns the compaction pointer; a short one stays
+    /// quiet. Line sessions have no viewport geometry, so the nudge
+    /// counts replayed turns, not rendered rows: twenty-one turns earn
+    /// the pointer to `/compact`, while a single turn — however long
+    /// its lines — does not. (The retired terminal surface counted
+    /// rows; that rule went with the viewport.)
     #[test]
-    fn tall_replay_folds_behind_the_frame() {
+    fn deep_replay_earns_the_compact_nudge() {
         let dir = scratch();
         {
             let mut live = session(&dir, None);
-            for turn in 0..11 {
+            for turn in 0..21 {
                 type_line(&mut live, &format!("question {turn}"));
             }
         }
-        let mut reopened = session(&dir, None);
-        assert!(
-            reopened.view.has_pending_resume_fold(),
-            "a replayed wall waits for geometry"
-        );
-        eve_tui::layout::fit_scroll(&mut reopened.view, ratatui::layout::Rect::new(0, 0, 80, 24));
-        assert!(
-            !reopened.view.has_pending_resume_fold(),
-            "first geometry settles the resume"
-        );
-        let boundary = reopened.view.resume_fold_boundary();
-        assert!(
-            boundary.is_some(),
-            "eleven turns fold at 80x24: {:?}",
-            system_lines(&reopened)
-        );
-        let frame = reopened
-            .view
-            .resume_frame_entry()
-            .expect("a folded resume builds its frame");
-        assert!(
-            frame.text.contains("user line(s)") && frame.text.contains("assistant turn(s)"),
-            "the frame reports the folded counts: {frame:?}"
-        );
-        assert!(
-            frame
-                .text
-                .contains("/compact folds older turns into a summary"),
-            "the frame carries the escape pointer: {frame:?}"
-        );
-    }
-
-    /// A short replay settles to verbatim at first geometry: pending
-    /// clears, no boundary, no frame — the quiet resume is untouched.
-    #[test]
-    fn short_replay_settles_verbatim() {
-        let dir = scratch();
-        {
-            let mut live = session(&dir, None);
-            type_line(&mut live, "one question");
-        }
-        let mut reopened = session(&dir, None);
-        assert!(reopened.view.has_pending_resume_fold());
-        eve_tui::layout::fit_scroll(&mut reopened.view, ratatui::layout::Rect::new(0, 0, 80, 24));
-        assert_eq!(
-            reopened.view.resume_fold_boundary(),
-            None,
-            "a replay that fits leaves no fold"
-        );
-        assert_eq!(reopened.view.resume_frame_entry(), None);
-    }
-
-    /// One giant turn is a wall on its own: the nudge counts rendered
-    /// rows, not turns, so a two-turn session with a 5 000-character
-    /// question still earns the pointer. The old turn-count rule sat
-    /// quiet here (2 against 20) while the paint drowned.
-    #[test]
-    fn giant_single_turn_earns_the_nudge() {
-        let dir = scratch();
         {
             let mut live = session(&dir, None);
             type_line(&mut live, &format!("question {}", "x".repeat(5000)));
@@ -18272,11 +17324,26 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("/compact folds older turns")),
-            "a single giant turn earns the pointer: {lines:?}"
+            "twenty-two turns earn the pointer: {lines:?}"
         );
+    }
+
+    /// A single giant turn stays quiet about compaction: with no
+    /// viewport there are no rows to count, and one turn is one turn.
+    #[test]
+    fn single_giant_turn_stays_quiet_about_compact() {
+        let dir = scratch();
+        {
+            let mut live = session(&dir, None);
+            type_line(&mut live, &format!("question {}", "x".repeat(5000)));
+        }
+        let reopened = session(&dir, None);
+        let lines = system_lines(&reopened);
         assert!(
-            reopened.view.has_pending_resume_fold(),
-            "and waits for geometry like any replay"
+            !lines
+                .iter()
+                .any(|line| line.contains("/compact folds older turns")),
+            "one turn needs no pointer, however long its lines: {lines:?}"
         );
     }
 
@@ -18402,41 +17469,6 @@ mod tests {
             at("what did we decide yesterday") < at("ok"),
             "and each answer follows its question: {order:?}"
         );
-
-        // And the surface the TUI actually draws shows them: the
-        // rebuild is not a view-model fact the pixels disagree with.
-        {
-            use ratatui::backend::TestBackend;
-            use ratatui::Terminal;
-            let backend = TestBackend::new(80, 24);
-            let mut terminal = Terminal::new(backend).expect("test terminal");
-            let area = ratatui::layout::Rect::new(0, 0, 80, 24);
-            eve_tui::layout::fit_scroll(&mut view_again, area);
-            terminal
-                .draw(|frame| {
-                    eve_tui::render::draw_in(
-                        frame,
-                        &view_again,
-                        frame.area(),
-                        &eve_tui::styles::Roles::defaults(),
-                    )
-                })
-                .expect("frame draws");
-            let drawn: String = (0..24)
-                .map(|y| {
-                    (0..80)
-                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                        .collect::<String>()
-                })
-                .collect::<Vec<String>>()
-                .join("\n");
-            for needle in ["what did we decide yesterday", "and who signed it off"] {
-                assert!(
-                    drawn.contains(needle),
-                    "the reopened transcript is drawn, not only modelled: {needle:?} in\n{drawn}"
-                );
-            }
-        }
 
         // `/resume` reads the same journal through the same projection,
         // and the two agree line for line: a reopen is not a second
@@ -22241,9 +21273,6 @@ mod tests {
     /// keeps them open as the applied record.
     #[test]
     fn edit_prompt_opens_the_proposal_diff_and_refusal_retracts_it() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let files = scratch();
@@ -22288,13 +21317,9 @@ mod tests {
             &format!("/edit {} :: before :: after", file.display()),
         );
         assert!(
-            !crate::tui_step(
-                &mut session,
-                keystroke(KeyCode::Char('y')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !session
+                .handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump)
+                .quit,
             "allow is an answer, not a quit"
         );
         assert_eq!(
@@ -22310,47 +21335,6 @@ mod tests {
 
     /// Scroll keys reach the proposal diff under a pending prompt:
     /// answers belong to the prompt, scrolling to the overlay, and
-    /// neither eats the other's keys.
-    #[test]
-    fn scroll_keys_reach_the_proposal_diff_under_a_pending_prompt() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use ratatui::layout::Rect;
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let mut draw = |_: &ChatView| {};
-        let dir = scratch();
-        let files = scratch();
-        let file = files.join("tall.txt");
-        let body: String = (1..=60).map(|n| format!("line {n}\n")).collect();
-        std::fs::write(&file, &body).expect("fixture writes");
-        let mut chat = session(&dir, None);
-        // Geometry the loop hands the view before every key: the
-        // overlay body is a few rows, the proposal is not.
-        eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, 40, 10));
-        type_line(&mut chat, "/policy ask");
-        type_line(
-            &mut chat,
-            &format!("/edit {} :: line 10 :: changed 10", file.display()),
-        );
-        assert!(chat.view.permission().is_some(), "Ask parks a prompt");
-        assert!(chat.view.diff_is_open(), "proposal opens");
-        let before = chat.view.diff().scroll();
-        let stepped = crate::tui_step(
-            &mut chat,
-            keystroke(KeyCode::PageDown),
-            &mut draw,
-            &mut NullPump,
-        );
-        assert!(!stepped.quit, "PageDown is not a quit");
-        assert!(
-            chat.view.diff().scroll() > before,
-            "the overlay scrolled under the prompt"
-        );
-        assert!(
-            chat.view.permission().is_some(),
-            "and the prompt still owns the answer"
-        );
-    }
 
     /// A model-originated edit prompt opens the proposal overlay too:
     /// the review surface does not depend on which side proposed the
@@ -22359,9 +21343,6 @@ mod tests {
     /// once; refusal retracts them outright.
     #[test]
     fn model_edit_prompt_opens_and_retracts_the_proposal_diff() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let files = scratch();
@@ -22388,13 +21369,9 @@ mod tests {
             chat.view.diff().rows()
         );
         assert!(
-            !crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char('n')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !chat
+                .handle_key_with_pump(InputKey::Char('n'), &mut draw, &mut NullPump)
+                .quit,
             "deny is an answer, not a quit"
         );
         assert!(chat.view.permission().is_none(), "deny answers the prompt");
@@ -22433,9 +21410,6 @@ mod tests {
     /// dispatch re-records the applied diff.
     #[test]
     fn model_edit_approval_applies_once_through_the_pin() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-        let keystroke = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut draw = |_: &ChatView| {};
         let dir = scratch();
         let files = scratch();
@@ -22451,13 +21425,9 @@ mod tests {
         type_line(&mut chat, "improve it");
         assert!(chat.view.permission().is_some(), "model edit prompts");
         assert!(
-            !crate::tui_step(
-                &mut chat,
-                keystroke(KeyCode::Char('y')),
-                &mut draw,
-                &mut NullPump
-            )
-            .quit,
+            !chat
+                .handle_key_with_pump(InputKey::Char('y'), &mut draw, &mut NullPump)
+                .quit,
             "allow is an answer, not a quit"
         );
         assert_eq!(
@@ -24817,77 +23787,6 @@ mod tests {
         assert!(recall_model(&root).is_none(), "empty id is no memory");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The pure startup choice: remembered-first with single-key
-    /// confirm semantics, validated offline against the catalog.
-    #[test]
-    fn pick_startup_model_prefers_remembered_then_validates() {
-        let cached = vec!["acme-large".to_string(), "acme-small".to_string()];
-        let (id, note) = pick_startup_model(&cached, Some("acme-small"), "")
-            .expect("remembered valid id resolves");
-        assert_eq!(id, "acme-small");
-        assert!(matches!(note, StartupNote::Verified));
-        let (id, note) = pick_startup_model(&cached, Some("acme-gone"), "")
-            .expect("stale memory still resolves");
-        assert_eq!(id, "acme-large", "stale memory falls back to first cached");
-        assert!(matches!(note, StartupNote::FellBackToFirstCached));
-        let (id, _) =
-            pick_startup_model(&cached, None, "").expect("no memory resolves to the default");
-        assert_eq!(id, "acme-large");
-        let (id, note) =
-            pick_startup_model(&cached, None, "acme-small").expect("typed valid id resolves");
-        assert_eq!(id, "acme-small");
-        assert!(matches!(note, StartupNote::Verified));
-        let empty: Vec<String> = Vec::new();
-        let (id, note) = pick_startup_model(&empty, Some("acme-large"), "")
-            .expect("memory without a catalog applies unverified");
-        assert_eq!(id, "acme-large");
-        assert!(matches!(note, StartupNote::Unverified));
-        assert!(
-            pick_startup_model(&empty, None, "").is_none(),
-            "nothing remembered, nothing typed, nothing cached: no pick"
-        );
-    }
-
-    /// T09: a stale or missing default is reported, never silently used.
-    ///
-    /// The pure choice already falls back; what this pins is the
-    /// voice: a stale memory names the id it lost and the
-    /// replacement it takes, a missing memory names the bootstrap
-    /// choice it just saved, and a verified memory stays silent —
-    /// the prompt already showed it. `apply_startup_model` prints
-    /// exactly the line this returns, so the fixture proves the
-    /// operator sees the decision.
-    #[test]
-    fn stale_or_missing_defaults_are_reported_not_silently_used() {
-        let cached = vec!["acme-large".to_string(), "acme-small".to_string()];
-        let (id, note) = pick_startup_model(&cached, Some("acme-gone"), "")
-            .expect("stale memory still resolves");
-        assert_eq!(id, "acme-large");
-        assert!(matches!(note, StartupNote::FellBackToFirstCached));
-        assert_eq!(
-            startup_model_notice(Some("acme-gone"), &id, &note),
-            Some("acme-gone is not in the cached catalog: using acme-large".to_string()),
-            "the stale id and its replacement are both named"
-        );
-
-        assert_eq!(
-            startup_model_notice(None, "acme-large", &StartupNote::Unverified),
-            Some("no project default yet: using acme-large (saved as the default)".to_string()),
-            "the bootstrap choice is announced, not smuggled in"
-        );
-
-        assert_eq!(
-            startup_model_notice(Some("acme-small"), "acme-small", &StartupNote::Verified),
-            None,
-            "a verified memory applies the way the prompt offered: silently"
-        );
-        assert_eq!(
-            startup_model_notice(Some("acme-large"), "acme-large", &StartupNote::Unverified),
-            Some("no cached catalog: using acme-large unverified".to_string()),
-            "a catalog-less apply still says it is unverified"
-        );
     }
 
     /// `/restore` is crash-safe end to end: a crash mid-rewrite must

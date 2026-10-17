@@ -537,10 +537,10 @@ the markers each of its named commands carries, and the session's
 both were run against the derived version unchanged. Neither is a
 byte-for-byte snapshot of the whole listing — what holds the text exactly
 is that the old and new formatters are the same two `format!` strings
-re-fed the same fields, which was an argument from the code rather than a
-gate until `the_help_overlay_draws_what_eve_help_prints` rendered the overlay
-from `HelpView` and compared it with `CommandRegistry::help()` for the same
-registry, failing when any summary, category or marker differs.
+re-fed the same fields. The overlay half of that comparison is retired
+with the terminal surface (`docs/design/plain-cli-v0.md`): `eve help`
+on a pipe is now pinned by `help_lists_the_prompt_loop_and_marks_retired_surfaces`,
+which fails when a summary, category or marker differs.
 
 `/help` still pushes the text into the transcript, because the overlay
 cannot answer three questions the transcript can: what survives the
@@ -628,17 +628,17 @@ this module exists to prevent on every failure path. It is asserted by step
 name for every failing index — the assertion a name-order test cannot make,
 and one a counter wired to nothing cannot make at all.
 
-Checked on a real terminal as well, since the step list cannot prove that
-a syscall reached a pty: tmux 3.6a reports whether an application has
-mouse reporting on, and `the_surface_takes_and_releases_mouse_reporting`
-runs the binary twice, each run in its own detached session, reading flag 1
-(`mouse_on`) while up and flag 0 (`mouse_off`) after each exit, both runs
-exiting 0.
+Retired with the terminal surface (`docs/design/plain-cli-v0.md`): the
+line session never enables mouse reporting, so there is no flag to
+take or release and no wheel mapping to assert. What the pty gate
+still proves is the prompt loop itself under tmux —
+`the_prompt_loop_answers_on_a_real_terminal_and_leaves_cleanly` types
+a line and reads the settled result back, exiting 0 on Ctrl-D.
 
-The mapping fixture is `the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
-in `eve-cli`, and it asserts **row deltas** — 3, then 6, then 3, then 0 —
-rather than "it scrolled", because a wheel that moved one row would satisfy
-the latter.
+The wheel mapping assertion (`the_wheel_moves_three_rows_and_every_other_mouse_event_is_a_no_op`
+in `eve-cli`) went with the same retirement: a line session has no
+viewport, so there are no row deltas to assert — 3, then 6, then 3,
+then 0 belonged to the transcript geometry the plain CLI removed.
 
 **Not yet gated, so not claimed:** clicking a palette row, and clicking
 inside the help or diff panels — a separate item from the wheel and

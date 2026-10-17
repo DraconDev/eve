@@ -417,17 +417,18 @@ impl CommandRegistry {
 
     /// Resolve the first argv token. The returned tail is untouched so
     /// existing nested command parsers keep their documented syntax.
-    /// Bare `eve` is the terminal surface.
+    /// Bare `eve` is the plain prompt loop.
     ///
-    /// A bare `eve` resolves to the terminal surface, on the reasoning
-    /// that a terminal surface fails legibly without one: it needs a
-    /// terminal and says so when there is not one, naming `eve exec`
-    /// (the retired `eve web` workbench used to be named there before
-    /// `docs/design/web-retirement.md` removed it).
+    /// A bare `eve` resolves to the line-oriented prompt loop, on
+    /// the reasoning that a prompt loop works with or without a
+    /// terminal: piped stdin is read as prompts, EOF quits cleanly,
+    /// and no escape sequences are ever emitted. The retired `eve
+    /// tui` surface used to sit here before the plain-CLI migration
+    /// removed it.
     pub fn resolve_argv(&self, args: &[String]) -> Result<CommandInvocation, CommandError> {
         let Some(first) = args.first() else {
             return Ok(CommandInvocation {
-                id: CommandId::Tui,
+                id: CommandId::Chat,
                 args: Vec::new(),
                 raw_tail: None,
                 source: InvocationSource::Argv,
@@ -611,7 +612,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "retired TUI compatibility command",
+            "run the plain prompt loop",
             "eve chat [session-root]",
         ),
         spec(
@@ -619,7 +620,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "retired: the browser workbench is gone (use `eve tui` or `eve exec`)",
+            "retired: the browser workbench is gone (use `eve chat` or `eve exec`)",
             "eve web [session-root] [--port <port>]  → retired, prints notice and exits 2",
         ),
         spec(
@@ -627,8 +628,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "drive the terminal surface",
-            "eve tui [session-root]",
+            "retired: the terminal surface is gone (use `eve chat` or `eve exec`)",
+            "eve tui [session-root]  → retired, prints notice and exits 2",
         ),
         spec(
             CommandId::Exec,

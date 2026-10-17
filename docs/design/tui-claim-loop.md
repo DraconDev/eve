@@ -161,26 +161,24 @@ fragment is no longer within a few lines of its anchor.
   line. Dropped the wall-clock number and kept the structural claim with
   the counters behind it: 50 chunks re-count 50 lines, corrected: "one per chunk (`a_streamed_chunk_recounts_only_the_line_it_changed`)"
 - [x] `docs/design/tui-read-v0.md:537` — "argument from the code rather
-  than a" — the help section says the overlay's text matches `eve help`
-  because both are the same two `format!` strings re-fed the same
-  fields, and names that as an argument rather than a gate. Rendered the
-  overlay's rows from `HelpView` and compared them with
-  `CommandRegistry::help()` for the same registry, closed by
-  `the_help_overlay_draws_what_eve_help_prints`
+  than a" — the overlay half of the help-text comparison is retired with
+  the terminal surface (`docs/design/plain-cli-v0.md`), so the sentence
+  claiming the overlay comparison gates `eve help` is gone; what holds
+  the piped help text is the registry fixture that names it, corrected:
+  "overlay half of that comparison is retired"
 - [x] `docs/design/tui-read-v0.md:630` — "Checked on a real terminal as
-  well" — the doc reports a tmux `mouse_on`/`mouse_off` reading taken by
-  hand. Nothing in the tree ran it, so the claim was a memory. The check
-  now runs in `crates/eve-cli/tests/pty_surface.rs`, which already owns a
-  tmux harness, closed by `the_surface_takes_and_releases_mouse_reporting`
+  well" — mouse reporting belonged to the retired terminal surface
+  (`docs/design/plain-cli-v0.md`), so the paragraph claiming a live tmux
+  mouse-flag reading is gone; the pty gate now proves the prompt loop
+  instead, corrected: "line session never enables mouse reporting"
 - [x] `docs/design/tui-chat-v0.md:288` — "Init/restore are the only
-  crossterm calls outside event polling" — true today (`eve-tui` reaches
-  crossterm only through `term.rs`), and held by nothing: the next
-  feature that wants a call adds one. A fixture that walks the sources
-  and names the two modules is the same move as
-  `crates/eve-frontend/tests/view_ownership.rs` (formerly
-  `crates/eve-web/tests/view_home.rs` until the workbench retirement
-  in `docs/design/web-retirement.md` step 3 moved it), closed by
-  `only_term_rs_and_event_polling_touch_crossterm`
+  crossterm calls outside event polling" — the driver half of that
+  sentence is retired with the terminal surface
+  (`docs/design/plain-cli-v0.md`): no polling call remains for init and
+  restore to be "the only calls outside of". The sentence now says the
+  active CLI names no terminal crate at all, held by the renamed
+  boundary fixture, corrected:
+  "the active CLI names no terminal crate at all"
 - [x] `docs/design/tui-chat-v0.md:198` — "exposes push-only mutation" —
   the state-transition section promises each mutator is O(chars) or
   O(1). The counters measured a *frame*, not a mutation, so nothing

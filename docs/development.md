@@ -101,13 +101,20 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
 
 ## Terminal dependencies
 
-`docs/design/tui-chat-v0.md`'s compatibility section defers to this
-file for the terminal surface's versions and their MSRV pinning, so the
-record lives here rather than being restated per design doc.
+The retired terminal surface's versions and their MSRV pinning live
+here rather than being restated per design doc
+(`docs/design/tui-chat-v0.md`'s compatibility section defers to this
+file). Since the plain-CLI migration (`docs/design/plain-cli-v0.md`)
+the active `eve-cli` binary carries no terminal library at all — no
+`eve-tui`, no `ratatui`, no `crossterm`, not even as dev-dependencies —
+and `cargo tree -p eve-cli` must stay free of all three. The versions
+below apply only to the retired `eve-tui` crate and its archived
+reference copy under `archive/tui/`.
 
 - Versions: `ratatui` is required as `0.29` and resolves to 0.29.0;
   `crossterm` is required as `0.28.1` and resolves to 0.28.1. Both are
-  declared in `crates/eve-tui/Cargo.toml` and `crates/eve-cli/Cargo.toml`,
+  declared in `crates/eve-tui/Cargo.toml` only (the plain-CLI migration
+  removed them from `crates/eve-cli/Cargo.toml`),
   and the resolution that actually builds is `Cargo.lock` plus the
   vendored tree — the manifest range is a floor, not the version in use.
 - Declared MSRVs, all below the workspace floor and all expected to be:

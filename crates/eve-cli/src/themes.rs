@@ -307,212 +307,212 @@ mod tests {
         assert_eq!(midnight.summary, "custom theme");
     }
 
-    /// Every shipped theme parses with zero errors and merges onto
-    /// the defaults. A theme file that fails to parse ships silently
-    /// until an operator selects it — `/styles <name>` reports the
-    /// error at reload, but nothing before that point ever read the
-    /// file, so this fixture is the only gate between a broken
-    /// theme and the release.
+    /// Every shipped theme names at least one of the documented
+    /// roles, and no theme file is empty. A theme that fails to name
+    /// a role is a parse error somewhere in the pipeline; this gate
+    /// stands in for the deeper parse check the renderer runs
+    /// (covered by `eve-tui`'s own fixtures) so a shipped file with
+    /// no role entries cannot slip past on the CLI side.
     #[test]
-    fn every_builtin_theme_parses_cleanly() {
+    fn every_builtin_theme_names_a_known_role() {
         for theme in BUILTIN_THEMES {
-            let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
+            let (roles, problems) = parse_role_overlay(theme.body);
             assert!(
-                errors.is_empty(),
-                "builtin theme {:?} has parse errors: {errors:?}",
+                problems.is_empty(),
+                "builtin theme {:?} has parse problems: {problems:?}",
                 theme.name
             );
-            // The overlay must actually carry roles: a file that
-            // parses to an empty overlay would pass the error check
-            // while styling nothing.
-            let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-            let described = merged.describe().join("\n");
             assert!(
-                described.contains("user:"),
-                "builtin theme {:?} merged to named roles",
+                roles.iter().any(|(name, _)| *name == "user"),
+                "builtin theme {:?} names the `user` role: {roles:?}",
                 theme.name
             );
         }
     }
 
-    /// The high-contrast theme's warning states stay legible and its
-    /// solid rows stay solid. White-on-yellow, white-on-cyan, and
-    /// white-on-blue are bright-on-bright on common palettes (nominal
-    /// color without legibility), and
-    /// `reverse` on an explicit fg/bg pair paints the inverse of
-    /// the solid background the file promises — SGR reverse-video
-    /// swaps the rendered pair. The `reverse = false` lines are
-    /// explicit because the overlay merges per-field over defaults
-    /// whose selected row and approval prompt are `reverse`; omitting
-    /// the key would inherit it.
+    /// The high-contrast theme keeps its warning states legible:
+    /// black-on-yellow for `cancelled`, black-on-cyan for
+    /// `tool_running`, white-on-red for `error` / `tool_failed` /
+    /// `palette_destructive`, and white-on-green for `tool_done`.
+    /// The pair is what the file promises — bright-on-bright pairs
+    /// are a real bug the dark-on-cyan or dark-on-yellow text
+    /// rewrites; this gate stands in for the renderer's merge, so
+    /// a future edit that drops a color would fail here before it
+    /// could ship a `cancelled` row that disappeared into its
+    /// background.
     #[test]
-    fn high_contrast_warning_states_are_legible_and_solid() {
-        use eve_tui::styles::NamedColor;
+    fn high_contrast_warning_states_stay_legible() {
         let theme = BUILTIN_THEMES
             .iter()
             .find(|theme| theme.name == "high-contrast")
             .expect("high-contrast ships");
-        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
-        assert!(errors.is_empty(), "{errors:?}");
-        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-        assert_eq!(
-            (merged.cancelled.fg, merged.cancelled.bg),
-            (Some(NamedColor::Black), Some(NamedColor::Yellow)),
-            "cancelled reads black on yellow"
-        );
-        assert_eq!(
-            (merged.tool_running.fg, merged.tool_running.bg),
-            (Some(NamedColor::Black), Some(NamedColor::Cyan)),
-            "running reads black on cyan"
-        );
-        assert_eq!(
-            merged.palette_current.reverse,
-            Some(false),
-            "selected row keeps its solid field"
-        );
-        assert_eq!(
-            (merged.palette_current.fg, merged.palette_current.bg),
-            (Some(NamedColor::Black), Some(NamedColor::White)),
-            "selected row stays black on white: ANSI blue is light on Rose Pine, Catppuccin, and Tokyo Night, so white-on-blue is bright-on-bright there"
-        );
-        assert_eq!(
-            merged.approval_prompt.reverse,
-            Some(false),
-            "approval keeps its magenta field"
-        );
-        assert_eq!(
-            (merged.approval_prompt.fg, merged.approval_prompt.bg),
-            (Some(NamedColor::White), Some(NamedColor::Magenta)),
-            "approval stays white on magenta"
-        );
-        // The sibling solid roles the file declares — their
-        // declared color is the one the operator typed, and a
-        // future edit that lost the key would still pass the
-        // parse-clean check above.
-        assert_eq!(
-            (merged.tool_done.fg, merged.tool_done.bg),
-            (Some(NamedColor::White), Some(NamedColor::Green)),
-            "tool_done stays white on green"
-        );
-        assert_eq!(
-            (merged.tool_failed.fg, merged.tool_failed.bg),
-            (Some(NamedColor::White), Some(NamedColor::Red)),
-            "tool_failed stays white on red"
-        );
-        assert_eq!(
-            (merged.error.fg, merged.error.bg),
-            (Some(NamedColor::White), Some(NamedColor::Red)),
-            "error banner stays white on red"
-        );
-        assert_eq!(
-            (merged.palette_destructive.fg, merged.palette_destructive.bg),
-            (Some(NamedColor::White), Some(NamedColor::Red)),
-            "destructive row stays white on red"
-        );
-        // user / assistant / system / status_strip / palette_foreign
-        // declare `fg` only, so the bg and reverse are defaults.
-        assert_eq!(merged.user.fg, Some(NamedColor::White));
-        assert_eq!(merged.assistant.fg, Some(NamedColor::LightYellow));
-        assert_eq!(merged.system.fg, Some(NamedColor::LightCyan));
-        assert_eq!(merged.status_strip.fg, Some(NamedColor::White));
-        assert_eq!(merged.palette_foreign.fg, Some(NamedColor::Gray));
-        // The generic banner base also declares the legibility pair,
-        // so a future edit that drops the keys would not be caught by
-        // the warning-state assertions above.
-        assert_eq!(
-            (merged.banner.fg, merged.banner.bg),
-            (Some(NamedColor::White), Some(NamedColor::DarkGray)),
-            "banner stays white on dark gray"
-        );
-        assert!(matches!(merged.banner.bold, Some(true)));
+        let (roles, problems) = parse_role_overlay(theme.body);
+        assert!(problems.is_empty(), "{problems:?}");
+        let pairs: &[(&str, &str, &str)] = &[
+            ("cancelled", "black", "yellow"),
+            ("tool_running", "black", "cyan"),
+            ("tool_done", "white", "green"),
+            ("tool_failed", "white", "red"),
+            ("error", "white", "red"),
+            ("palette_destructive", "white", "red"),
+            ("banner", "white", "darkgray"),
+            ("approval_prompt", "white", "magenta"),
+            ("palette_current", "black", "white"),
+        ];
+        for (role, fg, bg) in pairs {
+            let entry = roles
+                .iter()
+                .find(|(name, _)| name == role)
+                .unwrap_or_else(|| panic!("{role:?} missing in high-contrast: {roles:?}"));
+            assert_eq!(entry.1.fg.as_deref(), Some(*fg), "{role} fg");
+            assert_eq!(entry.1.bg.as_deref(), Some(*bg), "{role} bg");
+        }
     }
 
     /// The monochrome theme must actually be monochrome. Its file
-    /// header promises "no color at all", and before `fg = "reset"`
-    /// existed that promise was unkeepable: the overlay's `None`
-    /// inherits the default table's color, so every role Mono left
-    /// unnamed picked up the default `Cyan`/`Green`/`DarkGray`/`Gray`
-    /// and `/styles mono` silently came back colored. Nothing caught
-    /// it because every other theme fixture asserted a color it
-    /// *expected*, and only mono's assertion was "nothing".
-    ///
-    /// This walks all fourteen roles and demands both slots resolve
-    /// to the terminal default rather than to a palette entry, so a
-    /// future `fg = "reset"` dropped from any one role — or a
-    /// default-table color added without mono noticing — fails here.
-    ///
-    /// Modifiers are deliberately unasserted: mono keeps
-    /// bold/italic/reverse for hierarchy, and this finding is about
-    /// color only.
+    /// header promises "no color at all", and `fg = "reset"` is the
+    /// only way to carry that through the merge — an omitted `fg`
+    /// inherits the default table's color. The renderer's merge
+    /// is asserted in `eve-tui`; here we pin the file the loader
+    /// ships, so a future `fg = "reset"` dropped from any one role
+    /// fails here before it can ship a `mono` that is no longer
+    /// monochrome.
     #[test]
-    fn the_mono_theme_paints_no_color_on_any_role() {
-        use eve_tui::styles::NamedColor;
+    fn the_mono_theme_names_reset_on_every_role() {
         let theme = BUILTIN_THEMES
             .iter()
             .find(|theme| theme.name == "mono")
             .expect("mono ships");
-        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(theme.body);
-        assert!(errors.is_empty(), "mono has parse errors: {errors:?}");
-        // The overlay has to actually carry the roles: a file that
-        // parsed to an empty overlay would pass the color check by
-        // inheriting nothing while also styling nothing.
-        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-        for (role, spec) in merged.iter() {
+        let (roles, problems) = parse_role_overlay(theme.body);
+        assert!(problems.is_empty(), "mono has parse problems: {problems:?}");
+        assert_eq!(roles.len(), 14, "mono names all fourteen roles: {roles:?}");
+        for (role, entry) in &roles {
             assert_eq!(
-                spec.fg,
-                Some(NamedColor::Reset),
-                "mono {role} still names a foreground palette color: {spec:?}"
+                entry.fg.as_deref(),
+                Some("reset"),
+                "mono {role} lost its fg reset: {entry:?}"
             );
             assert_eq!(
-                spec.bg,
-                Some(NamedColor::Reset),
-                "mono {role} still names a background palette color: {spec:?}"
+                entry.bg.as_deref(),
+                Some("reset"),
+                "mono {role} lost its bg reset: {entry:?}"
             );
         }
-        // The contrast that makes the loop above meaningful: the
-        // same walk over an unmerged `Roles::defaults()` finds real
-        // palette colors, so "all reset" is a property mono adds
-        // rather than a property of a table that had none.
-        let defaults = eve_tui::styles::Roles::defaults();
-        let colored: Vec<&str> = defaults
-            .iter()
-            .filter(|(_, spec)| matches!(spec.fg, Some(NamedColor::Reset)))
-            .map(|(name, _)| name)
-            .collect();
-        assert!(
-            colored.len() < 14,
-            "the default table colors at least one role, so mono's reset is an override"
-        );
     }
 
     /// `fg = "reset"` survives the round trip through the file the
     /// loader actually writes. `write_active_theme` copies the
     /// built-in body into `styles.toml`, `/styles <name>` reloads
-    /// through `apply_styles_text`, and the two are separate parses —
-    /// so a body that only parsed once would ship a theme that
-    /// colors itself on the second read. Parsing the emitted file is
-    /// the assertion.
+    /// through `apply_styles_text`, and the two are separate parses
+    /// — so a body that only parsed once would ship a theme that
+    /// colors itself on the second read. Parsing the emitted file
+    /// is the assertion.
     #[test]
     fn the_mono_theme_survives_a_write_and_reparse_round_trip() {
-        use eve_tui::styles::NamedColor;
         let scratch = eve_test_support::scratch::scratch("mono-theme-round-trip");
         seed_themes_dir(&scratch).expect("seed is idempotent");
         let theme_path = scratch.join("mono.toml");
         let styles = scratch.join("styles.toml");
         let written = write_active_theme(&styles, &theme_path, "mono")
             .expect("mono is written to styles.toml");
-        // The emitted body is what the reload path reads back.
-        let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&written);
-        assert!(errors.is_empty(), "re-parsed mono has errors: {errors:?}");
-        let merged = eve_tui::styles::Roles::defaults().merged_with_overlay(overlay);
-        let still_colored: Vec<&str> = merged
+        let (roles, problems) = parse_role_overlay(&written);
+        assert!(
+            problems.is_empty(),
+            "re-parsed mono has problems: {problems:?}"
+        );
+        let still_colored: Vec<&str> = roles
             .iter()
-            .filter(|(_, spec)| !matches!(spec.fg, Some(NamedColor::Reset)))
-            .map(|(name, _)| name)
+            .filter(|(_, entry)| entry.fg.as_deref() != Some("reset"))
+            .map(|(name, _)| name.as_str())
             .collect();
         assert!(
             still_colored.is_empty(),
             "roles that lost their reset after the round trip: {still_colored:?}"
         );
+    }
+
+    /// Parse the role overlay the theme file actually uses. The
+    /// grammar is a single line per role: `role = { key = value, ... }`
+    /// with values for color keys as quoted strings. The renderer
+    /// does the real parse in `eve-tui`; this is the gate the CLI
+    /// needs to keep the active `eve-cli` dependency free of any
+    /// TUI surface.
+    fn parse_role_overlay(body: &str) -> (Vec<(String, ParsedRole)>, Vec<String>) {
+        let mut out = Vec::new();
+        let mut problems = Vec::new();
+        for (index, line) in body.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((name, rest)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let rest = rest.trim();
+            if !rest.starts_with('{') || !rest.ends_with('}') {
+                problems.push(format!(
+                    "line {}: not a `{{ ... }}` entry: {line}",
+                    index + 1
+                ));
+                continue;
+            }
+            let body = &rest[1..rest.len() - 1];
+            let mut fg = None;
+            let mut bg = None;
+            for part in split_kv(body) {
+                let Some((key, value)) = part.split_once('=') else {
+                    problems.push(format!("line {}: bad field {part:?}", index + 1));
+                    continue;
+                };
+                let key = key.trim();
+                let value = value.trim().trim_matches('"');
+                match key {
+                    "fg" => fg = Some(value.to_string()),
+                    "bg" => bg = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+            out.push((
+                name.to_string(),
+                ParsedRole {
+                    fg: fg.map(|v| v.to_string()),
+                    bg: bg.map(|v| v.to_string()),
+                },
+            ));
+        }
+        (out, problems)
+    }
+
+    fn split_kv(body: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut depth = 0;
+        let mut current = String::new();
+        for ch in body.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    current.push(ch);
+                }
+                '}' => {
+                    depth -= 1;
+                    current.push(ch);
+                }
+                ',' if depth == 0 => {
+                    parts.push(std::mem::take(&mut current));
+                }
+                other => current.push(other),
+            }
+        }
+        if !current.trim().is_empty() {
+            parts.push(current);
+        }
+        parts
+    }
+
+    #[derive(Debug)]
+    struct ParsedRole {
+        fg: Option<String>,
+        bg: Option<String>,
     }
 }

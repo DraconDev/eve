@@ -33,17 +33,12 @@ eve-fleet = { path = "../eve-fleet" }
 eve-queue = { path = "../eve-queue" }
 eve-eval = { path = "../eve-eval" }
 eve-subagents = { path = "../eve-subagents" }
-eve-tui = { path = "../eve-tui" }
-# The driver owns the terminal handle; eve-tui owns layout, render
-# and the restoration guard.
-ratatui = "0.29"
-crossterm = "0.28.1"
-# Headless SIGINT for `eve fanout`: the keyboard cancel path lives in
-# the TUI driver, so the CLI is the only place that needs an actual
-# signal handler, and `signal-hook` is the vendor-kept crate the lock
-# file already points at. The handler raises the fan-out's local stop
-# flag; the supervision layer's `stop_fanout_watch` thread inside
-# `fanout::run` does the rest.
+# Headless SIGINT for `eve fanout`: the keyboard cancel path lived in
+# the retired TUI driver; the CLI's only signal need is the headless
+# stop flag, and `signal-hook` is the vendor-kept crate the lock file
+# already points at. The handler raises the fan-out's local stop flag;
+# the supervision layer's `stop_fanout_watch` thread inside `fanout::run`
+# does the rest.
 signal-hook = "0.3"
 
 [dev-dependencies]

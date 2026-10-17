@@ -19,6 +19,7 @@ mod goals;
 mod loadout;
 mod mcp;
 mod oauth;
+mod plain;
 mod plugin;
 mod queue;
 mod session;
@@ -26,12 +27,10 @@ mod share;
 mod turn;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
-use eve_cli::themes;
-use eve_tui::styles::Roles;
 use std::path::Path;
 
 fn usage() -> ! {
-    eprintln!("usage: eve [tui [session-root]]");
+    eprintln!("usage: eve [chat [session-root]]");
     eprintln!(
         "       eve exec [session-root] [--sandbox off|workspace|read-only] [--] <prompt...>"
     );
@@ -77,9 +76,9 @@ fn usage() -> ! {
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("With no subcommand, eve opens the terminal surface; `eve exec` runs one-shot");
+    eprintln!("With no subcommand, eve runs the plain prompt loop; `eve exec` runs one-shot");
     eprintln!("turns in a pipe. `eve web` is retired; the browser workbench is gone, so the");
-    eprintln!("command prints that notice and exits 2. `eve chat` is retired the same way.");
+    eprintln!("command prints that notice and exits 2. `eve tui` is retired the same way.");
     std::process::exit(2);
 }
 
@@ -108,25 +107,21 @@ fn main() {
             // exits non-zero without ever starting a listener.
             eprintln!(
                 "eve web is retired; the browser workbench is gone. \
-                 Use `eve tui` for the terminal surface, or `eve exec` for \
+                 Use `eve chat` for the prompt loop, or `eve exec` for \
                  one-shot turns. See docs/design/web-retirement.md."
             );
             std::process::exit(2);
         }
         CommandId::Chat => {
-            let _ = args.next();
-            if args.next().is_some() {
-                usage();
-            }
-            eprintln!("eve chat is retired; use `eve tui` for the terminal surface, or `eve exec` for one-shot CLI turns");
-            std::process::exit(2);
-        }
-        CommandId::Tui => {
             let (dir, extra) = (args.next(), args.next());
             if extra.is_some() {
                 usage();
             }
-            run_tui(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
+            run_plain(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
+        }
+        CommandId::Tui => {
+            eprintln!("eve tui is retired; use `eve chat` for the prompt loop, or `eve exec` for one-shot CLI turns");
+            std::process::exit(2);
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -2001,58 +1996,6 @@ fn select_live_provider(
     Ok(None)
 }
 
-/// Offers the project's remembered model first (single-key confirm),
-/// validated against the cached catalog, fully offline. A remembered
-/// id missing from a non-empty catalog falls back to the discovered
-/// default with a notice; with no catalog the remembered id applies
-/// unverified, also with a notice. A first run with no memory
-/// bootstraps from today's default and says so. An already-current
-/// memory stays silent — there is nothing to decide.
-fn apply_startup_model(root: &Path, live: &mut session::LiveProvider) {
-    let cached = session::read_catalog(&live.name);
-    let remembered = session::recall_model(root)
-        .filter(|(provider, _)| provider == &live.name)
-        .map(|(_, model)| model);
-    if remembered
-        .as_deref()
-        .is_some_and(|memory| memory == live.model)
-    {
-        return;
-    }
-    let Some(memory) = remembered else {
-        // No memory yet: bootstrap from today's default, visibly —
-        // a silent bootstrap would leave the operator believing no
-        // default exists when one was just written.
-        session::remember_model(root, &live.name, &live.model);
-        if let Some(line) =
-            session::startup_model_notice(None, &live.model, &session::StartupNote::Unverified)
-        {
-            println!("{line}");
-        }
-        return;
-    };
-    print!(
-        "project model: {memory} (session default {}) — Enter to use, or type a cached id: ",
-        live.model
-    );
-    use std::io::Write as _;
-    if std::io::stdout().flush().is_err() {
-        return;
-    }
-    let mut typed = String::new();
-    if std::io::stdin().read_line(&mut typed).is_err() {
-        return;
-    }
-    let Some((id, note)) = session::pick_startup_model(&cached, Some(&memory), typed.trim()) else {
-        return;
-    };
-    if let Some(line) = session::startup_model_notice(Some(&memory), &id, &note) {
-        println!("{line}");
-    }
-    live.model = id;
-    session::remember_model(root, &live.name, &live.model);
-}
-
 /// Discover the single configured live provider for one-shot CLI execution
 /// (and, before `docs/design/web-retirement.md`, the web workbench).
 /// The session runtime remains owned by `ChatSession`.
@@ -2136,656 +2079,48 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// the sandbox level, runs one prompt headless, prints the reply.
 /// Exit 0: turn completed. Exit 1: turn refused or failed (reason
 /// on stderr). Exit 2: CLI usage (via `usage()`).
-/// `eve tui [session-root]`: the terminal surface.
 ///
-/// Pixels only. The session, its journal and its provider live behind
-/// `ChatSession`; this function owns a ratatui `Terminal` and the key
-/// loop, and hands every frame to `eve_tui::render`. The composer is
-/// edited through the shared view model, so what is typed here and what
-/// `/resume` rebuilds later are the same lines.
+/// `eve chat [session-root]`: the supported prompt loop. No raw mode,
+/// alternate screen, or live transcript: prompts read via line
+/// discipline, necessary questions print on stderr, settled replies
+/// print once on stdout.
 ///
-/// Terminal restoration is the guard's job, not this function's:
-/// `guard_stdout` gives the alternate screen and cooked mode back on a
-/// clean return, an early exit and an unwind alike.
-/// Strict styles application over the built-in defaults: a clean file
-/// merges and returns the roles to install; a file with any bad line
-/// applies nothing (`None`) and reports exactly one line naming the
-/// first problem and how many there were. `announce_ok` is the
-/// reload path's "reloaded from …" line; startup passes false so a
-/// clean file stays silent. The caller keeps its current roles when
-/// this returns `None` — startup keeps defaults, reload keeps whatever
-/// is on screen — so one malformed role can never half-repaint the
-/// surface.
-/// Count how many fields the overlay actually set. A file that
-/// parses with zero errors but has no role entries (all comments,
-/// all blank) is a valid empty file and should still announce that
-/// the reload happened, so a typo in every role name cannot look
-/// like a successful repaint.
-fn overlay_override_count(overlay: &eve_tui::styles::RolesOverlay) -> usize {
-    let fields: [&Option<eve_tui::styles::StyleSpec>; 14] = [
-        &overlay.assistant,
-        &overlay.user,
-        &overlay.system,
-        &overlay.error,
-        &overlay.cancelled,
-        &overlay.tool_running,
-        &overlay.tool_done,
-        &overlay.tool_failed,
-        &overlay.approval_prompt,
-        &overlay.status_strip,
-        &overlay.palette_current,
-        &overlay.palette_destructive,
-        &overlay.palette_foreign,
-        &overlay.banner,
-    ];
-    fields.iter().filter(|f| f.is_some()).count()
-}
-
-fn apply_styles_text(
-    path: &std::path::Path,
-    text: &str,
-    announce_ok: bool,
-) -> (Option<Roles>, Option<String>) {
-    let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(text);
-    if errors.is_empty() {
-        let overridden = overlay_override_count(&overlay);
-        let roles = Roles::defaults().merged_with_overlay(overlay);
-        let message = announce_ok.then(|| {
-            if overridden == 0 {
-                format!("styles: reloaded from {path:?} (file is empty, defaults kept)")
-            } else {
-                format!("styles: reloaded {overridden} role(s) from {path:?}")
-            }
-        });
-        return (Some(roles), message);
-    }
-    let first = &errors[0];
-    let message = if errors.len() == 1 {
-        format!("styles: 1 problem in {path:?}, keeping current styles: {first}")
-    } else {
-        format!(
-            "styles: {} problems in {path:?}, keeping current styles (first: {first})",
-            errors.len()
-        )
-    };
-    (None, Some(message))
-}
-
-fn run_tui(root: &Path) {
-    use crossterm::event::{self, Event, KeyEventKind};
-    use eve_frontend::view::SessionView;
-    use ratatui::backend::CrosstermBackend;
-    use ratatui::layout::Rect;
-    use ratatui::Terminal;
-
-    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        // No TTY: refuse rather than write escape sequences into a pipe
-        // or a CI log, and name the remaining alternative. The browser
-        // workbench was retired (see docs/design/web-retirement.md), so
-        // the only fallback left is `eve exec`.
-        eprintln!(
-            "the terminal surface needs a terminal; use `eve exec` for \
-             one-shot turns in a pipe"
-        );
-        std::process::exit(1);
-    }
-
+/// The session, its journal and its provider live behind
+/// `ChatSession`. Line input owns no terminal handle, so this path
+/// never opens raw mode or an alternate screen, and approval
+/// questions are answered explicitly via the same line input.
+fn run_plain(root: &Path) {
+    use std::io::IsTerminal;
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
         eprintln!("cannot create session root {}: {error}", root.display());
         std::process::exit(1);
     });
-    let mut live = discover_live(Some(root)).unwrap_or_else(|error| {
+    let live = discover_live(Some(root)).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
-    // Startup model selector: the project's remembered model is
-    // offered first with single-key confirm, fully offline. Silent
-    // unless there is an actual choice to confirm — first runs just
-    // bootstrap the memory.
-    if let Some(ref mut live) = live {
-        apply_startup_model(root, live);
-    }
     let mut chat = session::ChatSession::open(root, live).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(1);
     });
-
-    // Semantic role styles: loaded from `~/.config/eve/styles.toml` if
-    // present and well-formed, otherwise the built-in defaults. The
-    // file applies atomically — any bad line discards the whole file
-    // and exactly one line is posted — and a reload does the same
-    // without leaving the session.
-    let styles_path = eve_config::credentials::default_path()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("styles.toml")));
-    let themes_dir_path = themes::themes_dir();
-    if let Some(dir) = themes_dir_path.as_ref() {
-        if let Err(error) = themes::seed_themes_dir(dir) {
-            chat.view.push_system(&format!(
-                "styles: could not seed themes directory {dir:?}: {error}"
-            ));
-        }
-    }
-    let mut roles = eve_tui::styles::Roles::defaults();
-    if let Some(path) = styles_path.as_ref() {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                // Startup announces only failure: a clean file is the
-                // expected case and needs no transcript noise.
-                let (applied, message) = apply_styles_text(path, &text, false);
-                if let Some(applied) = applied {
-                    roles = applied;
-                }
-                if let Some(message) = message {
-                    chat.view.push_system(&message);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // No file: defaults kept silently.
-            }
-            Err(error) => {
-                chat.view.push_system(&format!(
-                    "styles: cannot read {path:?}: {error} (keeping defaults)"
-                ));
-            }
-        }
-    }
-
-    let mut guard = eve_tui::term::guard_stdout().unwrap_or_else(|error| {
-        eprintln!("eve tui: {error}");
-        std::process::exit(1);
-    });
-    let mut terminal =
-        Terminal::new(CrosstermBackend::new(std::io::stdout())).unwrap_or_else(|error| {
-            guard.restore();
-            eprintln!("eve tui: terminal unavailable: {error}");
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    match plain::run(
+        &mut chat,
+        &mut stdin.lock(),
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+        interactive,
+        &mut session::NullPump,
+    ) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(error) => {
+            eprintln!("eve: {}", plain::printable(&error));
             std::process::exit(1);
-        });
-
-    let redraw = |terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-                  view: &SessionView,
-                  roles: &Roles| {
-        let _ = terminal.draw(|frame| {
-            eve_tui::render::draw_in(frame, view, frame.area(), roles);
-        });
-    };
-    // The first frame is not optional, and every later one waits for the
-    // key that asked for it.
-    let mut needs_redraw = true;
-
-    loop {
-        // The session queues driver-only commands like `styles reload`.
-        // Polled before input so a reload's banner is visible without
-        // waiting for the next key, and cleared before the loop body
-        // redraws so a queued command does not fire twice on a slow
-        // redraw path.
-        if let Some(command) = chat.take_driver_command() {
-            match command.as_str() {
-                "styles show" => {
-                    let current = styles_path
-                        .as_ref()
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .map(|text| themes::detect_theme_name(&text))
-                        .unwrap_or_else(|| "(default)".to_string());
-                    chat.view
-                        .push_system(&format!("styles: current theme is {current}"));
-                    for line in roles.describe() {
-                        chat.view.push_system(&format!("styles: {line}"));
-                    }
-                    needs_redraw = true;
-                }
-                "styles pick" => {
-                    // Open the palette in "theme" mode: the entries
-                    // are theme names, the dispatch is `/styles <name>`,
-                    // and the currently-active theme carries a marker
-                    // so the operator can see what they have.
-                    let dir = match themes_dir_path.as_ref() {
-                        Some(dir) => dir,
-                        None => {
-                            chat.view
-                                .push_system("styles: no themes directory; cannot open picker");
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    let names = match themes::list_themes(dir) {
-                        Ok(names) => names,
-                        Err(error) => {
-                            chat.view
-                                .push_system(&format!("styles: cannot list {dir:?}: {error}"));
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    if names.is_empty() {
-                        chat.view.push_system("styles: no themes to pick from");
-                        needs_redraw = true;
-                        continue;
-                    }
-                    let current = styles_path
-                        .as_ref()
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .map(|text| themes::detect_theme_name(&text))
-                        .unwrap_or_default();
-                    let entries = themes::build_theme_palette(&names, &current);
-                    chat.view.palette_mut().open_models(entries);
-                    needs_redraw = true;
-                }
-                "styles list" => {
-                    let dir = match themes_dir_path.as_ref() {
-                        Some(dir) => dir,
-                        None => {
-                            chat.view
-                                .push_system("styles: no themes directory location; cannot list");
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    match themes::list_themes(dir) {
-                        Ok(names) if names.is_empty() => {
-                            chat.view
-                                .push_system("styles: no themes found (directory empty)");
-                        }
-                        Ok(names) => {
-                            chat.view.push_system(&format!(
-                                "styles: available themes: {}",
-                                names.join(", ")
-                            ));
-                        }
-                        Err(error) => {
-                            chat.view
-                                .push_system(&format!("styles: cannot list {dir:?}: {error}"));
-                        }
-                    }
-                    needs_redraw = true;
-                }
-                cmd if cmd.starts_with("styles use ") => {
-                    let name = &cmd["styles use ".len()..];
-                    let dir = match themes_dir_path.as_ref() {
-                        Some(dir) => dir,
-                        None => {
-                            chat.view
-                                .push_system("styles: no themes directory; cannot switch");
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    let theme = match themes::theme_path(dir, name) {
-                        Some(path) => path,
-                        None => {
-                            let available = themes::list_themes(dir).unwrap_or_default().join(", ");
-                            chat.view.push_system(&format!(
-                                "styles: no theme named {name:?}; available: {available}"
-                            ));
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    let styles_path = match styles_path.as_ref() {
-                        Some(path) => path,
-                        None => {
-                            chat.view
-                                .push_system("styles: no styles file location; cannot switch");
-                            needs_redraw = true;
-                            continue;
-                        }
-                    };
-                    match themes::write_active_theme(styles_path, &theme, name) {
-                        Ok(text) => {
-                            let (applied, message) = apply_styles_text(styles_path, &text, true);
-                            if let Some(applied) = applied {
-                                roles = applied;
-                            }
-                            if let Some(message) = message {
-                                chat.view.push_system(&message);
-                            }
-                        }
-                        Err(error) => {
-                            chat.view.push_system(&format!(
-                                "styles: cannot switch to {name:?}: {error}"
-                            ));
-                        }
-                    }
-                    needs_redraw = true;
-                }
-                "styles reload" => {
-                    match styles_path.as_ref() {
-                        None => {
-                            chat.view
-                                .push_system("styles: no styles file location; defaults kept");
-                        }
-                        Some(path) => match std::fs::read_to_string(path) {
-                            Ok(text) => {
-                                let (applied, message) = apply_styles_text(path, &text, true);
-                                if let Some(applied) = applied {
-                                    roles = applied;
-                                }
-                                if let Some(message) = message {
-                                    chat.view.push_system(&message);
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                chat.view.push_system(&format!(
-                                    "styles: no file at {path:?}; defaults kept"
-                                ));
-                            }
-                            Err(error) => {
-                                chat.view.push_system(&format!(
-                                    "styles: cannot read {path:?}: {error} (keeping current styles)"
-                                ));
-                            }
-                        },
-                    }
-                    needs_redraw = true;
-                }
-                "styles reset" => {
-                    roles = Roles::defaults();
-                    chat.view.push_system("styles: reset to defaults");
-                    needs_redraw = true;
-                }
-                "reload" => {
-                    // Two re-reads, one reporting line. Styles
-                    // re-parse is the driver's because the live
-                    // `Roles` lives here; project docs re-read
-                    // is the session's because the doc cache
-                    // lives there. Each side reports its part,
-                    // and the composed line tells the operator
-                    // what changed without a per-side noise
-                    // line.
-                    let (styles_line, styles_applied) = match styles_path.as_ref() {
-                        None => (
-                            Some("styles: no styles file location; defaults kept".to_string()),
-                            None,
-                        ),
-                        Some(path) => match std::fs::read_to_string(path) {
-                            Ok(text) => {
-                                let (applied, message) = apply_styles_text(path, &text, true);
-                                (message, applied)
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                                Some(format!("styles: no file at {path:?}; defaults kept")),
-                                None,
-                            ),
-                            Err(error) => (
-                                Some(format!(
-                                    "styles: cannot read {path:?}: {error} \
-                                     (keeping current styles)"
-                                )),
-                                None,
-                            ),
-                        },
-                    };
-                    if let Some(applied) = styles_applied {
-                        roles = applied;
-                    }
-                    let docs_report = chat.reload_project_docs();
-                    let mut parts: Vec<String> = Vec::new();
-                    if let Some(line) = styles_line {
-                        parts.push(line);
-                    }
-                    if !docs_report.changed.is_empty() || !docs_report.vanished.is_empty() {
-                        let mut names = docs_report.changed;
-                        names.extend(docs_report.vanished);
-                        parts.push(format!("project docs: {}", names.join(", ")));
-                    } else {
-                        parts.push("project docs: no changes".to_string());
-                    }
-                    // The session re-projected its palette rows when
-                    // `/reload` ran; the counts join this same line so
-                    // one command still reports one line.
-                    if let Some(commands) = chat.take_palette_refresh() {
-                        parts.push(commands);
-                    }
-                    chat.view
-                        .push_system(&format!("reload: {}", parts.join("; ")));
-                    needs_redraw = true;
-                }
-                other => {
-                    chat.view
-                        .push_system(&format!("driver: unhandled command {other:?}"));
-                    needs_redraw = true;
-                }
-            }
         }
-        // Fan-out worker thread settlement: `/fanout` runs the
-        // supervision layer on a worker thread so the main loop
-        // stays responsive, and the report lands via this poll
-        // rather than via the blocking call returning. The poll
-        // returns `true` only when a settled fan-out's report was
-        // posted; every other iteration it is a single
-        // `is_finished()` atomic read, so the cost on the idle path
-        // is one cache line per frame.
-        if chat.poll_fanout() {
-            needs_redraw = true;
-        }
-        // The transcript's height is what a page is, and the rows above
-        // it are how far the transcript reaches back, so the view is told
-        // both before any key is read. It is pure geometry, not a second
-        // layout: the regions come from one call the draw below also uses,
-        // and the row count comes from the same wrap engine the draw
-        // uses. Without the second number `Home` has no position to go
-        // to — a request no view can answer means `Down` from the top
-        // moves nothing while claiming it did.
-        if let Ok(size) = terminal.size() {
-            eve_tui::layout::fit_scroll(&mut chat.view, Rect::new(0, 0, size.width, size.height));
-        }
-        if std::mem::take(&mut needs_redraw) {
-            redraw(&mut terminal, &chat.view, &roles);
-        }
-        let event = match event::read() {
-            Ok(event) => event,
-            Err(error) => {
-                guard.restore();
-                eprintln!("eve tui: input failed: {error}");
-                std::process::exit(1);
-            }
-        };
-        let key = match event {
-            Event::Key(key) => key,
-            Event::Mouse(mouse) => {
-                // A mouse event the surface does not name is dropped, and
-                // dropping it changes nothing to draw — a click over the
-                // transcript costs no redraw rather than one that
-                // repaints an identical frame.
-                let Some(input) = tui_mouse_input(mouse) else {
-                    continue;
-                };
-                // Straight to the session, not through `tui_step`: that
-                // function's one extra decision is whether `Esc` leaves
-                // the surface, and a mouse event is never `Esc`. Routing
-                // it through anyway would put a key path in front of a
-                // gesture that has no key.
-                let mut draw = |view: &SessionView| redraw(&mut terminal, view, &roles);
-                needs_redraw = chat.handle_key(input, &mut draw).redraw;
-                continue;
-            }
-            // A resize is not a key: the next loop draws at the new size.
-            _ => {
-                needs_redraw = true;
-                continue;
-            }
-        };
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        let mut draw = |view: &SessionView| redraw(&mut terminal, view, &roles);
-        let mut pump = CrosstermPump;
-        let step = tui_step(&mut chat, key, &mut draw, &mut pump);
-        if step.quit {
-            break;
-        }
-        needs_redraw = step.redraw;
-    }
-    guard.restore();
-}
-
-/// One keystroke from the terminal into the session, redrawing through
-/// `draw` as the view changes.
-///
-/// The driver translates and hands over; the one decision it keeps is
-/// whether `Esc` means "leave this surface", because that is a fact
-/// about the surface and not about the session, and only the driver
-/// knows what is on screen. Everything else — approvals included — goes
-/// through the session's key path. A driver that decided `y` and `n`
-/// for itself, or skipped that path, would strand the operator on a
-/// paused chain with the prompt still drawn and no way out, and nothing
-/// else in the binary would notice.
-/// The terminal input source for a streaming turn: non-blocking drain
-/// of the driver's own event queue.
-///
-/// The driver owns the terminal handle, so the poll lives here, not in
-/// the session. `None` covers an empty queue, a poll failure, and any
-/// event the surface does not name (releases, function keys, mouse and
-/// resize reports are consumed and ignored — a release is not a press,
-/// and a scroll report is not a turn key). Press keys translate through
-/// the same `tui_input_key` the outer loop uses, so the pump and the
-/// loop never disagree about what a keystroke means.
-struct CrosstermPump;
-
-impl session::TurnPump for CrosstermPump {
-    fn poll_turn_key(&mut self) -> Option<eve_frontend::view::InputKey> {
-        use crossterm::event::{self, Event, KeyEventKind};
-        if !event::poll(std::time::Duration::ZERO).unwrap_or(false) {
-            return None;
-        }
-        let Event::Key(key) = event::read().unwrap_or(Event::Resize(0, 0)) else {
-            return None;
-        };
-        if key.kind != KeyEventKind::Press {
-            return None;
-        }
-        tui_input_key(key)
     }
 }
-
-pub(crate) fn tui_step(
-    chat: &mut session::ChatSession,
-    key: crossterm::event::KeyEvent,
-    draw: &mut dyn FnMut(&eve_frontend::view::SessionView),
-    pump: &mut dyn session::TurnPump,
-) -> session::KeyResult {
-    use eve_frontend::view::InputKey;
-    let Some(input) = tui_input_key(key) else {
-        // A key the surface does not name is dropped, and dropping it
-        // changes nothing to draw.
-        return session::KeyResult::NOTHING;
-    };
-    // `Esc` no longer decides "leave" in the driver. The T04 contract
-    // makes the session the single source of truth: `Esc` closes the
-    // topmost modal (palette, help, diff, pending import, pending
-    // tool approval), cancels an in-flight turn via the pump, and
-    // otherwise is a no-op — never a quit. Idle exit uses an
-    // explicit separate action (`/quit`, or the always-quit chord
-    // `Ctrl-C` / `Ctrl-D` which the session routes above). The
-    // driver just hands the key over.
-    //
-    // `Ctrl-C` and `Ctrl-D` still always quit, no matter what the
-    // session is in the middle of: they are the operator's
-    // emergency stop, and the surface must never trap them.
-    if matches!(input, InputKey::ControlC | InputKey::ControlD) {
-        return session::KeyResult::QUIT;
-    }
-    chat.handle_key_with_pump(input, draw, pump)
-}
-
-/// One crossterm mouse event as the view model's `InputKey`.
-///
-/// **Only the wheel maps.** A click, a drag, a release and a motion are
-/// all `None` — the surface has nothing for them, and inventing a meaning
-/// would be the same mistake as inventing one for an unnamed function
-/// key. The wheel is the one mouse gesture a transcript genuinely wants,
-/// and the three rows it moves are the view's decision, not the driver's:
-/// this function says *which way*, and `SessionView` says *how far*.
-///
-/// The buttons a terminal reports when capture is on are not noise — a
-/// `Down` is a real click — but they are a selection an operator did not
-/// ask for, because capture is what took the terminal's own selection
-/// away. Making a click mean something here would give back less than
-/// capture took.
-pub(crate) fn tui_mouse_input(
-    mouse: crossterm::event::MouseEvent,
-) -> Option<eve_frontend::view::InputKey> {
-    use crossterm::event::MouseEventKind;
-    use eve_frontend::view::InputKey;
-    match mouse.kind {
-        MouseEventKind::ScrollUp => Some(InputKey::WheelUp),
-        MouseEventKind::ScrollDown => Some(InputKey::WheelDown),
-        MouseEventKind::Down(_)
-        | MouseEventKind::Up(_)
-        | MouseEventKind::Drag(_)
-        | MouseEventKind::Moved
-        // Horizontal notches exist and mean nothing here. A transcript
-        // has no horizontal extent to scroll, and mapping one to a
-        // vertical move would turn a stray trackpad swipe into a jump
-        // through history.
-        | MouseEventKind::ScrollLeft
-        | MouseEventKind::ScrollRight => None,
-    }
-}
-
-/// One crossterm keystroke as the view model's `InputKey`.
-///
-/// `None` means "no key" — a function key, a release, or a modifier
-/// combination the surface does not name — and the driver drops it
-/// rather than inventing a meaning. Ctrl-C and Ctrl-D map to their own
-/// keys, which the session answers with "quit", so either chord leaves
-/// the surface from anywhere, modal or not: an operator reaching for the
-/// EOF they have typed into a shell for twenty years must not have to
-/// learn that this surface is the exception. Ctrl+L maps to the
-/// model picker's chord (T06), which the session routes to the same
-/// picker the bare `/model` opens.
-pub(crate) fn tui_input_key(
-    key: crossterm::event::KeyEvent,
-) -> Option<eve_frontend::view::InputKey> {
-    use crossterm::event::{KeyCode, KeyModifiers};
-    use eve_frontend::view::InputKey;
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        return match key.code {
-            KeyCode::Char('c') => Some(InputKey::ControlC),
-            KeyCode::Char('d') => Some(InputKey::ControlD),
-            // Ctrl+L is the model picker's chord (T06): the same picker
-            // the bare `/model` opens, reached from the keyboard. The
-            // session owns the answer; the driver only refuses to let
-            // the chord fall through as an ordinary `l` with the
-            // CONTROL bit dropped, which is how a picker key would
-            // otherwise become a letter in the draft.
-            KeyCode::Char('l') => Some(InputKey::ControlL),
-            // Ctrl+O is the help overlay's chord: the same overlay
-            // `/help` opens, reached from the keyboard. The first
-            // paint advertises it, so the driver must not let the
-            // chord fall through as an ordinary `o` in the draft.
-            KeyCode::Char('o') => Some(InputKey::ControlO),
-            _ => None,
-        };
-    }
-    // Shift+Enter is a composer newline, not a submit. The T05
-    // contract says so: a multi-line draft is impossible to type if
-    // the first Shift+Enter hands a half-written prompt to the
-    // provider. The shift branch is checked *before* the plain
-    // Enter branch, and a Ctrl+Shift+Enter would have already hit
-    // the CONTROL branch above and returned None.
-    if key.modifiers.contains(KeyModifiers::SHIFT) {
-        if let KeyCode::Enter = key.code {
-            return Some(InputKey::ShiftEnter);
-        }
-    }
-    match key.code {
-        KeyCode::Char(character) => Some(InputKey::Char(character)),
-        KeyCode::Enter => Some(InputKey::Enter),
-        KeyCode::Backspace => Some(InputKey::Backspace),
-        KeyCode::Esc => Some(InputKey::Esc),
-        KeyCode::Left => Some(InputKey::Left),
-        KeyCode::Right => Some(InputKey::Right),
-        KeyCode::Up => Some(InputKey::Up),
-        KeyCode::Down => Some(InputKey::Down),
-        KeyCode::PageUp => Some(InputKey::PageUp),
-        KeyCode::PageDown => Some(InputKey::PageDown),
-        KeyCode::Home => Some(InputKey::Home),
-        KeyCode::End => Some(InputKey::End),
-        _ => None,
-    }
-}
-
 fn run_exec(root: &Path, level: session::SandboxLevel, prompt: &str) {
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
         eprintln!("cannot create session root {}: {error}", root.display());
@@ -3849,63 +3184,5 @@ mod registry_tests {
         assert!(error.contains("partially unavailable"), "{error}");
         assert!(error.contains("ready provider: ready"), "{error}");
         assert!(error.contains("stale: no cached model"), "{error}");
-    }
-}
-
-#[cfg(test)]
-mod styles_tests {
-    use super::apply_styles_text;
-    use std::path::Path;
-
-    fn path() -> &'static Path {
-        Path::new("/tmp/eve-styles-test/styles.toml")
-    }
-
-    #[test]
-    fn clean_file_applies_and_announces_on_reload() {
-        let (applied, message) = apply_styles_text(path(), "user = { fg = \"red\" }\n", true);
-        let applied = applied.expect("clean file applies");
-        assert_eq!(
-            applied.user.fg,
-            Some(eve_tui::styles::NamedColor::Red),
-            "the override lands on the role"
-        );
-        assert_eq!(
-            applied.assistant,
-            eve_tui::styles::Roles::defaults().assistant,
-            "unmentioned roles stay default"
-        );
-        let message = message.expect("reload announces success");
-        assert!(message.contains("reloaded"), "{message}");
-    }
-
-    #[test]
-    fn clean_file_at_startup_applies_silently() {
-        let (applied, message) = apply_styles_text(path(), "user = { fg = \"red\" }\n", false);
-        assert!(applied.is_some(), "startup applies a clean file");
-        assert!(message.is_none(), "startup stays silent on success");
-    }
-
-    #[test]
-    fn one_bad_line_discards_the_whole_file_in_one_line() {
-        let text =
-            "user = { fg = \"red\" }\nerror = { fg = \"fuchsia\" }\nbogus = { bold = true }\n";
-        let (applied, message) = apply_styles_text(path(), text, true);
-        assert!(
-            applied.is_none(),
-            "a malformed file applies nothing, not the valid lines"
-        );
-        let message = message.expect("one line is posted");
-        assert!(message.contains("2 problems"), "{message}");
-        assert!(message.contains("fuchsia"), "first error named: {message}");
-        assert!(
-            message.contains("keeping current styles"),
-            "the surface is untouched: {message}"
-        );
-        assert_eq!(
-            message.lines().count(),
-            1,
-            "exactly one banner line, not one per offender"
-        );
     }
 }

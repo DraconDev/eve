@@ -1,27 +1,23 @@
-//! What bare `eve` does: the terminal surface, and how it says so when
-//! there is no terminal.
+//! What bare `eve` does: the plain prompt loop, with a terminal and
+//! without one.
 //!
 //! The flip is one line in `resolve_argv`, and that is exactly why it
 //! needs a fixture at the process boundary. Every other way of checking
 //! it — a unit test on the registry, reading the dispatch — proves the
-//! branch was taken, not that a person running `eve` gets a surface. Two
-//! facts only a real process can show: with a terminal, bare `eve` puts
-//! the terminal up; without one, it refuses, exits non-zero, and names
-//! `eve web` rather than trying to serve or dying somewhere deep.
-//!
-//! The pty is not decoration. The surface asks `isatty` before it draws
-//! anything, so a test that pipes its stdio exercises the refusal path
-//! for *every* invocation — including the one it meant to test as the
-//! success path. A pipe cannot stand in for it.
+//! branch was taken, not that a person running `eve` gets a prompt
+//! loop. Two facts only a real process can show: with a terminal, bare
+//! `eve` prints the prompt and quits cleanly on Ctrl-D; without one,
+//! piped stdin is read as prompts and EOF quits cleanly — never an
+//! escape sequence either way.
 //!
 //! The pty comes from `script(1)`, which allocates one and runs the
 //! command on it. This crate builds with `unsafe_code = "forbid"`, so an
 //! `openpty` fixture would have to ask for an exception to a workspace
 //! rule to test one line of dispatch; `script` gives the child a real
 //! terminal without a single unsafe block. Where it is missing the
-//! terminal half *fails* rather than passing quietly: the alternate
-//! screen is one of the two things this gate exists to prove, and a
-//! green run that never allocated a terminal proves nothing about it.
+//! terminal half *fails* rather than passing quietly: a green run that
+//! never allocated a terminal proves nothing about the interactive
+//! prompt.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -79,13 +75,12 @@ fn shell_quote(path: &Path) -> String {
 /// Runs `eve` on a real terminal, sends `Ctrl-D`, and reports what the
 /// terminal showed and what the process exited with.
 ///
-/// `Ctrl-D` is how an operator leaves the surface, so the run ends the
-/// way a real one does instead of being killed mid-frame.
+/// `Ctrl-D` is how an operator leaves the prompt loop, so the run ends
+/// the way a real one does instead of being killed mid-line.
 fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
-    // The pty `script` allocates has no window size of its own, and a
-    // terminal surface asks the window how many rows it has: without this
-    // the frame is drawn into a zero-by-zero area and the fixture would
-    // be asserting about a surface that legitimately drew nothing.
+    // The pty `script` allocates has no window size of its own; the
+    // prompt loop never asks, but `stty` keeps the line discipline
+    // canonical so Ctrl-D means EOF the way it does on a real shell.
     let mut command = String::from("stty rows 24 cols 80; ");
     command.push_str(&shell_quote(&eve()));
     for arg in args {
@@ -94,7 +89,7 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
     }
     let mut child = Command::new("script")
         // -q: no "Script started" banner, which would be in the output.
-        // -e: exit with the child's status, so a surface that died is
+        // -e: exit with the child's status, so a loop that died is
         //     visible here rather than hidden behind the runner.
         // -c: the command to run, on the pty script just allocated.
         .args(["-qec", &command, "/dev/null"])
@@ -106,15 +101,15 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
         // would surface here as a killed run and a baffling exit-code
         // assertion rather than as the real failure; inheriting cannot
         // block and keeps the diagnostics on the test output. The
-        // surface's own stderr is the pty, so it already arrives in
-        // stdout with the frame.
+        // loop's own stderr is the pty, so it already arrives in
+        // stdout with the prompt.
         .stderr(Stdio::inherit())
         .spawn()
         .expect("the pty runner starts");
 
     // Drain in a thread that keeps what it has seen, so the main thread
-    // can decide when the surface is up. The child writes a frame and
-    // then waits for keys; nobody reads to completion until it exits.
+    // can decide when the prompt is up. The child prints the prompt and
+    // then waits for a line; nobody reads to completion until it exits.
     let mut stdout = child.stdout.take().expect("piped stdout");
     let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = std::sync::Arc::clone(&seen);
@@ -131,13 +126,13 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
         }
     });
 
-    // `Ctrl-D` goes out once the surface has drawn — not on a timer,
+    // `Ctrl-D` goes out once the prompt has printed — not on a timer,
     // because a start-up that takes longer than the timer would be
-    // interrupted before it ever painted, and the fixture would be
+    // interrupted before it ever prompted, and the fixture would be
     // asserting about a process that was still opening.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        if seen.lock().expect("seen lock").contains('\u{250c}') {
+        if seen.lock().expect("seen lock").contains("eve>") {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -170,31 +165,33 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
     }
 }
 
-/// Bare `eve` with a terminal opens the terminal surface.
+/// Bare `eve` with a terminal runs the prompt loop.
 ///
-/// The bytes are the claim: the alternate screen is entered, and none of
-/// the workbench's URL is printed. A frame is what "the TUI opened" means
-/// — a test that only checked the exit status would pass for a process
-/// that refused to start.
+/// The bytes are the claim: the `eve> ` prompt is printed, the
+/// alternate screen is never entered, and none of the workbench's URL
+/// is printed. A prompt is what "the loop started" means — a test
+/// that only checked the exit status would pass for a process that
+/// refused to start.
 #[test]
-fn bare_eve_with_a_terminal_opens_the_terminal_surface() {
+fn bare_eve_with_a_terminal_runs_the_prompt_loop() {
     assert!(
         have_script(),
-        "default-surface: `script(1)` is unavailable, so the alternate screen \
-         this gate asserts was never allocated. Install util-linux `script` \
-         rather than reading this green as proof that bare `eve` draws."
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated. Install util-linux \
+         `script` rather than reading this green as proof that bare \
+         `eve` prompts."
     );
     let dir = Scratch::new();
     let (code, seen) = run_on_a_terminal(&[], dir.path());
 
     assert!(
-        seen.contains("\u{1b}[?1049h"),
-        "the alternate screen is entered: {:?}",
+        seen.contains("eve>"),
+        "the prompt is printed: {:?}",
         seen.escape_debug()
     );
     assert!(
-        seen.contains('\u{250c}'),
-        "and the composer's top border is drawn: {:?}",
+        !seen.contains("\u{1b}[?1049h"),
+        "and the alternate screen is never entered: {:?}",
         seen.escape_debug()
     );
     assert!(
@@ -205,40 +202,120 @@ fn bare_eve_with_a_terminal_opens_the_terminal_surface() {
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
-/// Bare `eve` in a pipe refuses, exits non-zero, and points at
-/// `eve exec` — the only headless fallback left after the workbench
-/// was retired (`docs/design/web-retirement.md`). The terminal
-/// surface still needs a terminal, and says so; the older
-/// `eve web` mention in this guidance is gone because the workbench
-/// itself is gone.
+/// Bare `eve` in a pipe reads prompts from stdin: successive lines
+/// each print one settled result, `/quit` stops the loop early, and
+/// EOF quits cleanly with status 0. No prompt is printed off-terminal,
+/// and no escape byte reaches the pipe either way.
 #[test]
-fn a_piped_bare_eve_refuses_and_points_at_eve_exec() {
+fn a_piped_bare_eve_runs_prompts_and_quits_cleanly() {
+    let dir = Scratch::new();
+    let output = Command::new(eve())
+        .args(["chat", dir.path().join("sess").to_str().expect("path")])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(b"first\nsecond\n/quit\nnot executed\n")
+                .and_then(|_| child.wait_with_output())
+        })
+        .expect("eve runs");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "settled turns quit cleanly: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("echo:").count(),
+        2,
+        "one settled result per prompt: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("first") && stdout.contains("second"),
+        "both prompts answered: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("not executed"),
+        "/quit stopped the loop: {stdout:?}"
+    );
+    assert!(
+        !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
+        "no escape byte reaches a pipe or a log"
+    );
+}
+
+/// A piped `eve` with EOF on stdin quits quietly: no prompt
+/// off-terminal, no output, status 0.
+#[test]
+fn a_piped_bare_eve_with_eof_quits_quietly() {
     let dir = Scratch::new();
     let output = Command::new(eve())
         .current_dir(dir.path())
+        .stdin(Stdio::null())
         .output()
         .expect("eve runs");
     assert_eq!(
         output.status.code(),
+        Some(0),
+        "EOF is a clean quit: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "and a clean quit prints nothing: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A failed turn does not stop the loop, but it does fail the run:
+/// the error is actionable on stderr, later prompts still settle,
+/// and the exit status is 1.
+#[test]
+fn a_failed_turn_is_actionable_and_fails_the_run() {
+    let dir = Scratch::new();
+    let mut child = Command::new(eve())
+        .args(["chat", dir.path().join("sess").to_str().expect("path")])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("eve runs");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(b"first\n/no-such-command\nsecond\n")
+        .expect("prompts write");
+    let output = child.wait_with_output().expect("eve runs");
+    assert_eq!(
+        output.status.code(),
         Some(1),
-        "a terminal surface with no terminal is refused, not attempted"
+        "a failed turn fails the run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("echo:").count(),
+        2,
+        "the turns around the failure still settle: {stdout:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("needs a terminal"),
-        "and says why: {stderr:?}"
+        stderr.contains("eve:"),
+        "and the failure is actionable on stderr: {stderr:?}"
     );
     assert!(
-        stderr.contains("eve exec"),
-        "naming `eve exec` as the way to run without one: {stderr:?}"
-    );
-    assert!(
-        !stderr.contains("eve web"),
-        "no longer names the retired workbench: {stderr:?}"
-    );
-    assert!(
-        !output.stderr.contains(&0x1b) && !output.stdout.contains(&0x1b),
-        "no escape byte reaches a pipe or a log: {stderr:?}"
+        !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
+        "no escape byte reaches a pipe or a log"
     );
 }
 
@@ -322,11 +399,11 @@ fn supported_help_no_longer_advertises_eve_web() {
     );
 }
 
-/// The surfaces the default was pointing at are still reachable by name:
-/// `eve tui` refuses in a pipe for its own reasons, and `eve exec` runs
-/// the turn rather than opening a terminal.
+/// The names the default used to point at are still reachable:
+/// `eve tui` is a retired-notice exit, and `eve exec` runs the turn
+/// rather than opening a terminal.
 #[test]
-fn eve_tui_and_eve_exec_stay_reachable_by_name() {
+fn eve_retired_tui_and_eve_exec_stay_reachable_by_name() {
     let dir = Scratch::new();
 
     let tui = Command::new(eve())
@@ -336,8 +413,13 @@ fn eve_tui_and_eve_exec_stay_reachable_by_name() {
         .expect("eve runs");
     assert_eq!(
         tui.status.code(),
-        Some(1),
-        "`eve tui` is still the terminal surface, refusing in a pipe"
+        Some(2),
+        "`eve tui` is retired, not removed"
+    );
+    assert!(
+        String::from_utf8_lossy(&tui.stderr).contains("retired"),
+        "and says so: {}",
+        String::from_utf8_lossy(&tui.stderr)
     );
 
     let exec = Command::new(eve())
@@ -362,20 +444,5 @@ fn eve_tui_and_eve_exec_stay_reachable_by_name() {
     assert!(
         !String::from_utf8_lossy(&exec.stderr).contains("needs a terminal"),
         "and does not answer like the terminal surface"
-    );
-}
-
-/// The registry's own answer to "what does bare `eve` mean", asserted at
-/// the seam the flip changed.
-#[test]
-fn the_registry_resolves_a_bare_invocation_to_the_terminal_surface() {
-    let registry = eve_cli::command_registry::CommandRegistry::builtins().expect("registry loads");
-    let invocation = registry
-        .resolve_argv(&[])
-        .expect("a bare invocation resolves");
-    assert_eq!(
-        invocation.id,
-        eve_cli::command_registry::CommandId::Tui,
-        "bare `eve` is the terminal surface"
     );
 }
