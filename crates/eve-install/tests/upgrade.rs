@@ -957,3 +957,91 @@ fn script_workflows_python_and_node() {
     );
     assert_eq!(js_out, "js-ok");
 }
+
+/// Staged tarball copies never litter staging: the private verified
+/// copy is removed on success, on checksum mismatch, and on every
+/// listing-gate rejection, so repeated installs cannot accumulate
+/// `.tarball-*` files beside the scratch dirs.
+#[test]
+fn staged_tarball_copy_leaves_no_litter() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("prebuilt-litter");
+    let plugins = root.join("plugins");
+    let src = make_source(
+        &root,
+        "pre-v1",
+        "pre",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho ok\n")],
+        None,
+        None,
+    );
+    let ball = make_tarball(&root, "pre-1.0.0", &src);
+    let sha = tarball_sha(&ball);
+    let mut installer = open(&plugins);
+    installer
+        .install_prebuilt("pre", &ball, &sha, &find_binary("tar"), &opts(false))
+        .expect("prebuilt installs");
+    assert!(
+        !has_tarball_litter(&plugins),
+        "success removes the staged copy"
+    );
+    // Checksum mismatch exits inside staging: the copy goes with it.
+    let bad = installer
+        .install_prebuilt(
+            "pre",
+            &ball,
+            &"0".repeat(64),
+            &find_binary("tar"),
+            &opts(true),
+        )
+        .expect_err("mismatch refused");
+    assert!(
+        matches!(bad, InstallError::ChecksumMismatch { .. }),
+        "wrong hash refused: {bad:?}"
+    );
+    assert!(
+        !has_tarball_litter(&plugins),
+        "mismatch removes the staged copy"
+    );
+    drop(installer);
+}
+
+/// A listing-gate rejection also removes the staged copy: the link
+/// entries fail after staging, so the copy must not survive them.
+#[test]
+#[cfg(unix)]
+fn rejected_tarball_leaves_no_staged_copy() {
+    let _serial = SERIAL.lock().unwrap();
+    let root = workspace("prebuilt-litter-links");
+    let plugins = root.join("plugins");
+    let src = make_source(
+        &root,
+        "pre-links-v1",
+        "pre",
+        "1.0.0",
+        &[("tool.sh", "#!/bin/sh\necho ok\n")],
+        None,
+        None,
+    );
+    std::os::unix::fs::symlink("/etc/hostname", src.join("evil-link")).unwrap();
+    let ball = make_tarball(&root, "pre-links-1.0.0", &src);
+    let sha = tarball_sha(&ball);
+    let mut installer = open(&plugins);
+    installer
+        .install_prebuilt("pre", &ball, &sha, &find_binary("tar"), &opts(false))
+        .expect_err("link entries rejected");
+    assert!(
+        !has_tarball_litter(&plugins),
+        "gate rejection removes the staged copy"
+    );
+    drop(installer);
+}
+
+fn has_tarball_litter(plugins: &Path) -> bool {
+    let staging = plugins.join(".staging");
+    std::fs::read_dir(&staging)
+        .expect("staging readable")
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".tarball-"))
+}

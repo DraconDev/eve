@@ -1515,6 +1515,59 @@ impl Installer {
         Ok(report.output)
     }
 
+    /// Copy the tarball into private staging while hashing, then
+    /// verify: a single read pass, so the hashed bytes and the bytes
+    /// every later tar invocation reads are the same object. A swap
+    /// of the original path after this point changes nothing — tar
+    /// never sees the original path again. `create_new` refuses a
+    /// planted temp; the caller removes the copy on every exit.
+    fn stage_verified_tarball(
+        &self,
+        name: &str,
+        tarball: &Path,
+        expected_sha256: &str,
+    ) -> Result<PathBuf, InstallError> {
+        let staged = self.dir.join(format!(
+            "{STAGING_DIR}/.tarball-{name}.{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&staged);
+        let mut src = File::open(tarball).map_err(|e| InstallError::Archive {
+            name: name.to_string(),
+            reason: format!("cannot read tarball: {e}"),
+        })?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|e| self.io("stage tarball copy", e))?;
+        let mut hasher = Sha256::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = src.read(&mut chunk).map_err(|e| {
+                fs::remove_file(&staged).ok();
+                self.io("read tarball", e)
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&chunk[..read]);
+            if let Err(e) = dst.write_all(&chunk[..read]) {
+                fs::remove_file(&staged).ok();
+                return Err(self.io("stage tarball copy", e));
+            }
+        }
+        drop(dst);
+        if hex_bytes(&hasher.finalize()) != expected_sha256.to_ascii_lowercase() {
+            fs::remove_file(&staged).ok();
+            return Err(InstallError::ChecksumMismatch {
+                name: name.to_string(),
+                path: tarball.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(staged)
+    }
+
     /// Verify a local prebuilt tarball and extract it to scratch:
     /// tarball hash first, entry paths gated before extraction,
     /// only manifest-named files staged later. Linux-only
@@ -1532,20 +1585,19 @@ impl Installer {
                 reason: "tar binary must be an absolute path".to_string(),
             });
         }
-        let actual = sha256_file(tarball).map_err(|e| InstallError::Archive {
-            name: name.to_string(),
-            reason: format!("cannot read tarball: {e}"),
-        })?;
-        if actual != expected_sha256.to_ascii_lowercase() {
-            return Err(InstallError::ChecksumMismatch {
-                name: name.to_string(),
-                path: tarball.to_string_lossy().into_owned(),
-            });
-        }
+        // Hash-then-use is one object, not two lookups: the tarball
+        // is read exactly once, into a private verified copy, and
+        // every tar invocation below reads the copy. The copy is
+        // removed on every exit below.
+        let verified = self.stage_verified_tarball(name, tarball, expected_sha256)?;
         // List first: every entry must pass the relative-path
         // gate before anything is extracted.
-        let tarball_str = tarball.to_string_lossy();
-        let listing = self.run_tar(name, tar_binary, &["-tzf", &tarball_str])?;
+        let tarball_str = verified.to_string_lossy();
+        let listing = self
+            .run_tar(name, tar_binary, &["-tzf", &tarball_str])
+            .inspect_err(|_| {
+                fs::remove_file(&verified).ok();
+            })?;
         let listing = String::from_utf8_lossy(&listing);
         let names: Vec<&str> = listing.lines().collect();
         for line in &names {
@@ -1555,6 +1607,7 @@ impl Installer {
                 continue;
             }
             if line.starts_with('/') || clean_relpath(stripped).is_none() {
+                fs::remove_file(&verified).ok();
                 return Err(InstallError::Archive {
                     name: name.to_string(),
                     reason: format!("tarball entry escapes: {line:?}"),
@@ -1568,10 +1621,15 @@ impl Installer {
         // is the first byte of each line on every GNU tar and in
         // every locale; both listings enumerate in archive order, so
         // names pair by index for the error below.
-        let verbose = self.run_tar(name, tar_binary, &["-tzvf", &tarball_str])?;
+        let verbose = self
+            .run_tar(name, tar_binary, &["-tzvf", &tarball_str])
+            .inspect_err(|_| {
+                fs::remove_file(&verified).ok();
+            })?;
         let verbose = String::from_utf8_lossy(&verbose);
         let flags: Vec<&str> = verbose.lines().collect();
         if flags.len() != names.len() {
+            fs::remove_file(&verified).ok();
             return Err(InstallError::Archive {
                 name: name.to_string(),
                 reason: "tarball listing is inconsistent".to_string(),
@@ -1580,6 +1638,7 @@ impl Installer {
         for (index, flag) in flags.iter().enumerate() {
             if !matches!(flag.as_bytes().first(), Some(b'-') | Some(b'd')) {
                 let entry = names.get(index).unwrap_or(flag);
+                fs::remove_file(&verified).ok();
                 return Err(InstallError::Archive {
                     name: name.to_string(),
                     reason: format!("tarball entry is not a file or directory: {entry:?}"),
@@ -1601,8 +1660,10 @@ impl Installer {
             &["-xzf", &tarball_str, "-C", &scratch_str],
         ) {
             fs::remove_dir_all(&scratch).ok();
+            fs::remove_file(&verified).ok();
             return Err(error);
         }
+        fs::remove_file(&verified).ok();
         Ok(scratch)
     }
 
