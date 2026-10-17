@@ -124,8 +124,11 @@ is no hot reload or hosted registry.
 5. **Loadout is a named bundle, not the core.**
    `eve-core` stays minimal; the default install composes versioned
    first-party plugins behind the same ABI third parties use
-   ("nothing is reserved"). Rejected: absorbing tools into the core
-   for convenience.
+   ("nothing is reserved" among the subprocess members — fs, bash,
+   git). The library members (core, provider, skills) are linked
+   into the `eve` binary and are not replaceable through the
+   protocol, per the community guide. Rejected: absorbing tools
+   into the core for convenience.
 6. **Zero-migration discovery is read-only.**
    Eve reads `AGENTS.md` and known rival config dirs natively but
    never writes or converts them (foreign files are interpreted
