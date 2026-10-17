@@ -14,7 +14,11 @@ bash scripts/test-gates.sh  # negative gate fixtures
 
 Rust 1.97.1 pinned, MSRV floor 1.95. Locked + offline builds only.
 Production code uses `.expect("reason")`, never `.unwrap()`
-(tests only). Every crate carries `[lints] workspace = true`.
+(tests only). Every crate carries `[lints] workspace = true`,
+except `crates/eve-core`, which restates the workspace lint tables
+beside the one `unsafe_code` relaxation its glibc `openpty` test
+binding needs — `scripts/check-crate-lints.sh` enforces the
+coverage so the restatement cannot drift.
 
 ## Tracked build inputs (do not let a tool "clean" these)
 

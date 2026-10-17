@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Every workspace member must carry every workspace lint level.
 #
-# AGENTS.md says "Every crate carries `[lints] workspace = true`", and 35 of
-# the 36 members do. `crates/eve-core` cannot: a package's `[lints]` table
+# 35 of the 36 members carry `[lints] workspace = true` (the AGENTS.md rule).
+# `crates/eve-core` cannot: a package's `[lints]` table
 # REPLACES `[workspace.lints]` rather than merging with it, and Cargo offers
 # no per-lint override, so inheriting would also inherit
 # `unsafe_code = "forbid"` and fail to build
