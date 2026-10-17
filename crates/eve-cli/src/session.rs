@@ -22969,6 +22969,40 @@ mod tests {
         }
     }
 
+    /// A worker session without a readable parent depth stamp refuses
+    /// the fan-out instead of restarting the nesting cap at depth 0.
+    ///
+    /// The root sits under `<parent>/workers/<session>` so the parent
+    /// layout resolves, but no child journal exists (the deleted-journal
+    /// case): `run` must refuse before spawning anything. A user session
+    /// still runs at depth 0 -- the existing fan-out tests on plain
+    /// scratch roots prove the trusted root is unchanged.
+    #[test]
+    fn a_worker_without_a_depth_stamp_refuses_instead_of_restarting_at_zero() {
+        let dir = scratch();
+        let root = dir.join("workers").join("w1");
+        std::fs::create_dir_all(&root).expect("worker root");
+        let launch = crate::fanout::WorkerLaunch {
+            program: std::path::PathBuf::from("/bin/true"),
+            args: Vec::new(),
+        };
+        let error = crate::fanout::run(
+            &root,
+            &launch,
+            &crate::fanout::specs(1, "task"),
+            &eve_fanout::StopFlag::new(),
+        )
+        .expect_err("a stamp-less worker refuses");
+        assert!(
+            error.contains("without a readable parent depth stamp"),
+            "the refusal names the missing stamp: {error}"
+        );
+        assert!(
+            error.contains("instead of restarting the nesting cap at depth 0"),
+            "the refusal states the fail-closed reason: {error}"
+        );
+    }
+
     /// The command refuses nonsense before it starts a worker, and the cap
     /// is stated rather than silently trimmed.
     #[test]
