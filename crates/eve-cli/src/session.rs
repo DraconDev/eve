@@ -22969,18 +22969,63 @@ mod tests {
         }
     }
 
+    /// Builds a real worker layout the way a parent fan-out does: the
+    /// worker root at `<dir>/workers/<child>`, and the parent's
+    /// `begin` stamping `ChildStarted` with `depth` into
+    /// `<dir>/handoffs/children/<child>`. The basename equals the
+    /// child id — the identity the parent allocated, the journal is
+    /// stamped under, and `eve worker` enforces.
+    fn stamped_worker_layout(dir: &Path, child: &str, depth: u32) -> std::path::PathBuf {
+        let parent_session = eve_core::SessionId::new("parent-1").expect("parent id");
+        let branch = eve_core::BranchId::new("main").expect("branch");
+        let parent_journal = eve_subagents::HandoffJournal::open(
+            &dir.join("handoffs"),
+            parent_session,
+            branch.clone(),
+            eve_subagents::JournalConfig::default(),
+        )
+        .expect("parent journal opens");
+        let mut coordinator = eve_subagents::HandoffCoordinator::new(
+            parent_journal,
+            eve_subagents::JournalConfig::default(),
+        );
+        let child_session = eve_core::SessionId::new(child).expect("child id");
+        // Production creates the child journal dir before `begin`
+        // (`Fanout::run` step 1); the helper does the same.
+        std::fs::create_dir_all(&dir.join("handoffs").join("children").join(child))
+            .expect("child journal dir");
+        coordinator
+            .begin(
+                &dir.join("handoffs").join("children").join(child),
+                eve_subagents::HandoffRequest {
+                    child_session,
+                    child_branch: branch,
+                    task: b"task".to_vec(),
+                    context: Vec::new(),
+                    review_prompt: Vec::new(),
+                    budget: eve_subagents::HandoffBudget::default(),
+                    depth,
+                },
+            )
+            .expect("begin stamps the child");
+        let root = dir.join("workers").join(child);
+        std::fs::create_dir_all(&root).expect("worker root");
+        root
+    }
+
     /// A worker session without a readable parent depth stamp refuses
     /// the fan-out instead of restarting the nesting cap at depth 0.
     ///
-    /// The root sits under `<parent>/workers/<session>` so the parent
-    /// layout resolves, but no child journal exists (the deleted-journal
-    /// case): `run` must refuse before spawning anything. A user session
-    /// still runs at depth 0 -- the existing fan-out tests on plain
-    /// scratch roots prove the trusted root is unchanged.
+    /// The root sits under `<parent>/workers/<child>` in the real
+    /// basename-equals-identity layout, but no child journal exists
+    /// (the deleted-journal case): `run` must refuse before spawning
+    /// anything. A user session still runs at depth 0 -- the existing
+    /// fan-out tests on plain scratch roots prove the trusted root is
+    /// unchanged.
     #[test]
     fn a_worker_without_a_depth_stamp_refuses_instead_of_restarting_at_zero() {
         let dir = scratch();
-        let root = dir.join("workers").join("w1");
+        let root = dir.join("workers").join("worker-w1-1");
         std::fs::create_dir_all(&root).expect("worker root");
         let launch = crate::fanout::WorkerLaunch {
             program: std::path::PathBuf::from("/bin/true"),
@@ -23000,6 +23045,63 @@ mod tests {
         assert!(
             error.contains("instead of restarting the nesting cap at depth 0"),
             "the refusal states the fail-closed reason: {error}"
+        );
+    }
+
+    /// A stamped worker is not refused: with a parent-stamped depth
+    /// below the cap the fan-out proceeds (the missing program fails
+    /// its workers fast into a settled report, the same deterministic
+    /// shape the session fan-out test uses). This is the positive
+    /// half the refusal above needs — the stamp is found by the
+    /// worker root's basename, not by this process's live session.
+    #[test]
+    fn a_stamped_worker_fan_out_runs_at_its_stamped_depth() {
+        let dir = scratch();
+        let root = stamped_worker_layout(&dir, "worker-w1-1", 2);
+        let launch = crate::fanout::WorkerLaunch {
+            program: dir.join("no-such-worker-program"),
+            args: Vec::new(),
+        };
+        let report = crate::fanout::run(
+            &root,
+            &launch,
+            &crate::fanout::specs(1, "task"),
+            &eve_fanout::StopFlag::new(),
+        )
+        .expect("a stamped worker proceeds");
+        assert_eq!(
+            report.results.len(),
+            1,
+            "one worker was promised and settled: {report:?}"
+        );
+    }
+
+    /// The stamped depth is enforced exactly: a worker stamped at the
+    /// nesting cap is refused with the cap sentence naming its depth.
+    /// The cap check precedes every spawn, so no worker starts and the
+    /// refusal itself proves which depth was read.
+    #[test]
+    fn a_worker_stamped_at_the_cap_is_refused_at_its_stamped_depth() {
+        let dir = scratch();
+        let root = stamped_worker_layout(&dir, "worker-w1-1", eve_subagents::MAX_HANDOFF_DEPTH);
+        let launch = crate::fanout::WorkerLaunch {
+            program: std::path::PathBuf::from("/bin/true"),
+            args: Vec::new(),
+        };
+        let error = crate::fanout::run(
+            &root,
+            &launch,
+            &crate::fanout::specs(1, "task"),
+            &eve_fanout::StopFlag::new(),
+        )
+        .expect_err("a worker stamped at the cap refuses");
+        assert!(
+            error.contains(&format!(
+                "fan-out at depth {} would spawn depth {}",
+                eve_subagents::MAX_HANDOFF_DEPTH,
+                eve_subagents::MAX_HANDOFF_DEPTH + 1
+            )),
+            "the refusal names the stamped depth: {error}"
         );
     }
 

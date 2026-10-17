@@ -124,13 +124,17 @@ pub fn run(
     // The `ChildStarted` record is the parent's stamp: it was appended
     // to this session's journal by the parent's `begin` before this
     // process existed, so the depth it carries is what the parent
-    // assigned, not what this process claims. A user session has no
-    // parent and no `ChildStarted` record, which reads as depth 0 -- the
-    // trusted root the cap was designed around. A session running
-    // under a `workers/` directory without a readable stamp is not a
-    // trusted root but a worker that lost its stamp (deleted or
-    // unreadable journal): that reads as a refusal, never depth 0.
-    let depth = read_stamped_depth(root, &parent)?;
+    // assigned, not what this process claims. The stamp is keyed by
+    // the worker root's basename (the identity the parent allocated,
+    // the journal was stamped under, and `eve worker` enforces) —
+    // never by this process's live session, which a worker could
+    // influence. A user session has no parent and no `ChildStarted`
+    // record, which reads as depth 0 -- the trusted root the cap was
+    // designed around. A session running under a `workers/` directory
+    // without a readable stamp is not a trusted root but a worker
+    // that lost its stamp (deleted or unreadable journal): that reads
+    // as a refusal, never depth 0.
+    let depth = read_stamped_depth(root)?;
     let mut fanout = Fanout::new(root, parent, program, session_config()).with_depth(depth);
     fanout.run(workers, stop).map_err(|error| error.to_string())
 }
@@ -146,19 +150,26 @@ pub fn run(
 /// depth 0 with the cap never binding. The refusal names the stamp
 /// path so the operator can tell deletion from a mislaid root.
 ///
-/// The child journal lives at `<parent_root>/handoffs/children/<session>`,
-/// where `<parent_root>` is the root that owns the `workers/<session>`
-/// directory this process is running under. A session counts as a
-/// worker exactly when its root sits directly inside a `workers`
-/// directory (`<parent_root>/workers/<session>`, the layout
-/// [`Fanout`](eve_fanout::Fanout) spawns workers into) — the name
-/// check, not mere nesting depth, is the discriminator, so an
-/// ordinary user root nested two or more levels deep still reads as
-/// the trusted root.
-fn read_stamped_depth(root: &Path, session: &eve_core::SessionId) -> Result<u32, String> {
-    // Worker layout only: `<parent_root>/workers/<session>`. Any
+/// The child journal lives at `<parent_root>/handoffs/children/<child>`,
+/// where `<parent_root>` is the root that owns the `workers/<child>`
+/// directory this process is running under and `<child>` is the worker
+/// root's own basename. The basename is the stamp identity — never the
+/// live session id: [`Fanout`](eve_fanout::Fanout) spawns workers into
+/// `<parent_root>/workers/<child_session>`, the parent's `begin` stamps
+/// `ChildStarted` under that same child id, and `eve worker` refuses to
+/// start when the root basename disagrees with `--session`, so the
+/// basename is the one identity all three sides already agree on. A
+/// session counts as a worker exactly when its root sits directly
+/// inside a `workers` directory — the name check, not mere nesting
+/// depth, is the discriminator, so an ordinary user root nested two
+/// or more levels deep still reads as the trusted root.
+fn read_stamped_depth(root: &Path) -> Result<u32, String> {
+    // Worker layout only: `<parent_root>/workers/<child>`. Any
     // other root — including a user root nested several levels
     // deep — is the trusted root and reads as depth 0.
+    let Some(child_name) = root.file_name().and_then(|name| name.to_str()) else {
+        return Ok(0);
+    };
     let Some(parent_root) = root
         .parent()
         .filter(|parent| {
@@ -170,11 +181,17 @@ fn read_stamped_depth(root: &Path, session: &eve_core::SessionId) -> Result<u32,
     else {
         return Ok(0);
     };
+    let child = eve_core::SessionId::new(child_name).map_err(|_| {
+        format!(
+            "fan-out refused: worker root {} is not named for a valid session identity; refusing instead of restarting the nesting cap at depth 0",
+            root.display()
+        )
+    })?;
     let journal_dir = parent_root
         .join(eve_fanout::HANDOFF_DIR)
         .join("children")
-        .join(session.as_str());
-    let records = eve_subagents::read_records(&journal_dir, session).map_err(|_| {
+        .join(child.as_str());
+    let records = eve_subagents::read_records(&journal_dir, &child).map_err(|_| {
         format!(
             "fan-out refused: worker session without a readable parent depth stamp (child journal at {} is missing or unreadable); refusing instead of restarting the nesting cap at depth 0",
             journal_dir.display()
