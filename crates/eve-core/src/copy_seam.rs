@@ -120,10 +120,10 @@ pub fn copy_to_clipboard(text: &str, is_tty: bool) -> CopyOutcome {
 /// to convert, and every terminal emulator the test cares about
 /// accepts UTF-8 here.
 ///
-/// The function panics if `osc52` is `None` — by construction the
-/// caller only calls this on a TTY outcome, and a `None` would mean
-/// the caller forgot to check. The panic surfaces the bug at the
-/// first test, not at the operator's terminal.
+/// The caller passes the already-unwrapped payload: `CopyOutcome.osc52`
+/// is `Some` exactly on TTY outcomes, and the caller unwraps it before
+/// calling here. There are no failure modes — the payload is wrapped
+/// in the introducer and terminator as-is.
 pub fn osc52_escape(osc52_payload: &str) -> String {
     format!("\x1b]52;c;{osc52_payload}\x1b\\")
 }
