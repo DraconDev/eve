@@ -406,6 +406,66 @@ fn a_failed_turn_is_actionable_and_fails_the_run() {
     );
 }
 
+/// Ctrl-C stops the prompt loop without publishing a result.
+///
+/// The loop installs no SIGINT handler, so the signal kills the
+/// process with its default disposition. The fixture holds stdin
+/// open with nothing written — the loop is blocked on a read, not
+/// mid-turn — waits for startup to settle, then sends SIGINT and
+/// asserts the process died by signal (no exit code, so no
+/// successful result) with no settled output on stdout. A loop that
+/// caught the signal and exited 0 would fail the status assertion;
+/// one that printed a result on the way out would fail the stdout
+/// one.
+#[test]
+fn sigint_stops_the_loop_without_a_result() {
+    let dir = Scratch::new();
+    let mut child = Command::new(eve())
+        .args(["chat", dir.path().join("sess").to_str().expect("path")])
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("eve runs");
+    // The loop blocks on its first read; a second is enough for an
+    // echo-fallback startup to get there, and the signal below does
+    // not depend on it — a process that was still starting dies the
+    // same way, still with no result.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let signal = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("kill(1) sends SIGINT");
+    assert!(signal.success(), "SIGINT is delivered");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("child waits") {
+            Some(status) => break status,
+            None => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the signalled loop exits"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(
+        status.code(),
+        None,
+        "death by signal is not a successful result"
+    );
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_end(&mut stdout);
+    }
+    assert!(
+        !String::from_utf8_lossy(&stdout).contains("echo:"),
+        "and no settled result was published: {:?}",
+        String::from_utf8_lossy(&stdout)
+    );
+}
+
 /// `eve web` is retired: the argv handler must print the notice and
 /// exit non-zero without ever starting a listener. The fixture
 /// probes a free port, hands it to the workbench parser, and then
