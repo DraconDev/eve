@@ -96,6 +96,19 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Every capability the host offers at this contract version.
+    /// The handshake grants the intersection of `want` with this
+    /// list — never `want` raw — so a capability added later stays
+    /// denied until it is deliberately offered here. All three v0
+    /// capabilities are read-only session projections (the design
+    /// claims no containment over them), so the intersection grants
+    /// everything asked today; the list is the extension point, not
+    /// today's restriction.
+    const OFFERED: [Capability; 3] = [
+        Capability::History,
+        Capability::LiveEvents,
+        Capability::SessionInfo,
+    ];
     /// Exact wire tag, pinned by the schema test.
     pub fn wire_tag(self) -> &'static str {
         match self {
@@ -219,6 +232,18 @@ fn project(event: &EventEnvelope) -> FrontendEvent {
     }
 }
 
+/// The grant rule: what the host gives is what was asked intersected
+/// with what the host offers. A want the host does not offer is
+/// dropped, not failed — the echoed grant tells the client exactly
+/// what it got, and every later ungranted call fails `MissingCapability`
+/// instead of succeeding empty.
+fn grant_for(want: &[Capability], offered: &[Capability]) -> Vec<Capability> {
+    want.iter()
+        .copied()
+        .filter(|cap| offered.contains(cap))
+        .collect()
+}
+
 /// Session identity plus the durable high-water mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -281,16 +306,20 @@ impl Session {
                 want: hello.contract_version,
             });
         }
+        // The grant is the host's offer intersected with the ask —
+        // a client cannot grant itself a capability the host does
+        // not offer (see `Capability::OFFERED` and `grant_for`).
+        let granted = grant_for(&hello.want, &Capability::OFFERED);
         let grant = Negotiated {
             contract_version: CONTRACT_VERSION,
             kind: hello.kind,
-            granted: hello.want.clone(),
+            granted: granted.clone(),
         };
         let handle = Self {
             dir: dir.to_path_buf(),
             session: session.clone(),
             kind: hello.kind,
-            granted: hello.want.clone(),
+            granted,
             cursor: ResyncCursor::new(session),
             seen_recovery: Vec::new(),
         };
@@ -483,5 +512,52 @@ fn map_storage(error: eve_core::writer::WriterError) -> HostError {
         WriterError::Lock(_) => HostError::StorageUnavailable,
         WriterError::UnsupportedMode(_) => HostError::HistoryCorrupt("unsupported mode"),
         WriterError::ModeMismatch { .. } => HostError::HistoryCorrupt("mode mismatch"),
+    }
+}
+
+/// Negotiation-rule tests live with the rule: the integration suite
+/// can only ask for capabilities that exist (all offered), so only a
+/// unit test with a narrowed offer proves the intersection drops what
+/// the host does not offer instead of echoing the ask.
+#[cfg(test)]
+mod negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn grant_is_want_intersect_offer() {
+        use Capability::*;
+        let all = [History, LiveEvents, SessionInfo];
+        // Full offer echoes the ask, order and duplicates preserved.
+        assert_eq!(
+            grant_for(&[History, History, SessionInfo], &all),
+            vec![History, History, SessionInfo]
+        );
+        // A narrowed offer drops what the host withholds.
+        assert_eq!(
+            grant_for(&[History, LiveEvents, SessionInfo], &[History, SessionInfo]),
+            vec![History, SessionInfo]
+        );
+        // Nothing offered, nothing granted; nothing asked, nothing granted.
+        assert!(grant_for(&all, &[]).is_empty());
+        assert!(grant_for(&[], &all).is_empty());
+    }
+
+    #[test]
+    fn host_offer_lists_every_v0_capability() {
+        // The offer is total today: every capability the protocol can
+        // name is deliberately offered, so the intersection changes
+        // nothing at v0. A new variant must consciously join (or stay
+        // out of) this list — the narrowed case above proves staying
+        // out means denied.
+        for cap in [
+            Capability::History,
+            Capability::LiveEvents,
+            Capability::SessionInfo,
+        ] {
+            assert!(
+                Capability::OFFERED.contains(&cap),
+                "{cap:?} has no offer decision"
+            );
+        }
     }
 }
