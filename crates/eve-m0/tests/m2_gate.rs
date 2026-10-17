@@ -2,7 +2,7 @@
 //! documented local workflow end to end — install a fixture plugin,
 //! configure the profile, run a mocked coding session that calls a
 //! real MCP tool, resume the session, and replay it identically
-//! through headless and web projections. Temp dirs only; no network,
+//! through headless and frontend projections. Temp dirs only; no network,
 //! no paid providers, no ambient execution. The fixture MCP server
 //! is the `fixture-mcp` sibling binary (workspace builds every bin
 //! before any test runs).
@@ -357,10 +357,10 @@ fn mocked_session_calls_mcp_tool_and_resumes() {
     assert!(durable_output, "the MCP tool output is durable history");
 }
 
-/// M2-C: headless replay and the web projection agree on the
+/// M2-C: headless replay and the frontend projection agree on the
 /// resumed session: same text, same tool standing, same marker.
 #[test]
-fn headless_and_web_agree_on_alpha_session() {
+fn headless_and_frontend_agree_on_alpha_session() {
     let _serial = gate_guard();
     use eve_frontend::view::{SessionView as ChatView, ToolStatus};
     let root = profile("parity");

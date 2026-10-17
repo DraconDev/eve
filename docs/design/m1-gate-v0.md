@@ -60,7 +60,7 @@ only. No sleeps; every wait is a supervisor deadline or a bounded
    per-crate.
 4. **M1-D cancel durability + parity**
    (`cancel_settles_durable_unknown` for the durable half,
-   `headless_and_web_agree` for the projection half — *this corrects an
+   `headless_and_frontend_agree` for the projection half — *this corrects an
    earlier draft, which cited a single `cancel_settles_durable_and_views_agree`
    that has never existed. The behaviour was covered; the citation was
    stale, and `docs/design/reviews/eve30-review.md` already noted the
@@ -68,7 +68,7 @@ only. No sleeps; every wait is a supervisor deadline or a bounded
    in-band on the command call; the outcome is `Cancelled`; after
    close and reopen the history is dense, high-water matches, and
    the cancelled call is settled (no phantom re-dispatch on a
-   resumed run). `HeadlessRunner` replay plus the web/RPC projection over
+   resumed run). `HeadlessRunner` replay plus the frontend projection over
    the same events must surface the same session text and tool state.
 5. **Evidence report** `docs/design/reviews/eve30-evidence/`: gate
    disposition table plus `verify.sh` logs and checksums, same shape

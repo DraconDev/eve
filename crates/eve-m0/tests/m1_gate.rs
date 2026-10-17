@@ -4,7 +4,7 @@
 //! a fixture file, applies an approved edit, runs a harmless fixture
 //! command, and inspects Git diff; a denied tool never dispatches, a
 //! hook denial never touches the plugin, cancellation settles
-//! durable, and web/headless transcripts agree.
+//! durable, and headless/frontend transcripts agree.
 //!
 //! Sibling binaries resolve from the test executable's build
 //! directory, so the gate requires a workspace build (`verify.sh`
@@ -865,12 +865,12 @@ fn cancel_settles_durable_unknown() {
     );
 }
 
-/// M1-E: web and headless agree on the session journal. The same
+/// M1-E: headless and the frontend projection agree on the session journal. The same
 /// replayed events drive the transport-neutral view;
 /// session text, tool activity, and the turn marker all surface in
 /// both projections.
 #[test]
-fn headless_and_web_agree() {
+fn headless_and_frontend_agree() {
     let _serial = gate_guard();
     use eve_frontend::view::{SessionView as ChatView, ToolStatus};
     let base = scratch("parity");

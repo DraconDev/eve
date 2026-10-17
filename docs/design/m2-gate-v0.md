@@ -30,8 +30,8 @@ No sleeps; every wait is a client deadline.
    (contribution + descriptor from live `list_tools`); the echo
    settles with durable output; reopen continues numbering and the
    five-fact history replays dense.
-3. **M2-C parity** (`headless_and_web_agree_on_alpha_session`):
-   `HeadlessRunner` replay and the web/RPC projection agree on session
+3. **M2-C parity** (`headless_and_frontend_agree_on_alpha_session`):
+   `HeadlessRunner` replay and the frontend projection agree on session
    text, tool state, and turn markers.
 4. **Evidence report** `docs/design/reviews/eve38-evidence/`:
    disposition table separating tested behavior, portability gaps,
