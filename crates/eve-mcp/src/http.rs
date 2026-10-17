@@ -364,11 +364,14 @@ impl HttpConn {
         }
         request.push_str("\r\n");
         request.push_str(line);
-        // Resolve and dial share the one operation deadline: each
-        // spends only what the other has left.
+        // Resolve and dial share the one operation deadline: the dial
+        // re-measures what resolve left, so the two together spend at
+        // most the deadline (dialing with the pre-resolve budget could
+        // spend up to twice it).
         let dial_budget = deadline.saturating_sub(started.elapsed());
         let addr = resolve_within(&self.target.host, self.target.port, dial_budget)?;
-        let stream = TcpStream::connect_timeout(&addr, dial_budget).map_err(|error| {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        let stream = TcpStream::connect_timeout(&addr, remaining).map_err(|error| {
             McpError::Transport(format!("http {}: connect failed: {error}", self.server))
         })?;
         let remaining = deadline.saturating_sub(started.elapsed());
