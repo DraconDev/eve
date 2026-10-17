@@ -46,7 +46,7 @@ Suite::new(config: RunnerConfig)          // deadlines + grace
   .tools(Vec<ToolCase>)                   // per-method expectations
   .cancel(CancelCase)                     // opt-in cooperative cancel
   .providers(Vec<ProviderCase>)           // poll-shape + cancel-ack
-  .output_limit(method, params)           // opt-in 70 KiB-class kill
+  .output_limit(method, params)           // opt-in oversize-output kill (64 KiB cap)
   .stubborn()                             // opt-in kill-after-grace (stubborn binary)
   .run(&target) -> Report
 Report { passed, failed, results: Vec<CheckResult> }
@@ -150,8 +150,8 @@ design).
 `9.9.9`), `garbage` (one garbage line, then park),
 `hang-handshake` (park before handshake),
 `exit-early [code]`, `exit-on-call [code]`, `hang-call`
-(park after handshake), `oversize` (70 KiB success to any
-call), `wrong-id` (reply id never correlates),
+(park after handshake), `oversize` (70 KiB success — over the 64 KiB
+`MAX_CALL_OUTPUT_BYTES` cap — to any call), `wrong-id` (reply id never correlates),
 `error-always` (`tool/*` → `-32000 broken`).
 
 Matrix rule: each broken mode runs the checks that target
