@@ -240,8 +240,13 @@ pub fn run_skill_tool(
         )?;
     }
     let (sender, receiver) = mpsc::channel();
-    spawn_drain(child.stdout.take(), MAX_SCRIPT_OUTPUT_BYTES, sender.clone());
-    spawn_drain(child.stderr.take(), MAX_SCRIPT_STDERR_BYTES, sender);
+    spawn_drain(
+        child.stdout.take(),
+        MAX_SCRIPT_OUTPUT_BYTES,
+        true,
+        sender.clone(),
+    );
+    spawn_drain(child.stderr.take(), MAX_SCRIPT_STDERR_BYTES, false, sender);
     let started = Instant::now();
     let status = loop {
         match child.try_wait().map_err(|error| SkillError::Io {
@@ -323,12 +328,15 @@ fn terminate_script(child: &mut Child) {
 
 /// Reads one pipe fully on a thread, posting `(is_stdout, bytes)`.
 /// Output stops at `cap + 1` so oversize is detectable, not fatal.
+/// Which stream this is travels as an explicit flag: sniffing it
+/// from the cap value mislabels both streams the day the two caps
+/// become equal.
 fn spawn_drain(
     pipe: Option<impl Read + Send + 'static>,
     cap: usize,
+    is_stdout: bool,
     sender: mpsc::Sender<(bool, Vec<u8>)>,
 ) {
-    let is_stdout = cap == MAX_SCRIPT_OUTPUT_BYTES;
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut pipe) = pipe {
@@ -541,6 +549,23 @@ mod tests {
         assert_eq!(result.output, b"{\"msg\":\"hi\"}");
         assert_eq!(result.exit_code, 0);
         assert!(!result.truncated);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// Stdout and stderr stay on their own streams: the drain labels
+    /// each pipe at the call site, never by sniffing cap values, so
+    /// a script writing to both must attribute every byte correctly.
+    #[cfg(unix)]
+    #[test]
+    fn script_stdout_and_stderr_stay_separate() {
+        let _exec = EXEC_SERIAL.lock().expect("exec lock");
+        let dir = skill_dir("run-both", ECHO_MD, &[("tools/echo.md", ECHO_TOOL)]);
+        executable(&dir, "echo.sh", "#!/bin/sh\necho out\necho err >&2\n");
+        let skill = parse_skill_dir(&dir).expect("parses");
+        let result = run_skill_tool(&skill, "echo", "{}", Duration::from_secs(10)).expect("runs");
+        assert_eq!(result.output, b"out\n");
+        assert_eq!(result.stderr, "err\n");
+        assert_eq!(result.exit_code, 0);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 
