@@ -200,8 +200,11 @@ whatever ships.
   protocol facts, they do not execute the templates. Rust SDK first
   (Units 1–2 unblock authors).
 - **Unit 7 — Default loadout bundle.**
-  Surfaces: bundle definition (core + fs/bash/git/provider/skills/
-  web/headless projections, pinned versions), clean-profile mocked workflows, bundle
+  Surfaces: bundle definition (core + fs/bash/git/provider/skills,
+  pinned versions — the web/headless projections were retired with
+  the web surface before the bundle shipped, so the six-member
+  bundle in `dist/loadout/default.json` is the shipped scope),
+  clean-profile mocked workflows, bundle
   conformance test. Built-ins stay behind the public ABI.
 - **Unit 8 — Zero-migration discovery (read-only).**
   Surfaces: `crates/eve-config` (native `AGENTS.md` + known-dirs
