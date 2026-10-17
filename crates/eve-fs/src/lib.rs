@@ -616,7 +616,9 @@ const MAX_TEMP_ATTEMPTS: u64 = 100;
 /// failed edit never leaves a half-written file. The temp opens
 /// `create_new` (`O_EXCL`): a pre-planted symlink or file errors
 /// instead of hijacking the write, and the process id in the name
-/// keeps concurrent plugins from sharing counter space.
+/// keeps concurrent plugins from sharing counter space. File and
+/// parent-dir fsyncs match the Linux branch, so a crash leaves the
+/// old or the new file, never a torn replacement.
 #[cfg(not(target_os = "linux"))]
 fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
     let parent = path
@@ -643,8 +645,16 @@ fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
             use std::io::Write;
             let mut file = file;
             file.write_all(bytes)?;
+            // Durability parity with the Linux branch: the content
+            // hits the disk before the rename, and the directory
+            // entry after it, so a crash leaves either the old or
+            // the new file, never a torn replacement. The dir open
+            // is Unix-only: std cannot open a directory on Windows.
+            file.sync_all()?;
             drop(file);
             std::fs::rename(&temp, path)?;
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
             Ok(())
         })();
         if write.is_err() {
