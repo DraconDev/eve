@@ -107,6 +107,7 @@ fn config() -> PollConfig {
         poll_deadline: Duration::from_secs(5),
         cancel_deadline: Duration::from_secs(5),
         max_idle_polls: 50,
+        max_idle_wall: eve_provider_host::DEFAULT_MAX_IDLE_WALL,
     }
 }
 
@@ -338,6 +339,36 @@ fn exhaustion_without_finish_is_unknown() {
     assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"only".to_vec()));
     // The idle budget (50) burns with no sleeps: scripted idles
     // answer instantly, then the liveness bound fires.
+    assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
+    assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
+    assert_eq!(provider.take_error(), Some(DriverError::Stalled));
+    supervisor.shutdown_all();
+}
+
+/// Wall-clock companion to the idle-count budget: with a zero
+/// wall the first idle stalls even though the count budget (50)
+/// is nowhere near burned. Deterministic by construction — no
+/// sleeps, no timing: `elapsed() >= ZERO` is always true, and the
+/// scripted idles answer instantly, so the stall lands on the
+/// first idle either way. Guards the shape where every idle burns
+/// a full `poll_deadline` round-trip with no time dimension.
+#[test]
+fn idle_wall_budget_stalls_before_the_count_budget() {
+    let dir = scratch("wall");
+    let script = vec![text_line("only")];
+    let (mut supervisor, registry, _plugin) = launch(&dir, "p-wall", &script, &[]);
+    let mut provider = SubprocessProvider::new(
+        &mut supervisor,
+        &registry,
+        "scripted-provider",
+        PollConfig {
+            max_idle_polls: u32::MAX,
+            max_idle_wall: Duration::ZERO,
+            ..config()
+        },
+    )
+    .expect("registered");
+    assert_eq!(provider.poll(0), ProviderEvent::TextChunk(b"only".to_vec()));
     assert_eq!(provider.poll(0), ProviderEvent::TurnEnd);
     assert_eq!(provider.turn_outcome(), TurnOutcome::Unknown);
     assert_eq!(provider.take_error(), Some(DriverError::Stalled));

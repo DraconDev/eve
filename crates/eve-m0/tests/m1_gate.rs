@@ -392,6 +392,7 @@ fn poll_config() -> PollConfig {
         poll_deadline: Duration::from_secs(5),
         cancel_deadline: Duration::from_secs(5),
         max_idle_polls: 50,
+        max_idle_wall: eve_provider_host::DEFAULT_MAX_IDLE_WALL,
     }
 }
 

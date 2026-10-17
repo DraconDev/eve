@@ -7,7 +7,7 @@
 //! `eve-loop`.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eve_core::ids::PluginId;
 use eve_loop::{Provider, ProviderEvent};
@@ -24,6 +24,12 @@ pub const DEFAULT_POLL_DEADLINE: Duration = Duration::from_secs(10);
 pub const DEFAULT_CANCEL_DEADLINE: Duration = Duration::from_secs(2);
 /// Idle re-poll budget before the turn is declared stalled.
 pub const DEFAULT_MAX_IDLE_POLLS: u32 = 1000;
+/// Wall-clock bound on one `poll()` call's idle spin before the
+/// turn is declared stalled. Companions `DEFAULT_MAX_IDLE_POLLS`:
+/// the count budget binds fast-idling plugins, this binds
+/// slow-round-trip ones — 1000 polls at the full 10 s deadline
+/// would otherwise hold the turn ~2.7 h.
+pub const DEFAULT_MAX_IDLE_WALL: Duration = Duration::from_secs(60);
 /// Latched error strings are diagnostic heads, never payloads.
 pub const MAX_ERROR_CHARS: usize = 300;
 
@@ -40,6 +46,11 @@ pub struct PollConfig {
     /// Productive frames (`text`, `tool_call`, `usage`) reset the
     /// count, so only a truly quiet plugin burns the budget.
     pub max_idle_polls: u32,
+    /// Wall-clock bound on one `poll()` call's idle spin before
+    /// `Stalled`, checked alongside `max_idle_polls`: whichever
+    /// burns first ends the turn. Productive frames reset this
+    /// too, so only a truly quiet plugin burns either budget.
+    pub max_idle_wall: Duration,
 }
 
 impl Default for PollConfig {
@@ -48,6 +59,7 @@ impl Default for PollConfig {
             poll_deadline: DEFAULT_POLL_DEADLINE,
             cancel_deadline: DEFAULT_CANCEL_DEADLINE,
             max_idle_polls: DEFAULT_MAX_IDLE_POLLS,
+            max_idle_wall: DEFAULT_MAX_IDLE_WALL,
         }
     }
 }
@@ -319,15 +331,24 @@ impl Provider for SubprocessProvider<'_> {
             self.outcome = TurnOutcome::Pending;
         }
         let mut idles = 0u32;
+        // Wall-clock companion to the count budget: every
+        // iteration can block for a full `poll_deadline`, so the
+        // count alone cannot bound how long one `poll()` holds
+        // the turn. The caller's `now_ms` is fixed for the whole
+        // inner loop, so only a real clock observes it.
+        let mut started = Instant::now();
         loop {
             match self.poll_once(_now_ms) {
                 Ok(PollStep::Yield(event)) => return event,
                 Ok(PollStep::Progress) => {
                     idles = 0;
+                    started = Instant::now();
                 }
                 Ok(PollStep::Idle) => {
                     idles += 1;
-                    if idles > self.config.max_idle_polls {
+                    if idles > self.config.max_idle_polls
+                        || started.elapsed() >= self.config.max_idle_wall
+                    {
                         return self.fail(DriverError::Stalled);
                     }
                 }
