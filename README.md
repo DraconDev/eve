@@ -49,8 +49,8 @@ The dependency graph is checked on every change to these manifests.
 From the repository root:
 
 ```sh
-timeout --kill-after=5s 3900s bash scripts/verify.sh
-timeout --kill-after=5s 4200s bash scripts/test-gates.sh
+timeout --kill-after=5s 660s bash scripts/verify.sh
+timeout --kill-after=5s 660s bash scripts/test-gates.sh
 ```
 
 The shared runner checks formatting, compilation, Clippy (warnings denied), tests,
@@ -70,8 +70,6 @@ provider/API use are out of scope until separately authorized.
 
 ## License
 
-AGPL-3.0-only (decided, EVE-81: `Cargo.toml` declares `AGPL-3.0-only` and the
-tracked `LICENSE` is AGPL-3.0; see `docs/design/plugin-loadout-v0.md` and
-`docs/roadmap.md` for the recorded decision). AGPL-compatible inbound code is
-welcome; copy code under stricter licenses only after an explicit decision
-update.
+Not yet decided. Do not copy GPL-3.0-only code (e.g. zerostack) into this
+repository; see `docs/research/harnesses.md` for license notes on reviewed
+projects.
