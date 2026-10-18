@@ -49,8 +49,8 @@ The dependency graph is checked on every change to these manifests.
 From the repository root:
 
 ```sh
-timeout --kill-after=5s 660s bash scripts/verify.sh
-timeout --kill-after=5s 660s bash scripts/test-gates.sh
+timeout --kill-after=5s 3900s bash scripts/verify.sh
+timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 The shared runner checks formatting, compilation, Clippy (warnings denied), tests,
