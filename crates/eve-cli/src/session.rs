@@ -1397,9 +1397,31 @@ fn rewrite_journal(dir: &std::path::Path, files: &[(String, &[u8])]) -> Result<(
     // `persist_checkpoint`'s leftover handling. The `~` suffix is the
     // same convention `persist_checkpoint` uses, so a leftover is
     // visibly not a journal file and is safe to drop.
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)
-        .map_err(|error| format!("restore staging failed: {error}"))?;
+    //
+    // The previous shape did a non-atomic `remove_dir_all` followed
+    // by `create_dir_all`: two concurrent restores on the same
+    // pid (latent today, reachable if the session mutex loosens)
+    // could remove each other's staging mid-flight. Use an atomic
+    // create + bounded retry on AlreadyExists so the create itself
+    // wins the race.
+    match std::fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_dir_all(&staging);
+            for _ in 0..4 {
+                match std::fs::create_dir(&staging) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                    }
+                    Err(error) => {
+                        return Err(format!("restore staging failed: {error}"));
+                    }
+                }
+            }
+        }
+        Err(error) => return Err(format!("restore staging failed: {error}")),
+    }
     let swap = (|| -> Result<(), String> {
         for (name, bytes) in files {
             // Refuse path-traversal names the same way `persist_checkpoint`
