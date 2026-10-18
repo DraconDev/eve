@@ -64,6 +64,17 @@ pub struct SegmentSummary {
     pub bytes: u64,
 }
 
+/// Outcome of one `reconcile_unknown_on_open` pass. Surfaced through
+/// `SegmentSet::last_reconcile` so a caller can tell how many
+/// crash-orphaned intents had their `Unknown` terminal re-emitted
+/// and how many were held in-memory because the quota refused
+/// further appends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    pub re_emitted: usize,
+    pub refused: usize,
+}
+
 fn segment_path(dir: &Path, index: u32) -> PathBuf {
     dir.join(format!("seg-{index:06}.evej"))
 }
@@ -433,6 +444,12 @@ pub struct SegmentSet {
     config: SegmentConfig,
     summaries: Vec<SegmentSummary>,
     active: SessionWriter<File>,
+    /// Outcome of the most recent `reconcile_unknown_on_open` pass:
+    /// how many crash-orphaned intents had their `Unknown` terminal
+    /// re-emitted to disk and how many were held in-memory because the
+    /// quota refused further appends. `None` means the segment was
+    /// freshly created and nothing was reconciled.
+    last_reconcile: Option<ReconcileSummary>,
     /// Highest physically written sequence, including relaxed frames
     /// awaiting an explicit or threshold commit. Used for parent links;
     /// never exposed as durable high-water.
@@ -913,6 +930,8 @@ impl SegmentSet {
         use std::collections::{BTreeMap, BTreeSet};
         let mut intents: BTreeMap<CallId, BranchId> = BTreeMap::new();
         let mut terminals: BTreeSet<CallId> = BTreeSet::new();
+        let mut re_emitted = 0usize;
+        let mut refused = 0usize;
         self.replay(|item| {
             if let ReplayItem::Record(record) = item {
                 let event = record.event();
@@ -950,12 +969,21 @@ impl SegmentSet {
                 b"recovered without terminal outcome",
             )?;
             match self.append(&raw) {
-                Ok(_) => {}
-                Err(WriterError::QuotaExceeded { .. }) => break,
+                Ok(_) => re_emitted += 1,
+                Err(WriterError::QuotaExceeded { .. }) => {
+                    refused += 1;
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
+        self.last_reconcile = Some(ReconcileSummary { re_emitted, refused });
         Ok(())
+    }
+
+    /// Outcome of the most recent reconcile pass, if any.
+    pub fn last_reconcile(&self) -> Option<ReconcileSummary> {
+        self.last_reconcile
     }
 
     /// Ids marked outcome-unknown by journal failure (peek; entries stay
@@ -1285,6 +1313,7 @@ impl LockedSegmentWriter {
                     count: 0,
                     bytes,
                 }],
+                last_reconcile: None,
                 active,
                 written_high: None,
                 ledger,
@@ -1421,6 +1450,7 @@ impl LockedSegmentWriter {
             config,
             summaries: checked,
             active: head.expect("head writer"),
+            last_reconcile: None,
             written_high: high,
             ledger,
             calls: HashMap::new(),
