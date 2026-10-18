@@ -3185,6 +3185,17 @@ impl ChatSession {
         }
     }
 
+    /// Persist a record of the most recent failed restore so a later
+    /// session open can surface what happened. The view error is
+    /// operator-facing but ephemeral; this marker is durable, lives
+    /// under the session root, and is overwritten on every new
+    /// failure so the latest entry wins.
+    fn record_restore_failure(&self, summary: &str) {
+        let path = self.root.join(".eve-cli").join("restore-failure");
+        let _ = std::fs::create_dir_all(self.root.join(".eve-cli"));
+        let _ = std::fs::write(path, summary.as_bytes());
+    }
+
     /// Notice line for a state-save failure. A post-rename directory
     /// sync failure leaves the new state live, so it reports saved —
     /// never "not saved", which would invite a retry against a false
@@ -8231,6 +8242,7 @@ impl ChatSession {
                         self.queue = rollback_queue;
                         self.apply_policy_rule(rule);
                         self.reattach_root_state(false);
+                        self.record_restore_failure(&format!("restore failed: {reason}; rollback restored pre-operation bytes"));
                         self.view.show_error(&format!(
                             "restore failed; original session reopened: {reason}"
                         ));
@@ -8250,6 +8262,11 @@ impl ChatSession {
                                 self.queue = fallback_queue;
                                 self.apply_policy_rule(rule);
                                 self.move_root(fallback_root);
+                                let recorded = format!(
+                                    "restore failed ({reason}); rollback reopen failed ({rollback_reason}); recovery moved to {}",
+                                    self.root.display()
+                                );
+                                self.record_restore_failure(&recorded);
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); live session recovered at {}",
                                     self.root.display()
@@ -8264,6 +8281,11 @@ impl ChatSession {
                                 // configured root must follow the loop so a
                                 // later restart targets the same journal.
                                 self.move_root(park.clone());
+                                let recorded = format!(
+                                    "restore failed ({reason}); rollback reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session kept at {}",
+                                    self.root.display()
+                                );
+                                self.record_restore_failure(&recorded);
                                 self.view.show_error(&format!(
                                     "restore failed ({reason}); original reopen failed ({rollback_reason}); recovery fallback failed ({fallback_reason}); live session remains at {}",
                                     self.root.display()
