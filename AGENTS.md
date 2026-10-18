@@ -8,7 +8,7 @@ is `docs/design/plugin-loadout-v0.md`, the contract map is
 ## Gates (must stay green)
 
 ```sh
-bash scripts/verify.sh      # fmt, check, clippy, test, msrv
+bash scripts/verify.sh      # fmt, check, clippy, test, msrv, lints
 bash scripts/test-gates.sh  # negative gate fixtures
 ```
 
