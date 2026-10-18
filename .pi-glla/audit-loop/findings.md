@@ -430,7 +430,7 @@ Scope: four parallel read-only `scout` subagents — (1) plugin/provider/MCP/ski
 - [x] FIX: HIGH: README.md claims "License — Not yet decided" while Cargo.toml, LICENSE, and the design docs all state AGPL-3.0-only (README.md:65-72, Cargo.toml:48, LICENSE:1, docs/design/plugin-loadout-v0.md:77-79) — fixed in 81a2b80
 - [x] FIX: MEDIUM: MCP HTTP handle_reply passes the same `remaining` budget to every pending-refusal POST, so N refusals can spend up to N×remaining (crates/eve-mcp/src/http.rs:340-342,347-403) — fixed in 2d904e2
 - [x] FIX: MEDIUM: `eve plugin add` post-install hint prints `eve plugin enable` when the next required step is `eve plugin approve-build` (crates/eve-cli/src/main.rs:1387-1389 vs 1136-1141; crates/eve-install/src/lib.rs:945-948) — fixed in d557b2f
-- [ ] FIX: MEDIUM: stale `snap-XXXXXX.tmp` cost lingers in `usage.temp` after publish, shrinking `available()` for one cycle (crates/eve-core/src/snapshots.rs:269,276-278, crates/eve-core/src/quota.rs:256-263)
+- [x] FIX: MEDIUM: stale `snap-XXXXXX.tmp` cost lingers in `usage.temp` after publish, shrinking `available()` for one cycle (crates/eve-core/src/snapshots.rs:269,276-278, crates/eve-core/src/quota.rs:256-263) — fixed in 94a1cf3
 - [x] FIX: MEDIUM: AGENTS.md `verify.sh` comment lists 5 gates but verify.sh runs 6 (`lints` gate) (AGENTS.md:11 vs scripts/verify.sh:73) — fixed in 9cea1ce
 - [x] FIX: MEDIUM: docs/roadmap.md still describes the retired terminal surface as supported and as the bare-`eve` default after commit 85a8d2c4 retired it (docs/roadmap.md:28, README.md:7, docs/design/plain-cli-v0.md:1-7) — fixed in 94eea12
 - [ ] FIX: LOW: bash pump inserts "[stderr follows]" on the first stderr read regardless of stdout order (crates/eve-bash/src/lib.rs:622-654)
