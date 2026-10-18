@@ -427,7 +427,7 @@ Scope: four parallel read-only `scout` subagents — (1) plugin/provider/MCP/ski
 
 - [ ] FIX: HIGH: an MCP server that omits a tool description breaks the whole session catalog build (crates/eve-mcp/src/lib.rs:106,151, crates/eve-cli/src/session.rs:649, crates/eve-plugin-api/src/approval.rs:114,194)
 - [x] FIX: HIGH: README.md quotes an outer gate bound (660s) below the 3600s sum the development doc says must be exceeded (README.md:52-53 vs docs/development.md:34-38) — fixed in 6a655b9
-- [ ] FIX: HIGH: README.md claims "License — Not yet decided" while Cargo.toml, LICENSE, and the design docs all state AGPL-3.0-only (README.md:65-72, Cargo.toml:48, LICENSE:1, docs/design/plugin-loadout-v0.md:77-79)
+- [x] FIX: HIGH: README.md claims "License — Not yet decided" while Cargo.toml, LICENSE, and the design docs all state AGPL-3.0-only (README.md:65-72, Cargo.toml:48, LICENSE:1, docs/design/plugin-loadout-v0.md:77-79) — fixed in 81a2b80
 - [ ] FIX: MEDIUM: MCP HTTP handle_reply passes the same `remaining` budget to every pending-refusal POST, so N refusals can spend up to N×remaining (crates/eve-mcp/src/http.rs:340-342,347-403)
 - [ ] FIX: MEDIUM: `eve plugin add` post-install hint prints `eve plugin enable` when the next required step is `eve plugin approve-build` (crates/eve-cli/src/main.rs:1387-1389 vs 1136-1141; crates/eve-install/src/lib.rs:945-948)
 - [ ] FIX: MEDIUM: stale `snap-XXXXXX.tmp` cost lingers in `usage.temp` after publish, shrinking `available()` for one cycle (crates/eve-core/src/snapshots.rs:269,276-278, crates/eve-core/src/quota.rs:256-263)
