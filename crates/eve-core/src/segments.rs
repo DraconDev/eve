@@ -625,11 +625,21 @@ impl SegmentSet {
             )));
         }
         let (active, bytes) = create_segment_guarded(&path, |storage| {
+            // Read the *journal's* written mark, not this set's
+            // `written_high` copy. The owner writes its own frames
+            // straight to the journal, which is what advances
+            // `active.written_high_water()`; this set's local copy
+            // only moved on the call paths and lagged behind a
+            // committed turn. Ordering reads the journal's mark
+            // (see `SegmentSet::expected_next`); rollover must use
+            // the same source so the new segment opens with a base
+            // the journal actually accepts.
+            let prev_high = self.active.written_high_water();
             let active = SessionWriter::create_continuing(
                 storage,
                 self.session.clone(),
                 self.mode,
-                self.written_high,
+                prev_high,
             )?;
             crate::lock::sync_parent(&path)?;
             let bytes = fs::metadata(&path)?.len();
