@@ -420,3 +420,21 @@ Scope: four parallel read-only `scout` subagents — core storage/coordination, 
 - [x] FIX: LOW: the export TargetExists guard is check-then-act with no O_EXCL — two racers both pass exists() and the POSIX rename lets the loser overwrite the winner (crates/eve-core/src/export.rs:165,237) — fixed in dffb081
 - [x] FIX: LOW: HandoffBudget::validate caps input/output/review bytes but sets no upper cap on max_events/max_turns/max_tool_calls — a u32::MAX event bound passes and settle pulls it in a loop (crates/eve-subagents/src/lib.rs:34-47,121-140) — fixed in e518230
 - [x] FIX: LOW: the osc52_escape doc claims a panic on None that cannot happen — the signature takes &str and the body is one format!, a leftover from an Option-taking shape (crates/eve-core/src/copy_seam.rs:123-128) — fixed in e61eb2f
+
+## 2026-10-18 four-scout survey (fresh pass; parent re-verified every entry against source before recording)
+
+Scope: four parallel read-only `scout` subagents — (1) plugin/provider/MCP/skills/bash/git; (2) core/FS/session-seams/loop/goals/tasks/observe; (3) CLI surface/install/frontend/config/conformance/community; (4) dist/docs/scripts/subagents/fanout/queue/soak/share/fleet/hooks. Open-finding carry-over: the 2026-10-17 MCP-tool-description FIX remains open; this pass fixes it. Three claims were refuted against source and recorded as non-findings so future passes do not re-derive them: (a) docs/gates/scripts count drift — `scripts/verify.sh:65,73`, `docs/development.md:55`, and the gate count are already aligned after cda50e7b; (b) the SessionLock SIGKILL window — the kernel lock is released on file close and `read_owner` returns `Held(_)` for any prior valid bytes, so the crash window keeps the contract (false positive, no fix needed); (c) `settle_publication` refresh cost — bounded O(N) per call, performance not correctness.
+
+- [ ] FIX: HIGH: an MCP server that omits a tool description breaks the whole session catalog build (crates/eve-mcp/src/lib.rs:106,151, crates/eve-cli/src/session.rs:649, crates/eve-plugin-api/src/approval.rs:114,194)
+- [ ] FIX: HIGH: README.md quotes an outer gate bound (660s) below the 3600s sum the development doc says must be exceeded (README.md:52-53 vs docs/development.md:34-38)
+- [ ] FIX: HIGH: README.md claims "License — Not yet decided" while Cargo.toml, LICENSE, and the design docs all state AGPL-3.0-only (README.md:65-72, Cargo.toml:48, LICENSE:1, docs/design/plugin-loadout-v0.md:77-79)
+- [ ] FIX: MEDIUM: MCP HTTP handle_reply passes the same `remaining` budget to every pending-refusal POST, so N refusals can spend up to N×remaining (crates/eve-mcp/src/http.rs:340-342,347-403)
+- [ ] FIX: MEDIUM: `eve plugin add` post-install hint prints `eve plugin enable` when the next required step is `eve plugin approve-build` (crates/eve-cli/src/main.rs:1387-1389 vs 1136-1141; crates/eve-install/src/lib.rs:945-948)
+- [ ] FIX: MEDIUM: stale `snap-XXXXXX.tmp` cost lingers in `usage.temp` after publish, shrinking `available()` for one cycle (crates/eve-core/src/snapshots.rs:269,276-278, crates/eve-core/src/quota.rs:256-263)
+- [ ] FIX: MEDIUM: AGENTS.md `verify.sh` comment lists 5 gates but verify.sh runs 6 (`lints` gate) (AGENTS.md:11 vs scripts/verify.sh:73)
+- [ ] FIX: MEDIUM: docs/roadmap.md still describes the retired terminal surface as supported and as the bare-`eve` default after commit 85a8d2c4 retired it (docs/roadmap.md:28, README.md:7, docs/design/plain-cli-v0.md:1-7)
+- [ ] FIX: LOW: bash pump inserts "[stderr follows]" on the first stderr read regardless of stdout order (crates/eve-bash/src/lib.rs:622-654)
+- [ ] FIX: LOW: cmd_restore rollback path surfaces the journal-rewrite error only in view, not in journal-visible state (crates/eve-cli/src/session.rs:8281-8291,1354-1454)
+- [ ] FIX: LOW: SegmentSet::reconcile_unknown_on_open charges every re-emitted Unknown terminal against reserved with no audit trail of which orphans refused (crates/eve-core/src/segments.rs:912-955)
+- [ ] FIX: LOW: restore_journals uses `fs::remove_dir_all` then `create_dir_all` — check-then-act race on the staging dir (crates/eve-cli/src/session.rs:1402-1404)
+- [ ] FIX: LOW: SegmentSet::rollover reads `self.written_high` instead of `self.active.written_high_water()` for the continuing segment's `prev_high` (crates/eve-core/src/segments.rs:614-616,441-447)
