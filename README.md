@@ -70,6 +70,8 @@ provider/API use are out of scope until separately authorized.
 
 ## License
 
-Not yet decided. Do not copy GPL-3.0-only code (e.g. zerostack) into this
-repository; see `docs/research/harnesses.md` for license notes on reviewed
-projects.
+AGPL-3.0-only (decided, EVE-81: `Cargo.toml` declares `AGPL-3.0-only` and the
+tracked `LICENSE` is AGPL-3.0; see `docs/design/plugin-loadout-v0.md` and
+`docs/roadmap.md` for the recorded decision). AGPL-compatible inbound code is
+welcome; copy code under stricter licenses only after an explicit decision
+update.
