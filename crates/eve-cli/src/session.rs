@@ -8264,7 +8264,9 @@ impl ChatSession {
                         self.queue = rollback_queue;
                         self.apply_policy_rule(rule);
                         self.reattach_root_state(false);
-                        self.record_restore_failure(&format!("restore failed: {reason}; rollback restored pre-operation bytes"));
+                        self.record_restore_failure(&format!(
+                            "restore failed: {reason}; rollback restored pre-operation bytes"
+                        ));
                         self.view.show_error(&format!(
                             "restore failed; original session reopened: {reason}"
                         ));

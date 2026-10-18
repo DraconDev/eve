@@ -987,7 +987,10 @@ impl SegmentSet {
                 Err(error) => return Err(error),
             }
         }
-        self.last_reconcile = Some(ReconcileSummary { re_emitted, refused });
+        self.last_reconcile = Some(ReconcileSummary {
+            re_emitted,
+            refused,
+        });
         Ok(())
     }
 

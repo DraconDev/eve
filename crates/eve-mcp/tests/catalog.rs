@@ -9,11 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use eve_core::ids::PluginId;
 use eve_mcp::{contribution, descriptor, mapped_name, McpClient, McpConfig, McpError, McpTool};
-use eve_provider::JVal;
 use eve_plugin_api::approval::{
     ApprovalDecision, ApprovalError, ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog,
 };
 use eve_plugin_api::registry::{Activator, Disposable, Registry};
+use eve_provider::JVal;
 
 fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test executable path");
@@ -270,15 +270,11 @@ fn empty_description_descriptor_still_builds_a_catalog() {
     let staged = registry
         .stage(id, vec![contribution("silent", &tool)])
         .expect("stage");
-    let activator: Activator =
-        Box::new(|| Ok(Box::new(NullDisposable) as Box<dyn Disposable>));
+    let activator: Activator = Box::new(|| Ok(Box::new(NullDisposable) as Box<dyn Disposable>));
     registry
         .activate(staged, vec![activator])
         .expect("activate");
-    let catalog = ToolCatalog::build(
-        &registry,
-        vec![descriptor("silent", &tool)],
-    )
-    .expect("catalog builds despite empty tool descriptions");
+    let catalog = ToolCatalog::build(&registry, vec![descriptor("silent", &tool)])
+        .expect("catalog builds despite empty tool descriptions");
     assert_eq!(catalog.len(), 1, "the one mapped tool is cataloged");
 }
