@@ -337,9 +337,16 @@ impl HttpConn {
         // Refuse server→client requests on a fresh POST each (never
         // retried on failure: refusal is best-effort, the dangerous
         // direction is already blocked by never answering usefully).
-        let remaining = deadline.saturating_sub(started.elapsed());
+        // Each refusal must re-measure the budget: handing `remaining`
+        // to every iteration lets N refusals spend up to N×remaining,
+        // because `post` itself does not subtract what the previous
+        // iteration burned.
         for refusal in pending_refusals {
-            let _ = self.post(&refusal, remaining);
+            let budget = deadline.saturating_sub(started.elapsed());
+            if budget.is_zero() {
+                break;
+            }
+            let _ = self.post(&refusal, budget);
         }
         match found {
             Some(value) => self.one_message_value(server, id, &value),
