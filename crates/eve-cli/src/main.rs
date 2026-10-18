@@ -1384,8 +1384,24 @@ fn run_plugin_store(args: impl Iterator<Item = String>, action: StoreAction) -> 
             match outcome {
                 Ok(summary) => {
                     println!("{summary}");
-                    if !is_update && installer.status(&target).is_ok_and(|s| !s.enabled) {
-                        println!("next: eve plugin enable {target}");
+                    // The next-step hint must branch on what the
+                    // catalog actually still requires. A fresh
+                    // install whose manifest declares a build script
+                    // cannot pass `eve plugin enable` until the build
+                    // has been approved and run; pointing the operator
+                    // at the wrong command produces a "still needs
+                    // build approval" error and hides the public
+                    // `approve-build` argv behind it.
+                    if !is_update {
+                        if let Ok(status) = installer.status(&target) {
+                            if !status.enabled {
+                                if status.build_pending {
+                                    println!("next: eve plugin approve-build {target}");
+                                } else {
+                                    println!("next: eve plugin enable {target}");
+                                }
+                            }
+                        }
                     }
                     std::process::exit(0);
                 }
