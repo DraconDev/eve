@@ -188,7 +188,17 @@ pub fn descriptor(server: &str, tool: &McpTool) -> ToolDescriptor {
     }
     ToolDescriptor {
         name: mapped_name(server, &tool.name),
-        description: tool.description.clone(),
+        // The MCP spec does not require tools to carry a description, so
+        // an empty string is legal at the protocol layer; but the
+        // catalog validator refuses an empty description (one byte is
+        // the lower bound for a meaningful tool blurb). Synthesize a
+        // deterministic fallback keyed by the mapped tool so the
+        // catalog stays buildable when a server omits the field.
+        description: if tool.description.is_empty() {
+            format!("MCP tool {server}/{}", tool.name)
+        } else {
+            tool.description.clone()
+        },
         params: ParamSchema { required, optional },
     }
 }

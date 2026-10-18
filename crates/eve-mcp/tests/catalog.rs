@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use eve_core::ids::PluginId;
 use eve_mcp::{contribution, descriptor, mapped_name, McpClient, McpConfig, McpError, McpTool};
+use eve_provider::JVal;
 use eve_plugin_api::approval::{
     ApprovalDecision, ApprovalError, ApprovalGate, ApprovalPolicy, PolicyRule, ToolCatalog,
 };
-use eve_plugin_api::registry::{Disposable, Registry};
+use eve_plugin_api::registry::{Activator, Disposable, Registry};
 
 fn sibling_bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("test executable path");
@@ -220,4 +221,64 @@ fn refusals_never_contact_the_server() {
     );
     std::fs::remove_file(&receipt).ok();
     client.shutdown();
+}
+
+#[test]
+fn empty_tool_description_falls_back_to_deterministic_blurb() {
+    // The MCP spec does not require a tool description, so an empty
+    // string is legal at the protocol layer. The catalog validator
+    // refuses an empty description, so `descriptor()` must synthesize
+    // a deterministic fallback keyed by the mapped tool name —
+    // otherwise a single server that omits descriptions fails the
+    // whole catalog build and the session cannot open any of its
+    // tools.
+    let empty_schema = JVal::Obj(vec![]);
+    let tool = McpTool {
+        name: "no_desc".to_string(),
+        description: String::new(),
+        schema: empty_schema.clone(),
+    };
+    let built = descriptor("missing", &tool);
+    assert_eq!(
+        built.description, "MCP tool missing/no_desc",
+        "fallback blurb is deterministic and identifies the tool"
+    );
+
+    let occupied = McpTool {
+        name: "no_desc".to_string(),
+        description: "real blurb".to_string(),
+        schema: empty_schema,
+    };
+    let with_blurb = descriptor("missing", &occupied);
+    assert_eq!(
+        with_blurb.description, "real blurb",
+        "non-empty descriptions pass through unchanged"
+    );
+}
+
+#[test]
+fn empty_description_descriptor_still_builds_a_catalog() {
+    // End-to-end: an MCP server that omits every tool description
+    // must still produce a buildable catalog so the session opens.
+    let tool = McpTool {
+        name: "silenced".to_string(),
+        description: String::new(),
+        schema: JVal::Obj(vec![]),
+    };
+    let mut registry = Registry::new();
+    let id = PluginId::new("mcp").expect("static plugin id");
+    let staged = registry
+        .stage(id, vec![contribution("silent", &tool)])
+        .expect("stage");
+    let activator: Activator =
+        Box::new(|| Ok(Box::new(NullDisposable) as Box<dyn Disposable>));
+    registry
+        .activate(staged, vec![activator])
+        .expect("activate");
+    let catalog = ToolCatalog::build(
+        &registry,
+        vec![descriptor("silent", &tool)],
+    )
+    .expect("catalog builds despite empty tool descriptions");
+    assert_eq!(catalog.len(), 1, "the one mapped tool is cataloged");
 }
