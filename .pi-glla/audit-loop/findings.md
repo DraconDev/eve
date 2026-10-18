@@ -436,5 +436,5 @@ Scope: four parallel read-only `scout` subagents — (1) plugin/provider/MCP/ski
 - [x] FIX: LOW: bash pump inserts "[stderr follows]" on the first stderr read regardless of stdout order (crates/eve-bash/src/lib.rs:622-654) — fixed in 4ba6157
 - [x] FIX: LOW: cmd_restore rollback path surfaces the journal-rewrite error only in view, not in journal-visible state (crates/eve-cli/src/session.rs:8281-8291,1354-1454) — fixed in dd8bdf0
 - [x] FIX: LOW: SegmentSet::reconcile_unknown_on_open charges every re-emitted Unknown terminal against reserved with no audit trail of which orphans refused (crates/eve-core/src/segments.rs:912-955) — fixed in 9116f6c
-- [ ] FIX: LOW: restore_journals uses `fs::remove_dir_all` then `create_dir_all` — check-then-act race on the staging dir (crates/eve-cli/src/session.rs:1402-1404)
+- [x] FIX: LOW: restore_journals uses `fs::remove_dir_all` then `create_dir_all` — check-then-act race on the staging dir (crates/eve-cli/src/session.rs:1402-1404) — fixed in 1bbc143
 - [ ] FIX: LOW: SegmentSet::rollover reads `self.written_high` instead of `self.active.written_high_water()` for the continuing segment's `prev_high` (crates/eve-core/src/segments.rs:614-616,441-447)
