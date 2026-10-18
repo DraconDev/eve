@@ -115,7 +115,7 @@ fn nonzero_exit_reports_status() {
 /// writes the separator before the chunk that introduced it.
 #[test]
 fn stderr_merges_once_under_one_separator() {
-    const SEPARATOR: &str = "\n[stderr follows]\n";
+    const SEPARATOR: &str = "\n[stderr stream]\n";
     let mut supervised = spawn();
     let out = call(
         &mut supervised,

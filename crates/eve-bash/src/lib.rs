@@ -632,7 +632,15 @@ fn pump(
         }
         if stderr && !guard.stderr_open {
             guard.stderr_open = true;
-            guard.out.extend_from_slice(b"\n[stderr follows]\n");
+            // Stream-order-agnostic marker: the two pumps share one
+            // mutex but no synchronisation, so the relative order
+            // of the first stdout byte and the first stderr byte is
+            // OS-scheduler-dependent. The seam exists to mark where
+            // the merged output switches from stdout to stderr
+            // bytes; "follows" was a false claim when stderr races
+            // ahead of stdout on first read, so the label says
+            // "[stderr stream]" instead.
+            guard.out.extend_from_slice(b"\n[stderr stream]\n");
         }
         let room = MAX_OUTPUT_BYTES.saturating_sub(guard.out.len());
         guard.out.extend_from_slice(&chunk[..read.min(room)]);
