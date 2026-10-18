@@ -273,10 +273,17 @@ impl SnapshotStore {
         // (`create_new` fails on it), which would block every retry at
         // this covered sequence forever. The name is ours alone for
         // this call, so a pre-existing file is definitionally stale:
-        // remove it before the reservation-protected create.
-        if tmp.exists() {
+        // remove it before the reservation-protected create. The
+        // accounted cost of that stale scratch must be returned to
+        // the ledger so `usage.temp` does not overstate `total()`
+        // until the next refresh — see `settle_publication`.
+        let stale_tmp_cost = if tmp.exists() {
+            let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             fs::remove_file(&tmp).map_err(crate::writer::WriterError::Io)?;
-        }
+            accounted_len(size)
+        } else {
+            0
+        };
         let publish = self.publish_reserved(&tmp, &bytes, state.covered.get());
         match publish {
             Ok(()) => {
@@ -291,6 +298,7 @@ impl SnapshotStore {
                 ledger.settle_publication(
                     new_cost,
                     replaced_destination_cost.saturating_add(removed_other_cost),
+                    stale_tmp_cost,
                 );
                 Ok(PublishOutcome::Published {
                     covered: state.covered,

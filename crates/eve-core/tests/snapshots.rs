@@ -1798,3 +1798,65 @@ fn crashed_publish_scratch_does_not_block_retry_at_the_same_covered() {
         "the retry publishes the snapshot"
     );
 }
+
+#[test]
+fn stale_tmp_sweep_debits_usage_temp() {
+    // After publishing past a stale `snap-*.tmp` the ledger must
+    // debit the accounted cost from `usage.temp`, otherwise
+    // `usage.total()` overstates disk usage until the next
+    // refresh and `available()` shrinks for one cycle. A second
+    // publish at the same covered sequence is the easiest way to
+    // observe the available(): the fresh publish reserves against
+    // the now-debited ledger and succeeds.
+    let dir = root("stale-tmp-debit");
+    let raws = lifecycle_frames(&dir.join("set.segments"));
+    let refs: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+    let state = reduce_resume_state(refs, false).unwrap();
+    let (store, mut ledger) = open_store(&dir);
+    let snap_dir = dir.join("core.snapshots");
+
+    // First publish: a fresh ledger, no stale scratch yet, no temp debit.
+    let temp_before = ledger.usage().temp;
+    let _ = store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let temp_after_first = ledger.usage().temp;
+    assert_eq!(
+        temp_after_first, temp_before,
+        "a publish with no stale scratch must not change usage.temp"
+    );
+
+    // Plant a stale scratch — a real publisher would have written
+    // a handful of MB, but the cost is what matters for the ledger.
+    let stale_bytes = vec![0u8; 4096];
+    std::fs::write(snap_dir.join("snap-000007.tmp"), &stale_bytes).unwrap();
+    let stale_accounted = accounted_len(stale_bytes.len() as u64);
+    // Re-scan so the ledger knows the stale scratch exists.
+    ledger = QuotaLedger::scan(
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+        &dir,
+    )
+    .unwrap();
+    let temp_with_stale = ledger.usage().temp;
+    assert!(
+        temp_with_stale >= stale_accounted,
+        "the re-scan charges the stale scratch: {} >= {}",
+        temp_with_stale,
+        stale_accounted
+    );
+
+    // Publish again — the stale scratch is swept and debited.
+    let _ = store
+        .publish(&state, &session(), &branch(), snap_config(), &mut ledger)
+        .unwrap();
+    let temp_after_second = ledger.usage().temp;
+    assert!(
+        temp_after_second + stale_accounted <= temp_with_stale,
+        "the swept scratch is debited from usage.temp: before={} after={} stale={}",
+        temp_with_stale,
+        temp_after_second,
+        stale_accounted
+    );
+}

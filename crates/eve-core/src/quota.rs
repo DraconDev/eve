@@ -253,12 +253,25 @@ impl QuotaLedger {
     /// snapshot cost it removed and the accounted size it added; avoiding
     /// a second recursive scan means no fallible quota operation can run
     /// after the new snapshot becomes visible.
-    pub fn settle_publication(&mut self, reservation: u64, replaced_snapshot_cost: u64) {
+    ///
+    /// `removed_temp_cost` is the accounted size of any stale
+    /// `snap-*.tmp` scratch that the caller discovered on disk and
+    /// removed before publishing. Without this debit, `usage.temp`
+    /// would overstate `total()` until the next `refresh()` and
+    /// shrink `available()` for one cycle after a publish that follows
+    /// a prior crash.
+    pub fn settle_publication(
+        &mut self,
+        reservation: u64,
+        replaced_snapshot_cost: u64,
+        removed_temp_cost: u64,
+    ) {
         self.usage.snapshots = self
             .usage
             .snapshots
             .saturating_sub(replaced_snapshot_cost)
             .saturating_add(reservation);
+        self.usage.temp = self.usage.temp.saturating_sub(removed_temp_cost);
         self.reserved = self.reserved.saturating_sub(reservation);
     }
 
