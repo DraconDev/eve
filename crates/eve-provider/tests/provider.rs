@@ -776,3 +776,42 @@ fn trailing_slash_base_url_normalizes_prefix() {
         "got {raw:?}"
     );
 }
+
+/// The error body is a diagnostic, not a payload.
+///
+/// Before the fix the client read the whole declared body and
+/// truncated only what it kept, so an endpoint that named a gigabyte
+/// held the host there, reading, before it could report the status
+/// it already had. The head is now bounded by the head cap and by a
+/// peer that closes or stalls.
+#[test]
+fn an_error_body_is_bounded_by_the_head_not_by_its_declared_length() {
+    let mock = serve(move |_, stream| {
+        let mut body = b"unauthorized".to_vec();
+        body.extend(std::iter::repeat(b'x').take(100_000));
+        let head = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 1000000000\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+        // The rest of the declared body never arrives. The client
+        // must report the status it already has rather than wait for
+        // a gigabyte.
+        let mut byte = [0u8; 1];
+        let _ = stream.read(&mut byte);
+    });
+    let mut config = ProviderConfig::new(&mock.base_url, API_KEY, "mock-model");
+    // A short idle timeout keeps the fixture quick: the stall that
+    // ends the head arrives at the socket's own deadline.
+    config.idle_timeout = Duration::from_secs(2);
+    let adapter = OpenAiAdapter::new(&config).expect("mock config binds");
+    let (_, outcome) = collect(&adapter, &request(), &CancelFlag::new());
+    match outcome {
+        Err(ProviderError::Status { code, head }) => {
+            assert_eq!(code, 401);
+            assert!(head.contains("unauthorized"), "got {head:?}");
+        }
+        other => panic!("expected Status, got {other:?}"),
+    }
+}

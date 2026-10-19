@@ -40,6 +40,12 @@ pub const MAX_TIMEOUT_MS: u64 = 300_000;
 /// Output bytes scanned for nonzero-exit errors.
 pub const EXIT_HEAD_BYTES: usize = 1024;
 
+/// How long the deadline path waits for the killed child's exit
+/// before it gives up on the reap. It is a grace, not a second
+/// deadline: SIGKILL cannot be caught, so the wait is normally
+/// bounded by process death.
+const REAP_GRACE: Duration = Duration::from_secs(5);
+
 /// First non-blank output lines, sanitized to the frame layer's
 /// token alphabet (printable ASCII, no `"`/`\`, at most 896
 /// chars) so the correlated error reply always encodes.
@@ -948,11 +954,16 @@ fn spawn_reporting(
             cancel.kill_if_live();
             // SIGKILL cannot be caught: the waiter thread's send is
             // now prompt, so this recv is bounded by process death,
-            // not by the original deadline. The outer timeout caps
+            // not by the original deadline. A small fixed grace caps
             // the impossible case where the kill never lands
             // (non-unix no-op kill); then the pumps stay with the
             // orphaned child and this call fails instead of hanging.
-            let reaped = status_rx.recv_timeout(timeout.max(Duration::from_secs(5)));
+            //
+            // The grace is a grace, not a second deadline. It used to
+            // be `timeout.max(5s)`, which handed the caller its whole
+            // timeout back after that timeout had already fired: a
+            // 300 second call could hold the host for about 600.
+            let reaped = status_rx.recv_timeout(REAP_GRACE);
             if reaped.is_err() {
                 return Err(err(-32015, "io: reap failed after kill"));
             }

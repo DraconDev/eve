@@ -32,6 +32,12 @@ pub const MAX_TIMEOUT_MS: u64 = 300_000;
 /// Stderr bytes scanned for failure diagnostics.
 pub const STDERR_HEAD_BYTES: usize = 1024;
 
+/// How long the deadline path waits for the killed child's exit
+/// before it gives up on the reap. It is a grace, not a second
+/// deadline: SIGKILL cannot be caught, so the wait is normally
+/// bounded by process death.
+const REAP_GRACE: Duration = Duration::from_secs(5);
+
 fn err(code: i32, message: impl Into<String>) -> RpcError {
     RpcError {
         code,
@@ -405,9 +411,24 @@ fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<
     });
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr
-            .take((STDERR_HEAD_BYTES + 1) as u64)
-            .read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        let mut stderr = stderr;
+        // Drain the whole pipe, keeping only the head. Closing the
+        // read end at the cap would SIGPIPE the child: git dies by
+        // signal before it can write the diagnostic the head was
+        // meant to preserve, and the plugin then reports
+        // "git failed(signal)" instead of what git said. The stdout
+        // pump has the same shape, and there the oversize case is
+        // explicitly treated as a truncation.
+        while let Ok(read) = stderr.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            let room = STDERR_HEAD_BYTES.saturating_sub(buf.len());
+            if room > 0 {
+                buf.extend_from_slice(&chunk[..room.min(read)]);
+            }
+        }
         buf
     });
     let waiter = Arc::clone(&child);
@@ -480,7 +501,11 @@ fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<
             // joining them: a helper that outlived the group kill can still
             // hold these pipes open, and each pump reads a bounded number
             // of bytes and exits when its pipe closes.
-            let _ = status_rx.recv_timeout(timeout.max(Duration::from_secs(5)));
+            // A grace, not a second deadline: it used to be
+            // `timeout.max(5s)`, which handed the caller its whole
+            // timeout back after that timeout had already fired, so
+            // a 300 second call could hold the host for about 600.
+            let _ = status_rx.recv_timeout(REAP_GRACE);
             drop(out_handle);
             drop(err_handle);
             Err(err(-32021, "timeout: git child killed"))

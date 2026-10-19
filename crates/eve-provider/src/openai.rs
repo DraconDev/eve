@@ -132,6 +132,16 @@ fn transport(detail: &str) -> ProviderError {
     ProviderError::Transport(token_clean(detail, 200))
 }
 
+/// A read that timed out: the peer is slow, not gone. A diagnostic
+/// read treats it as the end of the head, not as a failure, because
+/// the status the client already has is the answer.
+fn is_stall(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
 fn io_error(error: std::io::Error) -> ProviderError {
     if error.kind() == std::io::ErrorKind::TimedOut {
         ProviderError::Timeout
@@ -374,13 +384,8 @@ impl OpenAiAdapter {
             let head = Self::read_error_body(&mut conn, chunked, content_length)?;
             return Err(ProviderError::Status { code, head });
         }
-        let body = Self::read_body_bytes(
-            &mut conn,
-            chunked,
-            content_length,
-            MAX_MODELS_BODY_BYTES,
-            false,
-        )?;
+        let body =
+            Self::read_body_bytes(&mut conn, chunked, content_length, MAX_MODELS_BODY_BYTES)?;
         self.shape.parse_models(&body)
     }
 
@@ -446,19 +451,16 @@ impl OpenAiAdapter {
         buf: &mut Vec<u8>,
         mut need: usize,
         cap: usize,
-        truncate: bool,
     ) -> Result<(), ProviderError> {
         while need > 0 {
             let piece = conn.take_exact(need.min(8192))?;
             let room = cap.saturating_sub(buf.len());
-            if !truncate && piece.len() > room {
+            if piece.len() > room {
                 return Err(ProviderError::Protocol(format!(
                     "response exceeds {cap} bytes"
                 )));
             }
-            // Truncating mode keeps a prefix and drains the rest:
-            // error bodies stay diagnostic, never fatal.
-            buf.extend_from_slice(&piece[..room.min(piece.len())]);
+            buf.extend_from_slice(&piece);
             need -= piece.len();
         }
         Ok(())
@@ -546,17 +548,106 @@ impl OpenAiAdapter {
         Ok((code, chunked, content_length))
     }
 
+    /// Reads the head of an error body.
+    ///
+    /// The head is a diagnostic: only [`MAX_STATUS_BODY_HEAD`] bytes
+    /// of it are kept, and the caller drops the connection as soon as
+    /// it has the status, so nothing has to be drained. The read is
+    /// bounded on three axes — the head cap, a peer that closes or
+    /// stalls, and the socket's own idle timeout — so an endpoint
+    /// that names a gigabyte, or drips one byte at a time, cannot
+    /// hold the host open while it answers a status the client
+    /// already has.
     fn read_error_body(
         conn: &mut Conn,
         chunked: bool,
         content_length: Option<usize>,
     ) -> Result<String, ProviderError> {
-        let bytes =
-            Self::read_body_bytes(conn, chunked, content_length, MAX_STATUS_BODY_HEAD, true)?;
+        let mut body = Vec::new();
+        if chunked {
+            // The chunk framing says how much follows, and the head
+            // is a prefix of the first chunk, so the framing is read
+            // only as far as the head needs.
+            while let Some(line) = Self::read_line_head(conn)? {
+                let Ok(line) = std::str::from_utf8(&line) else {
+                    break;
+                };
+                let size_text = line.split(';').next().unwrap_or("").trim();
+                let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                    break;
+                };
+                if size == 0 {
+                    break;
+                }
+                if !Self::read_head_bytes(conn, &mut body, size)? {
+                    break;
+                }
+                if body.len() >= MAX_STATUS_BODY_HEAD {
+                    break;
+                }
+                // The chunk's trailing CRLF.
+                if conn.read_piece_raw(2).ok().flatten().is_none() {
+                    break;
+                }
+            }
+        } else {
+            // A declared length is a hint, not a licence: the head
+            // stops at the cap whatever the endpoint declared.
+            Self::read_head_bytes(conn, &mut body, content_length.unwrap_or(usize::MAX))?;
+        }
         Ok(token_clean(
-            &String::from_utf8_lossy(&bytes),
+            &String::from_utf8_lossy(&body),
             MAX_STATUS_BODY_HEAD,
         ))
+    }
+
+    /// Reads up to `want` bytes into the head, stopping at the cap,
+    /// at `want`, at EOF, or when the peer stalls. `false` when the
+    /// peer closed or stalled before `want` bytes arrived.
+    fn read_head_bytes(
+        conn: &mut Conn,
+        body: &mut Vec<u8>,
+        want: usize,
+    ) -> Result<bool, ProviderError> {
+        while body.len() < MAX_STATUS_BODY_HEAD && (body.len() as u64) < (want as u64) {
+            match conn.read_piece_raw(8192) {
+                Ok(Some(piece)) => {
+                    let room = MAX_STATUS_BODY_HEAD.saturating_sub(body.len());
+                    body.extend_from_slice(&piece[..room.min(piece.len())]);
+                }
+                // A peer that closed or stalled ends the head: the
+                // status is the answer, and the body was only ever a
+                // diagnostic.
+                Ok(None) => return Ok(false),
+                Err(error) if is_stall(&error) => return Ok(false),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        Ok(true)
+    }
+
+    /// One CRLF-terminated line, or `None` when the peer closed or
+    /// stalled before the line arrived.
+    fn read_line_head(conn: &mut Conn) -> Result<Option<Vec<u8>>, ProviderError> {
+        let mut buf = Vec::new();
+        loop {
+            match conn.read_piece_raw(1024) {
+                Ok(Some(piece)) => {
+                    buf.extend_from_slice(&piece);
+                    if let Some(at) = buf.windows(2).position(|window| window == b"\r\n") {
+                        let line = buf[..at].to_vec();
+                        conn.push_back(&buf[at + 2..]);
+                        return Ok(Some(line));
+                    }
+                    if buf.len() > 256 {
+                        return Ok(None);
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Err(error) if is_stall(&error) => return Ok(None),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
     }
 
     /// Reads the full body honoring framing, capped at `cap`.
@@ -567,7 +658,6 @@ impl OpenAiAdapter {
         chunked: bool,
         content_length: Option<usize>,
         cap: usize,
-        truncate: bool,
     ) -> Result<Vec<u8>, ProviderError> {
         if chunked {
             let mut body = Vec::new();
@@ -585,7 +675,7 @@ impl OpenAiAdapter {
                     }
                     return Ok(body);
                 }
-                Self::read_exact_capped(conn, &mut body, size, cap, truncate)?;
+                Self::read_exact_capped(conn, &mut body, size, cap)?;
                 let crlf = conn.take_exact(2)?;
                 if crlf != *b"\r\n" {
                     return Err(ProviderError::Protocol("bad chunk framing".to_string()));
@@ -595,28 +685,22 @@ impl OpenAiAdapter {
         match content_length {
             Some(n) => {
                 let mut body = Vec::new();
-                Self::read_exact_capped(conn, &mut body, n, cap, truncate)?;
+                Self::read_exact_capped(conn, &mut body, n, cap)?;
                 Ok(body)
             }
-            // Close-delimited: read to EOF, capped (or drained past cap).
+            // Close-delimited: read to EOF, capped.
             None => {
                 let mut body = Vec::new();
                 loop {
                     match conn.read_piece(8192)? {
                         Some(piece) => {
                             let room = cap.saturating_sub(body.len());
-                            if !truncate && piece.len() > room {
+                            if piece.len() > room {
                                 return Err(ProviderError::Protocol(format!(
                                     "response exceeds {cap} bytes"
                                 )));
                             }
-                            body.extend_from_slice(&piece[..room.min(piece.len())]);
-                            if truncate && body.len() >= cap {
-                                // Prefix kept; drain to EOF so the
-                                // connection state stays clean.
-                                while conn.read_piece(8192)?.is_some() {}
-                                return Ok(body);
-                            }
+                            body.extend_from_slice(&piece);
                         }
                         None => return Ok(body),
                     }
@@ -965,8 +1049,7 @@ fn exchange(
     stream.flush().map_err(io_error)?;
     let mut conn = Conn::new(stream);
     let (status, chunked, content_length) = OpenAiAdapter::read_headers(&mut conn)?;
-    let body =
-        OpenAiAdapter::read_body_bytes(&mut conn, chunked, content_length, max_bytes, false)?;
+    let body = OpenAiAdapter::read_body_bytes(&mut conn, chunked, content_length, max_bytes)?;
     Ok(HttpResponse { status, body })
 }
 
@@ -1044,12 +1127,19 @@ impl Conn {
     /// Up to `max` bytes, buffered stock first; `None` on clean
     /// EOF (only when the buffer is empty and the peer closed).
     fn read_piece(&mut self, max: usize) -> Result<Option<Vec<u8>>, ProviderError> {
+        self.read_piece_raw(max).map_err(io_error)
+    }
+
+    /// As [`Conn::read_piece`], but the raw I/O error is returned so
+    /// a caller reading a diagnostic head can tell a peer that
+    /// stalled from one that is gone.
+    fn read_piece_raw(&mut self, max: usize) -> Result<Option<Vec<u8>>, std::io::Error> {
         if !self.buf.is_empty() {
             let n = max.min(self.buf.len());
             return Ok(Some(self.buf.drain(..n).collect()));
         }
         let mut piece = vec![0u8; max.clamp(1, 8192)];
-        let n = self.stream.read(&mut piece).map_err(io_error)?;
+        let n = self.stream.read(&mut piece)?;
         if n == 0 {
             return Ok(None);
         }
