@@ -813,7 +813,12 @@ fn is_wide(cp: u32) -> bool {
 /// count as two, narrow as one — the same column count `eve-tui`
 /// uses elsewhere, so the strip and the renderer that draws it
 /// agree on what "fits" means.
-fn display_width(text: &str) -> usize {
+///
+/// Public because the plain line editor measures the same thing: a
+/// caret placed by character count lands in the wrong cell as soon
+/// as the line holds a wide glyph, and the editor and the strip have
+/// to agree on what a column is.
+pub fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 

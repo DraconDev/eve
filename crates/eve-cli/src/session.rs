@@ -160,6 +160,17 @@ fn model_call_requires_ask(name: &str) -> bool {
     name == EDIT_TOOL
 }
 
+/// The submitted line with its leading whitespace removed.
+///
+/// A line the operator indented by accident is still a command. The
+/// dispatch sites used to test the raw buffer, so ` /help` was not a
+/// command at all: it was sent to the model as a prompt, which cost a
+/// turn and answered the wrong question. The queue runner already
+/// trims before the same test.
+fn command_line(text: &str) -> &str {
+    text.trim_start()
+}
+
 fn provider_tools(catalog: &ToolCatalog) -> Vec<eve_provider::ToolDef> {
     catalog
         .iter()
@@ -3380,8 +3391,10 @@ impl ChatSession {
         let first_line = self.view.lines().len();
         let first_call = self.calls.borrow().len();
         let mut draw = |_: &ChatView| {};
-        if text.starts_with('/') {
-            if self.run_slash(text).quit {
+        // A line the operator indented by accident is still a command.
+        let command = command_line(text);
+        if command.starts_with('/') {
+            if self.run_slash(command).quit {
                 return Ok(None);
             }
         } else {
@@ -3466,8 +3479,9 @@ impl ChatSession {
         // everything else submits a turn. `/quit` is a session-surface
         // request that has no meaning headless, so it is refused here
         // rather than silently ending a queue run.
-        if text.starts_with('/') {
-            if self.run_slash(text).quit {
+        let command = command_line(text);
+        if command.starts_with('/') {
+            if self.run_slash(command).quit {
                 return Err("cannot /quit from a headless turn".to_string());
             }
         } else {
@@ -4391,11 +4405,12 @@ impl ChatSession {
             // back to a known one. The view owns the bounded
             // buffer and the recall cursor; the session just feeds
             // it the lines it actually submitted.
-            if !text.starts_with('/') {
+            if !command_line(&text).starts_with('/') {
                 self.view.push_history(text.clone());
             }
-            if text.starts_with('/') {
-                return self.run_slash(&text);
+            let command = command_line(&text);
+            if command.starts_with('/') {
+                return self.run_slash(command);
             } else {
                 self.submit_with_pump(&text, draw, pump);
             }
@@ -4514,7 +4529,7 @@ impl ChatSession {
             return;
         }
         self.begin_turn();
-        if let Some(command) = text.strip_prefix('!') {
+        if let Some(command) = command_line(text).strip_prefix('!') {
             if command.trim().is_empty() {
                 self.view
                     .show_error("empty escape: `!command` runs a shell command");

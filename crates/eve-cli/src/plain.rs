@@ -12,6 +12,7 @@
 use crate::complete::{candidates, common_prefix, CompletionContext, History};
 use crate::paint::{board, render_reply, Palette};
 use crate::session::{ChatSession, TurnPump};
+use eve_frontend::view::display_width;
 use std::io::{BufRead, Write};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -238,6 +239,62 @@ impl Drop for TermGuard {
     }
 }
 
+/// Saved terminal state with echo turned off, restored when the guard
+/// drops.
+///
+/// This is the *other* terminal mode from [`TermGuard`]: canonical line
+/// discipline stays on, so the operator still gets line editing and
+/// Ctrl-D still means "no line", but the tty does not echo what they
+/// type. It is what a credential prompt needs — a key that reaches the
+/// screen is a key in the scrollback, in the screen share, and in the
+/// `script` transcript.
+#[derive(Debug)]
+struct EchoGuard {
+    saved: String,
+}
+
+impl EchoGuard {
+    fn enter() -> Option<Self> {
+        let saved = saved_term_state()?;
+        let status = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some(Self { saved })
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("stty")
+            .arg(&self.saved)
+            .stdin(std::process::Stdio::inherit())
+            .status();
+    }
+}
+
+/// Reads one line from the terminal with echo off.
+///
+/// Returns the line without its terminator (`Ok(Some(""))` for an empty
+/// line), or `Ok(None)` when the operator sent EOF without a line — the
+/// abort. A terminal that cannot turn echo off is an error, never a
+/// fallback to an echoing read: a key that is printed is a key that
+/// leaked, so the caller must refuse rather than degrade.
+pub(crate) fn read_secret_line() -> Result<Option<String>, String> {
+    let Some(guard) = EchoGuard::enter() else {
+        return Err("cannot turn terminal echo off for the key prompt".to_string());
+    };
+    let stdin = std::io::stdin();
+    let mut handle = stdin.lock();
+    let read = line(&mut handle);
+    drop(guard);
+    Ok(read?.map(|text| text.trim().to_string()))
+}
+
 /// Byte-wise line editor state. The buffer is `Vec<char>` so the
 /// cursor is a character index and redraw never splits UTF-8.
 #[derive(Debug)]
@@ -255,6 +312,15 @@ struct Editor {
     /// to fit one physical row so the cursor-up that follows it
     /// always lands back on the prompt line.
     width: usize,
+    /// The buffer's length in bytes. The line cap is a byte cap, like
+    /// the piped path's: the journal stores bytes, and a line of
+    /// four-byte characters is four times the bytes of the same
+    /// number of ASCII ones. Kept alongside the buffer so the cap
+    /// check stays O(1) per keystroke.
+    bytes: usize,
+    /// The stashed draft's length in bytes, kept in step with
+    /// [`Editor::draft`].
+    draft_bytes: usize,
     /// Theme painting for the prompt and suggestion menu.
     paint: Palette,
     /// Secret entry (login keys): the buffer renders as bullets,
@@ -275,6 +341,8 @@ impl Editor {
             draft: Vec::new(),
             list_rows: 0,
             width: 80,
+            bytes: 0,
+            draft_bytes: 0,
             paint: Palette::default(),
             mask: false,
             prompt_override: None,
@@ -287,9 +355,26 @@ impl Editor {
 
     fn reset(&mut self) {
         self.buffer.clear();
+        self.bytes = 0;
         self.cursor = 0;
         self.nav = None;
         self.draft.clear();
+        self.draft_bytes = 0;
+    }
+
+    /// Replaces the whole buffer, keeping the byte count in step.
+    fn set_buffer(&mut self, chars: Vec<char>) {
+        self.bytes = chars.iter().map(|ch| ch.len_utf8()).sum();
+        self.buffer = chars;
+    }
+
+    /// Removes the character at the cursor, keeping the byte count in
+    /// step.
+    fn remove_at_cursor(&mut self) {
+        if let Some(removed) = self.buffer.get(self.cursor).copied() {
+            self.buffer.remove(self.cursor);
+            self.bytes = self.bytes.saturating_sub(removed.len_utf8());
+        }
     }
 
     /// The suggestion menu for the current buffer, as plain text
@@ -319,9 +404,12 @@ impl Editor {
             return Vec::new();
         }
         const MAX_ROWS: usize = 4;
+        // Columns, not characters: a candidate holding a wide glyph
+        // occupies two cells, so a char count would leave the
+        // columns after it misaligned.
         let widest = all
             .iter()
-            .map(|candidate| candidate.chars().count())
+            .map(|candidate| display_width(candidate))
             .max()
             .unwrap_or(0);
         let column = widest + 2;
@@ -333,7 +421,7 @@ impl Editor {
                 let mut row = String::new();
                 for candidate in chunk {
                     row.push_str(candidate);
-                    for _ in candidate.chars().count()..column {
+                    for _ in display_width(candidate)..column {
                         row.push(' ');
                     }
                 }
@@ -395,7 +483,15 @@ impl Editor {
                 .map_err(|e| format!("write candidates: {e}"))?;
             self.list_rows = rows.len();
         }
-        write!(diagnostics, "\r\u{1b}[{}C", label.len() + before)
+        // The caret is placed by terminal columns, over the text that
+        // is actually on screen. A character count puts it in the
+        // wrong cell as soon as the line holds a wide glyph, and the
+        // masked prompt draws bullets rather than the buffer, so the
+        // prefix that is measured has to be the drawn one.
+        let shown_chars: Vec<char> = shown.chars().collect();
+        let drawn_prefix: String = shown_chars.iter().take(before).collect();
+        let column = display_width(&label) + display_width(&drawn_prefix);
+        write!(diagnostics, "\r\u{1b}[{}C", column)
             .and_then(|_| diagnostics.flush())
             .map_err(|e| format!("write prompt: {e}"))
     }
@@ -408,16 +504,20 @@ impl Editor {
     }
 
     fn insert(&mut self, ch: char) {
-        if self.buffer.len() >= MAX_LINE_BYTES {
+        // The cap is a byte cap, like the piped path's: the journal
+        // stores bytes, and a line of four-byte characters is four
+        // times the bytes of the same number of ASCII ones.
+        if self.bytes + ch.len_utf8() > MAX_LINE_BYTES {
             return;
         }
         self.buffer.insert(self.cursor, ch);
+        self.bytes += ch.len_utf8();
         self.cursor += 1;
     }
 
     fn recall(&mut self, entries_index: usize) {
         if let Some(entry) = self.history.entries().get(entries_index) {
-            self.buffer = entry.chars().collect();
+            self.set_buffer(entry.chars().collect());
             self.cursor = self.buffer.len();
         }
     }
@@ -430,6 +530,7 @@ impl Editor {
         match self.nav {
             None => {
                 self.draft = self.buffer.clone();
+                self.draft_bytes = self.bytes;
                 self.nav = Some(count - 1);
             }
             Some(0) => return,
@@ -447,6 +548,8 @@ impl Editor {
         if at + 1 >= self.history.entries().len() {
             self.nav = None;
             self.buffer = std::mem::take(&mut self.draft);
+            self.bytes = self.draft_bytes;
+            self.draft_bytes = 0;
             self.cursor = self.buffer.len();
         } else {
             self.nav = Some(at + 1);
@@ -502,7 +605,7 @@ impl Editor {
                 next.push_str(&replacement);
                 next.push_str(&line[cursor_byte..]);
                 let new_cursor = next[..completion.start + replacement.len()].chars().count();
-                self.buffer = next.chars().collect();
+                self.set_buffer(next.chars().collect());
                 self.cursor = new_cursor;
                 self.redraw(diagnostics, context)
             }
@@ -553,7 +656,7 @@ impl Editor {
                 0x7f | 0x08 => {
                     if self.cursor > 0 {
                         self.cursor -= 1;
-                        self.buffer.remove(self.cursor);
+                        self.remove_at_cursor();
                         self.redraw(diagnostics, context)?;
                     }
                 }
@@ -566,11 +669,17 @@ impl Editor {
                     self.redraw(diagnostics, context)?;
                 }
                 0x0b => {
+                    let removed: usize = self.buffer[self.cursor..]
+                        .iter()
+                        .map(|ch| ch.len_utf8())
+                        .sum();
                     self.buffer.truncate(self.cursor);
+                    self.bytes = self.bytes.saturating_sub(removed);
                     self.redraw(diagnostics, context)?;
                 }
                 0x15 => {
                     self.buffer.clear();
+                    self.bytes = 0;
                     self.cursor = 0;
                     self.redraw(diagnostics, context)?;
                 }
@@ -654,7 +763,7 @@ impl Editor {
                 // Delete key: ESC [ 3 ~
                 let _ = next_byte(input)?;
                 if self.cursor < self.buffer.len() {
-                    self.buffer.remove(self.cursor);
+                    self.remove_at_cursor();
                 }
                 self.redraw(diagnostics, context)
             }
@@ -781,6 +890,16 @@ pub(crate) fn run_interactive(
         // read with echo off and a Ctrl-C aborts the login the way
         // the prompt promises.
         let Some(guard) = TermGuard::enter(&saved) else {
+            // The line editor is unavailable, so the loop falls back
+            // to plain line discipline. Say so: the operator has
+            // already seen the startup board and would otherwise
+            // watch Tab completion and history stop working with no
+            // explanation.
+            let _ = writeln!(
+                diagnostics,
+                "eve: the terminal editor is unavailable here; continuing with plain line input (no completion, no history)"
+            );
+            let _ = diagnostics.flush();
             return run(chat, input, output, diagnostics, true, pump);
         };
         let edited = {
@@ -1086,6 +1205,37 @@ mod tests {
         assert_eq!(masked.text(), "./he", "a masked buffer is never completed");
     }
 
+    /// A command the operator indented by accident is still a
+    /// command. Before the fix the leading blank made the line a
+    /// prompt, so the model answered it instead of the session
+    /// running it.
+    #[test]
+    fn an_indented_slash_command_is_still_a_command() {
+        let root = eve_test_support::scratch::scratch("eve-plain-indented-command");
+        let mut chat = ChatSession::open(&root, None).expect("open session");
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        run(
+            &mut chat,
+            &mut Cursor::new(b" /help\n/quit\n"),
+            &mut output,
+            &mut diagnostics,
+            false,
+            &mut crate::session::NullPump,
+        )
+        .expect("plain loop");
+        let result = String::from_utf8(output).expect("utf8");
+        assert!(
+            !result.contains("echo:"),
+            "the indented command ran instead of being sent to the model: {result}"
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "the indented command ran without an error: {:?}",
+            String::from_utf8_lossy(&diagnostics)
+        );
+    }
+
     fn editor_ctx() -> CompletionContext {
         CompletionContext {
             commands: vec![
@@ -1096,6 +1246,64 @@ mod tests {
             ],
             ..CompletionContext::default()
         }
+    }
+
+    /// The caret is placed by terminal columns, not by character
+    /// count. A wide glyph occupies two cells, so a character count
+    /// put the caret in the wrong cell and the next keystroke
+    /// overwrote the wrong one.
+    #[test]
+    fn the_caret_is_placed_by_display_columns() {
+        let mut editor = Editor::new(History::load(None));
+        for character in "中".chars() {
+            editor.insert(character);
+        }
+        let mut out = Vec::new();
+        editor.redraw(&mut out, &editor_ctx()).expect("redraw runs");
+        let text = String::from_utf8(out).expect("utf8");
+        // The prompt label is five columns wide and the ideograph is
+        // two, so the caret belongs at column seven.
+        assert!(
+            text.contains("\u{1b}[7C"),
+            "the caret lands after the wide glyph: {text:?}"
+        );
+        assert!(
+            !text.contains("\u{1b}[6C"),
+            "the caret is not placed by character count: {text:?}"
+        );
+    }
+
+    /// The line cap is a byte cap, like the piped path's. Before the
+    /// fix the editor counted characters, so the same number of
+    /// four-byte ideographs was four times the documented limit.
+    #[test]
+    fn the_line_cap_counts_bytes_not_characters() {
+        let mut editor = Editor::new(History::load(None));
+        // Exactly the byte cap in four-byte characters.
+        for _ in 0..(MAX_LINE_BYTES / 4) {
+            editor.insert('😀');
+        }
+        assert_eq!(
+            editor.text().chars().count(),
+            MAX_LINE_BYTES / 4,
+            "the characters fit: they are exactly the byte cap"
+        );
+        // One more would cross the byte cap.
+        editor.insert('😀');
+        assert_eq!(
+            editor.text().chars().count(),
+            MAX_LINE_BYTES / 4,
+            "the byte cap stops the line before it passes the limit"
+        );
+        // And the counter stayed in step: removing one makes room for
+        // exactly one more.
+        editor.remove_at_cursor();
+        editor.insert('😀');
+        assert_eq!(
+            editor.text().chars().count(),
+            MAX_LINE_BYTES / 4,
+            "the byte count tracks the buffer through a removal"
+        );
     }
 
     #[test]

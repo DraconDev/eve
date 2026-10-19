@@ -78,6 +78,22 @@ fn shell_quote(path: &Path) -> String {
 /// `Ctrl-D` is how an operator leaves the prompt loop, so the run ends
 /// the way a real one does instead of being killed mid-line.
 fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
+    run_on_a_terminal_expecting(args, dir, "eve>", &[0x04], &[])
+}
+
+/// Runs `eve` on a real terminal, waits for `prompt` to appear, sends
+/// `keys`, and reports what the terminal showed and what the process
+/// exited with.
+///
+/// The environment list is applied to the child, so a fixture can
+/// point the credential store somewhere disposable.
+fn run_on_a_terminal_expecting(
+    args: &[&str],
+    dir: &Path,
+    prompt: &str,
+    keys: &[u8],
+    env: &[(&str, String)],
+) -> (Option<i32>, String) {
     // The pty `script` allocates has no window size of its own; the
     // prompt loop never asks, but `stty` keeps the line discipline
     // canonical so Ctrl-D means EOF the way it does on a real shell.
@@ -94,6 +110,7 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
         // -c: the command to run, on the pty script just allocated.
         .args(["-qec", &command, "/dev/null"])
         .current_dir(dir)
+        .envs(env.iter().map(|(key, value)| (key, value.as_str())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // `script`'s own stderr is inherited rather than piped. A pipe
@@ -126,20 +143,20 @@ fn run_on_a_terminal(args: &[&str], dir: &Path) -> (Option<i32>, String) {
         }
     });
 
-    // `Ctrl-D` goes out once the prompt has printed — not on a timer,
+    // The keys go out once the prompt has printed — not on a timer,
     // because a start-up that takes longer than the timer would be
     // interrupted before it ever prompted, and the fixture would be
     // asserting about a process that was still opening.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        if seen.lock().expect("seen lock").contains("eve>") {
+        if seen.lock().expect("seen lock").contains(prompt) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    if let Some(mut keys) = child.stdin.take() {
-        let _ = keys.write_all(&[0x04]);
-        let _ = keys.flush();
+    if let Some(mut keys_out) = child.stdin.take() {
+        let _ = keys_out.write_all(keys);
+        let _ = keys_out.flush();
     }
     let status = wait_bounded(&mut child);
     let _ = reader.join();
@@ -592,4 +609,43 @@ fn eve_retired_tui_and_eve_exec_stay_reachable_by_name() {
         !String::from_utf8_lossy(&exec.stderr).contains("needs a terminal"),
         "and does not answer like the terminal surface"
     );
+}
+
+/// The argv login path reads a key from a terminal without echoing it.
+///
+/// Two things were wrong before the fix. The read used the terminal's
+/// own settings, so the key was printed on the screen, kept in the
+/// scrollback and recorded in this transcript. And the read ran to
+/// EOF, so the documented "paste, then Enter" flow never completed:
+/// the keystroke the prompt labelled "abort" was the one that
+/// submitted the key.
+#[test]
+fn a_terminal_login_masks_the_key_and_completes_on_enter() {
+    if !have_script() {
+        eprintln!("skipping: script(1) is not available on this host");
+        return;
+    }
+    let dir = Scratch::new();
+    let creds = dir.path().join("credentials.env");
+    let key = "sk-login-must-not-be-echoed";
+    let mut keys = key.as_bytes().to_vec();
+    keys.push(b'\n');
+    let (status, out) = run_on_a_terminal_expecting(
+        &["login", "mock"],
+        dir.path(),
+        "paste the mock API key",
+        &keys,
+        &[("EVE_CREDENTIALS_FILE", creds.to_string_lossy().into_owned())],
+    );
+    assert_eq!(status, Some(0), "the login completed on Enter: {out}");
+    assert!(
+        !out.contains(key),
+        "the key never reached the terminal: {out}"
+    );
+    assert!(
+        out.contains("logged in as mock"),
+        "the login reported success: {out}"
+    );
+    let stored = std::fs::read_to_string(&creds).expect("the credential file exists");
+    assert!(stored.contains(key), "the key was stored: {stored}");
 }

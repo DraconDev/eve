@@ -2201,38 +2201,105 @@ fn login_key_action(provider: &str, key: &str) -> LoginKeyAction {
     }
 }
 
+/// What a credential read produced.
+#[derive(Debug, PartialEq, Eq)]
+enum LoginRead {
+    /// One line was read. It may be empty: an empty line is how a
+    /// keyless provider is told to connect without a stored key.
+    Line(String),
+    /// EOF with no line at all — the operator aborted.
+    Aborted,
+}
+
+/// What the login command does with what it read.
+#[derive(Debug, PartialEq, Eq)]
+enum LoginOutcome {
+    /// A keyless provider: connect, and store nothing.
+    ConnectKeyless,
+    /// Store this key for the provider.
+    StoreKey(String),
+    /// The key was empty for a provider that needs one.
+    RefuseEmpty,
+    /// The operator aborted before sending a line.
+    Aborted,
+}
+
+/// Turns a read into the outcome, so the policy is testable without a
+/// terminal and the terminal path and the pipe path cannot drift apart.
+fn login_outcome(provider: &str, read: LoginRead) -> LoginOutcome {
+    match read {
+        LoginRead::Aborted => LoginOutcome::Aborted,
+        LoginRead::Line(text) => {
+            let key = text.trim().to_string();
+            match login_key_action(provider, &key) {
+                LoginKeyAction::ConnectKeyless => LoginOutcome::ConnectKeyless,
+                LoginKeyAction::RefuseEmpty => LoginOutcome::RefuseEmpty,
+                LoginKeyAction::StoreKey => LoginOutcome::StoreKey(key),
+            }
+        }
+    }
+}
+
 /// `eve login <provider> [base-url]`: reads the key from stdin (one
 /// line — pipe or redirect, never argv, which leaks via `ps`) and
 /// stores it mode-0600. Prints names only, never the key.
+///
+/// A terminal reads ONE line with echo off: the key never reaches the
+/// screen, and the documented "paste, then Enter" flow completes on
+/// Enter instead of waiting for an EOF the prompt does not ask for.
+/// Ctrl-D on an empty line is the abort the prompt names. A pipe keeps
+/// the historical read-to-EOF contract, which is the form the usage
+/// line documents (`eve login <provider> < key.txt`).
 fn run_login(provider: &str, base_url: Option<&str>) {
     use std::io::{IsTerminal, Read};
-    if std::io::stdin().is_terminal() {
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
         if eve_provider::key_optional(provider) {
             eprintln!("{provider} needs no stored key: press Enter to connect directly, or paste a key to store it (Ctrl-D to abort):");
         } else {
             eprintln!("paste the {provider} API key, then Enter (Ctrl-D to abort):");
         }
     }
-    let mut input = String::new();
-    std::io::stdin()
-        .read_to_string(&mut input)
-        .unwrap_or_else(|error| {
-            eprintln!("cannot read key from stdin: {error}");
-            std::process::exit(1);
-        });
-    let key = input.lines().next().unwrap_or_default().trim().to_string();
-    drop(input);
-    match login_key_action(provider, &key) {
-        LoginKeyAction::ConnectKeyless => {
-            println!("{provider} connects with no stored key");
-            return;
+    let read = if terminal {
+        match plain::read_secret_line() {
+            Ok(Some(text)) => LoginRead::Line(text),
+            Ok(None) => LoginRead::Aborted,
+            Err(error) => {
+                eprintln!("cannot read key: {error}");
+                std::process::exit(1);
+            }
         }
-        LoginKeyAction::RefuseEmpty => {
+    } else {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .unwrap_or_else(|error| {
+                eprintln!("cannot read key from stdin: {error}");
+                std::process::exit(1);
+            });
+        // A pipe that carried nothing is an empty key, not an abort:
+        // the pipe form has no line to send, and the refusal the
+        // operator sees is the one the empty key has always produced.
+        match input.lines().next() {
+            Some(text) => LoginRead::Line(text.to_string()),
+            None => LoginRead::Line(String::new()),
+        }
+    };
+    let key = match login_outcome(provider, read) {
+        LoginOutcome::Aborted => {
+            eprintln!("login aborted: nothing stored");
+            std::process::exit(1);
+        }
+        LoginOutcome::RefuseEmpty => {
             eprintln!("empty key: nothing stored");
             std::process::exit(1);
         }
-        LoginKeyAction::StoreKey => {}
-    }
+        LoginOutcome::ConnectKeyless => {
+            println!("{provider} connects with no stored key");
+            return;
+        }
+        LoginOutcome::StoreKey(key) => key,
+    };
     let path = eve_config::credentials::default_path().unwrap_or_else(|error| {
         eprintln!("credentials path: {error}");
         std::process::exit(1);
@@ -3036,7 +3103,10 @@ fn run_models(provider: &str, force_refresh: bool) {
 #[cfg(test)]
 mod login_tests {
     use super::login_key_action;
+    use super::login_outcome;
     use super::LoginKeyAction;
+    use super::LoginOutcome;
+    use super::LoginRead;
 
     #[test]
     fn empty_paste_connects_keyless_and_refuses_keyed() {
@@ -3065,6 +3135,45 @@ mod login_tests {
                 "{provider} stores a pasted key"
             );
         }
+    }
+
+    /// The terminal path reads one line and treats EOF as the abort the
+    /// prompt names. Before the fix the read ran to EOF, so the key was
+    /// submitted only by the very keystroke the prompt labelled "abort",
+    /// and an empty line was indistinguishable from an abort.
+    #[test]
+    fn a_terminal_eof_aborts_instead_of_submitting_a_key() {
+        assert_eq!(
+            login_outcome("openai", LoginRead::Aborted),
+            LoginOutcome::Aborted,
+            "Ctrl-D with no line is the abort, not an empty key"
+        );
+        assert_eq!(
+            login_outcome("openai", LoginRead::Line(String::new())),
+            LoginOutcome::RefuseEmpty,
+            "an empty line is an empty key, which a keyed provider refuses"
+        );
+        assert_eq!(
+            login_outcome("ollama", LoginRead::Line(String::new())),
+            LoginOutcome::ConnectKeyless,
+            "an empty line is how a keyless provider is told to connect"
+        );
+        assert_eq!(
+            login_outcome("ollama", LoginRead::Aborted),
+            LoginOutcome::Aborted,
+            "a keyless provider still aborts on Ctrl-D"
+        );
+    }
+
+    /// A pasted key is stored with its surrounding whitespace gone and
+    /// nothing else changed.
+    #[test]
+    fn a_pasted_key_is_stored_trimmed() {
+        assert_eq!(
+            login_outcome("openai", LoginRead::Line("  sk-test  ".to_string())),
+            LoginOutcome::StoreKey("sk-test".to_string()),
+            "the stored key is the trimmed line"
+        );
     }
 }
 

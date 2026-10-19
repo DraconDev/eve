@@ -28,6 +28,29 @@ pub(crate) const MAX_HISTORY_LINE_BYTES: usize = 4096;
 /// `EVE_CREDENTIALS_FILE` for the credential store.
 pub(crate) const HISTORY_FILE_ENV: &str = "EVE_HISTORY_FILE";
 
+/// The offset of the first whole line in `bytes` whose tail fits in
+/// `limit` bytes.
+///
+/// The reader and the writer must agree on which end of the history
+/// file is the one that gives way. The writer drops whole lines from
+/// the front, so the newest entries are the ones it keeps; a reader
+/// that cut at a byte offset instead kept the oldest ones and threw
+/// the newest away, and the cut could land inside a multi-byte
+/// character, which then went missing with no diagnostic.
+fn whole_line_start(bytes: &[u8], limit: usize) -> usize {
+    if bytes.len() <= limit {
+        return 0;
+    }
+    let mut start = 0;
+    while bytes.len() - start > limit {
+        match bytes[start..].iter().position(|byte| *byte == b'\n') {
+            Some(at) => start += at + 1,
+            None => return bytes.len(),
+        }
+    }
+    start
+}
+
 /// Everything one Tab press may draw on, snapshotted by the session
 /// at press time so a mid-session `/model` switch or `/checkpoint`
 /// is reflected by the next line.
@@ -332,8 +355,14 @@ impl History {
         let mut entries: Vec<String> = Vec::new();
         if let Some(path) = &path {
             if let Ok(bytes) = std::fs::read(path) {
-                let bounded = &bytes[..bytes.len().min(MAX_HISTORY_BYTES)];
-                for raw in bounded.split(|byte| *byte == b'\n') {
+                // The same shape the writer uses: drop whole lines
+                // from the front until the tail fits. A byte-offset
+                // cut kept the OLDEST entries, discarded the newest
+                // ones the writer had just kept, and could land
+                // inside a multi-byte character, which then went
+                // missing with no diagnostic.
+                let start = whole_line_start(&bytes, MAX_HISTORY_BYTES);
+                for raw in bytes[start..].split(|byte| *byte == b'\n') {
                     if raw.len() > MAX_HISTORY_LINE_BYTES {
                         continue;
                     }
@@ -357,7 +386,6 @@ impl History {
     pub(crate) fn entries(&self) -> &[String] {
         &self.entries
     }
-
     /// Record one submitted line and persist best-effort. Empty,
     /// oversized, control-bearing, and credential-shaped lines are
     /// not recorded: the history file must never become a second
@@ -595,6 +623,52 @@ mod tests {
         );
         assert_eq!(common_prefix(&[]), "");
         assert_eq!(common_prefix(&["alpha".into()]), "alpha");
+    }
+
+    /// The reader and the writer must agree on which end of the
+    /// history file gives way. The writer drops whole lines from the
+    /// front, so the newest entries are the ones it keeps; a reader
+    /// that cut at a byte offset kept the oldest ones and threw the
+    /// newest away, and the cut could land inside a multi-byte
+    /// character, which then went missing with no diagnostic.
+    #[test]
+    fn the_history_reader_keeps_the_newest_entries_and_whole_lines() {
+        let dir = eve_test_support::scratch::scratch("eve-history-reader");
+        let path = dir.join("history.txt");
+        let mut text = String::new();
+        for index in 0..2000 {
+            text.push_str(&format!("{index:04} "));
+            text.push_str(&"x".repeat(40));
+            text.push('\n');
+        }
+        assert!(
+            text.len() > MAX_HISTORY_BYTES,
+            "the fixture exceeds the cap: {} bytes",
+            text.len()
+        );
+        std::fs::write(&path, &text).expect("write");
+        let history = History::load(Some(path.clone()));
+        let entries = history.entries();
+        assert!(!entries.is_empty(), "the file loads");
+        assert_eq!(
+            entries.last().map(String::as_str),
+            Some("1999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            "the newest entry survives the truncation"
+        );
+        assert_ne!(
+            entries.first().map(String::as_str),
+            Some("0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            "the oldest entry is the one that gives way"
+        );
+        // Every loaded entry is a whole line: no cut ever lands
+        // inside one.
+        for entry in entries {
+            assert_eq!(
+                entry.len(),
+                45,
+                "every loaded entry is a whole line: {entry:?}"
+            );
+        }
     }
 
     #[test]
