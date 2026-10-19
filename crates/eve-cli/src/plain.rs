@@ -766,10 +766,24 @@ pub(crate) fn run_interactive(
     let mut successful = true;
     let mut boarded = false;
     loop {
+        // The raw-mode guard is entered before the line read and
+        // held until the surface knows what to do with the line.
+        //
+        // It has to outlast the line read. A `/login` line is
+        // followed by a *second* read — the masked key prompt — and
+        // dropping the guard between the two put the terminal back
+        // in the operator's own settings for the width of two `stty`
+        // calls. In that window a Ctrl-C was not a cancel: the
+        // terminal was in canonical mode again, so the tty turned
+        // the byte into a SIGINT for the whole foreground process
+        // group. The session went down with it, and so did the shell
+        // behind it. The guard now covers both reads, so the key is
+        // read with echo off and a Ctrl-C aborts the login the way
+        // the prompt promises.
+        let Some(guard) = TermGuard::enter(&saved) else {
+            return run(chat, input, output, diagnostics, true, pump);
+        };
         let edited = {
-            let Some(_guard) = TermGuard::enter(&saved) else {
-                return run(chat, input, output, diagnostics, true, pump);
-            };
             if !boarded {
                 // First paint: the startup board (version, model,
                 // gestures) boxed in theme colors, then the hint
@@ -804,14 +818,25 @@ pub(crate) fn run_interactive(
             editor.read_line(input, diagnostics, &context)
         };
         match edited? {
-            EditedLine::Eof => return Ok(successful),
-            EditedLine::Cancelled => continue,
+            EditedLine::Eof => {
+                drop(guard);
+                return Ok(successful);
+            }
+            EditedLine::Cancelled => {
+                drop(guard);
+                continue;
+            }
             EditedLine::Line(text) => {
                 if text.trim().is_empty() {
+                    drop(guard);
                     continue;
                 }
                 match parse_login(&text) {
                     LoginArgs::Bad(usage) => {
+                        // The guard goes first: the answer is written
+                        // with a bare newline, which only lands
+                        // right in the operator's own terminal mode.
+                        drop(guard);
                         writeln!(
                             diagnostics,
                             "{}",
@@ -821,17 +846,15 @@ pub(crate) fn run_interactive(
                         continue;
                     }
                     LoginArgs::Ready(provider, base_url) => {
-                        // Masked key read under a fresh guard; the
-                        // /login line itself is never pushed to
-                        // history and never reaches the session.
-                        let key = {
-                            match TermGuard::enter(&saved) {
-                                Some(_guard) => {
-                                    editor.read_secret(input, diagnostics, &provider)?
-                                }
-                                None => line(input)?,
-                            }
-                        };
+                        // The masked read is the same interaction,
+                        // not a new one, so the guard is still held:
+                        // the key is read with echo off, and a Ctrl-C
+                        // aborts the login instead of signalling the
+                        // process group. The /login line itself is
+                        // never pushed to history and never reaches
+                        // the session.
+                        let key = editor.read_secret(input, diagnostics, &provider)?;
+                        drop(guard);
                         match key {
                             Some(key) => match do_login(chat, &provider, base_url.as_deref(), &key)
                             {
@@ -865,7 +888,11 @@ pub(crate) fn run_interactive(
                         }
                         continue;
                     }
-                    LoginArgs::NotLogin => {}
+                    LoginArgs::NotLogin => {
+                        // A turn runs in the operator's own terminal
+                        // settings, so the guard goes back first.
+                        drop(guard);
+                    }
                 }
                 editor.history.push(&text);
                 // Re-read the theme each line: a /styles switch or

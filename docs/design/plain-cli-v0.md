@@ -16,7 +16,9 @@ reference source, not an active alternative frontend.
   history file; the terminal mode required for that exists only while a
   line is read (entered and restored around each line, via the `stty`
   subprocess — the binary carries no terminal library) and is always
-  restored before a turn runs. Cursor redraws are confined to the prompt
+  restored before a turn runs. The masked key read that follows a
+  `/login` line is part of that same line read, so the mode is never
+  dropped between the two. Cursor redraws are confined to the prompt
   line being edited. When the mode cannot be entered, the loop degrades
   to plain line discipline exactly. Pipes and scripts always use plain
   line discipline, byte-for-byte as before, and write no history. The
@@ -35,7 +37,10 @@ reference source, not an active alternative frontend.
   `/login <provider>` also lives in chat: the driver prompts for the key
   masked (never a command argument, never journaled or historied), stores
   it in the 0600 credential store, and attaches the provider to the
-  running session so `/model` works without a restart.
+  running session so `/model` works without a restart. The key is read
+  inside the same terminal mode as the line that asked for it, so it is
+  never echoed and a Ctrl-C at that prompt aborts the login instead of
+  signalling the process group.
 - `eve exec` remains one-shot and pipe-safe. It does not consume additional
   piped lines as approval answers: an unresolved approval fails closed.
 - During execution, default output is limited to necessary questions and

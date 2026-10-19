@@ -21,12 +21,26 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 /// The frame size every check here is made at. Fixed, because a golden
 /// at a fixed size is reviewable and a test at "whatever the terminal
 /// happens to be" is not.
 const COLUMNS: u16 = 80;
 const ROWS: u16 = 24;
+
+/// How long a wait for evidence may take before the harness gives up
+/// and reports what it saw.
+const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the teardown waits for the surface to print its own exit
+/// status.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The key a masked-prompt case types. It is a canary, not a
+/// credential: the case asserts that this text never reaches the
+/// screen, and a real key would have no business being typed here.
+const CANARY_KEY: &str = "CANARY-KEY-4F2C-NOT-A-CREDENTIAL";
 
 /// One pty case at a time.
 ///
@@ -54,67 +68,197 @@ fn tmux() -> String {
     );
 }
 
-fn run(program: &str, args: &[&str]) -> String {
-    let output = Command::new(program)
-        .args(args)
+/// The first `stty` on PATH, as an absolute path.
+///
+/// The shims below need the real thing by name: they put a `stty` of
+/// their own in front of the PATH for the pane, and a shim that
+/// called `stty` would call itself.
+///
+/// The path is deliberately *not* canonicalized. On this platform
+/// `stty` is a symlink to the coreutils multicall, and resolving it
+/// would hand the shim a `coreutils` that no longer knows it was
+/// asked to be `stty` — a shim that fails every call leaves the
+/// surface on its non-interactive path, which is a very different
+/// surface than the one under test.
+fn real_stty() -> String {
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join("stty");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    panic!(
+        "stty not found in PATH. The interactive surface puts the terminal in raw \
+         mode through stty, and the pty gate cannot drive a terminal it cannot \
+         configure."
+    );
+}
+
+/// The pane and whatever tmux said about it. A capture of a session
+/// that is not there is an empty string, not an error, so the stderr
+/// is the only thing that says why the pane was empty.
+fn run_pane(tmux: &str, session: &str) -> (String, String) {
+    let output = Command::new(tmux)
+        .args(["capture-pane", "-p", "-t", session])
         .output()
-        .unwrap_or_else(|error| panic!("{program} failed to start: {error}"));
-    String::from_utf8_lossy(&output.stdout).into_owned()
+        .unwrap_or_else(|error| panic!("tmux capture-pane failed to start: {error}"));
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
 }
 
-/// One pty run: start the surface in a scratch directory, type a script
-/// of keys, and read the pane back.
+/// A piece of text the pane has to carry.
 ///
-/// `keys` are sent one at a time with a gap, because the surface reads a
-/// key, redraws, and only then asks for the next — a burst arrives as one
-/// paste and is answered differently than the same keys typed.
+/// The count matters: a recalled line looks exactly like the line
+/// that was submitted, so the recall is only visible as a second copy
+/// of it on the screen.
+#[derive(Clone, Copy)]
+struct Evidence {
+    text: &'static str,
+    count: usize,
+}
+
+impl Evidence {
+    fn once(text: &'static str) -> Self {
+        Self { text, count: 1 }
+    }
+
+    fn times(text: &'static str, count: usize) -> Self {
+        Self { text, count }
+    }
+}
+
+fn has_evidence(pane: &str, evidence: &[Evidence]) -> bool {
+    evidence
+        .iter()
+        .all(|want| pane.matches(want.text).count() >= want.count)
+}
+
+/// One step of the scripted interaction.
 ///
-/// The pane is captured *before* the teardown key is sent, so what is
-/// asserted is a frame the operator can see rather than whatever the
-/// terminal restored on the way out.
+/// The script is evidence-driven: a step waits for what the next one
+/// reacts to, rather than for a fixed interval. An interval is a
+/// guess about the surface's speed, and the guess is what made this
+/// group flaky.
+enum Step {
+    /// Press one key.
+    Press(&'static str),
+    /// Type text, one character at a time. A burst arrives as one
+    /// paste and is answered differently than the same keys typed.
+    Type(&'static str),
+    /// Wait for the pane to show this text.
+    Wait(&'static str),
+    /// Wait this many seconds. Only for stepping into a window the
+    /// harness has widened on purpose.
+    Sleep(f64),
+}
+
+/// What happens to the surface once the frame has been captured.
+enum Teardown {
+    /// Send Ctrl-D and read the loop's own exit status.
+    Leave,
+    /// Kill the session. The frame being asserted is the last one,
+    /// and a teardown key would erase it.
+    Keep,
+    /// Leave the loop on its own and read the exit status it printed.
+    Wait,
+}
+
+/// One pty case: what to do, and what to look for.
+struct Case<'a> {
+    /// The steps of the interaction.
+    script: &'a [Step],
+    /// Extra environment for the pane.
+    env: &'a [(&'a str, String)],
+    /// What to do with the surface after the capture.
+    teardown: Teardown,
+    /// The evidence the final capture waits for.
+    wait_for: &'a [Evidence],
+}
+
+/// One pty run: the captured frame, and what the harness learned
+/// while getting it.
 struct Run {
+    /// The frame, as the operator saw it.
     screen: Vec<String>,
+    /// The loop's own exit status, when the teardown waited for it.
     exit: i32,
-    captured_before_exit: bool,
+    /// How long the capture waited for the evidence, in seconds, and
+    /// whether the pane was empty when it gave up. An empty pane is a
+    /// session that ended, not a surface that said nothing, and the
+    /// two want different fixes.
+    waited: f64,
+    pane_empty: bool,
+    /// What tmux said about the pane.
+    pane_error: String,
 }
 
-fn run_surface(
-    name: &str,
-    dir: &Path,
-    binary: &str,
-    keys: &str,
-    keys_at: &[(&str, f64)],
-    wait_for: &[&str],
-) -> Run {
-    run_surface_leaving(name, dir, binary, keys, keys_at, true, wait_for)
-}
-
-/// `leaving` sends Ctrl-D and reads the process's own exit status.
-/// With it off, the pane is captured and the process is killed instead —
-/// which is how a fixture looks at a frame *before* the teardown erases it.
+/// Wait until the pane carries every piece of evidence, bounded.
 ///
-/// `wait_for` names the text the frame must carry before the pane is
-/// captured. The wait is for the evidence, not for an interval: the
-/// sibling fixture that drives `/quit` already waits this way, and a
-/// fixed interval reads a late reply on a busy host as a missing one.
-/// The wait is bounded well inside the pane's own lifetime, and a
-/// timeout still captures the pane, so a failure shows what was on
-/// screen rather than nothing.
-fn run_surface_leaving(
-    name: &str,
-    dir: &Path,
-    binary: &str,
-    keys: &str,
-    keys_at: &[(&str, f64)],
-    leaving: bool,
-    wait_for: &[&str],
-) -> Run {
+/// Returns the last pane, how long the wait took, whether the pane
+/// was empty, and whatever tmux said about it. A session that is
+/// gone ends the wait early: there is nothing left to wait for, and
+/// the twenty seconds of waiting for it are only a slower way to
+/// report the same dead pane.
+fn wait_for_evidence(
+    tmux: &str,
+    session: &str,
+    evidence: &[Evidence],
+    timeout: Duration,
+) -> (String, f64, bool, String) {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        let (text, error) = run_pane(tmux, session);
+        if has_evidence(&text, evidence) || !error.is_empty() || Instant::now() >= deadline {
+            let empty = text.is_empty();
+            return (text, started.elapsed().as_secs_f64(), empty, error);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Wait for the surface to print its own exit status into the pane.
+fn wait_for_exit(tmux: &str, session: &str) -> i32 {
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        let (text, _) = run_pane(tmux, session);
+        if let Some(index) = text.find("__EVE_EXIT__") {
+            let rest = &text[index + "__EVE_EXIT__".len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            return digits.parse().unwrap_or(-1);
+        }
+    }
+    -1
+}
+
+fn run_surface(name: &str, dir: &Path, binary: &str, case: Case<'_>) -> Run {
     let tmux = tmux();
     let _serial = PTY_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let session = format!("eve-pty-{name}-{}", std::process::id());
     let _ = Command::new(&tmux)
         .args(["kill-session", "-t", &session])
         .output();
+    // A failure must not leave a stray session behind the suite: a
+    // pane that outlives its case keeps a terminal, a surface, and a
+    // shell alive for the rest of the run.
+    struct Guard<'a> {
+        tmux: &'a str,
+        session: String,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.tmux)
+                .args(["kill-session", "-t", &self.session])
+                .output();
+        }
+    }
+    let _guard = Guard {
+        tmux: &tmux,
+        session: session.clone(),
+    };
     std::fs::create_dir_all(dir).expect("the scratch session directory is created");
 
     // tmux runs the pane from its own working directory, so the binary
@@ -126,9 +270,17 @@ fn run_surface_leaving(
         .into_owned();
     let dir = dir.canonicalize().expect("the scratch directory exists");
     let dir = dir.to_string_lossy().into_owned();
-    let script = format!(
-        "cd {dir} && EVE_HISTORY_FILE={dir}/history.txt {binary} chat; printf '__EVE_EXIT__%d__' $?; sleep 60"
-    );
+
+    let mut environment = format!("EVE_HISTORY_FILE={dir}/history.txt");
+    for (key, value) in case.env {
+        environment.push_str(&format!(" {key}={value}"));
+    }
+    // The trailing `sleep` in the pane script is the session's
+    // lifetime, and it has to outlast every wait this harness makes:
+    // a session that ends first takes its pane with it, and a capture
+    // of a gone pane is an empty string rather than an error.
+    let script =
+        format!("cd {dir} && {environment} {binary} chat; printf '__EVE_EXIT__%d__' $?; sleep 300");
 
     let started = Command::new(&tmux)
         .args([
@@ -159,89 +311,76 @@ fn run_surface_leaving(
             .args(["send-keys", "-t", &session, keys_to_send])
             .output();
     };
-    let pane = || run(&tmux, &["capture-pane", "-p", "-t", &session]);
 
     // Wait for the prompt instead of sleeping a fixed interval: the
     // surface is ready when it prompts, and a key typed at an empty
-    // pane lands in the shell behind it. The sibling fixture that
-    // drives `/quit` already waits this way; the shared helper did
-    // not, so a cold binary on a loaded host was read as a missing
-    // reply rather than as a late one.
+    // pane lands in the shell behind it.
     let mut prompted = false;
     for _ in 0..80 {
-        if pane().contains("eve>") {
+        if run_pane(&tmux, &session).0.contains("eve>") {
             prompted = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(250));
     }
     assert!(
         prompted,
         "the loop never prompted, so the keys may have been typed into the \
          shell instead of the loop:\n{}",
-        pane()
+        run_pane(&tmux, &session).0
     );
 
-    let mut elapsed = 0.0f64;
-    for character in keys.chars() {
-        send(&character.to_string());
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        elapsed += 0.06;
-    }
-    for (key, at) in keys_at {
-        let wait = (*at - elapsed).max(0.0);
-        std::thread::sleep(std::time::Duration::from_secs_f64(wait));
-        send(key);
-        elapsed = *at + 0.3;
+    for step in case.script {
+        match *step {
+            Step::Press(key) => send(key),
+            Step::Type(text) => {
+                for character in text.chars() {
+                    send(&character.to_string());
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            Step::Wait(shows) => {
+                let (text, waited, empty, error) =
+                    wait_for_evidence(&tmux, &session, &[Evidence::once(shows)], EVIDENCE_TIMEOUT);
+                assert!(
+                    !empty && has_evidence(&text, &[Evidence::once(shows)]),
+                    "the pane never showed {shows:?} \
+                     (waited {waited:.1}s, pane empty: {empty}, tmux said: {error:?}):\n{text}"
+                );
+            }
+            Step::Sleep(seconds) => std::thread::sleep(Duration::from_secs_f64(seconds)),
+        }
     }
 
     // Let the last frame land before looking at it. This is deliberately
     // before the teardown: a pane captured after the surface has left
     // shows the shell that replaced it, which is how a fixture ends up
     // asserting about the wrong thing entirely.
-    let mut text = pane();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !wait_for.iter().all(|needle| text.contains(needle))
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        text = pane();
-    }
+    let (text, waited, pane_empty, pane_error) =
+        wait_for_evidence(&tmux, &session, case.wait_for, EVIDENCE_TIMEOUT);
     let screen: Vec<String> = text.lines().map(str::to_string).collect();
 
-    if !leaving {
-        let _ = Command::new(&tmux)
-            .args(["kill-session", "-t", &session])
-            .output();
-        return Run {
-            screen,
-            exit: 0,
-            captured_before_exit: false,
-        };
-    }
-
-    // Now leave, and read the exit status the pane printed. The poll
-    // is long enough for a loaded host to finish the turn the teardown
-    // interrupted.
-    send("C-d");
-    let mut exit = -1;
-    for _ in 0..120 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let pane = run(&tmux, &["capture-pane", "-p", "-t", &session]);
-        if let Some(index) = pane.find("__EVE_EXIT__") {
-            let rest = &pane[index + "__EVE_EXIT__".len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            exit = digits.parse().unwrap_or(-1);
-            break;
+    let exit = match case.teardown {
+        Teardown::Keep => -1,
+        Teardown::Leave => {
+            send("C-d");
+            wait_for_exit(&tmux, &session)
         }
-    }
+        Teardown::Wait => wait_for_exit(&tmux, &session),
+    };
+    // The session goes either way: the pane belongs to the harness,
+    // and a stray session outlives the case that made it. The guard
+    // sees to it even when an assertion unwinds past this point.
     let _ = Command::new(&tmux)
         .args(["kill-session", "-t", &session])
         .output();
+
     Run {
         screen,
         exit,
-        captured_before_exit: true,
+        waited,
+        pane_empty,
+        pane_error,
     }
 }
 
@@ -252,6 +391,97 @@ fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("eve-pty-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// Write a `stty` shim and return the directory it lives in.
+///
+/// The shim is what the pane finds as `stty`: the surface configures
+/// the terminal through it, so a shim can widen the window the
+/// surface is vulnerable in, or make one of its calls fail.
+fn write_shim(dir: &Path, script: &str) -> PathBuf {
+    let shim = dir.join("shim");
+    std::fs::create_dir_all(&shim).expect("the shim directory is created");
+    let path = shim.join("stty");
+    std::fs::write(&path, script).expect("the stty shim is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("the stty shim is executable");
+    }
+    shim
+}
+
+/// A `stty` that lingers after every mode change.
+///
+/// The surface puts the terminal in raw mode for the line it is
+/// reading and restores the operator's own settings when the line is
+/// done. A `/login` line is followed by a second read — the masked key
+/// prompt — and the surface has to stay in raw mode across the two.
+/// If it does not, the terminal is briefly back in canonical mode,
+/// and a Ctrl-C that lands in that gap is not a cancel: the tty turns
+/// it into a SIGINT for the whole foreground process group.
+///
+/// The gap is a couple of milliseconds wide, which is not something a
+/// test can aim at. This shim makes it wide: it runs the real `stty`
+/// first and *then* lingers, so the surface sits in the operator's
+/// settings for a whole second after every mode change. A Ctrl-C
+/// stepped into that window lands in it on purpose.
+fn stty_shim(dir: &Path) -> PathBuf {
+    let real = real_stty();
+    let script = [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  -g|size) exec {real} \"$@\" ;;",
+        "esac",
+        "{real} \"$@\" || exit $?",
+        "sleep 1",
+        "",
+    ]
+    .iter()
+    .map(|line| line.replace("{real}", &real))
+    .collect::<Vec<_>>()
+    .join("\n");
+    write_shim(dir, &script)
+}
+
+/// A `stty` that refuses the second raw-mode request.
+///
+/// The surface asks for raw mode once per edited line. The masked key
+/// read used to ask for it a second time, and when that second
+/// request failed it fell back to reading the key with a plain line
+/// read — in the operator's own terminal mode, where the tty echoes
+/// what is typed. A key that reaches the screen in cleartext is a
+/// credential in the scrollback.
+///
+/// This shim counts its raw-mode requests and refuses the second one,
+/// so the case can watch what the surface does with a terminal it
+/// cannot put into raw mode.
+fn stty_shim_refusing_second_raw(dir: &Path) -> PathBuf {
+    let real = real_stty();
+    let counter = dir.join("raw-count");
+    let script = [
+        "#!/bin/sh",
+        "case \"$1\" in",
+        "  -g|size) exec {real} \"$@\" ;;",
+        "  raw)",
+        "    count=$(cat \"{counter}\" 2>/dev/null || echo 0)",
+        "    count=$((count + 1))",
+        "    echo \"$count\" > \"{counter}\"",
+        "    if [ \"$count\" -eq 2 ]; then exit 1; fi",
+        "    ;;",
+        "esac",
+        "{real} \"$@\" || exit $?",
+        "",
+    ]
+    .iter()
+    .map(|line| {
+        line.replace("{real}", &real)
+            .replace("{counter}", &counter.to_string_lossy())
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    write_shim(dir, &script)
 }
 
 /// The prompt loop answers on a real terminal and leaves cleanly
@@ -268,9 +498,16 @@ fn the_prompt_loop_answers_on_a_real_terminal_and_leaves_cleanly() {
         "open",
         &scratch("open"),
         env!("CARGO_BIN_EXE_eve"),
-        "hello",
-        &[("Enter", 0.6)],
-        &["echo: hello"],
+        Case {
+            script: &[
+                Step::Type("hello"),
+                Step::Wait("eve> hello"),
+                Step::Press("Enter"),
+            ],
+            env: &[],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("echo: hello")],
+        },
     );
     assert_eq!(
         run.exit,
@@ -297,122 +534,28 @@ fn the_prompt_loop_answers_on_a_real_terminal_and_leaves_cleanly() {
 /// from the pane's own printed value, so a loop that exited via a
 /// different route would print a different number and fail here
 /// rather than pass by luck.
-///
-/// Its own run rather than a `run_surface` variant: the helper
-/// hard-codes `C-d` as its teardown key, and a fixture that sent
-/// `/quit` would then send `C-d` into the pane the command had
-/// already emptied.
 #[test]
 fn slash_quit_leaves_the_loop_with_status_zero() {
-    let tmux = tmux();
-    let _serial = PTY_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let binary = Path::new(env!("CARGO_BIN_EXE_eve"))
-        .canonicalize()
-        .expect("the eve binary exists")
-        .to_string_lossy()
-        .into_owned();
-    let dir = scratch("quit");
-    std::fs::create_dir_all(&dir).expect("the scratch session directory is created");
-    let session = format!("eve-pty-quit-{}", std::process::id());
-    let _ = Command::new(&tmux)
-        .args(["kill-session", "-t", &session])
-        .output();
-    let dir = dir.canonicalize().expect("the scratch directory exists");
-    let dir = dir.to_string_lossy().into_owned();
-    let script = format!(
-        "cd {dir} && EVE_HISTORY_FILE={dir}/history.txt {binary} chat; printf '__EVE_EXIT__%d__' $?; sleep 60"
+    let run = run_surface(
+        "quit",
+        &scratch("quit"),
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("/quit"),
+                Step::Wait("eve> /quit"),
+                Step::Press("Enter"),
+            ],
+            env: &[],
+            teardown: Teardown::Wait,
+            wait_for: &[Evidence::once("__EVE_EXIT__")],
+        },
     );
-
-    let started = Command::new(&tmux)
-        .args([
-            "new-session",
-            "-d",
-            "-s",
-            &session,
-            "-x",
-            &COLUMNS.to_string(),
-            "-y",
-            &ROWS.to_string(),
-            "-c",
-            &dir,
-            "sh",
-            "-c",
-            &script,
-        ])
-        .output()
-        .expect("tmux starts a detached session");
-    assert!(
-        started.status.success(),
-        "tmux refused to start the loop: {}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    // A failure must not leave a stray server entry behind the suite.
-    struct Guard<'a> {
-        tmux: &'a str,
-        session: String,
-    }
-    impl Drop for Guard<'_> {
-        fn drop(&mut self) {
-            let _ = Command::new(self.tmux)
-                .args(["kill-session", "-t", &self.session])
-                .output();
-        }
-    }
-    let _guard = Guard {
-        tmux: &tmux,
-        session: session.clone(),
-    };
-
-    let send = |keys_to_send: &str| {
-        let _ = Command::new(&tmux)
-            .args(["send-keys", "-t", &session, keys_to_send])
-            .output();
-    };
-    // Wait for the prompt instead of sleeping a fixed interval: a
-    // cold binary prompts when it is ready, and a `/quit` typed at
-    // an empty pane can land in the shell behind it.
-    let pane = || run(&tmux, &["capture-pane", "-p", "-t", &session]);
-    let mut prompted = false;
-    for _ in 0..80 {
-        let text = pane();
-        if text.contains("eve>") {
-            prompted = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-    assert!(
-        prompted,
-        "the loop never prompted, so `/quit` may have been typed \
-         into the shell instead of the loop:\n{}",
-        pane()
-    );
-
-    // The command is typed a character at a time, the way the helper
-    // sends its own scripts: a burst arrives as one paste and is
-    // answered differently than the same keys typed.
-    for character in "/quit".chars() {
-        send(&character.to_string());
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    }
-    send("Enter");
-
-    let mut exit = -1;
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let text = pane();
-        if let Some(index) = text.find("__EVE_EXIT__") {
-            let rest = &text[index + "__EVE_EXIT__".len()..];
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            exit = digits.parse().unwrap_or(-1);
-            break;
-        }
-    }
     assert_eq!(
-        exit,
+        run.exit,
         0,
         "`/quit` left the loop with status 0; the pane was:\n{}",
-        pane()
+        run.screen.join("\n")
     );
 }
 
@@ -425,19 +568,25 @@ fn slash_quit_leaves_the_loop_with_status_zero() {
 /// in canonical mode the Tab byte would sit in the line buffer
 /// until Enter, and over a pipe there is no Tab at all. The pane
 /// is captured with the completed line still on the prompt
-/// (`leaving=false`), because the helper's Ctrl-D teardown would
+/// (`Teardown::Keep`), because the helper's Ctrl-D teardown would
 /// be correct editor behavior (ignored on a non-empty line) and
 /// still erase the frame being asserted.
 #[test]
 fn tab_completes_a_partial_slash_command_on_a_real_terminal() {
-    let run = run_surface_leaving(
+    let run = run_surface(
         "tab",
         &scratch("tab"),
         env!("CARGO_BIN_EXE_eve"),
-        "/mod",
-        &[("Tab", 0.6)],
-        false,
-        &["eve> /model"],
+        Case {
+            script: &[
+                Step::Type("/mod"),
+                Step::Wait("eve> /mod"),
+                Step::Press("Tab"),
+            ],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("eve> /model")],
+        },
     );
     let pane = run.screen.join("\n");
     assert!(
@@ -457,14 +606,16 @@ fn tab_completes_a_partial_slash_command_on_a_real_terminal() {
 /// `/model` on its own line proves the auto-shown list rendered.
 #[test]
 fn typing_a_slash_command_shows_options_without_tab() {
-    let run = run_surface_leaving(
+    let run = run_surface(
         "opts",
         &scratch("opts"),
         env!("CARGO_BIN_EXE_eve"),
-        "/mo",
-        &[],
-        false,
-        &["▌"],
+        Case {
+            script: &[Step::Type("/mo")],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("▌")],
+        },
     );
     let pane = run.screen.join("\n");
     assert!(
@@ -480,14 +631,20 @@ fn typing_a_slash_command_shows_options_without_tab() {
 /// the visibility layer pipes never see.
 #[test]
 fn startup_board_and_pretty_boards_render_on_a_real_terminal() {
-    let run = run_surface_leaving(
+    let run = run_surface(
         "board",
         &scratch("board"),
         env!("CARGO_BIN_EXE_eve"),
-        "/status",
-        &[("Enter", 1.5)],
-        false,
-        &["▌ posture:"],
+        Case {
+            script: &[
+                Step::Type("/status"),
+                Step::Wait("eve> /status"),
+                Step::Press("Enter"),
+            ],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("▌ posture:")],
+        },
     );
     let pane = run.screen.join("\n");
     assert!(
@@ -503,25 +660,174 @@ fn startup_board_and_pretty_boards_render_on_a_real_terminal() {
 /// In-chat `/login` prompts for a masked key and Ctrl-C aborts
 /// it cleanly — the login the startup board points at, available
 /// without leaving the session.
+///
+/// The credential store is pointed at a scratch file: this case
+/// aborts the login, so nothing should be written, and a fixture
+/// that stores a key in the operator's real store because it
+/// misfired is not a fixture worth having.
 #[test]
 fn in_chat_login_masks_the_key_and_ctrl_c_aborts() {
-    let run = run_surface_leaving(
+    let dir = scratch("login");
+    let credentials = dir.join("credentials.env");
+    let run = run_surface(
         "login",
-        &scratch("login"),
+        &dir,
         env!("CARGO_BIN_EXE_eve"),
-        "/login minimax",
-        &[("Enter", 1.2), ("C-c", 1.2)],
-        false,
-        &["minimax key:", "login aborted: nothing stored"],
+        Case {
+            script: &[
+                Step::Type("/login minimax"),
+                Step::Wait("eve> /login minimax"),
+                Step::Press("Enter"),
+                Step::Wait("minimax key:"),
+                Step::Press("C-c"),
+            ],
+            env: &[(
+                "EVE_CREDENTIALS_FILE",
+                credentials.to_string_lossy().into_owned(),
+            )],
+            teardown: Teardown::Keep,
+            wait_for: &[
+                Evidence::once("minimax key:"),
+                Evidence::once("login aborted: nothing stored"),
+            ],
+        },
     );
     let pane = run.screen.join("\n");
     assert!(
         pane.contains("minimax key:"),
-        "the masked key prompt appears:\n{pane}"
+        "the masked key prompt appears (waited {:.1}s, pane empty: {}, tmux said: {:?}):\n{pane}",
+        run.waited,
+        run.pane_empty,
+        run.pane_error
     );
     assert!(
         pane.contains("login aborted: nothing stored"),
         "Ctrl-C aborts the login:\n{pane}"
+    );
+    assert!(
+        !run.pane_empty && run.pane_error.is_empty(),
+        "the session survived the abort (waited {:.1}s, tmux said: {:?}):\n{pane}",
+        run.waited,
+        run.pane_error
+    );
+    assert!(!credentials.exists(), "an aborted login stores nothing");
+}
+
+/// A Ctrl-C that lands while the surface is between the submitted
+/// line and the masked key prompt aborts the login; it does not
+/// take the session down.
+///
+/// This is the transition, not the prompt. The surface reads the
+/// `/login` line, and then reads the key behind a mask — two reads,
+/// one interaction. If the terminal is back in the operator's own
+/// settings between them, a Ctrl-C there is not a cancel: the tty
+/// turns the byte into a SIGINT for the foreground process group,
+/// and the session goes down with the shell behind it.
+///
+/// The gap is milliseconds wide, so the pane runs against a `stty`
+/// that lingers after every mode change and makes the window a
+/// second long. The Ctrl-C is stepped into that window, and the
+/// case fails if the session dies: a cancel that takes the
+/// operator's session with it is not a cancel.
+#[test]
+fn a_ctrl_c_in_the_login_transition_aborts_the_login_and_keeps_the_session() {
+    let dir = scratch("transition");
+    let credentials = dir.join("credentials.env");
+    let shim = stty_shim(&dir);
+    let run = run_surface(
+        "transition",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("/login minimax"),
+                Step::Wait("eve> /login minimax"),
+                Step::Press("Enter"),
+                // Into the window the shim opened: the surface is
+                // between the two reads, with the terminal back in
+                // the operator's settings, for a whole second.
+                Step::Sleep(0.3),
+                Step::Press("C-c"),
+            ],
+            env: &[
+                ("PATH", format!("{}:$PATH", shim.display())),
+                (
+                    "EVE_CREDENTIALS_FILE",
+                    credentials.to_string_lossy().into_owned(),
+                ),
+            ],
+            teardown: Teardown::Keep,
+            wait_for: &[
+                Evidence::once("minimax key:"),
+                Evidence::once("login aborted: nothing stored"),
+            ],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        !run.pane_empty && run.pane_error.is_empty(),
+        "the session survived a Ctrl-C in the login transition \
+         (waited {:.1}s, tmux said: {:?}):\n{pane}",
+        run.waited,
+        run.pane_error
+    );
+    assert!(
+        pane.contains("login aborted: nothing stored"),
+        "the Ctrl-C aborted the login instead of signalling the process group:\n{pane}"
+    );
+    assert!(!credentials.exists(), "an aborted login stores nothing");
+}
+
+/// The masked key prompt never puts the key on the screen, even
+/// when the surface cannot put the terminal into raw mode for it.
+///
+/// The surface asks for raw mode once per edited line. The masked
+/// key read used to ask for it a second time, and when that second
+/// request failed it fell back to reading the key with a plain line
+/// read — in the operator's own terminal mode, where the tty echoes
+/// what is typed. A key that reaches the screen in cleartext is a
+/// credential in the scrollback.
+///
+/// The pane runs against a `stty` that refuses the second raw-mode
+/// request, and the case types a canary: it must not reach the
+/// screen.
+#[test]
+fn the_masked_key_prompt_never_echoes_the_key() {
+    let dir = scratch("masked");
+    let credentials = dir.join("credentials.env");
+    let shim = stty_shim_refusing_second_raw(&dir);
+    let run = run_surface(
+        "masked",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("/login minimax"),
+                Step::Wait("eve> /login minimax"),
+                Step::Press("Enter"),
+                Step::Wait("minimax key:"),
+                Step::Type(CANARY_KEY),
+                Step::Press("Enter"),
+            ],
+            env: &[
+                ("PATH", format!("{}:$PATH", shim.display())),
+                (
+                    "EVE_CREDENTIALS_FILE",
+                    credentials.to_string_lossy().into_owned(),
+                ),
+            ],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::once("minimax key:")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        !pane.contains(CANARY_KEY),
+        "the key was not echoed on the screen (waited {:.1}s, pane empty: {}, \
+         tmux said: {:?}):\n{pane}",
+        run.waited,
+        run.pane_empty,
+        run.pane_error
     );
 }
 
@@ -532,20 +838,32 @@ fn in_chat_login_masks_the_key_and_ctrl_c_aborts() {
 /// history is a record of everything the operator asked, so its
 /// mode is asserted here, at the surface that creates it, rather
 /// than only in the store's unit tests. The run is killed after
-/// capture (`leaving=false`) so the recalled line stays on the
+/// capture (`Teardown::Keep`) so the recalled line stays on the
 /// prompt being asserted; the history file was written at submit
 /// time, before the kill.
+///
+/// The recall is only visible as a *second* copy of the submitted
+/// line: the prompt it was submitted on still reads `eve> hello`,
+/// and so does the prompt it was recalled onto.
 #[test]
 fn up_arrow_recalls_history_and_the_history_file_is_owner_only() {
     let dir = scratch("hist");
-    let run = run_surface_leaving(
+    let run = run_surface(
         "hist",
         &dir,
         env!("CARGO_BIN_EXE_eve"),
-        "hello",
-        &[("Enter", 0.6), ("Up", 3.0)],
-        false,
-        &["eve> hello"],
+        Case {
+            script: &[
+                Step::Type("hello"),
+                Step::Wait("eve> hello"),
+                Step::Press("Enter"),
+                Step::Wait("echo: hello"),
+                Step::Press("Up"),
+            ],
+            env: &[],
+            teardown: Teardown::Keep,
+            wait_for: &[Evidence::times("eve> hello", 2)],
+        },
     );
     let pane = run.screen.join("\n");
     let last_prompt = run
