@@ -573,44 +573,59 @@ fn kill_group_if_live(child: &SharedChild) -> bool {
     true
 }
 
-/// Counter of group signals attempted, for the discriminating
-/// regression test in `tests/sh.rs`. It counts *attempts*, not
-/// deliveries: `kill_process_group`'s return is deliberately
-/// discarded, so a probe on the child cannot distinguish a signal
-/// that was sent from one that found nothing. A test counter is
+/// Counters of group signals attempted, one per process group, for the
+/// discriminating regression test in `tests/sh.rs`. It counts
+/// *attempts*, not deliveries: `kill_process_group`'s return is
+/// deliberately discarded, so a probe on the child cannot distinguish a
+/// signal that was sent from one that found nothing. A test counter is
 /// what makes the gate's behaviour observable.
+///
+/// The count is per group rather than one running total because the
+/// test binary runs its cases in parallel: a sibling case that cancels
+/// or times out a call signals *its own* group, and a single total
+/// cannot tell that apart from the signal the fixture is asserting
+/// about. With one total the fixture was a coin toss — it passed or
+/// failed on whether a sibling happened to signal in the same window.
 #[doc(hidden)]
-pub static GROUP_SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static GROUP_SIGNALS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u32, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Reads the group-signal counter. The counter is test-only
-/// bookkeeping that no production path reads, so exposing it costs
-/// nothing; it is marked `#[doc(hidden)]` accordingly.
+/// Reads the group-signal counter for one process group. The counter
+/// is test-only bookkeeping that no production path reads, so exposing
+/// it costs nothing; it is marked `#[doc(hidden)]` accordingly.
 #[doc(hidden)]
-pub fn group_signals() -> usize {
-    GROUP_SIGNALS.load(std::sync::atomic::Ordering::SeqCst)
+pub fn group_signals(group: u32) -> usize {
+    GROUP_SIGNALS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&group)
+        .copied()
+        .unwrap_or(0)
 }
 
-/// Resets the group-signal counter to zero. `#[doc(hidden)]` test
-/// bookkeeping, as with [`group_signals`].
-#[doc(hidden)]
-pub fn reset_group_signals() {
-    GROUP_SIGNALS.store(0, std::sync::atomic::Ordering::SeqCst);
+/// Records one attempted group signal for `group`.
+fn count_group_signal(group: u32) {
+    let mut counts = GROUP_SIGNALS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let count = counts.entry(group).or_insert(0);
+    *count += 1;
 }
 
 /// Sends `SIGKILL` to the whole process group. ESRCH (already gone)
 /// is fine; the return is informational only.
 #[cfg(unix)]
 fn kill_group(pid: u32) {
-    GROUP_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    count_group_signal(pid);
     if let Some(pid) = Pid::from_raw(pid as i32) {
         let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pid: u32) {
-    GROUP_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _ = _pid;
+fn kill_group(pid: u32) {
+    count_group_signal(pid);
 }
 
 fn pump(

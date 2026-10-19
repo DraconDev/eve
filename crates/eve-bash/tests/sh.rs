@@ -1075,8 +1075,7 @@ fn an_argv_with_a_space_runs_verbatim_in_a_workdir_with_a_space() {
 /// test is not vacuous in the other direction.
 #[test]
 fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
-    use eve_bash::{group_signals, reset_group_signals};
-    reset_group_signals();
+    use eve_bash::group_signals;
 
     // Cell 1: a reaped child must not have its group signalled.
     // The child is spawned, reaped by the test, and installed via
@@ -1103,7 +1102,7 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
     cancel.mark_reaped();
     cancel.cancel();
     assert_eq!(
-        group_signals(),
+        group_signals(spent_pid),
         0,
         "a reaped child's group is never signalled; the counter is the \
          discriminator, because an outcome probe would see a zombie as alive"
@@ -1112,7 +1111,6 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
     // Cell 2: the same gate is not vacuous — a live child is
     // signalled exactly once, which is what makes cell 1 a real
     // assertion rather than a constant.
-    reset_group_signals();
     // A fresh handle: cell 1's `cancel` is reaped by construction, and
     // cell 2 must exercise an *unreaped* child through the same gate.
     let cancel2 = eve_bash::CancelState::new();
@@ -1128,7 +1126,7 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
     cancel2.install_live_child(live, live_pid);
     cancel2.cancel();
     assert_eq!(
-        group_signals(),
+        group_signals(live_pid),
         1,
         "a live child's group is signalled once, so cell 1 is a real gate"
     );
@@ -1142,7 +1140,6 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
     // exit is visible to `try_wait` while the flag is silent, so this
     // cell fails if the `try_wait` check is removed even though the
     // flag path above stays green.
-    reset_group_signals();
     let cancel3 = eve_bash::CancelState::new();
     let mut spent3 = std::process::Command::new("true")
         .process_group(0)
@@ -1163,7 +1160,7 @@ fn a_cancel_after_the_reaped_child_the_group_signal_is_not_attempted() {
     );
     cancel3.cancel();
     assert_eq!(
-        group_signals(),
+        group_signals(spent_pid3),
         0,
         "an exited child whose reaped flag has not been stored yet still \
          has its pid held by the OS, so its group id must not be signalled"
