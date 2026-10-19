@@ -10,7 +10,7 @@ reproducible via `dist/` scripts).
 bash dist/package.sh /tmp/eve51-dist   # native tarball + WASM bundle + SHA256SUMS
 bash dist/smoke.sh /tmp/eve51-dist     # checksums, version probe, preamble, notices, install channel
 bash scripts/verify.sh all             # fmt, check, clippy, test, msrv, lints
-bash scripts/test-gates.sh             # 20 negative gate-fixture cases
+bash scripts/test-gates.sh             # 21 negative gate-fixture cases
 ```
 
 All commands offline (`--locked`, vendored sources) except the
@@ -33,7 +33,7 @@ pre-installed toolchains they invoke.
 | `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 434 passed, 110 suites |
 | `verify.sh msrv` (declared MSRV 1.95) | PASS |
 | `verify.sh lints` (workspace lint inheritance) | PASS |
-| `test-gates.sh` negative fixtures | PASS — 20 cases |
+| `test-gates.sh` negative fixtures | PASS — 21 cases |
 | `dist/smoke.sh` on packaged bundles | PASS — checksums OK, `eve 0.1.0` probe, WASM preamble OK, install channel OK |
 | `eve-cli/tests/package.rs` (in-suite packaging smoke) | PASS (within workspace test count) |
 

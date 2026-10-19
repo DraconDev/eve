@@ -166,6 +166,20 @@ printf -- '- [x] FIX: MEDIUM: unproven fix-site probe (%s,%s) — fixed in 7e4f6
     > "$work/unproven-site-ledger.md"
 ledger_expect_failure "$work/unproven-site-ledger.md" \
     'names a fix site no cited commit changed: crates/eve-cli/src/queue.rs'
+# A finding whose fix DELETED the file it names must still be
+# attributable. The file is absent from the working tree, so the
+# existence test used to drop it from the cited set and the entry
+# was checked against nothing: the gate's PASS for it proved
+# nothing. The deletion is attributed the way any other change is,
+# and a citation of the wrong commit is refused.
+printf -- '- [x] FIX: LOW: the tracked root file is referenced by nothing (hard) — fixed in 3d293dcc\n' \
+    > "$work/deleted-file-ledger.md"
+ledger_expect_failure "$work/deleted-file-ledger.md" \
+    'not changed by any cited commit: hard'
+printf -- '- [x] FIX: LOW: the tracked root file is referenced by nothing (hard) — fixed in df2554dd\n' \
+    > "$work/deleted-file-ledger.md"
+ledger_expect_pass "$work/deleted-file-ledger.md" \
+    "a deletion is attributed to the commit that deleted it"
 ledger_expect_pass() {
     local fixture=$1 label=$2 status=0
     "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \

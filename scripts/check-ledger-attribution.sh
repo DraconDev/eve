@@ -74,7 +74,40 @@ def is_cited_path(part: str) -> bool:
         return False
     if "/" in part or part.endswith(".toml"):
         return True
-    return os.path.exists(part)
+    if os.path.exists(part):
+        return True
+    # A line range is not a path. An entry that cites one file with
+    # several ranges splits on the comma into tokens like `945-990`,
+    # and those tokens are not repository files.
+    if part.replace("-", "").replace("_", "").isdigit():
+        return False
+    # A root-level name the repository has tracked is a citable path
+    # even when it is absent from the working tree: a finding whose
+    # fix DELETED the file it names would otherwise be checked
+    # against an empty set, and the gate would verify nothing about
+    # it. The deletion is then attributed the way any other change
+    # is: the cited commit has to be the one that touched the file.
+    return repo_knows(part)
+
+
+# Whether the repository has ever tracked a root-level path. Cached:
+# the ledger names a handful of them, and `git log` is not free.
+_known_paths: dict[str, bool] = {}
+
+
+def repo_knows(part: str) -> bool:
+    if part in _known_paths:
+        return _known_paths[part]
+    result = subprocess.run(
+        # `:(literal)` so the name is matched as a path and not as a
+        # glob: a plain pathspec would match any path containing the
+        # token and make every short name look like a tracked file.
+        ["git", "log", "--all", "--format=%H", "--", f":(literal){part}"],
+        capture_output=True,
+        text=True,
+    )
+    _known_paths[part] = bool(result.stdout.strip())
+    return _known_paths[part]
 
 
 # The cited-path form of one token, dropping a `:line` or `:first-last`
