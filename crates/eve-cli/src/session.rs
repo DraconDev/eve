@@ -2210,48 +2210,104 @@ impl ChatSession {
     /// so completion can never advertise a command the session
     /// would refuse.
     pub(crate) fn completion_context(&self) -> crate::complete::CompletionContext {
-        let mut commands: Vec<String> = Vec::new();
+        // Every candidate carries one line about itself, because a
+        // popup that lists nineteen providers with no word about them
+        // is a list the operator has to decode. The registry's
+        // summary says what a command does; the login state says
+        // which provider is ready; the provider name says which
+        // catalog a model id came from.
+        let mut commands: Vec<crate::complete::Candidate> = Vec::new();
         for spec in self.commands.session_specs() {
-            commands.push(spec.canonical.to_string());
-            commands.extend(spec.aliases.iter().map(|alias| alias.to_string()));
+            commands.push(crate::complete::Candidate::described(
+                spec.canonical.to_string(),
+                spec.summary,
+            ));
+            commands.extend(
+                spec.aliases
+                    .iter()
+                    .map(|alias| crate::complete::Candidate::described(*alias, spec.summary)),
+            );
         }
         let contrib = if self.contrib_allowed() {
             self.contrib
                 .palette_commands()
                 .into_iter()
-                .map(|row| row.name)
+                .map(|row| crate::complete::Candidate::described(row.name, row.summary))
                 .collect()
         } else {
             Vec::new()
         };
         let live_provider = self.live.as_ref().map(|live| live.name.clone());
-        let mut providers: Vec<String> = eve_provider::known_providers()
+        let mut providers: Vec<crate::complete::Candidate> = eve_provider::known_providers()
             .into_iter()
-            .map(|(name, _)| name.to_string())
+            .map(|(name, endpoint)| {
+                let detail = if self.provider_logged_in(name) {
+                    "logged in".to_string()
+                } else {
+                    "needs login".to_string()
+                };
+                let _ = endpoint;
+                crate::complete::Candidate::described(name.to_string(), detail)
+            })
             .collect();
         if let Some(live) = &live_provider {
-            if !providers.contains(live) {
-                providers.push(live.clone());
+            if !providers.iter().any(|provider| provider.text == *live) {
+                providers.push(crate::complete::Candidate::described(
+                    live.clone(),
+                    "logged in",
+                ));
             }
         }
-        providers.extend(eve_config::credentials::env_providers());
-        providers.sort();
-        providers.dedup();
-        let models: Vec<(String, Vec<String>)> = providers
+        for name in eve_config::credentials::env_providers() {
+            if !providers.iter().any(|provider| provider.text == name) {
+                providers.push(crate::complete::Candidate::described(
+                    name,
+                    "from the environment",
+                ));
+            }
+        }
+        providers.sort_by(|left, right| left.text.cmp(&right.text));
+        providers.dedup_by(|left, right| left.text == right.text);
+        let models: Vec<(String, Vec<crate::complete::Candidate>)> = providers
             .iter()
             .filter_map(|provider| {
-                let ids = read_catalog(provider);
-                (!ids.is_empty()).then(|| (provider.clone(), ids))
+                let ids = read_catalog(&provider.text);
+                (!ids.is_empty()).then(|| {
+                    (
+                        provider.text.clone(),
+                        ids.into_iter()
+                            .map(|id| {
+                                crate::complete::Candidate::described(id, provider.text.clone())
+                            })
+                            .collect(),
+                    )
+                })
             })
             .collect();
         let (sessions, _skipped) = eve_core::segments::sessions_in_dir(&self.root.join("segments"));
-        let sessions: Vec<String> = sessions.iter().map(|id| id.as_str().to_string()).collect();
-        let mut checkpoints: Vec<String> = self.checkpoints.keys().cloned().collect();
-        checkpoints.sort();
+        let sessions: Vec<crate::complete::Candidate> = sessions
+            .iter()
+            .map(|id| crate::complete::Candidate::described(id.as_str().to_string(), "session"))
+            .collect();
+        let mut checkpoints: Vec<crate::complete::Candidate> = self
+            .checkpoints
+            .keys()
+            .map(|name| crate::complete::Candidate::described(name.clone(), "checkpoint"))
+            .collect();
+        checkpoints.sort_by(|left, right| left.text.cmp(&right.text));
         let styles = eve_cli::themes::themes_dir()
             .and_then(|dir| eve_cli::themes::list_themes(&dir).ok())
             .unwrap_or_default();
-        let mcp_servers: Vec<String> = self.mcp.borrow().keys().cloned().collect();
+        let styles: Vec<crate::complete::Candidate> = styles
+            .into_iter()
+            .map(|name| crate::complete::Candidate::described(name, "theme"))
+            .collect();
+        let mcp_servers: Vec<crate::complete::Candidate> = self
+            .mcp
+            .borrow()
+            .keys()
+            .map(|name| crate::complete::Candidate::described(name.clone(), "server"))
+            .collect();
         crate::complete::CompletionContext {
             commands,
             contrib,
@@ -8003,7 +8059,12 @@ impl ChatSession {
         let catalogs = self.authed_catalogs();
         let live = match self.live.as_ref() {
             Some(live) => live,
-            None => return self.open_model_picker(),
+            // No live provider: the model picker has nothing to mark
+            // current, so it would open on a dead end ("needs a live
+            // provider") for the one thing the operator came for.
+            // The provider picker is the way out — every row is a
+            // provider they can log into — so that is what opens.
+            None => return self.open_provider_picker(),
         };
         if catalogs.is_empty() {
             return self.open_provider_picker();
@@ -15774,13 +15835,13 @@ mod tests {
     /// `/model` does when the picker cannot open.
     ///
     /// "Identical picker state" has three states, not one: the open
-    /// picker, the no-live-provider refusal, and the no-cached-catalog
+    /// picker, the no-live-provider guidance, and the no-cached-catalog
     /// guidance. The chord shares one method with the slash line, so
-    /// the refusals are shared by construction — but a picker that
-    /// opened with zero rows would be worse than either message
+    /// the states are shared by construction — but a picker that
+    /// opened with zero rows would be worse than any message
     /// (`Enter` on an empty picker dispatches `/help`), so the fixture
-    /// pins that the chord opens nothing in both cases and posts the
-    /// line the slash line posts.
+    /// pins that the picker that opens has real rows in both cases and
+    /// posts no dead-end line.
     #[test]
     fn the_chord_refuses_exactly_as_the_slash_line_does() {
         let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -15791,17 +15852,26 @@ mod tests {
         );
         let mut draw = |_: &ChatView| {};
 
-        // No live provider at all: the picker needs one to mark the
-        // current pair, and the chord says so rather than opening an
-        // unmarked picker over a session that cannot switch.
+        // No live provider at all: there is no current pair to mark,
+        // so the model picker would open unmarked. The provider picker
+        // is the way forward — every row is a provider the operator
+        // can log into — so that is what opens, and it is the same
+        // answer the slash line gives.
         let dir = scratch();
         let mut chat = session(&dir, None);
         chat.handle_key_with_pump(InputKey::ControlL, &mut draw, &mut NullPump);
-        assert!(!chat.view.palette_is_open(), "no picker without a provider");
+        assert!(
+            chat.view.palette().is_provider_picker(),
+            "no live provider browses providers instead of refusing"
+        );
+        assert!(
+            !chat.view.palette_commands().is_empty(),
+            "and the picker has real rows: an empty one dispatches /help"
+        );
         let systems = system_lines(&chat).join("\n");
         assert!(
-            systems.contains("/model needs a live provider"),
-            "the shared refusal line: {systems:?}"
+            !systems.contains("needs a live provider"),
+            "the dead-end line is gone: {systems:?}"
         );
 
         // A live provider with no cached catalog: the provider picker
@@ -17376,6 +17446,52 @@ mod tests {
             hint.contains("current") && hint.contains("unreachable"),
             "the picker row is marked by what the turn proved: {hint:?}"
         );
+    }
+
+    /// `/model` with no live provider must not dead-end.
+    ///
+    /// The model picker has nothing to mark current without a live
+    /// pair, so it used to answer "needs a live provider" and stop.
+    /// That is the one moment the operator most needs a way forward,
+    /// and the provider picker is that way: every row is a provider
+    /// they can log into. Opening it is the difference between a
+    /// dead end and a next step.
+    #[test]
+    fn model_without_a_live_provider_opens_the_provider_picker() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let home = scratch();
+        std::env::set_var(
+            eve_config::credentials::CREDENTIALS_FILE_ENV,
+            home.join("credentials.env"),
+        );
+        let mut live = session(&dir, None);
+        type_line(&mut live, "/model");
+        assert!(
+            live.view.palette_is_open(),
+            "the picker opens: there is a next step to show"
+        );
+        let rows = live.view.palette_commands();
+        assert!(
+            !rows.is_empty(),
+            "and it lists providers, not an empty list"
+        );
+        assert!(
+            rows.iter().all(|row| row.surface == "provider"),
+            "every row is a provider: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.name == "openai"),
+            "a known provider is on the list: {rows:?}"
+        );
+        // And the dead end is gone: the transcript does not carry the
+        // refusal that used to be the only thing `/model` produced.
+        let said = live
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("needs a live provider"));
+        assert!(!said, "no dead-end message: the picker answered instead");
     }
 
     /// A rate limit is not unreachability: a 429 means the provider

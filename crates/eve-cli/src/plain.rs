@@ -399,7 +399,11 @@ impl Editor {
         let Some(completion) = candidates(context, &line, cursor_byte) else {
             return Vec::new();
         };
-        let all = &completion.candidates;
+        let all: Vec<String> = completion
+            .candidates
+            .iter()
+            .map(|candidate| candidate.text.clone())
+            .collect();
         if all.is_empty() {
             return Vec::new();
         }
@@ -585,6 +589,7 @@ impl Editor {
                 .candidates
                 .first()
                 .expect("one candidate checked")
+                .text
                 .clone();
             if !only.ends_with('/') {
                 only.push(' ');

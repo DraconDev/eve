@@ -51,40 +51,180 @@ fn whole_line_start(bytes: &[u8], limit: usize) -> usize {
     start
 }
 
+/// One thing the completer can offer: the text that replaces the
+/// typed token, and one line about what it is.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    /// The text that replaces the typed token.
+    pub text: String,
+    /// One line about what the candidate is.
+    ///
+    /// Not decoration. A popup that lists nineteen providers with no
+    /// word about them is a list the operator has to decode; "logged
+    /// in" or "3 models" turns the same list into a decision, and
+    /// the line costs one string per source.
+    pub detail: String,
+}
+
+impl Candidate {
+    /// A candidate with nothing to say about itself.
+    pub(crate) fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: String::new(),
+        }
+    }
+
+    /// A candidate that says what it is.
+    pub(crate) fn described(text: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<&str> for Candidate {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
 /// Everything one Tab press may draw on, snapshotted by the session
 /// at press time so a mid-session `/model` switch or `/checkpoint`
 /// is reflected by the next line.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CompletionContext {
-    /// Session-surface command names (canonical plus aliases), no `/`.
-    pub commands: Vec<String>,
+    /// Session-surface command names (canonical plus aliases), no `/`,
+    /// each with the registry's one-line summary.
+    pub commands: Vec<Candidate>,
     /// Contributed `owner/command` names the trust standing permits.
-    pub contrib: Vec<String>,
+    pub contrib: Vec<Candidate>,
     /// Provider names a `/model` switch may name.
-    pub providers: Vec<String>,
+    pub providers: Vec<Candidate>,
     /// The live provider, whose catalog feeds one-arg `/model`.
     pub live_provider: Option<String>,
     /// Cached model ids per provider name.
-    pub models: Vec<(String, Vec<String>)>,
+    pub models: Vec<(String, Vec<Candidate>)>,
     /// Durable session ids under the session root, for `/resume`.
-    pub sessions: Vec<String>,
+    pub sessions: Vec<Candidate>,
     /// Named journal snapshots, for `/restore`.
-    pub checkpoints: Vec<String>,
+    pub checkpoints: Vec<Candidate>,
     /// Theme names on disk, for `/styles <name>`.
-    pub styles: Vec<String>,
+    pub styles: Vec<Candidate>,
     /// Connected MCP server names, for `/mcp disconnect <server>`.
-    pub mcp_servers: Vec<String>,
+    pub mcp_servers: Vec<Candidate>,
     /// Base directory for relative path completion (project dir).
     pub cwd: PathBuf,
 }
 
 /// One completion result: replace `line[start..cursor]` with any of
-/// `candidates` (full token replacements, already filtered to the
-/// typed prefix and capped).
+/// `candidates` (full token replacements, ranked best first and
+/// capped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Completion {
     pub start: usize,
-    pub candidates: Vec<String>,
+    pub candidates: Vec<Candidate>,
+}
+
+/// How well a candidate matches what was typed. Lower sorts first.
+///
+/// The score is a distance, not a count of matches: a match that
+/// lands on a word boundary and runs consecutively is close, one that
+/// skips over characters is far, and an exact hit is closest of all.
+/// The same shape the reference implementation's fuzzy filter uses,
+/// so a candidate that starts with what was typed always beats one
+/// that merely contains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Match {
+    score: i64,
+}
+
+/// The score a word-boundary match earns. Ten times the reference's
+/// own figure, because every other term here is scaled the same way.
+const BOUNDARY_BONUS: i64 = -100;
+/// The score a run of consecutive matches earns, and the extra it
+/// earns for each further character in the run.
+const CONSECUTIVE_BONUS: i64 = -50;
+/// The cost of each character skipped between two matches.
+const GAP_COST: i64 = 20;
+/// The cost of a match's position: a match late in the candidate is
+/// further from what was typed than one at its start.
+const POSITION_COST: i64 = 1;
+/// The score an exact match earns.
+const EXACT_BONUS: i64 = -1000;
+
+/// The characters that start a word inside a name: a match right
+/// after one of them is close to the start of the word it names.
+const BOUNDARY: [char; 6] = [' ', '-', '_', '.', '/', ':'];
+
+/// Match `token` against `candidate`, ignoring case.
+///
+/// `None` when the candidate does not contain the token's characters
+/// in order, or when the token is longer than the candidate: a
+/// one-character query matches nearly everything, and a longer token
+/// than the candidate cannot be a closer fit than the candidate is.
+fn fuzzy_match(candidate: &str, token: &str) -> Option<Match> {
+    if token.is_empty() {
+        return Some(Match { score: 0 });
+    }
+    let haystack: Vec<char> = candidate.to_lowercase().chars().collect();
+    let needle: Vec<char> = token.to_lowercase().chars().collect();
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let mut score = 0i64;
+    let mut at = 0usize;
+    let mut previous: Option<usize> = None;
+    let mut consecutive = 0i64;
+    for wanted in &needle {
+        let Some(offset) = haystack[at..].iter().position(|ch| *ch == *wanted) else {
+            return None;
+        };
+        let position = at + offset;
+        match previous {
+            Some(previous) if position == previous + 1 => {
+                consecutive += 1;
+                score += CONSECUTIVE_BONUS * consecutive;
+            }
+            Some(previous) => {
+                consecutive = 0;
+                score += GAP_COST * (position - previous - 1) as i64;
+            }
+            None => consecutive = 0,
+        }
+        if position == 0 || BOUNDARY.contains(&haystack[position - 1]) {
+            score += BOUNDARY_BONUS;
+        }
+        score += POSITION_COST * position as i64;
+        previous = Some(position);
+        at = position + 1;
+    }
+    if needle.len() == haystack.len() {
+        score += EXACT_BONUS;
+    }
+    Some(Match { score })
+}
+
+/// The candidates that match `token`, best first.
+///
+/// The score decides the order and the name breaks a tie, so the list
+/// is stable between two keystrokes: a candidate that starts with
+/// what was typed comes before one that merely contains it, a tight
+/// match before a loose one, and equal matches alphabetically.
+fn rank<'a>(values: impl Iterator<Item = &'a Candidate>, token: &str) -> Vec<Candidate> {
+    let mut matched: Vec<(Match, &Candidate)> = values
+        .filter_map(|value| fuzzy_match(&value.text, token).map(|score| (score, value)))
+        .collect();
+    matched.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.text.cmp(&right.1.text))
+    });
+    matched
+        .into_iter()
+        .map(|(_, value)| value.clone())
+        .collect()
 }
 
 /// Candidates for the token ending at `cursor` in `line`, or `None`
@@ -100,18 +240,21 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
 
     if start == 0 {
         if let Some(name) = token.strip_prefix('/') {
-            let mut all: Vec<String> = ctx
-                .commands
-                .iter()
-                .chain(ctx.contrib.iter())
-                .filter(|candidate| candidate.starts_with(name))
-                .map(|candidate| format!("/{candidate}"))
+            // Ranked on the bare name, then dressed with the slash:
+            // the slash is how the command is typed, not part of the
+            // name the operator is typing into.
+            let ranked = rank(ctx.commands.iter().chain(ctx.contrib.iter()), name);
+            let all: Vec<Candidate> = ranked
+                .into_iter()
+                .map(|candidate| {
+                    Candidate::described(format!("/{}", candidate.text), candidate.detail)
+                })
                 .collect();
-            return Some(finish(start, &mut all));
+            return Some(finish(start, all));
         }
         if path_like(token) {
             let mut found = path_candidates(ctx, token);
-            return Some(finish(start, &mut found));
+            return Some(finish(start, found));
         }
         return None;
     }
@@ -121,7 +264,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     if !command_token.starts_with('/') {
         if path_like(token) {
             let mut found = path_candidates(ctx, token);
-            return Some(finish(start, &mut found));
+            return Some(finish(start, found));
         }
         return None;
     }
@@ -129,49 +272,53 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     let prior_args: Vec<&str> = prior.collect();
     let arg_index = prior_args.len(); // 0 = first argument
 
-    let mut found: Vec<String> = match command {
+    let mut found: Vec<Candidate> = match command {
         "model" => model_candidates(ctx, arg_index, &prior_args, token),
-        "policy" if arg_index == 0 => fixed(&["allow", "ask", "deny"], token),
-        "trust" if arg_index == 0 => fixed(&["always", "never", "forget"], token),
-        "loadout" if arg_index == 0 => fixed(&["default", "coding"], token),
-        "goal" if arg_index == 0 => fixed(&["open", "report", "done", "block", "status"], token),
+        "policy" if arg_index == 0 => fixed(&["allow", "ask", "deny"], token, "approval policy"),
+        "trust" if arg_index == 0 => fixed(&["always", "never", "forget"], token, "project trust"),
+        "loadout" if arg_index == 0 => fixed(&["default", "coding"], token, "tool loadout"),
+        "goal" if arg_index == 0 => fixed(
+            &["open", "report", "done", "block", "status"],
+            token,
+            "goal ledger",
+        ),
         "styles" if arg_index == 0 => {
-            let mut verbs: Vec<String> = ["show", "reload", "reset", "list"]
+            let mut verbs: Vec<Candidate> = ["show", "reload", "reset", "list"]
                 .iter()
-                .map(|verb| verb.to_string())
+                .map(|verb| Candidate::described(*verb, "theme verb"))
                 .collect();
             verbs.extend(ctx.styles.iter().cloned());
-            filter_prefix(&verbs, token)
+            rank(verbs.iter(), token)
         }
-        "resume" | "continue" if arg_index == 0 => filter_prefix(&ctx.sessions, token),
-        "restore" if arg_index == 0 => filter_prefix(&ctx.checkpoints, token),
+        "resume" | "continue" if arg_index == 0 => rank(ctx.sessions.iter(), token),
+        "restore" if arg_index == 0 => rank(ctx.checkpoints.iter(), token),
         "edit" | "import" | "export" if arg_index == 0 => path_candidates(ctx, token),
         "share" => match arg_index {
-            0 => fixed(&["export", "import", "verify"], token),
+            0 => fixed(&["export", "import", "verify"], token, "share verb"),
             1 => path_candidates(ctx, token),
             _ => Vec::new(),
         },
         "mcp" => match (arg_index, prior_args.first().copied()) {
-            (0, _) => fixed(&["connect", "list", "disconnect"], token),
-            (1, Some("disconnect")) => filter_prefix(&ctx.mcp_servers, token),
+            (0, _) => fixed(&["connect", "list", "disconnect"], token, "mcp verb"),
+            (1, Some("disconnect")) => rank(ctx.mcp_servers.iter(), token),
             _ if path_like(token) => path_candidates(ctx, token),
             _ => Vec::new(),
         },
         _ if path_like(token) => path_candidates(ctx, token),
         _ => Vec::new(),
     };
-    Some(finish(start, &mut found))
+    Some(finish(start, found))
 }
 
 /// Longest common character prefix of the candidates, the text an
 /// editor may insert on Tab when several candidates remain.
-pub(crate) fn common_prefix(candidates: &[String]) -> String {
+pub(crate) fn common_prefix(candidates: &[Candidate]) -> String {
     let Some((first, rest)) = candidates.split_first() else {
         return String::new();
     };
-    let mut prefix: Vec<char> = first.chars().collect();
+    let mut prefix: Vec<char> = first.text.chars().collect();
     for candidate in rest {
-        let chars: Vec<char> = candidate.chars().collect();
+        let chars: Vec<char> = candidate.text.chars().collect();
         let shared = prefix
             .iter()
             .zip(chars.iter())
@@ -185,30 +332,38 @@ pub(crate) fn common_prefix(candidates: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
-fn finish(start: usize, candidates: &mut Vec<String>) -> Completion {
-    candidates.sort();
-    candidates.dedup();
-    candidates.truncate(MAX_CANDIDATES);
+/// The final pass every source's candidates go through: the same
+/// text twice is one candidate, and the list is capped so a
+/// directory with thousands of entries cannot turn one keystroke
+/// into an unbounded allocation.
+///
+/// The order is left alone. The ranked sources have already put
+/// their best match first, and the path source sorts its own names.
+fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
+    let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
+    let mut unique: Vec<Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if seen.iter().any(|text| *text == candidate.text) {
+            continue;
+        }
+        seen.push(candidate.text.clone());
+        unique.push(candidate);
+    }
+    unique.truncate(MAX_CANDIDATES);
     Completion {
         start,
-        candidates: std::mem::take(candidates),
+        candidates: unique,
     }
 }
 
-fn filter_prefix(values: &[String], prefix: &str) -> Vec<String> {
-    values
+/// The fixed values a command's argument accepts, each saying which
+/// command it belongs to.
+fn fixed(values: &[&str], prefix: &str, detail: &str) -> Vec<Candidate> {
+    let values: Vec<Candidate> = values
         .iter()
-        .filter(|value| value.starts_with(prefix))
-        .cloned()
-        .collect()
-}
-
-fn fixed(values: &[&str], prefix: &str) -> Vec<String> {
-    values
-        .iter()
-        .filter(|value| value.starts_with(prefix))
-        .map(|value| value.to_string())
-        .collect()
+        .map(|value| Candidate::described(*value, detail))
+        .collect();
+    rank(values.iter(), prefix)
 }
 
 fn model_candidates(
@@ -216,31 +371,34 @@ fn model_candidates(
     arg_index: usize,
     prior_args: &[&str],
     token: &str,
-) -> Vec<String> {
+) -> Vec<Candidate> {
     match arg_index {
         0 => {
             // One argument is either a model id on the live provider,
             // a provider name (with the id to follow), or `save`.
             // Offer all three sets; the `/model` parser disambiguates
             // exactly as it does for a fully typed line.
-            let mut values: Vec<String> = ctx.providers.clone();
-            values.push("save".to_string());
+            let mut values: Vec<Candidate> = ctx.providers.clone();
+            values.push(Candidate::described(
+                "save",
+                "keep this pair as the default",
+            ));
             if let Some(live) = &ctx.live_provider {
                 values.extend(models_for(ctx, live).iter().cloned());
             }
-            filter_prefix(&values, token)
+            rank(values.iter(), token)
         }
         1 => {
             let Some(provider) = prior_args.first() else {
                 return Vec::new();
             };
-            filter_prefix(models_for(ctx, provider), token)
+            rank(models_for(ctx, provider).iter(), token)
         }
         _ => Vec::new(),
     }
 }
 
-fn models_for<'a>(ctx: &'a CompletionContext, provider: &str) -> &'a [String] {
+fn models_for<'a>(ctx: &'a CompletionContext, provider: &str) -> &'a [Candidate] {
     let wanted = eve_config::credentials::normalize_provider(provider);
     for (name, models) in &ctx.models {
         if name == provider
@@ -259,7 +417,7 @@ fn path_like(token: &str) -> bool {
     token.contains('/') || token.starts_with('.') || token.starts_with('~')
 }
 
-fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<String> {
+fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
     let (dir_part, file_prefix) = match token.rfind('/') {
         Some(at) => (&token[..=at], &token[at + 1..]),
         None => ("", token),
@@ -279,7 +437,7 @@ fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(&base) else {
         return Vec::new();
     };
-    let mut found: Vec<String> = Vec::new();
+    let mut found: Vec<Candidate> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(file_prefix) {
@@ -288,12 +446,21 @@ fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<String> {
         if name.starts_with('.') && !file_prefix.starts_with('.') {
             continue;
         }
-        let suffix = if entry.path().is_dir() { "/" } else { "" };
-        found.push(format!("{dir_part}{name}{suffix}"));
+        let is_dir = entry.path().is_dir();
+        let suffix = if is_dir { "/" } else { "" };
+        found.push(Candidate::described(
+            format!("{dir_part}{name}{suffix}"),
+            if is_dir { "directory" } else { "file" },
+        ));
         if found.len() >= MAX_CANDIDATES {
             break;
         }
     }
+    // A path is matched literally, so the order is the name order:
+    // the filesystem hands them back in whatever order the disk
+    // feels like, and a list that reorders between two keystrokes
+    // is a list the operator cannot read.
+    found.sort_by(|left, right| left.text.cmp(&right.text));
     found
 }
 
@@ -506,7 +673,7 @@ impl CompletionContext {
         self.commands
             .iter()
             .chain(self.contrib.iter())
-            .map(String::as_str)
+            .map(|candidate| candidate.text.as_str())
             .collect()
     }
 }
@@ -518,36 +685,72 @@ mod tests {
     fn ctx() -> CompletionContext {
         CompletionContext {
             commands: vec![
-                "help".into(),
-                "model".into(),
-                "models".into(),
-                "policy".into(),
-                "resume".into(),
-                "continue".into(),
-                "restore".into(),
-                "edit".into(),
-                "styles".into(),
-                "mcp".into(),
-                "loadout".into(),
+                Candidate::described("help", "show the command reference"),
+                Candidate::described("model", "switch the live model"),
+                Candidate::described("models", "list the cached catalogs"),
+                Candidate::described("policy", "set the approval policy"),
+                Candidate::described("resume", "reopen a durable session"),
+                Candidate::described("continue", "continue the newest session"),
+                Candidate::described("restore", "restore a checkpoint"),
+                Candidate::described("edit", "edit a file"),
+                Candidate::described("styles", "manage themes"),
+                Candidate::described("mcp", "manage MCP servers"),
+                Candidate::described("loadout", "show the tool loadout"),
             ],
-            contrib: vec!["team/deploy".into()],
-            providers: vec!["agnes".into(), "mock".into()],
+            contrib: vec![Candidate::described("team/deploy", "ship it")],
+            providers: vec![
+                Candidate::described("agnes", "logged in"),
+                Candidate::described("mock", "needs login"),
+            ],
             live_provider: Some("mock".into()),
             models: vec![
-                ("mock".into(), vec!["mock-model".into(), "mock-fast".into()]),
-                ("agnes".into(), vec!["agnes-flash".into()]),
+                (
+                    "mock".into(),
+                    vec![
+                        Candidate::described("mock-model", "mock"),
+                        Candidate::described("mock-fast", "mock"),
+                    ],
+                ),
+                (
+                    "agnes".into(),
+                    vec![Candidate::described("agnes-flash", "agnes")],
+                ),
             ],
-            sessions: vec!["chat".into(), "chat-1".into()],
-            checkpoints: vec!["before-refactor".into()],
-            styles: vec!["solar".into()],
-            mcp_servers: vec!["fs-server".into()],
+            sessions: vec![
+                Candidate::described("chat", "session"),
+                Candidate::described("chat-1", "session"),
+            ],
+            checkpoints: vec![Candidate::described("before-refactor", "checkpoint")],
+            styles: vec![Candidate::described("solar", "theme")],
+            mcp_servers: vec![Candidate::described("fs-server", "server")],
             cwd: std::env::temp_dir(),
         }
     }
 
+    /// The candidate texts, in the order the completer ranked them.
     fn complete(ctx: &CompletionContext, line: &str) -> Vec<String> {
         candidates(ctx, line, line.len())
-            .map(|completion| completion.candidates)
+            .map(|completion| {
+                completion
+                    .candidates
+                    .into_iter()
+                    .map(|candidate| candidate.text)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The candidate's one line about itself.
+    fn detail(ctx: &CompletionContext, line: &str, text: &str) -> String {
+        candidates(ctx, line, line.len())
+            .map(|completion| {
+                completion
+                    .candidates
+                    .into_iter()
+                    .find(|candidate| candidate.text == text)
+                    .map(|candidate| candidate.detail)
+                    .unwrap_or_default()
+            })
             .unwrap_or_default()
     }
 
@@ -589,9 +792,91 @@ mod tests {
         assert_eq!(complete(&ctx, "/loadout c"), vec!["coding"]);
         assert_eq!(complete(&ctx, "/resume ch"), vec!["chat", "chat-1"]);
         assert_eq!(complete(&ctx, "/restore be"), vec!["before-refactor"]);
-        assert_eq!(complete(&ctx, "/styles so"), vec!["solar"]);
-        assert_eq!(complete(&ctx, "/styles s"), vec!["show", "solar"]);
+        // "show" matches "so" as a subsequence and "solar" starts
+        // with it, so the theme comes first and the verb is still
+        // offered below it.
+        let styles = complete(&ctx, "/styles so");
+        assert_eq!(
+            styles.first().map(String::as_str),
+            Some("solar"),
+            "the candidate that starts with what was typed comes first: {styles:?}"
+        );
+        assert!(
+            styles.iter().any(|style| style == "show"),
+            "and the subsequence match is still offered: {styles:?}"
+        );
+        assert_eq!(
+            complete(&ctx, "/styles s").first().map(String::as_str),
+            Some("show")
+        );
         assert_eq!(complete(&ctx, "/mcp disconnect f"), vec!["fs-server"]);
+    }
+
+    /// A token that is not a prefix still matches, and the candidate
+    /// that starts with what was typed always outranks the one that
+    /// merely contains it.
+    #[test]
+    fn completion_fuzzy_matches_and_ranks_the_prefix_first() {
+        let ctx = ctx();
+        // "mdl" is not a prefix of "model", but it is a subsequence.
+        let ranked = complete(&ctx, "/mdl");
+        assert!(
+            ranked.contains(&"/model".to_string()),
+            "a subsequence match is offered: {ranked:?}"
+        );
+        assert_eq!(
+            ranked.first().map(String::as_str),
+            Some("/model"),
+            "and the closest match leads: {ranked:?}"
+        );
+        // Case does not matter: the operator types in a hurry.
+        assert_eq!(
+            complete(&ctx, "/MOD").first().map(String::as_str),
+            Some("/model")
+        );
+        // A token longer than every candidate matches nothing.
+        assert!(complete(&ctx, "/models-and-then-some").is_empty());
+    }
+
+    /// Every candidate says what it is.
+    #[test]
+    fn completion_candidates_carry_a_line_about_themselves() {
+        let ctx = ctx();
+        assert_eq!(
+            detail(&ctx, "/mod", "/model"),
+            "switch the live model",
+            "a command says what it does"
+        );
+        assert_eq!(
+            detail(&ctx, "/model mo", "mock-fast"),
+            "mock",
+            "a model names its provider"
+        );
+        assert_eq!(
+            detail(&ctx, "/model ag", "agnes"),
+            "logged in",
+            "a provider says its login state"
+        );
+        assert_eq!(
+            detail(&ctx, "/resume ch", "chat"),
+            "session",
+            "a session says what it is"
+        );
+        assert_eq!(detail(&ctx, "/restore be", "before-refactor"), "checkpoint");
+        assert_eq!(detail(&ctx, "/styles so", "solar"), "theme");
+        assert_eq!(detail(&ctx, "/mcp disconnect f", "fs-server"), "server");
+    }
+
+    /// A path says what it is: a directory or a file.
+    #[test]
+    fn completion_paths_say_whether_they_are_a_file_or_a_directory() {
+        let dir = eve_test_support::scratch::scratch("eve-complete-path-detail");
+        std::fs::write(dir.join("hello.py"), "x").unwrap();
+        std::fs::create_dir(dir.join("heapdir")).unwrap();
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        assert_eq!(detail(&ctx, "/edit hello", "hello.py"), "file");
+        assert_eq!(detail(&ctx, "/edit heap", "heapdir/"), "directory");
     }
 
     #[test]
