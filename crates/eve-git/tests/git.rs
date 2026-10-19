@@ -1188,3 +1188,45 @@ fn symlinked_repo_resolves_to_target() {
     );
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// A helper that writes past the stderr head cap must not fail the
+/// call.
+///
+/// The stderr pump used to stop reading at the head cap and close the
+/// read end. A helper that was still writing then took a SIGPIPE, git
+/// reported the failed filter, and the plugin answered "git failed(1)"
+/// with the helper's noise instead of the diff. The pump now drains
+/// the pipe and keeps only the head.
+#[test]
+fn a_helper_that_writes_past_the_stderr_head_does_not_fail_the_call() {
+    let git = git_binary();
+    let repo = init_repo(&git, "chatty");
+    // A textconv filter that writes far more than the pipe buffer to
+    // stderr, so it cannot finish before the read end closes.
+    let noisy = repo.join("noisy.sh");
+    std::fs::write(
+        &noisy,
+        "#!/bin/sh\nset -e\nhead -c 200000 /dev/zero | tr '\\0' 'x' >&2\ncat \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&noisy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt diff=chatty\n").unwrap();
+    fixture(
+        &git,
+        &repo,
+        &["config", "diff.chatty.textconv", noisy.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("base.txt"), "changed\n").unwrap();
+    let mut supervised = spawn(&git);
+    let body = call(
+        &mut supervised,
+        "git/diff",
+        &format!(r#"{{"repo": "{}"}}"#, repo.display()),
+    )
+    .expect("a chatty helper does not fail the call");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains("changed"),
+        "the diff is the diff, not the helper's noise: {text}"
+    );
+}
