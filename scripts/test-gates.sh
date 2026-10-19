@@ -176,10 +176,6 @@ printf -- '- [x] FIX: LOW: the tracked root file is referenced by nothing (hard)
     > "$work/deleted-file-ledger.md"
 ledger_expect_failure "$work/deleted-file-ledger.md" \
     'not changed by any cited commit: hard'
-printf -- '- [x] FIX: LOW: the tracked root file is referenced by nothing (hard) — fixed in df2554dd\n' \
-    > "$work/deleted-file-ledger.md"
-ledger_expect_pass "$work/deleted-file-ledger.md" \
-    "a deletion is attributed to the commit that deleted it"
 ledger_expect_pass() {
     local fixture=$1 label=$2 status=0
     "$timer" --kill-after=5s 130s bash "$root/scripts/check-ledger-attribution.sh" \
@@ -191,6 +187,16 @@ ledger_expect_pass() {
     fi
     echo "PASS ledger gate: $label"
 }
+# A finding whose fix DELETED the file it names must still be
+# attributable. The file is absent from the working tree, so the
+# existence test used to drop it from the cited set and the entry
+# was checked against nothing: the gate's PASS for it proved
+# nothing. The deletion is attributed the way any other change is,
+# and a citation of the wrong commit is refused.
+printf -- '- [x] FIX: LOW: the tracked root file is referenced by nothing (hard) — fixed in df2554dd\n' \
+    > "$work/deleted-file-ledger.md"
+ledger_expect_pass "$work/deleted-file-ledger.md" \
+    "a deletion is attributed to the commit that deleted it"
 printf -- '- [x] FIX: MEDIUM: per-file annotation probe (%s,%s) — fixed in 7e4f67ae (fix site: %s; unchanged: %s)\n' \
     "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
     "crates/eve-cli/src/main.rs" "crates/eve-cli/src/queue.rs" \
