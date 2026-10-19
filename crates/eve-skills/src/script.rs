@@ -121,6 +121,32 @@ pub fn validate_run_targets(
                 });
             }
         }
+        // The final component is not the whole path. A symlinked
+        // intermediate directory (`sub -> /etc` with `run: sub/foo`)
+        // is followed by `symlink_metadata`, so the target resolves
+        // outside the skill directory and is executed from there. The
+        // resolved target has to be under the resolved skill
+        // directory.
+        let root = std::fs::canonicalize(skill_dir).map_err(|error| SkillError::InvalidTool {
+            path: tool.source.clone(),
+            reason: format!("skill directory cannot be resolved: {error}"),
+        })?;
+        let resolved = std::fs::canonicalize(&target).map_err(|error| SkillError::InvalidTool {
+            path: tool.source.clone(),
+            reason: format!(
+                "`run` target {} cannot be resolved: {error}",
+                target.display()
+            ),
+        })?;
+        if !resolved.starts_with(&root) {
+            return Err(SkillError::InvalidTool {
+                path: tool.source.clone(),
+                reason: format!(
+                    "`run` target {} resolves outside the skill directory",
+                    target.display()
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -522,6 +548,33 @@ mod tests {
         let dir = skill_dir("parse-inline", md, &[("upper.sh", "#!/bin/sh\n")]);
         let skill = parse_skill_dir(&dir).expect("parses");
         assert_eq!(skill.tools[0].run.as_deref(), Some(Path::new("upper.sh")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
+    }
+
+    /// A `run` target that leaves the skill directory through a
+    /// symlinked intermediate directory is refused.
+    ///
+    /// Only the final path component was checked for a symlink, so a
+    /// symlinked intermediate directory (`sub -> elsewhere` with
+    /// `run: sub/upper.sh`) resolved outside the skill directory and
+    /// the script there was executed.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_target_that_leaves_the_skill_directory_is_refused() {
+        let md = "---\nname: escaping-skill\ndescription: Escapes.\ntools:\n  - name: upper\n    description: Uppercase.\n    run: sub/upper.sh\n---\nDo.\n";
+        let dir = skill_dir("parse-escaping", md, &[]);
+        // A directory outside the skill directory, and a symlink
+        // into it.
+        let outside = dir.parent().expect("scope dir").join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        std::fs::write(outside.join("upper.sh"), "#!/bin/sh\n").expect("outside script");
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).expect("symlink");
+        let error = parse_skill_dir(&dir).expect_err("a target outside the skill is refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("outside the skill directory"),
+            "the refusal says why: {text}"
+        );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap());
     }
 

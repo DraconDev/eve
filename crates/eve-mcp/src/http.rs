@@ -226,35 +226,38 @@ impl HttpConn {
             }
         })?;
         set_timeouts(&stream, started)?;
-        let raw = read_all(&mut stream, started, deadline, server)?;
+        // The head decides how the body is read, and the head
+        // arrives first. An SSE body is read as its events arrive: a
+        // streamable-HTTP server keeps the stream open after the
+        // reply, so a body that is only inspected at EOF never
+        // answers, and the reply that had already arrived was
+        // discarded at the deadline.
+        let (head, leftover) = read_head(&mut stream, started, deadline, server)?;
+        let is_sse = self.read_head_fields(server, &head)?;
+        if is_sse {
+            let answer = self.sse_reply(server, id, &mut stream, leftover, started, deadline);
+            set_timeouts(&stream, started)?;
+            drop(stream);
+            return answer;
+        }
+        let mut body = leftover;
+        body.extend_from_slice(&read_rest(&mut stream, started, deadline, server)?);
         set_timeouts(&stream, started)?;
         drop(stream);
-        self.handle_reply(server, id, &raw, started, deadline)
+        let text = String::from_utf8_lossy(&body);
+        self.one_message(server, id, text.trim())
     }
 
-    fn handle_reply(
-        &mut self,
-        server: &str,
-        id: u64,
-        raw: &[u8],
-        started: Instant,
-        deadline: Duration,
-    ) -> Result<JVal, McpError> {
-        let text = String::from_utf8_lossy(raw);
-        if text.trim().is_empty() {
-            // Closed without a byte: transport death, not a message.
-            return Err(McpError::Transport(format!(
-                "http {server}: connection closed without a reply"
+    /// Reads the head's fields: the status decides whether the call
+    /// failed, the session header is remembered, and the content type
+    /// says whether the body is an event stream. Returns whether the
+    /// body is SSE.
+    fn read_head_fields(&mut self, server: &str, head: &str) -> Result<bool, McpError> {
+        if head_declares_chunked(format!("{head}\r\n\r\n").as_bytes()) {
+            return Err(McpError::Protocol(format!(
+                "http {server}: chunked transfer-encoding is not supported"
             )));
         }
-        let (head, body) = match text.find("\r\n\r\n") {
-            Some(i) => (&text[..i], &text[i + 4..]),
-            None => {
-                return Err(McpError::Protocol(format!(
-                    "http {server}: reply has no header/body split"
-                )));
-            }
-        };
         let status: u16 = head
             .lines()
             .next()
@@ -280,58 +283,92 @@ impl HttpConn {
                 }
             }
         }
-        let is_sse = head
+        Ok(head
             .to_ascii_lowercase()
-            .contains("content-type: text/event-stream");
-        if !is_sse {
-            return self.one_message(server, id, body.trim());
-        }
-        // SSE stream: match our id; collect server→client requests
-        // and answer them after the stream with plain POSTs.
-        // (SseParser yields raw lines, so `data:` payloads are
-        // extracted here; blank/comment/other fields are skipped.)
+            .contains("content-type: text/event-stream"))
+    }
+
+    /// Reads an SSE reply as the events arrive.
+    ///
+    /// A streamable-HTTP server sends the reply on a stream it then
+    /// keeps open for server-to-client requests, so the body never
+    /// ends: the old read waited for EOF, the reply that had already
+    /// arrived was discarded at the deadline, and the call reported a
+    /// timeout. The events are parsed as they come, and the call
+    /// answers as soon as its own id shows up.
+    fn sse_reply(
+        &mut self,
+        server: &str,
+        id: u64,
+        stream: &mut TcpStream,
+        leftover: Vec<u8>,
+        started: Instant,
+        deadline: Duration,
+    ) -> Result<JVal, McpError> {
         let mut parser = SseParser::new();
-        let lines = parser.push(body.as_bytes()).map_err(|error| {
-            McpError::Protocol(format!("http {server}: SSE parse failed: {error}"))
-        })?;
         let want = id.to_string();
         let mut pending_refusals: Vec<String> = Vec::new();
         let mut found: Option<JVal> = None;
-        for line in lines {
-            let Some(payload) = sse_data(&line) else {
-                continue;
-            };
-            if payload.len() > MAX_MCP_LINE_BYTES {
-                return Err(McpError::Protocol(format!(
-                    "http {server}: SSE event past {MAX_MCP_LINE_BYTES} bytes"
-                )));
-            }
-            let value = parse_json(payload).map_err(|error| {
-                McpError::Protocol(format!("http {server}: SSE event is not JSON: {error}"))
+        let mut pending: Vec<u8> = leftover;
+        let mut total: usize = 0;
+        loop {
+            // (SseParser yields raw lines, so `data:` payloads are
+            // extracted here; blank/comment/other fields are skipped.)
+            let lines = parser.push(&pending).map_err(|error| {
+                McpError::Protocol(format!("http {server}: SSE parse failed: {error}"))
             })?;
-            if value.get("method").and_then(JVal::as_str).is_some() {
-                if let Some(req_id) = value.get("id") {
-                    let id_json = match req_id {
-                        JVal::Str(s) => esc(s),
-                        JVal::Int(n) => n.to_string(),
-                        _ => continue,
-                    };
-                    let method = value
-                        .get("method")
-                        .and_then(JVal::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    pending_refusals.push(refuse_line(&id_json, &method));
+            pending.clear();
+            for line in lines {
+                let Some(payload) = sse_data(&line) else {
+                    continue;
+                };
+                if payload.len() > MAX_MCP_LINE_BYTES {
+                    return Err(McpError::Protocol(format!(
+                        "http {server}: SSE event past {MAX_MCP_LINE_BYTES} bytes"
+                    )));
                 }
-                continue;
+                let value = parse_json(payload).map_err(|error| {
+                    McpError::Protocol(format!("http {server}: SSE event is not JSON: {error}"))
+                })?;
+                if value.get("method").and_then(JVal::as_str).is_some() {
+                    if let Some(req_id) = value.get("id") {
+                        let id_json = match req_id {
+                            JVal::Str(s) => esc(s),
+                            JVal::Int(n) => n.to_string(),
+                            _ => continue,
+                        };
+                        let method = value
+                            .get("method")
+                            .and_then(JVal::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        pending_refusals.push(refuse_line(&id_json, &method));
+                    }
+                    continue;
+                }
+                let matches = match value.get("id") {
+                    Some(JVal::Int(n)) => *n == id as i64,
+                    Some(JVal::Str(s)) => *s == want,
+                    _ => false,
+                };
+                if matches && found.is_none() {
+                    found = Some(value);
+                }
             }
-            let matches = match value.get("id") {
-                Some(JVal::Int(n)) => *n == id as i64,
-                Some(JVal::Str(s)) => *s == want,
-                _ => false,
-            };
-            if matches && found.is_none() {
-                found = Some(value);
+            if found.is_some() {
+                break;
+            }
+            match read_piece(stream, started, deadline, server)? {
+                Some(piece) => {
+                    total += piece.len();
+                    if total > MAX_MCP_LINE_BYTES + 65536 {
+                        return Err(McpError::Protocol(format!(
+                            "http {server}: reply past byte cap"
+                        )));
+                    }
+                    pending = piece;
+                }
+                None => break,
             }
         }
         // Refuse server→client requests on a fresh POST each (never
@@ -489,45 +526,115 @@ fn read_all(
     server: &str,
 ) -> Result<Vec<u8>, McpError> {
     let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(McpError::Timeout(format!(
-                "http {server}: reply read past {}ms",
-                deadline.as_millis()
+    while let Some(piece) = read_piece(stream, started, deadline, server)? {
+        out.extend_from_slice(&piece);
+        if out.len() > MAX_MCP_LINE_BYTES + 65536 {
+            return Err(McpError::Protocol(format!(
+                "http {server}: reply past byte cap"
             )));
-        }
-        stream.set_read_timeout(Some(remaining)).map_err(|error| {
-            McpError::Transport(format!("http {server}: set read timeout failed: {error}"))
-        })?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                out.extend_from_slice(&chunk[..n]);
-                if out.len() > MAX_MCP_LINE_BYTES + 65536 {
-                    return Err(McpError::Protocol(format!(
-                        "http {server}: reply past byte cap"
-                    )));
-                }
-            }
-            Err(error) => {
-                if error.kind() == std::io::ErrorKind::WouldBlock {
-                    return Err(McpError::Timeout(format!(
-                        "http {server}: reply read past {}ms",
-                        deadline.as_millis()
-                    )));
-                }
-                return Err(McpError::Transport(format!(
-                    "http {server}: reply read failed: {error}"
-                )));
-            }
         }
     }
     if head_declares_chunked(&out) {
         return Err(McpError::Protocol(format!(
             "http {server}: chunked transfer-encoding is not supported"
         )));
+    }
+    Ok(out)
+}
+
+/// One piece from the stream, or `None` at EOF.
+///
+/// The deadline bounds the wait: a read that runs past it is the
+/// deadline expiring, not a peer that stalled.
+fn read_piece(
+    stream: &mut TcpStream,
+    started: Instant,
+    deadline: Duration,
+    server: &str,
+) -> Result<Option<Vec<u8>>, McpError> {
+    let remaining = deadline.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(McpError::Timeout(format!(
+            "http {server}: reply read past {}ms",
+            deadline.as_millis()
+        )));
+    }
+    stream.set_read_timeout(Some(remaining)).map_err(|error| {
+        McpError::Transport(format!("http {server}: set read timeout failed: {error}"))
+    })?;
+    let mut chunk = [0u8; 8192];
+    match stream.read(&mut chunk) {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(chunk[..n].to_vec())),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(McpError::Timeout(format!(
+                    "http {server}: reply read past {}ms",
+                    deadline.as_millis()
+                )));
+            }
+            Err(McpError::Transport(format!(
+                "http {server}: reply read failed: {error}"
+            )))
+        }
+    }
+}
+
+/// Reads the response head up to the blank line, and returns it with
+/// whatever body bytes arrived in the same read.
+///
+/// The head decides how the body is read, so it is read first and on
+/// its own: an SSE body is never "complete", and a body that is
+/// only inspected at EOF never answers a streamable-HTTP server.
+fn read_head(
+    stream: &mut TcpStream,
+    started: Instant,
+    deadline: Duration,
+    server: &str,
+) -> Result<(String, Vec<u8>), McpError> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if let Some(at) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..at]).into_owned();
+            let rest = buf[at + 4..].to_vec();
+            return Ok((head, rest));
+        }
+        if buf.len() > MAX_MCP_LINE_BYTES {
+            return Err(McpError::Protocol(format!(
+                "http {server}: reply head past {MAX_MCP_LINE_BYTES} bytes"
+            )));
+        }
+        match read_piece(stream, started, deadline, server)? {
+            Some(piece) => buf.extend_from_slice(&piece),
+            None => {
+                if buf.is_empty() {
+                    return Err(McpError::Transport(format!(
+                        "http {server}: connection closed without a reply"
+                    )));
+                }
+                return Err(McpError::Protocol(format!(
+                    "http {server}: reply has no header/body split"
+                )));
+            }
+        }
+    }
+}
+
+/// Reads the rest of a non-SSE body to EOF, under the deadline.
+fn read_rest(
+    stream: &mut TcpStream,
+    started: Instant,
+    deadline: Duration,
+    server: &str,
+) -> Result<Vec<u8>, McpError> {
+    let mut out = Vec::new();
+    while let Some(piece) = read_piece(stream, started, deadline, server)? {
+        out.extend_from_slice(&piece);
+        if out.len() > MAX_MCP_LINE_BYTES + 65536 {
+            return Err(McpError::Protocol(format!(
+                "http {server}: reply past byte cap"
+            )));
+        }
     }
     Ok(out)
 }

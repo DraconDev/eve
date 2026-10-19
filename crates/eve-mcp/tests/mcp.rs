@@ -573,6 +573,15 @@ fn serve_http(
                 HttpReply::Once(text) => {
                     stream.write_all(text.as_bytes()).ok();
                 }
+                HttpReply::StayOpen(text) => {
+                    stream.write_all(text.as_bytes()).ok();
+                    stream.flush().ok();
+                    // The stream stays open: the server is waiting for
+                    // server-to-client requests on it. The read
+                    // returns when the client closes it.
+                    let mut byte = [0u8; 1];
+                    let _ = stream.read(&mut byte);
+                }
                 HttpReply::Hang => {
                     // Never answer: the client deadline must fire.
                     std::thread::park();
@@ -588,6 +597,9 @@ fn serve_http(
 
 enum HttpReply {
     Once(String),
+    /// Writes the reply and then keeps the connection open, the way a
+    /// streamable-HTTP server keeps the SSE stream it answers on.
+    StayOpen(String),
     Hang,
     Die,
 }
@@ -1148,4 +1160,37 @@ fn a_failed_or_capless_negotiation_issues_no_calls() {
         client.list_resources().is_err() && client.list_prompts().is_err(),
         "every un-offered family is refused the same way"
     );
+}
+
+/// A streamable-HTTP server answers on a stream it then keeps open.
+///
+/// The client used to read the whole reply to EOF before it looked at
+/// it, so a server that keeps the stream open was never answered:
+/// the reply that had already arrived was discarded at the deadline
+/// and the call reported a timeout.
+#[test]
+fn an_sse_reply_is_answered_before_the_server_closes_the_stream() {
+    let answer =
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"stay-open\"}]}}";
+    let sse = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\ndata: {answer}\n\n"
+    );
+    let (url, _log) = serve_http(
+        vec![
+            HttpReply::Once(init_ok()),
+            HttpReply::Once(
+                "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+            ),
+            HttpReply::StayOpen(sse),
+        ],
+        None,
+    );
+    let mut client = McpClient::connect_http("h", &url, quick()).expect("http attach");
+    client.negotiate().expect("handshake");
+    let out = client
+        .call_tool("echo", "{}")
+        .expect("the reply that arrived is the answer");
+    assert_eq!(out, b"stay-open");
+    client.shutdown();
 }

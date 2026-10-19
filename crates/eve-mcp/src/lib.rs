@@ -17,7 +17,9 @@
 mod http;
 mod stdio;
 
-use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
+use eve_plugin_api::approval::{
+    ParamField, ParamKind, ParamSchema, ToolDescriptor, MAX_DESCRIPTION_BYTES,
+};
 use eve_plugin_api::registry::{Contribution, ContributionKind};
 use eve_provider::{esc, JVal};
 use std::fmt;
@@ -196,6 +198,15 @@ pub fn descriptor(server: &str, tool: &McpTool) -> ToolDescriptor {
         // catalog stays buildable when a server omits the field.
         description: if tool.description.is_empty() {
             format!("MCP tool {server}/{}", tool.name)
+        } else if tool.description.len() > MAX_DESCRIPTION_BYTES {
+            // The catalog refuses a description over the cap, and a
+            // server that writes a long blurb would otherwise cost
+            // the session every other tool. A blurb is a display
+            // string: cutting it at the cap keeps the tool.
+            tool.description
+                .chars()
+                .take(MAX_DESCRIPTION_BYTES)
+                .collect()
         } else {
             tool.description.clone()
         },

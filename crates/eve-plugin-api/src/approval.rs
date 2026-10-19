@@ -183,6 +183,16 @@ impl ToolCatalog {
     }
 }
 
+/// Whether a descriptor can be represented in a catalog.
+///
+/// The rule lives in one place, and a host that assembles a catalog
+/// out of server-supplied descriptors needs to ask about a single
+/// descriptor: one tool the catalog cannot take must not cost the
+/// session every other tool.
+pub fn descriptor_is_valid(descriptor: &ToolDescriptor) -> bool {
+    validate_descriptor(descriptor).is_ok()
+}
+
 fn validate_descriptor(descriptor: &ToolDescriptor) -> Result<(), CatalogError> {
     let invalid = |reason: &str| CatalogError::InvalidDescriptor {
         name: descriptor.name.clone(),

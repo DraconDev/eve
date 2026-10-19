@@ -636,6 +636,30 @@ impl eve_plugin_api::approval::Approver for OneShot {
 /// tool, activated once with one handle per contribution (the registry
 /// requires arity). Empty when nothing is connected, so the merge in
 /// every loop open is an identity until `/mcp connect` stages a server.
+/// The MCP tools a catalog can take, with their descriptors.
+///
+/// One tool the catalog cannot represent must not cost the session
+/// every other tool: a server's schema is untrusted input, and a
+/// broken schema is that tool's problem, not the session's. The
+/// rule the catalog applies is the plugin API's own, so the adapter
+/// and the catalog cannot disagree about what "representable" means.
+fn mcp_tools_for_catalog(
+    server: &str,
+    tools: &[eve_mcp::McpTool],
+) -> Vec<(eve_mcp::McpTool, eve_plugin_api::approval::ToolDescriptor)> {
+    tools
+        .iter()
+        .filter_map(|tool| {
+            let descriptor = eve_mcp::descriptor(server, tool);
+            if eve_plugin_api::approval::descriptor_is_valid(&descriptor) {
+                Some((tool.clone(), descriptor))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn mcp_catalog_for(
     conns: &BTreeMap<String, McpConn>,
 ) -> Result<eve_plugin_api::approval::ToolCatalog, String> {
@@ -643,9 +667,9 @@ fn mcp_catalog_for(
     let mut contributions = Vec::new();
     let mut descriptors = Vec::new();
     for (server, conn) in conns {
-        for tool in &conn.tools {
-            contributions.push(eve_mcp::contribution(server, tool));
-            descriptors.push(eve_mcp::descriptor(server, tool));
+        for (tool, descriptor) in mcp_tools_for_catalog(server, &conn.tools) {
+            contributions.push(eve_mcp::contribution(server, &tool));
+            descriptors.push(descriptor);
         }
     }
     if contributions.is_empty() {
@@ -24192,6 +24216,47 @@ mod tests {
             std::fs::read_to_string(home.join("catalog-mock.json")).expect("readable"),
             r#"{"ids":["m1"]}"#,
             "with no marks the file stays byte-identical ids-only"
+        );
+    }
+
+    /// One tool the catalog cannot represent must not cost the
+    /// session every other tool.
+    ///
+    /// The catalog validator refuses a field name outside the
+    /// printable ASCII it accepts, and an MCP server's schema is
+    /// untrusted input: a server that advertises one unusable
+    /// property name used to make the whole session's catalog
+    /// unbuildable, so every tool in it — from every server —
+    /// became uncallable.
+    #[test]
+    fn an_unrepresentable_mcp_tool_does_not_break_the_catalog() {
+        let schema =
+            |bytes: &[u8]| eve_provider::parse_json(bytes).expect("the fixture schema parses");
+        let good = eve_mcp::McpTool {
+            name: "echo".to_string(),
+            description: "echoes its argument".to_string(),
+            schema: schema(br#"{"type":"object","properties":{"text":{"type":"string"}}}"#),
+        };
+        let bad = eve_mcp::McpTool {
+            name: "quoted".to_string(),
+            description: "a schema with an unusable property name".to_string(),
+            schema: schema(br#"{"type":"object","properties":{"foo\"bar":{"type":"string"}}}"#),
+        };
+        let kept = mcp_tools_for_catalog("s", &[good.clone(), bad.clone()]);
+        assert_eq!(
+            kept.len(),
+            1,
+            "the representable tool is kept: {:?}",
+            kept.iter().map(|(tool, _)| &tool.name).collect::<Vec<_>>()
+        );
+        assert_eq!(kept[0].0.name, "echo");
+        // The unusable one is refused on its own terms: the
+        // descriptor it would have produced is not one the catalog
+        // can take.
+        let refused = eve_mcp::descriptor("s", &bad);
+        assert!(
+            !eve_plugin_api::approval::descriptor_is_valid(&refused),
+            "the fixture really is unrepresentable"
         );
     }
 }
