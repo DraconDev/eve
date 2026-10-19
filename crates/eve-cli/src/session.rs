@@ -2166,6 +2166,71 @@ impl ChatSession {
         &self.root
     }
 
+    /// Snapshot everything one Tab press in the interactive prompt
+    /// loop may offer. Built per press rather than cached at open:
+    /// a `/model` switch, a new `/checkpoint`, or a trust change on
+    /// the previous line must be what the next Tab sees, and the
+    /// catalog reads are small local files. Contributed names pass
+    /// through the same trust gate as dispatch (`contrib_allowed`),
+    /// so completion can never advertise a command the session
+    /// would refuse.
+    pub(crate) fn completion_context(&self) -> crate::complete::CompletionContext {
+        let mut commands: Vec<String> = Vec::new();
+        for spec in self.commands.session_specs() {
+            commands.push(spec.canonical.to_string());
+            commands.extend(spec.aliases.iter().map(|alias| alias.to_string()));
+        }
+        let contrib = if self.contrib_allowed() {
+            self.contrib
+                .palette_commands()
+                .into_iter()
+                .map(|row| row.name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let live_provider = self.live.as_ref().map(|live| live.name.clone());
+        let mut providers: Vec<String> = eve_provider::known_providers()
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        if let Some(live) = &live_provider {
+            if !providers.contains(live) {
+                providers.push(live.clone());
+            }
+        }
+        providers.extend(eve_config::credentials::env_providers());
+        providers.sort();
+        providers.dedup();
+        let models: Vec<(String, Vec<String>)> = providers
+            .iter()
+            .filter_map(|provider| {
+                let ids = read_catalog(provider);
+                (!ids.is_empty()).then(|| (provider.clone(), ids))
+            })
+            .collect();
+        let (sessions, _skipped) = eve_core::segments::sessions_in_dir(&self.root.join("segments"));
+        let sessions: Vec<String> = sessions.iter().map(|id| id.as_str().to_string()).collect();
+        let mut checkpoints: Vec<String> = self.checkpoints.keys().cloned().collect();
+        checkpoints.sort();
+        let styles = eve_cli::themes::themes_dir()
+            .and_then(|dir| eve_cli::themes::list_themes(&dir).ok())
+            .unwrap_or_default();
+        let mcp_servers: Vec<String> = self.mcp.borrow().keys().cloned().collect();
+        crate::complete::CompletionContext {
+            commands,
+            contrib,
+            providers,
+            live_provider,
+            models,
+            sessions,
+            checkpoints,
+            styles,
+            mcp_servers,
+            cwd: self.project_dir.clone(),
+        }
+    }
+
     #[allow(dead_code)]
     pub(crate) fn agent_loop_cancel(&mut self) {
         self.agent_loop.cancel();
@@ -3529,7 +3594,7 @@ impl ChatSession {
         }
         let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
         lines.push(
-            "type a line to prompt · / commands · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
+            "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
                 .to_string(),
         );
         lines.push(
@@ -3562,6 +3627,14 @@ impl ChatSession {
         // authority carries it, even a compact one.
         lines.push(SANDBOX_DISCLAIMER.to_string());
         lines
+    }
+
+    /// The startup board lines for the line session's print layer
+    /// (the welcome surface `open` captured). The plain loop never
+    /// printed these before painting existed; the board is how a
+    /// terminal user sees version, model and gestures at start.
+    pub(crate) fn startup_lines(&self) -> Vec<String> {
+        self.welcome_lines()
     }
 
     /// Capture the first-paint lines so a later reload cannot re-derive
@@ -5843,6 +5916,15 @@ impl ChatSession {
             CommandId::Reload => self.cmd_reload(),
             CommandId::Hotkeys => self.cmd_hotkeys(),
             CommandId::Session => self.cmd_session(),
+            // `/login` belongs to the prompt driver, which reads the
+            // key masked and never submits it as a turn: a session
+            // that reaches this arm is driven by a surface with no
+            // key prompt (headless exec), so name the working path.
+            CommandId::Login => {
+                self.view.push_system(
+                    "/login runs in `eve chat`: type /login <provider> and paste the key at the masked prompt (or `eve login <provider>` in a shell)",
+                );
+            }
             // These IDs are deliberately session-only in argv, but
             // exhaustive dispatch keeps future additions from being
             // silently accepted.
@@ -5850,7 +5932,6 @@ impl ChatSession {
             | CommandId::Chat
             | CommandId::Exec
             | CommandId::Usage
-            | CommandId::Login
             | CommandId::Auth
             | CommandId::Logout
             | CommandId::Models
@@ -5922,15 +6003,15 @@ impl ChatSession {
     /// queuing a `driver_command` that no longer has a consumer.
     fn cmd_styles(&mut self, arg: Option<&str>) {
         let detail = match arg {
-            None => "no theme picker in the line session: use `eve exec` or a frontend that renders styles",
+            None => "no theme picker in the line session; it paints from the active styles.toml (re-read as it paints) · theme files in ~/.config/eve/themes/",
             Some("show" | "reload" | "reset" | "list") => {
-                "no live styles surface in the line session; theme files remain in ~/.config/eve/themes/"
+                "the line session paints from the active styles.toml and re-reads it as it paints; theme files remain in ~/.config/eve/themes/"
             }
             Some(name) => {
                 if name.is_empty() {
                     "theme name is empty"
                 } else {
-                    "theme switch is recorded for renderable surfaces; the line session ignores it"
+                    "theme switch is recorded for renderable surfaces; the line session re-reads styles.toml as it paints"
                 }
             }
         };
@@ -6021,6 +6102,8 @@ impl ChatSession {
             "input (line session):".to_string(),
             "  type a line, Enter — submit one prompt; blank lines are skipped".to_string(),
             "  /quit, or Ctrl-D on an empty line — leave the loop (status 0)".to_string(),
+            "  Tab — complete the slash command or argument being typed (interactive terminal only)".to_string(),
+            "  ↑/↓ — recall earlier prompts from prompt history (interactive terminal only)".to_string(),
             "  Ctrl-C — stop the process; the journal recovers the session on reopen".to_string(),
         ];
         let tool_marker = if tool_open { " [PENDING]" } else { "" };
@@ -7483,6 +7566,38 @@ impl ChatSession {
             eve_provider::shape_for_provider(provider),
         )
         .map_err(|error| format!("{provider}: {error}"))
+    }
+
+    /// Attach a provider mid-session after an in-chat login stored
+    /// its credential: build its adapter from the credential store
+    /// and offer its first cached model (or the remembered project
+    /// model). Fails closed with the fixing step named, so a stored
+    /// key that cannot build a live provider changes nothing.
+    pub(crate) fn attach_provider(&mut self, provider: &str) -> Result<String, String> {
+        let adapter = Self::adapter_for(provider)?;
+        let model = read_catalog(provider)
+            .into_iter()
+            .next()
+            .or_else(|| {
+                recall_model(&self.root)
+                    .filter(|(name, _)| name == provider)
+                    .map(|(_, model)| model)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{provider}: logged in, but no cached model — run `eve models {provider}` then `/model <id>`"
+                )
+            })?;
+        self.live = Some(LiveProvider {
+            name: provider.to_string(),
+            model: model.clone(),
+            adapter,
+        });
+        self.live_failure = None;
+        self.update_status("session", "ready");
+        Ok(format!(
+            "{provider}: logged in · model {model} is live (/model switches, /model save keeps it)"
+        ))
     }
 
     /// Model catalogs for the live provider plus every other provider
@@ -12936,15 +13051,15 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "mcp", "resume", "share"],
+            vec!["fanout", "help", "login", "mcp", "resume", "share"],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "login", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
-                "web", "worker"
+                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "logout", "models",
+                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
+                "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \
@@ -15088,6 +15203,15 @@ mod tests {
 
     #[test]
     fn headless_and_palette_help_share_typed_metadata() {
+        // The help text carries the contrib section, and the contrib
+        // index is discovered at session open from
+        // `EVE_CHAT_COMMANDS_DIR` — a process-global env var that
+        // sibling fixtures set under this same lock. This test opens
+        // two sessions and compares their help, so without the lock a
+        // sibling's scope can land between the two opens and the
+        // second session's help gains a `commands/*` row the first
+        // one never had.
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let headless_dir = scratch();
         let headless = session(&headless_dir, None)
             .exec_turn("/help")
@@ -15141,6 +15265,55 @@ mod tests {
         assert!(
             systems.iter().any(|line| line.contains("eve login")),
             "{systems:?}"
+        );
+    }
+
+    /// A pipe is a prompt stream, not a key stream. The masked key
+    /// prompt is a terminal affordance, so a piped `/login` line is
+    /// an ordinary session turn and the line after it is that line's
+    /// turn — never a key, and never a line swallowed from the pipe.
+    ///
+    /// The credential store is pointed at a scratch file, so a
+    /// regression writes there and not into the operator's real
+    /// store: the bug this covers *is* a write to that store.
+    #[test]
+    fn a_piped_login_line_never_swallows_the_next_line() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let home = scratch();
+        let creds = home.join("credentials.env");
+        let previous = std::env::var_os(eve_config::credentials::CREDENTIALS_FILE_ENV);
+        std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        let root = scratch();
+        let mut chat = session(&root, None);
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        crate::plain::run(
+            &mut chat,
+            &mut std::io::Cursor::new(b"/login minimax\nthe next prompt\n"),
+            &mut output,
+            &mut diagnostics,
+            false,
+            &mut NullPump,
+        )
+        .expect("plain loop settles");
+        let result = String::from_utf8(output).unwrap();
+        if let Some(value) = previous {
+            std::env::set_var(eve_config::credentials::CREDENTIALS_FILE_ENV, value);
+        } else {
+            std::env::remove_var(eve_config::credentials::CREDENTIALS_FILE_ENV);
+        }
+        assert!(
+            result.contains("the next prompt"),
+            "the line after /login is still a turn: {result}"
+        );
+        assert_eq!(
+            result.matches("echo:").count(),
+            1,
+            "only the prompt line reaches the provider: {result}"
+        );
+        assert!(
+            !creds.exists(),
+            "a piped line never stores a credential: {result}"
         );
     }
 
@@ -17023,7 +17196,14 @@ mod tests {
         let bound = fresh.hotkeys().join("\n");
         // Every answer the line names must appear in the shipped
         // hotkeys list, which is generated from the real input path.
-        for gesture in ["/ commands", "/quit", "`y`", "`n`"] {
+        for gesture in [
+            "/ commands",
+            "Tab completes",
+            "↑ history",
+            "/quit",
+            "`y`",
+            "`n`",
+        ] {
             let bound_name = gesture.split_whitespace().next().unwrap_or(gesture);
             assert!(
                 bound.contains(bound_name),
@@ -17033,6 +17213,47 @@ mod tests {
         assert!(
             keys_line.contains("type a line to prompt"),
             "the line names submitting: {keys_line:?}"
+        );
+    }
+
+    /// In-chat login's activation step: a stored credential plus a
+    /// cached catalog attaches the provider to a session that
+    /// opened with no live provider, offering the first cached
+    /// model. An unknown provider fails closed and changes nothing.
+    #[test]
+    fn attach_provider_after_login_activates_the_session() {
+        let _env = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).expect("stage dir");
+        let creds = stage.join("creds.env");
+        let _scope = ScopedEnv::set(eve_config::credentials::CREDENTIALS_FILE_ENV, &creds);
+        eve_config::credentials::store(&creds, "minimax", "test-key", "")
+            .expect("credential stores");
+        std::fs::write(
+            stage.join("catalog-minimax.json"),
+            "{\"ids\":[\"m-test\",\"m-other\"]}",
+        )
+        .expect("catalog stages");
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).expect("root dir");
+        let mut chat = session(&root, None);
+        assert!(chat.live.is_none(), "opens without a live provider");
+        let line = chat.attach_provider("minimax").expect("attaches");
+        assert!(line.contains("logged in"), "reports the login: {line}");
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.model.as_str()),
+            Some("m-test"),
+            "first cached model is offered"
+        );
+        assert!(
+            chat.attach_provider("nope-provider").is_err(),
+            "unknown providers fail closed"
+        );
+        assert_eq!(
+            chat.live.as_ref().map(|live| live.name.as_str()),
+            Some("minimax"),
+            "a failed attach leaves the live provider alone"
         );
     }
 

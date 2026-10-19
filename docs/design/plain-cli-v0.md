@@ -7,9 +7,35 @@ reference source, not an active alternative frontend.
 ## Supported interaction
 
 - `eve` and `eve chat [session-root]` run a plain line-oriented prompt loop.
-  No raw mode, alternate screen, cursor redraws, token animation, or live
-  transcript. EOF and `/quit` leave cleanly. Each ordinary line submits one
-  prompt; successive lines share the same durable session.
+  No alternate screen, token animation, or live transcript. EOF and `/quit`
+  leave cleanly. Each ordinary line submits one prompt; successive lines
+  share the same durable session. When stdin and stderr are both terminals,
+  the line being typed is read by a byte-wise editor with Tab completion
+  (commands, `/model` providers/models, paths, sessions, checkpoints,
+  styles, contributed commands) and up/down history from a bounded 0600
+  history file; the terminal mode required for that exists only while a
+  line is read (entered and restored around each line, via the `stty`
+  subprocess — the binary carries no terminal library) and is always
+  restored before a turn runs. Cursor redraws are confined to the prompt
+  line being edited. When the mode cannot be entered, the loop degrades
+  to plain line discipline exactly. Pipes and scripts always use plain
+  line discipline, byte-for-byte as before, and write no history. The
+  one line that differs is `/login`: a pipe has no masked key prompt, so
+  the line is an ordinary session turn that names the terminal path, and
+  no piped line is ever read as a key.
+  On that same terminal-only surface, the print layer paints: a boxed
+  startup board (version, model, gestures), an auto-shown suggestion
+  menu under the prompt as a slash command is typed, theme-styled
+  settled replies (assistant role), slash-command answers as `▌`
+  system boards, and errors in the error role. Colors come from the
+  active theme (`~/.config/eve/styles.toml`, the `/styles` files);
+  the line session re-reads it as it paints. Painting is styling of
+  the settled text only — content, ordering, and pipe bytes are
+  unchanged, and no escape reaches a non-terminal. On a terminal,
+  `/login <provider>` also lives in chat: the driver prompts for the key
+  masked (never a command argument, never journaled or historied), stores
+  it in the 0600 credential store, and attaches the provider to the
+  running session so `/model` works without a restart.
 - `eve exec` remains one-shot and pipe-safe. It does not consume additional
   piped lines as approval answers: an unresolved approval fails closed.
 - During execution, default output is limited to necessary questions and
@@ -21,8 +47,10 @@ reference source, not an active alternative frontend.
   or an invalid answer must never grant permission.
 - Provider/tool cancellation remains cooperative and bounded by the existing
   execution deadlines. Ctrl-C must stop work without publishing a successful
-  result for a cancelled turn. Ordinary terminal input uses line discipline,
-  not a fullscreen keystroke/mouse adapter.
+  result for a cancelled turn: mid-edit it discards the line being typed,
+  and a running turn always executes under the operator's restored terminal
+  settings. Terminal input is a line editor at most, never a fullscreen
+  keystroke/mouse adapter.
 - Transport-neutral `eve-frontend` models, execution state, approval policy,
   journals, replay, and explicit developer `plugin dev --watch` remain active.
   Presentation-specific commands cannot silently open archived UI surfaces.

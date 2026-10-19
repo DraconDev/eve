@@ -40,6 +40,12 @@ const BUILTIN_THEMES: &[BuiltinTheme] = &[
     },
 ];
 
+/// The active theme file (`styles.toml`), sibling of the themes
+/// directory: what the line session's print layer paints from.
+pub fn styles_path() -> Option<PathBuf> {
+    themes_dir().and_then(|dir| dir.parent().map(|parent| parent.join("styles.toml")))
+}
+
 /// Where named themes live. Sibling of `styles.toml` so a user who
 /// edits one file never accidentally rewrites another.
 pub fn themes_dir() -> Option<PathBuf> {

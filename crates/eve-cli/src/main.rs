@@ -13,12 +13,14 @@
 //! depends on. See `docs/design/pi-terminal-parity.md`.
 
 mod command_contrib;
+mod complete;
 mod fanout;
 mod fleet;
 mod goals;
 mod loadout;
 mod mcp;
 mod oauth;
+mod paint;
 mod plain;
 mod plugin;
 mod queue;
@@ -2096,15 +2098,18 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// Exit 0: turn completed. Exit 1: turn refused or failed (reason
 /// on stderr). Exit 2: CLI usage (via `usage()`).
 ///
-/// `eve chat [session-root]`: the supported prompt loop. No raw mode,
-/// alternate screen, or live transcript: prompts read via line
-/// discipline, necessary questions print on stderr, settled replies
-/// print once on stdout.
+/// `eve chat [session-root]`: the supported prompt loop. No
+/// alternate screen or live transcript: settled replies print once
+/// on stdout, necessary questions print on stderr, and approval
+/// questions are answered explicitly via the same line input.
 ///
 /// The session, its journal and its provider live behind
-/// `ChatSession`. Line input owns no terminal handle, so this path
-/// never opens raw mode or an alternate screen, and approval
-/// questions are answered explicitly via the same line input.
+/// `ChatSession`. When both stdin and stderr are terminals, line
+/// input goes through the byte-wise editor in `plain.rs`
+/// (completion, history; the terminal mode exists only while a
+/// line is read and is restored before a turn runs). Every other
+/// arrangement — pipes, redirects, scripts — keeps plain line
+/// discipline exactly.
 fn run_plain(root: &Path) {
     use std::io::IsTerminal;
     std::fs::create_dir_all(root).unwrap_or_else(|error| {
@@ -2121,14 +2126,26 @@ fn run_plain(root: &Path) {
     });
     let stdin = std::io::stdin();
     let interactive = stdin.is_terminal();
-    match plain::run(
-        &mut chat,
-        &mut stdin.lock(),
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
-        interactive,
-        &mut session::NullPump,
-    ) {
+    let edit = interactive && std::io::stderr().is_terminal();
+    let result = if edit {
+        plain::run_interactive(
+            &mut chat,
+            &mut stdin.lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+            &mut session::NullPump,
+        )
+    } else {
+        plain::run(
+            &mut chat,
+            &mut stdin.lock(),
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+            interactive,
+            &mut session::NullPump,
+        )
+    };
+    match result {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(error) => {

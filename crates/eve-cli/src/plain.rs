@@ -1,5 +1,16 @@
-//! Line-oriented prompt/result adapter. No terminal rendering or raw mode.
+//! Line-oriented prompt/result adapter.
+//!
+//! Pipes and scripts keep plain line discipline: one bounded line
+//! in, one settled result out, no escape sequences ever. A real
+//! terminal gets a byte-wise line editor (completion, history)
+//! that exists only while a line is being read; the terminal is
+//! restored to its saved state before a turn runs, so approvals,
+//! cancellation, and output keep the plain contract. The editor
+//! enters its mode through the `stty` subprocess and std reads —
+//! this crate carries no terminal library.
 
+use crate::complete::{candidates, common_prefix, CompletionContext, History};
+use crate::paint::{board, render_reply, Palette};
 use crate::session::{ChatSession, TurnPump};
 use std::io::{BufRead, Write};
 
@@ -87,20 +98,792 @@ pub(crate) fn run(
         if text.trim().is_empty() {
             continue;
         }
-        let result = chat.prompt_turn(&text, pump, &mut |detail| {
-            question(input, diagnostics, detail)
-        });
-        match result {
-            Ok(None) => return Ok(successful),
-            Ok(Some(reply)) => {
-                writeln!(output, "{}", printable(&reply))
-                    .and_then(|_| output.flush())
-                    .map_err(|e| format!("write result: {e}"))?;
+        // A pipe is a prompt stream, not a key stream: `/login` is
+        // a terminal affordance (the key is read at a masked
+        // prompt), so a piped line is never a credential and the
+        // next line is never consumed as one. The line falls
+        // through to the session, which names the working path.
+        if !settle(
+            chat,
+            &text,
+            input,
+            output,
+            diagnostics,
+            pump,
+            &mut successful,
+            None,
+        )? {
+            return Ok(successful);
+        }
+    }
+}
+
+/// Submit one line and print its settled outcome. Returns `false`
+/// when the line ended the session. Shared by the plain loop and
+/// the interactive editor so a submitted line settles identically
+/// however it was typed.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    chat: &mut ChatSession,
+    text: &str,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    diagnostics: &mut dyn Write,
+    pump: &mut dyn TurnPump,
+    successful: &mut bool,
+    paint: Option<&Palette>,
+) -> Result<bool, String> {
+    let result = chat.prompt_turn(text, pump, &mut |detail| {
+        question(input, diagnostics, detail)
+    });
+    match result {
+        Ok(None) => Ok(false),
+        Ok(Some(reply)) => {
+            // Painting is a terminal-only layer over the settled
+            // text: with no palette (pipes, scripts) the bytes are
+            // exactly what the plain loop has always printed.
+            let clean = printable(&reply);
+            let rendered = match paint {
+                Some(palette) => render_reply(palette, text.trim_start().starts_with('/'), &clean),
+                None => clean,
+            };
+            writeln!(output, "{rendered}")
+                .and_then(|_| output.flush())
+                .map_err(|e| format!("write result: {e}"))?;
+            Ok(true)
+        }
+        Err(error) => {
+            *successful = false;
+            let rendered = match paint {
+                Some(palette) => palette.error.wrap(&format!("eve: {}", printable(&error))),
+                None => format!("eve: {}", printable(&error)),
+            };
+            writeln!(diagnostics, "{rendered}").map_err(|e| format!("write error: {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
+// -------------------------------------------------------------------
+// Interactive terminal editor (stdin/stderr are terminals only)
+// -------------------------------------------------------------------
+
+/// What one edited line came to. `Cancelled` is Ctrl-C on the
+/// editing line itself: nothing was submitted, so nothing settles.
+#[derive(Debug, PartialEq, Eq)]
+enum EditedLine {
+    Line(String),
+    Eof,
+    Cancelled,
+}
+
+/// Saved terminal state (`stty -g`) restored when the guard drops.
+/// The guard exists only while a line is being edited; a running
+/// turn always sees the operator's original terminal settings.
+#[derive(Debug)]
+struct TermGuard {
+    saved: String,
+}
+
+/// Terminal width (`stty size` prints "rows cols"), for fitting
+/// the suggestion line on one physical row.
+fn terminal_width() -> Option<usize> {
+    let output = std::process::Command::new("stty")
+        .arg("size")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let cols: usize = text.split_whitespace().nth(1)?.parse().ok()?;
+    (cols >= 20).then_some(cols)
+}
+
+fn saved_term_state() -> Option<String> {
+    // `stty` describes its stdin, and `output()` would give it a
+    // null stdin by default — inherit so it sees the terminal.
+    let output = std::process::Command::new("stty")
+        .arg("-g")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let saved = String::from_utf8(output.stdout).ok()?;
+    let saved = saved.trim().to_string();
+    (!saved.is_empty()).then_some(saved)
+}
+
+impl TermGuard {
+    fn enter(saved: &str) -> Option<Self> {
+        let status = std::process::Command::new("stty")
+            .args(["raw", "-echo"])
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        Some(Self {
+            saved: saved.to_string(),
+        })
+    }
+}
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("stty").arg(&self.saved).status();
+    }
+}
+
+/// Byte-wise line editor state. The buffer is `Vec<char>` so the
+/// cursor is a character index and redraw never splits UTF-8.
+#[derive(Debug)]
+struct Editor {
+    history: History,
+    buffer: Vec<char>,
+    cursor: usize,
+    /// Index into history while navigating, `None` on the draft.
+    nav: Option<usize>,
+    draft: Vec<char>,
+    /// How many menu rows the auto-suggestion list currently
+    /// occupies below the prompt (0 = none) and must clear.
+    list_rows: usize,
+    /// Terminal width in columns; the suggestion line is truncated
+    /// to fit one physical row so the cursor-up that follows it
+    /// always lands back on the prompt line.
+    width: usize,
+    /// Theme painting for the prompt and suggestion menu.
+    paint: Palette,
+    /// Secret entry (login keys): the buffer renders as bullets,
+    /// no suggestions are computed, and the caller never records
+    /// the line in history.
+    mask: bool,
+    /// Prompt label override for secret entry.
+    prompt_override: Option<String>,
+}
+
+impl Editor {
+    fn new(history: History) -> Self {
+        Self {
+            history,
+            buffer: Vec::new(),
+            cursor: 0,
+            nav: None,
+            draft: Vec::new(),
+            list_rows: 0,
+            width: 80,
+            paint: Palette::default(),
+            mask: false,
+            prompt_override: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.buffer.iter().collect()
+    }
+
+    fn reset(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.nav = None;
+        self.draft.clear();
+    }
+
+    /// The suggestion menu for the current buffer, as plain text
+    /// rows laid out in aligned columns. Typing `/mo` must *show*
+    /// the options, not wait for Tab: this renders under the
+    /// prompt on every redraw. Only slash lines auto-show;
+    /// ordinary prompts stay clean (Tab still completes paths
+    /// and arguments anywhere). Styling lives in `redraw`; this
+    /// stays plain text so the layout is unit-testable.
+    fn suggestion_rows(&self, context: &CompletionContext) -> Vec<String> {
+        if self.mask {
+            return Vec::new();
+        }
+        let line = self.text();
+        if !line.starts_with('/') {
+            return Vec::new();
+        }
+        let cursor_byte: usize = self.buffer[..self.cursor]
+            .iter()
+            .map(|ch| ch.len_utf8())
+            .sum();
+        let Some(completion) = candidates(context, &line, cursor_byte) else {
+            return Vec::new();
+        };
+        let all = &completion.candidates;
+        if all.is_empty() {
+            return Vec::new();
+        }
+        const MAX_ROWS: usize = 4;
+        let widest = all
+            .iter()
+            .map(|candidate| candidate.chars().count())
+            .max()
+            .unwrap_or(0);
+        let column = widest + 2;
+        let columns = ((self.width.saturating_sub(4)) / column.max(1)).max(1);
+        let shown = (columns * MAX_ROWS).min(all.len());
+        let mut rows: Vec<String> = all[..shown]
+            .chunks(columns)
+            .map(|chunk| {
+                let mut row = String::new();
+                for candidate in chunk {
+                    row.push_str(candidate);
+                    for _ in candidate.chars().count()..column {
+                        row.push(' ');
+                    }
+                }
+                row.trim_end().to_string()
+            })
+            .collect();
+        if all.len() > shown {
+            rows.push(format!("… +{} more", all.len() - shown));
+        }
+        rows
+    }
+
+    /// Erase the suggestion menu below the prompt, leaving the
+    /// cursor back on the prompt line.
+    fn clear_list(&mut self, diagnostics: &mut dyn Write) -> Result<(), String> {
+        if self.list_rows > 0 {
+            for _ in 0..self.list_rows {
+                write!(diagnostics, "\r\n\u{1b}[K")
+                    .map_err(|e| format!("write candidates: {e}"))?;
             }
-            Err(error) => {
-                successful = false;
-                writeln!(diagnostics, "eve: {}", printable(&error))
-                    .map_err(|e| format!("write error: {e}"))?;
+            write!(diagnostics, "\u{1b}[{}A", self.list_rows)
+                .map_err(|e| format!("write candidates: {e}"))?;
+            self.list_rows = 0;
+        }
+        Ok(())
+    }
+
+    fn redraw(
+        &mut self,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+    ) -> Result<(), String> {
+        let text = self.text();
+        let before = self.cursor;
+        let rows = self.suggestion_rows(context);
+        let label = self
+            .prompt_override
+            .clone()
+            .unwrap_or_else(|| "eve> ".to_string());
+        let prompt = self.paint.user.wrap(&label);
+        let shown = if self.mask {
+            "•".repeat(self.buffer.len())
+        } else {
+            text
+        };
+        write!(diagnostics, "\r\u{1b}[K{prompt}{shown}")
+            .map_err(|e| format!("write prompt: {e}"))?;
+        self.clear_list(diagnostics)?;
+        for row in &rows {
+            // Bar in the user role, text in the system role: the
+            // menu reads as a hint surface, never as output.
+            let bar = self.paint.user.wrap("▌");
+            let styled = self.paint.system.wrap(row);
+            write!(diagnostics, "\r\n\u{1b}[K{bar} {styled}")
+                .map_err(|e| format!("write candidates: {e}"))?;
+        }
+        if !rows.is_empty() {
+            write!(diagnostics, "\u{1b}[{}A", rows.len())
+                .map_err(|e| format!("write candidates: {e}"))?;
+            self.list_rows = rows.len();
+        }
+        write!(diagnostics, "\r\u{1b}[{}C", label.len() + before)
+            .and_then(|_| diagnostics.flush())
+            .map_err(|e| format!("write prompt: {e}"))
+    }
+
+    /// Move past (and clear) a shown suggestion menu before the
+    /// edited line is submitted or cancelled, so settled output
+    /// never prints over stale candidates.
+    fn park_list(&mut self, diagnostics: &mut dyn Write) -> Result<(), String> {
+        self.clear_list(diagnostics)
+    }
+
+    fn insert(&mut self, ch: char) {
+        if self.buffer.len() >= MAX_LINE_BYTES {
+            return;
+        }
+        self.buffer.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+
+    fn recall(&mut self, entries_index: usize) {
+        if let Some(entry) = self.history.entries().get(entries_index) {
+            self.buffer = entry.chars().collect();
+            self.cursor = self.buffer.len();
+        }
+    }
+
+    fn history_up(&mut self) {
+        let count = self.history.entries().len();
+        if count == 0 {
+            return;
+        }
+        match self.nav {
+            None => {
+                self.draft = self.buffer.clone();
+                self.nav = Some(count - 1);
+            }
+            Some(0) => return,
+            Some(at) => self.nav = Some(at - 1),
+        }
+        if let Some(at) = self.nav {
+            self.recall(at);
+        }
+    }
+
+    fn history_down(&mut self) {
+        let Some(at) = self.nav else {
+            return;
+        };
+        if at + 1 >= self.history.entries().len() {
+            self.nav = None;
+            self.buffer = std::mem::take(&mut self.draft);
+            self.cursor = self.buffer.len();
+        } else {
+            self.nav = Some(at + 1);
+            self.recall(at + 1);
+        }
+    }
+
+    fn complete(
+        &mut self,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+    ) -> Result<(), String> {
+        // A masked buffer holds a key, not a word: completing it
+        // would rewrite part of a pasted key with a filesystem
+        // path and store the corrupted value.
+        if self.mask {
+            return Ok(());
+        }
+        let line = self.text();
+        let cursor_byte: usize = self.buffer[..self.cursor]
+            .iter()
+            .map(|ch| ch.len_utf8())
+            .sum();
+        let Some(completion) = candidates(context, &line, cursor_byte) else {
+            return Ok(());
+        };
+        if completion.candidates.is_empty() {
+            return Ok(());
+        }
+        let token = &line[completion.start..cursor_byte];
+        let replacement: Option<String> = if completion.candidates.len() == 1 {
+            let mut only = completion
+                .candidates
+                .first()
+                .expect("one candidate checked")
+                .clone();
+            if !only.ends_with('/') {
+                only.push(' ');
+            }
+            Some(only)
+        } else {
+            let shared = common_prefix(&completion.candidates);
+            if shared.len() > token.len() {
+                Some(shared)
+            } else {
+                None
+            }
+        };
+        match replacement {
+            Some(replacement) => {
+                let mut next = String::with_capacity(line.len() + replacement.len());
+                next.push_str(&line[..completion.start]);
+                next.push_str(&replacement);
+                next.push_str(&line[cursor_byte..]);
+                let new_cursor = next[..completion.start + replacement.len()].chars().count();
+                self.buffer = next.chars().collect();
+                self.cursor = new_cursor;
+                self.redraw(diagnostics, context)
+            }
+            None => self.redraw(diagnostics, context),
+        }
+    }
+
+    /// Read one edited line. Assumes the terminal is already in
+    /// the editor's mode (or the input is a test cursor); always
+    /// leaves the prompt line terminated before returning a line.
+    fn read_line(
+        &mut self,
+        input: &mut dyn BufRead,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+    ) -> Result<EditedLine, String> {
+        self.reset();
+        self.redraw(diagnostics, context)?;
+        loop {
+            let Some(byte) = next_byte(input)? else {
+                if self.buffer.is_empty() {
+                    return Ok(EditedLine::Eof);
+                }
+                return Ok(EditedLine::Line(self.text()));
+            };
+            match byte {
+                b'\r' | b'\n' => {
+                    self.park_list(diagnostics)?;
+                    write!(diagnostics, "\r\n")
+                        .and_then(|_| diagnostics.flush())
+                        .map_err(|e| format!("write prompt: {e}"))?;
+                    return Ok(EditedLine::Line(self.text()));
+                }
+                0x03 => {
+                    self.park_list(diagnostics)?;
+                    write!(diagnostics, "^C\r\n")
+                        .and_then(|_| diagnostics.flush())
+                        .map_err(|e| format!("write prompt: {e}"))?;
+                    self.reset();
+                    return Ok(EditedLine::Cancelled);
+                }
+                0x04 => {
+                    if self.buffer.is_empty() {
+                        return Ok(EditedLine::Eof);
+                    }
+                }
+                b'\t' => self.complete(diagnostics, context)?,
+                0x7f | 0x08 => {
+                    if self.cursor > 0 {
+                        self.cursor -= 1;
+                        self.buffer.remove(self.cursor);
+                        self.redraw(diagnostics, context)?;
+                    }
+                }
+                0x01 => {
+                    self.cursor = 0;
+                    self.redraw(diagnostics, context)?;
+                }
+                0x05 => {
+                    self.cursor = self.buffer.len();
+                    self.redraw(diagnostics, context)?;
+                }
+                0x0b => {
+                    self.buffer.truncate(self.cursor);
+                    self.redraw(diagnostics, context)?;
+                }
+                0x15 => {
+                    self.buffer.clear();
+                    self.cursor = 0;
+                    self.redraw(diagnostics, context)?;
+                }
+                0x1b => {
+                    self.escape(input, diagnostics, context)?;
+                }
+                0x00..=0x1f => {}
+                _ => {
+                    if let Some(ch) = read_char(input, byte)? {
+                        self.insert(ch);
+                        self.redraw(diagnostics, context)?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read one secret line (a login key): bullets instead of the
+    /// text, no suggestions, and the buffer is wiped on every exit
+    /// path. `None` is an abort (Ctrl-C / Ctrl-D), never a key.
+    fn read_secret(
+        &mut self,
+        input: &mut dyn BufRead,
+        diagnostics: &mut dyn Write,
+        provider: &str,
+    ) -> Result<Option<String>, String> {
+        self.mask = true;
+        self.prompt_override = Some(format!("{provider} key: "));
+        // A key is not a word: the secret prompt offers no
+        // completion, so it needs no completion snapshot.
+        let context = CompletionContext::default();
+        let read = self.read_line(input, diagnostics, &context);
+        self.mask = false;
+        self.prompt_override = None;
+        self.reset();
+        match read? {
+            EditedLine::Line(text) => Ok(Some(text)),
+            EditedLine::Eof | EditedLine::Cancelled => Ok(None),
+        }
+    }
+
+    fn escape(
+        &mut self,
+        input: &mut dyn BufRead,
+        diagnostics: &mut dyn Write,
+        context: &CompletionContext,
+    ) -> Result<(), String> {
+        // CSI (`ESC [`) and SS3 (`ESC O`) both carry cursor keys;
+        // which one arrives depends on the terminal's cursor mode.
+        if !matches!(next_byte(input)?, Some(b'[' | b'O')) {
+            return Ok(());
+        }
+        match next_byte(input)? {
+            Some(b'A') => {
+                self.history_up();
+                self.redraw(diagnostics, context)
+            }
+            Some(b'B') => {
+                self.history_down();
+                self.redraw(diagnostics, context)
+            }
+            Some(b'C') => {
+                if self.cursor < self.buffer.len() {
+                    self.cursor += 1;
+                }
+                self.redraw(diagnostics, context)
+            }
+            Some(b'D') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                self.redraw(diagnostics, context)
+            }
+            Some(b'H') => {
+                self.cursor = 0;
+                self.redraw(diagnostics, context)
+            }
+            Some(b'F') => {
+                self.cursor = self.buffer.len();
+                self.redraw(diagnostics, context)
+            }
+            Some(b'3') => {
+                // Delete key: ESC [ 3 ~
+                let _ = next_byte(input)?;
+                if self.cursor < self.buffer.len() {
+                    self.buffer.remove(self.cursor);
+                }
+                self.redraw(diagnostics, context)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn next_byte(input: &mut dyn BufRead) -> Result<Option<u8>, String> {
+    let available = input.fill_buf().map_err(|e| format!("read input: {e}"))?;
+    let Some(byte) = available.first().copied() else {
+        return Ok(None);
+    };
+    input.consume(1);
+    Ok(Some(byte))
+}
+
+/// Decode one UTF-8 character whose lead byte was already read.
+/// Invalid sequences are dropped, matching the plain path's
+/// refusal to act on non-UTF-8 input without killing the editor.
+fn read_char(input: &mut dyn BufRead, lead: u8) -> Result<Option<char>, String> {
+    if lead.is_ascii() {
+        return Ok(Some(lead as char));
+    }
+    let width = if lead >= 0xf0 {
+        4
+    } else if lead >= 0xe0 {
+        3
+    } else if lead >= 0xc0 {
+        2
+    } else {
+        return Ok(None);
+    };
+    let mut bytes = vec![lead];
+    for _ in 1..width {
+        match next_byte(input)? {
+            Some(byte) => bytes.push(byte),
+            None => return Ok(None),
+        }
+    }
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.chars().next()))
+}
+
+/// A submitted `/login` line, parsed by the driver: the key is
+/// never a command argument, so a login line carries no secret
+/// into the journal, the history, or the view.
+enum LoginArgs {
+    NotLogin,
+    Bad(String),
+    Ready(String, Option<String>),
+}
+
+fn parse_login(text: &str) -> LoginArgs {
+    let mut words = text.split_whitespace();
+    if words.next() != Some("/login") {
+        return LoginArgs::NotLogin;
+    }
+    let args: Vec<&str> = words.collect();
+    match args.as_slice() {
+        [provider] => LoginArgs::Ready(provider.to_string(), None),
+        [provider, base_url] => LoginArgs::Ready(provider.to_string(), Some(base_url.to_string())),
+        _ => LoginArgs::Bad("usage: /login <provider> [base-url]".to_string()),
+    }
+}
+
+/// Store the key (0600 credential store, as shell login does) and
+/// attach the provider to the running session. Key-optional local
+/// providers connect with an empty key and store nothing.
+fn do_login(
+    chat: &mut ChatSession,
+    provider: &str,
+    base_url: Option<&str>,
+    key: &str,
+) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() && !eve_provider::key_optional(provider) {
+        return Err("empty key: nothing stored".to_string());
+    }
+    if !key.is_empty() {
+        let path = eve_config::credentials::default_path()
+            .map_err(|error| format!("credentials path: {error}"))?;
+        eve_config::credentials::store(&path, provider, key, base_url.unwrap_or(""))
+            .map_err(|error| format!("login failed: {error}"))?;
+    }
+    chat.attach_provider(provider)
+}
+
+/// The interactive loop: editor for input, plain contract for
+/// everything after a line is submitted. Falls back to [`run`]
+/// when the terminal cannot be put in the editor's mode, so a
+/// missing `stty` degrades to today's behavior instead of wedging.
+pub(crate) fn run_interactive(
+    chat: &mut ChatSession,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+    diagnostics: &mut dyn Write,
+    pump: &mut dyn TurnPump,
+) -> Result<bool, String> {
+    let Some(saved) = saved_term_state() else {
+        return run(chat, input, output, diagnostics, true, pump);
+    };
+    let mut editor = Editor::new(History::load(History::default_path()));
+    if let Some(width) = terminal_width() {
+        editor.width = width;
+    }
+    editor.paint = Palette::load();
+    let mut successful = true;
+    let mut boarded = false;
+    loop {
+        let edited = {
+            let Some(_guard) = TermGuard::enter(&saved) else {
+                return run(chat, input, output, diagnostics, true, pump);
+            };
+            if !boarded {
+                // First paint: the startup board (version, model,
+                // gestures) boxed in theme colors, then the hint
+                // line. Only after the editor's mode actually
+                // engaged, so the plain fallback never claims it.
+                editor.paint = Palette::load();
+                let lines = chat.startup_lines();
+                // The editor's raw mode has no output post-processing:
+                // a bare \n would staircase, so the board's line
+                // endings become \r\n for this write.
+                let board_text = board(&lines, editor.width, &editor.paint).replace('\n', "\r\n");
+                write!(diagnostics, "{board_text}")
+                    .and_then(|_| {
+                        writeln!(
+                            diagnostics,
+                            "{}",
+                            editor.paint.system.wrap(
+                                "type / for options · Tab completes · ↑/↓ history · Ctrl-D leaves"
+                            )
+                        )
+                    })
+                    .and_then(|_| diagnostics.flush())
+                    .map_err(|e| format!("write board: {e}"))?;
+                boarded = true;
+            }
+            // One completion snapshot per edited line: the redraw
+            // menu and the Tab completion both read it, and
+            // rebuilding it per keystroke re-read every provider
+            // catalog twice for every character typed. A switch on
+            // the previous line is still what this line sees.
+            let context = chat.completion_context();
+            editor.read_line(input, diagnostics, &context)
+        };
+        match edited? {
+            EditedLine::Eof => return Ok(successful),
+            EditedLine::Cancelled => continue,
+            EditedLine::Line(text) => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                match parse_login(&text) {
+                    LoginArgs::Bad(usage) => {
+                        writeln!(
+                            diagnostics,
+                            "{}",
+                            editor.paint.error.wrap(&format!("eve: {usage}"))
+                        )
+                        .map_err(|e| format!("write error: {e}"))?;
+                        continue;
+                    }
+                    LoginArgs::Ready(provider, base_url) => {
+                        // Masked key read under a fresh guard; the
+                        // /login line itself is never pushed to
+                        // history and never reaches the session.
+                        let key = {
+                            match TermGuard::enter(&saved) {
+                                Some(_guard) => {
+                                    editor.read_secret(input, diagnostics, &provider)?
+                                }
+                                None => line(input)?,
+                            }
+                        };
+                        match key {
+                            Some(key) => match do_login(chat, &provider, base_url.as_deref(), &key)
+                            {
+                                Ok(line) => {
+                                    writeln!(
+                                        output,
+                                        "{}",
+                                        render_reply(&editor.paint, true, &line)
+                                    )
+                                    .and_then(|_| output.flush())
+                                    .map_err(|e| format!("write result: {e}"))?;
+                                }
+                                Err(error) => {
+                                    successful = false;
+                                    writeln!(
+                                        diagnostics,
+                                        "{}",
+                                        editor.paint.error.wrap(&format!("eve: {error}"))
+                                    )
+                                    .map_err(|e| format!("write error: {e}"))?;
+                                }
+                            },
+                            None => {
+                                writeln!(
+                                    diagnostics,
+                                    "{}",
+                                    editor.paint.system.wrap("login aborted: nothing stored")
+                                )
+                                .map_err(|e| format!("write error: {e}"))?;
+                            }
+                        }
+                        continue;
+                    }
+                    LoginArgs::NotLogin => {}
+                }
+                editor.history.push(&text);
+                // Re-read the theme each line: a /styles switch or
+                // a hand edit repaints the next line, not the next
+                // process.
+                editor.paint = Palette::load();
+                if !settle(
+                    chat,
+                    &text,
+                    input,
+                    output,
+                    diagnostics,
+                    pump,
+                    &mut successful,
+                    Some(&editor.paint),
+                )? {
+                    return Ok(successful);
+                }
             }
         }
     }
@@ -235,6 +1018,212 @@ mod tests {
             1,
             "the failure is reported once, not replayed: {errors}"
         );
+    }
+
+    /// A masked buffer holds a key, not a word. Completing it would
+    /// rewrite part of a pasted key with a filesystem path, and the
+    /// corrupted value is what the credential store would keep.
+    #[test]
+    fn a_masked_prompt_never_completes() {
+        let dir = eve_test_support::scratch::scratch("eve-plain-mask");
+        std::fs::write(dir.join("hello.py"), "x").expect("file writes");
+        let mut ctx = editor_ctx();
+        ctx.cwd = dir.clone();
+
+        // The fixture completes: the same buffer is completed when
+        // the prompt is not masked, so the assertion below is about
+        // the mask and not about a path that never matched.
+        let mut plain = Editor::new(History::load(None));
+        for character in "./he".chars() {
+            plain.insert(character);
+        }
+        let mut diagnostics = Vec::new();
+        plain
+            .complete(&mut diagnostics, &ctx)
+            .expect("completion runs");
+        assert!(
+            plain.text().contains("hello.py"),
+            "the unmasked prompt completes a path: {:?}",
+            plain.text()
+        );
+
+        let mut masked = Editor::new(History::load(None));
+        masked.mask = true;
+        for character in "./he".chars() {
+            masked.insert(character);
+        }
+        let mut diagnostics = Vec::new();
+        masked
+            .complete(&mut diagnostics, &ctx)
+            .expect("completion runs");
+        assert_eq!(masked.text(), "./he", "a masked buffer is never completed");
+    }
+
+    fn editor_ctx() -> CompletionContext {
+        CompletionContext {
+            commands: vec![
+                "help".into(),
+                "model".into(),
+                "models".into(),
+                "quit".into(),
+            ],
+            ..CompletionContext::default()
+        }
+    }
+
+    #[test]
+    fn login_lines_parse_without_a_key_argument() {
+        assert!(matches!(parse_login("/model"), LoginArgs::NotLogin));
+        assert!(matches!(parse_login("/loginx"), LoginArgs::NotLogin));
+        assert!(matches!(parse_login("/login"), LoginArgs::Bad(_)));
+        assert!(matches!(
+            parse_login("/login minimax"),
+            LoginArgs::Ready(ref provider, None) if provider == "minimax"
+        ));
+        assert!(matches!(
+            parse_login("/login lmstudio http://127.0.0.1:1234"),
+            LoginArgs::Ready(_, Some(ref url)) if url == "http://127.0.0.1:1234"
+        ));
+        assert!(matches!(parse_login("/login a b c"), LoginArgs::Bad(_)));
+    }
+
+    #[test]
+    fn secret_reads_are_masked_and_abortable() {
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let key = editor
+            .read_secret(
+                &mut Cursor::new(b"s3cr3t-key\r"),
+                &mut diagnostics,
+                "minimax",
+            )
+            .expect("secret reads");
+        assert_eq!(key.as_deref(), Some("s3cr3t-key"));
+        let shown = String::from_utf8(diagnostics).unwrap();
+        assert!(shown.contains('•'), "bullets render: {shown:?}");
+        assert!(
+            !shown.contains("s3cr3t-key"),
+            "the key never renders: {shown:?}"
+        );
+        assert!(shown.contains("minimax key:"), "labelled prompt: {shown:?}");
+        assert!(editor.buffer.is_empty(), "buffer wiped after secret read");
+
+        let mut editor = Editor::new(History::load(None));
+        let key = editor
+            .read_secret(&mut Cursor::new(b"part\x03"), &mut Vec::new(), "minimax")
+            .expect("abort reads");
+        assert_eq!(key, None, "Ctrl-C aborts, never a partial key");
+    }
+
+    #[test]
+    fn editor_shows_options_as_a_slash_command_is_typed() {
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let line = editor
+            .read_line(&mut Cursor::new(b"/mo\r"), &mut diagnostics, &editor_ctx())
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/mo".into()));
+        let shown = String::from_utf8(diagnostics).unwrap();
+        assert!(
+            shown.contains('▌') && shown.contains("/model") && shown.contains("/models"),
+            "options render as a menu under the prompt without Tab: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn editor_tab_extends_to_shared_prefix_and_cr_submits() {
+        let mut editor = Editor::new(History::load(None));
+        let mut diagnostics = Vec::new();
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"/mod\t\r"),
+                &mut diagnostics,
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/model".into()));
+        let shown = String::from_utf8(diagnostics).unwrap();
+        assert!(
+            shown.contains("eve> /model"),
+            "redraw shows completion: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn editor_tab_single_candidate_replaces_token_and_adds_space() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"/qui\t\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("/quit ".into()));
+    }
+
+    #[test]
+    fn editor_up_arrow_recalls_and_down_restores_draft() {
+        let mut history = History::load(None);
+        history.push("earlier prompt");
+        history.push("latest prompt");
+        let mut editor = Editor::new(history);
+        // Up (latest), up (earlier), down (latest), Enter submits latest.
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"\x1b[A\x1b[A\x1b[B\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("latest prompt".into()));
+
+        // Down past the newest entry restores the typed draft.
+        let mut history = History::load(None);
+        history.push("old");
+        let mut editor = Editor::new(history);
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"draft\x1b[A\x1b[B\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("draft".into()));
+    }
+
+    #[test]
+    fn editor_ctrl_c_cancels_and_ctrl_d_on_empty_is_eof() {
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"typed\x03"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("cancel reads");
+        assert_eq!(line, EditedLine::Cancelled);
+        assert!(editor.buffer.is_empty(), "cancel clears the line");
+
+        let mut editor = Editor::new(History::load(None));
+        let line = editor
+            .read_line(&mut Cursor::new(b"\x04"), &mut Vec::new(), &editor_ctx())
+            .expect("eof reads");
+        assert_eq!(line, EditedLine::Eof);
+    }
+
+    #[test]
+    fn editor_backspace_and_cursor_keys_edit_in_place() {
+        let mut editor = Editor::new(History::load(None));
+        // Type "helo", left, backspace removes "l", type "lp", Enter.
+        let line = editor
+            .read_line(
+                &mut Cursor::new(b"helo\x1b[D\x7flp\r"),
+                &mut Vec::new(),
+                &editor_ctx(),
+            )
+            .expect("edited line reads");
+        assert_eq!(line, EditedLine::Line("helpo".into()));
     }
 
     #[test]

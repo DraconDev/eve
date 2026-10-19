@@ -107,7 +107,10 @@ here rather than being restated per design doc
 file). Since the plain-CLI migration (`docs/design/plain-cli-v0.md`)
 the active `eve-cli` binary carries no terminal library at all — no
 `eve-tui`, no `ratatui`, no `crossterm`, not even as dev-dependencies —
-and `cargo tree -p eve-cli` must stay free of all three. The versions
+and `cargo tree -p eve-cli` must stay free of all three. The interactive
+prompt editor (completion, history) holds that line: it enters its
+terminal mode through the `stty` subprocess and reads bytes with std,
+adding no dependency. The versions
 below apply only to the retired `eve-tui` crate and its archived
 reference copy under `archive/tui/`.
 

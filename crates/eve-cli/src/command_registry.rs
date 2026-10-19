@@ -663,8 +663,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Login,
             &[],
             CommandCategory::Provider,
-            CommandSurface::Argv,
-            "store a provider credential",
+            CommandSurface::Both,
+            "store a provider credential (chat prompts for the key, masked)",
             "eve login <provider> [base-url]",
         ),
         spec(
@@ -1319,8 +1319,8 @@ mod tests {
         // two halves of the catalog claim are checked together rather
         // than one standing in for the other.
         assert!(
-            !names.contains(&"login") && !names.contains(&"plugin"),
-            "argv-only commands stay out of the session catalog: {names:?}"
+            names.contains(&"login") && !names.contains(&"plugin"),
+            "/login is a session command now (the prompt driver reads its key); argv-only commands stay out: {names:?}"
         );
     }
 
@@ -1331,9 +1331,11 @@ mod tests {
     ///
     /// The audit found `/export` advertised on the session surface while
     /// session dispatch refused it, then reported `/login` as the same
-    /// hole. `/login` was already argv-only and correctly excluded; the
-    /// real remaining instance of the class was `/exec`, which carried
-    /// `CommandSurface::Both` and so appeared in the generated help
+    /// hole. `/login` was argv-only then; it has since become a real
+    /// session command (the prompt driver reads the key masked and
+    /// the session attaches the provider), so it left this set on
+    /// purpose. The remaining instance of the class was `/exec`, which
+    /// carried `CommandSurface::Both` and so appeared in the generated help
     /// overlay and the palette, only to fall into the refusal arm
     /// "command is not available in an interactive session". `/exec` is
     /// now argv-only, and this test pins the complete split so the
@@ -1352,9 +1354,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "login", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
-                "web", "worker",
+                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "logout", "models",
+                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
+                "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \
