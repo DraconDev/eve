@@ -292,3 +292,26 @@ fn the_repair_still_answers_the_reads_after_quarantine() {
         segments
     );
 }
+
+/// The goal ledger's budget is the goal stream's share, not the
+/// session's.
+///
+/// The budget was measured against the whole session root, so a
+/// session whose own journal had passed 8 MiB could no longer open
+/// its goal ledger at all: every goal command failed permanently
+/// while the goal journal was still empty.
+#[test]
+fn a_session_past_the_goal_budget_can_still_open_its_goal_ledger() {
+    let dir = scratch("goal-budget");
+    std::fs::create_dir_all(&dir).expect("root");
+    // A turn journal already past the goal ledger's 8 MiB budget.
+    std::fs::write(dir.join("seg-0.evej"), vec![0u8; 9 << 20]).expect("the turn journal");
+    let mut goals = eve_goals::GoalLedger::open(
+        &dir.join("goals"),
+        eve_core::SessionId::new("chat").expect("the session id the CLI writes under"),
+        eve_core::BranchId::new("b").expect("the branch the CLI writes under"),
+        eve_goals::JournalConfig::default(),
+    )
+    .expect("the goal ledger opens in a session past the goal budget");
+    goals.open_goal("still workable").expect("a goal opens");
+}

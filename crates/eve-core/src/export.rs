@@ -139,6 +139,53 @@ fn temp_path_for(target: &Path) -> PathBuf {
         .unwrap_or(0);
     dir.join(format!(".{stem}.tmp.{nanos}"))
 }
+/// Writes the session's records as JSONL, one envelope per line.
+///
+/// A write error stops the replay AND is reported. The old shape
+/// swallowed it: the visitor returned "stop", the export carried on
+/// to flush, link and report success, and a full disk published a
+/// truncated JSONL as a complete export.
+fn write_jsonl(
+    writer: &mut dyn std::io::Write,
+    journal_dir: &Path,
+    session: &SessionId,
+    temp_path: &Path,
+) -> Result<u64, ExportError> {
+    let mut records: u64 = 0;
+    let mut write_error: Option<std::io::Error> = None;
+    replay_session_dir(journal_dir, session, |item| {
+        if let ReplayItem::Record(record) = item {
+            let raw = record.raw_bytes();
+            // The journal stores envelope JSON followed by a
+            // single newline. We write the same shape so a
+            // re-import can split on `\n`. A record whose
+            // raw bytes are missing the trailing newline (a
+            // hypothetical malformed entry from an older
+            // writer) gets one appended here; the on-disk
+            // contract is "one envelope per line".
+            if let Err(error) = writer.write_all(raw) {
+                write_error = Some(error);
+                return false;
+            }
+            if !raw.ends_with(b"\n") {
+                if let Err(error) = writer.write_all(b"\n") {
+                    write_error = Some(error);
+                    return false;
+                }
+            }
+            records += 1;
+        }
+        true
+    })
+    .map_err(|error| ExportError::Journal(error.to_string()))?;
+    if let Some(error) = write_error {
+        return Err(ExportError::Io {
+            path: temp_path.to_path_buf(),
+            message: error.to_string(),
+        });
+    }
+    Ok(records)
+}
 
 /// Run the export. Returns the report on success.
 ///
@@ -194,28 +241,7 @@ pub fn export_session_jsonl(
     // the temp file. The visitor returns `true` to keep going
     // and `false` to stop early; we always return `true`
     // because the contract is "all records", not "first N".
-    let mut records: u64 = 0;
-    replay_session_dir(journal_dir, session, |item| {
-        if let ReplayItem::Record(record) = item {
-            let raw = record.raw_bytes();
-            // The journal stores envelope JSON followed by a
-            // single newline. We write the same shape so a
-            // re-import can split on `\n`. A record whose
-            // raw bytes are missing the trailing newline (a
-            // hypothetical malformed entry from an older
-            // writer) gets one appended here; the on-disk
-            // contract is "one envelope per line".
-            if writer.write_all(raw).is_err() {
-                return false;
-            }
-            if !raw.ends_with(b"\n") && writer.write_all(b"\n").is_err() {
-                return false;
-            }
-            records += 1;
-        }
-        true
-    })
-    .map_err(|error| ExportError::Journal(error.to_string()))?;
+    let records = write_jsonl(&mut writer, journal_dir, session, &temp_path)?;
 
     // Flush the BufWriter and fsync the file so a crash
     // between flush and link does not leave a temp whose
@@ -647,5 +673,57 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no racer temp remains: {leftovers:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A write error during the export is reported, not swallowed.
+    ///
+    /// The old shape stopped the replay and carried on: the export
+    /// flushed, linked and reported success, so a full disk published
+    /// a truncated JSONL as a complete export and the only trace was
+    /// a smaller record count.
+    #[test]
+    fn a_write_error_during_the_export_is_reported() {
+        /// A writer that fails after a few bytes, the way a full
+        /// disk does.
+        struct ShortWriter {
+            left: usize,
+        }
+        impl std::io::Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "no space left on device",
+                    ));
+                }
+                let written = self.left.min(buf.len());
+                self.left -= written;
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = fresh_dir("short-write");
+        let journal = journal_of(&root);
+        let session = SessionId::new("s-short").unwrap();
+        let envelopes: Vec<EventEnvelope> = (1..=5)
+            .map(|i| envelope(&session, i, &format!("m{i}")))
+            .collect();
+        write_envelope_segment(&journal, &session, &envelopes);
+
+        let mut writer = ShortWriter { left: 8 };
+        let error = write_jsonl(
+            &mut writer,
+            &journal,
+            &session,
+            &outdir_of(&root).join("export.jsonl"),
+        )
+        .expect_err("the write error is reported");
+        assert!(
+            matches!(error, ExportError::Io { .. }),
+            "the failure is an I/O failure: {error:?}"
+        );
     }
 }

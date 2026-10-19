@@ -450,11 +450,17 @@ impl ScopedRoot {
         for _ in 0..MAX_TEMP_ATTEMPTS {
             let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let temp = format!(".eve-fs-{pid}-{sequence}.tmp");
+            // The replacement keeps the mode of the file it
+            // replaces: a script that was executable stays
+            // executable, and a file that was owner-only stays
+            // owner-only. A file that is being created gets 0600,
+            // which is what this branch already did.
+            let mode = target_mode_at(&parent, &name).unwrap_or(Mode::RUSR | Mode::WUSR);
             let fd = match openat(
                 &parent,
                 &temp,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
+                mode,
             ) {
                 Ok(fd) => fd,
                 Err(error) if error == rustix::io::Errno::EXIST => continue,
@@ -632,11 +638,20 @@ fn place_atomic(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let id = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = parent.join(format!(".eve-fs-{pid}-{id}.tmp"));
-        let file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
+        // The replacement keeps the mode of the file it replaces: a
+        // script that was executable stays executable, and a file
+        // that was owner-only stays owner-only. A file that is
+        // being created gets 0600, which is what the Linux branch
+        // already did.
+        let mode = target_mode(path).unwrap_or(0o600);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io(error)),
@@ -866,5 +881,30 @@ mod tests {
             "the code prefix is kept: {}",
             reply.message
         );
+    }
+}
+
+/// The mode of the file being replaced, or `None` when there is
+/// none yet.
+#[cfg(target_os = "linux")]
+fn target_mode_at(parent: &std::fs::File, name: &str) -> Option<rustix::fs::Mode> {
+    let stat = rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    Some(rustix::fs::Mode::from_raw_mode(stat.st_mode))
+}
+
+/// The mode of the file being replaced, or `None` when there is
+/// none yet.
+#[cfg(not(target_os = "linux"))]
+fn target_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        return Some(metadata.permissions().mode() & 0o7777);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }

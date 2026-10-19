@@ -1075,3 +1075,39 @@ fn write_and_edit_enforce_one_cap_at_three_separate_points() {
         "a shrinking edit into the same file is fine"
     );
 }
+
+/// A replace keeps the mode of the file it replaces.
+///
+/// The atomic write created its temporary file with the owner's
+/// permissions only and renamed it over the target, so editing an
+/// executable script silently dropped the executable bit and editing
+/// a 0600 file widened it on the platforms whose branch used the
+/// default mode. A file's mode is part of what it is.
+#[cfg(unix)]
+#[test]
+fn a_replace_keeps_the_mode_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = workspace("mode");
+    let mut supervised = spawn(&root);
+    let path = root.join("script.sh").display().to_string();
+    call(
+        &mut supervised,
+        "fs/write",
+        &format!(r#"{{"path": "{path}", "content": "echo one\n"}}"#),
+    )
+    .expect("write works");
+    let file = root.join("script.sh");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    call(
+        &mut supervised,
+        "fs/edit",
+        &format!(r#"{{"path": "{path}", "expected": "one", "replacement": "two"}}"#),
+    )
+    .expect("edit works");
+    let mode = std::fs::metadata(&file)
+        .expect("the file is there")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o755, "the executable bit survived the edit");
+}

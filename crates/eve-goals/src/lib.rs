@@ -41,9 +41,26 @@ pub const MAX_REASON_BYTES: usize = 512;
 /// Maximum encoded goal record.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024;
 
+/// The number a goal id carries, or an error when the id is not one
+/// this ledger minted.
+fn goal_number(goal: &GoalId) -> Result<u64, GoalError> {
+    let suffix = goal
+        .as_str()
+        .strip_prefix(GOAL_ID_PREFIX)
+        .ok_or(GoalError::Corrupt("goal id needs the goal- prefix"))?;
+    suffix
+        .parse::<u64>()
+        .map_err(|_| GoalError::Corrupt("goal id is not a minted number"))
+}
+
 /// Goal-journal budget: 8 MiB, a small slice of the session's 64 MiB. The
 /// ledger is planning state — an opened goal plus progress records — so it
 /// must be refused loudly long before it can crowd out the turn journal.
+///
+/// The budget is measured against the goal journal's own directory, not
+/// the session root: the goal stream's share is what this cap is about,
+/// and a session whose turn journal has grown past 8 MiB must still be
+/// able to open its goal ledger.
 pub const DEFAULT_QUOTA_BYTES: u64 = 8 << 20;
 
 /// Default segment/quota settings for a goal journal. Hosts may provide a
@@ -208,12 +225,13 @@ impl GoalLedger {
         branch: BranchId,
         config: JournalConfig,
     ) -> Result<Self, GoalError> {
-        let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        let (writer, _) = LockedSegmentWriter::create_or_recover_with_quota_rooted(
             dir,
             session.clone(),
             WriteMode::Strict,
             config.segment(),
             config.quota(),
+            dir,
         )
         .map_err(GoalError::Journal)?;
         let parent = writer.high_water();
@@ -266,14 +284,18 @@ impl GoalLedger {
         if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
             return Err(GoalError::Invalid("objective out of bounds"));
         }
-        self.minted += 1;
-        let goal = GoalId::new(format!("{GOAL_ID_PREFIX}{}", self.minted))
+        let number = self.minted + 1;
+        let goal = GoalId::new(format!("{GOAL_ID_PREFIX}{number}"))
             .map_err(|_| GoalError::Invalid("minted goal id invalid"))?;
         let record = GoalRecord::Opened {
             goal: goal.clone(),
             objective: objective.as_bytes().to_vec(),
         };
         self.append(&record)?;
+        // The id is only spent once it is on the journal: a failed
+        // open must not burn a number, or the next open would skip
+        // it and the count would drift from the journal.
+        self.minted = number;
         self.active = Some(GoalState {
             goal: goal.clone(),
             objective: objective.as_bytes().to_vec(),
@@ -458,7 +480,12 @@ impl GoalLedger {
                     if objective.is_empty() || objective.len() > MAX_OBJECTIVE_BYTES {
                         return Err(GoalError::Corrupt("objective out of bounds"));
                     }
-                    self.minted += 1;
+                    // The counter follows the highest id the journal
+                    // holds, not the number of opened goals: a goal
+                    // whose open failed was never journaled, and
+                    // counting instead of taking the maximum minted
+                    // the same id twice after a restart.
+                    self.minted = self.minted.max(goal_number(&goal)?);
                     self.active = Some(GoalState {
                         goal,
                         objective,
@@ -854,6 +881,39 @@ mod tests {
             JournalConfig::default(),
         )
         .unwrap()
+    }
+
+    /// The next goal id follows the highest id the journal holds.
+    ///
+    /// The counter used to be the number of opened goals. A goal
+    /// whose open failed — and was therefore never journaled — left
+    /// a hole, and after a restart the counter minted an id the
+    /// journal already held: two goals with one id, and the ledger
+    /// could no longer say which goal a report referred to.
+    #[test]
+    fn the_next_goal_id_follows_the_highest_id_the_journal_holds() {
+        let dir = temp("id-gap");
+        let mut ledger = ledger(&dir);
+        let goal = |number: u64| GoalId::new(format!("{GOAL_ID_PREFIX}{number}")).unwrap();
+        // A journal that holds goal-1 and goal-3: goal-2's open
+        // failed and was never journaled.
+        ledger
+            .apply(vec![
+                GoalRecord::Opened {
+                    goal: goal(1),
+                    objective: b"one".to_vec(),
+                },
+                GoalRecord::Completed { goal: goal(1) },
+                GoalRecord::Opened {
+                    goal: goal(3),
+                    objective: b"three".to_vec(),
+                },
+            ])
+            .expect("the journal replays");
+        assert_eq!(
+            ledger.minted, 3,
+            "the counter follows the highest id the journal holds"
+        );
     }
 
     #[test]

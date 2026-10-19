@@ -1288,18 +1288,43 @@ impl LockedSegmentWriter {
         config: SegmentConfig,
         quota: QuotaConfig,
     ) -> Result<(Self, Option<crate::journal::RecoveryNotice>), WriterError> {
-        let config = config.validate()?;
-        let lock = SessionLock::acquire(Self::lock_path(dir))?;
         let quota_root = dir
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| dir.to_path_buf());
-        let mut ledger = QuotaLedger::scan(quota, &quota_root)?;
+        Self::create_or_recover_with_quota_rooted(dir, session, mode, config, quota, &quota_root)
+    }
+
+    /// Budget-enforcing creation/open whose budget is measured
+    /// against `quota_root` rather than the journal's parent.
+    ///
+    /// A session journal shares one budget with the queues, the
+    /// checkpoints and the goals beside it, so its parent is the
+    /// right root. A journal that owns its own budget needs this: the
+    /// goal ledger's 8 MiB is the goal stream's share, and measuring
+    /// it against the whole session root spent it on the turn journal
+    /// instead, so every goal command failed once the session passed
+    /// 8 MiB while the goal journal was still empty.
+    pub fn create_or_recover_with_quota_rooted(
+        dir: &Path,
+        session: SessionId,
+        mode: WriteMode,
+        config: SegmentConfig,
+        quota: QuotaConfig,
+        quota_root: &Path,
+    ) -> Result<(Self, Option<crate::journal::RecoveryNotice>), WriterError> {
+        let config = config.validate()?;
+        let lock = SessionLock::acquire(Self::lock_path(dir))?;
+        // The journal directory exists before the scan: the scan
+        // reads the root it is pointed at, and a root that is not
+        // there yet is not an empty root, it is an unreadable one.
         if !dir.exists() {
             fs::create_dir_all(dir)?;
             crate::lock::sync_parent(dir)?;
         }
+        let quota_root = quota_root.to_path_buf();
+        let mut ledger = QuotaLedger::scan(quota, &quota_root)?;
         let indexes = list_segments(dir)?;
         if indexes.is_empty() {
             // Reserve the fresh header before writing anything admittable.
