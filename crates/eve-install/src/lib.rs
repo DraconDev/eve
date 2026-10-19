@@ -1217,6 +1217,30 @@ impl Installer {
             .filter(|p| p.is_dir())
             .collect();
         staged.sort();
+        // The staged tarball copy is a FILE, not an intent dir, so
+        // the sweep above never reached it: a prebuilt install that
+        // died between staging and extraction left the plugin's
+        // bytes in the staging directory forever, and the pid in the
+        // name means a later run cannot even find it to overwrite.
+        let mut staged_tarballs: Vec<_> = fs::read_dir(&staging)
+            .map_err(io)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file())
+            .filter(|p| {
+                p.file_name()
+                    .map(|name| name.to_string_lossy().starts_with(".tarball-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        staged_tarballs.sort();
+        for path in staged_tarballs {
+            let tag = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            fs::remove_file(&path).map_err(io)?;
+            report.discarded_staging.push(tag);
+        }
         for path in staged {
             let tag = path
                 .file_name()

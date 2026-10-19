@@ -1224,3 +1224,46 @@ fn oversize_and_permissive_reports_too_large_first() {
         "size gate precedes the permission gate: {error}"
     );
 }
+
+/// A FIFO at the config path is refused instead of blocking.
+///
+/// The content gates applied to regular files and everything else
+/// took the historical read path, which the code comment claimed
+/// failed with `Io`: reading a fifo blocks until a writer appears,
+/// so a fifo at the config path hung startup with no deadline on
+/// it. The refusal is what the comment always said would happen.
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_config_path_is_refused_instead_of_blocking() {
+    let dir = scratch("fifo");
+    let path = dir.join("config");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("skipping: mkfifo is not available on this host");
+        return;
+    }
+    // The fifo has to be owner-only, or the permission gate refuses
+    // it before the read and the blocking path is never reached.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut config = base();
+        let outcome = config.load(&path, LayerKind::User);
+        let _ = tx.send(outcome);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the load returned promptly instead of blocking on the fifo");
+    assert!(
+        matches!(outcome, Err(ConfigError::Io { .. })),
+        "the fifo is refused: {outcome:?}"
+    );
+}

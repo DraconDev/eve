@@ -452,20 +452,27 @@ impl Config {
                 bytes: metadata.len(),
             });
         }
-        // Content gates apply to regular files: anything else (a
-        // directory, a fifo) takes the historical read path below,
-        // which fails with `Io` exactly as before.
-        if metadata.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = metadata.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    return Err(ConfigError::UnsafePermissions {
-                        path: path.to_path_buf(),
-                        mode,
-                    });
-                }
+        // The content gates apply to a regular file. Anything else —
+        // a directory, a fifo, a device — is refused: reading a fifo
+        // blocks until a writer appears, so the historical "read it
+        // and fail with `Io`" never actually happened, and a fifo at
+        // the config path hung the host at startup with no deadline
+        // on it.
+        if !metadata.is_file() {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                message: "config path is not a regular file".to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ConfigError::UnsafePermissions {
+                    path: path.to_path_buf(),
+                    mode,
+                });
             }
         }
         let bytes = match std::fs::read(path) {

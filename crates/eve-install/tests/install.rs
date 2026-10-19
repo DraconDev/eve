@@ -1292,3 +1292,33 @@ fn committed_replace_survives_backup_cleanup_failure() {
     assert!(report.dropped_backup.contains(&"alpha".to_string()));
     drop(reopened);
 }
+
+/// A staged tarball copy left by a crashed prebuilt install is
+/// swept.
+///
+/// The staged copy is a FILE, and the recovery sweep only removed
+/// intent directories, so the plugin's bytes stayed in the staging
+/// directory forever. The pid in the name means a later run cannot
+/// even find it to overwrite: each run only removes the copy it made
+/// itself.
+#[test]
+fn a_stale_staged_tarball_copy_is_swept() {
+    let root = workspace("staged-tarball");
+    let plugins = root.join("plugins");
+    std::fs::create_dir_all(plugins.join(".staging")).unwrap();
+    let staged = plugins.join(".staging/.tarball-eps.99999");
+    std::fs::write(&staged, b"a plugin tarball nobody will ever extract").unwrap();
+    let (_, report) = Installer::open(&plugins).expect("open works");
+    assert!(
+        !staged.exists(),
+        "the staged copy is gone: {}",
+        staged.display()
+    );
+    assert!(
+        report
+            .discarded_staging
+            .contains(&".tarball-eps.99999".to_string()),
+        "the sweep reports what it discarded: {:?}",
+        report.discarded_staging
+    );
+}
