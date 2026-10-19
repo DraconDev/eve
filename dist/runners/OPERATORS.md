@@ -22,8 +22,10 @@ crates/eve-cli` into a temp root and a `--version` match against
 
 Prerequisites: Xcode CLT (`xcode-select --install`), rust 1.97.1
 (`rustup toolchain install 1.97.1`), GNU coreutils (`sha256sum`,
-GNU `stat`, and GNU `tar`; install with Homebrew if needed), and
-this checkout on an Apple-silicon Mac.
+GNU `stat`, and GNU `tar`; install with Homebrew if needed — Homebrew
+installs them as `gsha256sum`, `gstat` and `gtar`, and
+`dist/gnu-tools.sh` resolves those names for the packaging scripts),
+and this checkout on an Apple-silicon Mac.
 
 ```sh
 bash dist/runners/macos.sh /tmp/eve71-runner

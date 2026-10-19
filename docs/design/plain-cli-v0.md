@@ -1,8 +1,10 @@
 # Plain CLI prompt/result contract
 
 This decision supersedes fullscreen-terminal recommendations in the earlier
-TUI and web-retirement designs. The preserved TUI under `archive/tui/` is
-reference source, not an active alternative frontend.
+TUI and web-retirement designs. The preserved TUI is reference source,
+not an active alternative frontend: the driver and session-integration
+snapshot is under `archive/tui/`, and the renderer source is preserved
+in-tree at `crates/eve-tui`, where no shipped binary uses it.
 
 ## Supported interaction
 

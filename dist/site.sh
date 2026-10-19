@@ -10,6 +10,9 @@ import os
 import re
 import sys
 
+if len(sys.argv) != 2:
+    sys.stderr.write("usage: site.sh <out-dir>\n")
+    sys.exit(2)
 OUT = sys.argv[1]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

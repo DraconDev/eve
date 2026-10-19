@@ -5,6 +5,25 @@ Config files hold non-secret settings only; credentials live in
 the environment and are referenced by name. Nothing in any config
 layer can cause a plugin binary to execute on its own.
 
+## Path overrides
+
+The host picks the path of every file layer, and three environment
+variables name the paths the host would otherwise derive:
+
+- `EVE_CONFIG_FILE` — the user layer's file. The production
+  default is `~/.config/eve/config`.
+- `EVE_PROJECT_CONFIG_FILE` — the project layer's file. The
+  production default is `<project>/.eve/config`.
+- `EVE_CREDENTIALS_FILE` — the credential store. The production
+  default is `~/.config/eve/credentials.env`.
+
+An override changes which file the layer is read from, and so which
+file the size and permission gates apply to: the gates run against
+the file the override names, not against the default path. The
+sibling designs name their own overrides the same way
+(`docs/design/safety-yolo-v0.md` for `EVE_TRUST_FILE`,
+`docs/design/fleet-share-v0.md` for `EVE_SHARE_TRUST_FILE`).
+
 ## Layers (lowest precedence first)
 
 1. **Built-in defaults** — compiled into `eve-config`

@@ -14,9 +14,12 @@ The session snapshot includes shared execution code for context; the active
 session implementation remains authoritative for current execution behavior.
 `cli/tests/` preserves the former fullscreen/default-surface expectations.
 
-Further retired renderer sources, presentation scripts, and design/claim-gate
-artifacts are relocated here during the migration, with their original layout
-recorded in the migration notes. This directory is reference material, not a
+Further retired presentation scripts and design/claim-gate artifacts
+are relocated here during the migration, with their original layout
+recorded in the migration notes. The fullscreen *renderer* was not:
+its source is preserved in-tree at `crates/eve-tui`, where no shipped
+binary uses it, and it is built and tested by the workspace gates.
+This directory is reference material, not a
 supported build target. Historical manifests and tests may refer to their
 original workspace-relative paths; they are not runnable unchanged here.
 Do not use archived claims or test names as evidence of current CLI behavior.

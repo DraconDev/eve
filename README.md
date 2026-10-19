@@ -5,8 +5,10 @@ extensive community-oriented runtime plugin support, and a
 tiny trusted core. The local web workbench was retired on 2026-Q?
 (per `docs/design/web-retirement.md`); there is no browser UI. The
 fullscreen terminal surface was retired per
-`docs/design/plain-cli-v0.md` and is preserved only as reference
-source under `archive/tui/`; there is no alternate-screen UI.
+`docs/design/plain-cli-v0.md`: its renderer source is preserved
+in-tree at `crates/eve-tui`, and no shipped binary uses it, so the
+product has no alternate-screen UI. `archive/tui/` holds the
+retired driver and session-integration snapshot.
 
 Bare `eve` (or `eve chat [session-root]`) runs a plain line-oriented
 prompt loop and `eve exec` runs one-shot turns in a pipe. Each
@@ -14,19 +16,34 @@ submitted line prints one settled result; necessary questions and
 actionable errors go to stderr, and no escape sequences, token
 animation, or live transcript is ever emitted.
 
-This repository currently contains the **bootstrap workspace** (EVE-02) and the
-approved research/design documents. The implementation follows the gated
+This repository contains the shipped workspace and the approved
+research/design documents. The implementation follows the gated
 milestones in [`docs/design/implementation-plan.md`](docs/design/implementation-plan.md)
 with the dependency roadmap in
 [`docs/design/implementation-backlog.md`](docs/design/implementation-backlog.md).
 
 ## Workspace layout
 
+The workspace is a set of small crates around a trusted core. The
+three that define the shape:
+
 | Crate | Role | Depends on |
 |---|---|---|
 | `eve-core` | Trusted kernel contracts (event spine, journal, agent loop) | nothing |
 | `eve-plugin-api` | Public subprocess plugin protocol (v0 framing, byte caps) | nothing |
 | `eve-cli` | Binary wiring across core and headless contracts | workspace runtime crates |
+
+The rest are the plugin hosts (`eve-plugin-wasm`, `eve-mcp`,
+`eve-provider`, `eve-provider-host`, `eve-skills`), the storage and
+orchestration layers (`eve-fs`, `eve-bash`, `eve-git`, `eve-queue`,
+`eve-goals`, `eve-tasks`, `eve-loop`, `eve-fanout`, `eve-subagents`,
+`eve-supervise`, `eve-share`, `eve-fleet`), the frontends
+(`eve-frontend`, `eve-tui`), the command and hook layers
+(`eve-commands`, `eve-hooks`), and the release surface
+(`eve-install`, `eve-config`, `eve-community`, `eve-conformance`,
+`eve-m0`, `eve-eval`, `eve-soak`, `eve-observe`, `eve-templates`).
+The workspace has thirty-six members; the full list is the member
+list in `Cargo.toml`.
 
 Dependency rule: `eve-core` and `eve-plugin-api` never depend on providers,
 UI libraries or each other; `eve-cli` is the composition point. The
@@ -54,19 +71,25 @@ timeout --kill-after=5s 4200s bash scripts/test-gates.sh
 ```
 
 The shared runner checks formatting, compilation, Clippy (warnings denied), tests,
-and MSRV with per-command deadlines. The separate fixture harness proves failures
+the MSRV floor, and the crate-lint inheritance manifest with per-command
+deadlines. The separate fixture harness proves failures
 propagate without modifying workspace sources. See [development conventions](docs/development.md)
 for prerequisites, gate selectors, fixtures, CI authorization, and platform coverage.
 
 `unsafe` code is forbidden workspace-wide; lints are declared in
-`[workspace.lints]` and inherited by every crate.
+`[workspace.lints]` and inherited by every crate, with one declared
+exception: `crates/eve-core` restates the workspace tables beside the
+`unsafe_code` relaxation its glibc `openpty` test binding needs, and
+`scripts/check-crate-lints.sh` enforces that the restatement cannot
+drift.
 
 ## Status
 
 Research and design are complete and were independently approved; the
-implementation backlog (EVE-01…EVE-51) is queued and in progress. Nothing here
-is a release; publication, CI runs against external services, and live
-provider/API use are out of scope until separately authorized.
+implementation backlog (EVE-01…EVE-52) is done, and what ships is
+the workspace above. Nothing here is a release; publication, CI runs
+against external services, and live provider/API use are out of scope
+until separately authorized.
 
 ## License
 

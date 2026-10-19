@@ -257,7 +257,7 @@ Run the same gates the workspace uses — locally, no remote
 required:
 
 ```sh
-bash scripts/verify.sh        # fmt, check, clippy, test, msrv
+bash scripts/verify.sh        # fmt, check, clippy, test, msrv, lints
 bash scripts/test-gates.sh    # negative gate fixtures (standalone)
 ```
 

@@ -6,6 +6,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# GNU sha256sum, stat and tar: macOS ships BSD ones and Homebrew
+# installs the GNU ones under a `g` prefix.
+# shellcheck source=dist/gnu-tools.sh
+source "$ROOT/dist/gnu-tools.sh"
 PROFILE="dev"
 if [[ "${1:-}" == "--release" ]]; then
   PROFILE="release"
@@ -18,9 +22,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 VALIDATED_TARGET="x86_64-unknown-linux-gnu"
 TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")"
-LOCK_HASH="$(sha256sum "$ROOT/Cargo.lock" | cut -d' ' -f1)"
+LOCK_HASH="$("$SHA256SUM" "$ROOT/Cargo.lock" | cut -d' ' -f1)"
 # Deterministic tarballs: Cargo.lock mtime unless overridden.
-EPOCH="${SOURCE_DATE_EPOCH:-$(stat -c %Y "$ROOT/Cargo.lock")}"
+EPOCH="${SOURCE_DATE_EPOCH:-$("$STAT" -c %Y "$ROOT/Cargo.lock")}"
 
 echo "package.sh: building eve-cli ($PROFILE) for $TARGET"
 cargo build --locked --offline -p eve-cli ${PROFILE:+--profile "$PROFILE"} --manifest-path "$ROOT/Cargo.toml"
@@ -69,7 +73,7 @@ cat > "$stage/native/manifest.json" <<EOF
   "validated": $([[ "$TARGET" == "$VALIDATED_TARGET" ]] && echo true || echo false)
 }
 EOF
-tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 \
+"$TAR" --sort=name --mtime="@$EPOCH" --owner=0 --group=0 \
   -czf "$OUT/eve-$VERSION-$TARGET.tar.gz" -C "$stage/native" .
 
 # --- WASM bundle (platform-independent) ---
@@ -88,9 +92,9 @@ cat > "$stage/wasm/manifest.json" <<EOF
   "validated": false
 }
 EOF
-tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 \
+"$TAR" --sort=name --mtime="@$EPOCH" --owner=0 --group=0 \
   -czf "$OUT/eve-wasm-$VERSION.tar.gz" -C "$stage/wasm" .
 
-(cd "$OUT" && sha256sum "eve-$VERSION-$TARGET.tar.gz" "eve-wasm-$VERSION.tar.gz" > SHA256SUMS)
+(cd "$OUT" && "$SHA256SUM" "eve-$VERSION-$TARGET.tar.gz" "eve-wasm-$VERSION.tar.gz" > SHA256SUMS)
 echo "package.sh: wrote $OUT (target $TARGET, version $VERSION)"
 ls "$OUT"

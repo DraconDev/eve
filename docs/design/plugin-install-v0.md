@@ -177,14 +177,16 @@ stage+verify+commit only;
 
 ## Errors (`InstallError`)
 
-`Io`, `Locked{holder}`, `Conflict{name, installed_version,
-wanted_version}`, `ChecksumMismatch{path}`, `Manifest{reason}`,
-`UnknownPlugin`, `BuildPending`, `BuildDenied` (script changed
-after approval → approval voided, re-approval required),
-`BuildFailed{head}`, `TooLarge{path}`,
-`NotEmpty` (staging collision — never reuse). Every variant
-names the plugin and the decisive fact; command output is retained
-only as token-cleaned heads.
+`Io`, `Locked{holder}`, `Conflict{name, detail}`,
+`ChecksumMismatch{name, path}`, `Manifest{name, reason}`,
+`UnknownPlugin{name}`, `BuildPending{name}`, `BuildDenied{name}`
+(script changed after approval → approval voided, re-approval required),
+`BuildFailed{name, head}`, `TooLarge{name, path}`,
+`StagingBusy{name}` (a stale staging or backup directory is still
+held), `PinViolation{name, want, got}`, `DowngradeDenied{name, current, new}`,
+`RollbackUnavailable{name}`, `Archive{name, reason}`, `Cargo{name, head}`.
+Every variant names the plugin and the decisive fact; command output
+is retained only as token-cleaned heads.
 
 ## Limits
 

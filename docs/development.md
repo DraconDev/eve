@@ -4,8 +4,9 @@
 
 Prerequisites: Bash, GNU coreutils (`timeout`, or `gtimeout` on macOS), Rustup,
 the toolchains/components in `rust-toolchain.toml`, Rust 1.95, and Python 3 for
-the two gates that parse YAML and this ledger with it (`scripts/test-gates.sh`,
-`scripts/check-ledger-attribution.sh`). No provider credentials, running
+the three gates that parse YAML and this ledger with it (`scripts/test-gates.sh`,
+`scripts/check-ledger-attribution.sh`, and the `lints` gate's
+`scripts/check-crate-lints.sh`). No provider credentials, running
 services, or external accounts are needed for gates.
 Provision toolchains explicitly before verification; the runner never installs them.
 The Rustup launcher may provision a missing pinned toolchain, so use an already

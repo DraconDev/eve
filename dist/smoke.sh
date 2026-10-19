@@ -7,6 +7,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# GNU sha256sum, stat and tar: macOS ships BSD ones and Homebrew
+# installs the GNU ones under a `g` prefix.
+# shellcheck source=dist/gnu-tools.sh
+source "$ROOT/dist/gnu-tools.sh"
 OUT="${1:?usage: smoke.sh <package-out-dir>}"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
@@ -18,13 +22,13 @@ WASM_BUNDLE="$OUT/eve-wasm-$VERSION.tar.gz"
 [[ -f "$WASM_BUNDLE" ]] || { echo "smoke.sh: missing $WASM_BUNDLE" >&2; exit 1; }
 
 echo "smoke.sh: verifying checksums"
-(cd "$OUT" && sha256sum -c SHA256SUMS)
+(cd "$OUT" && "$SHA256SUM" -c SHA256SUMS)
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-tar -xzf "$NATIVE" -C "$work"
+"$TAR" -xzf "$NATIVE" -C "$work"
 mkdir -p "$work/wasm-tmp"
-tar -xzf "$WASM_BUNDLE" -C "$work/wasm-tmp"
+"$TAR" -xzf "$WASM_BUNDLE" -C "$work/wasm-tmp"
 
 echo "smoke.sh: native version probe"
 probe="$("$work/bin/eve" --version)"

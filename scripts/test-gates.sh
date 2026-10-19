@@ -74,6 +74,37 @@ if grep -q 'GATE clippy\|GATE test\|GATE msrv' "$work/result.log"; then
     echo 'FAIL: all did not stop at the first failing gate' >&2
     exit 1
 fi
+# The `lints` gate must fail closed when a member stops carrying a
+# workspace lint level. It is the one gate whose failure mode is a
+# silent loss of coverage: a script that always printed PASS would
+# still be reported as a passing harness, because the clean run
+# passes either way. The fixture is its own workspace, because the
+# gate reads the tree it is copied into.
+lints_fixture="$work/lints-fixture"
+mkdir -p "$lints_fixture/scripts" "$lints_fixture/crates/good" "$lints_fixture/crates/bad"
+cp "$root/scripts/check-crate-lints.sh" "$lints_fixture/scripts/"
+cat > "$lints_fixture/Cargo.toml" <<'FIXTURE_EOF'
+[workspace]
+members = ["crates/good", "crates/bad"]
+resolver = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+FIXTURE_EOF
+printf '[package]\nname="good"\nversion="0.0.0"\nedition="2021"\n\n[lints]\nworkspace = true\n' \
+    > "$lints_fixture/crates/good/Cargo.toml"
+printf '[package]\nname="bad"\nversion="0.0.0"\nedition="2021"\n\n[lints.rust]\nmissing_debug_implementations = "warn"\n' \
+    > "$lints_fixture/crates/bad/Cargo.toml"
+status=0
+(cd "$lints_fixture" && "$timer" --kill-after=5s 130s bash scripts/check-crate-lints.sh) \
+    > "$work/lints.log" 2>&1 || status=$?
+if [[ $status != 1 ]] || ! grep -Fq 'drops workspace lint(s) unsafe_code' "$work/lints.log"; then
+    cat "$work/lints.log"
+    echo "Unexpected lints gate result: got $status expected 1 (drops workspace lint(s) unsafe_code)" >&2
+    exit 1
+fi
+negatives=$((negatives + 1))
+echo 'PASS negative lints: a member that drops a workspace lint level is refused'
 # The ledger attribution gate must fail closed on the two ways it used to
 # print PASS while verifying nothing: a ledger whose entries no longer match
 # the pattern, and a citation whose only path is a root-level file. The second
