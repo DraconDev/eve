@@ -289,11 +289,12 @@ raw mode and enters the alternate screen; the real teardown leaves
 the alternate screen and disables raw mode, idempotently. A failed
 setup returns the error with no half-state (no guard, no teardown).
 Init/restore are the only crossterm calls left anywhere near a
-surface: the active CLI names no terminal crate at all
-(`docs/design/plain-cli-v0.md`), held by
-`the_active_cli_names_no_terminal_crate` in
+surface: the active CLI names no terminal crate at all outside the one
+driver module (`docs/design/tui-revival-v0.md`), held by
+`the_terminal_lives_in_the_driver_and_nowhere_else` in
 `crates/eve-tui/tests/crossterm_boundary.rs`: it walks `eve-cli/src`
-and `eve-cli/tests`, and fails on any terminal reference.
+and `eve-cli/tests`, and fails on the first terminal reference outside
+`crates/eve-cli/src/tui.rs`.
 
 ## Compatibility
 
