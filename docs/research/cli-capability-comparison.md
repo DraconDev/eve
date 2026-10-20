@@ -93,7 +93,7 @@ round of work on Eve landed.
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | no (the fullscreen surface holds the keys typed during a turn and replays them when it ends; that is not a queue, and the follow-up queue is T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Queued follow-up while a turn runs | no (neither surface loses what the operator types during a turn — the fullscreen one holds the keys in its pump, the plain one drops its raw-mode guard so the terminal's own line discipline holds the line — and both submit it as the next prompt; what is missing is a queue: nothing shows a pending message, recalls one back into the composer, or steers the running turn with it, and that is T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
 Two things stand out in Eve's column. The **completion list is better
@@ -118,7 +118,7 @@ checkpoints, theme names, connected MCP servers, and file paths
 | Project instruction files | `AGENTS.md`, `CLAUDE.md`, `EVE.md` (read-only) | context files | `CLAUDE.md` | `AGENTS.md` | conventions files | `AGENTS.md`, rules | `.goosehints`, `AGENT.md` |
 | Skills | yes | yes (Agent Skills spec) | yes | yes | — | yes | — |
 | MCP | yes (client) | yes | yes | yes | — | yes | yes (extensions *are* MCP) |
-| Hooks | no (the `eve-hooks` and `eve-tasks` crates exist; the shipped binary dispatches no hook) | — | yes | yes | — | — | — |
+| Hooks | no (the `eve-hooks` and `eve-tasks` crates exist; the shipped binary dispatches no plugin or lifecycle hook) | — | yes | yes | — | — | — |
 | Subagents / parallel agents | yes (bounded fan-out) | no, by design | yes | yes | — | yes | — |
 | Plan mode | no | no, by design | yes | yes | — | — | — |
 | Permission prompts | yes (allow/ask/deny) | — | yes | yes | — | yes | — |
@@ -129,7 +129,8 @@ Pi's position is deliberate and worth naming: its README states that it
 build what they want. Eve took the opposite position — the sub-agent
 fan-out, the goal ledger and the skills live in the core, and the
 hook crates are in the tree though the shipped binary dispatches no
-hook — and that is why Eve's command surface is larger than Pi's.
+plugin or lifecycle hook — and that is why Eve's command surface is
+larger than Pi's.
 
 ## Durability, review and operations
 
@@ -227,13 +228,17 @@ coding session, weighted by how cheap the fix is.
    expands `@path` on the submit path and names what it included. What
    is missing is the picker — the completion list completes a plain
    path, not the path under an `@` — and images, transcript search
-   and a queued follow-up are absent altogether. The fullscreen
-   surface does hold the keys typed during a turn and replays them
-   when it ends (`crates/eve-cli/src/session.rs`), but that is the
-   pump preserving the buffered behavior it replaced: the operator
-   cannot see a queued message or steer with one, and the plain line
-   loop has no pump at all, so it has no type-ahead either. The
-   follow-up queue is target work, not a shipped feature (T14 in
+   and a queued follow-up are absent altogether. What the operator
+   types during a turn is not lost, on either surface: the fullscreen
+   one holds the keys in its pump and replays them when the turn ends
+   (`crates/eve-cli/src/session.rs`), and the plain one drops its
+   raw-mode guard before the turn, so the terminal's own line
+   discipline holds the line and the loop reads and submits it as the
+   next prompt (`crates/eve-cli/src/plain.rs`). What is missing is
+   the *queue*: the pending message is not shown as a queued item,
+   it cannot be recalled back into the composer once typed, and
+   nothing lets the operator steer the running turn with it. That is
+   target work, not a shipped feature (T14 in
    `../design/pi-terminal-parity.md`). Each missing item is a real
    convenience the others have, and each is a feature rather than a
    fix.

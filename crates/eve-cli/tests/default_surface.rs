@@ -418,6 +418,136 @@ fn a_piped_bare_eve_with_eof_quits_quietly() {
     );
 }
 
+/// Runs `eve` on a real terminal, stepping through it: every step
+/// waits for a marker in the terminal's output and then sends that
+/// step's keys.
+///
+/// A turn blocks the loop, so a test that has to type *while* a turn
+/// runs needs a moment the output says the turn is under way. The
+/// marker is that moment; a step whose marker never appears fails
+/// the run rather than sending its keys into the dark.
+fn run_on_a_terminal_stepping(
+    args: &[&str],
+    dir: &Path,
+    env: &[(&str, String)],
+    steps: &[(&str, &str)],
+) -> (Option<i32>, String) {
+    let mut command = String::from("stty rows 24 cols 80; ");
+    command.push_str(&shell_quote(&eve()));
+    for arg in args {
+        command.push(' ');
+        command.push_str(&shell_quote(Path::new(arg)));
+    }
+    let mut child = Command::new("script")
+        .args(["-qec", &command, "/dev/null"])
+        .current_dir(dir)
+        .envs(env.iter().map(|(key, value)| (key, value.as_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("the pty runner starts");
+
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    let reader = std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => sink
+                    .lock()
+                    .expect("seen lock")
+                    .push_str(&String::from_utf8_lossy(&buffer[..count])),
+            }
+        }
+    });
+
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    for (marker, keys) in steps {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if seen.lock().expect("seen lock").contains(marker) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let so_far = seen.lock().expect("seen lock").clone();
+        assert!(
+            so_far.contains(marker),
+            "the terminal never showed {marker:?}: {so_far:?}"
+        );
+        stdin.write_all(keys.as_bytes()).expect("send keys");
+        stdin.flush().expect("flush keys");
+    }
+    let status = wait_bounded(&mut child);
+    let _ = reader.join();
+    let out = seen.lock().expect("seen lock").clone();
+    (status, out)
+}
+
+/// What the operator types during a turn is not lost on the plain
+/// surface.
+///
+/// The plain loop drops its raw-mode guard before a turn, so the
+/// terminal's own line discipline holds whatever is typed while the
+/// turn runs, and the loop reads that line as the next prompt. That
+/// is a claim the capability comparison makes about Eve, and "the
+/// plain loop has no pump" would otherwise read as "the plain loop
+/// drops what was typed".
+///
+/// The test drives a real terminal. The first line is a shell escape
+/// that takes a few seconds, so the second line is typed while that
+/// turn is still running; the turn after it has to carry the line.
+/// The ordering is the part that bites: a loop that dropped the
+/// pending line would show the typed text after the next prompt
+/// instead of before it, and a loop that never offered the prompt
+/// again would show nothing at all.
+#[test]
+fn the_plain_surface_keeps_what_was_typed_during_a_turn() {
+    let dir = Scratch::new();
+    // A shell escape is a destructive tool, so the policy asks before
+    // it runs; the question would take the typed line instead of the
+    // turn. The policy is off here so the escape runs and holds the
+    // turn open.
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "policy.destructive_ask = false\n").expect("write config");
+    let (status, out) = run_on_a_terminal_stepping(
+        &["chat", dir.path().join("sess").to_str().expect("path")],
+        dir.path(),
+        &[("EVE_CONFIG_FILE", config.to_string_lossy().into_owned())],
+        &[
+            (
+                "eve> ",
+                "!echo TURN-STARTED > /dev/tty; sleep 5; echo TURN-ENDED > /dev/tty\n",
+            ),
+            // The escape writes to the terminal itself, so its marker
+            // appears while the turn is still running. The command's
+            // own redraw cannot match: the marker is a whole line,
+            // and the redraw carries the command's text.
+            ("\r\nTURN-STARTED\r\n", "second line\n"),
+            ("echo: second line", "/quit\n"),
+        ],
+    );
+    assert_eq!(status, Some(0), "the loop leaves cleanly: {out:?}");
+    let typed = out.find("second line").expect("the typed line is shown");
+    let turn_ended = out
+        .find("\r\nTURN-ENDED\r\n")
+        .expect("the turn that held the loop open finished");
+    let answered = out
+        .find("echo: second line")
+        .expect("the follow-up turn carries the line");
+    assert!(
+        typed < turn_ended,
+        "the line was typed while the turn was still running: {out:?}"
+    );
+    assert!(
+        typed < answered,
+        "the line was typed before the follow-up turn answered it: {out:?}"
+    );
+}
+
 /// Approval answers dispatch only after an explicit `yes` at the
 /// process boundary: with the policy set to ask, an edit call prints
 /// its question, `y` applies it, `n` leaves the file alone, and EOF
