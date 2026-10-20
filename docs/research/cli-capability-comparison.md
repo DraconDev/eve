@@ -84,8 +84,8 @@ round of work on Eve landed.
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | no | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
-| Shortcut help in the app | yes (`ctrl+o`) | yes (`?`) | yes (`?`) | — | — | — | — |
+| Queued follow-up while a turn runs | yes (type-ahead typed during a turn is replayed when it ends) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
 Two things stand out in Eve's column. The **completion list is better
 than the field's**: it ranks by fit rather than by prefix, every
@@ -109,7 +109,7 @@ checkpoints, theme names, connected MCP servers, and file paths
 | Project instruction files | `AGENTS.md`, `CLAUDE.md`, `EVE.md` (read-only) | context files | `CLAUDE.md` | `AGENTS.md` | conventions files | `AGENTS.md`, rules | `.goosehints`, `AGENT.md` |
 | Skills | yes | yes (Agent Skills spec) | yes | yes | — | yes | — |
 | MCP | yes (client) | yes | yes | yes | — | yes | yes (extensions *are* MCP) |
-| Hooks | yes | — | yes | yes | — | — | — |
+| Hooks | no (the `eve-hooks` and `eve-tasks` crates exist; the shipped binary dispatches no hook) | — | yes | yes | — | — | — |
 | Subagents / parallel agents | yes (bounded fan-out) | no, by design | yes | yes | — | yes | — |
 | Plan mode | no | no, by design | yes | yes | — | — | — |
 | Permission prompts | yes (allow/ask/deny) | — | yes | yes | — | yes | — |
@@ -191,11 +191,17 @@ coding session, weighted by how cheap the fix is.
    and the key set is small. *Close it.*
 2. **The key set is fixed.** Pi's `keybindings.json`, Codex's `/keymap`
    and Claude Code's custom keybindings all let an operator rebind
-   anything; `eve /hotkeys` can already print the current map, so the
-   inventory exists and only the rebinding does not. *Cost:* a
-   `keybindings.json` in the agent directory, parsed at startup, with
-   the same override semantics pi documents (an empty list disables an
-   action).
+   anything, and Eve has no keymap at all. `eve /hotkeys` lists the
+   *line session's answers* — how to submit, leave, complete, recall,
+   and answer a pending approval or import — and the code says
+   outright that there are no key bindings to list, because the
+   terminal owns line discipline. The fullscreen surface's chords
+   (`ctrl+o`, `ctrl+l`, `tab`, `esc`) are named in its first paint and
+   in the design doc, not in a printable map. *Cost:* a named-action
+   table, a `keybindings.json` in the agent directory, a printable
+   inventory of the actions, and the dispatch that reads them — pi's
+   `keybindings.json` is the reference, and an empty list disables an
+   action there.
 3. **The masked key prompt is on the wrong surface.** `eve chat` reads
    the key behind a mask; the default fullscreen surface answers
    `/login` by pointing at `eve chat`. Pi reads the key inside its

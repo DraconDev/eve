@@ -928,7 +928,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Session,
-            "list currently bound keys, marking terminal-owned vs modal-owned",
+            "list the line session's input answers, and how to answer a pending question",
             "/hotkeys",
         ),
         spec(

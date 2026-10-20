@@ -178,10 +178,11 @@ journal boundary rather than a file copy.
 - Skills system (EVE-64 implemented in `eve-skills`: directory-scoped
   capabilities, bounded frontmatter manifests, local atomic install,
   and approval-catalog projection).
-- EVE-65 implemented: session lifecycle hooks and a bounded,
-  session-owned background task manager (see
-  `docs/design/hooks-tasks-v0.md`); MCP client remains next (the
-  `fixture-mcp` bones exist).
+- EVE-65 implemented in `eve-hooks` and `eve-tasks`: session lifecycle
+  hooks and a bounded, session-owned background task manager (see
+  `docs/design/hooks-tasks-v0.md`). The shipped CLI does not dispatch
+  them yet — a tool call is answered by the operator, not by a hook —
+  and the MCP client now ships (`eve-mcp`, `eve mcp probe`).
 - Session persistence + resume across restarts (EVE-67 transcript
   rebuild on reopen), session-owned goal ledger with journal import
   (R3 in `eve-goals`: open/report/complete/block over
