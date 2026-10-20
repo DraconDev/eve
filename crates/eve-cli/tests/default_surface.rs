@@ -661,7 +661,7 @@ fn supported_help_no_longer_advertises_eve_web() {
 /// `eve tui` is a retired-notice exit, and `eve exec` runs the turn
 /// rather than opening a terminal.
 #[test]
-fn eve_tui_and_eve_exec_stay_reachable_by_name() {
+fn the_tui_surface_and_eve_exec_stay_reachable_by_name() {
     let dir = Scratch::new();
 
     // `eve tui` is the fullscreen surface by name. Without a

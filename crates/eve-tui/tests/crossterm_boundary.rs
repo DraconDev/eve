@@ -58,9 +58,18 @@ const DRIVER_MODULE: &str = "tui.rs";
 
 /// A terminal-crate reference: crossterm or ratatui by path, or the
 /// renderer crate itself by either spelling.
+///
+/// The marker has to be a *use* of the crate - a path segment or a
+/// `use` of it - and not a word that happens to spell it. A test
+/// named after the surface it drives is not a dependency on it, and a
+/// gate that cannot tell the two is a gate that cries wolf until
+/// somebody renames a test to make it pass.
 fn terminal_reference(line: &str) -> Option<String> {
     for marker in ["crossterm", "ratatui", "eve_tui", "eve-tui"] {
-        if line.contains(marker) {
+        let used = line.contains(&format!("{marker}::"))
+            || line.contains(&format!("use {marker}"))
+            || line.contains(&format!("use {marker} as"));
+        if used {
             return Some(marker.to_string());
         }
     }
