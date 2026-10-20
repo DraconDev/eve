@@ -105,20 +105,23 @@ or absent timeout tooling fails closed. MSRV checks compilation, not full tests.
 The retired terminal surface's versions and their MSRV pinning live
 here rather than being restated per design doc
 (`docs/design/tui-chat-v0.md`'s compatibility section defers to this
-file). Since the plain-CLI migration (`docs/design/plain-cli-v0.md`)
-the active `eve-cli` binary carries no terminal library at all — no
-`eve-tui`, no `ratatui`, no `crossterm`, not even as dev-dependencies —
-and `cargo tree -p eve-cli` must stay free of all three. The interactive
-prompt editor (completion, history) holds that line: it enters its
-terminal mode through the `stty` subprocess and reads bytes with std,
-adding no dependency. The versions
-below apply only to the retired `eve-tui` crate and its archived
-reference copy under `archive/tui/`.
+file). The fullscreen surface is back
+(`docs/design/tui-revival-v0.md`), so the active `eve-cli` binary
+carries the terminal libraries again — `eve-tui`, `ratatui` and
+`crossterm` — and they are named in exactly one module,
+`crates/eve-cli/src/tui.rs`. The line surface holds the other half of
+the line: it names none of them, because a pipe that received one
+escape sequence would be a broken pipe. The interactive prompt editor
+(completion, history) enters its terminal mode through the `stty`
+subprocess and reads bytes with std, adding no dependency. The
+versions below apply to the `eve-tui` crate and to the active driver
+that uses it.
 
 - Versions: `ratatui` is required as `0.29` and resolves to 0.29.0;
   `crossterm` is required as `0.28.1` and resolves to 0.28.1. Both are
-  declared in `crates/eve-tui/Cargo.toml` only (the plain-CLI migration
-  removed them from `crates/eve-cli/Cargo.toml`),
+  declared in `crates/eve-tui/Cargo.toml` and in
+  `crates/eve-cli/Cargo.toml` (the fullscreen driver needs them
+  directly),
   and the resolution that actually builds is `Cargo.lock` plus the
   vendored tree — the manifest range is a floor, not the version in use.
 - Declared MSRVs, all below the workspace floor and all expected to be:

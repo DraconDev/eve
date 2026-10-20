@@ -1,9 +1,11 @@
 <!--
-  RETIRED 2026-10-11. The TUI was retired on 2026-09-25
-  (docs/design/web-retirement.md) and this contract is preserved
-  as a historical record only. New work on the surface cites the
-  active contract docs in docs/design/. The git history of this
-  file is the source of truth; the new doc was not written.
+  RETIRED 2026-10-11, then revived. The TUI was retired on
+  2026-09-25 and this contract was preserved as a historical record
+  only. The fullscreen surface is back by an explicit product
+  decision (`docs/design/tui-revival-v0.md`); this file is kept as the
+  historical record of the contract that was accepted then, and the
+  active contract is the revival one. The git history of this file is
+  the source of truth.
 -->
 
 # TUI chat v0 — accepted contract, not yet implemented

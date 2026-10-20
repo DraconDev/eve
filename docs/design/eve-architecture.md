@@ -117,7 +117,7 @@ The following **lossless v0 policy supersedes the snapshot-based history-retirem
 ## Open items (explicitly unresolved)
 
 1. JSON-RPC plugin protocol schema details — shaped by the reviewed contracts (Codex client handshake, DeepSeek loader entries, pi ExtensionAPI); finalized after the Designer checkpoint.
-2. The terminal renderer is no longer an open item: the fullscreen surface was retired per `docs/design/plain-cli-v0.md`, and its source is preserved in-tree at `crates/eve-tui` with no shipped binary using it. The supported web/RPC and headless projections remain the current transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
+2. The terminal renderer is no longer an open item: the fullscreen surface is back per `docs/design/tui-revival-v0.md`, its source lives in-tree at `crates/eve-tui`, and a shipped binary uses it again. The web/RPC and headless projections remain the transport-neutral frontend seam, and the terminal surface consumes that same contract rather than defining a second one.
 3. WASM phase-2 scope: WIT components vs Extism-style manifest plugins — decide at M3 entry with SDK evidence.
 4. Registry/catalog: remote installation stays disabled; a future catalog may describe local materialization only, and any own registry remains deferred.
 5. Subagent/parallel-agent design: plugin over a session-orchestration contract (pi-subagents demonstrates viability, pinned `07bd09e`); the v0 contract is implemented in [`subagents-v0.md`](subagents-v0.md).
