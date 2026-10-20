@@ -2132,7 +2132,8 @@ fn run_tui(root: &Path) {
         // A terminal surface needs a terminal. A pipe that asked for
         // it gets the plain loop instead of a frame it cannot draw.
         eprintln!(
-            "eve: the terminal surface needs a terminal; use `eve chat` for the plain prompt loop"
+            "eve: the terminal surface needs a terminal; use `eve chat` for the plain \
+             prompt loop, or `eve exec` for a one-shot turn"
         );
         std::process::exit(2);
     }
