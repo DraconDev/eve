@@ -53,7 +53,7 @@ round of work on Eve landed.
 | Completion is fuzzy, not prefix-only | yes | — | — | — | — | — | — |
 | Completion says what each candidate is | yes | — | — | — | — | — | — |
 | Completion offers file paths | yes | — | — | — | — | — | — |
-| Command menu on `/` | yes | yes | yes | yes | — | — | — |
+| Command entry on `/` | yes | yes | yes | yes | — | — | — |
 | Multi-line input | partial | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
 | External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
 | Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | no | no |
@@ -163,7 +163,7 @@ coding session, weighted by how cheap the fix is.
    of these and documents them; Claude Code has the whole emacs set
    (`ctrl+a/e/k/u/w/y`, `alt+b/f/d`, `ctrl+_`); Codex has the external
    editor and a vim mode; Goose has the external editor. *Cost:* the
-   input layer is one module — `crates/eve-cli/src/plain.rs` for the
+   input layer is two places — `crates/eve-cli/src/plain.rs` for the
    line editor and the session's key handler for the fullscreen one —
    and the key set is small. *Close it.*
 2. **The key set is fixed.** Pi's `keybindings.json`, Codex's `/keymap`
