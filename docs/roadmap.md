@@ -109,9 +109,9 @@ composer is behind it.**
   external editor — pi and Claude Code have all of them); the key set
   is fixed (pi, Codex and Claude Code all let it be rebound); the
   masked key prompt is on the line surface rather than the default
-  one; there is no shell completion script (Codex and Goose ship
-  one); and there are no `@`-mentions, images, transcript search or
-  queued follow-ups.
+  one; and there are no images, transcript search or queued
+  follow-ups, nor a picker for the `@` mentions the session already
+  expands on submit.
 - Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
   long provider list. The offline-first thesis is the point.
 

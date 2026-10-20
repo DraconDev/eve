@@ -15,8 +15,17 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The key set was read from the session's key handler and the line
   editor, the command set from `crates/eve-cli/src/command_registry.rs`
-  (fifty commands in seven groups, counted on 2026-10-20), and the
-  surface behaviour was watched on a real pseudo-terminal.
+  (fifty commands in seven groups, counted on 2026-10-20), the
+  provider list from `crates/eve-provider/src/shapes.rs` (nineteen
+  names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
+  openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,
+  zai, nvidia, ollama, lmstudio, loopback), the `@`-mention expansion
+  from `crates/eve-cli/src/session.rs` (`expand_mentions`, on the
+  submit path), the context documents from
+  `crates/eve-config/src/discover.rs` (`AGENTS.md`, `CLAUDE.md`,
+  `EVE.md`, loaded read-only), and the sandbox ladder from
+  `docs/design/exec-sandbox-v0.md`; the surface behaviour was watched
+  on a real pseudo-terminal.
 - **Pi** — the locally installed `@earendil-works/pi-coding-agent`
   package; its `docs/` directory at
   `/home/dracon/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent`.
@@ -40,6 +49,17 @@ from what was read; **—** — not checked in this pass. A "no" means
 "not in the documentation that was read", not "impossible": these
 projects ship faster than anyone documents them.
 
+What a gate covers and what a person read: the Eve column's *command*
+claims are gate-checked, because a command either resolves in the
+registry or it does not
+(`crates/eve-cli/tests/comparison_claims.rs`). The capability cells
+were read by hand against the code named above, and a capability the
+code already has is backed by the product's own fixtures — the
+`@`-mention expansion by the mention tests in `crates/eve-cli/src/session.rs`,
+the sandbox ladder by `docs/design/exec-sandbox-v0.md`. A cell that
+names a capability without either of those is a claim this document
+makes on its own, and it should be read as one.
+
 ## The input experience
 
 This is the part an operator feels first, and it is where the last
@@ -60,7 +80,7 @@ round of work on Eve landed.
 | Kill-ring, yank, undo | no | yes | yes | — | — | partial (a prompt stash) | — |
 | History recall | yes | yes | yes | — | — | — | yes (`ctrl+r`) |
 | Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
-| `@`-file mentions | no | — | yes | yes (`/mention`) | — | — | — |
+| `@`-file mentions | yes (`@path` expands on submit) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
@@ -85,15 +105,15 @@ checkpoints, theme names, connected MCP servers, and file paths
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
 | Slash commands | one registry | yes, extensible | yes | yes | yes | yes | yes |
-| Commands a user can add | contributed commands, skills, plugins | extensions, skills, templates | skills, plugins, subagents | skills, plugins, subagents | — | markdown command files | recipes, extensions |
-| Project instruction files | `AGENTS.md` / `CLAUDE.md` (read-only) | context files | `CLAUDE.md` | `AGENTS.md` | conventions files | `AGENTS.md`, rules | `.goosehints`, `AGENT.md` |
+| Commands a user can add | a prompt-asset directory, a skill directory, or a local plugin | extensions, skills, templates | skills, plugins, subagents | skills, plugins, subagents | — | markdown command files | recipes, extensions |
+| Project instruction files | `AGENTS.md`, `CLAUDE.md`, `EVE.md` (read-only) | context files | `CLAUDE.md` | `AGENTS.md` | conventions files | `AGENTS.md`, rules | `.goosehints`, `AGENT.md` |
 | Skills | yes | yes (Agent Skills spec) | yes | yes | — | yes | — |
 | MCP | yes (client) | yes | yes | yes | — | yes | yes (extensions *are* MCP) |
 | Hooks | yes | — | yes | yes | — | — | — |
 | Subagents / parallel agents | yes (bounded fan-out) | no, by design | yes | yes | — | yes | — |
 | Plan mode | no | no, by design | yes | yes | — | — | — |
 | Permission prompts | yes (allow/ask/deny) | — | yes | yes | — | yes | — |
-| Sandboxing | no, and says so | — | yes | yes | — | — | — |
+| Sandboxing | partial (`eve exec --sandbox off\|workspace\|read-only`; the interactive session is `off`) | — | yes | yes | — | — | — |
 
 Pi's position is deliberate and worth naming: its README states that it
 "skips features like sub-agents and plan mode" and asks the user to
@@ -119,7 +139,7 @@ and that is why Eve's command surface is larger than Pi's.
 | Non-interactive mode | `eve exec`, `eve queue run` | `--print`, `--mode json` | `-p`, `--output-format json` | `codex exec` | — | CLI | — |
 | Embeddable protocol | no | RPC, TypeScript SDK | Agent SDK | app-server | — | server, SDK | — |
 | Shell completion script | no | — | — | yes | — | — | yes |
-| Model/provider breadth | OpenAI-compatible, Anthropic, Gemini, local | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | very many | many | many |
+| Model/provider breadth | 19 named providers | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | many | many | many |
 
 The **journal** row is the one that is Eve's alone. Every other tool
 keeps a transcript; Eve keeps an append-only journal of turns, tool
@@ -147,10 +167,13 @@ truth while in Eve it is a view over the journal.
 4. **Offline-first and no distribution.** No central registry, no
    upload, no telemetry, no model catalog fetched from the network. The
    credential store is 0600 and atomic, and secrets never reach a log.
-5. **Honesty about the edges.** The first paint says Eve is not a
-   sandbox, and the docs say the same. A tool that runs untrusted
-   plugins with ambient authority and says so is more useful than one
-   that implies isolation it does not have.
+5. **Honesty about the edges.** The first paint says the interactive
+   session is not a sandbox, and the docs say the same; `eve exec`
+   has a ladder (`off`, `workspace`, `read-only`), but the default
+   session has none and the loadout subprocesses stay ambient even
+   under `workspace`. A tool that says exactly where its isolation
+   stops is more useful than one that implies isolation it does not
+   have.
 
 ## Where Eve is behind, ranked
 
@@ -182,17 +205,28 @@ coding session, weighted by how cheap the fix is.
    Goose (`goose completion bash`) ship one; Eve does not, so `eve
    <tab>` at a shell prompt does nothing. *Cost:* an hour, and the
    cheapest visible win in this list.
-5. **No `@`-mentions, no images, no transcript search, no queued
-   follow-up.** Each is a real convenience the others have, and each is
-   a feature rather than a fix.
+5. **No images, no transcript search, no queued follow-up, and no
+   picker for `@` mentions.** The mention itself is not a gap: Eve
+   expands `@path` on the submit path and names what it included. What
+   is missing is the picker — the completion list completes a plain
+   path, not the path under an `@` — and images, transcript search
+   and a queued follow-up are absent altogether. Each is a real
+   convenience the others have, and each is a feature rather than a
+   fix.
 6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
    users work from an IDE.
-7. **The provider list is narrower.** Aider, Pi, OpenCode and Goose
-   list many providers; Eve's list is deliberately short (the
-   OpenAI-compatible family, Anthropic, Gemini and the local
-   endpoints), and the model catalog is cached rather than fetched.
+7. **A new provider is a code change.** Eve names nineteen
+   providers, and a custom OpenAI-compatible endpoint is a login
+   argument (`eve login <provider> [base-url]`), but a provider that
+   needs its own request shape — Anthropic's and Gemini's are code —
+   is a change to `crates/eve-provider`. The roadmap wants a provider
+   swap to be a config change rather than a migration (EVE-54), and
+   today it is a config change for the OpenAI-compatible family and a
+   code change for the rest. The model catalog is cached and refreshed
+   on request (`eve models <provider> --refresh`), never fetched
+   behind the operator's back.
 
 ## The ranked next moves
 
