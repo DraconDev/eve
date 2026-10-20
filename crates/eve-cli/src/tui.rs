@@ -139,10 +139,6 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
     // swallows the keystroke. The plain line surface leaves the
     // palette on, because it draws no palette at all.
     chat.set_palette_on_slash(false);
-    // The first paint is the session's own: the welcome lines are
-    // already in the transcript when the session opens, and pushing
-    // them again would print them twice.
-    let _ = chat.startup_lines();
     loop {
         // Geometry first: the view has to know how tall the
         // transcript is before the frame is drawn, and a scroll bound
