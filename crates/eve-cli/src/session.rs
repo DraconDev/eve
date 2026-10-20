@@ -11800,6 +11800,31 @@ mod tests {
         type_line(session, &format!("/resume {id}"));
     }
 
+    /// Wait until the fan-out's worker is journaled as running.
+    ///
+    /// The cancel these tests are about lands on a worker that is
+    /// really in flight. Without the wait, a start that failed — a
+    /// loaded machine produces those — settles the run before the
+    /// cancel is typed, and the test then fails about a start that
+    /// had nothing to do with the cancel.
+    fn wait_for_worker_in_flight(dir: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let rows = crate::fanout::worker_rows(dir).unwrap_or_default();
+            if rows
+                .iter()
+                .any(|row| row.state == eve_fanout::WorkerState::Running)
+            {
+                return;
+            }
+            assert!(
+                deadline.elapsed() < std::time::Duration::from_secs(30),
+                "the fan-out's worker never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn system_lines(session: &ChatSession) -> Vec<&str> {
         session
             .view
@@ -23478,6 +23503,7 @@ mod tests {
         let mut session = session(&dir, None);
         type_line(&mut session, "/fanout 1 summarise the readme");
         assert!(session.fanout_is_running(), "fan-out is in flight");
+        wait_for_worker_in_flight(&dir);
         let mut noop = |_: &ChatView| {};
         session.handle_key(special(InputKey::Esc), &mut noop);
         let systems = system_lines(&session);
@@ -23516,6 +23542,7 @@ mod tests {
         let mut session = session(&dir, None);
         type_line(&mut session, "/fanout 1 summarise the readme");
         assert!(session.fanout_is_running(), "fan-out is in flight");
+        wait_for_worker_in_flight(&dir);
         type_line(&mut session, "/cancel");
         settle_fanout(&mut session);
         let systems = system_lines(&session);
@@ -24804,7 +24831,10 @@ mod tests {
         // scratch root; the sweep at the end of `scratch()` is
         // pid-keyed, so concurrent runs in the same process are safe,
         // but sequential ordering keeps the assertions deterministic.
-        let _guard = ENV_SERIAL.lock().unwrap();
+        // A poisoned lock is recovered rather than propagated: one
+        // test that panicked must not turn every other test that
+        // waits on this lock into a second failure.
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch();
         let journal = dir.as_path().join("segments");
         std::fs::create_dir_all(&journal).unwrap();
