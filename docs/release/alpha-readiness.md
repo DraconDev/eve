@@ -30,7 +30,7 @@ pre-installed toolchains they invoke.
 | `verify.sh fmt` | PASS |
 | `verify.sh check` | PASS |
 | `verify.sh clippy` (`-D warnings`) | PASS, no issues |
-| `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 1781 passed, 155 suites |
+| `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 1783 passed, 155 suites |
 | `verify.sh msrv` (declared MSRV 1.95) | PASS |
 | `verify.sh lints` (workspace lint inheritance) | PASS |
 | `test-gates.sh` negative fixtures | PASS — 21 cases |
