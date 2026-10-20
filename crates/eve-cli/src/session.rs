@@ -24982,4 +24982,85 @@ mod tests {
             "the fixture really is unrepresentable"
         );
     }
+
+    /// The comparison names exactly the chords the fullscreen
+    /// surface's first paint names.
+    ///
+    /// The capability comparison is a research document about what a
+    /// person can do, and a chord it attributes to the first paint
+    /// is a claim about a shipped string: the gesture line the
+    /// surface prints on its first frame. The two are compared here,
+    /// so a chord the paint does not name (the comparison once
+    /// claimed `esc` did) fails this test, and a chord the paint
+    /// gains fails it too, because the document would then be out of
+    /// date.
+    #[test]
+    fn the_comparison_names_exactly_the_chords_the_first_paint_names() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("research")
+            .join("cli-capability-comparison.md");
+        let document = std::fs::read_to_string(&path).expect("the comparison is readable");
+
+        let paragraph = document
+            .split("\n\n")
+            .find(|block| block.contains("surface's chords"))
+            .expect("the comparison still enumerates the fullscreen surface's chords");
+        // The list is a parenthetical after the word "chords"; the
+        // wrapping is flattened first so the shape of the prose does
+        // not decide where the list sits.
+        let flat = paragraph.split_whitespace().collect::<Vec<_>>().join(" ");
+        let list = flat
+            .split_once("chords (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(list, _)| list)
+            .expect("the chord list is still a parenthetical after 'chords'");
+
+        let claimed: Vec<String> = list
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|chord| chord.trim().to_lowercase().replace('-', "+"))
+            .collect();
+        assert!(
+            !claimed.is_empty(),
+            "the comparison's chord list names no chords, so the gate \
+             would pass on a document that says nothing"
+        );
+
+        // The paint spells one of its chords with a dash ("Ctrl-D")
+        // where the others use a plus, so both sides are spelled the
+        // same way before they are compared: the chord, not the
+        // punctuation.
+        let gestures = Surface::Fullscreen
+            .gestures()
+            .to_lowercase()
+            .replace('-', "+");
+        for chord in &claimed {
+            assert!(
+                gestures.contains(chord.as_str()),
+                "the comparison says the first paint names {chord:?}, and \
+                 the shipped gesture line does not: {gestures:?}"
+            );
+        }
+
+        // The other direction: a chord the paint names that the
+        // document does not list is a document that is out of date.
+        let mut rest = gestures.as_str();
+        while let Some(at) = rest.find("ctrl+") {
+            let chord: String = rest[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '-')
+                .collect();
+            let chord = chord.replace('-', "+");
+            assert!(
+                claimed.contains(&chord),
+                "the first paint names {chord:?} and the comparison does \
+                 not list it: {gestures:?}"
+            );
+            rest = &rest[at + chord.len()..];
+        }
+    }
 }

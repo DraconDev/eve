@@ -1,6 +1,6 @@
 # Eve vs. the other coding CLIs — a capability comparison
 
-Status: current as of **2026-10-20**, against Eve revision `e11cc2ac`
+Status: current as of **2026-10-20**, against Eve revision `d755451a`
 and the documentation named below. This compares what a person can
 *do*, not how the code is arranged; the architecture comparison
 already exists in [`harnesses.md`](harnesses.md) and
@@ -25,7 +25,12 @@ competitor was installed or run.
   `crates/eve-config/src/discover.rs` (`AGENTS.md`, `CLAUDE.md`,
   `EVE.md`, loaded read-only), and the sandbox ladder from
   `docs/design/exec-sandbox-v0.md`; the surface behaviour was watched
-  on a real pseudo-terminal.
+  on a real pseudo-terminal. The input-experience rows were read
+  against the repo's own parity record
+  ([`../design/pi-terminal-parity.md`](../design/pi-terminal-parity.md)),
+  which says what has shipped and what is still target work. Where a
+  row here and that record disagree, the code decides and the record
+  is corrected.
 - **Pi** — the locally installed `@earendil-works/pi-coding-agent`
   package; its `docs/` directory at
   `/home/dracon/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent`.
@@ -58,7 +63,11 @@ code already has is backed by the product's own fixtures — the
 `@`-mention expansion by the mention tests in `crates/eve-cli/src/session.rs`,
 the sandbox ladder by `docs/design/exec-sandbox-v0.md`. A cell that
 names a capability without either of those is a claim this document
-makes on its own, and it should be read as one.
+makes on its own, and it should be read as one. One capability claim
+is checked mechanically: the chords this document attributes to the
+first paint are compared with the gesture line the surface actually
+prints, so a chord the paint does not name cannot be documented as
+one it names.
 
 ## The input experience
 
@@ -84,7 +93,7 @@ round of work on Eve landed.
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | yes (type-ahead typed during a turn is replayed when it ends) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Queued follow-up while a turn runs | no (the fullscreen surface holds the keys typed during a turn and replays them when it ends; that is not a queue, and the follow-up queue is T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
 Two things stand out in Eve's column. The **completion list is better
@@ -118,8 +127,9 @@ checkpoints, theme names, connected MCP servers, and file paths
 Pi's position is deliberate and worth naming: its README states that it
 "skips features like sub-agents and plan mode" and asks the user to
 build what they want. Eve took the opposite position — the sub-agent
-fan-out, the goal ledger, the hooks and the skills live in the core —
-and that is why Eve's command surface is larger than Pi's.
+fan-out, the goal ledger and the skills live in the core, and the
+hook crates are in the tree though the shipped binary dispatches no
+hook — and that is why Eve's command surface is larger than Pi's.
 
 ## Durability, review and operations
 
@@ -196,8 +206,9 @@ coding session, weighted by how cheap the fix is.
    and answer a pending approval or import — and the code says
    outright that there are no key bindings to list, because the
    terminal owns line discipline. The fullscreen surface's chords
-   (`ctrl+o`, `ctrl+l`, `tab`, `esc`) are named in its first paint and
-   in the design doc, not in a printable map. *Cost:* a named-action
+   (`ctrl+o`, `ctrl+l`, `tab`, `ctrl+d` and `↑/↓`) are named in its
+   first paint, and `esc` is in the design doc, but neither surface
+   has a printable map. *Cost:* a named-action
    table, a `keybindings.json` in the agent directory, a printable
    inventory of the actions, and the dispatch that reads them — pi's
    `keybindings.json` is the reference, and an empty list disables an
@@ -216,7 +227,14 @@ coding session, weighted by how cheap the fix is.
    expands `@path` on the submit path and names what it included. What
    is missing is the picker — the completion list completes a plain
    path, not the path under an `@` — and images, transcript search
-   and a queued follow-up are absent altogether. Each is a real
+   and a queued follow-up are absent altogether. The fullscreen
+   surface does hold the keys typed during a turn and replays them
+   when it ends (`crates/eve-cli/src/session.rs`), but that is the
+   pump preserving the buffered behavior it replaced: the operator
+   cannot see a queued message or steer with one, and the plain line
+   loop has no pump at all, so it has no type-ahead either. The
+   follow-up queue is target work, not a shipped feature (T14 in
+   `../design/pi-terminal-parity.md`). Each missing item is a real
    convenience the others have, and each is a feature rather than a
    fix.
 6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
