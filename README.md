@@ -25,6 +25,10 @@ research/design documents. The implementation follows the gated
 milestones in [`docs/design/implementation-plan.md`](docs/design/implementation-plan.md)
 with the dependency roadmap in
 [`docs/design/implementation-backlog.md`](docs/design/implementation-backlog.md).
+[`docs/research/cli-capability-comparison.md`](docs/research/cli-capability-comparison.md)
+compares what Eve can do against pi, Claude Code, Codex CLI, Aider,
+OpenCode and Goose, from their own documentation, and says where the
+gap is.
 
 ## Workspace layout
 

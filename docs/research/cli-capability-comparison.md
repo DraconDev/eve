@@ -1,0 +1,223 @@
+# Eve vs. the other coding CLIs — a capability comparison
+
+Status: current as of **2026-10-20**, against Eve revision `e11cc2ac`
+and the documentation named below. This compares what a person can
+*do*, not how the code is arranged; the architecture comparison
+already exists in [`harnesses.md`](harnesses.md) and
+[`../design/pi-coding-harness-v0.md`](../design/pi-coding-harness-v0.md).
+
+## Scope and evidence standard
+
+Every cell is either checked against a source named here or marked as
+not checked. Nothing in the competitor columns is from memory, and no
+competitor was installed or run.
+
+- **Eve** — the shipped binary in this tree and the code behind it.
+  The key set was read from the session's key handler and the line
+  editor, the command set from `crates/eve-cli/src/command_registry.rs`
+  (fifty commands in seven groups, counted on 2026-10-20), and the
+  surface behaviour was watched on a real pseudo-terminal.
+- **Pi** — the locally installed `@earendil-works/pi-coding-agent`
+  package; its `docs/` directory at
+  `/home/dracon/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent`.
+  Pi's `docs/keybindings.md` is a complete default-key table, so the Pi
+  column is exact rather than indicative.
+- **Claude Code** — `code.claude.com/docs/en/{overview,features-overview,cli-reference,interactive-mode}.md`
+  and the index at `.../llms.txt` (accessed 2026-10-20).
+- **Codex CLI** — `learn.chatgpt.com/docs/{codex/cli,developer-commands?surface=cli,cli-customization}.md`
+  (accessed 2026-10-20).
+- **Aider** — `aider.chat/docs/` and
+  `aider.chat/docs/usage/commands.html` (accessed 2026-10-20).
+- **OpenCode** — `opencode.ai/docs/` and `opencode.ai/docs/commands/`
+  (accessed 2026-10-20).
+- **Goose** — `goose-docs.ai/llms.txt` and
+  `.../guides/goose-cli-commands.md` (accessed 2026-10-20).
+
+Marks: **yes** — documented in the source named above; **partial** —
+documented, but narrower than the wording suggests; **no** — absent
+from what was read; **—** — not checked in this pass. A "no" means
+"not in the documentation that was read", not "impossible": these
+projects ship faster than anyone documents them.
+
+## The input experience
+
+This is the part an operator feels first, and it is where the last
+round of work on Eve landed.
+
+| | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
+|---|---|---|---|---|---|---|---|
+| Terminal TUI | yes | yes | yes | yes | no | yes | yes |
+| Alternate-screen (whole-window) UI | yes | yes | yes | — | no | — | — |
+| Completion list under the caret | yes | yes | — | yes | — | — | — |
+| Completion is fuzzy, not prefix-only | yes | — | — | — | — | — | — |
+| Completion says what each candidate is | yes | — | — | — | — | — | — |
+| Completion offers file paths | yes | — | — | — | — | — | — |
+| Command menu on `/` | yes | yes | yes | yes | — | — | — |
+| Multi-line input | partial | yes | yes | — | — | — | — |
+| External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | — | — | yes |
+| Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | — | — |
+| Kill-ring, yank, undo | no | yes | yes | — | — | — | — |
+| History recall | yes | yes | yes | — | — | — | yes |
+| Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes | — |
+| `@`-file mentions | no | — | yes | yes (`/mention`) | — | — | — |
+| Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
+| Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
+| Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
+| Queued follow-up while a turn runs | no | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Shortcut help in the app | yes (`ctrl+o`) | yes (`?`) | yes (`?`) | — | — | — | — |
+
+Two things stand out in Eve's column. The **completion list is better
+than the field's**: it ranks by fit rather than by prefix, every
+candidate says what it is, and the descriptions line up in one column
+so the list can be read down. The **composer is worse than the
+field's**: it is a line editor, so there is no word-wise motion, no
+kill-ring, no undo, and no external editor. Claude Code and Pi both
+have all of those; Codex has the external editor and a vim mode.
+
+Eve's completion candidates come from the registry's commands and
+contributed commands, providers, model ids, session ids, named
+checkpoints, theme names, connected MCP servers, and file paths
+(`crates/eve-cli/src/complete.rs`).
+
+## The agent and extension model
+
+| | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
+|---|---|---|---|---|---|---|---|
+| Slash commands | one registry | yes, extensible | yes | yes | yes | yes | yes |
+| Commands a user can add | contributed commands, skills, plugins | extensions, skills, templates | skills, plugins, subagents | skills, plugins, subagents | — | markdown command files | recipes, extensions |
+| Project instruction files | `AGENTS.md` / `CLAUDE.md` (read-only) | context files | `CLAUDE.md` | `AGENTS.md` | conventions files | `AGENTS.md`, rules | `.goosehints`, `AGENT.md` |
+| Skills | yes | yes (Agent Skills spec) | yes | yes | — | yes | — |
+| MCP | yes (client) | yes | yes | yes | — | yes | yes (extensions *are* MCP) |
+| Hooks | yes | — | yes | yes | — | — | — |
+| Subagents / parallel agents | yes (bounded fan-out) | no, by design | yes | yes | — | yes | — |
+| Plan mode | no | no, by design | yes | yes | — | — | — |
+| Permission prompts | yes (allow/ask/deny) | — | yes | yes | — | yes | — |
+| Sandboxing | no, and says so | — | yes | yes | — | — | — |
+
+Pi's position is deliberate and worth naming: its README states that it
+"skips features like sub-agents and plan mode" and asks the user to
+build what they want. Eve took the opposite position — the sub-agent
+fan-out, the goal ledger, the hooks and the skills live in the core —
+and that is why Eve's command surface is larger than Pi's.
+
+## Durability, review and operations
+
+| | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
+|---|---|---|---|---|---|---|---|
+| Sessions persist | yes | yes | yes | yes | — | — | — |
+| Resume a session | yes | yes | yes | yes | — | — | — |
+| Fork / branch a session | no | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | — | — |
+| Export a transcript | yes (JSONL) | yes (HTML, JSONL) | yes | yes | — | — | — |
+| Hosted sharing | no, by policy | yes (`/share`) | yes | yes | — | — | — |
+| Checkpoints | yes (named, durable) | — | yes (git) | yes (git) | yes (git commits) | — | — |
+| Undo of a change | yes (`/undo`, `/restore`) | — | yes | yes | yes (`/undo`) | yes | — |
+| Diff review in the terminal | yes | — | yes | yes (`/diff`) | yes (`/diff`) | — | — |
+| Journal of every turn | yes | — | — | — | — | — | — |
+| Replay a past session | yes | — | — | — | — | — | — |
+| Usage and cost reporting | yes | yes | yes (`--max-budget-usd`) | yes (`/usage`) | yes (`/tokens`) | — | — |
+| Non-interactive mode | `eve exec`, `eve queue run` | `--print`, `--mode json` | `-p`, `--output-format json` | `codex exec` | — | CLI | — |
+| Embeddable protocol | no | RPC, TypeScript SDK | Agent SDK | app-server | — | server, SDK | — |
+| Shell completion script | no | — | — | yes | — | — | yes |
+| Model/provider breadth | OpenAI-compatible, Anthropic, Gemini, local | many, plus custom providers | Anthropic-first, third-party on the terminal | OpenAI-first, configurable | very many | many | many |
+
+The **journal** row is the one that is Eve's alone. Every other tool
+keeps a transcript; Eve keeps an append-only journal of turns, tool
+calls, approvals and outcomes, and can replay a session, export it,
+resume it, or audit it. Codex checkpoints the *working tree* with git;
+Eve records what the agent *did*. Neither replaces the other, and the
+difference is that for the competitors the transcript is the source of
+truth while in Eve it is a view over the journal.
+
+## Where Eve is ahead
+
+1. **The journal under everything.** Replay, resume, export, audit and
+   the cost ledger all read the same record. A competitor's transcript
+   is a byproduct of the conversation; in Eve it is the substrate.
+2. **One command registry for both surfaces.** `eve --help` and the
+   session's completion list read the same names and the same
+   summaries, because the completion list asks the registry rather
+   than carrying a second list of its own; a second list would drift,
+   and a drifted description is a list that lies about what a command
+   does.
+3. **A conformance culture the others do not have.** The plugin ABI is
+   frozen and versioned, there is a conformance runner with fixture
+   frontends, and the gates include negative fixtures. The competitors
+   have extension points; Eve has a contract for them.
+4. **Offline-first and no distribution.** No central registry, no
+   upload, no telemetry, no model catalog fetched from the network. The
+   credential store is 0600 and atomic, and secrets never reach a log.
+5. **Honesty about the edges.** The first paint says Eve is not a
+   sandbox, and the docs say the same. A tool that runs untrusted
+   plugins with ambient authority and says so is more useful than one
+   that implies isolation it does not have.
+
+## Where Eve is behind, ranked
+
+The ranking is by how often an operator meets the gap in a normal
+coding session, weighted by how cheap the fix is.
+
+1. **The composer is a line editor.** No word-wise motion
+   (`alt+left`, `alt+right`), no word kill (`ctrl+w`), no kill-ring
+   (`ctrl+y`), no undo, and no external editor (`ctrl+g`). Pi has all
+   of these and documents them; Claude Code has the whole emacs set
+   (`ctrl+a/e/k/u/w/y`, `alt+b/f/d`, `ctrl+_`); Codex has the external
+   editor and a vim mode; Goose has the external editor. *Cost:* the
+   input layer is one module — `crates/eve-cli/src/plain.rs` for the
+   line editor and the session's key handler for the fullscreen one —
+   and the key set is small. *Close it.*
+2. **The key set is fixed.** Pi's `keybindings.json`, Codex's `/keymap`
+   and Claude Code's custom keybindings all let an operator rebind
+   anything; `eve /hotkeys` can already print the current map, so the
+   inventory exists and only the rebinding does not. *Cost:* a
+   `keybindings.json` in the agent directory, parsed at startup, with
+   the same override semantics pi documents (an empty list disables an
+   action).
+3. **The masked key prompt is on the wrong surface.** `eve chat` reads
+   the key behind a mask; the default fullscreen surface answers
+   `/login` by pointing at `eve chat`. Pi reads the key inside its
+   terminal application. *Cost:* the fullscreen surface already owns a
+   raw-mode editor; it needs one masked read.
+4. **No shell completion script.** Codex (`codex completion zsh`) and
+   Goose (`goose completion bash`) ship one; Eve does not, so `eve
+   <tab>` at a shell prompt does nothing. *Cost:* an hour, and the
+   cheapest visible win in this list.
+5. **No `@`-mentions, no images, no transcript search, no queued
+   follow-up.** Each is a real convenience the others have, and each is
+   a feature rather than a fix.
+6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
+   offline-first thesis and a deliberate non-goal, but it costs reach:
+   Claude Code's users work from a phone and a browser, and Codex's
+   users work from an IDE.
+7. **The provider list is narrower.** Aider, Pi, OpenCode and Goose
+   list many providers; Eve's list is deliberately short (the
+   OpenAI-compatible family, Anthropic, Gemini and the local
+   endpoints), and the model catalog is cached rather than fetched.
+
+## The ranked next moves
+
+1. **A real text editor in the composer** — word-wise motion and kill,
+   a kill-ring, undo, multi-line insert, and `ctrl+g` for the external
+   editor. This is the largest gap to the field, and it is local work.
+2. **Rebindable keys** — the same `keybindings.json` shape pi
+   documents, read from the agent directory, with `eve /hotkeys`
+   printing the effective map.
+3. **A masked key prompt on the fullscreen surface**, so `/login`
+   works where the operator is.
+4. **A shell completion script** for bash, zsh and fish.
+5. **Session forking** to match `/tree` and `/fork`: Eve has a
+   checkpoint ledger and a durable journal, so a branch is a journal
+   boundary rather than a file copy.
+
+## What this comparison is not
+
+It is not a claim that Eve should become Claude Code. Claude Code's
+breadth — a desktop app, a browser, a phone, an IDE, a cloud, a
+marketplace — belongs to a different company with a different
+business. Eve's thesis is the durable journal, the conformance
+contract and the offline-first build; this comparison exists to say
+where that thesis costs an operator something in daily use, and the
+answer is: the composer, the fixed key set, and the masked prompt.
+
+It is also not a benchmark. Nothing here measures latency, cost or
+model quality, and no competitor was installed or run in this pass:
+only their documentation was read.

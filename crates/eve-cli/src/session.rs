@@ -17977,6 +17977,42 @@ mod tests {
         assert!(!chat.view.completion_is_open(), "no candidates, no popup");
     }
 
+    /// The completion list's word about a command is the registry's.
+    ///
+    /// The capability comparison says the completion list and
+    /// `eve --help` read the same summaries, and they do — because
+    /// the completion list asks the registry rather than carrying a
+    /// second list of its own. A second list would drift, and a
+    /// drifted description is a list that lies about what a command
+    /// does.
+    #[test]
+    fn the_completion_list_carries_the_registrys_summaries() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let chat = session(&dir, None);
+        let context = chat.completion_context();
+        let mut checked = 0usize;
+        for spec in chat.commands.session_specs() {
+            let candidate = context
+                .commands
+                .iter()
+                .find(|candidate| candidate.text == spec.canonical)
+                .unwrap_or_else(|| {
+                    panic!("the completion list does not name {:?}", spec.canonical)
+                });
+            assert_eq!(
+                candidate.detail, spec.summary,
+                "the completion list's line about {:?} is the registry's",
+                spec.canonical
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "the registry has no session commands, so this check said nothing"
+        );
+    }
+
     /// A long non-ASCII draft does not take the session down.
     ///
     /// The surface recomputes the completion on every keystroke, so

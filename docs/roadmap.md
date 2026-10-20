@@ -91,6 +91,36 @@ frontends, negative gates), offline-first std-only builds.
 Nobody else can `replay` a Tuesday. Double down there while
 closing the chat gap.
 
+## The capability comparison — where the gap is
+
+[`docs/research/cli-capability-comparison.md`](../research/cli-capability-comparison.md)
+compares Eve against pi, Claude Code, Codex CLI, Aider, OpenCode and
+Goose, from each project's own documentation, and the summary is
+short: **Eve's completion list is ahead of the field's, and Eve's
+composer is behind it.**
+
+- Ahead: the journal under everything (replay, resume, export, audit
+  and the cost ledger read one record), one command registry for both
+  surfaces, a frozen plugin ABI with a conformance runner, an
+  offline-first build with no distribution, and honesty about what
+  the harness is not.
+- Behind, in order of how often an operator meets it: the composer is
+  a line editor (no word-wise motion, no kill-ring, no undo, no
+  external editor — pi and Claude Code have all of them); the key set
+  is fixed (pi, Codex and Claude Code all let it be rebound); the
+  masked key prompt is on the line surface rather than the default
+  one; there is no shell completion script (Codex and Goose ship
+  one); and there are no `@`-mentions, images, transcript search or
+  queued follow-ups.
+- Deliberately not: hosted surfaces (web, desktop, IDE, cloud) and a
+  long provider list. The offline-first thesis is the point.
+
+The next moves, in the order the comparison ranks them: a real text
+editor in the composer; rebindable keys read from an agent-directory
+`keybindings.json`; a masked key prompt on the fullscreen surface; a
+shell completion script; and session forking, which for Eve is a
+journal boundary rather than a file copy.
+
 ## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)
 
 - **EVE-52 (done): provider auth + model catalog.** Key storage
