@@ -2327,15 +2327,20 @@ fn login_outcome(provider: &str, read: LoginRead) -> LoginOutcome {
 fn run_login(provider: &str, base_url: Option<&str>) {
     use std::io::{IsTerminal, Read};
     let terminal = std::io::stdin().is_terminal();
-    if terminal {
-        if eve_provider::key_optional(provider) {
-            eprintln!("{provider} needs no stored key: press Enter to connect directly, or paste a key to store it (Ctrl-D to abort):");
+    // The prompt is printed *after* the terminal stops echoing, not
+    // before: a prompt that invites a key while the terminal is still
+    // echoing loses that key to the screen and the scrollback.
+    let prompt = if terminal {
+        Some(if eve_provider::key_optional(provider) {
+            format!("{provider} needs no stored key: press Enter to connect directly, or paste a key to store it (Ctrl-D to abort):")
         } else {
-            eprintln!("paste the {provider} API key, then Enter (Ctrl-D to abort):");
-        }
-    }
+            format!("paste the {provider} API key, then Enter (Ctrl-D to abort):")
+        })
+    } else {
+        None
+    };
     let read = if terminal {
-        match plain::read_secret_line() {
+        match plain::read_secret_line_with_prompt(prompt.as_deref()) {
             Ok(Some(text)) => LoginRead::Line(text),
             Ok(None) => LoginRead::Aborted,
             Err(error) => {

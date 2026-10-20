@@ -273,9 +273,24 @@ impl Drop for EchoGuard {
 /// fallback to an echoing read: a key that is printed is a key that
 /// leaked, so the caller must refuse rather than degrade.
 pub(crate) fn read_secret_line() -> Result<Option<String>, String> {
+    read_secret_line_with_prompt(None)
+}
+
+/// Read one secret line, printing `prompt` only once the terminal
+/// will not echo it.
+///
+/// The order matters: the echo guard is entered *before* the prompt
+/// goes out, so there is no window in which a key typed in answer to
+/// the prompt is echoed onto the screen and into the scrollback. A
+/// prompt printed first invites exactly that race, and a loaded
+/// machine wins it.
+pub(crate) fn read_secret_line_with_prompt(prompt: Option<&str>) -> Result<Option<String>, String> {
     let Some(guard) = EchoGuard::enter() else {
         return Err("cannot turn terminal echo off for the key prompt".to_string());
     };
+    if let Some(prompt) = prompt {
+        eprintln!("{prompt}");
+    }
     let stdin = std::io::stdin();
     let mut handle = stdin.lock();
     let read = line(&mut handle);
