@@ -520,7 +520,7 @@ fn the_plain_surface_keeps_what_was_typed_during_a_turn() {
         &[
             (
                 "eve> ",
-                "!echo TURN-STARTED > /dev/tty; sleep 5; echo TURN-ENDED > /dev/tty\n",
+                "!echo TURN-STARTED > /dev/tty; sleep 2; echo TURN-ENDED > /dev/tty\n",
             ),
             // The escape writes to the terminal itself, so its marker
             // appears while the turn is still running. The command's
