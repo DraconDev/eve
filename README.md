@@ -1,20 +1,24 @@
 # Eve
 
-A Rust coding-agent harness with plain CLI prompt/result frontends,
-extensive community-oriented runtime plugin support, and a
-tiny trusted core. The local web workbench was retired on 2026-Q?
-(per `docs/design/web-retirement.md`); there is no browser UI. The
-fullscreen terminal surface was retired per
-`docs/design/plain-cli-v0.md`: its renderer source is preserved
-in-tree at `crates/eve-tui`, and no shipped binary uses it, so the
-product has no alternate-screen UI. `archive/tui/` holds the
-retired driver and session-integration snapshot.
+A Rust coding-agent harness with a fullscreen terminal surface and a
+plain CLI prompt/result frontend, extensive community-oriented runtime
+plugin support, and a tiny trusted core. The local web workbench was
+retired on 2026-Q? (per `docs/design/web-retirement.md`); there is no
+browser UI. The fullscreen terminal surface is back by an explicit
+product decision (per `docs/design/tui-revival-v0.md`): its renderer
+lives in-tree at `crates/eve-tui` and a shipped binary uses it again.
+`archive/tui/` holds the pre-retirement driver and session-integration
+snapshot.
 
-Bare `eve` (or `eve chat [session-root]`) runs a plain line-oriented
-prompt loop and `eve exec` runs one-shot turns in a pipe. Each
-submitted line prints one settled result; necessary questions and
-actionable errors go to stderr, and no escape sequences, token
-animation, or live transcript is ever emitted.
+Bare `eve` on a terminal opens the fullscreen surface: the alternate
+screen, the transcript, the status strip, and a completion list under
+the caret that ranks its candidates by fit and says what each one is.
+`eve chat [session-root]` — and any `eve` that is not on a terminal —
+runs the plain line-oriented prompt loop, and `eve exec` runs one-shot
+turns in a pipe. Each submitted line prints one settled result;
+necessary questions and actionable errors go to stderr, and the line
+loop never emits an escape sequence, token animation, or live
+transcript.
 
 This repository contains the shipped workspace and the approved
 research/design documents. The implementation follows the gated

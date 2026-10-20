@@ -1,0 +1,141 @@
+# Fullscreen terminal surface v0 — the product decision
+
+## The decision
+
+The plain line loop was the whole interface. A bare `eve` on a
+terminal now opens the fullscreen surface: the alternate screen, the
+transcript, the status strip, the command palette, the help and diff
+overlays, and a completion list under the caret.
+
+This supersedes `docs/design/plain-cli-v0.md`'s clause that "terminal
+input is a line editor at most, never a fullscreen keystroke/mouse
+adapter". The renderer was never the problem — `crates/eve-tui` was
+built, kept in-tree, tested by the workspace gates, and used by no
+binary. What was missing was a driver, and the driver is small.
+
+The plain line loop is not gone. It is the contract for the bytes it
+has always owned: a pipe, a redirect, a script, `eve chat` by name.
+It writes no escape sequence ever, and the boundary gate says so.
+
+## Why now
+
+A terminal is not a consolation prize. The reference implementation
+this project takes its patterns from is a terminal application, and
+the things that make it pleasant — a completion list under the caret,
+a status strip, a scrollback that scrolls, a frame that owns the
+screen — are not GUI features. They are text features, and a line
+loop cannot draw them.
+
+The line loop's own affordances were the tell. Its suggestion menu
+was a static list of up to four names, matched by prefix only, with
+no way to pick a row: `/mo` offered nothing, and `/mdl` offered
+nothing. The completer underneath it already knew every source a
+completion could come from — commands, providers, model ids, session
+ids, checkpoints, themes, MCP servers, paths — and threw all of it
+away at the last step.
+
+## The surface
+
+`eve` with no subcommand, on a terminal, opens it. `eve tui
+[session-root]` opens it by name. A pipe, a redirect, or an explicit
+`eve chat` keeps the plain line loop. A terminal surface needs a
+terminal: `eve tui` without one says so and exits 2, and it names
+the surfaces that do not need one.
+
+The frame is the same view model the plain surface prints
+(`eve_frontend::view::SessionView`), drawn by the same renderer the
+archived driver used (`eve_tui::render::draw_in`). The session is
+handed an `InputKey` and answers with a view; the terminal lives in
+one module, `crates/eve-cli/src/tui.rs`, and the session knows none
+of it.
+
+### The completion list
+
+The list is the reference implementation's shape, not a modal that
+swallows the keystroke. A `/` is typed and the list under the caret
+completes it; the command palette stays available for the model,
+provider, session and theme pickers.
+
+- **Ranked by fit.** A candidate that starts with what was typed
+  comes first, a word-boundary match is close, a run of consecutive
+  characters is closer, a skipped character costs, and an exact hit
+  is closest. A token that is not a prefix still matches: `/mdl`
+  finds `/model`.
+- **Every candidate says what it is.** A command carries the
+  registry's summary, a model its provider, a provider whether it is
+  logged in, a path whether it is a file or a directory. A list of
+  nineteen providers with no word about them is a list the operator
+  has to decode.
+- **Up and down move the pick** while the list is open, and recall
+  history when it is closed. **Tab accepts** the picked candidate.
+  **Enter keeps its own meaning** — it submits — so a draft is never
+  rewritten by the key that sends it.
+- **The cost of a keystroke is bounded.** The completer works on a
+  token of at most 256 bytes and a draft of at most 4 KiB: a longer
+  one is a paste, and there is no word in a paste worth completing.
+
+### The keys
+
+| Key | What it does |
+|---|---|
+| `Ctrl-C` | Clears the draft. On an empty draft it leaves. |
+| `Ctrl-D` | Leaves. |
+| `Esc` | Aborts the running turn; closes the topmost overlay. |
+| `Ctrl-L` | The model picker (the same one `/model` opens). |
+| `Ctrl+O` | The help overlay. |
+| `Tab` | Accepts the picked completion. |
+| `↑` / `↓` | Move the completion pick, or recall history. |
+| wheel | Scrolls the transcript. |
+
+A key that ends the session on its first press is a key an operator
+hits by accident, and a draft is worth more than the session. So
+`Ctrl-C` clears first, and `Ctrl-D` is the way out that never has to
+be guessed.
+
+### The first paint
+
+The welcome names the surface's own keys, because a welcome that
+names another surface's keys teaches the wrong thing. The facts it
+carries are the ones a new operator needs: the version, the live
+model (or the way to get one), what Eve can be asked, and the
+standing boundary statement that subprocess plugins run with ambient
+user authority and are not sandboxed.
+
+## The boundary
+
+The terminal lives in one module. `crates/eve-tui/tests/crossterm_boundary.rs`
+walks the active CLI and fails on the first terminal reference outside
+`crates/eve-cli/src/tui.rs`, and separately fails if the line surface
+names one at all. The line surface's bytes are a contract: a pipe
+that received one escape sequence would be a broken pipe.
+
+Init and restore still live in exactly one module of the renderer
+crate (`eve-tui/src/term.rs`), and the teardown is the mirror of the
+setup — raw mode in, alternate screen in, mouse capture in; mouse
+capture out, alternate screen out, cooked mode out — so a failed
+setup leaves no half-state and an operator is never left in raw mode
+on a machine they do not own.
+
+## Verification
+
+- The frame is asserted through `TestBackend`, cell for cell, by the
+  golden gate: `crates/eve-tui/tests/golden/completion.snap` is the
+  completion list's exact frame, and the gate fails on any changed
+  cell of any named state.
+- The list's own behaviour — the rows it shows, the highlighted one,
+  and the scroll that keeps the pick visible — is asserted by
+  `crates/eve-tui/tests/completion.rs`.
+- The popup's state machine is asserted by
+  `crates/eve-frontend/tests/completion_popup.rs`: the pick, the
+  wrap, the clear on a changed draft, and the replacement of a token.
+- The wiring is asserted at the process boundary: a bare `eve` on a
+  real terminal enters the alternate screen and draws the composer
+  (`crates/eve-cli/tests/default_surface.rs`).
+- The completer's ranking and descriptions are asserted by the
+  unit fixtures in `crates/eve-cli/src/complete.rs`.
+
+## What this is not
+
+The surface is a terminal application, not a sandbox. Subprocess
+plugins run with ambient user authority; the boundary statement in
+the first paint says so and must keep saying so.

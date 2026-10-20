@@ -1,8 +1,15 @@
 # Retired TUI reference archive
 
-Eve's supported interface is a plain CLI: submit a prompt, answer required
-questions, receive a settled result. The fullscreen TUI is retired, not a
-second supported frontend. Reviving it requires an explicit product decision.
+Eve's line surface is a plain CLI: submit a prompt, answer required
+questions, receive a settled result. That contract still holds for the bytes
+it owns - a pipe, a redirect, a script, `eve chat` by name.
+
+The fullscreen surface is back, by an explicit product decision
+(`docs/design/tui-revival-v0.md`): a bare `eve` on a terminal opens it.
+This directory stays reference source. The driver that runs today is
+`crates/eve-cli/src/tui.rs`, written against the current session API; the
+files under `cli/src/` are the pre-retirement snapshot, kept for what they
+say about the shape rather than for what they do.
 
 ## Provenance
 
@@ -17,8 +24,8 @@ session implementation remains authoritative for current execution behavior.
 Further retired presentation scripts and design/claim-gate artifacts
 are relocated here during the migration, with their original layout
 recorded in the migration notes. The fullscreen *renderer* was not:
-its source is preserved in-tree at `crates/eve-tui`, where no shipped
-binary uses it, and it is built and tested by the workspace gates.
+its source is preserved in-tree at `crates/eve-tui`, where a shipped binary
+uses it again, and it is built and tested by the workspace gates.
 This directory is reference material, not a
 supported build target. Historical manifests and tests may refer to their
 original workspace-relative paths; they are not runnable unchanged here.

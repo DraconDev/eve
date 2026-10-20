@@ -226,6 +226,67 @@ fn bare_eve_with_a_terminal_opens_the_fullscreen_surface() {
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
 }
 
+/// The fullscreen surface completes what the operator types: the
+/// list appears under the caret with the command in it, and Tab takes
+/// the candidate the pick is on.
+///
+/// This is a process-boundary fixture on purpose. The list is drawn by
+/// the renderer and its state lives in the view, so a unit fixture
+/// could be satisfied by a frame nobody ever sees. Only a real
+/// terminal proves that the keys reach the surface and the surface
+/// answers.
+#[test]
+fn the_fullscreen_surface_completes_what_is_typed() {
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated."
+    );
+    let dir = Scratch::new();
+    // Type `/mo`, take the completion with Tab, and leave.
+    let (code, seen) = run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/mo\t\x04", &[]);
+    assert!(
+        seen.contains("completions"),
+        "the list is drawn: {:?}",
+        seen.escape_debug()
+    );
+    assert!(
+        seen.contains("/model"),
+        "and the command it offers is in it: {:?}",
+        seen.escape_debug()
+    );
+    assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
+}
+
+/// Ctrl-C does not take the session down.
+///
+/// A key that ends the session on its first press is a key an
+/// operator hits by accident, and a draft is worth more than the
+/// session. So Ctrl-C clears the draft and the surface keeps going:
+/// the run that follows it is a clean Ctrl-D exit, not a death by
+/// signal.
+#[test]
+fn a_ctrl_c_does_not_take_the_session_down() {
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated."
+    );
+    let dir = Scratch::new();
+    // Type something, press Ctrl-C, then leave with Ctrl-D.
+    let (code, seen) =
+        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"hello\x03\x04", &[]);
+    // The exit code is the claim: a process killed by a signal has no
+    // exit code at all, and a session that survived the Ctrl-C went
+    // on to leave on the Ctrl-D that followed it.
+    assert_eq!(
+        code,
+        Some(0),
+        "the session left cleanly on Ctrl-D, not by a signal: {:?}",
+        seen.escape_debug()
+    );
+}
+
 /// The plain line loop is still the contract for a pipe: one line in,
 /// one settled result out, and no escape byte either way. The
 /// fullscreen surface never sees a byte of it.

@@ -1,15 +1,25 @@
 # Plain CLI prompt/result contract
 
-This decision supersedes fullscreen-terminal recommendations in the earlier
-TUI and web-retirement designs. The preserved TUI is reference source,
-not an active alternative frontend: the driver and session-integration
-snapshot is under `archive/tui/`, and the renderer source is preserved
-in-tree at `crates/eve-tui`, where no shipped binary uses it.
+This decision superseded fullscreen-terminal recommendations in the
+earlier TUI and web-retirement designs, and it has since been amended
+by `docs/design/tui-revival-v0.md`: a bare `eve` on a terminal opens
+the fullscreen surface again, and this contract now covers the bytes
+the line loop has always owned - a pipe, a redirect, a script, and
+`eve chat` by name.
+
+What did not change is the contract itself. The line loop is still
+one bounded line in, one settled result out, no escape sequences ever,
+and the terminal still lives in one module of the renderer crate
+(`crates/eve-tui/src/term.rs`) with the line surface naming no
+terminal crate at all. The archived driver and session-integration
+snapshot stay under `archive/tui/` as reference source; the renderer
+is in-tree at `crates/eve-tui` and a shipped binary uses it again.
 
 ## Supported interaction
 
-- `eve` and `eve chat [session-root]` run a plain line-oriented prompt loop.
-  No alternate screen, token animation, or live transcript. EOF and `/quit`
+- `eve chat [session-root]` runs a plain line-oriented prompt loop, and so
+  does a bare `eve` that is not on a terminal. No alternate screen, token
+  animation, or live transcript. EOF and `/quit`
   leave cleanly. Each ordinary line submits one prompt; successive lines
   share the same durable session. When stdin and stderr are both terminals,
   the line being typed is read by a byte-wise editor with Tab completion
@@ -56,8 +66,10 @@ in-tree at `crates/eve-tui`, where no shipped binary uses it.
   execution deadlines. Ctrl-C must stop work without publishing a successful
   result for a cancelled turn: mid-edit it discards the line being typed,
   and a running turn always executes under the operator's restored terminal
-  settings. Terminal input is a line editor at most, never a fullscreen
-  keystroke/mouse adapter.
+  settings. This contract governs the line loop's input: it is a line
+  editor, and the fullscreen surface's keystroke and mouse adapter is a
+  separate surface with its own contract
+  (`docs/design/tui-revival-v0.md`).
 - Transport-neutral `eve-frontend` models, execution state, approval policy,
   journals, replay, and explicit developer `plugin dev --watch` remain active.
   Presentation-specific commands cannot silently open archived UI surfaces.

@@ -25,10 +25,14 @@ registry now serves both `eve` argv and interactive slash commands.
 The command palette, deterministic projection states, and local-only
 plugin activation bridge are specified in
 `docs/design/pi-command-platform-v0.md` and covered by the
-`eve-cli` seams rather than a parallel runtime. The terminal surface
-was retired on 2026-Q? per `docs/design/plain-cli-v0.md` (fullscreen TUI is
-preserved only as reference source under `archive/tui/`; there is no
-alternate-screen UI). `eve exec` remains reachable by name. The local
+`eve-cli` seams rather than a parallel runtime. The fullscreen terminal surface
+is back by an explicit product decision per
+`docs/design/tui-revival-v0.md`: a bare `eve` on a terminal opens it,
+with a completion list under the caret whose candidates are ranked by
+fit and say what they are. The plain line loop keeps the bytes it has
+always owned (a pipe, a redirect, a script, `eve chat` by name), and
+the pre-retirement driver stays reference source under `archive/tui/`.
+`eve exec` remains reachable by name. The local
 web workbench's `eve web` surface was retired on 2026-Q? per
 `docs/design/web-retirement.md`.
 
@@ -46,10 +50,14 @@ sandboxed. The next phases are:
 3. **Resource trust and discovery:** extend the explicit project-trust
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
-4. **UX depth:** refine the shipped command palette, diff/checkpoint/
-   approval views, and sparse status over the same terminal-neutral
-   model; keep CLI, help, and headless contracts stable. The web contract
-   is retired with the workbench (`docs/design/web-retirement.md`).
+4. **UX depth:** the fullscreen surface is back
+   (`docs/design/tui-revival-v0.md`); the next work is the reference
+   implementation's remaining conveniences over the same
+   terminal-neutral model — a word-wise editor, the `ctrl+g` external
+   editor, per-command argument descriptions, and a history that
+   survives the surface. The line loop, help, and headless contracts
+   stay stable. The web contract is retired with the workbench
+   (`docs/design/web-retirement.md`).
 5. **Orchestration:** bounded background tasks, fresh-context review,
    and session-owned goal/checkpoint workflows over the existing journal.
 
