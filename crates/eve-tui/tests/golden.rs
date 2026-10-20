@@ -70,7 +70,9 @@ struct State {
 fn startup_view() -> SessionView {
     let mut view = SessionView::new();
     view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
-    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
+    view.push_system(
+        "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves an empty line · `y`/`n` answers approvals",
+    );
     view.push_system(
         "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
     );

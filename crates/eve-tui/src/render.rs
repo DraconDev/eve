@@ -80,6 +80,21 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // The window shows the pick: the list scrolls so the picked row is
     // the last one, nearest the caret.
     let first = selected.saturating_sub(height.saturating_sub(1));
+    // The descriptions start in one column, so the list can be read
+    // down instead of across. The width is taken over the whole
+    // list rather than the visible window: a column that ends
+    // wherever the longest visible name happened to end would move
+    // every time the window scrolls, and a list whose second column
+    // moves is a list the operator has to read one row at a time.
+    // The cap keeps one long model name from pushing the
+    // descriptions off the edge.
+    const NAME_COLUMN: usize = 24;
+    let name_width = candidates
+        .iter()
+        .map(|candidate| candidate.text.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(NAME_COLUMN);
     let mut rows: Vec<Line<'static>> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate().skip(first).take(height) {
         let picked = index == selected;
@@ -90,8 +105,9 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         };
         let mut spans = vec![Span::styled(candidate.text.clone(), text_style)];
         if !candidate.detail.is_empty() {
+            let pad = name_width.saturating_sub(candidate.text.chars().count());
             spans.push(Span::styled(
-                format!("  {}", candidate.detail),
+                format!("{}  {}", " ".repeat(pad), candidate.detail),
                 Style::default().add_modifier(Modifier::DIM),
             ));
         }

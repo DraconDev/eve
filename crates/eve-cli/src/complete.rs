@@ -505,7 +505,13 @@ fn token_start(head: &str) -> usize {
         }
         start -= ch.len_utf8();
     }
-    floor
+    // The floor is a byte offset and need not land on a character
+    // boundary: a multi-byte character can straddle it, and the
+    // slice of the token would panic on it. A sentence in a
+    // non-Latin script is ordinary input, so the floor is snapped
+    // back to the nearest boundary and the long token is the paste
+    // the cap intends.
+    floor_boundary(head, floor)
 }
 
 fn floor_boundary(text: &str, at: usize) -> usize {
@@ -789,6 +795,31 @@ mod tests {
                     .unwrap_or_default()
             })
             .unwrap_or_default()
+    }
+
+    /// A long non-ASCII token is a paste, not a panic.
+    ///
+    /// The cap is a byte cap and the token boundary is a character
+    /// question, so the floor it computes can land inside a
+    /// multi-byte character — and slicing there takes the surface
+    /// down. A plain sentence in a non-Latin script is ordinary
+    /// input, so the completer has to survive it: 86 three-byte
+    /// characters are 258 bytes, and the floor two bytes back is
+    /// inside the first of them.
+    #[test]
+    fn a_long_non_ascii_token_does_not_panic() {
+        let ctx = ctx();
+        for line in [
+            "\u{5b57}".repeat(86),
+            "\u{5b57}".repeat(120),
+            "a".to_string() + &"\u{5b57}".repeat(86),
+            "/".to_string() + &"\u{5b57}".repeat(120),
+        ] {
+            assert!(
+                complete(&ctx, &line).is_empty(),
+                "a token this long is not completed: {line:?}"
+            );
+        }
     }
 
     #[test]

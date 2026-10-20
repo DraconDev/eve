@@ -17977,6 +17977,32 @@ mod tests {
         assert!(!chat.view.completion_is_open(), "no candidates, no popup");
     }
 
+    /// A long non-ASCII draft does not take the session down.
+    ///
+    /// The surface recomputes the completion on every keystroke, so
+    /// a draft whose byte at the completer's floor falls inside a
+    /// multi-byte character used to panic the process mid-sentence:
+    /// 86 three-byte characters are 258 bytes, and the floor two
+    /// bytes back is inside the first of them. Ordinary input in a
+    /// non-Latin script has to survive the surface, and the draft
+    /// has to come out the other side intact.
+    #[test]
+    fn a_long_non_ascii_draft_does_not_take_the_session_down() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        let draft = "\u{5b57}".repeat(120);
+        for character in draft.chars() {
+            chat.handle_key(key(character), &mut draw);
+        }
+        assert_eq!(
+            chat.view.input(),
+            draft,
+            "the draft survived the cap, character for character"
+        );
+    }
+
     /// A failed dispatch is a failed run, and a turn that answered is
     /// not.
     ///

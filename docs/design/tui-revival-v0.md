@@ -65,7 +65,10 @@ provider, session and theme pickers.
   registry's summary, a model its provider, a provider whether it is
   logged in, a path whether it is a file or a directory. A list of
   nineteen providers with no word about them is a list the operator
-  has to decode.
+  has to decode. The words start in one column, so the list is read
+  down rather than across: a second column that starts wherever the
+  first name happened to end is a second column the operator has to
+  find on every row.
 - **Up and down move the pick** while the list is open, and recall
   history when it is closed. **Tab accepts** the picked candidate.
   **Enter keeps its own meaning** — it submits — so a draft is never
@@ -73,6 +76,10 @@ provider, session and theme pickers.
 - **The cost of a keystroke is bounded.** The completer works on a
   token of at most 256 bytes and a draft of at most 4 KiB: a longer
   one is a paste, and there is no word in a paste worth completing.
+  The cap is a byte cap and the token boundary is a character
+  question, so the floor it computes is snapped to a character
+  boundary: a sentence in a non-Latin script is the paste the cap
+  intends, not a way to take the surface down.
 
 ### The keys
 
@@ -153,6 +160,12 @@ on a machine they do not own.
   (`crates/eve-cli/tests/default_surface.rs`).
 - The completer's ranking and descriptions are asserted by the
   unit fixtures in `crates/eve-cli/src/complete.rs`.
+- The cap's boundary is asserted from both sides: the completer's own
+  fixture drives a draft whose byte at the floor falls inside a
+  multi-byte character, and the session's fixture types a long
+  non-ASCII draft and asks for it back character for character
+  (`crates/eve-cli/src/complete.rs`,
+  `crates/eve-cli/src/session.rs`).
 
 ## What this is not
 
