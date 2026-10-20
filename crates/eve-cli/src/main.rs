@@ -79,9 +79,10 @@ fn usage() -> ! {
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
-    eprintln!("With no subcommand, eve runs the plain prompt loop; `eve exec` runs one-shot");
-    eprintln!("turns in a pipe. `eve web` is retired; the browser workbench is gone, so the");
-    eprintln!("command prints that notice and exits 2. `eve tui` is retired the same way.");
+    eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
+    eprintln!("prompt loop when it is not on a terminal); `eve chat` is the plain loop by name");
+    eprintln!("and `eve exec` runs one-shot turns in a pipe. `eve web` is retired; the browser");
+    eprintln!("workbench is gone, so the command prints that notice and exits 2.");
     std::process::exit(2);
 }
 

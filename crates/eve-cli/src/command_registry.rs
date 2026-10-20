@@ -628,8 +628,8 @@ fn builtin_specs() -> Vec<CommandSpec> {
             &[],
             CommandCategory::Session,
             CommandSurface::Argv,
-            "retired: the terminal surface is gone (use `eve chat` or `eve exec`)",
-            "eve tui [session-root]  → retired, prints notice and exits 2",
+            "open the fullscreen terminal surface",
+            "eve tui [session-root]  → the fullscreen terminal surface",
         ),
         spec(
             CommandId::Exec,

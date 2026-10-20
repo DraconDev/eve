@@ -198,9 +198,7 @@ fn fuzzy_match(candidate: &str, token: &str) -> Option<Match> {
     let mut previous: Option<usize> = None;
     let mut consecutive = 0i64;
     for wanted in &needle {
-        let Some(offset) = haystack[at..].iter().position(|ch| *ch == *wanted) else {
-            return None;
-        };
+        let offset = haystack[at..].iter().position(|ch| *ch == *wanted)?;
         let position = at + offset;
         match previous {
             Some(previous) if position == previous + 1 => {
@@ -279,7 +277,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
             return Some(finish(start, all));
         }
         if path_like(token) {
-            let mut found = path_candidates(ctx, token);
+            let found = path_candidates(ctx, token);
             return Some(finish(start, found));
         }
         return None;
@@ -289,7 +287,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     let command_token = prior.next()?;
     if !command_token.starts_with('/') {
         if path_like(token) {
-            let mut found = path_candidates(ctx, token);
+            let found = path_candidates(ctx, token);
             return Some(finish(start, found));
         }
         return None;
@@ -298,7 +296,7 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
     let prior_args: Vec<&str> = prior.collect();
     let arg_index = prior_args.len(); // 0 = first argument
 
-    let mut found: Vec<Candidate> = match command {
+    let found: Vec<Candidate> = match command {
         "model" => model_candidates(ctx, arg_index, &prior_args, token),
         "policy" if arg_index == 0 => fixed(&["allow", "ask", "deny"], token, "approval policy"),
         "trust" if arg_index == 0 => fixed(&["always", "never", "forget"], token, "project trust"),
@@ -369,7 +367,7 @@ fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
     let mut seen: Vec<String> = Vec::with_capacity(candidates.len());
     let mut unique: Vec<Candidate> = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        if seen.iter().any(|text| *text == candidate.text) {
+        if seen.contains(&candidate.text) {
             continue;
         }
         seen.push(candidate.text.clone());
