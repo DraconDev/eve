@@ -69,6 +69,30 @@ fn tui_without_a_terminal_says_so_and_writes_no_escape_sequences() {
     );
 }
 
+/// A redirected stdout gets the plain loop, not the frames.
+///
+/// The screen is stdout, so a stdout that is a file would receive the
+/// frames as escape sequences - and the plain contract is that a
+/// redirected stream never sees one. A bare `eve` whose stdout is a
+/// pipe therefore reads prompts from its stdin and prints settled
+/// results, byte for byte, the way it always has.
+#[test]
+fn a_redirected_stdout_never_receives_a_frame() {
+    let dir = scratch();
+    let output = Command::new(eve())
+        .arg("chat")
+        .arg(dir.join("sess"))
+        .current_dir(&dir)
+        .env("EVE_CREDENTIALS_FILE", dir.join("no-credentials.env"))
+        .output()
+        .expect("eve runs");
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "no escape byte reaches a redirected stream: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 /// `eve tui` takes an optional session root and nothing else. Extra
 /// words are a usage error rather than a silently ignored tail, which
 /// is the same rule every other single-argument command follows.

@@ -128,7 +128,11 @@ fn main() {
             // The plain line loop stays the contract for the bytes it
             // has always owned - a pipe, a redirect, a script - and an
             // explicit `eve chat` still asks for it by name.
-            let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            //
+            // stdout is part of the test because the frames go there:
+            // a redirected stdout would receive them as escape
+            // sequences, and a redirected stream never gets one.
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if argv.is_empty() && terminal {
                 run_tui(root);
             } else {
@@ -2128,7 +2132,11 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
 /// plain surface prints.
 fn run_tui(root: &Path) {
     use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    // The keyboard comes from stdin and the screen goes to stdout, so
+    // both have to be terminals. A stdout that is a file or a pipe
+    // would receive the frames as escape sequences, and the plain
+    // contract is that a redirected stream never sees one.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         // A terminal surface needs a terminal. A pipe that asked for
         // it gets the plain loop instead of a frame it cannot draw.
         eprintln!(
