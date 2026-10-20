@@ -979,6 +979,12 @@ pub(crate) fn run_interactive(
                                     .map_err(|e| format!("write result: {e}"))?;
                                 }
                                 Err(error) => {
+                                    // The key was refused or could not be
+                                    // stored, so the credential operation
+                                    // failed: the run says so, the way
+                                    // `eve login` says it with a non-zero
+                                    // exit.
+                                    chat.note_run_failure();
                                     writeln!(
                                         diagnostics,
                                         "{}",
@@ -988,6 +994,10 @@ pub(crate) fn run_interactive(
                                 }
                             },
                             None => {
+                                // An aborted key prompt stored nothing,
+                                // and `eve login` reports an abort the
+                                // same way: a non-zero exit.
+                                chat.note_run_failure();
                                 writeln!(
                                     diagnostics,
                                     "{}",

@@ -112,6 +112,15 @@ command that does not exist exits non-zero whether it was typed at a
 pipe or at a terminal, and the default surface cannot quietly weaken
 the rule the line surface has always held.
 
+A request that did not do what it asked fails the run, and a
+credential operation is such a request. The line surface's `/login`
+stores a key before the line ever reaches the session, so it carries
+the same flag the session's own rule sets: a refused key, an aborted
+key prompt and a store that failed all fail the run. That is what
+the argv surface already reported — `eve login` exits non-zero when
+nothing was stored — so the two surfaces agree about whether the
+operation happened, and the failure is a failure on both.
+
 ## The boundary
 
 The terminal lives in one module. `crates/eve-tui/tests/crossterm_boundary.rs`

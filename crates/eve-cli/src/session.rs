@@ -4808,7 +4808,15 @@ impl ChatSession {
     }
 
     /// Record that this run had a failure.
-    fn note_run_failure(&mut self) {
+    ///
+    /// The flag is the run's status, and a surface that handles a
+    /// request outside the session still owes the run the same
+    /// signal: the line surface's `/login` stores a key before the
+    /// line ever reaches the session, and a credential operation
+    /// that stored nothing is a failed run exactly as it is on the
+    /// argv surface. So the flag is open to the surfaces that share
+    /// it, and the rule stays one rule.
+    pub(crate) fn note_run_failure(&mut self) {
         self.run_failed = true;
     }
 

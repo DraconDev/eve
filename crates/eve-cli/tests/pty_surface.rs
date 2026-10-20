@@ -713,6 +713,58 @@ fn in_chat_login_masks_the_key_and_ctrl_c_aborts() {
     assert!(!credentials.exists(), "an aborted login stores nothing");
 }
 
+/// A failed in-chat login fails the run.
+///
+/// The line surface's `/login` is the one credential operation an
+/// operator can start from inside a session, and it ends the process
+/// with the same status the argv surface gives it: `eve login` exits
+/// non-zero when nothing was stored, and so does `eve chat` whose
+/// `/login` stored nothing. A run that reported success after a
+/// refused key would be a run that lied about the one thing the
+/// operator asked for — and the two surfaces would disagree about
+/// whether the same operation happened at all.
+#[test]
+fn a_failed_in_chat_login_fails_the_run() {
+    let dir = scratch("login-failed");
+    let credentials = dir.join("credentials.env");
+    let run = run_surface(
+        "login-failed",
+        &dir,
+        env!("CARGO_BIN_EXE_eve"),
+        Case {
+            script: &[
+                Step::Type("/login openai"),
+                Step::Wait("eve> /login openai"),
+                Step::Press("Enter"),
+                Step::Wait("openai key:"),
+                // An empty key: the provider needs one, so the
+                // operation is refused.
+                Step::Press("Enter"),
+            ],
+            env: &[(
+                "EVE_CREDENTIALS_FILE",
+                credentials.to_string_lossy().into_owned(),
+            )],
+            teardown: Teardown::Leave,
+            wait_for: &[Evidence::once("empty key: nothing stored")],
+        },
+    );
+    let pane = run.screen.join("\n");
+    assert!(
+        pane.contains("empty key: nothing stored"),
+        "the refused key is reported (waited {:.1}s, pane empty: {}, tmux said: {:?}):\n{pane}",
+        run.waited,
+        run.pane_empty,
+        run.pane_error
+    );
+    assert!(!credentials.exists(), "a refused key stores nothing");
+    assert_ne!(
+        run.exit, 0,
+        "a login that stored nothing is a failed run, the way `eve login` \
+         is:\n{pane}"
+    );
+}
+
 /// A Ctrl-C that lands while the surface is between the submitted
 /// line and the masked key prompt aborts the login; it does not
 /// take the session down.
