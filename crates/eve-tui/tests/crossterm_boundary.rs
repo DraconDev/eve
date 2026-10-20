@@ -1,20 +1,27 @@
-//! The terminal stays inside `eve-tui`, and the active CLI never
-//! touches it.
+//! The terminal lives in one module, and the line surface names none
+//! of it.
 //!
 //! Before the plain-CLI migration this held the weaker sentence —
-//! "`eve-tui` reaches crossterm only through `term.rs`, and the
-//! driver only to poll events" — by walking both trees. The driver
-//! half is retired with the terminal surface
-//! (`docs/design/plain-cli-v0.md`): the active `eve-cli` carries no
-//! `crossterm`, no `ratatui`, and no `eve-tui`, not even as a
-//! dev-dependency, and `cargo tree -p eve-cli` must stay free of all
-//! three. A comment would not hold that: the next feature that wants
+//! "`eve-tui` reaches crossterm only through `term.rs`" — by walking
+//! both trees. The migration then held a stronger one: the active
+//! `eve-cli` carried no `crossterm`, no `ratatui` and no `eve-tui` at
+//! all, and `cargo tree -p eve-cli` had to stay free of all three.
+//!
+//! The fullscreen surface is back (`docs/design/tui-revival-v0.md`),
+//! and the gate is inverted rather than dropped: the terminal is
+//! allowed, and it is allowed *in one place*. The line surface — the
+//! contract for pipes, redirects and scripts — still names no
+//! terminal crate, because a pipe that received one escape sequence
+//! would be a broken pipe, and the whole point of the plain contract
+//! is that it never writes one.
+//!
+//! A comment would not hold either half. The next feature that wants
 //! a terminal call adds one wherever it is standing, and the
 //! dependency comes back without anyone deciding to add it. So this
 //! walks the active CLI sources and fails on the first terminal
-//! reference — while still pinning that init/restore live in exactly
-//! one module of the retired crate, so the reference copy cannot
-//! quietly grow a second terminal owner either.
+//! reference outside the driver — while still pinning that init and
+//! restore live in exactly one module of `eve-tui`, so the reference
+//! copy cannot quietly grow a second terminal owner either.
 
 use std::path::{Path, PathBuf};
 
@@ -45,8 +52,12 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// allowed to name crossterm.
 const TERMINAL_MODULE: &str = "term.rs";
 
+/// The one module in the active CLI allowed to name a terminal crate:
+/// the fullscreen driver.
+const DRIVER_MODULE: &str = "tui.rs";
+
 /// A terminal-crate reference: crossterm or ratatui by path, or the
-/// retired crate itself by either spelling.
+/// renderer crate itself by either spelling.
 fn terminal_reference(line: &str) -> Option<String> {
     for marker in ["crossterm", "ratatui", "eve_tui", "eve-tui"] {
         if line.contains(marker) {
@@ -64,13 +75,14 @@ fn short(root: &Path, path: &Path) -> String {
 }
 
 #[test]
-fn the_active_cli_names_no_terminal_crate() {
+fn the_terminal_lives_in_the_driver_and_nowhere_else() {
     let root = workspace();
 
     // Every Rust source the active CLI builds or tests: `src` for the
-    // binary and library, `tests` for the process fixtures. A terminal
-    // reference in any of them needs the dependency back, which is the
-    // change this gate exists to refuse.
+    // binary and library, `tests` for the process fixtures. A
+    // terminal reference in any of them outside the driver needs the
+    // dependency back, which is the change this gate exists to
+    // refuse.
     let mut sources = Vec::new();
     rust_sources(
         &root.join("crates").join("eve-cli").join("src"),
@@ -87,6 +99,9 @@ fn the_active_cli_names_no_terminal_crate() {
     );
     let mut offenders = Vec::new();
     for path in &sources {
+        if path.file_name().is_some_and(|name| name == DRIVER_MODULE) {
+            continue;
+        }
         let text = std::fs::read_to_string(path).unwrap_or_default();
         for (number, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") {
@@ -94,7 +109,7 @@ fn the_active_cli_names_no_terminal_crate() {
             }
             if let Some(marker) = terminal_reference(line) {
                 offenders.push(format!(
-                    "{}:{}: {marker} is a retired terminal reference: {line}",
+                    "{}:{}: {marker} is a terminal reference outside the driver: {line}",
                     short(&root, path),
                     number + 1
                 ));
@@ -103,10 +118,53 @@ fn the_active_cli_names_no_terminal_crate() {
     }
     assert!(
         offenders.is_empty(),
-        "the plain CLI never names a terminal crate — not crossterm, not \
+        "only the driver names a terminal crate - not crossterm, not \
          ratatui, not eve-tui, in code or in comments that name code:\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn the_driver_exists_and_is_the_only_one() {
+    let root = workspace();
+    let driver = root
+        .join("crates")
+        .join("eve-cli")
+        .join("src")
+        .join(DRIVER_MODULE);
+    assert!(
+        driver.is_file(),
+        "the fullscreen driver is at crates/eve-cli/src/{DRIVER_MODULE}"
+    );
+    let text = std::fs::read_to_string(&driver).expect("the driver is readable");
+    assert!(
+        text.contains("eve_tui::render::draw_in"),
+        "the driver draws through the renderer crate"
+    );
+    assert!(
+        text.contains("eve_tui::term::guard_stdout"),
+        "and enters the terminal through its one lifecycle module"
+    );
+    // The line surface is the plain contract, and it must not reach
+    // for the terminal: a pipe that received an escape sequence would
+    // be a broken pipe.
+    let plain = std::fs::read_to_string(
+        root.join("crates")
+            .join("eve-cli")
+            .join("src")
+            .join("plain.rs"),
+    )
+    .expect("the line surface is readable");
+    for (number, line) in plain.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        assert!(
+            terminal_reference(line).is_none(),
+            "plain.rs:{}: the line surface names a terminal crate: {line}",
+            number + 1
+        );
+    }
 }
 
 #[test]
@@ -114,9 +172,7 @@ fn init_restore_and_event_polling_are_where_they_should_be() {
     // The negative check above would pass if init/restore had simply
     // been deleted from the retired crate, so this says where they
     // went: still exactly one module, still the alternate screen in
-    // and mouse capture out. And the active CLI's end of the retired
-    // contract — the prompt loop plus the printed retirement — is
-    // still where the dispatch puts it.
+    // and mouse capture out.
     let root = workspace();
     let term = std::fs::read_to_string(
         root.join("crates")
@@ -132,20 +188,5 @@ fn init_restore_and_event_polling_are_where_they_should_be() {
     assert!(
         term.contains("DisableMouseCapture"),
         "term.rs releases mouse capture on the way out"
-    );
-    let main = std::fs::read_to_string(
-        root.join("crates")
-            .join("eve-cli")
-            .join("src")
-            .join("main.rs"),
-    )
-    .expect("the CLI main.rs is readable");
-    assert!(
-        main.contains("fn run_plain"),
-        "the active CLI runs the plain prompt loop"
-    );
-    assert!(
-        main.contains("is retired"),
-        "and the retired surface still prints its retirement"
     );
 }

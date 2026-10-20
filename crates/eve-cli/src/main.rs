@@ -26,6 +26,7 @@ mod plugin;
 mod queue;
 mod session;
 mod share;
+mod tui;
 mod turn;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
@@ -85,6 +86,7 @@ fn usage() -> ! {
 }
 
 fn main() {
+    use std::io::IsTerminal;
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let registry = CommandRegistry::builtins().unwrap_or_else(|error| {
         eprintln!("command registry failed: {error}");
@@ -119,11 +121,29 @@ fn main() {
             if extra.is_some() {
                 usage();
             }
-            run_plain(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
+            let root = dir.unwrap_or_else(|| ".eve-chat".to_string());
+            let root = Path::new(&root);
+            // A bare `eve` on a terminal opens the fullscreen surface.
+            // The plain line loop stays the contract for the bytes it
+            // has always owned - a pipe, a redirect, a script - and an
+            // explicit `eve chat` still asks for it by name.
+            let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            if argv.is_empty() && terminal {
+                run_tui(root);
+            } else {
+                run_plain(root);
+            }
         }
         CommandId::Tui => {
-            eprintln!("eve tui is retired; use `eve chat` for the prompt loop, or `eve exec` for one-shot CLI turns");
-            std::process::exit(2);
+            // `eve tui [session-root]`: the fullscreen terminal
+            // surface, by name. The same surface bare `eve` opens on
+            // a terminal; the name stays for the operator who wants
+            // it without changing what a bare `eve` means.
+            let (dir, extra) = (args.next(), args.next());
+            if extra.is_some() {
+                usage();
+            }
+            run_tui(Path::new(&dir.unwrap_or_else(|| ".eve-chat".to_string())));
         }
         CommandId::Exec => {
             // `eve exec [root] [--sandbox LEVEL] [--] prompt words...`:
@@ -2091,6 +2111,50 @@ fn discover_live(remember_root: Option<&Path>) -> Result<Option<session::LivePro
         });
     }
     select_live_provider(ready, &failures)
+}
+
+/// The fullscreen terminal surface: a person at a terminal gets the
+/// whole screen, the completion list under the caret, and the chords
+/// their hands already know.
+///
+/// `eve tui [session-root]` opens it by name, and a bare `eve` on a
+/// terminal opens it too. A pipe, a redirect, or a script keeps the
+/// plain line contract exactly — that path never touches a terminal
+/// crate, and this one never sees a byte of a pipe.
+///
+/// The session, its journal and its provider live behind
+/// `ChatSession`; the frame is drawn from the same view model the
+/// plain surface prints.
+fn run_tui(root: &Path) {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        // A terminal surface needs a terminal. A pipe that asked for
+        // it gets the plain loop instead of a frame it cannot draw.
+        eprintln!(
+            "eve: the terminal surface needs a terminal; use `eve chat` for the plain prompt loop"
+        );
+        std::process::exit(2);
+    }
+    std::fs::create_dir_all(root).unwrap_or_else(|error| {
+        eprintln!("cannot create session root {}: {error}", root.display());
+        std::process::exit(1);
+    });
+    let live = discover_live(Some(root)).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    let mut chat = session::ChatSession::open_fullscreen(root, live).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(1);
+    });
+    match tui::run(&mut chat) {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(error) => {
+            eprintln!("eve: {}", plain::printable(&error));
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Non-interactive single turn for CI: opens the session, applies

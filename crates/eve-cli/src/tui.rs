@@ -1,0 +1,199 @@
+//! The fullscreen terminal surface.
+//!
+//! The plain line loop is the contract for pipes and scripts: one
+//! bounded line in, one settled result out, no escape sequences ever.
+//! This is the contract for a person at a terminal — a frame the
+//! whole screen belongs to, drawn from the same view model the plain
+//! surface prints, with the keyboard driving it.
+//!
+//! Everything about the terminal lives here: the alternate screen, raw
+//! mode, the mouse capture, the event loop. The session knows none of
+//! it — it is handed an [`InputKey`] and answers with a view, and the
+//! frame is drawn from that view. That split is what keeps the
+//! session testable without a terminal, and it is the split the
+//! reference implementation uses too.
+//!
+//! The surface is the reference implementation's shape rather than a
+//! text loop with a box around it: a completion list under the caret,
+//! a status strip, a transcript that scrolls, and the chords the
+//! operator's hands already know.
+
+use std::time::Duration;
+
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
+
+use crate::session::{ChatSession, TurnPump};
+use eve_frontend::view::{InputKey, SessionView};
+
+/// How long the loop waits for a key before it repaints.
+///
+/// Short enough that a turn which ends without a key still shows its
+/// result, long enough that an idle surface does not spin.
+const IDLE_TICK: Duration = Duration::from_millis(120);
+
+/// The roles the frame paints with: the shipped defaults, overlaid
+/// with whatever the active theme file says.
+///
+/// A theme file that does not parse is ignored, never fatal: a
+/// hand-edited theme must not keep the surface from opening.
+fn load_roles() -> eve_tui::styles::Roles {
+    let mut roles = eve_tui::styles::Roles::defaults();
+    if let Some(path) = eve_cli::themes::styles_path() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&text);
+            if errors.is_empty() {
+                roles = roles.merged_with_overlay(overlay);
+            }
+        }
+    }
+    roles
+}
+
+/// One terminal key as the session's key.
+///
+/// The mapping is the only place the terminal's vocabulary is
+/// translated, and it is deliberately total: a key the surface does
+/// not name is dropped here rather than reaching the view as a
+/// character. A key that is not named is a key the operator pressed
+/// that does nothing, which is a different thing from a key that
+/// types a character nobody asked for.
+fn input_key(key: KeyEvent) -> Option<InputKey> {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Char('c') if control => Some(InputKey::ControlC),
+        KeyCode::Char('d') if control => Some(InputKey::ControlD),
+        KeyCode::Char('l') if control => Some(InputKey::ControlL),
+        KeyCode::Char('o') if control => Some(InputKey::ControlO),
+        // The two chords the view already names in another shape.
+        KeyCode::Char('a') if control => Some(InputKey::Home),
+        KeyCode::Char('e') if control => Some(InputKey::End),
+        KeyCode::Char(character) if !control => Some(InputKey::Char(character)),
+        KeyCode::Enter if shift => Some(InputKey::ShiftEnter),
+        KeyCode::Enter => Some(InputKey::Enter),
+        // Shift+Tab is the same key: the completion list has one
+        // accept, and a terminal that reports the tab differently is
+        // still the tab.
+        KeyCode::Tab | KeyCode::BackTab => Some(InputKey::Tab),
+        KeyCode::Esc => Some(InputKey::Esc),
+        KeyCode::Up => Some(InputKey::Up),
+        KeyCode::Down => Some(InputKey::Down),
+        KeyCode::Left => Some(InputKey::Left),
+        KeyCode::Right => Some(InputKey::Right),
+        KeyCode::Home => Some(InputKey::Home),
+        KeyCode::End => Some(InputKey::End),
+        KeyCode::PageUp => Some(InputKey::PageUp),
+        KeyCode::PageDown => Some(InputKey::PageDown),
+        KeyCode::Backspace => Some(InputKey::Backspace),
+        _ => None,
+    }
+}
+
+/// The terminal's own input, read while a turn is running.
+///
+/// A turn holds the driver, so the keys that arrive during it are read
+/// here: `Esc` aborts the turn, and every other key is stashed and
+/// replayed after the turn settles. The read never blocks — a turn
+/// that is waiting on a provider must not wait on the keyboard.
+struct CrosstermPump;
+
+impl TurnPump for CrosstermPump {
+    fn poll_turn_key(&mut self) -> Option<InputKey> {
+        if !event::poll(Duration::from_millis(0)).unwrap_or(false) {
+            return None;
+        }
+        match event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => input_key(key),
+            Ok(_) => None,
+            Err(_) => None,
+        }
+    }
+}
+
+/// Run the fullscreen surface over `chat` until the operator leaves.
+///
+/// Returns whether every turn that ran succeeded, the same answer the
+/// plain loop gives, so the two surfaces report the same run.
+pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
+    // The guard restores the terminal on every exit path — clean
+    // return, error, or panic — so an operator is never left in raw
+    // mode on a machine they do not own.
+    let mut guard = eve_tui::term::guard_stdout()
+        .map_err(|error| format!("the terminal surface needs a terminal: {error}"))?;
+    let backend = CrosstermBackend::new(std::io::stdout());
+    let mut terminal = match Terminal::new(backend) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            guard.restore();
+            return Err(format!("the terminal surface could not start: {error}"));
+        }
+    };
+    let roles = load_roles();
+    // The completion list is this surface's shape: a `/` is typed and
+    // the list under the caret completes it, rather than a modal that
+    // swallows the keystroke. The plain line surface leaves the
+    // palette on, because it draws no palette at all.
+    chat.set_palette_on_slash(false);
+    // The first paint is the session's own: the welcome lines are
+    // already in the transcript when the session opens, and pushing
+    // them again would print them twice.
+    let _ = chat.startup_lines();
+    loop {
+        // Geometry first: the view has to know how tall the
+        // transcript is before the frame is drawn, and a scroll bound
+        // measured against the last size is a bound that lies.
+        let size = terminal
+            .size()
+            .map_err(|error| format!("the terminal size is unavailable: {error}"))?;
+        {
+            let view = &mut chat.view;
+            let _ = eve_tui::layout::fit_scroll(view, Rect::new(0, 0, size.width, size.height));
+        }
+        {
+            let view = &chat.view;
+            let _ =
+                terminal.draw(|frame| eve_tui::render::draw_in(frame, view, frame.area(), &roles));
+        }
+        let event = match event::poll(IDLE_TICK) {
+            Ok(true) => {
+                event::read().map_err(|error| format!("the terminal read failed: {error}"))?
+            }
+            Ok(false) => continue,
+            Err(error) => return Err(format!("the terminal read failed: {error}")),
+        };
+        let input = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => input_key(key),
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => Some(InputKey::WheelUp),
+                MouseEventKind::ScrollDown => Some(InputKey::WheelDown),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(input) = input else {
+            continue;
+        };
+        let mut pump = CrosstermPump;
+        let result = {
+            // The draw callback is scoped to this key: it borrows the
+            // terminal for as long as the session is answering, and
+            // the frame it draws is the frame the operator is looking
+            // at while a turn streams.
+            let mut draw = |view: &SessionView| {
+                let _ = terminal
+                    .draw(|frame| eve_tui::render::draw_in(frame, view, frame.area(), &roles));
+            };
+            chat.handle_input_with_pump(input, &mut draw, &mut pump)
+        };
+        if result.quit {
+            break;
+        }
+    }
+    guard.restore();
+    Ok(!chat.any_turn_failed())
+}

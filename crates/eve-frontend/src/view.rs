@@ -24,6 +24,15 @@ pub enum InputKey {
     /// to be re-derived at every site that already matches `Enter`.
     ShiftEnter,
     Esc,
+    /// The completion key.
+    ///
+    /// Tab accepts the candidate the completion popup has picked, and
+    /// does nothing else: a key that means one thing on this surface
+    /// has to mean that thing everywhere, and "accept the completion"
+    /// is what every editor's Tab means. Enter keeps its own meaning
+    /// — it submits — so a draft is never rewritten by a key the
+    /// operator pressed to send it.
+    Tab,
     Up,
     Down,
     Backspace,
@@ -85,6 +94,39 @@ pub enum InputKey {
 /// written at the call site, so "three rows" is one fact rather than two
 /// literals that can disagree.
 pub const WHEEL_ROWS: u16 = 3;
+
+/// One candidate in the inline completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionCandidate {
+    /// The text that replaces the token being typed.
+    pub text: String,
+    /// One line about what the candidate is: the command's summary,
+    /// the model's provider, whether a path is a file or a directory.
+    pub detail: String,
+}
+
+impl CompletionCandidate {
+    /// A candidate with a line about itself.
+    pub fn new(text: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// The inline completion popup: what the token being typed can
+/// become, and which of those the operator has picked.
+///
+/// The popup is view state and nothing else. It holds no idea where
+/// the candidates came from — the session's completer owns that — so
+/// the same popup is drawn by a terminal renderer and would be drawn
+/// the same way by any other.
+#[derive(Debug, Clone, Default)]
+struct CompletionPopup {
+    candidates: Vec<CompletionCandidate>,
+    selected: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaletteCommand {
@@ -523,6 +565,13 @@ impl CommandPalette {
             // the only way the type-ahead stays a type-ahead. Enter
             // already handles submit-on-palette.
             InputKey::ShiftEnter => PaletteAction::Ignored,
+            // Tab is the completion key, and the open palette is the
+            // modal top: the palette's rows are picked with the arrow
+            // keys and confirmed with Enter, so a Tab over it has
+            // nothing to complete. Ignoring it here is what keeps the
+            // composer's Tab from completing a token underneath a
+            // list the operator is still reading.
+            InputKey::Tab => PaletteAction::Ignored,
         }
     }
 
@@ -940,6 +989,20 @@ pub struct SessionView {
     /// replacing their own words with the newest entry they merely
     /// walked past.
     history_draft: Option<String>,
+    /// The completion popup: what the token the caret is in can
+    /// become, and which of those the operator has picked.
+    completion: CompletionPopup,
+    /// Whether a `/` typed on an empty composer opens the command
+    /// palette instead of being typed.
+    ///
+    /// Both answers are defensible, so the surface picks. The plain
+    /// line surface has no palette of its own to draw, so a `/` is
+    /// typed and the suggestion list under the prompt completes it.
+    /// A fullscreen surface has room for the palette, but the
+    /// reference implementation's shape is a completion list under
+    /// the caret, and a modal that swallows the keystroke is the one
+    /// thing an inline completion cannot be.
+    palette_on_slash: bool,
 }
 
 /// How many rows the transcript's lines occupy, per width.
@@ -1236,6 +1299,8 @@ impl Default for SessionView {
             history: Vec::new(),
             history_cursor: None,
             history_draft: None,
+            completion: CompletionPopup::default(),
+            palette_on_slash: true,
         }
     }
 }
@@ -1269,6 +1334,67 @@ impl SessionView {
     }
     pub fn palette_selected(&self) -> Option<&PaletteCommand> {
         self.palette.selected()
+    }
+
+    /// The candidates for the token the caret is in, best first.
+    pub fn completion_candidates(&self) -> &[CompletionCandidate] {
+        &self.completion.candidates
+    }
+
+    /// Whether the completion popup has anything to show.
+    pub fn completion_is_open(&self) -> bool {
+        !self.completion.candidates.is_empty()
+    }
+
+    /// The candidate the operator has picked.
+    pub fn completion_selected(&self) -> Option<&CompletionCandidate> {
+        self.completion.candidates.get(self.completion.selected)
+    }
+
+    /// The index of the picked candidate, in the candidate list.
+    pub fn completion_selected_index(&self) -> usize {
+        self.completion.selected
+    }
+
+    /// Replace the popup's candidates.
+    ///
+    /// The pick goes back to the first one: a different list is a
+    /// different answer, and the old row's position means nothing in
+    /// it. The candidates arrive already ranked, so the first one is
+    /// the best match.
+    pub fn set_completion_candidates(&mut self, candidates: Vec<CompletionCandidate>) {
+        self.completion.candidates = candidates;
+        self.completion.selected = 0;
+    }
+
+    /// Take the popup down.
+    pub fn clear_completion(&mut self) {
+        self.completion = CompletionPopup::default();
+    }
+
+    /// Whether a `/` typed on an empty composer opens the command
+    /// palette instead of being typed.
+    ///
+    /// The surface decides, because the two answers are about what
+    /// the surface can show: a line editor completes the `/` it was
+    /// given, and a fullscreen surface has a palette it can open.
+    pub fn set_palette_on_slash(&mut self, on_slash: bool) {
+        self.palette_on_slash = on_slash;
+    }
+
+    /// Move the pick through the popup.
+    ///
+    /// The list wraps. A popup is short, and a selection that stops
+    /// at the end is one the operator has to hunt for: the next
+    /// candidate is a keystroke away, not a hunt.
+    pub fn move_completion_selection(&mut self, delta: isize) {
+        let count = self.completion.candidates.len();
+        if count == 0 {
+            return;
+        }
+        let count = count as isize;
+        let next = (self.completion.selected as isize + delta).rem_euclid(count);
+        self.completion.selected = next as usize;
     }
     /// Every palette row in declaration order, including contributed
     /// rows. The dispatch path filters; tests want the unfiltered
@@ -1316,11 +1442,13 @@ impl SessionView {
     pub fn take_input(&mut self) -> String {
         self.pending = None;
         self.cursor = 0;
+        self.draft_changed();
         std::mem::take(&mut self.input)
     }
     pub fn insert_char(&mut self, character: char) {
         self.input.push(character);
         self.cursor = self.input.chars().count();
+        self.draft_changed();
     }
     /// Inserts a newline at the caret.
     ///
@@ -1336,6 +1464,47 @@ impl SessionView {
         self.input = chars.into_iter().collect();
         self.cursor = at + 1;
         self.pending = None;
+        self.draft_changed();
+    }
+
+    /// Replace the draft's byte range `start..end` with `text`, and
+    /// put the caret after what was inserted.
+    ///
+    /// This is how a completion is accepted: the span is the token
+    /// the operator was typing, and the text is the candidate that
+    /// replaces it. The range is given in bytes because the
+    /// completer works on the draft as bytes, and the caret is left
+    /// in chars because that is what the view counts in.
+    ///
+    /// `false` when the range does not name a span of the draft: a
+    /// stale completion must not rewrite the wrong words.
+    pub fn replace_draft_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        if start > end
+            || end > self.input.len()
+            || !self.input.is_char_boundary(start)
+            || !self.input.is_char_boundary(end)
+        {
+            return false;
+        }
+        let mut next = String::with_capacity(self.input.len() + text.len());
+        next.push_str(&self.input[..start]);
+        next.push_str(text);
+        next.push_str(&self.input[end..]);
+        self.input = next;
+        self.cursor = self.input[..start + text.len()].chars().count();
+        self.draft_changed();
+        true
+    }
+
+    /// The draft changed, so whatever the popup said about the old
+    /// token is no longer true of the new one.
+    ///
+    /// The completer puts the fresh candidates back straight after,
+    /// but in between the popup has to be empty rather than stale: a
+    /// candidate that belongs to a token the operator has already
+    /// typed past is a candidate that would rewrite the wrong words.
+    fn draft_changed(&mut self) {
+        self.clear_completion();
     }
     /// Records one submitted line in the composer history.
     ///
@@ -1385,6 +1554,7 @@ impl SessionView {
         if self.history.is_empty() {
             return;
         }
+        self.draft_changed();
         match self.history_cursor {
             None => {
                 self.history_draft = Some(std::mem::take(&mut self.input));
@@ -1412,6 +1582,7 @@ impl SessionView {
     /// The draft is restored rather than cleared: the T05 contract's
     /// "the draft survives" half applies to this direction too.
     pub fn recall_down(&mut self) {
+        self.draft_changed();
         let Some(index) = self.history_cursor else {
             return;
         };
@@ -1432,6 +1603,7 @@ impl SessionView {
     pub fn backspace(&mut self) {
         self.input.pop();
         self.cursor = self.input.chars().count();
+        self.draft_changed();
     }
     pub fn move_left(&mut self) {
         self.cursor = self
@@ -1478,12 +1650,19 @@ impl SessionView {
         // `/` that reported no change left the operator pressing a key
         // that appeared to do nothing until some unrelated key happened
         // to force a redraw.
+        //
+        // The completion popup's pick and its size are in the tuple for
+        // the same reason: moving the pick changes neither the draft
+        // nor the caret, so without them the popup would not redraw
+        // and the highlight would stay where it was.
         let before = (
             self.input.len(),
             self.cursor,
             self.scroll,
             self.palette.is_open(),
             self.history_cursor,
+            self.completion.selected,
+            self.completion.candidates.len(),
         );
         match key {
             InputKey::Char(character) => {
@@ -1520,7 +1699,7 @@ impl SessionView {
                     // the operator kept, not one they replaced.
                     self.history_cursor = None;
                     self.history_draft = None;
-                    if self.input.is_empty() && character == '/' {
+                    if self.input.is_empty() && character == '/' && self.palette_on_slash {
                         self.palette.open();
                     } else {
                         self.insert_char(character);
@@ -1546,10 +1725,24 @@ impl SessionView {
                 // the arrow keys no longer scroll the transcript.
                 // PageUp/PageDown/Home/End and the `k`/`j`/`g`/`G`
                 // repeat arm keep that side covered.
-                self.recall_up();
+                //
+                // The completion popup takes the arrow keys while it
+                // is open: a popup the operator cannot move through
+                // is a list they can only take the first row of, and
+                // history recall is the wrong answer while a list of
+                // candidates is on screen.
+                if self.completion_is_open() {
+                    self.move_completion_selection(-1);
+                } else {
+                    self.recall_up();
+                }
             }
             InputKey::Down => {
-                self.recall_down();
+                if self.completion_is_open() {
+                    self.move_completion_selection(1);
+                } else {
+                    self.recall_down();
+                }
             }
             InputKey::ShiftEnter => {
                 // Composer newline; the session's Enter branch never
@@ -1602,6 +1795,17 @@ impl SessionView {
                 self.history_cursor = None;
                 self.history_draft = None;
             }
+            InputKey::Tab => {
+                // Tab is the completion key, and the session's to
+                // act on: the view holds no candidates and no token
+                // span, so accepting one is not the view's to do. The
+                // view's share of the key is to clear the half-armed
+                // navigation letter — a `k` waiting behind the key
+                // would take the next letter typed as a gesture — and
+                // to leave the draft alone, because the completion
+                // that replaces it is the session's business.
+                self.pending = None;
+            }
             InputKey::ControlL => {
                 // The model picker is the session's to open: the view
                 // holds no catalogs and no live provider. The view's
@@ -1637,6 +1841,8 @@ impl SessionView {
                 self.scroll,
                 self.palette.is_open(),
                 self.history_cursor,
+                self.completion.selected,
+                self.completion.candidates.len(),
             )
     }
 

@@ -16,6 +16,26 @@ use std::path::PathBuf;
 /// into an unbounded allocation or a screen-filling list.
 pub(crate) const MAX_CANDIDATES: usize = 64;
 
+/// The longest token the completer will work on.
+///
+/// A completion target is a command, a path or an argument: none of
+/// them is longer than a few hundred bytes, and a token that is
+/// longer is a paste, not a word being typed. The cap is what keeps
+/// the cost of a keystroke bounded: without it, matching a token
+/// against every candidate costs the length of the draft, and a
+/// draft of any size turns that into work per character that grows
+/// with the draft.
+pub(crate) const MAX_COMPLETION_TOKEN_BYTES: usize = 256;
+
+/// The longest draft the completer will work on.
+///
+/// A prompt longer than this is a paste, and there is no word in a
+/// paste worth completing. The cap is what keeps a keystroke's cost
+/// bounded: the completer has to look at the line to know which
+/// token the caret is in, and on a long line that look grows with the
+/// line.
+pub(crate) const MAX_COMPLETION_DRAFT_BYTES: usize = 4096;
+
 /// History bounds. The entry cap and the byte cap both apply: the
 /// byte cap is what a hostile or accidental paste hits first, the
 /// entry cap is what normal use hits. A single line longer than
@@ -233,6 +253,12 @@ fn rank<'a>(values: impl Iterator<Item = &'a Candidate>, token: &str) -> Vec<Can
 /// distinction exists only so callers can tell "no source" apart
 /// from "source, no matches" in tests.
 pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> Option<Completion> {
+    // A draft longer than the cap is a paste. Completing inside it
+    // would cost the length of the paste on every keystroke, and
+    // there is no word in a paste worth completing.
+    if line.len() > MAX_COMPLETION_DRAFT_BYTES {
+        return None;
+    }
     let cursor = floor_boundary(line, cursor.min(line.len()));
     let head = &line[..cursor];
     let start = token_start(head);
@@ -464,11 +490,24 @@ fn path_candidates(ctx: &CompletionContext, token: &str) -> Vec<Candidate> {
     found
 }
 
+/// Where the token ending at the cursor starts.
+///
+/// The scan stops [`MAX_COMPLETION_TOKEN_BYTES`] bytes back: a token
+/// longer than that is a paste, and matching a paste against every
+/// candidate is work no keystroke should do.
 fn token_start(head: &str) -> usize {
-    head.char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map_or(0, |(at, ch)| at + ch.len_utf8())
+    let floor = head.len().saturating_sub(MAX_COMPLETION_TOKEN_BYTES);
+    let mut start = head.len();
+    while start > floor {
+        let Some(ch) = head[..start].chars().next_back() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            return start;
+        }
+        start -= ch.len_utf8();
+    }
+    floor
 }
 
 fn floor_boundary(text: &str, at: usize) -> usize {

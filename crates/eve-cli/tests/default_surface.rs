@@ -190,7 +190,7 @@ fn wait_bounded(child: &mut Child) -> Option<i32> {
 /// that only checked the exit status would pass for a process that
 /// refused to start.
 #[test]
-fn bare_eve_with_a_terminal_runs_the_prompt_loop() {
+fn bare_eve_with_a_terminal_opens_the_fullscreen_surface() {
     assert!(
         have_script(),
         "default-surface: `script(1)` is unavailable, so the terminal \
@@ -201,6 +201,44 @@ fn bare_eve_with_a_terminal_runs_the_prompt_loop() {
     let dir = Scratch::new();
     let (code, seen) = run_on_a_terminal(&[], dir.path());
 
+    // A bare `eve` on a terminal is the fullscreen surface: the
+    // alternate screen is entered, and the frame it draws is the
+    // operator's whole window.
+    assert!(
+        seen.contains("\u{1b}[?1049h"),
+        "the alternate screen is entered: {:?}",
+        seen.escape_debug()
+    );
+    assert!(
+        // The composer's box: the frame is drawn, not a line of
+        // prompt text. The corner is looked for rather than the
+        // hint's words, because the hint is painted in several
+        // styles and the styles land between the letters.
+        seen.contains('\u{250c}'),
+        "and the composer is drawn: {:?}",
+        seen.escape_debug()
+    );
+    assert!(
+        !seen.contains("Eve web workbench"),
+        "a bare `eve` does not serve the workbench: {:?}",
+        seen.escape_debug()
+    );
+    assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
+}
+
+/// The plain line loop is still the contract for a pipe: one line in,
+/// one settled result out, and no escape byte either way. The
+/// fullscreen surface never sees a byte of it.
+#[test]
+fn a_chat_on_a_terminal_runs_the_plain_prompt_loop() {
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated."
+    );
+    let dir = Scratch::new();
+    let (code, seen) = run_on_a_terminal(&["chat"], dir.path());
+
     assert!(
         seen.contains("eve>"),
         "the prompt is printed: {:?}",
@@ -209,11 +247,6 @@ fn bare_eve_with_a_terminal_runs_the_prompt_loop() {
     assert!(
         !seen.contains("\u{1b}[?1049h"),
         "and the alternate screen is never entered: {:?}",
-        seen.escape_debug()
-    );
-    assert!(
-        !seen.contains("Eve web workbench"),
-        "a bare `eve` does not serve the workbench: {:?}",
         seen.escape_debug()
     );
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
@@ -567,9 +600,12 @@ fn supported_help_no_longer_advertises_eve_web() {
 /// `eve tui` is a retired-notice exit, and `eve exec` runs the turn
 /// rather than opening a terminal.
 #[test]
-fn eve_retired_tui_and_eve_exec_stay_reachable_by_name() {
+fn eve_tui_and_eve_exec_stay_reachable_by_name() {
     let dir = Scratch::new();
 
+    // `eve tui` is the fullscreen surface by name. Without a
+    // terminal it says what it needs rather than drawing a frame
+    // nobody can see.
     let tui = Command::new(eve())
         .arg("tui")
         .current_dir(dir.path())
@@ -578,10 +614,11 @@ fn eve_retired_tui_and_eve_exec_stay_reachable_by_name() {
     assert_eq!(
         tui.status.code(),
         Some(2),
-        "`eve tui` is retired, not removed"
+        "the surface needs a terminal: {}",
+        String::from_utf8_lossy(&tui.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&tui.stderr).contains("retired"),
+        String::from_utf8_lossy(&tui.stderr).contains("needs a terminal"),
         "and says so: {}",
         String::from_utf8_lossy(&tui.stderr)
     );

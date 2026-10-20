@@ -32,6 +32,9 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_banner(frame, view, areas.banner, roles);
     draw_input(frame, view, areas.input, roles);
     draw_status(frame, view, areas.status, roles);
+    // The completion list sits just above the composer and over the
+    // transcript's last rows, so it is drawn after them.
+    draw_completion(frame, view, areas.transcript, roles);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
     //
@@ -41,6 +44,78 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_help(frame, view, areas.transcript);
     draw_diff(frame, view, areas.transcript);
     draw_palette(frame, view, areas.transcript, roles);
+}
+
+/// How many candidate rows the completion list shows at once.
+///
+/// A list longer than the screen is a list nobody reads, and the
+/// rows nearest the caret are the ones the operator is choosing
+/// between. Eight is enough to see the shape of the answer.
+const MAX_COMPLETION_ROWS: usize = 8;
+
+/// The completion list: the candidates for the token the caret is in.
+///
+/// Drawn just above the composer, over the transcript's last rows — a
+/// dropdown, the way the reference implementation's editor draws its
+/// own. The list is anchored to the bottom of the region so the row
+/// the operator picked is the one nearest the caret, and the window
+/// scrolls with the pick: a list whose pick is off-screen is a pick
+/// nobody can see they made.
+///
+/// Every row says what the candidate is. A column of names with no
+/// word about them is a list the operator has to decode, and the
+/// whole point of offering a candidate is that it is the right one.
+fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
+    if !view.completion_is_open() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    let candidates = view.completion_candidates();
+    if candidates.is_empty() {
+        return;
+    }
+    let selected = view
+        .completion_selected_index()
+        .min(candidates.len().saturating_sub(1));
+    let height = candidates.len().min(MAX_COMPLETION_ROWS);
+    // The window shows the pick: the list scrolls so the picked row is
+    // the last one, nearest the caret.
+    let first = selected.saturating_sub(height.saturating_sub(1));
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate().skip(first).take(height) {
+        let picked = index == selected;
+        let text_style = if picked {
+            roles.palette_current.resolve(Style::default())
+        } else {
+            roles.system.resolve(Style::default())
+        };
+        let mut spans = vec![Span::styled(candidate.text.clone(), text_style)];
+        if !candidate.detail.is_empty() {
+            spans.push(Span::styled(
+                format!("  {}", candidate.detail),
+                Style::default().add_modifier(Modifier::DIM),
+            ));
+        }
+        rows.push(Line::from(spans));
+    }
+    let box_height = u16::try_from(rows.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(area.height);
+    let box_area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(box_height),
+        width: area.width,
+        height: box_height,
+    };
+    frame.render_widget(Clear, box_area);
+    frame.render_widget(
+        Paragraph::new(rows).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" completions — ↑/↓ pick · Tab accept "),
+        ),
+        box_area,
+    );
 }
 
 /// The diff view: every applied edit, one row per diff line, coloured by

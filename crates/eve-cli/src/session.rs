@@ -2120,6 +2120,19 @@ pub struct KeyResult {
     pub redraw: bool,
 }
 
+/// The span of the draft a completion replaces.
+///
+/// The candidates live in the view, which draws them; the span lives
+/// here, because replacing the token is the session's job and the
+/// view holds no idea where a token starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingCompletion {
+    /// The byte offset the replacement starts at.
+    start: usize,
+    /// The byte offset the token ends at.
+    end: usize,
+}
+
 impl KeyResult {
     /// Nothing happened: no redraw, no quit.
     pub const NOTHING: Self = Self {
@@ -2617,6 +2630,40 @@ pub(crate) struct ChatSession {
     /// from re-painting stale failure wording on a recovered
     /// provider.
     welcome_snapshot: Option<Vec<String>>,
+    /// The completion popup's token span, for the draft as it stands.
+    ///
+    /// The candidates themselves live in the view, which draws them;
+    /// the span lives here, because replacing the token is the
+    /// session's job and the view holds no idea where a token
+    /// starts.
+    completion: Option<PendingCompletion>,
+    /// The completion snapshot, cached between submissions.
+    ///
+    /// Building it reads every provider's cached catalog, the session
+    /// directory and the theme directory. The plain surface builds
+    /// one per line; a fullscreen surface builds one per keystroke,
+    /// and rebuilding it that often would make every character typed
+    /// cost two dozen file reads. The cache is dropped when a line is
+    /// submitted, so a `/model` switch or a new checkpoint is what
+    /// the next line sees.
+    completion_context_cache: Option<crate::complete::CompletionContext>,
+    /// The candidates last put in the popup.
+    ///
+    /// The view takes its popup down whenever the draft changes, so
+    /// the session keeps the last list to tell a refresh that found
+    /// the same candidates from one that found different ones. The
+    /// first leaves the operator's pick alone — the arrow keys move
+    /// it, and a refresh that undid that would make the pick
+    /// unusable. The second resets it, because a different list is a
+    /// different answer.
+    completion_shown: Vec<eve_frontend::view::CompletionCandidate>,
+    /// The number of turns that failed, so the surface can answer the
+    /// same question the plain loop answers: did every turn that ran
+    /// succeed?
+    failed_turns: usize,
+    /// Which surface this session was opened for. The first paint
+    /// names that surface's keys.
+    surface: Surface,
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     root: PathBuf,
     /// Shared shell bounds (see [`ShellLimits`]).
@@ -2754,8 +2801,51 @@ pub(crate) struct ChatSession {
     restore_fallback_failures: usize,
 }
 
+/// Which surface a session was opened for.
+///
+/// The surface changes one thing: the first paint names the keys that
+/// surface has. A line editor and a fullscreen surface have different
+/// keys, and a welcome that names the wrong ones teaches the wrong
+/// thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    /// The plain line loop: one line at a time, no escape sequences.
+    Plain,
+    /// The fullscreen terminal surface.
+    Fullscreen,
+}
+
+impl Surface {
+    /// The gesture line the first paint carries.
+    fn gestures(self) -> &'static str {
+        match self {
+            Self::Plain => {
+                "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
+            }
+            Self::Fullscreen => {
+                "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves · `y`/`n` answers approvals"
+            }
+        }
+    }
+}
+
 impl ChatSession {
+    /// Open a session for the plain line loop.
     pub(crate) fn open(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
+        Self::open_for(root, live, Surface::Plain)
+    }
+
+    /// Open a session for the fullscreen terminal surface.
+    pub(crate) fn open_fullscreen(root: &Path, live: Option<LiveProvider>) -> Result<Self, String> {
+        Self::open_for(root, live, Surface::Fullscreen)
+    }
+
+    /// Open a session for a named surface.
+    pub(crate) fn open_for(
+        root: &Path,
+        live: Option<LiveProvider>,
+        surface: Surface,
+    ) -> Result<Self, String> {
         let calls: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
         let queue: Rc<RefCell<VecDeque<ProviderEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
         let shell_limits: Rc<RefCell<ShellLimits>> = Rc::new(RefCell::new(ShellLimits {
@@ -2870,6 +2960,11 @@ impl ChatSession {
             live_failure: None,
             pending_provider: None,
             welcome_snapshot: None,
+            completion: None,
+            completion_context_cache: None,
+            completion_shown: Vec::new(),
+            failed_turns: 0,
+            surface,
             calls,
             root: root.to_path_buf(),
             project_dir,
@@ -3687,10 +3782,7 @@ impl ChatSession {
             return snapshot.clone();
         }
         let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
-        lines.push(
-            "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
-                .to_string(),
-        );
+        lines.push(self.surface.gestures().to_string());
         lines.push(
             "Eve explains its own features and looks up its docs — ask how to use or extend Eve."
                 .to_string(),
@@ -4385,8 +4477,28 @@ impl ChatSession {
             // swallowed here rather than reaching the composer.
             return KeyResult::redraw();
         }
-        if matches!(key, InputKey::ControlC | InputKey::ControlD) {
+        // The idle path: Ctrl-D leaves, and Ctrl-C clears the draft
+        // before it does anything else.
+        //
+        // A key that ends the session on its first press is a key an
+        // operator hits by accident, and a draft is worth more than
+        // the session. So the chord clears what is being typed — the
+        // reference implementation's rule — and only an empty draft
+        // means the operator meant to leave. Ctrl-D is the way out
+        // that never has to be guessed.
+        if key == InputKey::ControlD {
             return KeyResult::QUIT;
+        }
+        if key == InputKey::ControlC {
+            if self.view.input().is_empty() {
+                return KeyResult::QUIT;
+            }
+            self.view.take_input();
+            self.completion = None;
+            self.completion_shown.clear();
+            self.view.clear_completion();
+            draw(&self.view);
+            return KeyResult::redraw();
         }
         // The diff view answers scrolling keys and Esc, and nothing else.
         // It is checked before the palette because a diff opened from the
@@ -4474,11 +4586,29 @@ impl ChatSession {
             }
             return result;
         }
+        // Tab is the completion key: it accepts the candidate the
+        // popup has picked. Enter keeps its own meaning — it submits
+        // — so a draft is never rewritten by a key the operator
+        // pressed to send it.
+        if key == InputKey::Tab {
+            let result = self.accept_completion();
+            self.refresh_completion();
+            if result.redraw {
+                draw(&self.view);
+            }
+            return result;
+        }
         if key == InputKey::Enter {
             let text = self.view.take_input();
             if text.trim().is_empty() {
                 return KeyResult::NOTHING;
             }
+            // A submission can change what the completer would offer
+            // next — a `/model` switch, a new checkpoint, a new
+            // session — so the cached snapshot goes now and the next
+            // line builds a fresh one.
+            self.completion_context_cache = None;
+            self.completion = None;
             // Plain prompts and `!` shell escapes land in the
             // composer history; slash commands do not, because they
             // are dispatches and the palette is the faster path
@@ -4530,9 +4660,159 @@ impl ChatSession {
         // scrollback, reported as "does this need a frame". A second
         // translation table in the driver is how the keys drifted apart
         // in the first place.
-        KeyResult::from_redraw(self.view.handle_key(key))
+        let changed = self.view.handle_key(key);
+        // The completion popup follows the draft: what the token the
+        // caret is in can become changes with every keystroke, and a
+        // popup that still showed the previous token's candidates
+        // would offer a completion for words the operator has already
+        // typed past.
+        self.refresh_completion();
+        KeyResult::from_redraw(changed)
     }
 
+    /// Accept the completion the popup has picked.
+    ///
+    /// The token span comes from the completer, which owns where a
+    /// candidate starts and ends; the draft belongs to the view. A Tab
+    /// with no popup is a no-op: there is nothing to accept, and
+    /// inventing something to insert would be a guess.
+    fn accept_completion(&mut self) -> KeyResult {
+        let Some(pending) = self.completion.take() else {
+            return KeyResult::NOTHING;
+        };
+        let Some(candidate) = self.view.completion_selected().cloned() else {
+            self.view.clear_completion();
+            return KeyResult::NOTHING;
+        };
+        if !self
+            .view
+            .replace_draft_range(pending.start, pending.end, &candidate.text)
+        {
+            // The span no longer names a span of the draft, so the
+            // completion is stale. The popup goes down rather than
+            // rewriting the wrong words.
+            self.view.clear_completion();
+            return KeyResult::NOTHING;
+        }
+        self.view.clear_completion();
+        KeyResult::redraw()
+    }
+
+    /// Whether a `/` typed on an empty composer opens the command
+    /// palette instead of being typed.
+    /// The fullscreen surface turns it off: its completion popup is
+    /// the reference implementation's shape — a list under the caret
+    /// — and a modal that swallows the keystroke is the one thing an
+    /// inline completion cannot be. The plain line surface leaves it
+    /// on, because its palette is not drawn at all and a `/` it
+    /// swallowed would be a `/` the operator could not type.
+    pub(crate) fn set_palette_on_slash(&mut self, on_slash: bool) {
+        self.view.set_palette_on_slash(on_slash);
+    }
+
+    /// Whether any turn that ran failed.
+    ///
+    /// The same answer the plain loop gives when it leaves, so the
+    /// two surfaces report the same run: a session whose turn failed
+    /// exits non-zero whether it was driven by a pipe or by a person.
+    pub(crate) fn any_turn_failed(&self) -> bool {
+        self.failed_turns > 0
+    }
+
+    /// Recompute the completion popup for the draft as it stands.
+    ///
+    /// The candidates come from the completer, which owns the sources
+    /// and the ranking; the view owns the popup that shows them. The
+    /// span travels with them, because accepting a candidate means
+    /// replacing the token it stands for.
+    fn refresh_completion(&mut self) {
+        // The cache is filled first, on its own: it needs the session
+        // mutably, and the draft is borrowed from the same session.
+        if self.completion_context_cache.is_none() {
+            self.completion_context_cache = Some(self.completion_context());
+        }
+        let context = self
+            .completion_context_cache
+            .as_ref()
+            .expect("the cache was just filled");
+        let line = self.view.input();
+        // A draft longer than the completer's cap is a paste: there is
+        // no word in it worth completing, and walking it on every
+        // keystroke would make the cost of typing grow with the
+        // draft.
+        if line.len() > crate::complete::MAX_COMPLETION_DRAFT_BYTES {
+            self.completion = None;
+            self.view.clear_completion();
+            return;
+        }
+        let cursor_byte = self.completion_cursor_byte(line);
+        let completion = crate::complete::candidates(context, line, cursor_byte);
+        match completion {
+            Some(completion) if !completion.candidates.is_empty() => {
+                self.completion = Some(PendingCompletion {
+                    start: completion.start,
+                    end: cursor_byte,
+                });
+                let candidates: Vec<eve_frontend::view::CompletionCandidate> = completion
+                    .candidates
+                    .iter()
+                    .map(|candidate| {
+                        eve_frontend::view::CompletionCandidate::new(
+                            candidate.text.clone(),
+                            candidate.detail.clone(),
+                        )
+                    })
+                    .collect();
+                if candidates != self.completion_shown {
+                    self.completion_shown = candidates.clone();
+                    self.view.set_completion_candidates(candidates);
+                } else if !self.view.completion_is_open() {
+                    // The draft changed but the candidates did not: the
+                    // list goes back, and the pick with it goes back
+                    // to the first row, because the draft is not the
+                    // one the operator picked from.
+                    self.view
+                        .set_completion_candidates(self.completion_shown.clone());
+                }
+            }
+            _ => {
+                self.completion = None;
+                self.completion_shown.clear();
+                self.view.clear_completion();
+            }
+        }
+    }
+
+    /// The caret's position in the draft, in bytes.
+    ///
+    /// The view counts the caret in characters and the completer works
+    /// on the draft as bytes, so one of them has to be converted. The
+    /// walk stops at the caret, so the cost is what the operator has
+    /// typed, not what the draft holds.
+    fn completion_cursor_byte(&self, line: &str) -> usize {
+        line.char_indices()
+            .nth(self.view.cursor())
+            .map_or(line.len(), |(at, _)| at)
+    }
+
+    /// The completion snapshot, cached between submissions.
+    ///
+    /// Building it reads every provider's cached catalog, the session
+    /// directory and the theme directory. The plain surface builds one
+    /// per line; a fullscreen surface builds one per keystroke, and
+    /// rebuilding it that often would make every character typed cost
+    /// two dozen file reads. The cache is dropped when a line is
+    /// submitted, so a `/model` switch or a new checkpoint is what the
+    /// next line sees.
+    #[allow(dead_code)]
+    fn completion_context_cached(&mut self) -> &crate::complete::CompletionContext {
+        if self.completion_context_cache.is_none() {
+            self.completion_context_cache = Some(self.completion_context());
+        }
+        self.completion_context_cache
+            .as_ref()
+            .expect("the cache was just filled")
+    }
     /// Compatibility wrapper for the unit-test key path; no
     /// TUI/rendering type crosses this boundary.
     #[cfg(test)]
@@ -4731,6 +5011,7 @@ impl ChatSession {
                     }
                     Err(error) => {
                         self.note_provider_failure(&error);
+                        self.failed_turns += 1;
                         self.view
                             .show_error(&format!("provider turn failed: {error}"));
                         self.update_status("provider", "failed");
@@ -17492,6 +17773,108 @@ mod tests {
             .iter()
             .any(|line| line.text.contains("needs a live provider"));
         assert!(!said, "no dead-end message: the picker answered instead");
+    }
+
+    /// The composer offers completions as the draft changes, and Tab
+    /// accepts the one the popup has picked.
+    ///
+    /// The popup is the reference implementation's shape: a list
+    /// under the caret, ranked, with the best match picked, and the
+    /// arrow keys moving the pick. Tab accepts; Enter keeps its own
+    /// meaning, so a draft is never rewritten by the key that sends
+    /// it.
+    #[test]
+    fn the_composer_offers_completions_and_tab_accepts_the_picked_one() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        // The fullscreen surface's shape: a `/` is typed, and the
+        // list under the caret completes it.
+        chat.set_palette_on_slash(false);
+        for character in "/mod".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert_eq!(chat.view.input(), "/mod", "the draft is what was typed");
+        assert!(
+            chat.view.completion_is_open(),
+            "the popup is open: the token has candidates"
+        );
+        assert_eq!(
+            chat.view.completion_selected().map(|c| c.text.as_str()),
+            Some("/model"),
+            "the best match is picked"
+        );
+        // Back to an empty draft, and a token with more than one
+        // candidate: the pick has to have somewhere to go.
+        for _ in 0..4 {
+            chat.handle_key_with_pump(InputKey::Backspace, &mut draw, &mut NullPump);
+        }
+        for character in "/re".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert!(
+            chat.view.completion_candidates().len() > 1,
+            "and there is more than one to pick from: {:?}",
+            chat.view.completion_candidates()
+        );
+        // The arrow keys move the pick while the popup is open.
+        chat.handle_key_with_pump(InputKey::Down, &mut draw, &mut NullPump);
+        assert_eq!(chat.view.completion_selected_index(), 1, "the pick moved");
+        let expected = chat.view.completion_candidates()[1].text.clone();
+        // Tab accepts the picked candidate.
+        chat.handle_key_with_pump(InputKey::Tab, &mut draw, &mut NullPump);
+        assert_eq!(
+            chat.view.input(),
+            expected,
+            "Tab replaced the token with the candidate the pick was on"
+        );
+    }
+
+    /// The popup follows the draft: a command name offers commands, a
+    /// command's argument position offers that command's values, and
+    /// a word with no source offers nothing.
+    #[test]
+    fn the_popup_follows_the_draft() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        chat.set_palette_on_slash(false);
+        for character in "/model".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert!(
+            chat.view.completion_is_open(),
+            "a command name has candidates"
+        );
+        // A space ends the command token: the argument position has
+        // its own candidates, which are the provider names and the
+        // live provider's models.
+        chat.handle_key_with_pump(InputKey::Char(' '), &mut draw, &mut NullPump);
+        assert!(
+            chat.view.completion_is_open(),
+            "the argument position offers the values that fit it"
+        );
+        assert!(
+            chat.view
+                .completion_candidates()
+                .iter()
+                .any(|candidate| candidate.text == "save"),
+            "including the one that is not a provider: {:?}",
+            chat.view.completion_candidates()
+        );
+        // An ordinary word is not a token the completer has a source
+        // for, so the popup goes down rather than offering a stale
+        // list.
+        for _ in 0..7 {
+            chat.handle_key_with_pump(InputKey::Backspace, &mut draw, &mut NullPump);
+        }
+        for character in "hello".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert_eq!(chat.view.input(), "hello", "the draft is what was typed");
+        assert!(!chat.view.completion_is_open(), "no candidates, no popup");
     }
 
     /// A rate limit is not unreachability: a 429 means the provider

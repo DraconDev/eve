@@ -30,7 +30,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eve_frontend::view::{HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus};
+use eve_frontend::view::{
+    CompletionCandidate, HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus,
+};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
@@ -120,6 +122,21 @@ fn states() -> Vec<State> {
                 view.push_user("why does the window skip lines?");
                 view.begin_assistant();
                 view.append_chunk("it counts them from the cached row ");
+                view
+            },
+            width: None,
+        },
+        State {
+            name: "completion",
+            intent: "the completion list under the caret: the candidates, the pick, and what each one says",
+            build: || {
+                let mut view = SessionView::new();
+                view.insert_char('/');
+                view.set_completion_candidates(vec![
+                    CompletionCandidate::new("/model", "switch the live model"),
+                    CompletionCandidate::new("/models", "list the cached catalogs"),
+                    CompletionCandidate::new("/mcp", "manage MCP servers"),
+                ]);
                 view
             },
             width: None,

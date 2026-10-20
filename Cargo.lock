@@ -447,6 +447,7 @@ dependencies = [
 name = "eve-cli"
 version = "0.1.0"
 dependencies = [
+ "crossterm",
  "eve-bash",
  "eve-commands",
  "eve-config",
@@ -470,7 +471,9 @@ dependencies = [
  "eve-subagents",
  "eve-supervise",
  "eve-test-support",
+ "eve-tui",
  "libc",
+ "ratatui",
  "signal-hook",
 ]
 
