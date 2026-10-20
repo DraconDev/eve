@@ -26,10 +26,11 @@ competitor was installed or run.
   and the index at `.../llms.txt` (accessed 2026-10-20).
 - **Codex CLI** — `learn.chatgpt.com/docs/{codex/cli,developer-commands?surface=cli,cli-customization}.md`
   (accessed 2026-10-20).
-- **Aider** — `aider.chat/docs/` and
-  `aider.chat/docs/usage/commands.html` (accessed 2026-10-20).
-- **OpenCode** — `opencode.ai/docs/` and `opencode.ai/docs/commands/`
-  (accessed 2026-10-20).
+- **Aider** — `aider.chat/docs/`,
+  `aider.chat/docs/usage/commands.html` and
+  `aider.chat/docs/usage/tips.html` (accessed 2026-10-20).
+- **OpenCode** — `opencode.ai/docs/`, `opencode.ai/docs/commands/` and
+  `opencode.ai/docs/keybinds/` (accessed 2026-10-20).
 - **Goose** — `goose-docs.ai/llms.txt` and
   `.../guides/goose-cli-commands.md` (accessed 2026-10-20).
 
@@ -53,12 +54,12 @@ round of work on Eve landed.
 | Completion says what each candidate is | yes | — | — | — | — | — | — |
 | Completion offers file paths | yes | — | — | — | — | — | — |
 | Command menu on `/` | yes | yes | yes | yes | — | — | — |
-| Multi-line input | partial | yes | yes | — | — | — | — |
-| External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | — | — | yes |
-| Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | — | — |
-| Kill-ring, yank, undo | no | yes | yes | — | — | — | — |
-| History recall | yes | yes | yes | — | — | — | yes |
-| Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes | — |
+| Multi-line input | partial | yes | yes | — | yes | yes (`shift+enter`) | yes (`ctrl+j`) |
+| External editor | no | yes (`ctrl+g`) | — | yes (`ctrl+g`) | yes (`/editor`) | — | yes (`GOOSE_PROMPT_EDITOR`) |
+| Word-wise motion and kill | no | yes | yes | partial (`/vim`) | — | no | no |
+| Kill-ring, yank, undo | no | yes | yes | — | — | partial (a prompt stash) | — |
+| History recall | yes | yes | yes | — | — | — | yes (`ctrl+r`) |
+| Remappable keys | no | yes | yes | yes (`/keymap`) | — | yes (`tui.json`) | partial (the newline key) |
 | `@`-file mentions | no | — | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
@@ -104,13 +105,13 @@ and that is why Eve's command surface is larger than Pi's.
 
 | | Eve | Pi | Claude Code | Codex CLI | Aider | OpenCode | Goose |
 |---|---|---|---|---|---|---|---|
-| Sessions persist | yes | yes | yes | yes | — | — | — |
-| Resume a session | yes | yes | yes | yes | — | — | — |
-| Fork / branch a session | no | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | — | — |
+| Sessions persist | yes | yes | yes | yes | — | yes | — |
+| Resume a session | yes | yes | yes | yes | — | yes | — |
+| Fork / branch a session | no | yes (`/tree`, `/fork`) | yes (`--fork-session`) | yes (`/fork`) | — | yes | — |
 | Export a transcript | yes (JSONL) | yes (HTML, JSONL) | yes | yes | — | — | — |
 | Hosted sharing | no, by policy | yes (`/share`) | yes | yes | — | — | — |
 | Checkpoints | yes (named, durable) | — | yes (git) | yes (git) | yes (git commits) | — | — |
-| Undo of a change | yes (`/undo`, `/restore`) | — | yes | yes | yes (`/undo`) | yes | — |
+| Undo of a change | yes (`/undo`, `/restore`) | — | yes | yes | yes (`/undo`) | yes (`/undo`) | — |
 | Diff review in the terminal | yes | — | yes | yes (`/diff`) | yes (`/diff`) | — | — |
 | Journal of every turn | yes | — | — | — | — | — | — |
 | Replay a past session | yes | — | — | — | — | — | — |
