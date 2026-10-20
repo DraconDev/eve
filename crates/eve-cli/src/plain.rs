@@ -272,10 +272,6 @@ impl Drop for EchoGuard {
 /// abort. A terminal that cannot turn echo off is an error, never a
 /// fallback to an echoing read: a key that is printed is a key that
 /// leaked, so the caller must refuse rather than degrade.
-pub(crate) fn read_secret_line() -> Result<Option<String>, String> {
-    read_secret_line_with_prompt(None)
-}
-
 /// Read one secret line, printing `prompt` only once the terminal
 /// will not echo it.
 ///
