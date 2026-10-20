@@ -30,7 +30,7 @@ pre-installed toolchains they invoke.
 | `verify.sh fmt` | PASS |
 | `verify.sh check` | PASS |
 | `verify.sh clippy` (`-D warnings`) | PASS, no issues |
-| `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 1774 passed, 155 suites |
+| `verify.sh test` (workspace, incl. behavioral, plugin conformance, persistence fault, frontend parity, resource gates) | PASS — 1775 passed, 155 suites |
 | `verify.sh msrv` (declared MSRV 1.95) | PASS |
 | `verify.sh lints` (workspace lint inheritance) | PASS |
 | `test-gates.sh` negative fixtures | PASS — 21 cases |
@@ -67,6 +67,11 @@ any other triple as validated.
   (see `wasm-substrate-v0.md`); the alpha ships the current floor.
 - Debug and release package/smoke channels are both exercised by the
   Linux runner; only the build-machine target is validated.
+- The fullscreen terminal surface needs a terminal on stdin and
+  stdout. A pipe, a redirect, or an explicit `eve chat` keeps the plain
+  line loop, and the frames never reach a redirected stream: the
+  boundary fixture holds that the terminal lives in one module and
+  that the line surface names no terminal crate at all.
 
 ## Blocking issues
 
