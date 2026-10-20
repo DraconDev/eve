@@ -132,6 +132,41 @@ fn a_long_list_scrolls_so_the_pick_stays_visible() {
     );
 }
 
+/// A tiny terminal draws the list without panicking and without
+/// oversubscribing its rows.
+///
+/// The list is drawn over the transcript, and the transcript is the
+/// region that gives way under pressure, so a terminal one row tall
+/// is the case where the list has nowhere to go. A frame that drew
+/// past its own area would write over the composer or the status
+/// strip, and one that divided by a zero-height region would not
+/// draw at all.
+#[test]
+fn a_tiny_terminal_draws_the_list_without_panicking() {
+    for (width, height) in [
+        (1u16, 1u16),
+        (1, 2),
+        (2, 1),
+        (2, 3),
+        (3, 1),
+        (80, 2),
+        (80, 24),
+    ] {
+        let view = view_with(candidates(3));
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
+        terminal
+            .draw(|frame| draw_in(frame, &view, frame.area(), &Roles::defaults()))
+            .expect("the frame draws at every size");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            (buffer.area.width, buffer.area.height),
+            (width, height),
+            "the frame is the size it was asked for"
+        );
+    }
+}
+
 #[test]
 fn no_popup_means_no_popup() {
     let mut view = SessionView::new();

@@ -1,5 +1,5 @@
-//! What bare `eve` does: the plain prompt loop, with a terminal and
-//! without one.
+//! What bare `eve` does: the fullscreen surface on a terminal, the
+//! plain prompt loop without one.
 //!
 //! The flip is one line in `resolve_argv`, and that is exactly why it
 //! needs a fixture at the process boundary. Every other way of checking
@@ -243,8 +243,11 @@ fn the_fullscreen_surface_completes_what_is_typed() {
          this gate asserts on was never allocated."
     );
     let dir = Scratch::new();
-    // Type `/mo`, take the completion with Tab, and leave.
-    let (code, seen) = run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/mo\t\x04", &[]);
+    // Type `/mo`, take the completion with Tab, clear the line, and
+    // leave. Ctrl-D leaves on an empty line, the way the line editor
+    // has always read end-of-file, so the draft is cleared first.
+    let (code, seen) =
+        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/mo\t\x03\x04", &[]);
     assert!(
         seen.contains("completions"),
         "the list is drawn: {:?}",
@@ -256,6 +259,35 @@ fn the_fullscreen_surface_completes_what_is_typed() {
         seen.escape_debug()
     );
     assert_eq!(code, Some(0), "and Ctrl-D leaves it, cleanly");
+}
+
+/// A failed dispatch is a failed run on either surface.
+///
+/// The fullscreen surface is the default one now, and a rule only the
+/// pipe kept would be a rule that quietly weakened for the path people
+/// use. A command that does not exist is a failed turn: the same line
+/// on the line surface exits non-zero, and so does this one.
+#[test]
+fn a_failed_dispatch_fails_the_run_on_the_fullscreen_surface() {
+    assert!(
+        have_script(),
+        "default-surface: `script(1)` is unavailable, so the terminal \
+         this gate asserts on was never allocated."
+    );
+    let dir = Scratch::new();
+    let (code, seen) =
+        run_on_a_terminal_expecting(&[], dir.path(), "eve 0.1.0", b"/no-such-command\r\x04", &[]);
+    assert_ne!(
+        code,
+        Some(0),
+        "a failed dispatch is not a successful run: {:?}",
+        seen.escape_debug()
+    );
+    assert!(
+        seen.contains("no-such-command"),
+        "and the surface said so: {:?}",
+        seen.escape_debug()
+    );
 }
 
 /// Ctrl-C does not take the session down.

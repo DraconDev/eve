@@ -79,7 +79,7 @@ provider, session and theme pickers.
 | Key | What it does |
 |---|---|
 | `Ctrl-C` | Clears the draft. On an empty draft it leaves. |
-| `Ctrl-D` | Leaves. |
+| `Ctrl-D` | Leaves on an empty draft; ignored otherwise, the way the line editor has always read it. |
 | `Esc` | Aborts the running turn; closes the topmost overlay. |
 | `Ctrl-L` | The model picker (the same one `/model` opens). |
 | `Ctrl+O` | The help overlay. |
@@ -90,7 +90,8 @@ provider, session and theme pickers.
 A key that ends the session on its first press is a key an operator
 hits by accident, and a draft is worth more than the session. So
 `Ctrl-C` clears first, and `Ctrl-D` is the way out that never has to
-be guessed.
+be guessed: it leaves on an empty draft and is ignored otherwise, the
+way the line editor has always read end-of-file.
 
 ### The first paint
 
@@ -100,6 +101,16 @@ carries are the ones a new operator needs: the version, the live
 model (or the way to get one), what Eve can be asked, and the
 standing boundary statement that subprocess plugins run with ambient
 user authority and are not sandboxed.
+
+### The run's status
+
+Both surfaces answer the same question about the run, from one check
+in the session: a failed dispatch, a refused or failed tool call, a
+banner that reported an error or a cancellation, and a provider error
+all fail the run, and a turn that recorded a result does not. So a
+command that does not exist exits non-zero whether it was typed at a
+pipe or at a terminal, and the default surface cannot quietly weaken
+the rule the line surface has always held.
 
 ## The boundary
 

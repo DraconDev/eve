@@ -191,5 +191,5 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
         }
     }
     guard.restore();
-    Ok(!chat.any_turn_failed())
+    Ok(!chat.run_failed())
 }

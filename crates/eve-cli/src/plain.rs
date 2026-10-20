@@ -86,7 +86,6 @@ pub(crate) fn run(
     interactive: bool,
     pump: &mut dyn TurnPump,
 ) -> Result<bool, String> {
-    let mut successful = true;
     loop {
         if interactive {
             write!(diagnostics, "eve> ")
@@ -94,7 +93,7 @@ pub(crate) fn run(
                 .map_err(|e| format!("write prompt: {e}"))?;
         }
         let Some(text) = line(input)? else {
-            return Ok(successful);
+            return Ok(!chat.run_failed());
         };
         if text.trim().is_empty() {
             continue;
@@ -104,17 +103,8 @@ pub(crate) fn run(
         // prompt), so a piped line is never a credential and the
         // next line is never consumed as one. The line falls
         // through to the session, which names the working path.
-        if !settle(
-            chat,
-            &text,
-            input,
-            output,
-            diagnostics,
-            pump,
-            &mut successful,
-            None,
-        )? {
-            return Ok(successful);
+        if !settle(chat, &text, input, output, diagnostics, pump, None)? {
+            return Ok(!chat.run_failed());
         }
     }
 }
@@ -131,7 +121,6 @@ fn settle(
     output: &mut dyn Write,
     diagnostics: &mut dyn Write,
     pump: &mut dyn TurnPump,
-    successful: &mut bool,
     paint: Option<&Palette>,
 ) -> Result<bool, String> {
     let result = chat.prompt_turn(text, pump, &mut |detail| {
@@ -154,7 +143,6 @@ fn settle(
             Ok(true)
         }
         Err(error) => {
-            *successful = false;
             let rendered = match paint {
                 Some(palette) => palette.error.wrap(&format!("eve: {}", printable(&error))),
                 None => format!("eve: {}", printable(&error)),
@@ -877,7 +865,6 @@ pub(crate) fn run_interactive(
         editor.width = width;
     }
     editor.paint = Palette::load();
-    let mut successful = true;
     let mut boarded = false;
     loop {
         // The raw-mode guard is entered before the line read and
@@ -944,7 +931,7 @@ pub(crate) fn run_interactive(
         match edited? {
             EditedLine::Eof => {
                 drop(guard);
-                return Ok(successful);
+                return Ok(!chat.run_failed());
             }
             EditedLine::Cancelled => {
                 drop(guard);
@@ -992,7 +979,6 @@ pub(crate) fn run_interactive(
                                     .map_err(|e| format!("write result: {e}"))?;
                                 }
                                 Err(error) => {
-                                    successful = false;
                                     writeln!(
                                         diagnostics,
                                         "{}",
@@ -1030,10 +1016,9 @@ pub(crate) fn run_interactive(
                     output,
                     diagnostics,
                     pump,
-                    &mut successful,
                     Some(&editor.paint),
                 )? {
-                    return Ok(successful);
+                    return Ok(!chat.run_failed());
                 }
             }
         }

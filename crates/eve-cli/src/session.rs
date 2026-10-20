@@ -2657,10 +2657,14 @@ pub(crate) struct ChatSession {
     /// unusable. The second resets it, because a different list is a
     /// different answer.
     completion_shown: Vec<eve_frontend::view::CompletionCandidate>,
-    /// The number of turns that failed, so the surface can answer the
-    /// same question the plain loop answers: did every turn that ran
-    /// succeed?
-    failed_turns: usize,
+    /// Whether this run had a failure, so every surface can answer
+    /// the same question: did every turn that ran succeed?
+    ///
+    /// One flag for both surfaces, because a surface that asked its
+    /// own question could answer it differently - and the surface
+    /// that answers "no" is how a failed run becomes a successful
+    /// one.
+    run_failed: bool,
     /// Which surface this session was opened for. The first paint
     /// names that surface's keys.
     surface: Surface,
@@ -2820,10 +2824,10 @@ impl Surface {
     fn gestures(self) -> &'static str {
         match self {
             Self::Plain => {
-                "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D to leave · `y`/`n` answers approvals"
+                "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D (on an empty line) to leave · `y`/`n` answers approvals"
             }
             Self::Fullscreen => {
-                "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves · `y`/`n` answers approvals"
+                "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves an empty line · `y`/`n` answers approvals"
             }
         }
     }
@@ -2963,7 +2967,7 @@ impl ChatSession {
             completion: None,
             completion_context_cache: None,
             completion_shown: Vec::new(),
-            failed_turns: 0,
+            run_failed: false,
             surface,
             calls,
             root: root.to_path_buf(),
@@ -3587,6 +3591,7 @@ impl ChatSession {
                     // EOF or I/O failure is never consent. Settle the
                     // refusal before returning the input error.
                     self.handle_input_with_pump(InputKey::Char('n'), &mut draw, pump);
+                    self.note_run_failure();
                     return Err(error);
                 }
             };
@@ -3601,6 +3606,7 @@ impl ChatSession {
             while self.fanout_is_running() {
                 if std::time::Instant::now() >= deadline {
                     self.cancel_running_fanout();
+                    self.note_run_failure();
                     return Err("fan-out: drain timed out after 900s".to_string());
                 }
                 self.poll_fanout();
@@ -3608,21 +3614,18 @@ impl ChatSession {
             }
             self.poll_fanout();
         }
-        if self.calls.borrow()[first_call..]
-            .iter()
-            .any(|(_, success)| !success)
-        {
-            return Err("tool execution failed or was refused".to_string());
-        }
-        if let Some(banner) = self.view.banner().cloned() {
-            // Take, not peek: a reported error settles the turn, and
-            // the next prompt starts fresh. Without the clear, a
-            // failed turn would poison every later turn with the
-            // same stale banner.
+        // The one rule both surfaces ask: a failed tool call, a
+        // banner that reported an error or a cancellation, or no
+        // result recorded. The line surface takes the banner (a
+        // reported error settles the turn, and the next prompt starts
+        // fresh — without the clear, a failed turn would poison every
+        // later turn with the same stale banner) and reports the
+        // reason; the fullscreen surface peeks and leaves the banner
+        // in its frame.
+        if let Some(reason) = self.turn_failure(first_line, first_call) {
             self.view.clear_banner();
-            return Err(match banner {
-                Banner::Error(reason) | Banner::Cancelled(reason) => reason,
-            });
+            self.note_run_failure();
+            return Err(reason);
         }
         // Never echo an earlier turn as this turn's result.
         let lines = self.view.lines().get(first_line..).unwrap_or_default();
@@ -3639,6 +3642,56 @@ impl ChatSession {
             .map(|line| line.text.clone())
             .ok_or_else(|| "no result recorded; use /help for supported commands".to_string())?;
         Ok(Some(reply))
+    }
+
+    /// Record whether the dispatch that just ran failed.
+    ///
+    /// The span - the lines and the tool calls it recorded - is
+    /// captured before the dispatch and passed here, so the check
+    /// sees this dispatch's work and not an earlier one's. Every
+    /// path that turns an operator's line into work goes through
+    /// here: the composer's Enter, the command palette's selection,
+    /// and the line surface's prompt.
+    fn note_dispatch_outcome(&mut self, first_line: usize, first_call: usize) {
+        if self.turn_failure(first_line, first_call).is_some() {
+            self.note_run_failure();
+        }
+    }
+
+    /// The reason the turn that just ran failed, if it failed.
+    ///
+    /// The three conditions are the ones the line surface's rule has
+    /// always used to decide a run failed: a tool call that failed or
+    /// was refused, a banner that reported an error or a cancellation,
+    /// and no result recorded. They live here so that both surfaces
+    /// ask the same question.
+    ///
+    /// The banner is *peeked*, not taken: the fullscreen surface
+    /// shows it in its frame and the operator has to be able to read
+    /// it. The line surface takes it after asking, because a reported
+    /// error settles the turn and the next prompt starts fresh.
+    fn turn_failure(&self, first_line: usize, first_call: usize) -> Option<String> {
+        if self.calls.borrow()[first_call..]
+            .iter()
+            .any(|(_, success)| !success)
+        {
+            return Some("tool execution failed or was refused".to_string());
+        }
+        let banner = match self.view.banner() {
+            Some(Banner::Error(reason)) | Some(Banner::Cancelled(reason)) => Some(reason.clone()),
+            None => None,
+        };
+        if let Some(reason) = banner {
+            return Some(reason);
+        }
+        // Never echo an earlier turn as this turn's result: the
+        // answer has to come from the lines this turn recorded.
+        let lines = self.view.lines().get(first_line..).unwrap_or_default();
+        let recorded = lines.iter().rev().any(|line| {
+            line.role == Role::Assistant
+                || (line.role == Role::System && !line.text.starts_with("[approval "))
+        });
+        (!recorded).then(|| "no result recorded; use /help for supported commands".to_string())
     }
 
     /// One headless turn for `eve exec`: submits without drawing
@@ -4487,7 +4540,15 @@ impl ChatSession {
         // means the operator meant to leave. Ctrl-D is the way out
         // that never has to be guessed.
         if key == InputKey::ControlD {
-            return KeyResult::QUIT;
+            // Ctrl-D leaves on an empty draft and is ignored otherwise.
+            // The line editor has always read it that way - a draft is
+            // worth more than the session, and a stray end-of-file
+            // must not throw away half a sentence - and the reference
+            // implementation's rule is the same one.
+            if self.view.input().is_empty() {
+                return KeyResult::QUIT;
+            }
+            return KeyResult::NOTHING;
         }
         if key == InputKey::ControlC {
             if self.view.input().is_empty() {
@@ -4545,7 +4606,17 @@ impl ChatSession {
         if self.view.palette_is_open() {
             let redraw = match self.view.handle_palette_key(key) {
                 PaletteAction::Dispatch(line) => {
-                    return self.run_slash(&line);
+                    // A dispatch from the palette is a dispatch, and it
+                    // fails the run the same way: the same span, the
+                    // same banner rule, the same check.
+                    self.view.clear_banner();
+                    let first_line = self.view.lines().len();
+                    let first_call = self.calls.borrow().len();
+                    let result = self.run_slash(&line);
+                    if !result.quit {
+                        self.note_dispatch_outcome(first_line, first_call);
+                    }
+                    return result;
                 }
                 PaletteAction::SelectProvider(name) => {
                     return self.select_provider(&name);
@@ -4619,11 +4690,28 @@ impl ChatSession {
                 self.view.push_history(text.clone());
             }
             let command = command_line(&text);
+            // The turn's own span: the lines and the tool calls it
+            // records, and the banner it may raise. The banner is
+            // cleared first so the check below sees this turn's
+            // error and not an earlier one - a banner that outlived
+            // its turn would make every later turn look failed.
+            self.view.clear_banner();
+            let first_line = self.view.lines().len();
+            let first_call = self.calls.borrow().len();
             if command.starts_with('/') {
-                return self.run_slash(command);
+                let result = self.run_slash(command);
+                if result.quit {
+                    return result;
+                }
             } else {
                 self.submit_with_pump(&text, draw, pump);
             }
+            // The one rule both surfaces ask: a failed tool call, a
+            // banner that reported an error or a cancellation, or no
+            // result recorded. The line surface asks it in
+            // `prompt_turn`; this surface asks it here, and both
+            // answers come from the same check.
+            self.note_dispatch_outcome(first_line, first_call);
             if self.replay_turn_buffer(draw, pump) {
                 return KeyResult::QUIT;
             }
@@ -4710,13 +4798,18 @@ impl ChatSession {
         self.view.set_palette_on_slash(on_slash);
     }
 
-    /// Whether any turn that ran failed.
+    /// Whether this run had a failure.
     ///
-    /// The same answer the plain loop gives when it leaves, so the
+    /// The same answer the line surface gives when it leaves, so the
     /// two surfaces report the same run: a session whose turn failed
     /// exits non-zero whether it was driven by a pipe or by a person.
-    pub(crate) fn any_turn_failed(&self) -> bool {
-        self.failed_turns > 0
+    pub(crate) fn run_failed(&self) -> bool {
+        self.run_failed
+    }
+
+    /// Record that this run had a failure.
+    fn note_run_failure(&mut self) {
+        self.run_failed = true;
     }
 
     /// Recompute the completion popup for the draft as it stands.
@@ -5011,7 +5104,6 @@ impl ChatSession {
                     }
                     Err(error) => {
                         self.note_provider_failure(&error);
-                        self.failed_turns += 1;
                         self.view
                             .show_error(&format!("provider turn failed: {error}"));
                         self.update_status("provider", "failed");
@@ -17875,6 +17967,38 @@ mod tests {
         }
         assert_eq!(chat.view.input(), "hello", "the draft is what was typed");
         assert!(!chat.view.completion_is_open(), "no candidates, no popup");
+    }
+
+    /// A failed dispatch is a failed run, and a turn that answered is
+    /// not.
+    ///
+    /// The rule is one rule for both surfaces: a command that does
+    /// not exist, a refused tool call, an error banner and a provider
+    /// failure all fail the run, and a turn that recorded a result
+    /// does not. The fullscreen surface asks the same question the
+    /// line surface asks, and a surface that asked its own could
+    /// answer it differently.
+    #[test]
+    fn a_failed_dispatch_marks_the_run_as_failed_and_a_turn_that_answered_does_not() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        assert!(!chat.run_failed(), "a fresh session has not failed");
+
+        // A turn that answers records a result, and the run is sound.
+        type_line(&mut chat, "hello there");
+        assert!(
+            !chat.run_failed(),
+            "a turn that answered did not fail the run"
+        );
+
+        // A command that does not exist is a failed turn.
+        type_line(&mut chat, "/no-such-command");
+        assert!(
+            chat.run_failed(),
+            "a command that does not exist is a failed run"
+        );
     }
 
     /// A rate limit is not unreachability: a 429 means the provider
