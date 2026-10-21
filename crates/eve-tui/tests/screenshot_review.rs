@@ -61,15 +61,12 @@ const HEIGHT_RESUMED: u16 = 50;
 /// capped subset (model rightmost, policy, trust).
 fn fresh_first_paint() -> SessionView {
     let mut view = SessionView::new();
-    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
-    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
-    view.push_system(
-        "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
-    );
-    view.push_system(
-        "No provider yet — run `eve login <provider>` to use a real AI · /model shows options",
-    );
-    view.push_system("Eve is not a sandbox — run untrusted repos in a container");
+    view.set_start(eve_frontend::view::start_block(
+        &format!("eve {}", env!("CARGO_PKG_VERSION")),
+        "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "Eve is not a sandbox — run untrusted repos in a container",
+    ));
     view.set_palette_commands(vec![PaletteCommand::new(
         "/help",
         "?",
@@ -79,6 +76,39 @@ fn fresh_first_paint() -> SessionView {
         "any",
         false,
     )]);
+    view
+}
+
+/// Build a SessionView that mirrors the *brand block* first paint —
+/// the five tagged lines that immediately preceded the start card, and
+/// the form the operator reported as weak ("it looks kind of weak and
+/// the start needs to be properly formatted and styled").
+///
+/// It is the `before` half of the pair in `docs/reviews/`: the card
+/// beside it is the `after`.
+fn brand_block_first_paint() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
+    view.push_system(
+        "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves an empty line · `y`/`n` answers approvals",
+    );
+    view.push_system(
+        "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
+    );
+    view.push_system(
+        "No provider yet — run `eve login <provider>` to use a real AI · /model shows options",
+    );
+    view.push_system("Eve is not a sandbox — run untrusted repos in a container");
+    view.set_status(StatusSnapshot {
+        loadout: "coding".into(),
+        provider: "echo".into(),
+        model: "local".into(),
+        trust: "undecided".into(),
+        policy: "allow+destructive-ask".into(),
+        phase: "startup".into(),
+        status: "ready".into(),
+        hints: "/help · y/n approvals".into(),
+    });
     view
 }
 
@@ -309,6 +339,16 @@ fn fresh_first_paint_to_tsv() {
 
 #[test]
 #[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn brand_block_first_paint_to_tsv() {
+    render_to_tsv(
+        "brand-block-first-paint",
+        &brand_block_first_paint(),
+        HEIGHT_FRESH,
+    );
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
 fn previous_first_paint_to_tsv() {
     render_to_tsv(
         "previous-first-paint",
@@ -349,8 +389,12 @@ fn folded_resume() -> SessionView {
     view.push_system(
         "restored history is longer than one screen — /compact folds older turns into a summary",
     );
-    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
-    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
+    view.set_start(eve_frontend::view::start_block(
+        &format!("eve {}", env!("CARGO_PKG_VERSION")),
+        "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "Eve is not a sandbox — run untrusted repos in a container",
+    ));
     view.set_pending_resume_fold(0);
     view
 }
@@ -368,8 +412,12 @@ fn short_resume() -> SessionView {
         view.append_chunk(&format!("answer {turn}"));
     }
     view.push_system("restored 2 user line(s), 2 assistant turn(s), 0 summar(ies) from journal");
-    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
-    view.push_system("Enter send · / commands · ! bash · Ctrl+L model · Ctrl+O help · Ctrl+C quit");
+    view.set_start(eve_frontend::view::start_block(
+        &format!("eve {}", env!("CARGO_PKG_VERSION")),
+        "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "Eve is not a sandbox — run untrusted repos in a container",
+    ));
     view.set_pending_resume_fold(0);
     view
 }
@@ -402,16 +450,22 @@ fn short_resume_to_tsv() {
 /// when the snapshot is not present so the test does not require the
 /// golden regen to pass.
 #[test]
-fn fresh_first_paint_role_tag_is_sys() {
+fn fresh_first_paint_carries_no_role_tag() {
     let buffer = render_at(&fresh_first_paint(), HEIGHT_FRESH);
-    // The first row of the transcript is a system line; the buffer
-    // shows the role tag, then the text, separated by a space.
+    // The greeting is a card, not a transcript line: the first row is
+    // the card's border with the brand set into it, and no role tag
+    // sits in front of it. A `sys:` tag in front of the greeting is
+    // the shape the operator reported as weak.
     let first_row: String = (0..WIDTH)
         .map(|x| buffer[(x, 0)].symbol().to_string())
         .collect();
     assert!(
-        first_row.starts_with("sys: eve "),
-        "first row carries the sys tag and the eve version prefix: {first_row:?}"
+        first_row.starts_with("\u{250c} eve "),
+        "the first row is the card's border with the brand: {first_row:?}"
+    );
+    assert!(
+        !first_row.contains("sys:"),
+        "the greeting carries no role tag: {first_row:?}"
     );
 }
 

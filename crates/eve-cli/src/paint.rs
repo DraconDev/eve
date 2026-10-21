@@ -10,6 +10,8 @@
 //! written to a real terminal — pipes and scripts never see an
 //! escape, because callers pass no palette there.
 
+use eve_frontend::view::{start_card_rows, StartBlock};
+
 /// One role's ANSI codes (e.g. `1;91`), empty for "plain".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Role {
@@ -166,42 +168,38 @@ fn color_code(name: &str, background: bool) -> Option<String> {
     Some(code.to_string())
 }
 
-/// Render session lines as a bordered board. The first line is
-/// the title, set into the top border; the rest are padded rows.
-/// Display width counts characters (the board vocabulary is
-/// narrow: version, provider, hints), capped at `width`.
-pub(crate) fn board(lines: &[String], width: usize, palette: &Palette) -> String {
-    if lines.is_empty() {
+/// Render the start card as a bordered board.
+///
+/// The brand is the title, set into the top border, and the card's
+/// rows follow it. The rows are wrapped, not cut: a board whose row
+/// ends in an ellipsis reads as a board that ran out of room, and the
+/// facts it dropped are the facts a new operator needs.
+pub(crate) fn board(block: &StartBlock, width: usize, palette: &Palette) -> String {
+    if block.brand.is_empty() {
         return String::new();
     }
-    let inner = lines
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(width.saturating_sub(6).max(8));
+    let inner = width.saturating_sub(4).max(8);
     let mut out = String::new();
-    let title: String = lines
-        .first()
-        .map(|l| truncate(l, inner))
-        .unwrap_or_default();
+    let title: String = block
+        .brand
+        .chars()
+        .take(inner.saturating_sub(2))
+        .collect::<String>();
     let fill = inner.saturating_sub(title.chars().count() + 1);
     out.push_str(
         &palette
             .system
-            .wrap(&format!("╭─ {} {}╮", title, "─".repeat(fill))),
+            .wrap(&format!("╭─ {title} {}╮", "─".repeat(fill))),
     );
     out.push('\n');
-    for line in &lines[1..] {
-        let text = truncate(line, inner);
-        let pad = inner - text.chars().count();
+    for row in start_card_rows(block, inner) {
+        let used = row.label.chars().count() + row.value.chars().count();
+        let pad = inner.saturating_sub(used);
         out.push_str(&palette.system.wrap("│"));
         out.push(' ');
-        out.push_str(
-            &palette
-                .assistant
-                .wrap(&format!("{text}{}", " ".repeat(pad))),
-        );
+        out.push_str(&palette.system.wrap(&row.label));
+        out.push_str(&palette.assistant.wrap(&row.value));
+        out.push_str(&" ".repeat(pad));
         out.push(' ');
         out.push_str(&palette.system.wrap("│"));
         out.push('\n');
@@ -229,18 +227,10 @@ pub(crate) fn render_reply(palette: &Palette, command: bool, text: &str) -> Stri
     out
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eve_frontend::view::StartFact;
 
     #[test]
     fn parses_theme_roles_into_ansi() {
@@ -273,25 +263,27 @@ mod tests {
     }
 
     #[test]
-    fn board_boxes_lines_to_one_width() {
+    fn board_boxes_the_start_card_to_one_width() {
         let palette = Palette::default();
-        let out = board(
-            &[
-                "eve 0.1.0".to_string(),
-                "Model minimax/M3 is live".to_string(),
-            ],
-            40,
-            &palette,
-        );
+        let block = StartBlock {
+            brand: "eve 0.1.0".to_string(),
+            tagline: "ask how to use or extend Eve".to_string(),
+            facts: vec![StartFact {
+                label: "model".to_string(),
+                value: "no provider yet".to_string(),
+            }],
+        };
+        let out = board(&block, 40, &palette);
         let rows: Vec<&str> = out.lines().collect();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(
             rows[0].starts_with("╭─ eve 0.1.0"),
             "title in border: {}",
             rows[0]
         );
-        assert!(rows[1].starts_with("│ Model"), "row: {}", rows[1]);
-        assert!(rows[2].starts_with('╰'), "bottom: {}", rows[2]);
+        assert!(rows[1].starts_with("│ ask how"), "tagline: {}", rows[1]);
+        assert!(rows[2].starts_with("│ model"), "fact row: {}", rows[2]);
+        assert!(rows[3].starts_with('╰'), "bottom: {}", rows[3]);
         assert!(rows
             .iter()
             .all(|row| row.chars().count() == rows[0].chars().count()));

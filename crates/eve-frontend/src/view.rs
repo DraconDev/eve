@@ -586,6 +586,178 @@ impl CommandPalette {
     }
 }
 
+/// One labelled fact of the start block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFact {
+    /// The label the fact is filed under: `model`, `keys`, `note`.
+    pub label: String,
+    /// The fact itself, in the words the operator reads.
+    pub value: String,
+}
+
+/// The start block: what a fresh session says about itself.
+///
+/// The facts are facts, not prose. A greeting written as one wrapped
+/// paragraph is the shape an operator reported as broken — it opens
+/// with a wall of words that says nothing a title could not say
+/// better. A set of labelled facts is the shape a tool reads: each
+/// fact has a name, and the surfaces lay them out in their own shape
+/// while the words stay the same words.
+///
+/// The version, the live model (or the way to get one), what Eve can
+/// be asked, and the standing boundary statement are the facts the
+/// design record names; the session builds them and the surfaces draw
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartBlock {
+    /// The brand line: the name and the version.
+    pub brand: String,
+    /// One line saying what Eve is for.
+    pub tagline: String,
+    /// The facts, in the order they are shown.
+    pub facts: Vec<StartFact>,
+}
+
+/// The card's tagline: what Eve can be asked, in one line.
+pub const START_TAGLINE: &str = "ask how to use or extend Eve — it explains its own features";
+
+/// The labels the card files its facts under.
+pub const START_MODEL_LABEL: &str = "model";
+pub const START_KEYS_LABEL: &str = "keys";
+pub const START_NOTICE_LABEL: &str = "note";
+
+/// The start card, built from the parts a session knows.
+///
+/// The wording lives here, in the crate the session, the surfaces and
+/// the goldens all link, so the card cannot drift between them: the
+/// session says what the card says, and the frames the goldens pin
+/// are the frames the binary draws.
+pub fn start_block(brand: &str, model: String, keys: String, notice: &str) -> StartBlock {
+    StartBlock {
+        brand: brand.to_string(),
+        tagline: START_TAGLINE.to_string(),
+        facts: vec![
+            StartFact {
+                label: START_MODEL_LABEL.to_string(),
+                value: model,
+            },
+            StartFact {
+                label: START_KEYS_LABEL.to_string(),
+                value: keys,
+            },
+            StartFact {
+                label: START_NOTICE_LABEL.to_string(),
+                value: notice.to_string(),
+            },
+        ],
+    }
+}
+
+/// One row of the start card: the label it is filed under (empty on a
+/// continuation row) and the text beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartCardRow {
+    /// The label, already padded to the label column.
+    pub label: String,
+    /// The text beside the label.
+    pub value: String,
+}
+
+/// The gap between a label and its value.
+const LABEL_GAP: usize = 2;
+
+/// The card's rows, laid out in the label column.
+///
+/// `width` is the columns the rows may use: the frame's width less
+/// the box and its padding. The tagline takes the full width — the
+/// label column belongs to the facts — and a value that does not fit
+/// continues under itself, because a continuation at the left margin
+/// reads as a second fact rather than as the rest of the first one.
+///
+/// The layout lives here, in the crate both surfaces link, so the
+/// fullscreen card and the line surface's board file their facts in
+/// the same column and cannot disagree about where a value starts.
+pub fn start_card_rows(block: &StartBlock, width: usize) -> Vec<StartCardRow> {
+    let mut rows = Vec::new();
+    for value in wrap_text(&block.tagline, width) {
+        rows.push(StartCardRow {
+            label: String::new(),
+            value,
+        });
+    }
+    let column = block
+        .facts
+        .iter()
+        .map(|fact| fact.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        + LABEL_GAP;
+    for fact in &block.facts {
+        let value_width = width.saturating_sub(column).max(1);
+        for (index, value) in wrap_text(&fact.value, value_width).into_iter().enumerate() {
+            let label = if index == 0 {
+                let pad = column.saturating_sub(fact.label.chars().count());
+                format!("{}{}", fact.label, " ".repeat(pad))
+            } else {
+                " ".repeat(column)
+            };
+            rows.push(StartCardRow { label, value });
+        }
+    }
+    rows
+}
+
+/// Wrap text to a width, in terminal columns.
+///
+/// A word longer than the width is broken at a character boundary, so
+/// a long path or a long command cannot push a row past the frame,
+/// and a wide glyph is never split in half.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split(' ') {
+        let candidate = if current.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current} {word}")
+        };
+        if display_width(&candidate) <= width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            rows.push(std::mem::take(&mut current));
+        }
+        let mut rest = word.to_string();
+        while display_width(&rest) > width {
+            let mut taken = String::new();
+            let mut used = 0usize;
+            for character in rest.chars() {
+                let step = char_width(character);
+                if used + step > width {
+                    break;
+                }
+                used += step;
+                taken.push(character);
+            }
+            if taken.is_empty() {
+                break;
+            }
+            rows.push(std::mem::take(&mut taken));
+            rest = rest[taken.len()..].to_string();
+        }
+        current = rest;
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     User,
@@ -928,6 +1100,13 @@ impl PermissionPrompt {
 #[derive(Debug)]
 pub struct SessionView {
     lines: Vec<ChatLine>,
+    /// The greeting a fresh session opens with, if it opened with one.
+    ///
+    /// It is not a transcript line: a greeting is not something the
+    /// operator said and the journal does not carry it. The renderer
+    /// draws it as the oldest content of the frame, so it scrolls away
+    /// with the conversation instead of standing over it.
+    start: Option<StartBlock>,
     tools: Vec<ToolRow>,
     banner: Option<Banner>,
     permission: Option<PermissionPrompt>,
@@ -1280,6 +1459,7 @@ impl Default for SessionView {
     fn default() -> Self {
         Self {
             lines: Vec::new(),
+            start: None,
             tools: Vec::new(),
             banner: None,
             permission: None,
@@ -2135,6 +2315,19 @@ impl SessionView {
             role: Role::System,
             text: text.to_string(),
         });
+    }
+
+    /// The greeting the session opened with, if it opened with one.
+    pub fn start(&self) -> Option<&StartBlock> {
+        self.start.as_ref()
+    }
+
+    /// Set the greeting. Called once, when the session opens.
+    ///
+    /// It is not a transcript line: the greeting is not something the
+    /// operator said, and the journal does not carry it.
+    pub fn set_start(&mut self, block: StartBlock) {
+        self.start = Some(block);
     }
 
     pub fn push_user(&mut self, text: &str) {

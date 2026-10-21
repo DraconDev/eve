@@ -581,7 +581,18 @@ fn count_every_line(view: &SessionView, width: usize) -> Vec<u16> {
 /// that is the frame's dominant work, and it is repeated for a frame
 /// that draws the newest two dozen rows.
 pub fn count_transcript_rows(view: &SessionView, width: u16) -> u16 {
-    saturating_total(&count_every_line(view, usize::from(width)))
+    let lines = saturating_total(&count_every_line(view, usize::from(width)));
+    start_card_rows(view, width).saturating_add(lines).max(1)
+}
+
+/// The start card's rows, if the session opened with one.
+///
+/// The card is the oldest content of the frame, so its rows are part
+/// of what the transcript reaches back to: a scroll bound that forgot
+/// them would let the operator scroll past the end of the history.
+fn start_card_rows(view: &SessionView, width: u16) -> u16 {
+    view.start()
+        .map_or(0, |block| crate::start::card_height(block, width))
 }
 
 /// Rows summed without overflowing. A transcript longer than a frame
@@ -590,7 +601,6 @@ pub fn count_transcript_rows(view: &SessionView, width: u16) -> u16 {
 fn saturating_total(rows: &[u16]) -> u16 {
     rows.iter()
         .fold(0u16, |total, rows| total.saturating_add(*rows))
-        .max(1)
 }
 
 /// [`count_transcript_rows`], remembered per width until the transcript
@@ -616,8 +626,9 @@ fn saturating_total(rows: &[u16]) -> u16 {
 /// chunk — the defect `the_counts_of_every_width_survive_each_other`
 /// pins.
 pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
+    let card = start_card_rows(view, width);
     if let Some(total) = view.row_counts().total(width) {
-        return total;
+        return total.saturating_add(card).max(1);
     }
     let lines = view.lines().len();
     // The counts are moved out rather than read in place: the view
@@ -639,7 +650,7 @@ pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
     }
     let total = saturating_total(&rows);
     view.row_counts_mut().set(width as u16, rows, lines);
-    total
+    total.saturating_add(card).max(1)
 }
 /// The rows at `width`, from the cache when it is fresh and counted when
 /// it is not, without taking a mutable borrow.
@@ -650,9 +661,10 @@ pub fn transcript_rows(view: &mut SessionView, width: u16) -> u16 {
 /// that draws without fitting first — which is what the buffer fixtures
 /// do — is still correct, only not faster.
 pub(crate) fn transcript_rows_readonly(view: &SessionView, width: u16) -> u16 {
-    view.row_counts()
-        .total(width)
-        .unwrap_or_else(|| count_transcript_rows(view, width))
+    match view.row_counts().total(width) {
+        Some(total) => total.saturating_add(start_card_rows(view, width)).max(1),
+        None => count_transcript_rows(view, width),
+    }
 }
 
 /// The geometry of one frame, told to the view in the same call.

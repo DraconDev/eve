@@ -12,6 +12,7 @@
 pub mod layout;
 pub mod markdown;
 pub mod render;
+pub(crate) mod start;
 pub mod styles;
 pub mod term;
 

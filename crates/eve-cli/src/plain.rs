@@ -907,26 +907,17 @@ pub(crate) fn run_interactive(
         };
         let edited = {
             if !boarded {
-                // First paint: the startup board (version, model,
-                // gestures) boxed in theme colors, then the hint
-                // line. Only after the editor's mode actually
-                // engaged, so the plain fallback never claims it.
+                // First paint: the start card (the brand, the facts,
+                // the standing notice) boxed in theme colors. Only
+                // after the editor's mode actually engaged, so the
+                // plain fallback never claims it.
                 editor.paint = Palette::load();
-                let lines = chat.startup_lines();
+                let block = chat.start_block();
                 // The editor's raw mode has no output post-processing:
                 // a bare \n would staircase, so the board's line
                 // endings become \r\n for this write.
-                let board_text = board(&lines, editor.width, &editor.paint).replace('\n', "\r\n");
+                let board_text = board(&block, editor.width, &editor.paint).replace('\n', "\r\n");
                 write!(diagnostics, "{board_text}")
-                    .and_then(|_| {
-                        writeln!(
-                            diagnostics,
-                            "{}",
-                            editor.paint.system.wrap(
-                                "type / for options · Tab completes · ↑/↓ history · Ctrl-D leaves"
-                            )
-                        )
-                    })
                     .and_then(|_| diagnostics.flush())
                     .map_err(|e| format!("write board: {e}"))?;
                 boarded = true;

@@ -61,25 +61,23 @@ struct State {
     width: Option<u16>,
 }
 
-/// The default first paint, value for value: this mirrors what
-/// `ChatSession::welcome_lines()` produces for a fresh root with no
-/// login (echo fallback). The session fixtures pin the shape (five
-/// rows: brand, keys, description, provider tip, sandbox disclaimer);
-/// the `startup` goldens pin the rendered rows, wrap included, at
-/// full and narrow widths.
+/// The default first paint: the start card a fresh root with no login
+/// (echo fallback) opens with.
+///
+/// The card is built by the same builder the session uses, so the
+/// words and the shape are the session's; the model and keys values
+/// are the ones a fresh root has (no provider, the fullscreen
+/// surface's own keys). The session fixtures pin the card's shape and
+/// the `startup` goldens pin the rendered rows, wrap included, at full
+/// and narrow widths.
 fn startup_view() -> SessionView {
     let mut view = SessionView::new();
-    view.push_system(&format!("eve {}", env!("CARGO_PKG_VERSION")));
-    view.push_system(
-        "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves an empty line · `y`/`n` answers approvals",
-    );
-    view.push_system(
-        "Eve explains its own features and looks up its docs — ask how to use or extend Eve.",
-    );
-    view.push_system(
-        "No provider yet — run `eve login <provider>` to use a real AI · /model shows options",
-    );
-    view.push_system("Eve is not a sandbox — run untrusted repos in a container");
+    view.set_start(eve_frontend::view::start_block(
+        &format!("eve {}", env!("CARGO_PKG_VERSION")),
+        "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "Eve is not a sandbox — run untrusted repos in a container",
+    ));
     view.set_status(StatusSnapshot {
         loadout: "coding".into(),
         provider: "echo".into(),

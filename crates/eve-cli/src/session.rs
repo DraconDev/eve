@@ -9,8 +9,8 @@
 use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
-    Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView, StatusSnapshot,
-    ToolStatus,
+    Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView, StartBlock,
+    StatusSnapshot, ToolStatus,
 };
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
@@ -2625,11 +2625,11 @@ pub(crate) struct ChatSession {
     /// models straight into the model picker — closing the loop the
     /// guided `eve login` line opened. Cleared on use and on logout.
     pending_provider: Option<String>,
-    /// The first-paint surface, captured at the first `welcome_lines`
+    /// The first-paint surface, captured at the first `start_block`
     /// call and returned unchanged thereafter. Prevents a reload
     /// from re-painting stale failure wording on a recovered
     /// provider.
-    welcome_snapshot: Option<Vec<String>>,
+    start_snapshot: Option<StartBlock>,
     /// The completion popup's token span, for the draft as it stands.
     ///
     /// The candidates themselves live in the view, which draws them;
@@ -2824,10 +2824,10 @@ impl Surface {
     fn gestures(self) -> &'static str {
         match self {
             Self::Plain => {
-                "type a line to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl-D (on an empty line) to leave · `y`/`n` answers approvals"
+                "type to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl+D to leave · `y`/`n` approves"
             }
             Self::Fullscreen => {
-                "type a line to prompt · / commands · Tab completes · ↑/↓ picks a completion · Ctrl+L picks a model · Ctrl+O help · Ctrl-D leaves an empty line · `y`/`n` answers approvals"
+                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves"
             }
         }
     }
@@ -2963,7 +2963,7 @@ impl ChatSession {
             live,
             live_failure: None,
             pending_provider: None,
-            welcome_snapshot: None,
+            start_snapshot: None,
             completion: None,
             completion_context_cache: None,
             completion_shown: Vec::new(),
@@ -3133,23 +3133,22 @@ impl ChatSession {
         // index while trust was still undecided).
         let _ = session.enforce_contrib_trust();
         session.update_status("startup", "ready");
-        // One summary line is the whole first paint: model, loadout,
-        // docs, approvals, trust. The per-area announces it replaces
-        // are gone (their facts stay queryable via /model, /loadout,
-        // /tools, /docs, /status, /trust), and only exceptional open
-        // lines — trust errors, Never-purge, unreadable state,
-        // recovery, replay trouble — still speak for themselves.
+        // The first paint is the start card: the brand, the facts, and
+        // the standing notice, in the words this session's own state
+        // gives. It is a card and not a wall of tagged lines: a
+        // greeting that opens with a paragraph reads as a broken
+        // start, and the operator reported exactly that.
         //
-        // The welcome surface (pi-parity first paint): a version and
-        // gesture line, a sentence, then four inventory sections and
-        // the login pointer — so a fresh session opens looking like a
-        // tool with a status board rather than a paragraph that wrapped.
-        for line in session.welcome_lines() {
-            session.view.push_system(&line);
-        }
+        // The per-area announces it replaces are gone (their facts
+        // stay queryable via /model, /loadout, /tools, /docs,
+        // /status, /trust), and only exceptional open lines — trust
+        // errors, Never-purge, unreadable state, recovery, replay
+        // trouble — still speak for themselves.
+        let start = session.start_block();
+        session.view.set_start(start);
         // Capture the first-paint surface so a later reload-paint
         // cannot re-derive stale failure wording.
-        session.capture_welcome_snapshot();
+        session.capture_start_snapshot();
         Ok(session)
     }
 
@@ -3805,15 +3804,15 @@ impl ChatSession {
         self.live_failure = Some(liveness);
     }
 
-    /// The first paint: a brand line, a keybinding line naming only
-    /// gestures this surface actually binds, and two tips lines. No
-    /// inventory — [Context], [Skills], the command list, and
-    /// [Extensions] move to `/status` and `/help`, which is where an
-    /// operator who wants them will look, and where they cost the first
-    /// paint nothing.
+    /// The start card: what this session says about itself.
     ///
-    /// The keybinding line is the honest half of the contract: every
-    /// gesture on it is bound in `handle_input` or the view's own key
+    /// The facts are the ones the design record names — the version,
+    /// the live model (or the way to get one), the keys this surface
+    /// binds, and the standing boundary statement. The words are the
+    /// session's; the shape they are shown in is the surface's.
+    ///
+    /// The keys are the honest half of the contract: every gesture on
+    /// the card is bound in `handle_input` or the view's own key
     /// handler. `esc interrupt` and `ctrl+o more` used to sit there
     /// copied from the references while Eve had neither — the surface
     /// claimed keys that did nothing, which is the same defect as a
@@ -3823,74 +3822,59 @@ impl ChatSession {
     /// (see `drain_turn_pump`), so there is nothing left for the key
     /// handler to do at idle.
     ///
-    /// The output is captured at first paint and never re-derives
-    /// after a `live_failure`: a failure tip line says what the
-    /// failure proved, but a reload-paint would re-paint stale
-    /// failure wording on a recovered provider. The function is
-    /// side-effect-free for the first call; the `welcome_snapshot`
-    /// field stores the result so future calls return it unchanged.
-    /// `open()` is the only call site; tests call it directly.
-    fn welcome_lines(&self) -> Vec<String> {
-        if let Some(snapshot) = self.welcome_snapshot.as_ref() {
+    /// The card is captured at first paint and never re-derives after
+    /// a `live_failure`: a failure line says what the failure proved,
+    /// but a reload-paint would re-paint stale failure wording on a
+    /// recovered provider. The function is side-effect-free for the
+    /// first call; the `start_snapshot` field stores the result so
+    /// future calls return it unchanged. `open()` is the only call
+    /// site; tests call it directly.
+    pub(crate) fn start_block(&self) -> StartBlock {
+        if let Some(snapshot) = self.start_snapshot.as_ref() {
             return snapshot.clone();
         }
-        let mut lines = vec![format!("eve {}", env!("CARGO_PKG_VERSION"))];
-        lines.push(self.surface.gestures().to_string());
-        lines.push(
-            "Eve explains its own features and looks up its docs — ask how to use or extend Eve."
-                .to_string(),
-        );
-        // The provider tip is the "i still don't have a way to use ai"
-        // answer, and it is the one fact the brand block must carry:
-        // whether typing a question will reach an AI at all.
-        match (&self.live, &self.live_failure) {
-            // A turn failed, so the tips line cannot claim the pair is
+        // The provider row is the "i still don't have a way to use ai"
+        // answer, and it is the one fact the card must carry: whether
+        // typing a question will reach an AI at all.
+        let model = match (&self.live, &self.live_failure) {
+            // A turn failed, so the row cannot claim the pair is
             // live: it names what the failure proved and the two ways
-            // out, exactly the honesty the keybinding line owed the
-            // operator in the goal that rebuilt this block.
-            (Some(live), Some(failure)) => lines.push(format!(
-                "Model {}/{} {} ({}) · /model switches · eve login {} to fix",
+            // out, exactly the honesty the keys row owed the operator
+            // in the goal that rebuilt this block.
+            (Some(live), Some(failure)) => format!(
+                "{}/{} {} ({}) · /model switches · eve login {} to fix",
                 live.name, live.model, failure.class, failure.detail, live.name
-            )),
-            (Some(live), None) => lines.push(format!(
-                "Model {}/{} is live · /model switches · Ctrl+L picks one",
-                live.name, live.model
-            )),
-            (None, _) => lines.push(
-                "No provider yet — run `eve login <provider>` to use a real AI · /model shows options"
-                    .to_string(),
             ),
-        }
+            (Some(live), None) => {
+                format!("{}/{} is live · /model switches", live.name, live.model)
+            }
+            (None, _) => "no provider yet — run `eve login <provider>` for a real AI".to_string(),
+        };
         // The boundary statement is a standing requirement of this
         // repository's docs policy: a surface describing Eve's own
         // authority carries it, even a compact one.
-        lines.push(SANDBOX_DISCLAIMER.to_string());
-        lines
+        eve_frontend::view::start_block(
+            &format!("eve {}", env!("CARGO_PKG_VERSION")),
+            model,
+            self.surface.gestures().to_string(),
+            SANDBOX_DISCLAIMER,
+        )
     }
-
-    /// The startup board lines for the line session's print layer
-    /// (the welcome surface `open` captured). The plain loop never
-    /// printed these before painting existed; the board is how a
-    /// terminal user sees version, model and gestures at start.
-    pub(crate) fn startup_lines(&self) -> Vec<String> {
-        self.welcome_lines()
-    }
-
-    /// Capture the first-paint lines so a later reload cannot re-derive
-    /// them. `None` until the first `welcome_lines` call; the result is
+    /// Capture the first-paint card so a later reload cannot re-derive
+    /// it. `None` until the first `start_block` call; the result is
     /// then stable for the lifetime of the session.
-    fn capture_welcome_snapshot(&mut self) {
-        if self.welcome_snapshot.is_none() {
-            self.welcome_snapshot = Some(self.welcome_lines());
+    fn capture_start_snapshot(&mut self) {
+        if self.start_snapshot.is_none() {
+            self.start_snapshot = Some(self.start_block());
         }
     }
 
     /// Drop the first-paint snapshot so a test can drive
-    /// `welcome_lines` through the live path on each call. Production
+    /// `start_block` through the live path on each call. Production
     /// never calls this.
     #[cfg(test)]
-    fn drop_welcome_snapshot(&mut self) {
-        self.welcome_snapshot = None;
+    fn drop_start_snapshot(&mut self) {
+        self.start_snapshot = None;
     }
 
     /// Per-submit freshness: re-reads docs whose size or mtime
@@ -11835,6 +11819,17 @@ mod tests {
             .collect()
     }
 
+    /// The start card's fact values, for the fixtures that read the
+    /// first paint.
+    fn start_facts(session: &ChatSession) -> Vec<String> {
+        session
+            .start_block()
+            .facts
+            .into_iter()
+            .map(|fact| fact.value)
+            .collect()
+    }
+
     #[test]
     fn goal_lifecycle_round_trip_through_slash() {
         let dir = scratch();
@@ -15761,16 +15756,29 @@ mod tests {
         assert_eq!(shown, &headless);
     }
 
-    /// `/model` without a live provider says how to get one.
+    /// Without a live provider, the operator is told how to get one.
+    ///
+    /// The start card's model row names the login pointer, and
+    /// `/model` opens the provider picker — every row there is a
+    /// provider the operator can log into, which is the way out.
     #[test]
     fn model_without_live_names_login() {
         let dir = scratch();
         let mut session = session(&dir, None);
-        type_line(&mut session, "/model");
-        let systems = system_lines(&session);
+        let card = session.start_block();
+        let model = card
+            .facts
+            .iter()
+            .find(|fact| fact.label == "model")
+            .expect("the model row");
         assert!(
-            systems.iter().any(|line| line.contains("eve login")),
-            "{systems:?}"
+            model.value.contains("eve login <provider>"),
+            "the card names the fix: {model:?}"
+        );
+        type_line(&mut session, "/model");
+        assert!(
+            session.view.palette_is_open(),
+            "the provider picker is the way out"
         );
     }
 
@@ -17598,15 +17606,16 @@ mod tests {
     fn open_announces_provider_status() {
         let dir = scratch();
         let plain = session(&dir, None);
-        let tips: Vec<&str> = system_lines(&plain)
-            .into_iter()
+        let facts = start_facts(&plain);
+        let tips: Vec<&str> = facts
+            .iter()
             .filter(|line| line.contains("provider") || line.contains("login"))
+            .map(|line| line.as_str())
             .collect();
         assert_eq!(
             tips.len(),
             1,
-            "first paint carries one provider tip: {:?}",
-            system_lines(&plain)
+            "the card carries one provider row: {facts:?}"
         );
         assert!(
             tips[0].contains("eve login <provider>"),
@@ -17615,11 +17624,13 @@ mod tests {
         );
         let root = scratch();
         let wired = ChatSession::open(&root, Some(mock_live("mock-chat"))).expect("session opens");
-        let tips: Vec<&str> = system_lines(&wired)
-            .into_iter()
+        let facts = start_facts(&wired);
+        let tips: Vec<&str> = facts
+            .iter()
             .filter(|line| line.contains("is live") || line.contains("login"))
+            .map(|line| line.as_str())
             .collect();
-        assert_eq!(tips.len(), 1, "one provider tip: {:?}", tips);
+        assert_eq!(tips.len(), 1, "one provider row: {facts:?}");
         assert!(
             tips[0].contains("mock/mock-chat"),
             "configured sessions name the provider: {:?}",
@@ -17632,27 +17643,45 @@ mod tests {
         );
     }
 
-    /// First paint is one line: the old per-area announces (`live
-    /// model:`, `project docs:`, `loadout:`, `posture:`) are gone from
-    /// open, their facts folded into the summary. Anything still
-    /// matching the old shapes is a wall coming back.
-    /// The first paint is the pi-style welcome surface, not the retired
-    /// per-area announce wall and not a single wrapped paragraph: a
-    /// version and gestures line, one sentence, then `[Context]`,
-    /// `[Skills]`, the command count, `[Extensions]`, `[Model]`, and
-    /// `[Status]`. Every header is pinned so adding a section is a
-    /// deliberate act, and the retired announce names stay absent.
+    /// The first paint is a start card, not a wall of tagged prose.
+    ///
+    /// A greeting that opens with a paragraph of `sys:` lines is the
+    /// shape the operator reported as weak, so the card's shape is
+    /// pinned: the brand leads, the facts are the three the design
+    /// record names — the model, the keys, the standing notice — and
+    /// the retired announce names and the inventory sections stay
+    /// away. A fourth fact is a deliberate act, not a growth.
     #[test]
-    /// The first paint is a compact brand block, not an inventory
-    /// wall: a version line, a keybinding line, two tips, and the
-    /// standing disclaimer. Pinned to a row budget so it cannot grow
-    /// back into the wall the operator reported as broken, and pinned
-    /// gesture-by-gesture so the keybinding line cannot name a key the
-    /// surface does not bind.
-    #[test]
-    fn first_paint_is_a_compact_brand_block() {
+    fn the_first_paint_is_a_start_card() {
         let dir = scratch();
         let fresh = session(&dir, None);
+        let card = fresh.start_block();
+        assert!(
+            card.brand.starts_with("eve "),
+            "the brand line leads: {card:?}"
+        );
+        assert!(
+            !card.tagline.is_empty(),
+            "the card says what Eve is for: {card:?}"
+        );
+        let labels: Vec<&str> = card.facts.iter().map(|fact| fact.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["model", "keys", "note"],
+            "the card's facts: {card:?}"
+        );
+        // The standing boundary statement is carried by the card: a
+        // surface describing Eve's own authority says so, even a
+        // compact one.
+        let note = card
+            .facts
+            .iter()
+            .find(|fact| fact.label == "note")
+            .expect("the notice row");
+        assert!(
+            note.value.contains("not a sandbox"),
+            "the notice is carried: {note:?}"
+        );
         let lines = system_lines(&fresh);
         for retired in [
             "live model:",
@@ -17683,14 +17712,6 @@ mod tests {
                 "no {section} row on the first paint: {lines:?}"
             );
         }
-        assert!(
-            lines.iter().any(|line| line.starts_with("eve ")),
-            "the brand line leads: {lines:?}"
-        );
-        // The whole block is five rows: brand, keys, description, the
-        // provider tip, and the disclaimer. A wider first paint is the
-        // regression this pins against.
-        assert_eq!(lines.len(), 5, "the first paint is five rows: {lines:?}");
     }
 
     /// The input hint line names only answers the line session
@@ -17704,10 +17725,13 @@ mod tests {
     fn the_keybinding_line_names_only_bound_gestures() {
         let dir = scratch();
         let fresh = session(&dir, None);
-        let keys_line = system_lines(&fresh)
-            .into_iter()
-            .find(|line| line.contains("type a line to prompt"))
-            .unwrap_or_else(|| panic!("the input hint line is present"));
+        let card = fresh.start_block();
+        let keys_line = card
+            .facts
+            .iter()
+            .find(|fact| fact.label == "keys")
+            .map(|fact| fact.value.clone())
+            .unwrap_or_else(|| panic!("the keys row is present"));
         let bound = fresh.hotkeys().join("\n");
         // Every answer the line names must appear in the shipped
         // hotkeys list, which is generated from the real input path.
@@ -17726,7 +17750,7 @@ mod tests {
             );
         }
         assert!(
-            keys_line.contains("type a line to prompt"),
+            keys_line.contains("type to prompt"),
             "the line names submitting: {keys_line:?}"
         );
     }
@@ -17818,13 +17842,12 @@ mod tests {
             .expect("catalog writes");
         let mut live = session(&dir, Some(mock_live("m1")));
         type_line(&mut live, "hello there");
-        // The turn failed, so the tips line cannot say `is live`.
-        live.drop_welcome_snapshot();
-        let tips = live.welcome_lines();
+        // The turn failed, so the card's model row cannot say `is live`.
+        live.drop_start_snapshot();
+        let tips = start_facts(&live);
         assert!(
-            tips.iter()
-                .any(|line| line.contains("Model mock/m1 unreachable")),
-            "the tips line names the failure instead of claiming live: {tips:?}"
+            tips.iter().any(|line| line.contains("mock/m1 unreachable")),
+            "the model row names the failure instead of claiming live: {tips:?}"
         );
         assert!(
             !tips.iter().any(|line| line.contains("is live")),
@@ -18113,11 +18136,10 @@ mod tests {
             },
         };
         live.note_provider_failure(&status);
-        live.drop_welcome_snapshot();
-        let tips = live.welcome_lines();
+        live.drop_start_snapshot();
+        let tips = start_facts(&live);
         assert!(
-            tips.iter()
-                .any(|line| line.contains("Model mock/m1 failing")),
+            tips.iter().any(|line| line.contains("mock/m1 failing")),
             "a rate-limited provider is failing, not unreachable: {tips:?}"
         );
         assert!(
@@ -18143,8 +18165,8 @@ mod tests {
         let (base_url, _bodies, server) = capture_server(1);
         let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
         type_line(&mut live, "hello there");
-        live.drop_welcome_snapshot();
-        let tips = live.welcome_lines();
+        live.drop_start_snapshot();
+        let tips = start_facts(&live);
         assert!(
             tips.iter().any(|line| line.contains("is live")),
             "a provider that answered is live again: {tips:?}"

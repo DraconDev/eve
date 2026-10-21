@@ -724,6 +724,20 @@ fn draw_transcript(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
             }
         }
     }
+    // The start card is the oldest content of the frame: the greeting
+    // a fresh session opened with. It is drawn whole or not at all —
+    // a card cut in half by the window is a broken box — and it goes
+    // away with the conversation, so a long session does not carry it.
+    if let Some(block) = view.start() {
+        let card = crate::start::card_rows(block, area.width);
+        let card_rows = u16::try_from(card.len()).unwrap_or(u16::MAX);
+        // Scrolled past, the card is above the window and is not
+        // drawn; too tall for the room left, it is not drawn either —
+        // a card cut in half by the window is a broken box.
+        if card_rows > skipped && usize::from(card_rows) <= budget_left {
+            blocks.push(card);
+        }
+    }
     blocks.reverse();
     let mut rows: Vec<Line> = blocks.into_iter().flatten().collect();
     // Bottom-anchored with a fold: the window is the frame plus the

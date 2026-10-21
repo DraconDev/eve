@@ -651,6 +651,12 @@ fn startup_board_and_pretty_boards_render_on_a_real_terminal() {
         pane.contains('╭') && pane.contains("eve 0.1.0"),
         "the startup board renders at first paint:\n{pane}"
     );
+    // The board files its facts, and the standing notice is one of
+    // them: a surface that describes Eve's own authority says so.
+    assert!(
+        pane.contains("model") && pane.contains("not a sandbox"),
+        "the startup board carries the facts:\n{pane}"
+    );
     assert!(
         pane.contains("▌ posture:"),
         "the /status answer renders as a pretty board:\n{pane}"
