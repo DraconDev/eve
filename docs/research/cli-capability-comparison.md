@@ -57,9 +57,13 @@ projects ship faster than anyone documents them.
 What a gate covers and what a person read: the Eve column's *command*
 claims are gate-checked, because a command either resolves in the
 registry or it does not
-(`crates/eve-cli/tests/comparison_claims.rs`). The capability cells
-were read by hand against the code named above, and a capability the
-code already has is backed by the product's own fixtures — the
+(`crates/eve-cli/tests/comparison_claims.rs`). That gate also reads the
+counts this document states - the command count, the group count and
+the provider list - and compares them with the code that produces
+them, so a number or a provider name that has drifted fails the same
+gate. The capability cells were read by hand against the code named
+above, and a capability the code already has is backed by the
+product's own fixtures — the
 `@`-mention expansion by the mention tests in `crates/eve-cli/src/session.rs`,
 the sandbox ladder by `docs/design/exec-sandbox-v0.md`. A cell that
 names a capability without either of those is a claim this document
