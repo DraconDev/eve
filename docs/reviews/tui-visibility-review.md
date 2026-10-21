@@ -124,7 +124,7 @@ was already in hand.
 
 | Defect | What changes | Why this shape |
 |---|---|---|
-| V1 | The frame grows an **activity row**: one row, above the composer, that names the phase (`streaming`, `running`) and the subject of the current step. It exists only while a run is live. | The phase word was already the run's state and was already published; it was dropped at the last step. Putting it in its own row keeps the status strip capped (the strip stays identity) and gives the operator a line that changes while the run changes. |
+| V1 | The frame grows an **activity row**: one row, above the composer, that names the phase (`streaming`, `running`, `settling`) and the subject of the current step. It exists only while a run is live. | The phase word was already the run's state and was already published; it was dropped at the last step. Putting it in its own row keeps the status strip capped (the strip stays identity) and gives the operator a line that changes while the run changes. |
 | V2 | Every tool row carries its **subject** — the path, the command, the file — and the approval prompt asks about the call in the same words instead of raw JSON. | The subject is the fact an operator needs ("which file", "which command"). One derivation, used by the row, the prompt and the activity row, so the three cannot disagree. |
 | V3 | A refusal carries the executor's own reason into the transcript, the tool row and the model's result. | The reason is already produced by the executor and already journaled; the surface was the only place it was lost. Saying it costs nothing and is the difference between a signpost and an answer. |
 
@@ -151,7 +151,6 @@ trust undecided · policy allow+destructive-ask · openai/mock-model
 And while the provider is thinking — the moment the operator most
 needs to know that Eve is working rather than hung — the frame says
 so:
-
 ```
 you: look at the project and run the tests
 

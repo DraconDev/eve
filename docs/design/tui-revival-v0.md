@@ -164,10 +164,10 @@ provider that takes ten seconds to answer left the frame frozen on
 the operator's own draft.
 
 The live line is the answer, and it is drawn at every phase change:
-the turn's start, a call's start, the follow-up round. A pending
-approval prompt is the state while it is up — it names the call and
-asks the question — so the live line stands aside rather than saying
-the same thing twice.
+the turn's start, the turn settling, a call's start, the follow-up
+round. A pending approval prompt is the state while it is up — it
+names the call and asks the question — so the live line stands aside
+rather than saying the same thing twice.
 
 **No duration.** The frame is drawn when the run has something to say,
 not on a timer, so a duration read at the last frame would be a stale
