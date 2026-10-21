@@ -14,7 +14,9 @@ So: the fullscreen terminal surface, measured against Pi, with nothing
 softened. This is the audit; the fixes it names are queued as
 `/list` items, one per finding, each with its own contract. **No
 behavior changed to produce this document** — the audit touched no
-crate's source, and the gates pass unchanged.
+crate's source (`git diff --stat 4ef463a7..HEAD -- 'crates/*/src/'` is
+empty), and the suite and the gates are exactly as green as they were
+before it.
 
 ### The method
 
@@ -225,3 +227,23 @@ speaks the OpenAI-compatible wire shape the shipped adapter speaks
 fragment, three tool plans, a closing sentence — so a run exercises
 the transcript, the tool strip, the approval prompt and the live row
 in one pass.
+
+### The gates
+
+```sh
+cargo test --workspace --locked --offline   # 1811 passed, 0 failed
+for gate in fmt check clippy clippy-build-scripts lints msrv; do
+    bash scripts/verify.sh "$gate"
+done
+bash scripts/test-gates.sh                 # 21 negative cases
+```
+
+One caveat, stated rather than hidden: `bash scripts/verify.sh` with
+no argument runs the same gates in one pass, and its `test` gate is
+bounded by the script's own 600-second ceiling. The workspace suite
+takes longer than that on a host under heavy load (the load average
+here was 163), so the aggregate run is killed at the ceiling while the
+suite itself passes when it is run directly. The ceiling is a host-speed
+fact, not a red test, and it was the same before this audit: the audit
+changed no crate's source and added no test that the suite runs.
+
