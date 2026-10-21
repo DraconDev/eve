@@ -109,6 +109,22 @@ model (or the way to get one), what Eve can be asked, and the
 standing boundary statement that subprocess plugins run with ambient
 user authority and are not sandboxed.
 
+The first paint is a **card**, not a paragraph. The card is a titled
+box with the facts filed under their labels — `model`, `keys`,
+`note` — so the greeting reads as a set of facts rather than as a wall
+of tagged prose, and a value that does not fit continues under itself
+instead of running back to the margin. The card is the oldest content
+of the frame: it scrolls away with the conversation rather than
+standing over it, and it is drawn whole or not at all, because half a
+box is a broken box.
+
+The words are shared, the shape is not. The session builds the card
+and both surfaces draw it — the fullscreen surface as a box in the
+transcript, the line surface as the board it prints at start — from
+one builder in the shared frontend, so the two cannot drift about
+what the greeting says. A greeting is not a transcript line: the
+operator did not say it and the journal does not carry it.
+
 ### The run's status
 
 Both surfaces answer the same question about the run, from one check

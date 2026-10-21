@@ -38,7 +38,8 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
   the line is an ordinary session turn that names the terminal path, and
   no piped line is ever read as a key.
   On that same terminal-only surface, the print layer paints: a boxed
-  startup board (version, model, gestures), an auto-shown suggestion
+  start card (the brand, the facts, the standing notice), an
+  auto-shown suggestion
   menu under the prompt as a slash command is typed, theme-styled
   settled replies (assistant role), slash-command answers as `▌`
   system boards, and errors in the error role. Colors come from the
