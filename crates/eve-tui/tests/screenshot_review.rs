@@ -433,9 +433,33 @@ fn command_palette_open() -> SessionView {
     let mut view = SessionView::new();
     view.push_user("what can I do here?");
     view.set_palette_commands(vec![
-        PaletteCommand::new("/help", "?", "list the help overlay", "session", "tui", "any", false),
-        PaletteCommand::new("/model", "", "show or switch the active model", "session", "tui", "any", false),
-        PaletteCommand::new("/resume", "", "switch to another session", "session", "tui", "any", false),
+        PaletteCommand::new(
+            "/help",
+            "?",
+            "list the help overlay",
+            "session",
+            "tui",
+            "any",
+            false,
+        ),
+        PaletteCommand::new(
+            "/model",
+            "",
+            "show or switch the active model",
+            "session",
+            "tui",
+            "any",
+            false,
+        ),
+        PaletteCommand::new(
+            "/resume",
+            "",
+            "switch to another session",
+            "session",
+            "tui",
+            "any",
+            false,
+        ),
     ]);
     view.open_palette();
     view
