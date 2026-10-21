@@ -28,7 +28,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use eve_frontend::view::{
-    ActivityPhase, PaletteCommand, Role, SessionView, StatusSnapshot, ToolStatus,
+    ActivityPhase, CompletionCandidate, PaletteCommand, Role, SessionView, StatusSnapshot,
+    ToolStatus,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
@@ -400,6 +401,75 @@ fn live_run() -> SessionView {
         hints: "/help · y/n approvals".into(),
     });
     view
+}
+
+/// The composer with a draft in it, the completion list open under
+/// the caret, the command palette, and the approval prompt — the four
+/// states the parity audit cites (docs/reviews/tui-parity-audit.md).
+fn composer_with_a_draft() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("look at the project and run the tests");
+    for character in "read crates/eve-core/src/lib.rs and tell me what it does".chars() {
+        view.insert_char(character);
+    }
+    view
+}
+
+fn completion_list_open() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("look at the project and run the tests");
+    for character in "/mod".chars() {
+        view.insert_char(character);
+    }
+    view.set_completion_candidates(vec![
+        CompletionCandidate::new("/model", "show or switch the active model"),
+        CompletionCandidate::new("/models", "list the cached model catalogs"),
+        CompletionCandidate::new("/mcp", "manage the MCP servers"),
+    ]);
+    view
+}
+
+fn command_palette_open() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("what can I do here?");
+    view.set_palette_commands(vec![
+        PaletteCommand::new("/help", "?", "list the help overlay", "session", "tui", "any", false),
+        PaletteCommand::new("/model", "", "show or switch the active model", "session", "tui", "any", false),
+        PaletteCommand::new("/resume", "", "switch to another session", "session", "tui", "any", false),
+    ]);
+    view.open_palette();
+    view
+}
+
+fn approval_prompt_up() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("remove the scratch directory");
+    view.show_permission("shell", "rm -rf /tmp/eve-scratch", true, true);
+    view
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn composer_with_a_draft_to_tsv() {
+    render_to_tsv("composer-draft", &composer_with_a_draft(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn completion_list_open_to_tsv() {
+    render_to_tsv("completion-list", &completion_list_open(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn command_palette_open_to_tsv() {
+    render_to_tsv("command-palette", &command_palette_open(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn approval_prompt_up_to_tsv() {
+    render_to_tsv("approval-prompt", &approval_prompt_up(), HEIGHT_FRESH);
 }
 
 #[test]
