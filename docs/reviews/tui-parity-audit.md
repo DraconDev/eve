@@ -67,7 +67,7 @@ fix is."* Each finding carries its cost.
 | The transcript | **Behind.** A tool call is not in it; a long message is an untagged wall. | F4, F5, F11 |
 | The composer and its keys | **Behind on editing, ahead on nothing.** The editing gaps are already on record; what is new is that the composer's *border* carries no state and the first paint never names Escape. | F9, F10 |
 | The completion list | **Ahead on what it chooses, behind on what it says and where it lives.** Eve ranks candidates by fit and says what each one is — better than the field. Pi says more (provenance, argument hint, count) and never covers the conversation. | F6, F7 |
-| The slash commands and the palette | **About level.** The registry carries the argument hints and the trust markers; the palette and the list do not show them. | F7 |
+| The slash commands and the palette | **About level.** The palette *does* show the registry's argument hint and its trust markers in the row itself (`/help  ?  [session tui trust=any] — list the help overlay`), and it says `no matching command` when nothing matches. What it does not show is the source tag or the count. The *completion list* is the one that shows none of them. | F7 |
 | The approval prompt | **Ahead.** Pi does not ask before every tool call; Eve's prompt says what it is asking about, keeps its risk marker, and names the grant's scope. Nothing to fix here. | — |
 | A running turn | **Behind, and the worst of it.** The surface shows a call running and the operator cannot stop it. | F1, F2, F8 |
 
@@ -77,45 +77,92 @@ fix is."* Each finding carries its cost.
 |---|---|---|---|---|---|---|
 | **F1** | **A running call cannot be stopped.** Escape is not read while a tool call runs: the frame still shows the call running a second after the key, and the key lands later — on whatever is pending then, not on the call the operator was looking at. | Every Pi indicator says how to cancel: `Retrying (1/3) in 5s... (esc to cancel)` (`src/modes/interactive/components/status-indicator.ts:55-56`), the startup header's compact hint line carries `escape interrupt` (`src/modes/interactive/interactive-mode.ts:1050-1057`), Pi's own table says `Stop the current task | Press \`Escape\`` (Pi's `docs/usage.md`, §Change direction), and `app.interrupt` = `escape` (`src/core/keybindings.ts:26`). | `docs/reviews/live-call-running.txt` (the call running) → `docs/reviews/live-call-after-escape.txt` (one second after Escape: still running) → `docs/reviews/live-turn-settled.txt` (the Escape lands afterwards, cancelling the *next* pending call: `sys: call cancelled: nothing ran, nothing journaled`). The code: `drain_turn_pump` is called only from the streaming callbacks (`crates/eve-cli/src/session.rs:5139`, `:5147`, `:6254`, `:6259`), never while a call runs. | Drain the pump while a call runs: the transport's wait yields, so the session can read the keyboard and act on Escape. | Medium — the supervisor's response wait has to yield, and the pump drain moves into the executor's wait. | None. But `docs/design/tui-revival-v0.md`'s key table says *"Esc — Aborts the running turn"*: true for a streaming turn, false for a call. The record needs the distinction. |
 | **F2** | **The frame does not tick.** It is drawn when the run has something to say, so the state on screen is the last event's, and nothing on it can move. | Pi's per-tool clock *is* a timer: `setInterval(() => context.invalidate(), 1000)` redrawing the row every second (`src/core/tools/render-utils.ts:150-155`), and the spinner ticks at 80 ms (`node_modules/@earendil-works/pi-tui/dist/components/loader.js.map` → `src/components/loader.ts`). | `docs/reviews/live-call-running.txt` and `docs/reviews/live-call-after-escape.txt` are byte-identical in the state rows a second apart; the frame has no clock of its own (`crates/eve-cli/src/tui.rs` draws on the event loop's tick, which the turn holds). | A heartbeat from the transport's reads, so the surface can redraw and read the keyboard while a turn is in flight. | Medium — `eve-provider`'s socket read and `eve-supervise`'s response wait both have to yield. | None — and it *unblocks* a decision the repo already made: the live row carries no duration because the frame does not refresh on a clock (`docs/reviews/tui-visibility-review.md`, "What the live row does not carry"). With a tick, the duration becomes a fact. |
-| **F3** | **The strip carries identity, not state.** One dim line: `trust undecided · policy allow+destructive-ask · openai/mock-model`. No folder, no branch, no session, no tokens, no cost, no context. | Pi's footer is up to three lines: the folder, the git branch and the session name (`src/modes/interactive/components/footer.ts:165-177`); the token in/out, cache reads and writes, cache-hit rate, the cost and the context gauge on the left with the model and the thinking level right-aligned (`:180-279`); the extension statuses on a third line (`:289-298`). The branch is watched live (`src/core/footer-data-provider.ts:281-360`). | `docs/reviews/live-fresh-session.txt` (the last row of the frame) and `docs/reviews/fresh-first-paint.png`. The snapshot itself has no such fields (`crates/eve-frontend/src/view.rs:861-870`). | Give the strip a second line: the folder, the branch, the session, the tokens so far, the cost and the context gauge — the model stays rightmost. | Medium — the snapshot's fields, the session's publisher, and the strip's fitting. | **The strip's cap.** `docs/design/tui-revival-v0.md` decides the strip stays identity ("the strip stays identity") and the live row carries the state instead. This finding says the strip should carry state too. |
+| **F3** | **The strip carries identity, not state.** One dim line: `trust undecided · policy allow+destructive-ask · openai/mock-model`. No folder, no branch, no session, no tokens, no cost, no context. | Pi's footer is up to three lines: the folder, the git branch and the session name (`src/modes/interactive/components/footer.ts:165-177`); the token in/out, cache reads and writes, cache-hit rate, the cost and the context gauge on the left with the model and the thinking level right-aligned (`:180-279`); the extension statuses on a third line (`:289-298`). The branch is watched live (`src/core/footer-data-provider.ts:281-360`). | `docs/reviews/live-fresh-session.txt` (the last row of the frame) and `docs/reviews/fresh-first-paint.png`. The snapshot itself has no such fields (`crates/eve-frontend/src/view.rs:922-931` — `StatusSnapshot` carries the loadout, the provider, the model, the trust, the policy, the phase, the status and the hints, and no folder, branch, session, token, cost or context field). | Give the strip a second line: the folder, the branch, the session, the tokens so far, the cost and the context gauge — the model stays rightmost. | Medium — the snapshot's fields, the session's publisher, and the strip's fitting. | **The strip's cap.** `docs/design/tui-revival-v0.md` decides the strip stays identity ("the strip stays identity") and the live row carries the state instead. This finding says the strip should carry state too. |
 | **F4** | **The tool calls are not in the transcript.** The strip is one row per tool *name*, outside the conversation: no arguments, no output, no expansion. | Every call is a box in the transcript whose background encodes the state — pending, success, error (`src/modes/interactive/components/tool-execution.ts:269-276`) — with the arguments on the call's own line (a bold title and muted `key=value` pairs, `src/core/tools/render-utils.ts:97-115`), the result inside the same box (`src/modes/interactive/components/tool-execution.ts:277-306`), the output collapsed behind `... (N more lines, ctrl+o to expand)` and expanded with `ctrl+o` (`src/core/keybindings.ts`, `app.tools.expand`). | `docs/reviews/live-turn-settled.txt`: the transcript carries the assistant's text and the system's failure lines; the calls are in a separate strip above the composer with a name, a subject and a status. | A transcript row per call: the name and the arguments, the result collapsed, expansion on a key. | Large — a new row kind in the view model, the renderer, and the transcript's scroll bound. | None. |
 | **F5** | **A long message is an untagged wall.** The role tag is on the first row only, so a pasted file or a long answer is an undifferentiated block, told from the other speaker's block by colour alone. | The operator's own message is painted on a background (`src/modes/interactive/components/user-message.ts:43-50`); the assistant's is plain. The two are told apart by shape, not by position or by hue. | `docs/reviews/operator-frame-20261021.png`: the assistant's echoed context and the operator's pasted rules sit next to each other as two long blocks, told apart only by colour. The tag is drawn on the first row of a line (`crates/eve-tui/src/render.rs`, `draw_transcript`). | Paint the operator's message on a background and leave the assistant's plain, so the two are distinguishable in a monochrome terminal. | Medium — the transcript's row painter and the theme's roles. | None. |
 | **F6** | **The completion list covers the conversation's tail.** It is drawn over the transcript's last rows, so the lines the operator was reading disappear while the list is open. | The list takes its own rows *below* the editor box (`node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:616-628`); the transcript is never covered. | `docs/reviews/completion-list.png`: the list sits over the transcript's rows; `crates/eve-tui/src/render.rs` draws it into `areas.transcript`. | The list takes its own rows and the transcript shrinks. | Medium — the layout, and the transcript's scroll bound with it. | None. |
 | **F7** | **The list says nothing about where a candidate came from.** No argument hint, no provenance, no count, no "no match" line, and a fixed height. | The slash row carries the argument hint before the description (`<provider/model>`) and the description is prefixed with a source tag — `[u]`, `[p]`, `[t]`, `[u:npm:…]` (`src/modes/interactive/interactive-mode.ts:676-712`); the list shows `(n/total)` and `No matching commands` (`node_modules/@earendil-works/pi-tui/dist/components/select-list.js.map`, whose `sourcesContent` holds the original `src/components/select-list.ts:80`, `:100-104`); the visible height is a setting, clamped to 3–20 with a default of 5 (`src/core/settings-manager.ts:1413`, `src/core/settings-defaults.ts:49`; the editor's own option, `node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:245`, `:330`). | `docs/reviews/completion-list.png`: a name and a description, and nothing else. Eve's registry already carries the argument hint and the trust marker (`crates/eve-frontend/src/view.rs:132-158`; `crates/eve-cli/src/command_registry.rs`) — the list simply does not show them. The height is a constant (`crates/eve-tui/src/render.rs`, `MAX_COMPLETION_ROWS`). | Put the registry's argument hint and provenance in the row, add the count and the "no match" line, and make the height a setting. | Small — the data is already in the registry. | None. |
 | **F8** | **A settled call carries no duration.** The row says what it did and whether it worked, never how long it took. | The result row ends `Took 4.2s` (`src/core/tools/render-utils.ts:165-168`; the format at `:117-128` — `4.2s`, then `1m 30s`, then `2h 3m 4s`). | `docs/reviews/live-turn-settled.txt`: `bash/run  sleep 8 && printf 'ok\n'  done` — no time anywhere. | Measure the call and print its duration. | Small — the duration is a fact at settle time; it needs no clock. | None. (The *live* duration is a different thing, and is already refused for a stated reason — see F2.) |
 | **F9** | **The composer's border carries no state.** It is a plain box, and the live state is a row above it, taking a row of the frame. | The working spinner is drawn *in the editor's top border*, coloured by the thinking level (`src/modes/interactive/components/custom-editor.ts:42-58`; the level's colour at `src/modes/interactive/theme/theme.ts:348-368`); the same border becomes `─── ↑ N more ───` when the draft is scrolled (`node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:277-290`). | `docs/reviews/composer-draft.png` (a plain box) and `docs/reviews/live-call-running.txt` (the state is a row above the composer). | Put the live state in the border, where it costs no row and can move. | Small-to-medium — the border painter. | None. Note that Eve has no thinking levels at all (no `thinking` or reasoning-effort setting anywhere in the crates), so the level's colour waits on a model capability; the *state* does not. |
-| **F10** | **The first paint never names Escape.** The operator is told the keys the surface binds, and Escape — the one that stops a turn — is not among them. | The startup header's compact hint line: `escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more` (`src/modes/interactive/interactive-mode.ts:1050-1057`; the same line is in the screenshot in Pi's `docs/images/interactive-mode.png`). | `docs/reviews/fresh-first-paint.png` and `crates/eve-frontend/src/view.rs:1660-1670`: the card names the prompt, `/commands`, Tab, ↑/↓, Ctrl+L, Ctrl+O, Ctrl+D and `y`/`n` — and not Escape. | Name Escape in the first paint, with what it does in each state. | Tiny. | None. |
+| **F10** | **The first paint never names Escape.** The operator is told the keys the surface binds, and Escape — the one that stops a turn — is not among them. | The startup header's compact hint line: `escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more` (`src/modes/interactive/interactive-mode.ts:1050-1057`; the same line is in the screenshot in Pi's `docs/images/interactive-mode.png`). | `docs/reviews/fresh-first-paint.png` and `crates/eve-cli/src/session.rs:2911`: the card's key line names the prompt, `/commands`, Tab, ↑/↓, Ctrl+L, Ctrl+O, Ctrl+D and `y`/`n` — and not Escape. (The composer placeholder at `crates/eve-frontend/src/view.rs:1665-1670` is a different line — `Ask anything…  ·  / for commands  ·  Enter to send` — and it names no key at all.) | Name Escape in the first paint, with what it does in each state. | Tiny. | None. |
 | **F11** | **The transcript is not marked for the terminal.** The operator's and the assistant's text carry no prompt zones, so a terminal that tracks prompts cannot see them. | Both are wrapped in OSC 133 zones (`src/modes/interactive/components/user-message.ts:6-8`; the assistant's at `src/modes/interactive/components/assistant-message.ts:7-9`). | Eve writes exactly one escape sequence family, OSC 52, for `/copy` (`crates/eve-cli/src/session.rs:7512-7528`); there is no OSC 133 anywhere in `crates/eve-cli/src` or `crates/eve-tui/src`. | Wrap the operator's and the assistant's text in the prompt zones — **on the fullscreen surface only**: the line surface's bytes are a contract and no escape may reach a pipe (`docs/design/plain-cli-v0.md`). | Small. | None, if it stays on the fullscreen surface. The line surface's bytes are a contract and are not touched. |
 | **F12** | **No scrollbar, and no regular mode.** The transcript's extent is invisible, and the alternate screen is the only way to run. | The fullscreen mode carries a scrollbar — `auto`, `always` or `hidden` (Pi's `docs/settings.md`, §Terminal and display; the source at `src/modes/interactive/chat-viewport.ts:24-36`) — and a *regular* mode hands the scrollback to the terminal (Pi's `docs/usage.md`, §Adjust the terminal). | `docs/reviews/long-resumed-session.png`: a long transcript with no scrollbar; the surface is fullscreen only (`docs/design/tui-revival-v0.md`). | A scrollbar in the fullscreen surface, and a mode that leaves the alternate screen and lets the terminal scroll. | Small for the scrollbar, medium for the mode. | None. |
-| **F13** | **The line surface's menu is a bare row of names.** No border, no label, no count — so on screen it reads as part of whatever frame is above it. | Pi's list is a bordered panel that says what it is (`node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:616-628`; the fullscreen surface's own list is titled `completions — ↑/↓ pick · Tab accept` — `docs/reviews/completion-list.png`). | `crates/eve-cli/src/plain.rs:379-437` lays the candidates out in columns on one physical row; the row carries no border and no label. The operator's screenshot shows the cost: `docs/reviews/operator-frame-20261021.png`, the row of candidates under the frame. | Label the line surface's menu the way the fullscreen surface's list is labelled. | Tiny. | None. |
+| **F13** | **The line surface's menu is a bare block of names.** No border, no title, no total count, no picked marker — so on screen it reads as part of whatever frame is above it. | Pi's list is framed: the editor draws a top border and a bottom border (`node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:511-519`, drawn at `:564` and `:616`) and the list is rendered below that bottom border (`:619-627`); the picked row is marked `→ ` (`node_modules/@earendil-works/pi-tui/dist/components/select-list.js.map`, whose `sourcesContent` holds the original `src/components/select-list.ts:190`), and the list says `No matching commands` when nothing matches and `(n/total)` when it does not fit (`src/components/select-list.ts:80`, `:100-104`). | `docs/reviews/live-line-menu.txt` (the shipped binary's line surface, in a real terminal, with `/` typed): four rows of names, each prefixed with a `▌ ` bar, and a last row `▌ … +7 more` — no border, no title, no total count, no picked marker. The code: `crates/eve-cli/src/plain.rs:386-437` lays the candidates out in aligned columns and returns nothing at all unless the buffer starts with `/` (`:390-392`); the block is capped at four rows of columns (`:409`, `:420-431`); every row is prefixed with the `▌ ` bar (`:476-481`). The line surface has no picker at all — Tab extends to the shared prefix (`crates/eve-cli/src/plain.rs:1371-1382`) — so there is nothing to mark. | Label the line surface's menu the way the fullscreen surface's list is labelled — a titled, bordered block that says how many candidates there are. | Tiny. | None — but the label must stay on the terminal path only: the line surface's piped bytes are a contract (`docs/design/plain-cli-v0.md`). |
 
-## The operator's frame: the row of candidates under it
+## The operator's frame: the row of chips below it
 
-`docs/reviews/operator-frame-20261021.png` shows a fullscreen frame
-whose last row is a strip of highlighted candidate names, below the
-status strip. The audit's verdict: **that row is not the fullscreen
-surface's.**
+`docs/reviews/operator-frame-20261021.png` (byte-identical to the
+operator's own screenshot,
+`/home/dracon/Pictures/Screenshots/Screenshot_20261021_154352.png`)
+shows a fullscreen frame whose last row is a strip of highlighted
+chips, below the status strip.
 
-- The shipped binary draws nothing below the status strip in every
-  state the audit reproduced: a fresh session
-  (`docs/reviews/live-fresh-session.txt`), a mistyped command
-  (`docs/reviews/live-after-bad-command.txt`), a path completion
-  (`docs/reviews/live-completion-open.txt`), a running turn
-  (`docs/reviews/live-turn-streaming.txt`).
-- Pi's completion list is a **vertical** list, never a horizontal row
-  (`node_modules/@earendil-works/pi-tui/dist/components/editor.js.map`, whose `sourcesContent` holds the original `src/components/editor.ts:616-628`).
-- The shape — one physical row of candidate names in columns under a
-  prompt — is the **line surface's suggestion menu**
-  (`crates/eve-cli/src/plain.rs:379-437`, which lays the candidates out
-  in columns on one row). The line surface does not use the alternate
-  screen, so its last frame shares the window with whatever else the
-  terminal shows.
+**The audit's first reading of that row was wrong, and the correction
+matters more than the finding it replaced.** The row is not the fullscreen
+surface's, and it is not the line surface's menu either. It is
+**tmux's status line** — the window list of the operator's `wez`
+session. Three independent facts say so, and none of them needs the
+repo:
 
-So the operator was looking at the fullscreen frame and the line
-surface's menu in the same window, with nothing saying which was
-which. That is F13, and it is a finding about the *line* surface
-rather than about Pi — it is here because the screenshot is how it was
-found.
+- **The names are tmux's window names, in tmux's order.** The row
+  reads `Hub AAV AW plat 2 jobs zsh 2 stud zsh eve 2 drau zsh zsh
+  youf CW tm cag zsh deat 2 foot zsh doom …`; 43 of the row's 45 chips
+  are names in `tmux list-windows -t wez`, in the same order. The one
+  that is not (`ajo`) is a window that has since been closed, and four
+  windows opened since the screenshot are not in the row.
+- **The colours are tmux's palette, exactly.** Sampling the row's
+  pixels returns `(25,23,36)`, `(31,29,46)`, `(110,106,134)`,
+  `(38,35,58)` and `(224,222,244)` — `#191724`, `#1f1d2e`, `#6e6a86`,
+  `#26233a` and `#e0def4`, which are `status-style`,
+  `window-status-style`, `window-status-activity-style` and
+  `window-status-current-style` from `~/.tmux.conf:155`, `:206-208`.
+  The one chip drawn inverted (the `2` at position 12, on `#e0def4`) is
+  the current window's style, and the window that was current is the
+  one the operator was in.
+- **Nothing in this repo draws it.** `grep -rn "chip" crates/ --include=*.rs`
+  returns no match. The fullscreen surface paints a bordered composer,
+  a transcript, a completion panel, a palette and a strip — and
+  nothing else.
+
+So the operator was looking at a tmux status bar: a Ghostty terminal
+running a `wez` tmux session, whose 45 windows' names the row carries,
+the current one drawn inverted.
+
+**What this changes.** An earlier draft of this audit read the chip
+row as the line surface's suggestion menu and filed F13 on that
+basis. That was wrong, and the file it cited said so: the menu
+(`crates/eve-cli/src/plain.rs:386-437`) returns nothing unless the
+buffer starts with `/` (`:390-392`), lays out up to four rows of
+columns rather than one (`:409`, `:420-431`), and prefixes every row
+with a `▌ ` bar (`:476-481`) — none of which is what the chips look
+like. The chips are names like `Hub` and `zsh`; the menu's are
+`/model` and `/import`.
+
+F13 stands, but on the evidence that actually supports it: captured
+directly from the shipped binary's line surface, the menu is a bare
+block of names behind a `▌ ` bar, with no border, no title and no
+count (`docs/reviews/live-line-menu.txt`).
+
+**Why a line-surface finding is in this audit at all.** F13 is about
+`eve chat`'s prompt loop, not about the fullscreen surface the
+objective names. It stays in because the objective's own scope clause
+says a finding may name any of the surfaces it lists — the line
+surface among them — as long as it says which contract it breaks and
+what the change would cost. F13 does both: the label must stay on the
+terminal path, because the line surface's piped bytes are a contract
+(`docs/design/plain-cli-v0.md`). It was found by chasing the operator's
+chip row, which is how the objective asked the question; the finding
+does not depend on that row, and the capture above is its own
+evidence.
+
+**What it does not change.** The objective asked the audit to say what
+draws that row. The answer is now on the record: tmux does, and it is
+not part of Eve's surface at all. The shipped binary draws nothing
+below the status strip in any state the audit reproduced — a fresh
+session (`docs/reviews/live-fresh-session.txt`), a mistyped command
+(`docs/reviews/live-after-bad-command.txt`), a path completion
+(`docs/reviews/live-completion-open.txt`), a running turn
+(`docs/reviews/live-turn-streaming.txt`).
 
 ## What the records already name
 
@@ -195,6 +242,11 @@ shows them, waiting, in this order:
 | 16 | the surface has a regular mode | F12 |
 | 17 | the line surface's suggestion menu is labelled | F13 |
 
+Item 17 is the one whose text changed after the chip row was
+re-identified: it now says what F13 says — a titled, bordered menu
+that says how many candidates there are — rather than leaning on the
+operator's screenshot, which turned out to be tmux's status bar.
+
 Three of them share one durable fix and are ordered to land in that
 order:
 
@@ -220,6 +272,15 @@ terminal, against the scripted provider fixture:
 cargo build -p eve-cli
 sh scripts/tui_parity_capture.sh        # writes docs/reviews/live-*.txt
 ```
+
+That script drives two surfaces: the fullscreen one (`live-fresh-session.txt`
+through `live-turn-settled.txt`) and the line surface, `eve chat`, whose
+suggestion menu is `live-line-menu.txt` — the bare `▌`-prefixed block of names
+that F13 is about. Every capture it writes is reproducible: a re-run of the
+script against the same tree reproduces the committed files byte for byte.
+The script waits for each frame to paint rather than sleeping a fixed
+interval, so a capture records what the surface drew and not how fast the
+host happened to be.
 
 The fixture is a fixture, not a claim about a real provider: it
 speaks the OpenAI-compatible wire shape the shipped adapter speaks

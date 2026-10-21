@@ -61,6 +61,27 @@ start_provider() {
     sleep 1
 }
 
+# Wait for the surface to paint. A fixed sleep is a race: on a loaded
+# host the first frame can land after the sleep, and the capture then
+# records an empty pane. Polling the pane for content makes the
+# capture a function of what the surface drew, not of the clock.
+#
+#   wait_for_paint <marker>   the pane must contain the marker
+#   wait_for_paint ""         the pane must be non-blank
+wait_for_paint() {
+    marker="$1"
+    waited=0
+    while [ "$waited" -lt 150 ]; do
+        if tmux capture-pane -t "$SESSION" -p 2>/dev/null | grep -qF -- "$marker"; then
+            return 0
+        fi
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    echo "the surface never painted the expected content ($marker)" >&2
+    return 1
+}
+
 # A project with a few files, so the path completion has something to
 # complete and the fs/read plan has a file to name.
 mkdir -p "$ROOT/project"
@@ -83,7 +104,7 @@ start_surface() {
         -e EVE_PROVIDER_OPENAI_API_KEY=key \
         -e EVE_PROVIDER_OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1" \
         "$EVE"
-    sleep 2
+    wait_for_paint "Ask anything"
 }
 
 start_surface
@@ -92,10 +113,10 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/live-fresh-session.txt"
 # A mistyped command: the error path an operator hits, and the state
 # the operator's own screenshot shows after one.
 tmux send-keys -t "$SESSION" -l "/mo"
-sleep 1
+wait_for_paint "completions"
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-completion-open.txt"
 tmux send-keys -t "$SESSION" Enter
-sleep 1
+wait_for_paint "unknown session command"
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-after-bad-command.txt"
 
 # A turn, and the tool call inside it: the surface while the provider
@@ -120,5 +141,28 @@ sleep 1
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-call-after-escape.txt"
 sleep 9
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-settled.txt"
+
+# The line surface's own suggestion menu. It is a different surface
+# from the one above (`eve chat` is the plain prompt loop), so it gets
+# its own session: the menu is drawn under the line prompt, and it is
+# what F13 is about.
+start_line_surface() {
+    start_provider
+    tmux kill-session -t "$SESSION" 2>/dev/null || true
+    tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$ROOT/project" \
+        -e HOME="$ROOT/home" \
+        -e EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
+        -e EVE_PROVIDER_OPENAI_API_KEY=key \
+        -e EVE_PROVIDER_OPENAI_BASE_URL="http://127.0.0.1:$PORT/v1" \
+        "$EVE" chat "$ROOT/chat"
+    wait_for_paint "eve>"
+}
+
+start_line_surface
+# A slash prefix opens the menu, and the menu is drawn under the
+# prompt as a bare block of names.
+tmux send-keys -t "$SESSION" -l "/"
+wait_for_paint "▌"
+tmux capture-pane -t "$SESSION" -p > "$OUT/live-line-menu.txt"
 
 echo "captured into $OUT"
