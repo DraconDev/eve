@@ -232,7 +232,7 @@ in one pass.
 
 ```sh
 cargo test --workspace --locked --offline   # 1811 passed, 0 failed
-for gate in fmt check clippy clippy-build-scripts lints msrv; do
+for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done
 bash scripts/test-gates.sh                 # 21 negative cases
