@@ -205,7 +205,7 @@ These four records disagree with the code or with the installed Pi:
 3. **The line loop's suggestion menu is not dead history.**
    `docs/design/tui-revival-v0.md` calls the line loop's "static
    4-name prefix-only menu" dead history. The line loop still has one
-   (`crates/eve-cli/src/plain.rs:379-437`): it uses the same ranked
+   (`crates/eve-cli/src/plain.rs:386-437`): it uses the same ranked
    resolver, but it drops the descriptions and lays the candidates out
    in columns.
 4. **The chord inventory differs between the two records.** The
