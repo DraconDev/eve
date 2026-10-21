@@ -31,7 +31,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use eve_frontend::view::{
-    CompletionCandidate, HelpEntry, PaletteCommand, SessionView, StatusSnapshot, ToolStatus,
+    ActivityPhase, CompletionCandidate, HelpEntry, PaletteCommand, SessionView, StatusSnapshot,
+    ToolStatus,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -143,16 +144,49 @@ fn states() -> Vec<State> {
         },
         State {
             name: "tool",
-            intent: "the tool strip, with a running and a finished call",
+            intent: "the tool strip: what each call acted on, and how it ended",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
-                view.set_tool("shell", ToolStatus::Done);
-                view.set_tool("read", ToolStatus::Running);
-                view.set_tool("write", ToolStatus::Failed);
+                view.set_tool_detail("shell", ToolStatus::Done, "cargo test --workspace", "");
+                view.set_tool_detail("read", ToolStatus::Running, "crates/eve-core/src/lib.rs", "");
+                view.set_tool_detail(
+                    "write",
+                    ToolStatus::Failed,
+                    "notes.txt",
+                    "path escapes the plugin root",
+                );
                 view
             },
             width: None,
+        },
+        State {
+            name: "activity",
+            intent: "the run's live state: the phase, what it acts on, and how long it has run",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("run the tests");
+                view.set_activity(
+                    ActivityPhase::Running,
+                    Some("bash/run  cargo test --workspace".to_string()),
+                );
+                view
+            },
+            width: None,
+        },
+        State {
+            name: "activity-narrow",
+            intent: "the live state at 60 columns: the subject gives up columns, the clock does not",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("run the tests");
+                view.set_activity(
+                    ActivityPhase::Running,
+                    Some("bash/run  cargo test --workspace".to_string()),
+                );
+                view
+            },
+            width: Some(60),
         },
         State {
             name: "error",

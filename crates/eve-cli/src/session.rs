@@ -9,8 +9,8 @@
 use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
-    Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView, StartBlock,
-    StatusSnapshot, ToolStatus,
+    ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
+    StartBlock, StatusSnapshot, ToolStatus,
 };
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
@@ -442,6 +442,15 @@ pub(crate) struct ChatExecutor {
     calls: Rc<RefCell<Vec<(String, bool)>>>,
     limits: Rc<RefCell<ShellLimits>>,
     last_output: Rc<RefCell<Vec<u8>>>,
+    /// Why the last call failed, in the executor's own words.
+    ///
+    /// The reason is already produced — the loop writes it into the
+    /// settle frame — and the session threw it away, telling the
+    /// operator to go and read the journal instead of saying it. This
+    /// channel is how the reason reaches the surface: the executor
+    /// has no view and the session has no executor, the same bargain
+    /// `last_output` keeps.
+    last_failure: Rc<RefCell<Option<String>>>,
     /// The edits this executor applied, so the session can record them in
     /// the view and `/diff` has something to show.
     ///
@@ -468,7 +477,22 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         // `last_output` only on grant, and a failed execution must
         // never present the previous turn's text.
         self.last_output.borrow_mut().clear();
+        self.last_failure.borrow_mut().take();
         self.applied_edits.borrow_mut().clear();
+        let outcome = self.run_call(name, args);
+        if let Err(error) = &outcome {
+            *self.last_failure.borrow_mut() = Some(failure_reason(error));
+        }
+        outcome
+    }
+}
+
+impl ChatExecutor {
+    /// The call itself: the work, and nothing about how it failed.
+    ///
+    /// Split from [`eve_loop::ToolExecutor::execute`] so the reason a
+    /// call failed is recorded in one place, whatever arm refused it.
+    fn run_call(&mut self, name: &str, args: &[u8]) -> Result<Vec<u8>, eve_loop::ToolError> {
         // MCP tools dispatch before the loadout check: their names
         // live in the merged loop catalog (so the gate approves them
         // like any cataloged tool), but no loadout owns them.
@@ -609,6 +633,19 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         self.calls.borrow_mut().push((name.to_string(), true));
         *self.last_output.borrow_mut() = output.as_bytes().to_vec();
         Ok(output.into_bytes())
+    }
+}
+
+/// The reason a call failed, in the words the failure carries.
+///
+/// This is the executor's own report — the tool's message, or the
+/// reason the host refused it — and it is the same text the settle
+/// frame journals. The surface can therefore say what happened
+/// instead of pointing at the journal that already says it.
+fn failure_reason(error: &eve_loop::ToolError) -> String {
+    match error {
+        eve_loop::ToolError::Failed(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        eve_loop::ToolError::Unavailable(reason) => (*reason).to_string(),
     }
 }
 
@@ -2098,7 +2135,16 @@ fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
 /// Bounded, lossy-safe detail for a model-originated approval. The
 /// full arguments remain in the call/journal path; this projection is
 /// display-only and must not slice through UTF-8.
+///
+/// The arguments are read as *named* fields when they are a shape
+/// this build knows: the question an operator answers is
+/// `allow bash/run command=sleep 8?`, not `allow bash/run
+/// {"command": "sleep 8"}?`. A shape this build does not read keeps
+/// the raw text, so nothing is lost by not understanding it.
 fn model_call_detail(args: &[u8]) -> String {
+    if let Some(detail) = crate::callargs::detail(args, PERMISSION_DETAIL_MAX) {
+        return detail;
+    }
     let detail = String::from_utf8_lossy(args);
     if detail.len() <= PERMISSION_DETAIL_MAX {
         return detail.into_owned();
@@ -2523,6 +2569,37 @@ impl ChatSession {
         false
     }
 
+    /// Publishes the run's live state: the phase, and what it acts on.
+    ///
+    /// The row is the run's state read live; the status strip below it
+    /// is the session's identity. They are different facts, so they
+    /// are published apart — but from one place, so a phase the strip
+    /// records and a phase the row shows are never two answers to the
+    /// same question.
+    fn publish_activity(&mut self, phase: ActivityPhase, subject: Option<String>) {
+        self.view.set_activity(phase, subject);
+    }
+
+    /// Ends the run's live state: nothing is running any more.
+    fn clear_activity(&mut self) {
+        self.view.clear_activity();
+    }
+
+    /// What a call is acting on, as the live line reads it: the tool's
+    /// name, and the thing it acts on when it has one.
+    ///
+    /// `bash/run` alone names a tool; `bash/run  sleep 8` names the
+    /// work. The subject is derived from the call's own arguments, so
+    /// the row, the live line and the approval question cannot
+    /// disagree about what the call was.
+    fn call_label(name: &str, subject: &str) -> String {
+        if subject.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}  {subject}")
+        }
+    }
+
     fn update_status(&mut self, phase: &str, status: &str) {
         let (provider, model) = self
             .live
@@ -2674,6 +2751,10 @@ pub(crate) struct ChatSession {
     shell_limits: Rc<RefCell<ShellLimits>>,
     /// Rendered output of the last granted escape, for display.
     shell_output: Rc<RefCell<Vec<u8>>>,
+    /// Why the last call failed, as the executor reported it. Read
+    /// right after a call settles, so the surface can say what went
+    /// wrong instead of pointing at the journal.
+    last_failure: Rc<RefCell<Option<String>>>,
     /// Edits the executor applied, drained into the view so `/diff` can
     /// show them. See the executor's field of the same name.
     applied_edits: AppliedEdits,
@@ -2857,6 +2938,7 @@ impl ChatSession {
             cap: SHELL_OUTPUT_MAX,
         }));
         let shell_output: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
+        let last_failure: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let applied_edits: AppliedEdits = Rc::new(RefCell::new(Vec::new()));
         // Project docs resolve against the working dir the user
         // launched from — never the session root, which holds the
@@ -2919,6 +3001,7 @@ impl ChatSession {
             &calls,
             &shell_limits,
             &shell_output,
+            &last_failure,
             &applied_edits,
             &sandbox,
             destructive_ask,
@@ -2976,6 +3059,7 @@ impl ChatSession {
             sandbox,
             shell_limits,
             shell_output,
+            last_failure,
             applied_edits: Rc::clone(&applied_edits),
             pending_tool: None,
             pending_import: None,
@@ -3572,7 +3656,7 @@ impl ChatSession {
         // A line the operator indented by accident is still a command.
         let command = command_line(text);
         if command.starts_with('/') {
-            if self.run_slash(command).quit {
+            if self.run_slash(command, &mut draw).quit {
                 return Ok(None);
             }
         } else {
@@ -3708,7 +3792,7 @@ impl ChatSession {
         // rather than silently ending a queue run.
         let command = command_line(text);
         if command.starts_with('/') {
-            if self.run_slash(command).quit {
+            if self.run_slash(command, &mut draw).quit {
                 return Err("cannot /quit from a headless turn".to_string());
             }
         } else {
@@ -3965,6 +4049,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
@@ -3979,6 +4064,7 @@ impl ChatSession {
             calls,
             shell_limits,
             shell_output,
+            last_failure,
             applied_edits,
             sandbox,
             destructive_ask,
@@ -4026,6 +4112,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -4049,6 +4136,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -4081,6 +4169,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
@@ -4116,6 +4205,7 @@ impl ChatSession {
                 calls,
                 shell_limits,
                 shell_output,
+                last_failure,
                 applied_edits,
                 sandbox,
                 destructive_ask,
@@ -4152,6 +4242,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -4304,6 +4395,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -4327,6 +4419,7 @@ impl ChatSession {
         calls: &Rc<RefCell<Vec<(String, bool)>>>,
         shell_limits: &Rc<RefCell<ShellLimits>>,
         shell_output: &Rc<RefCell<Vec<u8>>>,
+        last_failure: &Rc<RefCell<Option<String>>>,
         applied_edits: &AppliedEdits,
         sandbox: &Rc<RefCell<Sandbox>>,
         destructive_ask: bool,
@@ -4411,6 +4504,7 @@ impl ChatSession {
                 calls: Rc::clone(calls),
                 limits: Rc::clone(shell_limits),
                 last_output: Rc::clone(shell_output),
+                last_failure: Rc::clone(last_failure),
                 applied_edits: Rc::clone(applied_edits),
                 sandbox: Rc::clone(sandbox),
                 loadout_catalog: loadout_catalog.clone(),
@@ -4596,7 +4690,7 @@ impl ChatSession {
                     self.view.clear_banner();
                     let first_line = self.view.lines().len();
                     let first_call = self.calls.borrow().len();
-                    let result = self.run_slash(&line);
+                    let result = self.run_slash(&line, draw);
                     if !result.quit {
                         self.note_dispatch_outcome(first_line, first_call);
                     }
@@ -4683,7 +4777,7 @@ impl ChatSession {
             let first_line = self.view.lines().len();
             let first_call = self.calls.borrow().len();
             if command.starts_with('/') {
-                let result = self.run_slash(command);
+                let result = self.run_slash(command, draw);
                 if result.quit {
                     return result;
                 }
@@ -4983,7 +5077,7 @@ impl ChatSession {
             if !self.journal_prompt(text) {
                 return;
             }
-            self.submit_shell(text, command);
+            self.submit_shell(text, command, draw);
             return;
         }
         // Validate mentions before recording the user note. Refused
@@ -5000,6 +5094,11 @@ impl ChatSession {
         }
         self.refresh_project_docs();
         self.update_status("input", "receiving");
+        // The run is live from here: the live row says so, so a
+        // provider that takes its time is visibly working rather than
+        // visibly hung.
+        let live_model = self.live.as_ref().map(|live| live.model.clone());
+        self.publish_activity(ActivityPhase::Streaming, live_model);
         self.view.push_user(text);
         for mention in &expanded.mentions {
             self.view.push_system(&format!(
@@ -5010,6 +5109,10 @@ impl ChatSession {
             ));
         }
         let context = format!("{}{}", self.docs_prefix(), expanded.text);
+        // Draw here: the provider's first token can be seconds away,
+        // and until it arrives the frame would still show the draft in
+        // the composer — as if the line had never been sent.
+        draw(&self.view);
         let live_selected = self.live.is_some();
         if live_selected {
             self.update_status("provider", "streaming");
@@ -5091,6 +5194,7 @@ impl ChatSession {
                             provider.name, reason
                         ));
                         self.update_status("provider", "blocked");
+                        self.clear_activity();
                         self.persist_ui_state();
                         return;
                     }
@@ -5099,6 +5203,7 @@ impl ChatSession {
                         self.view
                             .show_error(&format!("provider turn failed: {error}"));
                         self.update_status("provider", "failed");
+                        self.clear_activity();
                         self.persist_ui_state();
                         return;
                     }
@@ -5115,6 +5220,11 @@ impl ChatSession {
             // last failure said, the live pair works again.
             self.live_failure = None;
             self.update_status("provider", "received");
+            // The provider is done and the turn is being written down:
+            // say so, because the live line still says the provider is
+            // streaming until the next phase says otherwise.
+            self.publish_activity(ActivityPhase::Settling, None);
+            draw(&self.view);
         }
         let tool_calls = if live_selected {
             match self.register_model_call_ids(&tool_calls) {
@@ -5198,7 +5308,7 @@ impl ChatSession {
         }
         if turn_committed && !tool_calls.is_empty() {
             self.pending_model_calls.extend(tool_calls);
-            if self.process_next_model_call() {
+            if self.process_next_model_call(draw) {
                 self.update_status("journal", "committed");
             }
         }
@@ -5210,13 +5320,18 @@ impl ChatSession {
         } else {
             self.maybe_follow_up_with_pump(draw, pump);
         }
+        // The run is over unless a chain is still going: the row says
+        // what is running, and nothing is running now.
+        if self.followup.is_none() {
+            self.clear_activity();
+        }
         self.persist_ui_state();
     }
 
     /// Dispatches the next model plan and reports whether the whole
     /// remaining queue settled without a refusal, failed commit, or
     /// pending approval.
-    fn process_next_model_call(&mut self) -> bool {
+    fn process_next_model_call(&mut self, draw: &mut dyn FnMut(&ChatView)) -> bool {
         if self.pending_tool.is_some() || self.pending_import.is_some() {
             return false;
         }
@@ -5233,7 +5348,12 @@ impl ChatSession {
             // still visible in the transient tool strip and banner so
             // a model-authored refusal is not mistaken for success —
             // and the chain observes it as a failed result.
-            self.view.set_tool(&plan.name, ToolStatus::Failed);
+            self.view.set_tool_detail(
+                &plan.name,
+                ToolStatus::Failed,
+                &crate::callargs::subject(&plan.name, &plan.args),
+                &reason,
+            );
             self.update_status("tool", "refused");
             self.view.show_error(&reason);
             self.push_tool_result(ToolResult {
@@ -5242,7 +5362,7 @@ impl ChatSession {
                 success: false,
                 output: cap_result_output(&reason),
             });
-            self.process_next_model_call();
+            self.process_next_model_call(draw);
             return false;
         }
         let detail = model_call_detail(&plan.args);
@@ -5298,17 +5418,31 @@ impl ChatSession {
             // gate caches the grant for the session, so the prompt
             // must not read like a single call.
             let destructive = is_destructive_tool_name(&pending.name);
-            self.view.show_permission(
-                &self.pending_tool.as_ref().expect("pending tool").name,
-                &detail,
-                true,
-                destructive,
+            let name = self
+                .pending_tool
+                .as_ref()
+                .expect("pending tool")
+                .name
+                .clone();
+            // The call is waiting, not running: the strip says
+            // "pending", and the prompt beside it says what the call
+            // is. The live row stays out of the way while the prompt
+            // is up — the prompt *is* the state.
+            self.view.set_tool_detail(
+                &name,
+                ToolStatus::Pending,
+                &crate::callargs::subject(
+                    &name,
+                    &self.pending_tool.as_ref().expect("pending tool").args,
+                ),
+                "",
             );
+            self.view.show_permission(&name, &detail, true, destructive);
             return false;
         }
         self.update_status("tool", plan.name.as_str());
-        if self.dispatch_model_plan(&plan.id, &plan.name, &plan.args) {
-            self.process_next_model_call()
+        if self.dispatch_model_plan(&plan.id, &plan.name, &plan.args, draw) {
+            self.process_next_model_call(draw)
         } else {
             // A failed journal/admission turn invalidates the whole
             // un-dispatched suffix. Keep no latent plan that a later
@@ -5330,7 +5464,7 @@ impl ChatSession {
     /// One `!command` escape: a real `tool/shell` call through the
     /// loop's approval gate (never the model). See [`Self::submit_tool`]
     /// for the shared Ask-pause and journaling contract.
-    fn submit_shell(&mut self, text: &str, command: &str) {
+    fn submit_shell(&mut self, text: &str, command: &str, draw: &mut dyn FnMut(&ChatView)) {
         let command = command.trim();
         if command.is_empty() {
             self.view
@@ -5338,7 +5472,12 @@ impl ChatSession {
             return;
         }
         self.view.push_user(text);
-        self.submit_tool(SHELL_TOOL, encode_command(command), command.to_string());
+        self.submit_tool(
+            SHELL_TOOL,
+            encode_command(command),
+            command.to_string(),
+            draw,
+        );
     }
 
     /// One `/edit path :: old :: new` proposal: previews the unified
@@ -5347,7 +5486,7 @@ impl ChatSession {
     /// same gate. The Ask prompt shows the diff; the grant journals
     /// it as the call output. `\\n` sequences decode to newlines so
     /// multi-line anchors survive single-line input.
-    fn submit_edit(&mut self, text: &str, rest: &str) {
+    fn submit_edit(&mut self, text: &str, rest: &str, draw: &mut dyn FnMut(&ChatView)) {
         let mut parts = rest.split(" :: ");
         let (Some(path), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) else {
             self.view
@@ -5400,7 +5539,7 @@ impl ChatSession {
             json_escape(&edit.new)
         )
         .into_bytes();
-        self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview));
+        self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview), draw);
     }
 
     /// Reserve provider-originated call ids before any plan can enter
@@ -5538,7 +5677,13 @@ impl ChatSession {
     /// record line — the loop itself journals nothing on deny
     /// (pinned core invariant), so the session transcripts the
     /// decision exactly once.
-    fn submit_tool(&mut self, name: &str, args: Vec<u8>, detail: String) {
+    fn submit_tool(
+        &mut self,
+        name: &str,
+        args: Vec<u8>,
+        detail: String,
+        draw: &mut dyn FnMut(&ChatView),
+    ) {
         use eve_plugin_api::approval::PolicyRule;
         // Sandbox first: refusal precedes approval, so a denied
         // call never prompts and never writes an audit row — the
@@ -5585,7 +5730,7 @@ impl ChatSession {
             self.view.show_permission(name, &detail, true, destructive);
             return;
         }
-        self.dispatch_tool(name, &args);
+        self.dispatch_tool(name, &args, draw);
     }
 
     /// Answers a pending Ask prompt: `y` seeds one approval and
@@ -5624,12 +5769,12 @@ impl ChatSession {
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
                     let committed = if let Some(id) = pending.id.as_deref() {
                         if pending.model_origin {
-                            self.dispatch_model_plan(id, &pending.name, &pending.args)
+                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw)
                         } else {
-                            self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw)
                         }
                     } else {
-                        self.dispatch_tool(&pending.name, &pending.args);
+                        self.dispatch_tool(&pending.name, &pending.args, draw);
                         true
                     };
                     // The consult happened under the pin; settle takes it
@@ -5637,7 +5782,7 @@ impl ChatSession {
                     self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
-                            if self.process_next_model_call() {
+                            if self.process_next_model_call(draw) {
                                 self.update_status("journal", "committed");
                             }
                         } else {
@@ -5659,12 +5804,12 @@ impl ChatSession {
                     }));
                     let committed = if let Some(id) = pending.id.as_deref() {
                         if pending.model_origin {
-                            self.dispatch_model_plan(id, &pending.name, &pending.args)
+                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw)
                         } else {
-                            self.dispatch_tool_with_id(id, &pending.name, &pending.args)
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw)
                         }
                     } else {
-                        self.dispatch_tool(&pending.name, &pending.args);
+                        self.dispatch_tool(&pending.name, &pending.args, draw);
                         true
                     };
                     // Denial consulted under the pin; the pin comes down
@@ -5672,7 +5817,7 @@ impl ChatSession {
                     self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
-                            if self.process_next_model_call() {
+                            if self.process_next_model_call(draw) {
                                 self.update_status("journal", "committed");
                             }
                         } else {
@@ -5715,7 +5860,7 @@ impl ChatSession {
                     // ends with no follow-up — while the remaining
                     // queue still drains as before.
                     self.end_chain();
-                    if self.process_next_model_call() {
+                    if self.process_next_model_call(draw) {
                         self.update_status("journal", "committed");
                     }
                 }
@@ -5743,7 +5888,7 @@ impl ChatSession {
     /// the cause, and an unjournaled assistant line would diverge
     /// `/diff`. Denials journal the approval record as their own
     /// turn and show it back verbatim so view and journal converge.
-    fn dispatch_tool(&mut self, name: &str, args: &[u8]) {
+    fn dispatch_tool(&mut self, name: &str, args: &[u8], draw: &mut dyn FnMut(&ChatView)) {
         // Provider ids live in the same durable call namespace. Keep
         // generated ids clear of a reserved provider id even when it
         // happens to look like the local `call-N` shape.
@@ -5754,19 +5899,40 @@ impl ChatSession {
                 break candidate;
             }
         };
-        self.dispatch_tool_with_id(&call_id, name, args);
+        self.dispatch_tool_with_id(&call_id, name, args, draw);
     }
 
     /// Dispatches one call and reports whether its turn committed.
     /// Model-originated queues stop at the first failed commit so a
     /// later suffix cannot execute after a writer/admission failure.
-    fn dispatch_tool_with_id(&mut self, call_id: &str, name: &str, args: &[u8]) -> bool {
+    fn dispatch_tool_with_id(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        args: &[u8],
+        draw: &mut dyn FnMut(&ChatView),
+    ) -> bool {
         // Approval records are session-global and have no call-id field;
         // snapshot the log so this dispatch can only attribute the
         // record it actually causes.  A cancelled/failed run must not
         // inherit a previous call's grant or output.
         let approval_start = self.agent_loop.approval_log().len();
         self.shell_output.borrow_mut().clear();
+        // The call is about to run: the strip says so, and the live row
+        // names what is running. Both come from the call's own
+        // arguments, so the row and the question agree.
+        let subject = crate::callargs::subject(name, args);
+        self.view
+            .set_tool_detail(name, ToolStatus::Running, &subject, "");
+        self.publish_activity(
+            ActivityPhase::Running,
+            Some(Self::call_label(name, &subject)),
+        );
+        // Draw before the call blocks: the call runs in a subprocess
+        // and the frame is not redrawn until it settles, so without
+        // this the operator watches the previous phase's row for the
+        // whole call.
+        draw(&self.view);
         self.queue.borrow_mut().push_back(ProviderEvent::ToolCall {
             id: call_id.to_string(),
             name: name.to_string(),
@@ -5795,9 +5961,18 @@ impl ChatSession {
             Some(record) if record.decision.is_grant() => {
                 let output = self.shell_output.borrow().clone();
                 if output.is_empty() {
-                    self.view.push_system(&format!(
-                        "{name} failed: executor refused (cause in the journaled settle frame)"
-                    ));
+                    // The reason is the executor's own: the settle frame
+                    // journals it, and the surface used to point at the
+                    // journal instead of saying it. Say it.
+                    let reason = self.last_failure.borrow_mut().take();
+                    self.view
+                        .set_tool_reason(name, reason.as_deref().unwrap_or(""));
+                    self.view.push_system(&match &reason {
+                        Some(reason) => format!("{name} failed: {reason}"),
+                        None => format!(
+                            "{name} failed: executor refused (cause in the journaled settle frame)"
+                        ),
+                    });
                     return true;
                 }
                 let output = String::from_utf8_lossy(&output).into_owned();
@@ -5925,6 +6100,7 @@ impl ChatSession {
         output: &[u8],
         verdict: Option<(String, bool)>,
         record: Option<eve_plugin_api::approval::ApprovalRecord>,
+        reason: Option<&str>,
     ) -> (bool, String) {
         match (verdict, record) {
             (Some((seen, true)), _) if seen == name => {
@@ -5936,7 +6112,12 @@ impl ChatSession {
             ),
             _ => (
                 false,
-                format!("{name} failed: executor refused (cause in the journaled settle frame)"),
+                match reason {
+                    Some(reason) => format!("{name} failed: {reason}"),
+                    None => format!(
+                        "{name} failed: executor refused (cause in the journaled settle frame)"
+                    ),
+                },
             ),
         }
     }
@@ -5948,10 +6129,16 @@ impl ChatSession {
     /// user-visible reason. Reports whether the turn committed —
     /// a failed commit leaves the plan unsettled, so the caller
     /// ends the chain instead of queuing a follow-up.
-    fn dispatch_model_plan(&mut self, id: &str, name: &str, args: &[u8]) -> bool {
+    fn dispatch_model_plan(
+        &mut self,
+        id: &str,
+        name: &str,
+        args: &[u8],
+        draw: &mut dyn FnMut(&ChatView),
+    ) -> bool {
         let calls_start = self.calls.borrow().len();
         let approvals_start = self.agent_loop.approval_log().len();
-        if !self.dispatch_tool_with_id(id, name, args) {
+        if !self.dispatch_tool_with_id(id, name, args, draw) {
             return false;
         }
         let verdict = self.calls.borrow().get(calls_start).cloned();
@@ -5964,7 +6151,11 @@ impl ChatSession {
         }
         let output = self.shell_output.borrow().clone();
         let record = self.agent_loop.approval_log().get(approvals_start).cloned();
-        let (success, text) = Self::plan_result(name, &output, verdict, record);
+        // The executor's own reason, when it gave one: the model reads
+        // the same cause the operator reads, so it can adapt instead of
+        // being told to go and read the journal.
+        let reason = self.last_failure.borrow_mut().take();
+        let (success, text) = Self::plan_result(name, &output, verdict, record, reason.as_deref());
         self.push_tool_result(ToolResult {
             call_id: id.to_string(),
             name: name.to_string(),
@@ -5981,6 +6172,7 @@ impl ChatSession {
     /// that is left is to drop the chain so no later input resumes it.
     fn end_chain(&mut self) {
         self.followup = None;
+        self.clear_activity();
     }
 
     /// Runs due follow-up rounds. The chain advances only when
@@ -6030,6 +6222,10 @@ impl ChatSession {
             }
             self.update_status("provider", "streaming");
             self.view.begin_assistant();
+            // The chain's model is the live one — the check below proves
+            // it — and naming it here keeps the live row's subject from
+            // borrowing the provider the streaming call holds.
+            self.publish_activity(ActivityPhase::Streaming, Some(model.clone()));
             let live = self.live.as_ref().expect("provider checked");
             // The chain is priced and journaled under the model it seeded
             // with, so it must also be *streamed* by that model: a `/model`
@@ -6161,7 +6357,7 @@ impl ChatSession {
                 return;
             }
             self.pending_model_calls.extend(outcome.tool_calls);
-            if self.process_next_model_call() {
+            if self.process_next_model_call(draw) {
                 self.update_status("journal", "committed");
             }
         }
@@ -6232,7 +6428,7 @@ impl ChatSession {
     /// usual redraw answer. The quit signal travels the same channel
     /// a key uses, so a slash command cannot ask to exit without the
     /// caller seeing it.
-    fn run_slash(&mut self, line: &str) -> KeyResult {
+    fn run_slash(&mut self, line: &str, draw: &mut dyn FnMut(&ChatView)) -> KeyResult {
         // A slash line never reaches `submit`, so the pending-approval
         // refusal lives here too: a dispatch queued by a slash command
         // while the modal owns the input would otherwise bypass the
@@ -6332,7 +6528,7 @@ impl ChatSession {
             CommandId::Trust => self.cmd_trust(invocation.args.first().map(String::as_str)),
             CommandId::Edit => {
                 let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
-                self.submit_edit(line, rest);
+                self.submit_edit(line, rest, draw);
             }
             CommandId::Checkpoint => {
                 self.cmd_checkpoint(invocation.args.first().map(String::as_str))
@@ -6824,6 +7020,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -8789,6 +8986,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -9058,6 +9256,7 @@ impl ChatSession {
             &self.calls,
             &self.shell_limits,
             &self.shell_output,
+            &self.last_failure,
             &self.applied_edits,
             &self.sandbox,
             self.destructive_ask,
@@ -11077,7 +11276,8 @@ mod tests {
         // and the driver turns that into a leave.
         let dir = scratch();
         let mut idle = session(&dir, None);
-        let result = idle.run_slash("/quit");
+        let mut noop_draw = |_: &ChatView| {};
+        let result = idle.run_slash("/quit", &mut noop_draw);
         assert!(
             result.quit,
             "/quit is the explicit separate action: it leaves"
@@ -11256,7 +11456,8 @@ mod tests {
         let mut chat = session(&dir, None);
         let target = dir.join("import-me.jsonl");
         std::fs::write(&target, b"line one\nline two\nline three\n").expect("file");
-        chat.run_slash(&format!("/import {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/import {}", target.display()), &mut noop);
         assert!(
             chat.view.permission().is_some(),
             "the import prompt is open before Esc is delivered"
@@ -12053,7 +12254,8 @@ mod tests {
         let project = scratch();
         let mut chat = session(&dir, None);
         chat.project_dir = project.clone();
-        chat.run_slash("/policy ask");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/policy ask", &mut noop);
         assert!(
             chat.view.banner().is_none(),
             "ask-first policy applies: {banner:?}",
@@ -12062,7 +12264,12 @@ mod tests {
         let target = project.join("notes.txt");
         std::fs::write(&target, "before\n").expect("fixture file");
 
-        chat.run_slash(&format!("/edit {} :: before :: after", target.display()));
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash(
+            &format!("/edit {} :: before :: after", target.display()),
+            &mut noop,
+        );
         assert!(
             chat.view.permission().is_some(),
             "the first call is waiting for an approval"
@@ -12078,7 +12285,11 @@ mod tests {
             "a second line is refused, not admitted, and the reason names the blocker"
         );
         chat.view.clear_banner();
-        chat.run_slash(&format!("/edit {} :: before :: later", target.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(
+            &format!("/edit {} :: before :: later", target.display()),
+            &mut noop,
+        );
         assert!(
             chat.view
                 .banner()
@@ -12086,7 +12297,8 @@ mod tests {
             "a second destructive call is refused, and the reason names the blocker"
         );
         chat.view.clear_banner();
-        chat.run_slash("/checkpoint sneaky");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/checkpoint sneaky", &mut noop);
         assert!(
             chat.view.banner().is_some(),
             "slashes are gated too while the modal owns the input"
@@ -12105,13 +12317,15 @@ mod tests {
             chat.view.permission().is_none(),
             "the answer settled the call"
         );
-        chat.run_slash("/policy allow");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/policy allow", &mut noop);
         assert!(
             chat.view.banner().is_none(),
             "the next submit is admitted: {banner:?}",
             banner = chat.view.banner()
         );
-        chat.run_slash("/checkpoint after");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/checkpoint after", &mut noop);
         assert!(
             chat.view.banner().is_none(),
             "a plain line submits again: {banner:?}",
@@ -13615,7 +13829,8 @@ mod tests {
             "/styles list",
             "/styles solarized",
         ] {
-            chat.run_slash(spelling);
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash(spelling, &mut noop);
             assert!(
                 system_lines(&chat)
                     .iter()
@@ -13637,7 +13852,8 @@ mod tests {
         let mut chat = session(&dir, None);
         let before = chat.agent_loop.session_id().clone();
         chat.view.push_user("what came before");
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
 
         assert_ne!(
             chat.agent_loop.session_id().as_str(),
@@ -13682,11 +13898,15 @@ mod tests {
         let root_a = project.join(".eve-chat");
         std::fs::create_dir_all(&root_a).expect("first root exists");
         let mut chat = session(&root_a, None);
-        chat.run_slash("/name first");
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/name first", &mut noop);
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
         let root_b = chat.root.clone();
-        chat.run_slash("/name second");
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/name second", &mut noop);
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
         let root_c = chat.root.clone();
         drop(chat);
         std::fs::write(project.join("notes.txt"), "not a session").expect("decoy file");
@@ -13715,7 +13935,8 @@ mod tests {
 
         // The exposure: `/session` prints the inventory rows.
         let mut back = session(&root_c, None);
-        back.run_slash("/session");
+        let mut noop_draw = |_: &ChatView| {};
+        back.run_slash("/session", &mut noop_draw);
         let systems = system_lines(&back);
         assert!(
             systems
@@ -13747,7 +13968,8 @@ mod tests {
         std::fs::create_dir_all(&root_b).expect("second root exists");
         {
             let mut first = session(&root_a, None);
-            first.run_slash("/name first");
+            let mut noop_draw = |_: &ChatView| {};
+            first.run_slash("/name first", &mut noop_draw);
         }
         {
             let _ = session(&root_b, None);
@@ -13800,7 +14022,8 @@ mod tests {
         );
 
         // The held session stays usable and lists its own project.
-        held.run_slash("/session");
+        let mut noop_draw = |_: &ChatView| {};
+        held.run_slash("/session", &mut noop_draw);
         assert!(
             system_lines(&held)
                 .iter()
@@ -13849,12 +14072,15 @@ mod tests {
         {
             let mut chat = session(&root_a, None);
             type_line(&mut chat, "hello from a");
-            chat.run_slash("/name t11alpha");
-            chat.run_slash("/new");
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash("/name t11alpha", &mut noop);
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash("/new", &mut noop);
             root_b = chat.root.clone();
             id_b = chat.agent_loop.session_id().as_str().to_string();
             type_line(&mut chat, "hello from b");
-            chat.run_slash("/name t11beta");
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash("/name t11beta", &mut noop);
         }
         let id_a = "chat";
         let mut chat = session(&root_a, None);
@@ -14026,7 +14252,8 @@ mod tests {
         // Bare `/review` falls through to the registry: no builtin
         // owns it, so the registry's `unknown` error names the
         // shape of the failure. T12 reserves the bare namespace.
-        chat.run_slash("/review");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/review", &mut noop);
         let banner = banner_text(&chat);
         assert!(
             banner.contains("unknown session command"),
@@ -14225,7 +14452,8 @@ mod tests {
         let root = dir.join("root");
         std::fs::create_dir_all(&root).expect("session root exists");
         let mut chat = session(&root, None);
-        chat.run_slash("/help");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/help", &mut noop);
 
         // Overlay: HelpView entries carry the contrib row with the
         // same markers the registry's builtins use, so a future
@@ -14350,14 +14578,17 @@ mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         let before = chat.agent_loop.session_id().clone();
-        chat.run_slash("/status");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/status", &mut noop);
         let (live, _) = eve_core::segments::sessions_in_dir(&dir.join("segments"));
         assert!(
             live.iter().any(|session| session == &before),
             "the old session {before} is on disk before `/new`: {live:?}"
         );
 
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash("/new", &mut noop);
         let after_root = chat.root.clone();
         let after_session = chat.agent_loop.session_id().clone();
         // The previous root still has its journal, and `eve list`
@@ -14393,7 +14624,8 @@ mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         chat.view.push_user("before the swap");
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
         let new_root = chat.root.clone();
         assert_ne!(new_root, dir.as_path(), "`/new` opened a sibling root");
         drop(chat);
@@ -14457,9 +14689,11 @@ mod tests {
     fn new_twice_allocates_two_distinct_session_ids() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
         let first = chat.agent_loop.session_id().clone();
-        chat.run_slash("/new");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/new", &mut noop);
         let second = chat.agent_loop.session_id().clone();
         assert_ne!(first, second, "each /new takes a fresh identity");
     }
@@ -14482,7 +14716,9 @@ mod tests {
         let expected_messages = chat.view.lines().len();
         let expected_turns = chat.agent_loop.next_turn() as usize;
 
-        chat.run_slash("/session");
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash("/session", &mut noop);
 
         let transcript = chat.view.copy_text();
         let line = transcript
@@ -14527,10 +14763,13 @@ mod tests {
     fn name_set_and_echo_round_trip() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/name dracon");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/name dracon", &mut noop);
         assert_eq!(chat.name, "dracon", "the setter stored the name");
 
-        chat.run_slash("/name");
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash("/name", &mut noop);
         let text = chat.view.copy_text();
         let echoed = text
             .lines()
@@ -14553,7 +14792,8 @@ mod tests {
         let dir = scratch();
         {
             let mut chat = session(&dir, None);
-            chat.run_slash("/name dracon");
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash("/name dracon", &mut noop);
         }
         let reopened = session(&dir, None);
         assert_eq!(
@@ -14574,7 +14814,8 @@ mod tests {
         let mut chat = session(&dir, None);
         let cap = eve_core::session_state::MAX_STATE_STRING_BYTES;
         let oversize = "a".repeat(cap + 1);
-        chat.run_slash(&format!("/name {oversize}"));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/name {oversize}"), &mut noop);
         assert!(
             chat.name.is_empty(),
             "a too-long name must not be stored: name={:?}",
@@ -14597,7 +14838,8 @@ mod tests {
     fn copy_with_no_assistant_message_says_so() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/copy");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/copy", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("no assistant message yet"),
@@ -14622,14 +14864,16 @@ mod tests {
     fn copy_in_headless_mode_emits_no_osc52() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/copy"); // empty
-                                 // Simulate an assistant turn by pushing one into the view
-                                 // directly; the session harness's `run_slash` is the
-                                 // surface path, but the view is the source of truth.
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/copy", &mut noop); // empty
+                                            // Simulate an assistant turn by pushing one into the view
+                                            // directly; the session harness's `run_slash` is the
+                                            // surface path, but the view is the source of truth.
         chat.view.push_user("ask");
         chat.view.begin_assistant();
         chat.view.append_chunk("the answer is 42");
-        chat.run_slash("/copy");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/copy", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("copy: returned (16 bytes)"),
@@ -14665,7 +14909,8 @@ mod tests {
         chat.view.push_user("ask again");
         chat.view.begin_assistant();
         chat.view.append_chunk("second answer");
-        chat.run_slash("/copy");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/copy", &mut noop);
         let text = chat.view.copy_text();
         // The transcript must show the latest assistant text in
         // the role line and the copy report in the sys line.
@@ -14715,7 +14960,8 @@ mod tests {
         let dir = scratch();
         let session_id = {
             let mut chat = session(&dir, None);
-            chat.run_slash("/export");
+            let mut noop = |_: &ChatView| {};
+            chat.run_slash("/export", &mut noop);
             let text = chat.view.copy_text();
             assert!(
                 text.contains("export: wrote 0 record(s)"),
@@ -14748,7 +14994,8 @@ mod tests {
         // is the contract `export_to_an_existing_path_is_refused`
         // pins on its own.
         std::fs::remove_file(&expected).unwrap();
-        reopened.run_slash("/export");
+        let mut noop_draw = |_: &ChatView| {};
+        reopened.run_slash("/export", &mut noop_draw);
         let text = reopened.view.copy_text();
         assert!(
             text.contains(&format!("wrote 0 record(s) to {}", expected.display())),
@@ -14764,12 +15011,14 @@ mod tests {
     fn export_to_an_existing_path_is_refused() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/export");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export", &mut noop);
         // Write a sentinel byte into the file. If the second
         // export were to overwrite, the sentinel would be gone.
         let out = default_export_path(&dir);
         std::fs::write(&out, b"SENTINEL\n").unwrap();
-        chat.run_slash("/export");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("refusing to overwrite"),
@@ -14788,7 +15037,8 @@ mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         let target = outside_the_root(&dir).join("my-export.jsonl");
-        chat.run_slash(&format!("/export {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/export {}", target.display()), &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains(&format!("wrote 0 record(s) to {}", target.display())),
@@ -14810,7 +15060,8 @@ mod tests {
     fn export_into_the_session_root_is_refused_and_keeps_the_session_openable() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/export inside.jsonl");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export inside.jsonl", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("inside the session root") && text.contains("refuses to open"),
@@ -14827,7 +15078,8 @@ mod tests {
         drop(chat);
         // Reopening is what the defect broke, so it is the proof.
         let mut reopened = session(&dir, None);
-        reopened.run_slash("/export");
+        let mut noop_draw = |_: &ChatView| {};
+        reopened.run_slash("/export", &mut noop_draw);
         assert!(
             reopened
                 .view
@@ -14850,7 +15102,11 @@ mod tests {
         let outside = outside_the_root(&dir);
         let link = outside.join("into-root");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        chat.run_slash(&format!("/export {}", link.join("sneaky.jsonl").display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(
+            &format!("/export {}", link.join("sneaky.jsonl").display()),
+            &mut noop,
+        );
         let text = chat.view.copy_text();
         assert!(
             text.contains("inside the session root"),
@@ -14880,7 +15136,8 @@ mod tests {
     fn an_export_outside_the_root_leaves_no_foreign_name_in_the_root() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/export");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export", &mut noop);
         drop(chat);
         let offenders: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -14933,7 +15190,8 @@ mod tests {
             "../{}-explicit/dotdot-target/dotdot.jsonl",
             dir.file_name().unwrap().to_string_lossy()
         );
-        chat.run_slash(&format!("/export {traversal}"));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/export {traversal}"), &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains(&format!("wrote 0 record(s) to {}", target.display())),
@@ -15068,7 +15326,8 @@ mod tests {
         // run /export. The report must say it wrote the same
         // count that count_records reports for the journal.
         let mut chat = session(&dir, None);
-        chat.run_slash("/export");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/export", &mut noop);
         let text = chat.view.copy_text();
         let expected_count =
             eve_core::export::count_records(&segdir, &session_id).expect("count_records runs");
@@ -15086,7 +15345,8 @@ mod tests {
     fn import_with_no_argument_shows_a_usage_error() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/import");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/import", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("usage: /import <path>"),
@@ -15122,7 +15382,8 @@ mod tests {
 
         let mut chat = session(&dir, None);
         let outside_arg = outside.to_string_lossy().into_owned();
-        chat.run_slash(&format!("/import {outside_arg}"));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/import {outside_arg}"), &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("escapes the session root"),
@@ -15142,7 +15403,8 @@ mod tests {
     fn import_rejects_a_missing_file() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/import no-such-file.jsonl");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/import no-such-file.jsonl", &mut noop);
         let text = chat.view.copy_text();
         assert!(
             text.contains("no-such-file.jsonl"),
@@ -15176,7 +15438,8 @@ mod tests {
         let mut chat = session(&dir, None);
         let target = dir.join("import-me.jsonl");
         std::fs::write(&target, b"line one\nline two\nline three\n").unwrap();
-        chat.run_slash(&format!("/import {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/import {}", target.display()), &mut noop);
         let prompt = chat
             .view
             .permission()
@@ -15208,7 +15471,9 @@ mod tests {
         let target = dir.join("import-yes.jsonl");
         std::fs::write(&target, b"alpha\nbeta\ngamma\n").unwrap();
 
-        chat.run_slash(&format!("/import {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash(&format!("/import {}", target.display()), &mut noop);
         // A key the import prompt is not interested in
         // before the answer is a no-op: the prompt stays
         // open.
@@ -15246,7 +15511,9 @@ mod tests {
         let outside = outside_parent.join(format!("import-swap-outside-{}", std::process::id()));
         std::fs::write(&outside, b"swapped-in\n").unwrap();
 
-        chat.run_slash(&format!("/import {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+
+        chat.run_slash(&format!("/import {}", target.display()), &mut noop);
         assert!(
             chat.view.permission().is_some(),
             "the prompt is open while the file is staged"
@@ -15289,7 +15556,8 @@ mod tests {
         // opens empty; the sentinel guarantees there is
         // something to leave behind.
         chat.view.push_system("BEFORE-IMPORT");
-        chat.run_slash(&format!("/import {}", target.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(&format!("/import {}", target.display()), &mut noop);
         assert!(
             chat.view.permission().is_some(),
             "the prompt is open after /import"
@@ -15387,7 +15655,8 @@ mod tests {
         )
         .expect("asset writes");
         let _guard = ScopedEnv::set("EVE_CHAT_COMMANDS_DIR", &scope);
-        chat.run_slash("/reload");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/reload", &mut noop);
         assert!(
             chat.view
                 .palette_commands()
@@ -15465,7 +15734,8 @@ mod tests {
         let dir = scratch();
         let mut chat = session(&dir, None);
         let before = chat.view.copy_text();
-        chat.run_slash("/hotkeys");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/hotkeys", &mut noop);
         let after = chat.view.copy_text();
         let added: Vec<&str> = after
             .lines()
@@ -15551,7 +15821,8 @@ mod tests {
     fn reload_posts_its_own_line() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/reload");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/reload", &mut noop);
         assert!(
             system_lines(&chat)
                 .iter()
@@ -15613,7 +15884,8 @@ mod tests {
     fn quit_reports_the_request_through_the_key_channel() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        let result = chat.run_slash("/quit");
+        let mut noop_draw = |_: &ChatView| {};
+        let result = chat.run_slash("/quit", &mut noop_draw);
         assert!(result.quit, "/quit must ask the driver to leave");
         assert!(
             !result.redraw,
@@ -15628,7 +15900,8 @@ mod tests {
     fn an_ordinary_slash_command_keeps_the_surface_open() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        let result = chat.run_slash("/status");
+        let mut noop_draw = |_: &ChatView| {};
+        let result = chat.run_slash("/status", &mut noop_draw);
         assert!(
             !result.quit,
             "/status must not ask to leave; quit is a key-level answer"
@@ -15640,7 +15913,8 @@ mod tests {
     fn styles_answers_a_theme_name_with_the_line_session_note() {
         let dir = scratch();
         let mut chat = session(&dir, None);
-        chat.run_slash("/styles solarized");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/styles solarized", &mut noop);
         assert!(
             system_lines(&chat)
                 .iter()
@@ -18234,7 +18508,8 @@ mod tests {
         let mut chat = session(&dir, Some(mock_live("m1")));
         // Write a stored name via /name so the session has a saved
         // name to apply.
-        chat.run_slash("/name apply-ui-state");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/name apply-ui-state", &mut noop);
         // Build a state that differs from the just-applied one
         // (empty name) so the function actually fires the notice.
         let state = eve_core::session_state::SessionState {
@@ -18965,6 +19240,7 @@ mod tests {
                 cap: 64,
             })),
             last_output: Rc::clone(&output),
+            last_failure: Rc::new(RefCell::new(None)),
             applied_edits: Rc::new(RefCell::new(Vec::new())),
             sandbox: Rc::new(RefCell::new(Sandbox {
                 level: SandboxLevel::Off,
@@ -19029,7 +19305,8 @@ mod tests {
                 name: "bash/run".to_string(),
                 args: br#"{"command":"echo nope"}"#.to_vec(),
             });
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         assert_eq!(session.agent_loop.approval_log().len(), approval_before);
         assert!(session.queue.borrow().is_empty());
         assert!(session
@@ -20926,7 +21203,8 @@ mod tests {
         session
             .pending_model_calls
             .push_back(plan("provider-call-b", &second_file, "two", "TWO"));
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         assert_eq!(
             session.view.permission().expect("model edit asks").tool,
             EDIT_TOOL
@@ -20973,6 +21251,96 @@ mod tests {
             .find("provider-call-b")
             .expect("second id journaled");
         assert!(first_at < second_at, "provider order is durable");
+    }
+
+    /// The run's live state: the surface names the phase while the
+    /// run is going, and the state is gone when it is over.
+    ///
+    /// The draw callback is the operator's window: it sees the frame
+    /// as the surface drew it, so a state that is published and never
+    /// drawn is a state the operator never saw.
+    #[test]
+    fn a_turn_publishes_its_live_state_while_it_runs_and_ends_it_afterwards() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        let mut seen: Vec<Option<ActivityPhase>> = Vec::new();
+        let mut draw = |view: &ChatView| {
+            seen.push(view.activity().map(|activity| activity.phase));
+        };
+        for character in "hello".chars() {
+            session.handle_key(key(character), &mut draw);
+        }
+        session.handle_key(special(InputKey::Enter), &mut draw);
+        assert!(
+            seen.iter().flatten().count() > 0,
+            "the frame showed the run's state while it ran: {seen:?}"
+        );
+        assert!(
+            session.view.activity().is_none(),
+            "the state is gone when the run is over"
+        );
+    }
+
+    /// A call says what it acted on, and a refusal says why.
+    ///
+    /// The reason used to be a signpost: the surface said "the cause
+    /// is in the journal" while holding the cause. The operator reads
+    /// the reason now, and so does the model.
+    #[test]
+    fn a_refused_call_carries_its_own_reason() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        // Read-only refuses the shell before it runs, with a reason.
+        session.sandbox.borrow_mut().level = SandboxLevel::ReadOnly;
+        session
+            .pending_model_calls
+            .push_back(crate::turn::ToolCallPlan {
+                id: "call-read-only".to_string(),
+                name: SHELL_TOOL.to_string(),
+                args: br#"{"command":"printf hi"}"#.to_vec(),
+            });
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
+        let row = session.view.tools().first().expect("a tool row");
+        assert_eq!(row.name, SHELL_TOOL, "the call is on the strip");
+        assert_eq!(
+            row.subject, "printf hi",
+            "the row says what the call acted on"
+        );
+        assert_eq!(row.status, ToolStatus::Failed, "the call failed");
+        assert!(
+            row.reason.contains("read-only"),
+            "the row carries the reason the call was refused: {row:?}"
+        );
+        assert!(
+            banner_text(&session).contains("read-only"),
+            "and the banner says it too: {}",
+            banner_text(&session)
+        );
+    }
+
+    /// The model reads the same reason the operator does.
+    ///
+    /// A model told "the cause is in the journal" cannot adapt; a
+    /// model told the cause can try something else.
+    #[test]
+    fn the_model_reads_the_reason_the_call_was_refused_for() {
+        let (success, text) = ChatSession::plan_result(
+            "fs/read",
+            b"",
+            Some(("fs/read".to_string(), false)),
+            None,
+            Some("path escapes the plugin root"),
+        );
+        assert!(!success, "a refused call is a failure: {text:?}");
+        assert!(
+            text.contains("path escapes the plugin root"),
+            "the model reads the reason: {text}"
+        );
+        assert!(
+            !text.contains("journal"),
+            "and is not sent to a journal it cannot read: {text}"
+        );
     }
 
     #[test]
@@ -21040,7 +21408,8 @@ mod tests {
                 name: SHELL_TOOL.to_string(),
                 args: br#"{"command":"printf model-ask-ran"}"#.to_vec(),
             });
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         let prompt = session.view.permission().expect("model Ask prompts");
         assert_eq!(prompt.tool, SHELL_TOOL);
         let mut noop = |_: &ChatView| {};
@@ -21073,7 +21442,8 @@ mod tests {
                 name: SHELL_TOOL.to_string(),
                 args: br#"{"command":"printf must-not-run"}"#.to_vec(),
             });
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Char('n')), &mut noop, &mut NullPump);
@@ -21106,7 +21476,8 @@ mod tests {
                     args: format!("{{\"command\":\"{command}\"}}").into_bytes(),
                 });
         }
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Esc), &mut noop, &mut NullPump);
@@ -21146,7 +21517,8 @@ mod tests {
                 });
         }
         session.agent_loop.cancel();
-        session.process_next_model_call();
+        let mut noop = |_: &ChatView| {};
+        session.process_next_model_call(&mut noop);
         assert!(
             session.pending_model_calls.is_empty(),
             "a non-committed dispatch must not leave latent plans behind"
@@ -21169,7 +21541,8 @@ mod tests {
         let first_args = String::from_utf8_lossy(&args)
             .replace("PLACEHOLDER", &file.display().to_string())
             .into_bytes();
-        session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args);
+        let mut noop = |_: &ChatView| {};
+        session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args, &mut noop);
         assert!(session
             .view
             .lines()
@@ -21177,7 +21550,12 @@ mod tests {
             .any(|line| line.role == Role::Assistant && line.text.contains("after")));
         let approval_count = session.agent_loop.approval_log().len();
         session.agent_loop.cancel();
-        assert!(!session.dispatch_tool_with_id("cancelled-call", EDIT_TOOL, &first_args));
+        assert!(!session.dispatch_tool_with_id(
+            "cancelled-call",
+            EDIT_TOOL,
+            &first_args,
+            &mut noop
+        ));
         assert_eq!(
             session.agent_loop.approval_log().len(),
             approval_count,
@@ -22854,13 +23232,18 @@ mod tests {
         chat.project_dir = project.clone();
         let file = project.join("approved.txt");
         std::fs::write(&file, "before\n").expect("fixture");
-        chat.run_slash("/policy ask");
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash("/policy ask", &mut noop);
         assert!(
             chat.view.banner().is_none(),
             "policy applies: {banner:?}",
             banner = chat.view.banner()
         );
-        chat.run_slash(&format!("/edit {} :: before :: after", file.display()));
+        let mut noop = |_: &ChatView| {};
+        chat.run_slash(
+            &format!("/edit {} :: before :: after", file.display()),
+            &mut noop,
+        );
         assert!(
             chat.view.permission().is_some(),
             "the edit asked for approval"
@@ -24158,6 +24541,7 @@ mod tests {
             b"someone else's output",
             Some(("tool/edit".to_string(), true)),
             Some(grant),
+            None,
         );
         assert!(
             !success,
@@ -24180,9 +24564,10 @@ mod tests {
             b"",
             Some(("tool/edit".to_string(), false)),
             None,
+            None,
         );
         assert!(!success, "a foreign failure is a failure too");
-        let (success, _) = ChatSession::plan_result("tool/shell", b"", None, None);
+        let (success, _) = ChatSession::plan_result("tool/shell", b"", None, None, None);
         assert!(
             !success,
             "and no verdict at all is a refusal, never a success"
@@ -24195,6 +24580,7 @@ mod tests {
             b"mine
 ",
             Some(("tool/shell".to_string(), true)),
+            None,
             None,
         );
         assert!(
@@ -24221,6 +24607,7 @@ mod tests {
             b"",
             Some(("tool/edit".to_string(), true)),
             Some(grant),
+            None,
         );
         assert!(success, "an empty result is not a refusal: {text:?}");
         assert_eq!(text, "", "a grant with no output has an empty body");
@@ -24229,6 +24616,7 @@ mod tests {
             "tool/shell",
             b"hi\n",
             Some(("tool/shell".to_string(), true)),
+            None,
             None,
         );
         assert!(success && text == "hi\n", "output is the body");
@@ -24240,14 +24628,14 @@ mod tests {
             decision: ApprovalDecision::DeniedByAsk,
             detail: "user said no".to_string(),
         };
-        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, Some(deny));
+        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, Some(deny), None);
         assert!(!success, "a denial is a failure: {text:?}");
         assert!(
             text.contains("denied tool/edit"),
             "names the call: {text:?}"
         );
         // And an executor that never ran still reports a refusal.
-        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, None);
+        let (success, text) = ChatSession::plan_result("tool/edit", b"", None, None, None);
         assert!(!success, "no verdict is a refusal: {text:?}");
         assert!(
             text.contains("executor refused"),

@@ -30,6 +30,7 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_tools(frame, view, areas.tools, roles);
     draw_permission(frame, view, areas.permission, roles);
     draw_banner(frame, view, areas.banner, roles);
+    draw_activity(frame, view, areas.activity, roles);
     draw_input(frame, view, areas.input, roles);
     draw_status(frame, view, areas.status, roles);
     // The completion list sits just above the composer and over the
@@ -967,23 +968,132 @@ fn wrap_rows(text: &str, first_width: usize, width: usize) -> Vec<Vec<Span<'stat
         .collect()
 }
 
-/// One row per tool call, `name status`, hidden when there are none.
+/// One row per tool call: `name  subject  status`, hidden when there
+/// are none.
+///
+/// The subject is what the call acted on, so the row says what
+/// happened rather than only which tool happened. A failure carries
+/// its reason: `failed` alone sends the operator to the journal, and
+/// the journal is not where they are.
+///
+/// When the frame is too short for every row, the *newest* rows are
+/// the ones kept: the call that just ran is the one the operator is
+/// waiting on, and a strip that shows the oldest calls hides it.
 fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
     }
-    let rows: Vec<Line> = view
-        .tools()
+    let all = view.tools();
+    let start = all.len().saturating_sub(usize::from(area.height));
+    let rows: Vec<Line> = all[start..]
         .iter()
-        .take(usize::from(area.height))
         .map(|row| {
-            Line::from(Span::styled(
-                format!("{} {}", row.name, row.status.token()),
+            let mut spans = vec![Span::raw(row.name.clone())];
+            if !row.subject.is_empty() {
+                spans.push(Span::raw(format!("  {}", row.subject)));
+            }
+            let status = if row.reason.is_empty() {
+                row.status.token().to_string()
+            } else {
+                format!("{}: {}", row.status.token(), row.reason)
+            };
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                status,
                 style_for_tool(row.status.token(), roles),
-            ))
+            ));
+            Line::from(spans)
         })
         .collect();
     frame.render_widget(Paragraph::new(rows), area);
+}
+
+/// The run's live state: the phase, and what it acts on.
+///
+/// One row, directly above the composer. The phase leads, because it
+/// is the answer to "what is happening", and the subject follows,
+/// because it is the answer to "to what".
+///
+/// The row does not carry a duration. The frame is drawn when the run
+/// has something to say, not on a timer, so a duration read at the
+/// last frame would be a stale number — and a stale duration on a
+/// screen that looks live is worse than no duration at all: `0s`
+/// frozen on a step that has been going for half a minute says the
+/// opposite of the truth.
+fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let Some(activity) = view.activity() else {
+        return;
+    };
+    let subject = activity.subject.as_deref().unwrap_or("");
+    let mut text = activity.phase.word().to_string();
+    if !subject.is_empty() {
+        text.push_str("  ");
+        text.push_str(subject);
+    }
+    // The subject gives up columns rather than the phase: the phase is
+    // two words, and a row that says "running" without saying what is
+    // running has thrown away the half that answers the question.
+    let width = usize::from(area.width);
+    let text = fitted_activity(&text, width);
+    // The phase is the emphasised word: it is the state, and the state
+    // is what the row is for. The subject after it is the detail.
+    let (phase, subject) = match text.split_once("  ") {
+        Some((phase, subject)) => (phase.to_string(), subject.to_string()),
+        None => (text.clone(), String::new()),
+    };
+    let mut spans = vec![Span::styled(
+        phase,
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if !subject.is_empty() {
+        spans.push(Span::raw(format!("  {subject}")));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The live row's text, cut to `width` columns at a word boundary.
+///
+/// The cut keeps whole words and says that it cut: a row that ends in
+/// half a command is a row the operator cannot read, and one that ends
+/// without saying it was cut is a row that lies about being whole.
+fn fitted_activity(text: &str, width: usize) -> String {
+    if display_width(text) <= width {
+        return text.to_string();
+    }
+    // One column of the budget is the ellipsis that says "cut here".
+    let budget = width.saturating_sub(1);
+    let mut kept = String::new();
+    let mut used = 0usize;
+    for word in text.split(' ') {
+        let word_width = display_width(word);
+        let extra = if kept.is_empty() {
+            word_width
+        } else {
+            word_width + 1
+        };
+        if used + extra > budget {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(word);
+        used += extra;
+    }
+    if kept.is_empty() {
+        // Not even one word fits: the cut is mid-word, and saying so is
+        // the only honest thing left to do.
+        let mut cut: String = text.chars().take(budget).collect();
+        cut.push('…');
+        return cut;
+    }
+    // The separator the last word left behind is not part of the cut.
+    kept = kept.trim_end().to_string();
+    kept.push('…');
+    kept
 }
 
 /// The approval hint, in its own region above the banner.
@@ -991,6 +1101,10 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
 /// The exact wording comes from the view model rather than from here:
 /// `y allow / n deny: …` is the contract's text, and duplicating it
 /// would be a chance for the two to disagree.
+///
+/// The question is drawn through the crate's own wrap engine, over as
+/// many rows as it needs: a question cut off before its risk marker
+/// says the opposite of what it means.
 fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     let Some(prompt) = view.permission() else {
         return;
@@ -998,13 +1112,14 @@ fn draw_permission(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     if area.height == 0 {
         return;
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            prompt.ask(),
-            roles.approval_prompt.resolve(Style::default()),
-        ))),
-        area,
-    );
+    let style = roles.approval_prompt.resolve(Style::default());
+    let width = usize::from(area.width);
+    let rows: Vec<Line> = wrap_row_text(&prompt.ask(), width, width)
+        .into_iter()
+        .take(usize::from(area.height))
+        .map(|row| Line::from(Span::styled(row, style)))
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 /// One line: `error: …` or `cancelled …`, hidden when there is none.
@@ -1279,8 +1394,8 @@ mod tests {
     use crate::layout::{entry_row_count, NAMED_TERMINAL_SIZES};
     use crate::styles::{NamedColor, StyleSpec};
     use eve_frontend::view::{
-        CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand, StatusSnapshot,
-        ToolStatus,
+        ActivityPhase, CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand,
+        StatusSnapshot, ToolStatus,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -1396,6 +1511,105 @@ mod tests {
         view.begin_assistant();
         view.append_chunk("hi there");
         view
+    }
+
+    /// The run's live state is drawn, and it says what the run is
+    /// doing.
+    ///
+    /// The row is the answer to "what is going on", so a frame that
+    /// leaves the operator guessing is a frame that failed at its job.
+    #[test]
+    fn the_live_state_names_the_phase_and_what_it_acts_on() {
+        let mut view = view_with_a_turn();
+        view.set_activity(
+            ActivityPhase::Running,
+            Some("bash/run  cargo test --workspace".to_string()),
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("running  bash/run  cargo test --workspace"),
+            "the live row says what is running: {text}"
+        );
+    }
+
+    /// An idle surface draws no live row at all.
+    ///
+    /// A row that is always there is a row the operator learns to
+    /// ignore, and the one moment it must be read is the moment
+    /// something is running.
+    #[test]
+    fn an_idle_surface_draws_no_live_row() {
+        let view = view_with_a_turn();
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            !text.contains("running") && !text.contains("streaming"),
+            "an idle frame has no live row: {text}"
+        );
+    }
+
+    /// The tool strip says what the call acted on, and why it failed.
+    #[test]
+    fn the_tool_strip_names_the_subject_and_the_reason() {
+        let mut view = view_with_a_turn();
+        view.set_tool_detail(
+            "fs/read",
+            ToolStatus::Failed,
+            "crates/eve-core/src/lib.rs",
+            "path escapes the plugin root",
+        );
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("fs/read  crates/eve-core/src/lib.rs  failed"),
+            "the row names the call and what it acted on: {text}"
+        );
+        assert!(
+            text.contains("path escapes the plugin root"),
+            "and the reason the call failed: {text}"
+        );
+    }
+
+    /// The approval question keeps its risk marker.
+    ///
+    /// A question cut off before "[destructive]" says the opposite of
+    /// what it means, so the question wraps over as many rows as it
+    /// needs instead of being clipped to one.
+    #[test]
+    fn the_approval_question_keeps_its_risk_marker() {
+        let mut view = view_with_a_turn();
+        view.show_permission("shell", "rm -rf /tmp/eve-scratch", true, true);
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        assert!(
+            text.contains("[destructive]"),
+            "the risk marker survives the width: {text}"
+        );
+        assert!(
+            text.contains("rm -rf /tmp/eve-scratch"),
+            "and so does the detail: {text}"
+        );
+    }
+
+    /// The live row is cut at a word boundary, and says it was cut.
+    #[test]
+    fn the_live_row_is_cut_at_a_word_boundary() {
+        assert_eq!(
+            fitted_activity("running  bash/run  cargo test", 40),
+            "running  bash/run  cargo test",
+            "a row that fits is untouched"
+        );
+        assert_eq!(
+            fitted_activity("running  bash/run  cargo test --workspace", 24),
+            "running  bash/run…",
+            "the cut keeps whole words: {}",
+            fitted_activity("running  bash/run  cargo test --workspace", 24)
+        );
+        assert!(
+            fitted_activity("running", 3).ends_with('…'),
+            "a cut that cannot keep a word still says it was cut"
+        );
     }
 
     /// The provider picker draws provider chrome, not model chrome:
@@ -1558,8 +1772,11 @@ mod tests {
         view.show_permission("shell", "rm -rf /tmp/x", true, true);
         let buffer = draw_view(&view, 80, 24);
         let text = text_of(&buffer);
-        assert!(text.contains("bash running"), "tool strip: {text}");
-        assert!(text.contains("edit failed"), "and the second row: {text}");
+        // The row reads `name  subject  status`: the fields are two
+        // columns apart, so a subject and a status can never run
+        // together into one word.
+        assert!(text.contains("bash  running"), "tool strip: {text}");
+        assert!(text.contains("edit  failed"), "and the second row: {text}");
         assert!(
             text.contains("error: tool execution failed"),
             "banner: {text}"

@@ -51,8 +51,12 @@ sandboxed. The next phases are:
    seam to repo-local skills/templates/plugins, then add scoped recursive
    `AGENTS.md` discovery.
 4. **UX depth:** the fullscreen surface is back
-   (`docs/design/tui-revival-v0.md`); the next work is the reference
-   implementation's remaining conveniences over the same
+   (`docs/design/tui-revival-v0.md`) and now says what the run is
+   doing: a live line above the composer carries the phase and what it
+   acts on, a tool row names what the call acted on and why it failed,
+   and the approval question reads in words instead of JSON
+   (`docs/reviews/tui-visibility-review.md`). The next work is the
+   reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external
    editor, per-command argument descriptions, and a history that
    survives the surface. The line loop, help, and headless contracts

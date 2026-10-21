@@ -12,6 +12,7 @@
 //! and resolving the missing `SessionView::set_mask_input` API the picker
 //! depends on. See `docs/design/pi-terminal-parity.md`.
 
+mod callargs;
 mod command_contrib;
 mod complete;
 mod fanout;

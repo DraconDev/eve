@@ -144,6 +144,66 @@ the argv surface already reported — `eve login` exits non-zero when
 nothing was stored — so the two surfaces agree about whether the
 operation happened, and the failure is a failure on both.
 
+### The run's live state
+
+The frame carries one live line: the phase the run is in, and what it
+is acting on. It sits directly above the composer, and it exists only
+while a run is live.
+
+```
+running  bash/run  cargo test --workspace
+```
+
+The phase was already the run's state — the session published it, and
+`/status` prints it — and the status strip dropped it on purpose: the
+strip is identity (trust, policy, the live pair) and a run's phase is
+not identity. So the phase had nowhere to go, and the frame could not
+say whether it was streaming, running a call, or waiting on the
+operator. It could not even say that *something* was happening: a
+provider that takes ten seconds to answer left the frame frozen on
+the operator's own draft.
+
+The live line is the answer, and it is drawn at every phase change:
+the turn's start, a call's start, the follow-up round. A pending
+approval prompt is the state while it is up — it names the call and
+asks the question — so the live line stands aside rather than saying
+the same thing twice.
+
+**No duration.** The frame is drawn when the run has something to say,
+not on a timer, so a duration read at the last frame would be a stale
+number. A stale duration on a screen that looks live is worse than no
+duration: `0s` frozen on a step that has been going for half a minute
+says the opposite of the truth.
+
+### What each call acted on
+
+A tool row reads `name  subject  status`, and a failed one carries
+the reason:
+
+```
+fs/read  README.md  failed: path escapes the plugin root
+bash/run  cargo test --workspace  done
+```
+
+The subject is the fact an operator needs — which file, which command
+— and a tool's name is not that fact. The subject is derived from the
+call's own arguments, in one place, so the row, the live line and the
+approval question cannot disagree about what the call was.
+
+A refusal carries the reason the executor gave. The reason was
+already produced and already journaled; the surface used to point at
+the journal instead of saying it, which is a signpost where an answer
+was in hand. The model's result says the same thing, so a model that
+is told a path escaped the plugin root can try something else.
+
+### The approval question
+
+The question reads in words rather than in JSON — `allow bash/run
+command=sleep 8?` rather than `allow bash/run {"command": "sleep
+8"}?` — and it takes the rows it needs rather than being clipped to
+one. A question cut off before its `[destructive]` marker says the
+opposite of what it means.
+
 ## The boundary
 
 The terminal lives in one module. `crates/eve-tui/tests/crossterm_boundary.rs`
@@ -168,6 +228,21 @@ on a machine they do not own.
 - The list's own behaviour — the rows it shows, the highlighted one,
   and the scroll that keeps the pick visible — is asserted by
   `crates/eve-tui/tests/completion.rs`.
+- The live line, the tool rows and the approval question are asserted
+  by the `activity` golden frames
+  (`crates/eve-tui/tests/golden/activity.snap`,
+  `activity-narrow.snap`, `tool.snap`, `approval.snap`) and by the
+  renderer's own fixtures: the phase and its subject are drawn, an
+  idle frame draws no live line, a tool row carries its subject and
+  its reason, and the approval question keeps its risk marker at
+  80 columns.
+- The view model's own facts are asserted where they live, in
+  `crates/eve-frontend/tests/activity.rs`: the live state, the
+  prompt that hides it, the subject and the reason on a tool row.
+- The session's end of it is asserted in `crates/eve-cli/src/session.rs`:
+  a turn publishes its live state while it runs and ends it
+  afterwards, a refused call carries its own reason, and the model
+  reads the same reason the operator does.
 - The popup's state machine is asserted by
   `crates/eve-frontend/tests/completion_popup.rs`: the pick, the
   wrap, the clear on a changed draft, and the replacement of a token.

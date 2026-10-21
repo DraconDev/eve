@@ -845,10 +845,71 @@ struct ResumeFold {
 /// the window: the draw loop enforces its budget regardless.
 const RESUME_FRAME_RESERVE_ROWS: usize = 2;
 
+/// One tool in the strip: the call's name, where it stands, and what
+/// it acted on.
+///
+/// The **subject** is the call's subject in the operator's words — the
+/// path, the command, the file. It is what the call *did*, and a name
+/// alone does not say it: `bash/run` names a tool, not the command that
+/// ran. The subject is empty when the caller does not know one (the
+/// headless projection, a call whose arguments are not a shape this
+/// surface reads), and a row without one says so rather than guessing.
+///
+/// One row per tool name, not per call: the strip is a summary of the
+/// turn's tools, and the subject is the most recent call's. The
+/// transcript carries each call's outcome in full, so the strip does
+/// not have to be a log to be worth reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRow {
     pub name: String,
     pub status: ToolStatus,
+    pub subject: String,
+    /// Why the call failed, in the executor's own words.
+    ///
+    /// Empty for a call that did not fail. The reason is the difference
+    /// between a row that says `failed` and a row that says `failed:
+    /// path escapes the plugin root`, and the second one is the one an
+    /// operator can act on.
+    pub reason: String,
+}
+
+/// What the run is doing right now.
+///
+/// This is the frame's one live line: the phase the run is in and the
+/// subject it is acting on. It exists because the status strip cannot
+/// carry it — the strip is capped to identity on purpose (see
+/// [`StatusSnapshot::line_fit`]) — and an operator who cannot see the
+/// run's state cannot tell a slow provider from a hung one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    pub phase: ActivityPhase,
+    /// The subject of the current step: the model while the provider
+    /// answers, the call while a tool runs. `None` when the step has
+    /// no subject to name.
+    pub subject: Option<String>,
+}
+
+/// The phase a run is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityPhase {
+    /// The provider is answering.
+    Streaming,
+    /// A tool call is running.
+    Running,
+    /// The turn is settling: the provider has answered and the turn is
+    /// being committed to the journal.
+    Settling,
+}
+
+impl ActivityPhase {
+    /// The word the row leads with.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Running => "running",
+            Self::Settling => "settling",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1108,6 +1169,11 @@ pub struct SessionView {
     /// with the conversation instead of standing over it.
     start: Option<StartBlock>,
     tools: Vec<ToolRow>,
+    /// What the run is doing right now, if a run is live.
+    ///
+    /// `None` when the surface is idle: the row is the run's state,
+    /// and there is no state to show when nothing is running.
+    activity: Option<Activity>,
     banner: Option<Banner>,
     permission: Option<PermissionPrompt>,
     status: Option<StatusSnapshot>,
@@ -1461,6 +1527,7 @@ impl Default for SessionView {
             lines: Vec::new(),
             start: None,
             tools: Vec::new(),
+            activity: None,
             banner: None,
             permission: None,
             status: None,
@@ -2296,6 +2363,39 @@ impl SessionView {
         &self.tools
     }
 
+    /// The run's live state, if the frame should show it.
+    ///
+    /// A pending approval prompt is the state: it names the call, the
+    /// detail and the two answers, so a second row saying "running
+    /// the same call" would be the same fact twice. The prompt wins,
+    /// and this returns `None` while one is up.
+    pub fn activity(&self) -> Option<&Activity> {
+        if self.permission.is_some() {
+            return None;
+        }
+        self.activity.as_ref()
+    }
+
+    /// The run's live state, whether or not the frame shows it.
+    ///
+    /// The state itself survives a prompt: the step the operator is
+    /// deciding about is still the step the run is on, so the row that
+    /// comes back after the answer is the truth about what is running
+    /// now.
+    pub fn live_activity(&self) -> Option<&Activity> {
+        self.activity.as_ref()
+    }
+
+    /// Starts a new phase of the run.
+    pub fn set_activity(&mut self, phase: ActivityPhase, subject: Option<String>) {
+        self.activity = Some(Activity { phase, subject });
+    }
+
+    /// Ends the run's live state: the surface is idle again.
+    pub fn clear_activity(&mut self) {
+        self.activity = None;
+    }
+
     pub fn banner(&self) -> Option<&Banner> {
         self.banner.as_ref()
     }
@@ -2397,14 +2497,67 @@ impl SessionView {
         }
     }
 
+    /// Records a call's status, and nothing else.
+    ///
+    /// The subject and the reason are facts the caller that knows them
+    /// writes; a later status update — another call of the same tool,
+    /// say — must not wipe them.
     pub fn set_tool(&mut self, name: &str, status: ToolStatus) {
-        if let Some(row) = self.tools.iter_mut().find(|row| row.name == name) {
-            row.status = status;
-        } else {
+        if !self.tools.iter().any(|row| row.name == name) {
             self.tools.push(ToolRow {
                 name: name.to_string(),
                 status,
+                subject: String::new(),
+                reason: String::new(),
             });
+        }
+        if let Some(row) = self.tools.iter_mut().find(|row| row.name == name) {
+            row.status = status;
+        }
+    }
+
+    /// Records a call in the strip: where it stands, what it acted on,
+    /// and — when it failed — why.
+    ///
+    /// The subject is the call's own, so the row says what the call
+    /// did rather than only which tool did it. An empty subject is
+    /// kept as an empty subject: a row that named a path it does not
+    /// have would be worse than a row that names none.
+    ///
+    /// The reason belongs to a failure. A call that is not failing has
+    /// no reason to show, so a row that once failed and then ran again
+    /// does not keep the old reason next to the new outcome.
+    pub fn set_tool_detail(&mut self, name: &str, status: ToolStatus, subject: &str, reason: &str) {
+        if !self.tools.iter().any(|row| row.name == name) {
+            self.tools.push(ToolRow {
+                name: name.to_string(),
+                status,
+                subject: String::new(),
+                reason: String::new(),
+            });
+        }
+        let Some(row) = self.tools.iter_mut().find(|row| row.name == name) else {
+            return;
+        };
+        row.status = status;
+        if !subject.is_empty() {
+            row.subject = subject.to_string();
+        }
+        row.reason = if status == ToolStatus::Failed {
+            reason.to_string()
+        } else {
+            String::new()
+        };
+    }
+
+    /// Records why a call failed, on the row that call owns.
+    ///
+    /// The reason arrives after the call settles — the executor
+    /// produces it — so it is written onto a row that already exists
+    /// rather than creating one.
+    pub fn set_tool_reason(&mut self, name: &str, reason: &str) {
+        if let Some(row) = self.tools.iter_mut().find(|row| row.name == name) {
+            row.reason = reason.to_string();
         }
     }
 

@@ -27,7 +27,9 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-use eve_frontend::view::{PaletteCommand, Role, SessionView, StatusSnapshot, ToolStatus};
+use eve_frontend::view::{
+    ActivityPhase, PaletteCommand, Role, SessionView, StatusSnapshot, ToolStatus,
+};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
@@ -355,6 +357,55 @@ fn previous_first_paint_to_tsv() {
         &previous_first_paint(),
         HEIGHT_FRESH,
     );
+}
+
+/// A frame mid-run: the tool strip says what each call acted on and
+/// why one failed, and the live row says what is running now.
+///
+/// The pair this review needs: the same run before the live row
+/// existed is `docs/reviews/tui-visibility-review.md`'s "before", and
+/// this is the "after".
+fn live_run() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("look at the project and run the tests");
+    view.begin_assistant();
+    view.append_chunk("Let me look at the project first.\n");
+    view.push_system(
+        "fs/read failed: fs/read refused: -32011 outside-root: path escapes the plugin root",
+    );
+    view.set_tool_detail(
+        "fs/read",
+        ToolStatus::Failed,
+        "README.md",
+        "fs/read refused: -32011 outside-root: path escapes the plugin root",
+    );
+    view.set_tool_detail(
+        "bash/run",
+        ToolStatus::Running,
+        "sleep 8 && printf 'ok'",
+        "",
+    );
+    view.set_activity(
+        ActivityPhase::Running,
+        Some("bash/run  sleep 8 && printf 'ok'".to_string()),
+    );
+    view.set_status(StatusSnapshot {
+        loadout: "coding".into(),
+        provider: "openai".into(),
+        model: "mock-model".into(),
+        trust: "undecided".into(),
+        policy: "allow+destructive-ask".into(),
+        phase: "tool".into(),
+        status: "bash/run".into(),
+        hints: "/help · y/n approvals".into(),
+    });
+    view
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn live_run_to_tsv() {
+    render_to_tsv("live-run", &live_run(), HEIGHT_FRESH);
 }
 
 #[test]

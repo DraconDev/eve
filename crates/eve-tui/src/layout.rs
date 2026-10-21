@@ -22,6 +22,12 @@ pub struct Regions {
     pub tools: Rect,
     pub permission: Rect,
     pub banner: Rect,
+    /// One row for the run's live state, directly above the composer.
+    ///
+    /// Zero rows when there is no live state to show: the row exists
+    /// while a run is running and takes nothing from the transcript
+    /// when it is not.
+    pub activity: Rect,
     pub input: Rect,
     /// One status row at the very bottom when the session published a
     /// snapshot, zero rows otherwise. It is first from the bottom so
@@ -36,6 +42,7 @@ impl Regions {
             + self.tools.height
             + self.permission.height
             + self.banner.height
+            + self.activity.height
             + self.input.height
             + self.status.height
     }
@@ -777,7 +784,32 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         height: input_height,
     };
 
-    let permission_height = u16::from(u8::from(view.permission().is_some())).min(remaining);
+    // The run's live state sits directly above the composer: it is the
+    // line that changes while the run changes, and the composer's
+    // neighbourhood is where the operator's eye already is. It takes a
+    // row only when there is a state to show.
+    let activity_height = u16::from(u8::from(view.activity().is_some())).min(remaining);
+    remaining -= activity_height;
+    row -= activity_height;
+    let activity = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: activity_height,
+    };
+
+    // The approval question takes the rows it needs: a question cut off
+    // before its risk marker says the opposite of what it means, and
+    // the detail is the part that may be long. The region's height is
+    // the same wrap the renderer draws with, so the rows the operator
+    // reads are the rows that were counted for.
+    let permission_height = match view.permission() {
+        Some(prompt) => {
+            let rows = wrapped_rows(&prompt.ask(), usize::from(area.width));
+            rows.min(remaining)
+        }
+        None => 0,
+    };
     remaining -= permission_height;
     row -= permission_height;
     let permission = Rect {
@@ -821,6 +853,7 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         tools,
         permission,
         banner,
+        activity,
         input,
         status,
     }
@@ -1107,9 +1140,18 @@ mod tests {
                 "the input keeps its rows at height {height}"
             );
             if height > wanted_input {
+                // The approval takes the rows its question needs: a
+                // question cut off before its risk marker says the
+                // opposite of what it means.
+                let asked = wrapped_rows(&view.permission().expect("a prompt").ask(), 80);
                 assert_eq!(
-                    found.permission.height, 1,
-                    "the approval keeps its row at {height}"
+                    found.permission.height,
+                    asked.min(height - wanted_input),
+                    "the approval keeps its rows at {height}"
+                );
+                assert!(
+                    found.permission.height >= 1,
+                    "the approval keeps at least one row at {height}"
                 );
             }
             if height >= wanted_input + 2 {
@@ -1161,9 +1203,17 @@ mod tests {
             // next, the tool rows after them, and the transcript is
             // whatever is left. Priority asserted only at width 80 is a
             // claim about one window.
+            // The approval is served right after the input, and it
+            // takes the rows its question needs: one row when the
+            // question fits, more when it does not.
+            let asked = wrapped_rows(
+                &view.permission().expect("a prompt").ask(),
+                usize::from(width),
+            );
+            let room = height.saturating_sub(found.input.height);
             assert_eq!(
                 found.permission.height,
-                u16::from(u8::from(found.input.height < height)),
+                asked.min(room),
                 "the approval is served right after the input at {width}x{height}"
             );
             let after_input = found.input.height + found.permission.height;
