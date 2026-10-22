@@ -2580,6 +2580,23 @@ impl ChatSession {
         self.view.set_activity(phase, subject);
     }
 
+    /// Repaints the frame while a run is live.
+    ///
+    /// The live row's clock advances with every repaint, so the row's
+    /// marker moves while the run works. That is the difference
+    /// between a frame that is working and a frame that is stuck: a
+    /// provider that takes ten seconds to answer used to look exactly
+    /// like a wedged one, because the frame was drawn only when the
+    /// run had something to say.
+    ///
+    /// An associated function rather than a method: the streaming
+    /// callbacks hold a borrow of the session's provider, so they can
+    /// only reach the view and the turn's own fields.
+    fn repaint_live(view: &mut ChatView, draw: &mut dyn FnMut(&ChatView)) {
+        view.tick_activity();
+        draw(view);
+    }
+
     /// Ends the run's live state: nothing is running any more.
     fn clear_activity(&mut self) {
         self.view.clear_activity();
@@ -5130,7 +5147,7 @@ impl ChatSession {
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
-                            draw(&self.view);
+                            Self::repaint_live(&mut self.view, draw);
                             // Input stays live while the stream holds
                             // the turn: Escape sets the cancel latch
                             // the adapter checks between reads, and any
@@ -5143,7 +5160,19 @@ impl ChatSession {
                             // reset the line so the retry repaints
                             // clean instead of duplicating them.
                             self.view.restart_assistant();
-                            draw(&self.view);
+                            Self::repaint_live(&mut self.view, draw);
+                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                        }
+                        super::turn::TurnEvent::Heartbeat => {
+                            // The provider is quiet. The turn is still
+                            // live, so the frame ticks — the operator
+                            // can see the run is working — and the
+                            // keyboard is read, so a stop pressed now
+                            // reaches the turn instead of waiting for
+                            // the next fragment. The turn's own text is
+                            // untouched: a heartbeat is not a fragment
+                            // and not a retry.
+                            Self::repaint_live(&mut self.view, draw);
                             Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                         }
                     },
@@ -6250,12 +6279,19 @@ impl ChatSession {
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
-                        draw(&self.view);
+                        Self::repaint_live(&mut self.view, draw);
                         Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                     super::turn::TurnEvent::Retry => {
                         self.view.restart_assistant();
-                        draw(&self.view);
+                        Self::repaint_live(&mut self.view, draw);
+                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                    }
+                    super::turn::TurnEvent::Heartbeat => {
+                        // The provider is quiet: the frame ticks and the
+                        // keyboard is read, so a stop pressed while the
+                        // model thinks reaches the turn.
+                        Self::repaint_live(&mut self.view, draw);
                         Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                 },

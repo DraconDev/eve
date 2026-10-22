@@ -80,6 +80,37 @@ no binary). Two layers:
   split at every boundary (deterministic segmentation proof —
   no sleeps anywhere).
 
+## The read yields
+
+The socket read waits a short poll interval
+(`DEFAULT_POLL_INTERVAL`, 80 ms — the cadence Pi's loader ticks at)
+and then hands the turn back to the caller. The idle deadline and
+the cancel flag stay in the read's own loop, so a poll that finds
+nothing is not a failure: the read checks the stop flag, checks the
+deadline, hands control back through the sink, and tries again.
+
+This is the difference between a provider that is slow and a surface
+that is frozen. The read used to block for the whole idle deadline,
+so a provider that was thinking held the surface for as long as the
+deadline allowed: no repaint, no keyboard, no stop. Now the silent
+provider costs the caller a repaint and nothing else.
+
+The idle deadline is measured from the **last byte received**, not
+from the start of the read. A provider that keeps talking never
+trips it, and one that goes quiet trips it exactly as before: the
+deadline is the same deadline, checked at a finer grain. A peer that
+answers in pieces, with gaps between them, is still read whole — the
+gap is the provider's pace, not a stall.
+
+The yield is a first-class event, not a silent gap:
+`ProviderEvent::Heartbeat` reaches the caller's one sink beside
+`ProviderEvent::Chunk`, so the caller can repaint and read the
+keyboard while the provider thinks. `stream()` keeps its old
+signature and ignores the heartbeat; `stream_with_heartbeat()` is
+the shape a surface uses. The TLS handshake is completed before the
+short interval is armed, so a handshake that needs more than one
+round trip is not cut short by it.
+
 ## Cancellation
 
 `CancelFlag` (`Arc<AtomicBool>`, `Clone`): callback (or another

@@ -195,6 +195,14 @@ pub enum TurnEvent<'a> {
     /// Attempt failed with a retryable error and will restart
     /// after backoff; the turn text restarts from empty.
     Retry,
+    /// The provider is quiet and the read yielded.
+    ///
+    /// The turn is still live: this is the moment to repaint the frame
+    /// and read the keyboard, so a stop pressed while the provider
+    /// thinks reaches the turn instead of waiting for the next
+    /// fragment. It is not a fragment and not a retry — the turn's
+    /// text is untouched.
+    Heartbeat,
 }
 
 /// Retry paint policy: each attempt restarts the turn text from
@@ -356,66 +364,75 @@ fn run_turn(
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let result = adapter.stream(request, cancel, &mut |chunk| match chunk {
-            Chunk::Text(fragment) => {
-                text.push_str(&fragment);
-                chunks += 1;
-                on_event(TurnEvent::Fragment(&fragment));
+        let result = adapter.stream_with_heartbeat(request, cancel, &mut |event| match event {
+            eve_provider::ProviderEvent::Heartbeat => {
+                // The provider is quiet. The turn is still live, so the
+                // caller repaints and reads the keyboard; nothing about
+                // the turn's own text changes.
+                on_event(TurnEvent::Heartbeat);
             }
-            Chunk::Usage(report) => {
-                usage.prompt_tokens = usage.prompt_tokens.saturating_add(report.prompt_tokens);
-                usage.completion_tokens = usage
-                    .completion_tokens
-                    .saturating_add(report.completion_tokens);
-                usage.total_tokens = usage.total_tokens.saturating_add(report.total_tokens);
-            }
-            Chunk::ToolCallDelta {
-                index,
-                id,
-                name,
-                arguments,
-            } => {
-                // Keep the assembly bounded while the stream is still in
-                // flight, not only once a terminal finish arrives. Once
-                // a bound or shape error is recorded, stop touching the
-                // map entirely: a provider could otherwise keep sending
-                // continuation deltas and grow one already-rejected call
-                // without limit while the transport drains the response.
-                if assembly_error.is_some() {
-                    return;
+            eve_provider::ProviderEvent::Chunk(chunk) => match chunk {
+                Chunk::Text(fragment) => {
+                    text.push_str(&fragment);
+                    chunks += 1;
+                    on_event(TurnEvent::Fragment(&fragment));
                 }
-                // A provider can otherwise allocate one map entry per
-                // sparse index before the finalizer sees the count
-                // violation.
-                if !partial_calls.contains_key(&index) && partial_calls.len() >= MAX_TOOL_CALLS {
-                    assembly_error = Some(ProviderError::Protocol(format!(
-                        "provider emitted more than {MAX_TOOL_CALLS} tool calls"
-                    )));
-                    return;
+                Chunk::Usage(report) => {
+                    usage.prompt_tokens = usage.prompt_tokens.saturating_add(report.prompt_tokens);
+                    usage.completion_tokens = usage
+                        .completion_tokens
+                        .saturating_add(report.completion_tokens);
+                    usage.total_tokens = usage.total_tokens.saturating_add(report.total_tokens);
                 }
-                let call = partial_calls.entry(index).or_default();
-                if !id.is_empty() {
-                    if call.id.is_empty() {
-                        call.id = id;
-                    } else if call.id != id {
+                Chunk::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    // Keep the assembly bounded while the stream is still in
+                    // flight, not only once a terminal finish arrives. Once
+                    // a bound or shape error is recorded, stop touching the
+                    // map entirely: a provider could otherwise keep sending
+                    // continuation deltas and grow one already-rejected call
+                    // without limit while the transport drains the response.
+                    if assembly_error.is_some() {
+                        return;
+                    }
+                    // A provider can otherwise allocate one map entry per
+                    // sparse index before the finalizer sees the count
+                    // violation.
+                    if !partial_calls.contains_key(&index) && partial_calls.len() >= MAX_TOOL_CALLS
+                    {
                         assembly_error = Some(ProviderError::Protocol(format!(
-                            "tool call index {index} changed id"
+                            "provider emitted more than {MAX_TOOL_CALLS} tool calls"
                         )));
                         return;
                     }
+                    let call = partial_calls.entry(index).or_default();
+                    if !id.is_empty() {
+                        if call.id.is_empty() {
+                            call.id = id;
+                        } else if call.id != id {
+                            assembly_error = Some(ProviderError::Protocol(format!(
+                                "tool call index {index} changed id"
+                            )));
+                            return;
+                        }
+                    }
+                    call.name.push_str(&name);
+                    call.arguments.push_str(&arguments);
+                    if call.id.len() > MAX_TOOL_ID_BYTES
+                        || call.name.len() > MAX_TOOL_NAME_BYTES
+                        || call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES
+                    {
+                        assembly_error = Some(ProviderError::Protocol(format!(
+                            "tool call index {index} exceeds the assembly size limit"
+                        )));
+                    }
                 }
-                call.name.push_str(&name);
-                call.arguments.push_str(&arguments);
-                if call.id.len() > MAX_TOOL_ID_BYTES
-                    || call.name.len() > MAX_TOOL_NAME_BYTES
-                    || call.arguments.len() > MAX_TOOL_ARGUMENT_BYTES
-                {
-                    assembly_error = Some(ProviderError::Protocol(format!(
-                        "tool call index {index} exceeds the assembly size limit"
-                    )));
-                }
-            }
-            Chunk::Finish(_) => {}
+                Chunk::Finish(_) => {}
+            },
         });
         match result {
             Ok(finish_reason) => {
@@ -708,6 +725,7 @@ mod tests {
         let outcome = stream_turn(&adapter, "mock", "hi", 1 << 20, &mut |event| match event {
             TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
             TurnEvent::Retry => retries += 1,
+            TurnEvent::Heartbeat => {}
         })
         .expect("recovers after idle timeout");
         assert_eq!(retries, 1);
@@ -960,6 +978,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => shown.push_str(fragment),
                 TurnEvent::Retry => panic!("first attempt succeeds"),
+                TurnEvent::Heartbeat => {}
             },
         )
         .expect("streams");
@@ -1076,6 +1095,7 @@ mod tests {
                     retries += 1;
                     view.restart_assistant();
                 }
+                TurnEvent::Heartbeat => {}
             },
         )
         .expect("recovers after mid-stream truncation");
@@ -1169,6 +1189,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => panic!("first attempt succeeds"),
+                TurnEvent::Heartbeat => {}
             },
         )
         .expect("streams");
@@ -1263,6 +1284,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(fragment) => seen.push(fragment.to_string()),
                 TurnEvent::Retry => retries += 1,
+                TurnEvent::Heartbeat => {}
             },
         )
         .expect("recovers");
@@ -1287,6 +1309,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("refused before any socket"),
+                TurnEvent::Heartbeat => {}
             },
         )
         .unwrap_err();
@@ -1318,6 +1341,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("401 never retries"),
+                TurnEvent::Heartbeat => {}
             },
         )
         .unwrap_err();
@@ -1358,6 +1382,7 @@ mod tests {
             &mut |event| match event {
                 TurnEvent::Fragment(_) => seen += 1,
                 TurnEvent::Retry => panic!("a filtered answer must never retry"),
+                TurnEvent::Heartbeat => {}
             },
         )
         .unwrap_err();

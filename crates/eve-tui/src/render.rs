@@ -1008,46 +1008,79 @@ fn draw_tools(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) 
     frame.render_widget(Paragraph::new(rows), area);
 }
 
+/// The live row's clock marker: the spinner Pi's loader ticks, at the
+/// cadence the frame ticks.
+///
+/// The marker is the row's proof that the frame is working. A row
+/// that only says "running" cannot tell a slow provider from a wedged
+/// one — both look the same, because a frame that is drawn only when
+/// the run has something to say never moves.
+const CLOCK_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The marker the clock names.
+fn clock_marker(clock: u64) -> &'static str {
+    CLOCK_FRAMES[(clock as usize) % CLOCK_FRAMES.len()]
+}
+
 /// The run's live state: the phase, and what it acts on.
 ///
 /// One row, directly above the composer. The phase leads, because it
 /// is the answer to "what is happening", and the subject follows,
 /// because it is the answer to "to what".
 ///
-/// The row does not carry a duration. The frame is drawn when the run
-/// has something to say, not on a timer, so a duration read at the
-/// last frame would be a stale number — and a stale duration on a
-/// screen that looks live is worse than no duration at all: `0s`
-/// frozen on a step that has been going for half a minute says the
-/// opposite of the truth.
-fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, _roles: &Roles) {
+/// The row carries the clock's marker: the frame's own proof that it
+/// is working. The marker and the phase never give up columns — they
+/// are what says a run is live at all — and the subject is the detail
+/// a narrow frame loses.
+///
+/// The row does not carry a duration. The duration is the run's
+/// elapsed time, and the frame does not read a clock: it counts its
+/// own repaints. So a duration is not a reading of this frame yet
+/// (see `docs/design/tui-revival-v0.md`).
+fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let Some(activity) = view.activity() else {
         return;
     };
+    let marker = clock_marker(activity.clock);
+    let phase = activity.phase.word();
     let subject = activity.subject.as_deref().unwrap_or("");
-    let mut text = activity.phase.word().to_string();
-    if !subject.is_empty() {
-        text.push_str("  ");
-        text.push_str(subject);
-    }
-    // The subject gives up columns rather than the phase: the phase is
-    // two words, and a row that says "running" without saying what is
-    // running has thrown away the half that answers the question.
     let width = usize::from(area.width);
-    let text = fitted_activity(&text, width);
-    // The phase is the emphasised word: it is the state, and the state
-    // is what the row is for. The subject after it is the detail.
-    let (phase, subject) = match text.split_once("  ") {
-        Some((phase, subject)) => (phase.to_string(), subject.to_string()),
-        None => (text.clone(), String::new()),
+    // The marker and the phase are the row's fixed part: they say a
+    // run is live at all, so they never give up columns. The subject
+    // gives up columns rather than the phase: the phase is two words,
+    // and a row that says "running" without saying what is running has
+    // thrown away the half that answers the question.
+    let head_room = width.saturating_sub(display_width(marker) + 1);
+    let phase = if head_room == 0 {
+        String::new()
+    } else {
+        fitted_activity(phase, head_room)
+    };
+    let subject_room = head_room
+        .saturating_sub(display_width(&phase))
+        .saturating_sub(2);
+    let subject = if subject.is_empty() || subject_room == 0 {
+        String::new()
+    } else {
+        fitted_activity(subject, subject_room)
     };
     let mut spans = vec![Span::styled(
-        phase,
-        Style::default().add_modifier(Modifier::BOLD),
+        marker.to_string(),
+        roles.system.resolve(Style::default()),
     )];
+    if !phase.is_empty() {
+        spans.push(Span::raw(" "));
+        // The phase is the emphasised word: it is the state, and the
+        // state is what the row is for. The subject after it is the
+        // detail.
+        spans.push(Span::styled(
+            phase,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+    }
     if !subject.is_empty() {
         spans.push(Span::raw(format!("  {subject}")));
     }
@@ -1546,6 +1579,46 @@ mod tests {
         assert!(
             !text.contains("running") && !text.contains("streaming"),
             "an idle frame has no live row: {text}"
+        );
+    }
+
+    /// The live row carries the clock's marker, and the marker moves
+    /// with the clock.
+    ///
+    /// The marker is the frame's proof that it is working: a row that
+    /// only says "running" cannot tell a slow provider from a wedged
+    /// one, because both look the same when the frame is drawn only
+    /// when the run has something to say.
+    #[test]
+    fn the_live_row_carries_the_clock_s_marker() {
+        let mut view = view_with_a_turn();
+        view.set_activity(
+            ActivityPhase::Running,
+            Some("bash/run  cargo test --workspace".to_string()),
+        );
+        let first = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            first.contains('⠋'),
+            "the live row carries the clock's marker: {first}"
+        );
+        view.tick_activity();
+        let second = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            second.contains('⠙'),
+            "and the marker moves when the frame ticks: {second}"
+        );
+    }
+
+    /// A pinned clock is a fixed marker, so a frame rendered from a
+    /// fixed state is a fixed picture.
+    #[test]
+    fn a_pinned_clock_draws_its_own_marker() {
+        let mut view = view_with_a_turn();
+        view.set_activity_with_clock(ActivityPhase::Streaming, Some("openai/mock".to_string()), 3);
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains('⠸'),
+            "the marker is the clock's, not a constant: {text}"
         );
     }
 

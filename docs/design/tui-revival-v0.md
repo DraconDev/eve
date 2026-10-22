@@ -151,7 +151,7 @@ is acting on. It sits directly above the composer, and it exists only
 while a run is live.
 
 ```
-running  bash/run  cargo test --workspace
+⠋ running  bash/run  cargo test --workspace
 ```
 
 The phase was already the run's state — the session published it, and
@@ -169,11 +169,28 @@ round. A pending approval prompt is the state while it is up — it
 names the call and asks the question — so the live line stands aside
 rather than saying the same thing twice.
 
-**No duration.** The frame is drawn when the run has something to say,
-not on a timer, so a duration read at the last frame would be a stale
-number. A stale duration on a screen that looks live is worse than no
-duration: `0s` frozen on a step that has been going for half a minute
-says the opposite of the truth.
+**The clock.** The leading marker is the frame's clock: it advances
+on every repaint while the run is live, and the marker is read from
+it. It is what separates a frame that is working from a frame that is
+stuck — a provider that takes ten seconds to answer used to look
+exactly like a wedged one, because the frame was drawn only when the
+run had something to say. The clock counts the frame's own repaints
+rather than reading a wall clock, so a frame that cannot repaint
+cannot move the marker either: the two cannot disagree.
+
+The repaints come from the provider's read. The socket read waits a
+short poll interval and then hands the turn back, so a silent
+provider costs the surface a repaint instead of a frozen frame
+(`docs/design/provider-v0.md`, "the read yields").
+
+**No duration yet.** The clock counts repaints; it is not a reading
+of elapsed time. So the live line still carries no duration: the
+number a duration needs — how long this phase has been running — is
+not in the frame yet, and a duration read anywhere else would be a
+second reading of the same fact, free to disagree with the frame. The
+duration arrives when the frame carries the phase's own elapsed time,
+and it is a separate piece of work (`docs/reviews/tui-parity-audit.md`,
+F2's second half).
 
 ### What each call acted on
 

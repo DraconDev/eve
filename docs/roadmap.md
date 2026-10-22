@@ -55,8 +55,13 @@ sandboxed. The next phases are:
    doing: a live line above the composer carries the phase and what it
    acts on, a tool row names what the call acted on and why it failed,
    and the approval question reads in words instead of JSON
-   (`docs/reviews/tui-visibility-review.md`). The next work is the
-   reference implementation's remaining conveniences over the same
+   (`docs/reviews/tui-visibility-review.md`). The live line carries a
+   clock now: the provider's read yields on a short poll interval
+   instead of blocking out the idle deadline, so a silent provider
+   costs the surface a repaint and not a frozen frame, and the live
+   row's marker moves while the model thinks
+   (`docs/design/provider-v0.md`, "the read yields"). The next work is
+   the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external
    editor, per-command argument descriptions, and a history that
    survives the surface. The line loop, help, and headless contracts

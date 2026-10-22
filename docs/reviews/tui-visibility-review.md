@@ -173,12 +173,15 @@ y allow for this session / n deny: allow bash/run command=sleep 8 && printf 'ok\
 
 ### What the live row does not carry
 
-**A duration.** The frame is drawn when the run has something to say,
-not on a timer, so a duration read at the last frame would be a stale
-number — and a stale duration on a screen that looks live is worse
-than no duration at all: `0s` frozen on a step that has been going for
-half a minute says the opposite of the truth. The phase names the
-state, which is the part the operator cannot work out for themselves.
+**A duration.** The frame's clock counts the frame's own repaints; it
+is not a reading of elapsed time. So a duration is still not in the
+frame, and a duration read anywhere else would be a second reading of
+the same fact, free to disagree with the frame. (The frame does
+refresh on a clock now — the provider's read yields, and the live
+row's marker moves while the model thinks
+(`docs/design/provider-v0.md`, "the read yields") — so what is missing
+is the elapsed time, not the ticking.) The phase names the state,
+which is the part the operator cannot work out for themselves.
 
 ### What the plain surface does not gain
 

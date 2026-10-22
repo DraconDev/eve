@@ -3,6 +3,12 @@
 //! one connection, captures the raw request for assertion, and
 //! serves canned bytes (immediate write+flush sequences —
 //! determinism comes from framing, never timing).
+//!
+//! The fixtures at the end are the exception, and they earn it: a
+//! peer that is *quiet* cannot be served with bytes, so those
+//! mocks hold the connection open and say nothing. Their waits are
+//! bounded by the idle deadline the fixture sets, not by a sleep
+//! that hopes for the best.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,7 +18,7 @@ use std::time::Duration;
 
 use eve_provider::{
     CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
-    ProviderConfig, ProviderError, SseParser, ToolDef,
+    ProviderConfig, ProviderError, ProviderEvent, SseParser, ToolDef,
 };
 
 const API_KEY: &str = "test-key-that-must-never-leak";
@@ -814,4 +820,208 @@ fn an_error_body_is_bounded_by_the_head_not_by_its_declared_length() {
         }
         other => panic!("expected Status, got {other:?}"),
     }
+}
+
+/// A mock that accepts the connection, reads the request, and then
+/// says nothing at all: the peer a provider fixture reaches while the
+/// model is thinking, or when the endpoint is wedged. The connection
+/// is held open, so the client sees a peer that is *quiet*, not one
+/// that is gone — the two are different failures and the client has
+/// to tell them apart.
+fn serve_silent() -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds loopback");
+    let port = listener.local_addr().expect("mock has addr").port();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("mock accepts");
+        stream
+            .set_read_timeout(Some(RECV_BOUND))
+            .expect("mock timeout");
+        let mut head = Vec::new();
+        let mut piece = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut piece).expect("mock reads head");
+            assert!(n > 0, "client closed before sending head");
+            head.extend_from_slice(&piece[..n]);
+            if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        tx.send(String::from_utf8_lossy(&head).into_owned())
+            .expect("harness receives");
+        // Hold the connection open without answering. The client is
+        // waiting for a peer that never speaks.
+        thread::sleep(Duration::from_secs(30));
+    });
+    Mock {
+        base_url: format!("http://127.0.0.1:{port}"),
+        request: rx,
+    }
+}
+
+/// A silent provider hands the turn back instead of freezing the
+/// caller: the read yields on a short poll, the heartbeat runs, and
+/// the idle deadline still ends the turn.
+///
+/// The deadline is the point of the fixture. A read that waited out
+/// the whole idle deadline froze the surface for as long as the
+/// deadline allowed — no repaint, no keyboard, no stop — so the
+/// provider's silence was the operator's problem. The read now
+/// yields, and the deadline is measured from the last byte received,
+/// so a quiet provider costs the caller a repaint and never more.
+#[test]
+fn a_silent_provider_yields_the_turn_and_still_honours_the_idle_deadline() {
+    let mock = serve_silent();
+    let mut config = ProviderConfig::new(&mock.base_url, API_KEY, "mock-model");
+    // A short idle deadline keeps the fixture quick: the silence is
+    // bounded, and the deadline is the one that ends the turn.
+    config.idle_timeout = Duration::from_millis(400);
+    let adapter = OpenAiAdapter::new(&config).expect("mock config binds");
+    let mut heartbeats = 0_u32;
+    let started = std::time::Instant::now();
+    let outcome = adapter.stream_with_heartbeat(&request(), &CancelFlag::new(), &mut |event| {
+        if let ProviderEvent::Heartbeat = event {
+            heartbeats += 1;
+        }
+    });
+    assert_eq!(
+        outcome,
+        Err(ProviderError::Timeout),
+        "the idle deadline still ends a silent turn"
+    );
+    assert!(
+        heartbeats >= 2,
+        "the read yielded while the provider was silent, more than once: {heartbeats} heartbeats"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the turn waited for the idle deadline, not for the poll: {:?}",
+        started.elapsed()
+    );
+}
+
+/// A stop pressed while the provider is quiet reaches the turn: the
+/// read checks the flag on every poll, so the operator's Escape is
+/// answered as a cancel and never as the idle timeout it raced with.
+#[test]
+fn a_cancel_during_the_silence_is_a_cancel_not_a_timeout() {
+    let mock = serve_silent();
+    let mut config = ProviderConfig::new(&mock.base_url, API_KEY, "mock-model");
+    // A deadline far past the test's patience: only the cancel can
+    // end this turn.
+    config.idle_timeout = Duration::from_secs(30);
+    let adapter = OpenAiAdapter::new(&config).expect("mock config binds");
+    let cancel = CancelFlag::new();
+    let mut heartbeats = 0_u32;
+    let outcome = adapter.stream_with_heartbeat(&request(), &cancel, &mut |event| {
+        if let ProviderEvent::Heartbeat = event {
+            heartbeats += 1;
+            cancel.cancel();
+        }
+    });
+    assert_eq!(
+        outcome,
+        Err(ProviderError::Cancelled),
+        "a stop during the silence is a cancel"
+    );
+    assert_eq!(heartbeats, 1, "the cancel ended the turn at once");
+}
+
+/// A provider that goes quiet *mid-stream* yields the same way: the
+/// body read polls too, so the turn is not held hostage by a peer
+/// that answered and then went quiet.
+#[test]
+fn a_provider_that_goes_quiet_mid_stream_yields_the_turn() {
+    let body = sse_data(r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#);
+    let mock = serve(move |_, stream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() + 64
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        // Then nothing: the peer stops talking with the turn half
+        // answered, and the declared length says more is coming.
+        thread::sleep(Duration::from_secs(30));
+    });
+    let mut config = ProviderConfig::new(&mock.base_url, API_KEY, "mock-model");
+    config.idle_timeout = Duration::from_millis(400);
+    let adapter = OpenAiAdapter::new(&config).expect("mock config binds");
+    let mut chunks = Vec::new();
+    let mut heartbeats = 0_u32;
+    let outcome =
+        adapter.stream_with_heartbeat(&request(), &CancelFlag::new(), &mut |event| match event {
+            ProviderEvent::Chunk(chunk) => chunks.push(chunk),
+            ProviderEvent::Heartbeat => heartbeats += 1,
+        });
+    assert_eq!(
+        outcome,
+        Err(ProviderError::Timeout),
+        "the idle deadline ends a stream that went quiet"
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::Text(text) if text == "hi")),
+        "the content that did arrive was delivered: {chunks:?}"
+    );
+    assert!(
+        heartbeats >= 2,
+        "the body read yielded while the peer was quiet: {heartbeats} heartbeats"
+    );
+}
+
+/// A slow provider is not a silent one: the read polls while the
+/// peer is thinking, and the pieces still arrive whole.
+///
+/// This is the regression the poll could have caused. A peer that
+/// answers in pieces, with a gap between them, used to be read as one
+/// long read; a poll that mistook the gap for a stall would truncate
+/// the stream and lose the turn. The idle deadline is measured from
+/// the last byte, so a gap shorter than the deadline is not a stall.
+#[test]
+fn a_slow_provider_is_still_streamed_whole() {
+    let pieces = [
+        sse_data(r#"{"choices":[{"delta":{"content":"one "},"finish_reason":null}]}"#),
+        sse_data(r#"{"choices":[{"delta":{"content":"two "},"finish_reason":null}]}"#),
+        sse_data(r#"{"choices":[{"delta":{"content":"three"},"finish_reason":null}]}"#),
+        sse_data(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat();
+    let mock = serve(move |_, stream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pieces.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        // The body in pieces, with a gap between them: the peer is
+        // thinking, not gone.
+        for piece in pieces.as_bytes().chunks(48) {
+            stream.write_all(piece).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(120));
+        }
+    });
+    let mut config = ProviderConfig::new(&mock.base_url, API_KEY, "mock-model");
+    // A deadline longer than the whole exchange: the gaps are the
+    // provider's pace, not a stall.
+    config.idle_timeout = Duration::from_secs(5);
+    let adapter = OpenAiAdapter::new(&config).expect("mock config binds");
+    let (chunks, outcome) = collect(&adapter, &request(), &CancelFlag::new());
+    assert_eq!(
+        outcome,
+        Ok(FinishReason::Stop),
+        "a slow provider still streams to its end"
+    );
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| match chunk {
+            Chunk::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "one two three", "the whole stream arrived: {text:?}");
 }

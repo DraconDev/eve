@@ -887,6 +887,14 @@ pub struct Activity {
     /// answers, the call while a tool runs. `None` when the step has
     /// no subject to name.
     pub subject: Option<String>,
+    /// The frame's clock: how many times the frame has been drawn
+    /// since the run went live.
+    ///
+    /// The live row's marker is read from it, so a frame that is
+    /// working says so. A frame that is drawn only when the run has
+    /// something to say cannot: a provider that takes ten seconds to
+    /// answer looks exactly like a wedged one.
+    pub clock: u64,
 }
 
 /// The phase a run is in.
@@ -2388,7 +2396,36 @@ impl SessionView {
 
     /// Starts a new phase of the run.
     pub fn set_activity(&mut self, phase: ActivityPhase, subject: Option<String>) {
-        self.activity = Some(Activity { phase, subject });
+        self.set_activity_with_clock(phase, subject, 0);
+    }
+
+    /// Publishes the run's live state with a pinned clock.
+    ///
+    /// The clock is what a rendered frame reads its live row's marker
+    /// from, so a frame rendered from a fixed state has to be able to
+    /// pin it — otherwise a golden is a race against the clock.
+    pub fn set_activity_with_clock(
+        &mut self,
+        phase: ActivityPhase,
+        subject: Option<String>,
+        clock: u64,
+    ) {
+        self.activity = Some(Activity {
+            phase,
+            subject,
+            clock,
+        });
+    }
+
+    /// Advances the live row's clock.
+    ///
+    /// The session calls this on every repaint while a run is live, so
+    /// the row's marker moves with the frame: a frame that is working
+    /// looks alive, and a frame that is stuck stops moving.
+    pub fn tick_activity(&mut self) {
+        if let Some(activity) = self.activity.as_mut() {
+            activity.clock = activity.clock.wrapping_add(1);
+        }
     }
 
     /// Ends the run's live state: the surface is idle again.

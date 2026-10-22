@@ -1,0 +1,93 @@
+# the provider is silent; the frame's clock reached ⠋
+┌ eve 0.1.0 ───────────────────────────────────────────────────────────────────────────────────────┐
+│ ask how to use or extend Eve — it explains its own features                                      │
+│ model  openai/mock-model is live · /model switches                                               │
+│ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
+│        Ctrl+D leaves · `y`/`n` approves                                                          │
+│ note   Eve is not a sandbox — run untrusted repos in a container                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+you: look at the project and run the tests
+eve:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+⠋ streaming  mock-model
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Ask anything…  ·  / for commands  ·  Enter to send                                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+trust undecided · policy allow+destructive-ask · openai/mock-model
+# the provider is silent; the frame's clock reached ⠙
+┌ eve 0.1.0 ───────────────────────────────────────────────────────────────────────────────────────┐
+│ ask how to use or extend Eve — it explains its own features                                      │
+│ model  openai/mock-model is live · /model switches                                               │
+│ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
+│        Ctrl+D leaves · `y`/`n` approves                                                          │
+│ note   Eve is not a sandbox — run untrusted repos in a container                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+you: look at the project and run the tests
+eve:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+⠙ streaming  mock-model
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Ask anything…  ·  / for commands  ·  Enter to send                                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+trust undecided · policy allow+destructive-ask · openai/mock-model
+# the provider is silent; the frame's clock reached ⠹
+┌ eve 0.1.0 ───────────────────────────────────────────────────────────────────────────────────────┐
+│ ask how to use or extend Eve — it explains its own features                                      │
+│ model  openai/mock-model is live · /model switches                                               │
+│ keys   type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help ·     │
+│        Ctrl+D leaves · `y`/`n` approves                                                          │
+│ note   Eve is not a sandbox — run untrusted repos in a container                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+you: look at the project and run the tests
+eve:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+⠹ streaming  mock-model
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Ask anything…  ·  / for commands  ·  Enter to send                                                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+trust undecided · policy allow+destructive-ask · openai/mock-model

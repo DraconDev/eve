@@ -14,6 +14,17 @@ use std::time::Duration;
 /// Default idle-read deadline: a stream silent longer than this fails
 /// with [`ProviderError::Timeout`].
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one socket read may block before it hands control back to
+/// the caller.
+///
+/// The read used to wait out the whole idle deadline, so a provider
+/// that was silent froze the caller for as long as the deadline
+/// allowed: no repaint, no keyboard, no stop. The read now waits this
+/// long and yields — the idle deadline and the cancel flag stay in
+/// the loop, so a quiet provider costs the caller a repaint, never a
+/// frozen surface. The interval is the cadence Pi's loader ticks at,
+/// so a frame that is working looks the way it does there.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(80);
 /// Default connect/send deadline.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard ceiling for the idle-read deadline (operator choice beyond
@@ -123,6 +134,25 @@ pub enum Chunk {
     Usage(Usage),
     /// `finish_reason` translated; also the stream's return value.
     Finish(FinishReason),
+}
+
+/// What the provider hands back while a turn is live.
+///
+/// One sink, not two closures: the caller has to act on a chunk and
+/// on a yield with the same borrow, and two closures over one `&mut`
+/// capture cannot both hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderEvent {
+    /// One streamed chunk.
+    Chunk(Chunk),
+    /// The provider is quiet and the read yielded.
+    ///
+    /// The socket read waits a short poll interval and then hands
+    /// control back, so a silent provider cannot freeze the caller:
+    /// the surface repaints, the keyboard is read, and the cancel
+    /// flag is still checked on every poll. The turn is still live —
+    /// this is not a finish.
+    Heartbeat,
 }
 
 /// Why the provider stopped generating.

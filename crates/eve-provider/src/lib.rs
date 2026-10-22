@@ -18,9 +18,9 @@ pub use openai::{
 };
 pub use provider::{
     CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, ProviderConfig,
-    ProviderError, ToolDef, Usage, WireToolCall, DEFAULT_CONNECT_TIMEOUT, DEFAULT_IDLE_TIMEOUT,
-    MAX_IDLE_TIMEOUT, MAX_WIRE_TOOL_ARGUMENT_BYTES, MAX_WIRE_TOOL_ID_BYTES,
-    MAX_WIRE_TOOL_NAME_BYTES,
+    ProviderError, ProviderEvent, ToolDef, Usage, WireToolCall, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_IDLE_TIMEOUT, DEFAULT_POLL_INTERVAL, MAX_IDLE_TIMEOUT, MAX_WIRE_TOOL_ARGUMENT_BYTES,
+    MAX_WIRE_TOOL_ID_BYTES, MAX_WIRE_TOOL_NAME_BYTES,
 };
 pub use shapes::{
     default_base_url, key_optional, known_providers, shape_for_provider, ApiShape, SseStreamState,

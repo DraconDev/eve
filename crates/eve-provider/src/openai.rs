@@ -9,10 +9,11 @@
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::provider::{
-    CancelFlag, ChatRequest, Chunk, FinishReason, ProviderConfig, ProviderError, MAX_IDLE_TIMEOUT,
+    CancelFlag, ChatRequest, Chunk, FinishReason, ProviderConfig, ProviderError, ProviderEvent,
+    DEFAULT_POLL_INTERVAL, MAX_IDLE_TIMEOUT,
 };
 use crate::shapes::{ApiShape, SseStreamState};
 
@@ -173,6 +174,34 @@ impl Read for Stream {
     }
 }
 
+impl Stream {
+    /// Re-arms the socket's read timeout.
+    ///
+    /// The timeout is what turns a blocking read into a poll: the
+    /// streaming path arms the short poll interval, so a read that
+    /// finds nothing hands control back instead of waiting out the
+    /// whole idle deadline. The TLS half owns its socket, so the
+    /// timeout is armed on that socket.
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(stream) => stream.set_read_timeout(timeout),
+            Stream::Tls(stream) => stream.sock.set_read_timeout(timeout),
+        }
+    }
+
+    /// Arms the short poll interval on the socket.
+    ///
+    /// From here on a read that finds nothing within the interval
+    /// hands control back to the caller. The idle deadline is not the
+    /// socket's business any more: the connection measures it from
+    /// the last byte received, so a provider that keeps talking never
+    /// trips it and one that goes quiet trips it exactly as before.
+    fn arm_poll(&mut self) -> Result<(), ProviderError> {
+        self.set_read_timeout(Some(DEFAULT_POLL_INTERVAL))
+            .map_err(io_error)
+    }
+}
+
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -211,8 +240,14 @@ fn tls_roots() -> rustls::RootCertStore {
 /// Upgrades a connected TCP socket to TLS for `host` (SNI +
 /// hostname/IP verification via rustls; DNS names and IP SANs
 /// both verify — loopback fixtures use an IP-SAN test cert).
+///
+/// The handshake is completed here, while the socket still carries
+/// the connect deadline. A handshake needs more than one round trip,
+/// and the short poll interval the streaming path arms afterwards
+/// would cut it short — a provider that answers the first flight a
+/// little late would look like a peer that had gone quiet.
 fn tls_upgrade(
-    stream: TcpStream,
+    mut stream: TcpStream,
     host: &str,
 ) -> Result<Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>, ProviderError> {
     let config = rustls::ClientConfig::builder()
@@ -222,8 +257,9 @@ fn tls_upgrade(
         .to_owned()
         .try_into()
         .map_err(|_| ProviderError::Transport(format!("bad TLS host: {host:?}")))?;
-    let connection =
+    let mut connection =
         rustls::ClientConnection::new(std::sync::Arc::new(config), name).map_err(tls_error)?;
+    connection.complete_io(&mut stream).map_err(tls_error)?;
     Ok(Box::new(rustls::StreamOwned::new(connection, stream)))
 }
 
@@ -350,17 +386,38 @@ impl OpenAiAdapter {
         cancel: &CancelFlag,
         on_chunk: &mut dyn FnMut(Chunk),
     ) -> Result<FinishReason, ProviderError> {
+        self.stream_with_heartbeat(request, cancel, &mut |event| {
+            if let ProviderEvent::Chunk(chunk) = event {
+                on_chunk(chunk);
+            }
+        })
+    }
+
+    /// Streams one chat request, handing every event to `on_event`.
+    ///
+    /// A [`ProviderEvent::Heartbeat`] is the read yielding: the
+    /// provider is quiet and the turn is still live, so the caller
+    /// can repaint and read the keyboard while the provider thinks.
+    /// The idle deadline and the cancel flag stay in the read's own
+    /// loop, so a quiet provider never freezes the surface and never
+    /// outlives its deadline.
+    pub fn stream_with_heartbeat(
+        &self,
+        request: &ChatRequest,
+        cancel: &CancelFlag,
+        on_event: &mut dyn FnMut(ProviderEvent),
+    ) -> Result<FinishReason, ProviderError> {
         let model = self.model_for(request)?.to_string();
         let body = self.shape.chat_body(&model, request)?;
         let mut stream = Self::connect(&self.target, self.connect_timeout, self.idle_timeout)?;
         self.send(&mut stream, &model, &body)?;
-        let mut conn = Conn::new(stream);
+        let mut conn = Conn::new(stream, self.idle_timeout, cancel, on_event);
         let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
         if !(200..300).contains(&code) {
             let head = Self::read_error_body(&mut conn, chunked, content_length)?;
             return Err(ProviderError::Status { code, head });
         }
-        self.read_sse(&mut conn, chunked, content_length, cancel, on_chunk)
+        self.read_sse(&mut conn, chunked, content_length)
     }
 
     /// Lists models via the shape's models path and auth. The body
@@ -378,7 +435,11 @@ impl OpenAiAdapter {
         );
         stream.write_all(head.as_bytes()).map_err(io_error)?;
         stream.flush().map_err(io_error)?;
-        let mut conn = Conn::new(stream);
+        // A catalog read has no turn to keep alive: the sink takes
+        // nothing, and the cancel flag is never set.
+        let cancel = CancelFlag::new();
+        let mut sink = |_event: ProviderEvent| {};
+        let mut conn = Conn::new(stream, self.idle_timeout, &cancel, &mut sink);
         let (code, chunked, content_length) = Self::read_headers(&mut conn)?;
         if !(200..300).contains(&code) {
             let head = Self::read_error_body(&mut conn, chunked, content_length)?;
@@ -414,14 +475,20 @@ impl OpenAiAdapter {
                         .set_write_timeout(Some(connect_timeout))
                         .map_err(io_error)?;
                     if !target.tls {
-                        return Ok(Stream::Plain(stream));
+                        let mut stream = Stream::Plain(stream);
+                        stream.arm_poll()?;
+                        return Ok(stream);
                     }
                     // TLS upgrade on the connected socket. The
                     // handshake is driven by the first reads/writes
                     // through `StreamOwned`, so the socket timeouts
                     // above bound it — no separate deadline needed.
                     match tls_upgrade(stream, &target.host) {
-                        Ok(tls) => return Ok(Stream::Tls(tls)),
+                        Ok(tls) => {
+                            let mut stream = Stream::Tls(tls);
+                            stream.arm_poll()?;
+                            return Ok(stream);
+                        }
                         Err(error) => last = error,
                     }
                 }
@@ -586,8 +653,13 @@ impl OpenAiAdapter {
                     break;
                 }
                 // The chunk's trailing CRLF.
-                if conn.read_piece_raw(2).ok().flatten().is_none() {
-                    break;
+                match conn.read_piece(2) {
+                    Ok(Some(_)) => {}
+                    // The head is a diagnostic: the status is the
+                    // answer, so a body that ends early ends the
+                    // head with it.
+                    Ok(None) | Err(ReadError::Stalled) | Err(ReadError::Io(_)) => break,
+                    Err(ReadError::Cancelled) => return Err(ProviderError::Cancelled),
                 }
             }
         } else {
@@ -610,7 +682,7 @@ impl OpenAiAdapter {
         want: usize,
     ) -> Result<bool, ProviderError> {
         while body.len() < MAX_STATUS_BODY_HEAD && (body.len() as u64) < (want as u64) {
-            match conn.read_piece_raw(8192) {
+            match conn.read_piece(8192) {
                 Ok(Some(piece)) => {
                     let room = MAX_STATUS_BODY_HEAD.saturating_sub(body.len());
                     body.extend_from_slice(&piece[..room.min(piece.len())]);
@@ -619,8 +691,9 @@ impl OpenAiAdapter {
                 // status is the answer, and the body was only ever a
                 // diagnostic.
                 Ok(None) => return Ok(false),
-                Err(error) if is_stall(&error) => return Ok(false),
-                Err(error) => return Err(io_error(error)),
+                Err(ReadError::Stalled) => return Ok(false),
+                Err(ReadError::Cancelled) => return Err(ProviderError::Cancelled),
+                Err(ReadError::Io(error)) => return Err(io_error(error)),
             }
         }
         Ok(true)
@@ -631,7 +704,7 @@ impl OpenAiAdapter {
     fn read_line_head(conn: &mut Conn) -> Result<Option<Vec<u8>>, ProviderError> {
         let mut buf = Vec::new();
         loop {
-            match conn.read_piece_raw(1024) {
+            match conn.read_piece(1024) {
                 Ok(Some(piece)) => {
                     buf.extend_from_slice(&piece);
                     if let Some(at) = buf.windows(2).position(|window| window == b"\r\n") {
@@ -644,8 +717,9 @@ impl OpenAiAdapter {
                     }
                 }
                 Ok(None) => return Ok(None),
-                Err(error) if is_stall(&error) => return Ok(None),
-                Err(error) => return Err(io_error(error)),
+                Err(ReadError::Stalled) => return Ok(None),
+                Err(ReadError::Cancelled) => return Err(ProviderError::Cancelled),
+                Err(ReadError::Io(error)) => return Err(io_error(error)),
             }
         }
     }
@@ -724,54 +798,9 @@ impl OpenAiAdapter {
         conn: &mut Conn,
         chunked: bool,
         content_length: Option<usize>,
-        cancel: &CancelFlag,
-        on_chunk: &mut dyn FnMut(Chunk),
     ) -> Result<FinishReason, ProviderError> {
-        let mut parser = SseParser::new();
-        let mut state = SseStreamState::default();
-        let mut finish: Option<FinishReason> = None;
-        let mut total = 0usize;
-        let mut delivered_content = false;
-        let shape = self.shape;
-        // Feeds one piece through the parser; true when the shape's
-        // terminal marker ended the stream (caller converts to the
-        // finish). Gemini has no marker: EOF after a finish reason
-        // ends the turn (see the tails below).
-        let mut feed = |piece: &[u8],
-                        parser: &mut SseParser,
-                        state: &mut SseStreamState,
-                        finish: &mut Option<FinishReason>,
-                        total: &mut usize,
-                        delivered_content: &mut bool|
-         -> Result<bool, ProviderError> {
-            *total += piece.len();
-            if *total > MAX_RESPONSE_BYTES {
-                return Err(ProviderError::Protocol(format!(
-                    "response exceeds {MAX_RESPONSE_BYTES} bytes"
-                )));
-            }
-            for line in parser.push(piece)? {
-                if shape.is_terminal_line(state, &line, cancel)? {
-                    return Ok(true);
-                }
-                for chunk in shape.line_chunks(state, &line)? {
-                    if let Chunk::Finish(reason) = chunk {
-                        *finish = Some(reason);
-                    }
-                    if cancel.is_cancelled() {
-                        return Err(ProviderError::Cancelled);
-                    }
-                    if let Chunk::Text(_) = &chunk {
-                        *delivered_content = true;
-                    }
-                    on_chunk(chunk);
-                }
-            }
-            if cancel.is_cancelled() {
-                return Err(ProviderError::Cancelled);
-            }
-            Ok(false)
-        };
+        let mut progress = SseProgress::new();
+        let cancel = conn.cancel;
         // Marker-less close with content already delivered (e.g. a
         // provider that finishes a turn by closing the stream after
         // the last delta without emitting an explicit `finish_reason`
@@ -814,18 +843,11 @@ impl OpenAiAdapter {
                         Ok(piece) => piece,
                         Err(error) => return Err(cancel_wins(error, cancel)),
                     };
-                    if feed(
-                        &piece,
-                        &mut parser,
-                        &mut state,
-                        &mut finish,
-                        &mut total,
-                        &mut delivered_content,
-                    )? {
+                    if self.feed_sse(conn, &mut progress, &piece)? {
                         return synthesize_marker_less(
-                            finish,
-                            delivered_content,
-                            shape.finish_then_close(),
+                            progress.finish,
+                            progress.delivered_content,
+                            self.shape.finish_then_close(),
                         );
                     }
                     left -= piece.len();
@@ -848,24 +870,17 @@ impl OpenAiAdapter {
                 };
                 match conn
                     .read_piece(max)
-                    .map_err(|error| cancel_wins(error, cancel))?
+                    .map_err(|error| cancel_wins(error.into(), cancel))?
                 {
                     Some(piece) => {
                         if let Some(n_left) = left.as_mut() {
                             *n_left -= piece.len();
                         }
-                        if feed(
-                            &piece,
-                            &mut parser,
-                            &mut state,
-                            &mut finish,
-                            &mut total,
-                            &mut delivered_content,
-                        )? {
+                        if self.feed_sse(conn, &mut progress, &piece)? {
                             return synthesize_marker_less(
-                                finish,
-                                delivered_content,
-                                shape.finish_then_close(),
+                                progress.finish,
+                                progress.delivered_content,
+                                self.shape.finish_then_close(),
                             );
                         }
                     }
@@ -879,11 +894,15 @@ impl OpenAiAdapter {
                 // else is the peer stopping early (retryable) —
                 // unless content was already delivered, in which
                 // case the close is a marker-less finish.
-                parser.finish()?;
-                if shape.finish_then_close() {
-                    return synthesize_marker_less(finish, delivered_content, true);
+                progress.parser.finish()?;
+                if self.shape.finish_then_close() {
+                    return synthesize_marker_less(
+                        progress.finish,
+                        progress.delivered_content,
+                        true,
+                    );
                 }
-                return synthesize_marker_less(finish, delivered_content, false);
+                return synthesize_marker_less(progress.finish, progress.delivered_content, false);
             }
             // Content-Length declared N, EOF after <N: the framing
             // signal (the complete declared payload) was not
@@ -901,16 +920,89 @@ impl OpenAiAdapter {
                 )));
             }
         }
-        parser.finish()?;
-        if shape.finish_then_close() {
+        progress.parser.finish()?;
+        if self.shape.finish_then_close() {
             // Marker-less shapes (Gemini) end by close after the
             // finish reason; close without one is truncation.
-            return synthesize_marker_less(finish, delivered_content, true);
+            return synthesize_marker_less(progress.finish, progress.delivered_content, true);
         }
         // EOF without a terminal marker: peer vanished mid-stream,
         // unless content was already delivered — a marker-less
         // finish from a provider that signals completion by close.
-        synthesize_marker_less(finish, delivered_content, false)
+        synthesize_marker_less(progress.finish, progress.delivered_content, false)
+    }
+
+    /// Feeds one piece through the parser; `true` when the shape's
+    /// terminal marker ended the stream (the caller converts it to
+    /// the finish). Gemini has no marker: EOF after a finish reason
+    /// ends the turn (see the tails in [`Self::read_sse`]).
+    ///
+    /// The chunk goes to the connection's sink, so a chunk and a
+    /// yield reach the caller through one borrow: the caller has to
+    /// act on both with the same `&mut`.
+    fn feed_sse(
+        &self,
+        conn: &mut Conn,
+        progress: &mut SseProgress,
+        piece: &[u8],
+    ) -> Result<bool, ProviderError> {
+        progress.total += piece.len();
+        if progress.total > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::Protocol(format!(
+                "response exceeds {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        for line in progress.parser.push(piece)? {
+            if self
+                .shape
+                .is_terminal_line(&mut progress.state, &line, conn.cancel)?
+            {
+                return Ok(true);
+            }
+            for chunk in self.shape.line_chunks(&mut progress.state, &line)? {
+                if let Chunk::Finish(reason) = chunk {
+                    progress.finish = Some(reason);
+                }
+                if conn.cancel.is_cancelled() {
+                    return Err(ProviderError::Cancelled);
+                }
+                if let Chunk::Text(_) = &chunk {
+                    progress.delivered_content = true;
+                }
+                conn.deliver(ProviderEvent::Chunk(chunk));
+            }
+        }
+        if conn.cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        Ok(false)
+    }
+}
+
+/// The SSE stream's own progress: what the parser has seen, what the
+/// shape's state is, the finish reason, the bytes read, and whether
+/// any content was delivered.
+///
+/// One value rather than six arguments: the read loop and the parser
+/// feed have to carry the same state between them, and a struct makes
+/// it one thing to pass.
+struct SseProgress {
+    parser: SseParser,
+    state: SseStreamState,
+    finish: Option<FinishReason>,
+    total: usize,
+    delivered_content: bool,
+}
+
+impl SseProgress {
+    fn new() -> Self {
+        SseProgress {
+            parser: SseParser::new(),
+            state: SseStreamState::default(),
+            finish: None,
+            total: 0,
+            delivered_content: false,
+        }
     }
 }
 
@@ -1047,7 +1139,11 @@ fn exchange(
         stream.write_all(bytes).map_err(io_error)?;
     }
     stream.flush().map_err(io_error)?;
-    let mut conn = Conn::new(stream);
+    // A one-shot exchange has no turn to keep alive: the sink takes
+    // nothing, and the cancel flag is never set.
+    let cancel = CancelFlag::new();
+    let mut sink = |_event: ProviderEvent| {};
+    let mut conn = Conn::new(stream, idle_timeout, &cancel, &mut sink);
     let (status, chunked, content_length) = OpenAiAdapter::read_headers(&mut conn)?;
     let body = OpenAiAdapter::read_body_bytes(&mut conn, chunked, content_length, max_bytes)?;
     Ok(HttpResponse { status, body })
@@ -1097,21 +1193,67 @@ pub fn http_post_form(
     )
 }
 
+/// Why a read stopped.
+#[derive(Debug)]
+enum ReadError {
+    /// The provider went quiet past the idle deadline.
+    Stalled,
+    /// The operator stopped the turn.
+    Cancelled,
+    /// The socket failed.
+    Io(std::io::Error),
+}
+
+impl From<ReadError> for ProviderError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Stalled => ProviderError::Timeout,
+            ReadError::Cancelled => ProviderError::Cancelled,
+            ReadError::Io(error) => io_error(error),
+        }
+    }
+}
+
 /// Buffered connection: every byte read from the socket is
 /// accounted here, so a header read can never swallow body bytes
 /// (the over-read bug that ate short mock responses). Dropping
 /// closes the socket, which is also the cancel path's EOF signal
 /// to a blocked peer.
-struct Conn {
+///
+/// The connection owns the read policy, because the read is where the
+/// turn's liveness lives. The socket's read timeout is a short poll
+/// interval, so a read that finds nothing hands control back to the
+/// caller instead of freezing it for the whole idle deadline. The
+/// idle deadline is measured from the last byte received, and the
+/// cancel flag is checked on every poll — so a quiet provider costs
+/// the caller a repaint, never a stuck surface.
+struct Conn<'a> {
     stream: Stream,
     buf: Vec<u8>,
+    /// The idle deadline: a provider silent for this long fails.
+    idle: Duration,
+    /// When the last byte arrived.
+    last_byte: Instant,
+    /// The flag that stops the turn.
+    cancel: &'a CancelFlag,
+    /// The caller's sink: chunks and yields both go here.
+    sink: &'a mut dyn FnMut(ProviderEvent),
 }
 
-impl Conn {
-    fn new(stream: Stream) -> Self {
+impl<'a> Conn<'a> {
+    fn new(
+        stream: Stream,
+        idle: Duration,
+        cancel: &'a CancelFlag,
+        sink: &'a mut dyn FnMut(ProviderEvent),
+    ) -> Self {
         Conn {
             stream,
             buf: Vec::new(),
+            idle,
+            last_byte: Instant::now(),
+            cancel,
+            sink,
         }
     }
 
@@ -1124,27 +1266,53 @@ impl Conn {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Up to `max` bytes, buffered stock first; `None` on clean
-    /// EOF (only when the buffer is empty and the peer closed).
-    fn read_piece(&mut self, max: usize) -> Result<Option<Vec<u8>>, ProviderError> {
-        self.read_piece_raw(max).map_err(io_error)
+    /// Hands one event to the caller: a chunk, or the yield a quiet
+    /// provider earns.
+    fn deliver(&mut self, event: ProviderEvent) {
+        (self.sink)(event);
     }
 
-    /// As [`Conn::read_piece`], but the raw I/O error is returned so
-    /// a caller reading a diagnostic head can tell a peer that
-    /// stalled from one that is gone.
-    fn read_piece_raw(&mut self, max: usize) -> Result<Option<Vec<u8>>, std::io::Error> {
-        if !self.buf.is_empty() {
-            let n = max.min(self.buf.len());
-            return Ok(Some(self.buf.drain(..n).collect()));
+    /// Up to `max` bytes, buffered stock first; `None` on clean
+    /// EOF (only when the buffer is empty and the peer closed).
+    ///
+    /// A read that finds nothing within the poll interval is not a
+    /// failure: the provider may be thinking, the operator may have
+    /// pressed stop, and the surface needs to redraw. So the read
+    /// checks the cancel flag and the idle deadline, hands the turn
+    /// back through the sink, and tries again.
+    fn read_piece(&mut self, max: usize) -> Result<Option<Vec<u8>>, ReadError> {
+        loop {
+            if !self.buf.is_empty() {
+                let n = max.min(self.buf.len());
+                return Ok(Some(self.buf.drain(..n).collect()));
+            }
+            let mut piece = vec![0u8; max.clamp(1, 8192)];
+            let read = self.stream.read(&mut piece);
+            match read {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    piece.truncate(n);
+                    self.last_byte = Instant::now();
+                    return Ok(Some(piece));
+                }
+                // The poll interval elapsed with nothing to read.
+                // Three things are true at once: the provider may
+                // still be thinking, the operator may have pressed
+                // stop, and the surface needs to redraw. The stop
+                // wins over the deadline, and both are checked here
+                // so neither waits for the other.
+                Err(error) if is_stall(&error) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(ReadError::Cancelled);
+                    }
+                    if self.last_byte.elapsed() >= self.idle {
+                        return Err(ReadError::Stalled);
+                    }
+                    self.deliver(ProviderEvent::Heartbeat);
+                }
+                Err(error) => return Err(ReadError::Io(error)),
+            }
         }
-        let mut piece = vec![0u8; max.clamp(1, 8192)];
-        let n = self.stream.read(&mut piece)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        piece.truncate(n);
-        Ok(Some(piece))
     }
 
     /// Exactly `n` bytes; short EOF is "closed mid-body".

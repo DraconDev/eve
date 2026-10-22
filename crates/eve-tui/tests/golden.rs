@@ -162,13 +162,17 @@ fn states() -> Vec<State> {
         },
         State {
             name: "activity",
-            intent: "the run's live state: the phase, what it acts on, and how long it has run",
+            intent: "the run's live state: the phase, what it acts on, and the clock's marker",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
-                view.set_activity(
+                // The clock is pinned: the marker is read from it, so a
+                // golden that carries the live row must not race the
+                // frame's own repaints.
+                view.set_activity_with_clock(
                     ActivityPhase::Running,
                     Some("bash/run  cargo test --workspace".to_string()),
+                    0,
                 );
                 view
             },
@@ -180,9 +184,10 @@ fn states() -> Vec<State> {
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
-                view.set_activity(
+                view.set_activity_with_clock(
                     ActivityPhase::Running,
                     Some("bash/run  cargo test --workspace".to_string()),
+                    0,
                 );
                 view
             },

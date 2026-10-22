@@ -50,13 +50,16 @@ cleanup() {
 trap cleanup EXIT
 
 # The scripted provider: one text fragment, three tool plans, one
-# closing sentence.
+# closing sentence. The optional delay holds the first answer back,
+# which is how a capture reaches the state where the provider is
+# thinking and the surface is idle.
 start_provider() {
+    delay="${1:-0}"
     if [ -f "$ROOT/provider.pid" ]; then
         kill "$(cat "$ROOT/provider.pid")" 2>/dev/null || true
         sleep 0.4
     fi
-    python3 "$FIXTURE" "$PORT" > "$ROOT/provider.log" 2>&1 &
+    python3 "$FIXTURE" "$PORT" "$delay" > "$ROOT/provider.log" 2>&1 &
     echo $! > "$ROOT/provider.pid"
     sleep 1
 }
@@ -82,10 +85,51 @@ wait_for_paint() {
     return 1
 }
 
+# Capture the pane when the live row shows the named clock marker,
+# and append it to the file.
+#
+# The live row's marker moves with the frame, so a capture of a live
+# frame is a sample of a picture that is moving: the same pane taken
+# a moment later shows a different marker. Waiting for a *named*
+# marker keeps the capture reproducible — a re-run writes the same
+# bytes — and it is also the proof the frame is working: a frame
+# whose clock had stopped would never reach the next marker, and the
+# wait would fail instead of writing a picture of a frozen surface.
+#
+#   capture_at_marker <marker> <file>
+capture_at_marker() {
+    marker="$1"
+    out="$2"
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        pane=$(tmux capture-pane -t "$SESSION" -p)
+        case "$pane" in
+            *"$marker"*)
+                {
+                    echo "# the provider is silent; the frame's clock reached $marker"
+                    printf '%s\n' "$pane"
+                } >> "$out"
+                return 0
+                ;;
+        esac
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    echo "the frame's clock never reached the marker ($marker)" >&2
+    return 1
+}
+
 # A project with a few files, so the path completion has something to
 # complete and the fs/read plan has a file to name.
 mkdir -p "$ROOT/project"
 printf 'hello project\n' > "$ROOT/project/README.md"
+
+# A second project, for the capture that wants a fresh session: the
+# restored transcript of the earlier surfaces would fill the picture
+# with history, and the point of that capture is the one row that
+# moves.
+mkdir -p "$ROOT/quiet"
+printf 'hello project\n' > "$ROOT/quiet/README.md"
 
 # The credential store and the model cache live beside each other: the
 # catalog the picker reads is `catalog-<provider>.json` next to the
@@ -96,9 +140,11 @@ chmod 600 "$ROOT/credentials.env"
 printf '{"ids":["mock-model"]}\n' > "$ROOT/catalog-openai.json"
 
 start_surface() {
-    start_provider
+    # start_surface [provider-delay] [project-dir]
+    start_provider "${1:-0}"
+    dir="${2:-$ROOT/project}"
     tmux kill-session -t "$SESSION" 2>/dev/null || true
-    tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$ROOT/project" \
+    tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$dir" \
         -e HOME="$ROOT/home" \
         -e EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
         -e EVE_PROVIDER_OPENAI_API_KEY=key \
@@ -141,6 +187,23 @@ sleep 1
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-call-after-escape.txt"
 sleep 9
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-settled.txt"
+
+# The provider's silence: the frame has to keep working while the
+# model thinks. The scripted provider holds its first answer back, so
+# the surface sits in the state the operator sees when a provider is
+# slow — and the live row's clock keeps moving.
+#
+# The three frames are taken at three named clock markers, so the
+# capture shows the clock advancing across them and still writes the
+# same bytes on a re-run.
+start_surface 8 "$ROOT/quiet"
+tmux send-keys -t "$SESSION" -l "look at the project and run the tests"
+tmux send-keys -t "$SESSION" Enter
+wait_for_paint "streaming"
+: > "$OUT/live-provider-silent.txt"
+for marker in ⠋ ⠙ ⠹; do
+    capture_at_marker "$marker" "$OUT/live-provider-silent.txt"
+done
 
 # The line surface's own suggestion menu. It is a different surface
 # from the one above (`eve chat` is the plain prompt loop), so it gets

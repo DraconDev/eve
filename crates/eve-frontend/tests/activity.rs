@@ -25,13 +25,64 @@ fn the_activity_names_the_phase_and_its_subject() {
     assert_eq!(activity.phase.word(), "running");
 }
 
+/// The view carries the live row's clock, and the clock advances with
+/// the frame.
+///
+/// The clock is what the live row's marker is read from, and it is
+/// the only thing that separates a frame that is working from a frame
+/// that is stuck: a provider that takes ten seconds to answer used to
+/// look exactly like a wedged one, because the frame was drawn only
+/// when the run had something to say.
+#[test]
+fn the_live_state_carries_a_clock_that_advances_with_the_frame() {
+    let mut view = SessionView::new();
+    view.set_activity(
+        ActivityPhase::Streaming,
+        Some("openai/mock-model".to_string()),
+    );
+    assert_eq!(
+        view.activity().expect("a live run").clock,
+        0,
+        "a run starts at the beginning of its own clock"
+    );
+    view.tick_activity();
+    view.tick_activity();
+    assert_eq!(
+        view.activity().expect("a live run").clock,
+        2,
+        "every repaint advances the clock"
+    );
+}
+
+/// A clock can be pinned, so a frame rendered from a fixed state is a
+/// fixed picture.
+///
+/// Without the pin, a golden that carries the live row would be a
+/// race: the marker would depend on how many repaints happened
+/// before the frame was rendered.
+#[test]
+fn a_pinned_clock_is_kept() {
+    let mut view = SessionView::new();
+    view.set_activity_with_clock(ActivityPhase::Running, Some("bash/run".to_string()), 7);
+    assert_eq!(view.activity().expect("a live run").clock, 7);
+    // A tick moves it on from there: the pin is a starting point, not
+    // a freeze.
+    view.tick_activity();
+    assert_eq!(view.activity().expect("a live run").clock, 8);
+}
+
+/// An idle surface has no live state, and no clock to advance.
 #[test]
 fn an_idle_surface_has_no_live_state() {
-    let view = SessionView::new();
+    let mut view = SessionView::new();
     assert!(
         view.activity().is_none(),
         "a surface with nothing running shows no live state"
     );
+    // A tick on an idle surface changes nothing: there is no row to
+    // move.
+    view.tick_activity();
+    assert!(view.activity().is_none());
 }
 
 #[test]
