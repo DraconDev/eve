@@ -12588,6 +12588,103 @@ mod tests {
         );
     }
 
+    /// The frame ticks while the provider is silent, and the keyboard
+    /// reaches the turn.
+    ///
+    /// The provider's read yields on a short poll interval, so the
+    /// session repaints while the model thinks — the live row's clock
+    /// advances, and the frame is not a snapshot of the last event —
+    /// and the pump is drained, so a stop pressed during the silence
+    /// reaches the turn. Without the yield the read held the whole
+    /// turn for the idle deadline and the surface showed nothing at
+    /// all: a provider that takes ten seconds to answer looked
+    /// exactly like a wedged one, and the operator could not stop it.
+    #[test]
+    fn the_frame_ticks_while_the_provider_is_silent() {
+        /// A pump that offers one `Esc` and then nothing: the
+        /// operator's stop, pressed while the model is thinking.
+        #[derive(Default)]
+        struct EscOnce {
+            given: bool,
+        }
+        impl TurnPump for EscOnce {
+            fn poll_turn_key(&mut self) -> Option<InputKey> {
+                if self.given {
+                    return None;
+                }
+                self.given = true;
+                Some(InputKey::Esc)
+            }
+        }
+
+        let dir = scratch();
+        let base_url = silent_server();
+        // A deadline far past the test's patience: only the stop can
+        // end this turn.
+        let mut chat = session(&dir, Some(mock_live_idle("m1", &base_url, 2000)));
+        let mut draws = 0usize;
+        let mut clocks: Vec<u64> = Vec::new();
+        chat.submit_with_pump(
+            "hi",
+            &mut |view: &ChatView| {
+                draws += 1;
+                if let Some(activity) = view.activity() {
+                    clocks.push(activity.clock);
+                }
+            },
+            &mut EscOnce::default(),
+        );
+        assert!(
+            draws >= 2,
+            "the frame repainted while the provider was silent: {draws} draw(s)"
+        );
+        assert!(
+            clocks.windows(2).any(|pair| pair[1] > pair[0]),
+            "the live row's clock advanced while the provider was silent: {clocks:?}"
+        );
+        assert!(
+            matches!(
+                chat.view.banner(),
+                Some(eve_frontend::view::Banner::Cancelled(_))
+            ),
+            "the stop pressed during the silence reached the turn: {banner:?}",
+            banner = chat.view.banner()
+        );
+    }
+
+    /// Serves one connection that never answers: the peer a provider
+    /// fixture reaches while the model is thinking.
+    ///
+    /// The request is read (so the client's write does not block) and
+    /// the connection is held open, so the client sees a peer that is
+    /// quiet, not one that is gone. The client's idle deadline ends
+    /// the read; the thread outlives the test on its own.
+    fn silent_server() -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let base_url = format!("http://{}/", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("timeout");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => raw.extend_from_slice(&buf[..count]),
+                }
+            }
+            // Silence: far past the client's idle deadline, so the
+            // deadline — not scheduling luck — ends the read.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        base_url
+    }
+
     /// T03 acceptance, sharper: a truly blocked stream. The
     /// stall-server test above races the idle deadline; this
     /// one uses a `Condvar`-gated server that emits one
