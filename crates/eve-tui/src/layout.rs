@@ -506,6 +506,7 @@ pub(crate) fn tag_for(role: Role) -> Option<&'static str> {
         Role::User => Some("you:"),
         Role::Assistant => Some("eve:"),
         Role::System => Some("sys:"),
+        Role::Call => Some("call:"),
     }
 }
 

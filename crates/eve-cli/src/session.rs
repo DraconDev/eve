@@ -93,6 +93,11 @@ fn is_destructive_tool_name(name: &str) -> bool {
 /// Approval prompt detail truncates here: the full diff journals,
 /// the prompt shows the head.
 const PERMISSION_DETAIL_MAX: usize = 2048;
+/// A call's transcript row truncates its arguments at the same bound
+/// the approval prompt shows them at: the operator reads the same
+/// arguments in both places, and a row that carried more than the
+/// prompt did would be a second, longer reading of the same fact.
+const CALL_ARGS_MAX: usize = PERMISSION_DETAIL_MAX;
 /// Resume manners: a restored history deeper than twenty turns earns a
 /// pointer to `/compact`. Line sessions have no viewport geometry, so
 /// the threshold is turns rather than rendered rows.
@@ -6044,6 +6049,13 @@ impl ChatSession {
         let subject = crate::callargs::subject(name, args);
         self.view
             .set_tool_detail(name, ToolStatus::Running, &subject, "");
+        // The call is part of the conversation: the transcript says
+        // what ran and what it was asked to do, in the order it
+        // happened. The strip keeps the settled summary — one row per
+        // tool — and this is the record: one row per call, so two
+        // calls to the same tool are two rows.
+        let arguments = crate::callargs::detail(args, CALL_ARGS_MAX).unwrap_or_default();
+        self.view.push_call(name, &arguments);
         self.publish_activity(
             ActivityPhase::Running,
             Some(Self::call_label(name, &subject)),
@@ -21788,6 +21800,47 @@ mod tests {
         assert!(session.agent_loop.approval_log().iter().any(|record| {
             record.tool == SHELL_TOOL && format!("{:?}", record.decision) == "DeniedByAsk"
         }));
+    }
+
+    /// A call joins the transcript as a row: the tool's name and the
+    /// arguments it was given.
+    ///
+    /// The strip carries the settled summary — one row per tool. The
+    /// conversation carries the record: one row per call, so two
+    /// calls to the same tool are two rows, and the operator reads
+    /// what ran in the order it happened.
+    #[test]
+    fn a_dispatched_call_joins_the_transcript_with_its_arguments() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        let mut noop = |_: &ChatView| {};
+        session.dispatch_tool_with_id(
+            "call-args",
+            SHELL_TOOL,
+            br#"{"command":"printf hello"}"#,
+            &mut noop,
+            &mut NullPump,
+        );
+        let rows: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Call)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(rows.len(), 1, "one call, one row: {rows:?}");
+        assert!(
+            rows[0].starts_with("tool/shell  "),
+            "the row names the tool that ran: {rows:?}"
+        );
+        assert!(
+            rows[0].contains("command=printf hello"),
+            "the row carries the arguments it was given: {rows:?}"
+        );
     }
 
     /// Esc cancels only the current model plan; a later plan remains

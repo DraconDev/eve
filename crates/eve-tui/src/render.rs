@@ -931,6 +931,7 @@ fn style_for(role: Role, roles: &Roles) -> Style {
         Role::Assistant => &roles.assistant,
         Role::User => &roles.user,
         Role::System => &roles.system,
+        Role::Call => &roles.call,
     };
     spec.resolve(base)
 }
@@ -3410,7 +3411,7 @@ mod tests {
             }
             line
         }
-        for role in [Role::User, Role::Assistant, Role::System] {
+        for role in [Role::User, Role::Assistant, Role::System, Role::Call] {
             for text in [
                 String::new(),
                 "short".to_string(),

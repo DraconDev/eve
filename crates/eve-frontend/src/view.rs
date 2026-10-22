@@ -763,6 +763,12 @@ pub enum Role {
     User,
     Assistant,
     System,
+    /// A call the turn made: the tool's name and its arguments.
+    ///
+    /// A call is part of the conversation, not a strip above it: what
+    /// ran, and what it was asked to do, belongs in the order it
+    /// happened, where the operator reads the rest of the turn.
+    Call,
 }
 
 impl Role {
@@ -771,6 +777,7 @@ impl Role {
             Self::User => "you: ",
             Self::Assistant => "eve: ",
             Self::System => "sys: ",
+            Self::Call => "call: ",
         }
     }
 }
@@ -2473,6 +2480,31 @@ impl SessionView {
         self.lines.push(ChatLine {
             role: Role::User,
             text: text.to_string(),
+        });
+    }
+
+    /// Records a call in the transcript.
+    ///
+    /// The name leads and the arguments follow, named: an operator
+    /// reading the conversation wants to know *what ran* and *on what*,
+    /// in the order it happened. The strip still carries the settled
+    /// summary — one row per tool — and this is the record: one row
+    /// per call, so two calls to the same tool are two rows.
+    ///
+    /// The row is view-local, like the system notes: the journal
+    /// carries the call's name but not its arguments, so a resumed
+    /// session rebuilds the strip's summary rather than these rows.
+    pub fn push_call(&mut self, name: &str, arguments: &str) {
+        self.re_stick();
+        self.bump_revision(self.lines.len());
+        let text = if arguments.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}  {arguments}")
+        };
+        self.lines.push(ChatLine {
+            role: Role::Call,
+            text,
         });
     }
 
