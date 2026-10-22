@@ -217,6 +217,38 @@ the journal instead of saying it, which is a signpost where an answer
 was in hand. The model's result says the same thing, so a model that
 is told a path escaped the plugin root can try something else.
 
+### The call in the conversation
+
+A call is part of the conversation, not a strip above it. The transcript
+carries a row per call — the tool's name, and the arguments it was
+given:
+
+```
+call: fs/read  path=README.md
+call: bash/run  command=sleep 8 && printf 'ok\n'
+```
+
+The strip still carries the settled summary: one row per tool, with the
+subject and the outcome. The two are different jobs. The strip is the
+index — what ran, and how it went, at a glance. The conversation is
+the record — one row per call, so two calls to the same tool are two
+rows, in the order they happened, where the operator reads the rest of
+the turn.
+
+The arguments are named, and bounded the way the approval question
+bounds them: the operator reads the same arguments in both places, and
+a row that carried more than the question did would be a second,
+longer reading of the same fact.
+
+The row is view-local, like the system notes: the journal carries the
+call's name but not its arguments, so a resumed session rebuilds the
+strip's summary rather than these rows.
+
+What the row does not carry yet is the call's own outcome. The strip
+says how it went; Pi puts the result *inside* the call's box, with the
+output collapsed behind a marker and a key that expands it. That is the
+rest of this finding (`docs/reviews/tui-parity-audit.md`, F4).
+
 ### The approval question
 
 The question reads in words rather than in JSON — `allow bash/run

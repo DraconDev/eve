@@ -65,7 +65,12 @@ sandboxed. The next phases are:
    `docs/design/subprocess-supervision-v0.md`, "the wait yields"). A
    call that asks for it can now be stopped: the wait asks the caller
    on every poll, so Escape reaches the call the operator is looking
-   at instead of landing on whatever is pending after it. The next work
+   at instead of landing on whatever is pending after it. The calls
+   themselves are in the conversation now: a call joins the transcript
+   as a row carrying the tool's name and its arguments, one row per
+   call, and the strip keeps the settled summary
+   (`docs/design/tui-revival-v0.md`, "the call in the conversation").
+   The next work
    is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external
    editor, per-command argument descriptions, and a history that
