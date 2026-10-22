@@ -783,3 +783,130 @@ fn a_child_env_pair_layers_onto_the_inherited_host_environment() {
     );
     let _ = std::fs::remove_file(&record);
 }
+
+/// A control that counts the yields the wait hands back and stops the
+/// call when asked to.
+struct CountingControl {
+    yields: usize,
+    stop_after: Option<usize>,
+}
+
+impl eve_supervise::CallControl for CountingControl {
+    fn on_yield(&mut self) -> bool {
+        self.yields += 1;
+        self.stop_after.is_some_and(|limit| self.yields >= limit)
+    }
+}
+
+/// A silent child must hand the turn back while the deadline still has
+/// room left.
+///
+/// The fixture never answers a call, so the wait has nothing but polls
+/// to do. The caller is asked on every one of them: a wait that held
+/// the turn for the whole deadline would never ask, and the surface
+/// would sit on one frame for the whole call.
+#[test]
+fn a_silent_child_hands_the_turn_back_before_the_deadline() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-hang"), &bin, &args("hang-call"))
+        .unwrap();
+    let mut control = CountingControl {
+        yields: 0,
+        stop_after: None,
+    };
+    let err = supervised
+        .call_with_control(
+            &pid("p-hang"),
+            "tool/echo",
+            &[],
+            Duration::from_secs(2),
+            &mut control,
+        )
+        .expect_err("the fixture never answers a call");
+    assert!(
+        matches!(err, SuperviseError::CallTimeout { .. }),
+        "the deadline still ends the call: {err:?}"
+    );
+    assert!(
+        control.yields >= 1,
+        "a silent child must hand the turn back before the deadline"
+    );
+}
+
+/// A running call can be cancelled before it ends.
+///
+/// The stop arrives through the same yield that keeps the frame live,
+/// so a call that would otherwise wait out its whole deadline stops
+/// when the caller says so. The child is retired with it: the call's
+/// effects are unknown, exactly as they are for a timeout.
+#[test]
+fn a_running_call_is_cancelled_before_it_ends() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised
+        .spawn(pid("p-hang"), &bin, &args("hang-call"))
+        .unwrap();
+    let mut control = CountingControl {
+        yields: 0,
+        stop_after: Some(1),
+    };
+    let started = std::time::Instant::now();
+    let err = supervised
+        .call_with_control(
+            &pid("p-hang"),
+            "tool/echo",
+            &[],
+            Duration::from_secs(30),
+            &mut control,
+        )
+        .expect_err("the caller stopped the call");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            err,
+            SuperviseError::CallCancelled {
+                ref plugin,
+                ref id,
+                ..
+            } if plugin == &pid("p-hang") && id == "c-1"
+        ),
+        "the call ends as cancelled, not as a timeout: {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "the call must end before its deadline, not at it: {elapsed:?}"
+    );
+    assert!(
+        !supervised.is_running(&pid("p-hang")),
+        "a cancelled call retires the child"
+    );
+}
+
+/// The wait still answers: a child that replies is not disturbed by the
+/// yield.
+#[test]
+fn a_child_that_answers_is_not_disturbed_by_the_yield() {
+    let bin = fixture();
+    let mut supervised = supervisor();
+    supervised.spawn(pid("p-ok"), &bin, &args("ok")).unwrap();
+    let mut control = CountingControl {
+        yields: 0,
+        stop_after: Some(1),
+    };
+    let reply = supervised
+        .call_with_control(
+            &pid("p-ok"),
+            "tool/echo",
+            &[7, 8, 9],
+            Duration::from_secs(2),
+            &mut control,
+        )
+        .expect("the call answers");
+    assert_eq!(reply, Ok(vec![7, 8, 9]));
+    assert!(
+        supervised.is_running(&pid("p-ok")),
+        "a call that answered keeps its child"
+    );
+}

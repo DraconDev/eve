@@ -96,17 +96,18 @@ wait_for_paint() {
 # whose clock had stopped would never reach the next marker, and the
 # wait would fail instead of writing a picture of a frozen surface.
 #
-#   capture_at_marker <marker> <file>
+#   capture_at_marker <marker> <file> <what>
 capture_at_marker() {
     marker="$1"
     out="$2"
+    what="$3"
     tries=0
     while [ "$tries" -lt 100 ]; do
         pane=$(tmux capture-pane -t "$SESSION" -p)
         case "$pane" in
             *"$marker"*)
                 {
-                    echo "# the provider is silent; the frame's clock reached $marker"
+                    echo "# $what; the frame's clock reached $marker"
                     printf '%s\n' "$pane"
                 } >> "$out"
                 return 0
@@ -174,13 +175,23 @@ sleep 2
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-streaming.txt"
 sleep 2
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-approval.txt"
-# Answer the approval, so the call runs, and look at the frame while
-# it does.
+# Answer the approval, so the calls run, and look at the frame while
+# one does.
+#
+# The three frames are taken at three named clock markers, so the
+# capture shows the clock advancing across them and still writes the
+# same bytes on a re-run. A call that held the turn would never reach
+# the next marker: the wait would fail instead of writing a picture of
+# a frozen surface.
 tmux send-keys -t "$SESSION" -l "y"
-sleep 2
-tmux capture-pane -t "$SESSION" -p > "$OUT/live-call-running.txt"
-# Escape while the call runs: the frame after it, and the frame once
-# the call has finished on its own.
+: > "$OUT/live-call-running.txt"
+for marker in ⠋ ⠙ ⠹; do
+    capture_at_marker "$marker" "$OUT/live-call-running.txt" "the call is running"
+done
+# Escape while the call runs: the frame after it has to show the call
+# stopped, not still running. A call that cannot be stopped leaves the
+# operator watching a row that says "running" until the child answers
+# on its own.
 tmux send-keys -t "$SESSION" -l ""
 tmux send-keys -t "$SESSION" Escape
 sleep 1
@@ -202,7 +213,7 @@ tmux send-keys -t "$SESSION" Enter
 wait_for_paint "streaming"
 : > "$OUT/live-provider-silent.txt"
 for marker in ⠋ ⠙ ⠹; do
-    capture_at_marker "$marker" "$OUT/live-provider-silent.txt"
+    capture_at_marker "$marker" "$OUT/live-provider-silent.txt" "the provider is silent"
 done
 
 # The line surface's own suggestion menu. It is a different surface

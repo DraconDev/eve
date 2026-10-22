@@ -9,6 +9,7 @@ you: look at the project and run the tests
 eve: Let me look at the project first.
 
 sys: fs/read failed: fs/read refused: -32011 outside-root: path escapes the plugin root
+sys: bash/run failed: plugin eve-bash: call "c-1" was cancelled
 
 
 
@@ -22,8 +23,7 @@ sys: fs/read failed: fs/read refused: -32011 outside-root: path escapes the plug
 
 
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
-bash/run  sleep 8 && printf 'ok\n'  running
-⠋ running  bash/run  sleep 8 && printf 'ok\n'
+bash/run  sleep 8 && printf 'ok\n'  failed: plugin eve-bash: call "c-1" was cancelled
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
