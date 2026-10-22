@@ -371,9 +371,13 @@ fn live_run() -> SessionView {
     view.push_user("look at the project and run the tests");
     view.begin_assistant();
     view.append_chunk("Let me look at the project first.\n");
+    // The calls are in the conversation, with the arguments they were
+    // given: what ran, and on what, is part of what the turn said.
+    view.push_call("fs/read", "path=README.md");
     view.push_system(
         "fs/read failed: fs/read refused: -32011 outside-root: path escapes the plugin root",
     );
+    view.push_call("bash/run", "command=sleep 8 && printf 'ok'");
     view.set_tool_detail(
         "fs/read",
         ToolStatus::Failed,
@@ -611,6 +615,63 @@ fn fresh_first_paint_carries_no_role_tag() {
     assert!(
         !first_row.contains("sys:"),
         "the greeting carries no role tag: {first_row:?}"
+    );
+}
+
+/// The transcript's golden frame shows the call with its arguments.
+///
+/// The strip carries the settled summary — one row per tool. The
+/// conversation carries the call itself: the name, and the arguments
+/// it was given, where the operator reads the rest of the turn.
+#[test]
+fn the_live_run_frame_shows_the_call_with_its_arguments() {
+    let buffer = render_at(&live_run(), HEIGHT_FRESH);
+    let rows: Vec<String> = (0..HEIGHT_FRESH)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    let call_row = rows
+        .iter()
+        .find(|row| row.contains("call:"))
+        .expect("the transcript carries the call's row");
+    assert!(
+        call_row.contains("fs/read"),
+        "the row names the tool that ran: {call_row:?}"
+    );
+    assert!(
+        call_row.contains("path=README.md"),
+        "the row carries the arguments it was given: {call_row:?}"
+    );
+}
+
+/// The strip is the settled summary, and the transcript is the record.
+///
+/// Both are true at once: the same call appears in the conversation
+/// with its arguments, and in the strip with its outcome.
+#[test]
+fn the_live_run_frame_keeps_the_strip_as_the_settled_summary() {
+    let view = live_run();
+    let buffer = render_at(&view, HEIGHT_FRESH);
+    let rows: Vec<String> = (0..HEIGHT_FRESH)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("failed: fs/read refused")),
+        "the strip still carries the settled outcome: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("failed: fs/read refused") && row.contains("call:")),
+        "the strip's row is not the transcript's row: {rows:?}"
     );
 }
 

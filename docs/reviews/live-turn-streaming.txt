@@ -8,8 +8,8 @@
 you: look at the project and run the tests
 eve: Let me look at the project first.
 
+call: fs/read  path=README.md
 sys: fs/read failed: fs/read refused: -32011 outside-root: path escapes the plugin root
-
 
 
 
