@@ -106,12 +106,18 @@ repo:
 
 - **The names are tmux's window names, in tmux's order.** The row
   reads `Hub AAV AW plat 2 jobs zsh 2 stud zsh eve 2 drau zsh zsh
-  youf CW tm cag zsh deat 2 foot zsh doom …` — 45 chips, and 43 of
-  them are names in `tmux list-windows -t wez`, in the same order.
-  The two that are not are `ajo` and one `zsh`: `ajo` is a window
-  that has since been closed, and the extra `zsh` was renamed. Five
-  windows have opened since the screenshot and are not in the row
-  (`Mark`, `strat`, `TH`, `B`, `aj`).
+  youf CW tm cag zsh deat 2 foot zsh doom 2 etd2 2 poli zsh dbg
+  zsh junk 2 oe zsh ajo zsh glla zsh vidpro zsh res zsh Form` — 45
+  chips. 42 of them are window names in `tmux list-windows -t wez`,
+  byte-exact and in the same order. The 43rd is a `zsh` at position
+  20, where the session's window 20 now reads `2`: that window was
+  renamed. The two that are not in the session at all are `ajo` and a
+  second `zsh`, both since closed. Six of the session's 49 windows
+  are not in the row — `Mark`, `strat`, `TH`, `B`, `aj`, and one more
+  `zsh` — all opened since the screenshot. The comparison is
+  re-derivable on the operator's own host: the `wez` session is still
+  there, and `tmux list-windows -t wez -F '#{window_name}'` against
+  the 45 chips read off the screenshot gives the alignment above.
 - **The colours are tmux's palette, exactly.** Sampling the row's
   pixels returns `(25,23,36)`, `(31,29,46)`, `(110,106,134)`,
   `(38,35,58)` and `(224,222,244)` — `#191724`, `#1f1d2e`, `#6e6a86`,
