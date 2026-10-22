@@ -57,11 +57,16 @@ sandboxed. The next phases are:
    and the approval question reads in words instead of JSON
    (`docs/reviews/tui-visibility-review.md`). The live line carries a
    clock now: the provider's read yields on a short poll interval
-   instead of blocking out the idle deadline, so a silent provider
-   costs the surface a repaint and not a frozen frame, and the live
-   row's marker moves while the model thinks
-   (`docs/design/provider-v0.md`, "the read yields"). The next work is
-   the reference implementation's remaining conveniences over the same
+   instead of blocking out the idle deadline, and the supervisor's
+   response wait yields the same way, so a silent provider or a slow
+   call costs the surface a repaint and not a frozen frame, and the
+   live row's marker moves while the model thinks or a child works
+   (`docs/design/provider-v0.md`, "the read yields";
+   `docs/design/subprocess-supervision-v0.md`, "the wait yields"). A
+   call that asks for it can now be stopped: the wait asks the caller
+   on every poll, so Escape reaches the call the operator is looking
+   at instead of landing on whatever is pending after it. The next work
+   is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external
    editor, per-command argument descriptions, and a history that
    survives the surface. The line loop, help, and headless contracts

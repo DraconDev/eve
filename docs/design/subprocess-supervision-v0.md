@@ -46,6 +46,38 @@ responsiveness (`crash_reports_status_and_host_survives`,
   refused tool call must not tear down the session's plugin, which is
   what routing it through the fatal kill-reap-remove path would do).
 
+## The wait yields
+
+- A call's response wait does not park on the whole deadline. It polls
+  in short slices (80 ms, the cadence the provider's own read yields
+  at) and hands the turn back to the caller on every slice that finds
+  nothing, so the caller keeps its frame and its keyboard while the
+  child is quiet. A call that held the turn for its whole deadline
+  left the operator watching a frame that never moved
+  (`a_silent_child_hands_the_turn_back_before_the_deadline`).
+- The deadline and the caller's stop both stay in that wait's own
+  loop. The deadline is the same deadline the call was given: the
+  slice never sleeps past it, and a call that is not answered still
+  ends as `CallTimeout` at the deadline it was promised
+  (`hang_call_hits_deadline_and_kills`).
+- A stop pressed while the call waits for its response is a cancel, not
+  the timeout it raced with: the wait asks the caller on every poll, and
+  a true answer ends the call as `CallCancelled` — before the deadline,
+  and before the child answers
+  (`a_running_call_is_cancelled_before_it_ends`). The child is killed,
+  reaped, and unregistered with it, exactly as a timeout does: the
+  call's effects are unknown, and the difference between the two
+  outcomes is who stopped it, not what is true about the work.
+- The caller that stops a call is the surface: it repaints and reads
+  the keyboard between polls, and it reports whether the operator
+  asked to stop. The wait is the only thing that has to change for a
+  running call to be stoppable at all — a surface that cannot ask is
+  a surface that cannot stop (`ChatSession::live_call_hook`,
+  `crates/eve-cli/src/session.rs`).
+- A call that answers is not disturbed by the yield: the response is
+  correlated and returned as before
+  (`a_child_that_answers_is_not_disturbed_by_the_yield`).
+
 ## Bounded pipes
 
 - Stdout parses through the production `FrameDecoder`: the 1 MiB wire

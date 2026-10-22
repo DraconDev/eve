@@ -165,10 +165,10 @@ stays alive; notifications (no id) are never answered:
 | -32602 | provider `missing now_ms` (fixture convention) | Poll without its clock field; resend correctly. |
 
 Transport failures (`HandshakeTimeout`, `ExitedDuringCall`,
-`CallTimeout`, `MalformedOutput`, …) kill, reap, and unregister
-the child; the host settles open calls instead of waiting. Every
-supervision error leads with the plugin id and carries the bounded
-stderr tail for diagnosis.
+`CallTimeout`, `CallCancelled`, `MalformedOutput`, …) kill, reap, and
+unregister the child; the host settles open calls instead of waiting.
+Every supervision error leads with the plugin id and carries the
+bounded stderr tail for diagnosis.
 
 ### Shutdown
 

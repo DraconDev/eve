@@ -177,11 +177,13 @@ y allow for this session / n deny: allow bash/run command=sleep 8 && printf 'ok\
 is not a reading of elapsed time. So a duration is still not in the
 frame, and a duration read anywhere else would be a second reading of
 the same fact, free to disagree with the frame. (The frame does
-refresh on a clock now — the provider's read yields, and the live
-row's marker moves while the model thinks
-(`docs/design/provider-v0.md`, "the read yields") — so what is missing
-is the elapsed time, not the ticking.) The phase names the state,
-which is the part the operator cannot work out for themselves.
+refresh on a clock now — the provider's read yields, the supervisor's
+response wait yields, and the live row's marker moves while the model
+thinks or a child works (`docs/design/provider-v0.md`, "the read
+yields"; `docs/design/subprocess-supervision-v0.md`, "the wait
+yields") — so what is missing is the elapsed time, not the ticking.)
+The phase names the state, which is the part the operator cannot work
+out for themselves.
 
 ### What the plain surface does not gain
 

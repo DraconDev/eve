@@ -178,10 +178,14 @@ run had something to say. The clock counts the frame's own repaints
 rather than reading a wall clock, so a frame that cannot repaint
 cannot move the marker either: the two cannot disagree.
 
-The repaints come from the provider's read. The socket read waits a
-short poll interval and then hands the turn back, so a silent
-provider costs the surface a repaint instead of a frozen frame
-(`docs/design/provider-v0.md`, "the read yields").
+The repaints come from the waits. The provider's socket read waits a
+short poll interval and then hands the turn back, so a silent provider
+costs the surface a repaint instead of a frozen frame
+(`docs/design/provider-v0.md`, "the read yields"). The supervisor's
+response wait does the same while a *call* runs, so a child that takes
+its time costs the surface a repaint too, and a stop pressed while it
+runs reaches the call (`docs/design/subprocess-supervision-v0.md`,
+"the wait yields").
 
 **No duration yet.** The clock counts repaints; it is not a reading
 of elapsed time. So the live line still carries no duration: the

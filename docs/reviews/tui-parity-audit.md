@@ -66,20 +66,20 @@ fix is."* Each finding carries its cost.
 
 | Region | Verdict | The findings |
 |---|---|---|
-| The frame | **Behind.** One dim strip carries identity and nothing else; the frame's clock now moves while the provider is quiet, but a running call still freezes it, so the state it shows is a snapshot of the last event. | F2, F3, F9 |
+| The frame | **Behind.** The frame's clock now moves while the provider is quiet *and* while a call runs, so the live row is live; what is still behind is the strip around it — one dim line carrying identity and nothing else. | F3, F9 |
 | The transcript | **Behind.** A tool call is not in it; a long message is an untagged wall. | F4, F5, F11 |
 | The composer and its keys | **Behind on editing, ahead on nothing.** The editing gaps are already on record; what is new is that the composer's *border* carries no state and the first paint never names Escape. | F9, F10 |
 | The completion list | **Ahead on what it chooses, behind on what it says and where it lives.** Eve ranks candidates by fit and says what each one is — better than the field. Pi says more (provenance, argument hint, count) and never covers the conversation. | F6, F7 |
 | The slash commands and the palette | **About level.** The palette *does* show the registry's argument hint and its trust markers in the row itself (`/help  ?  [session tui trust=any] — list the help overlay`), and it says `no matching command` when nothing matches. What it does not show is the source tag or the count. The *completion list* is the one that shows none of them. | F7 |
 | The approval prompt | **Ahead.** Pi does not ask before every tool call; Eve's prompt says what it is asking about, keeps its risk marker, and names the grant's scope. Nothing to fix here. | — |
-| A running turn | **Behind, and the worst of it.** The surface shows a call running and the operator cannot stop it. | F1, F2, F8 |
+| A running turn | **Behind, but no longer stuck.** The surface shows a call running, the frame keeps ticking while it runs, and the operator can stop it with Escape. What it still does not carry is how long the call took. | F8 |
 
 ## The findings
 
 | # | The gap | Pi | Eve | The fix | Cost | The contract it breaks |
 |---|---|---|---|---|---|---|
-| **F1** | **A running call cannot be stopped.** Escape is not read while a tool call runs: the frame still shows the call running a second after the key, and the key lands later — on whatever is pending then, not on the call the operator was looking at. | Every Pi indicator says how to cancel: `Retrying (1/3) in 5s... (esc to cancel)` (`src/modes/interactive/components/status-indicator.ts:55-56`), the startup header's compact hint line carries `escape interrupt` (`src/modes/interactive/interactive-mode.ts:1050-1057`), Pi's own table says ``Stop the current task \| Press `Escape` `` (Pi's `docs/usage.md`, §Change direction), and `app.interrupt` = `escape` (`src/core/keybindings.ts:26`). | `docs/reviews/live-call-running.txt` (the call running) → `docs/reviews/live-call-after-escape.txt` (one second after Escape: still running) → `docs/reviews/live-turn-settled.txt` (the Escape lands afterwards, cancelling the *next* pending call: `sys: call cancelled: nothing ran, nothing journaled`). The code: `drain_turn_pump` is called only from the streaming callbacks (`crates/eve-cli/src/session.rs:5139`, `:5147`, `:6254`, `:6259`), never while a call runs. The map's open T03/T04 are the record this refines — "Add terminal turn-execution/input separation" and "Route Escape by active-turn/modal/idle state" (`docs/design/pi-terminal-parity.md:94-95`) — and the defect above is the second of them: the key is routed, but to whatever is pending rather than to the call in front of the operator. | Drain the pump while a call runs: the transport's wait yields, so the session can read the keyboard and act on Escape. | Medium — the supervisor's response wait has to yield, and the pump drain moves into the executor's wait. | None. But `docs/design/tui-revival-v0.md`'s key table says *"Esc — Aborts the running turn"*: true for a streaming turn, false for a call. The record needs the distinction. |
-| **F2** | **The frame does not tick.** It is drawn when the run has something to say, so the state on screen is the last event's, and nothing on it can move. | Pi's per-tool clock *is* a timer: `setInterval(() => context.invalidate(), 1000)` redrawing the row every second (`src/core/tools/render-utils.ts:150-155`), and the spinner ticks at 80 ms (`node_modules/@earendil-works/pi-tui/dist/components/loader.js.map`, whose `sourcesContent` holds the original `src/components/loader.ts:11-12` — the frame list and the 80 ms interval). | **Landed, the provider's half.** `docs/reviews/live-provider-silent.txt`: three frames taken while the provider is silent, the live row's clock marker advancing across them (`⠋` → `⠙` → `⠹`). The provider's read yields on a short poll interval instead of blocking out the idle deadline (`docs/design/provider-v0.md`, "the read yields"), and the live row carries the frame's clock (`docs/design/tui-revival-v0.md`, "The clock"). **Still open, the call's half.** `docs/reviews/live-call-running.txt` and `docs/reviews/live-call-after-escape.txt` are still byte-identical in the state rows a second apart: while a *call* runs, the supervisor's response wait still holds the turn, so the clock does not move. That is item 2 in the queue, and it is the same finding. | A heartbeat from the transport's reads, so the surface can redraw and read the keyboard while a turn is in flight. | Medium — `eve-provider`'s socket read and `eve-supervise`'s response wait both have to yield. The provider's half is done; the supervisor's half is not. | None — and it *unblocks* a decision the repo already made: the live row carries no duration because the frame does not refresh on a clock (`docs/reviews/tui-visibility-review.md`, "What the live row does not carry"). With a tick, the duration becomes a fact. |
+| **F1** | **A running call cannot be stopped.** Escape is not read while a tool call runs: the frame still shows the call running a second after the key, and the key lands later — on whatever is pending then, not on the call the operator was looking at. | Every Pi indicator says how to cancel: `Retrying (1/3) in 5s... (esc to cancel)` (`src/modes/interactive/components/status-indicator.ts:55-56`), the startup header's compact hint line carries `escape interrupt` (`src/modes/interactive/interactive-mode.ts:1050-1057`), Pi's own table says ``Stop the current task \| Press `Escape` `` (Pi's `docs/usage.md`, §Change direction), and `app.interrupt` = `escape` (`src/core/keybindings.ts:26`). | **Landed.** `docs/reviews/live-call-running.txt` (the call running, the live row's clock advancing across three named markers) → `docs/reviews/live-call-after-escape.txt` (one second after Escape: the call is over — `sys: bash/run failed: plugin eve-bash: call "c-1" was cancelled`) → `docs/reviews/live-turn-settled.txt` (the Escape landed on the call the operator was looking at; the plan behind it never ran). The code: `drain_turn_pump` now runs from the call's own wait (`ChatSession::live_call_hook`, `crates/eve-cli/src/session.rs`), because the supervisor's response wait yields (`crates/eve-supervise/src/lib.rs`, "the wait yields") and the call's wait asks the caller on every poll. The map's open T03/T04 are the record this refines — "Add terminal turn-execution/input separation" and "Route Escape by active-turn/modal/idle state" (`docs/design/pi-terminal-parity.md:94-95`) — and the defect above was the second of them: the key was routed, but to whatever was pending rather than to the call in front of the operator. The cancel reaches a *supervised* call — the loadout path, where the supervisor's wait asks. A local call (`!command`, which runs in-process rather than under a supervisor) waits on a different wait, and that one does not yield yet. | Drain the pump while a call runs: the transport's wait yields, so the session can read the keyboard and act on Escape. | Medium — landed with item 2: the supervisor's response wait yields, and the pump drain moved into the executor's wait. | None. The distinction the record asked for is gone: `docs/design/tui-revival-v0.md`'s key table says *"Esc — Aborts the running turn"*, and that is now true of a call as well as of a streaming turn. |
+| **F2** | **The frame does not tick.** It is drawn when the run has something to say, so the state on screen is the last event's, and nothing on it can move. | Pi's per-tool clock *is* a timer: `setInterval(() => context.invalidate(), 1000)` redrawing the row every second (`src/core/tools/render-utils.ts:150-155`), and the spinner ticks at 80 ms (`node_modules/@earendil-works/pi-tui/dist/components/loader.js.map`, whose `sourcesContent` holds the original `src/components/loader.ts:11-12` — the frame list and the 80 ms interval). | **Landed, both halves.** `docs/reviews/live-provider-silent.txt`: three frames taken while the provider is silent, the live row's clock marker advancing across them (`⠋` → `⠙` → `⠹`). The provider's read yields on a short poll interval instead of blocking out the idle deadline (`docs/design/provider-v0.md`, "the read yields"), and the live row carries the frame's clock (`docs/design/tui-revival-v0.md`, "The clock"). `docs/reviews/live-call-running.txt`: the same three frames taken while a *call* runs, the marker advancing across them the same way — the supervisor's response wait yields on a short poll interval too (`docs/design/subprocess-supervision-v0.md`, "the wait yields"), so the call's turn is handed back and the frame keeps ticking. The two call captures are no longer byte-identical: the clock moves, and the Escape lands on the call. | A heartbeat from the transport's reads, so the surface can redraw and read the keyboard while a turn is in flight. | Medium — `eve-provider`'s socket read and `eve-supervise`'s response wait both have to yield. Both halves are done. | None — and it *unblocks* a decision the repo already made: the live row carries no duration because the frame does not refresh on a clock (`docs/reviews/tui-visibility-review.md`, "What the live row does not carry"). With a tick, the duration becomes a fact. |
 | **F3** | **The strip carries identity, not state.** One dim line: `trust undecided · policy allow+destructive-ask · openai/mock-model`. No folder, no branch, no session, no tokens, no cost, no context. | Pi's footer is up to three lines: the folder, the git branch and the session name (`src/modes/interactive/components/footer.ts:165-177`); the token in/out, cache reads and writes, cache-hit rate, the cost and the context gauge on the left with the model and the thinking level right-aligned (`:180-279`); the extension statuses on a third line (`:289-298`). The branch is watched live (`src/core/footer-data-provider.ts:281-360`). | `docs/reviews/live-fresh-session.txt` (the last row of the frame) and `docs/reviews/fresh-first-paint.png`. The snapshot itself has no such fields (`crates/eve-frontend/src/view.rs:922-931` — `StatusSnapshot` carries the loadout, the provider, the model, the trust, the policy, the phase, the status and the hints, and no folder, branch, session, token, cost or context field). | Give the strip a second line: the folder, the branch, the session, the tokens so far, the cost and the context gauge — the model stays rightmost. | Medium — the snapshot's fields, the session's publisher, and the strip's fitting. | **The strip's cap.** `docs/design/tui-revival-v0.md:159` decides the strip is identity — *"the strip is identity (trust, policy, the live pair)"* — and the live row carries the state instead. This finding says the strip should carry state too. |
 | **F4** | **The tool calls are not in the transcript.** The strip is one row per tool *name*, outside the conversation: no arguments, no output, no expansion. | Every call is a box in the transcript whose background encodes the state — pending, success, error (`src/modes/interactive/components/tool-execution.ts:269-276`) — with the arguments on the call's own line (a bold title and muted `key=value` pairs, `src/core/tools/render-utils.ts:97-115`), the result inside the same box (`src/modes/interactive/components/tool-execution.ts:277-306`), the output collapsed behind `... (N more lines, ctrl+o to expand)` and expanded with `ctrl+o` (`src/core/keybindings.ts`, `app.tools.expand`). | `docs/reviews/live-turn-settled.txt`: the transcript carries the assistant's text and the system's failure lines; the calls are in a separate strip above the composer with a name, a subject and a status. | A transcript row per call: the name and the arguments, the result collapsed, expansion on a key. | Large — a new row kind in the view model, the renderer, and the transcript's scroll bound. | None. |
 | **F5** | **A long message is an untagged wall.** The role tag is on the first row only, so a pasted file or a long answer is an undifferentiated block, told from the other speaker's block by colour alone. | The operator's own message is painted on a background (`src/modes/interactive/components/user-message.ts:43-50`); the assistant's is plain. The two are told apart by shape, not by position or by hue. | `docs/reviews/operator-frame-20261021.png`: the assistant's echoed context and the operator's pasted rules sit next to each other as two long blocks, told apart only by colour. The tag is drawn on the first row of a line (`crates/eve-tui/src/render.rs`, `draw_transcript`). | Paint the operator's message on a background and leave the assistant's plain, so the two are distinguishable in a monochrome terminal. | Medium — the transcript's row painter and the theme's roles. | None. |
@@ -267,17 +267,27 @@ Item 1 has landed: the provider's read yields on a short poll
 interval, and the live row carries the frame's clock
 (`docs/design/provider-v0.md`, "the read yields";
 `docs/design/tui-revival-v0.md`, "The clock"). The capture that shows
-it is `docs/reviews/live-provider-silent.txt`. Item 2 — the
-supervisor's wait — is the same finding's other half, and it is what
-still keeps the two call captures identical.
+it is `docs/reviews/live-provider-silent.txt`. Item 2 has landed with
+it: the supervisor's response wait yields the same way, so the two
+call captures are no longer identical — the clock advances across
+`docs/reviews/live-call-running.txt`, and the Escape in
+`docs/reviews/live-call-after-escape.txt` lands on the running call.
+Item 3 is that change's payload: the call's wait asks the caller on
+every poll, so a stop pressed while a call runs ends it before it
+ends.
 
-Three of them share one durable fix and are ordered to land in that
-order:
+Three of them shared one durable fix and were ordered to land in that
+order; all three have landed:
 
-- the tick (F2) unblocks the live duration the repo already refused,
-  and F1's fix needs the same yield;
-- F1 (the cancel), F4 (the calls in the transcript), F3 (the footer)
-  and F8 (the duration) are independent of each other and of the tick.
+- the tick (F2) unblocked the live duration the repo already refused,
+  and F1's fix needed the same yield;
+- items 1 and 2 are the tick's two halves — the provider's read and
+  the supervisor's response wait — and item 3 is the yield's payload:
+  the call's wait asks the caller on every poll, so a stop pressed
+  while a call runs ends it;
+- F4 (the calls in the transcript), F3 (the footer) and F8 (the
+  duration) are independent of each other and of the tick, and are
+  still open.
 
 ## Reproducing the captures
 
@@ -307,12 +317,12 @@ The script waits for the frame it is about to capture rather than
 sleeping a fixed interval — the fresh session, the completion popup,
 the failed command and the line surface's menu poll the pane for the
 content they expect, so a capture records what the surface drew and
-not how fast the host happened to be. The five turn-state captures
+not how fast the host happened to be. The turn-state captures
 still use fixed intervals: they catch the surface *while a turn runs*,
 where there is no single "expected content" to wait for, and they
 reproduce byte for byte as they are.
 
-`live-provider-silent.txt` is the sixth, and it waits for a named clock
+`live-provider-silent.txt` waits for a named clock
 marker instead: the live row moves while the provider is silent, so a
 capture of it is a sample of a frame that is moving. The script waits
 for the marker it wants (`⠋`, then `⠙`, then `⠹`) and writes the pane
@@ -320,6 +330,15 @@ it checked, so the file is byte-stable and the three frames show the
 clock advancing. A frame whose clock had stopped would never reach the
 next marker, and the wait would fail instead of writing a picture of a
 frozen surface.
+
+`live-call-running.txt` waits for named markers the same way, and for
+the same reason: the live row moves while a *call* runs too, so the
+same three markers are the proof that the call's wait yields as well.
+Its two siblings — `live-call-after-escape.txt` and
+`live-turn-settled.txt` — keep their fixed intervals: they catch the
+surface after the stop, where what there is to wait for is a state and
+not a marker, and the difference between the two of them is the whole
+of F1.
 
 The fixture is a fixture, not a claim about a real provider: it
 speaks the OpenAI-compatible wire shape the shipped adapter speaks
