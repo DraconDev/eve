@@ -10,7 +10,7 @@
 
 use eve_provider::{
     CancelFlag, ChatMessage, ChatRequest, ChatRole, Chunk, FinishReason, OpenAiAdapter,
-    ProviderError, ToolDef,
+    ProviderError, ProviderEvent, ToolDef,
 };
 use std::collections::BTreeMap;
 
@@ -365,13 +365,13 @@ fn run_turn(
             return Err(ProviderError::Cancelled);
         }
         let result = adapter.stream_with_heartbeat(request, cancel, &mut |event| match event {
-            eve_provider::ProviderEvent::Heartbeat => {
+            ProviderEvent::Heartbeat => {
                 // The provider is quiet. The turn is still live, so the
                 // caller repaints and reads the keyboard; nothing about
                 // the turn's own text changes.
                 on_event(TurnEvent::Heartbeat);
             }
-            eve_provider::ProviderEvent::Chunk(chunk) => match chunk {
+            ProviderEvent::Chunk(chunk) => match chunk {
                 Chunk::Text(fragment) => {
                     text.push_str(&fragment);
                     chunks += 1;

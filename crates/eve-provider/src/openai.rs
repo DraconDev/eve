@@ -133,9 +133,11 @@ fn transport(detail: &str) -> ProviderError {
     ProviderError::Transport(token_clean(detail, 200))
 }
 
-/// A read that timed out: the peer is slow, not gone. A diagnostic
-/// read treats it as the end of the head, not as a failure, because
-/// the status the client already has is the answer.
+/// A read that found nothing within the poll interval: the peer is
+/// slow, not gone.
+///
+/// This is the poll's own signal, not a failure: the read checks the
+/// cancel flag and the idle deadline and then hands the turn back.
 fn is_stall(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -480,9 +482,10 @@ impl OpenAiAdapter {
                         return Ok(stream);
                     }
                     // TLS upgrade on the connected socket. The
-                    // handshake is driven by the first reads/writes
-                    // through `StreamOwned`, so the socket timeouts
-                    // above bound it — no separate deadline needed.
+                    // handshake runs inside the upgrade, while the
+                    // socket still carries the connect deadline; the
+                    // short poll interval is armed after it, so the
+                    // handshake is not cut short by it.
                     match tls_upgrade(stream, &target.host) {
                         Ok(tls) => {
                             let mut stream = Stream::Tls(tls);
