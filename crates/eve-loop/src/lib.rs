@@ -249,6 +249,26 @@ impl ExecutorCtx {
 pub trait ToolExecutor {
     fn execute(&mut self, ctx: &ExecutorCtx, name: &str, args: &[u8])
         -> Result<Vec<u8>, ToolError>;
+
+    /// Executes an approved call with a live hook.
+    ///
+    /// The hook runs while the call is in flight, so a caller that is
+    /// blocked on a slow tool can still repaint and read the keyboard
+    /// instead of holding the turn for the call's whole deadline. It
+    /// answers one question: does the caller want the call stopped?
+    ///
+    /// The default implementation ignores the hook, so an executor
+    /// with no frame to repaint needs no change.
+    fn execute_with_live(
+        &mut self,
+        ctx: &ExecutorCtx,
+        name: &str,
+        args: &[u8],
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<u8>, ToolError> {
+        let _ = live;
+        self.execute(ctx, name, args)
+    }
 }
 
 /// Static loop bounds. Quota and segment budgets live with the writer
@@ -623,6 +643,23 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// with a journaled marker plus `commit()`; only committed turns
     /// are acknowledged.
     pub fn run(&mut self, clock_ms: u64) -> Result<RunReport, WriterError> {
+        let mut idle = || false;
+        self.run_with_live(clock_ms, &mut idle)
+    }
+
+    /// Drives the provider stream to a terminal event, handing an
+    /// admitted call a hook that runs while the call is in flight.
+    ///
+    /// The hook is the loop's half of the yield: a call that blocks
+    /// for its whole deadline would otherwise hold the turn, and the
+    /// surface would sit on one frame while the operator watched
+    /// nothing move. The hook answers whether the caller wants the
+    /// call stopped.
+    pub fn run_with_live(
+        &mut self,
+        clock_ms: u64,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<RunReport, WriterError> {
         let mut report = RunReport {
             outcome: None,
             ..RunReport::default()
@@ -663,7 +700,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
                 }
                 ProviderEvent::ToolCall { id, name, args } => {
                     turn_dirty = true;
-                    match self.dispatch_call(&id, &name, &args) {
+                    match self.dispatch_call(&id, &name, &args, live) {
                         Ok(SettledAs::Settled) => report.calls_settled += 1,
                         Ok(SettledAs::Failed) => report.calls_failed += 1,
                         Ok(SettledAs::Denied) => report.calls_denied += 1,
@@ -899,6 +936,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         id: &str,
         name: &str,
         args: &[u8],
+        live: &mut dyn FnMut() -> bool,
     ) -> Result<SettledAs, DispatchHalt> {
         let call_id =
             CallId::new(id).map_err(|_| DispatchHalt::Writer(WriterError::InvalidMetadata))?;
@@ -934,7 +972,7 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
         let ctx = ExecutorCtx {
             cancel: Arc::clone(&self.cancel),
         };
-        let executed = self.executor.execute(&ctx, name, args);
+        let executed = self.executor.execute_with_live(&ctx, name, args, live);
         if self.cancelled() {
             return self.settle_cancelled(&call_id);
         }

@@ -38,6 +38,11 @@ const PUMP_CHUNK_BYTES: usize = 8192;
 /// depends on it — cooperative children exit at once, stubborn ones
 /// never do).
 const GRACE_POLL_STEP: Duration = Duration::from_millis(1);
+/// Response-wait poll step: short enough that the caller can repaint
+/// and read the keyboard between polls, long enough that a chatty
+/// child does not spin the loop. The cadence Pi's loader ticks at,
+/// and the cadence the provider's own read yields at.
+const CALL_POLL_STEP: Duration = Duration::from_millis(80);
 
 /// Supervision tuning. Zero durations are legal (tests use them so no
 /// test ever sleeps); production defaults are conservative.
@@ -98,6 +103,32 @@ impl BackoffPolicy {
     }
 }
 
+/// What a running call consults while it waits for its response.
+///
+/// The wait yields. A child that is slow — or stuck — must not hold
+/// the caller for the whole deadline: the caller has a frame to
+/// repaint and a keyboard to read. So the wait polls, and on every
+/// poll it hands the turn back through this control.
+pub trait CallControl {
+    /// Called when the wait yields without an answer.
+    ///
+    /// The caller repaints and reads the keyboard here. It returns
+    /// true when the caller wants the call stopped: a stop pressed
+    /// while the child was quiet is a cancel, never the timeout it
+    /// raced with.
+    fn on_yield(&mut self) -> bool;
+}
+
+/// A control that never stops a call: the shape a caller that only
+/// wants the blocking wait gets.
+struct InertControl;
+
+impl CallControl for InertControl {
+    fn on_yield(&mut self) -> bool {
+        false
+    }
+}
+
 /// Terminal supervision failures. Every variant leads with the plugin
 /// id; fatal paths also carry the bounded stderr tail for diagnosis.
 /// `Clone` supports restart bookkeeping (last error is reported on
@@ -149,6 +180,14 @@ pub enum SuperviseError {
         plugin: PluginId,
         id: String,
         after: Duration,
+        stderr: Vec<u8>,
+    },
+    /// The caller stopped the call before it ended. Child killed,
+    /// reaped, removed: the call's effects are unknown, exactly as
+    /// they are for a timeout — the difference is who stopped it.
+    CallCancelled {
+        plugin: PluginId,
+        id: String,
         stderr: Vec<u8>,
     },
     /// The child exited with a call outstanding. Reaped, removed.
@@ -222,6 +261,9 @@ impl core::fmt::Display for SuperviseError {
                 plugin, id, after, ..
             } => {
                 write!(f, "plugin {plugin}: call {id:?} timed out after {after:?}")
+            }
+            Self::CallCancelled { plugin, id, .. } => {
+                write!(f, "plugin {plugin}: call {id:?} was cancelled")
             }
             Self::ExitedDuringCall {
                 plugin, id, status, ..
@@ -622,12 +664,35 @@ impl Supervisor {
     /// ignored; anything fatal kills, reaps, and unregisters the child.
     /// A plugin error response returns `Ok(Err(CallFailure))` and the
     /// child stays registered.
+    ///
+    /// The wait does not yield: a caller that only wants the answer
+    /// gets the answer and nothing else. Use
+    /// [`Supervisor::call_with_control`] when the caller has a frame
+    /// to repaint while the call runs.
     pub fn call(
         &mut self,
         plugin: &PluginId,
         method: &str,
         params: &[u8],
         deadline: Duration,
+    ) -> Result<Result<Vec<u8>, CallFailure>, SuperviseError> {
+        self.call_with_control(plugin, method, params, deadline, &mut InertControl)
+    }
+
+    /// One sequential call whose response wait yields.
+    ///
+    /// The same call, with the wait handing the turn back: the call's
+    /// deadline and the caller's stop stay in the wait's own loop, so
+    /// a poll that finds nothing is neither a timeout nor a failure.
+    /// `control` is asked on every poll; a true answer stops the call
+    /// before it ends and reports [`SuperviseError::CallCancelled`].
+    pub fn call_with_control(
+        &mut self,
+        plugin: &PluginId,
+        method: &str,
+        params: &[u8],
+        deadline: Duration,
+        control: &mut dyn CallControl,
     ) -> Result<Result<Vec<u8>, CallFailure>, SuperviseError> {
         let Some(running) = self.children.get_mut(plugin) else {
             return Err(SuperviseError::UnknownPlugin {
@@ -694,7 +759,7 @@ impl Supervisor {
                 stderr,
             });
         }
-        match await_response(running, &id, remaining, deadline) {
+        match await_response(running, &id, remaining, deadline, control) {
             CallEvent::Correlated(outcome) => self.settle_call(plugin, id, outcome),
             CallEvent::PluginFailure(failure) => Ok(Err(failure)),
             CallEvent::Fatal(error) => {
@@ -853,6 +918,14 @@ impl Supervisor {
                     plugin: plugin.clone(),
                     id,
                     status,
+                    stderr,
+                }
+            }
+            FatalCall::Cancelled { id } => {
+                let _ = self.remove_and_reap(plugin);
+                SuperviseError::CallCancelled {
+                    plugin: plugin.clone(),
+                    id,
                     stderr,
                 }
             }
@@ -1174,10 +1247,14 @@ enum CallEvent {
 
 /// Fatal call outcomes; the supervisor attaches the stderr snapshot and
 /// removes the entry uniformly via `attach_stderr_and_remove`.
+///
+/// `Cancelled` is the caller's own stop: the child is killed and reaped
+/// like any other terminal call, so the call's effects are unknown.
 enum FatalCall {
     Timeout { id: String, after: Duration },
     Malformed { reason: String },
     Exited { id: String, status: Option<i32> },
+    Cancelled { id: String },
 }
 
 /// Performs a bounded pipe write. A dedicated thread keeps the
@@ -1222,11 +1299,17 @@ fn write_request(
 /// id, an unexpected kind, a decoder fault on a live child, EOF, a
 /// dropped pump, or the deadline itself are all fatal to the
 /// connection. A fault on an already-exited child reports the exit.
+///
+/// The wait yields. It polls in short slices rather than parking on
+/// the whole deadline, so the caller keeps the turn: it repaints and
+/// reads the keyboard between slices, and a stop pressed there ends
+/// the call before the call ends.
 fn await_response(
     running: &mut RunningChild,
     id: &str,
     deadline: Duration,
     reported_deadline: Duration,
+    control: &mut dyn CallControl,
 ) -> CallEvent {
     let started = Instant::now();
     loop {
@@ -1237,7 +1320,11 @@ fn await_response(
                 after: reported_deadline,
             });
         }
-        match running.frames.recv_timeout(deadline - elapsed) {
+        // The slice is the shorter of the poll step and the time the
+        // deadline still allows: the wait never sleeps past the
+        // deadline it was given.
+        let slice = CALL_POLL_STEP.min(deadline - elapsed);
+        match running.frames.recv_timeout(slice) {
             Ok(PumpMessage::Frame(frame)) => match frame.payload {
                 Payload::Result { id: reply, outcome } if reply == id => match outcome {
                     Ok(bytes) => return CallEvent::Correlated(Ok(bytes)),
@@ -1296,10 +1383,22 @@ fn await_response(
                 });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return CallEvent::Fatal(FatalCall::Timeout {
-                    id: id.to_string(),
-                    after: reported_deadline,
-                });
+                // Nothing arrived within the slice. Three things are
+                // true at once: the call may still be running, the
+                // operator may have pressed stop, and the surface
+                // needs to redraw. Hand the turn back and let the
+                // caller's answer settle it — a stop wins over the
+                // deadline, because an operator who pressed stop
+                // gets a cancel and not the timeout it raced with.
+                if control.on_yield() {
+                    return CallEvent::Fatal(FatalCall::Cancelled { id: id.to_string() });
+                }
+                if started.elapsed() >= deadline {
+                    return CallEvent::Fatal(FatalCall::Timeout {
+                        id: id.to_string(),
+                        after: reported_deadline,
+                    });
+                }
             }
         }
     }

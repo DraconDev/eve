@@ -120,12 +120,37 @@ impl ActiveLoadout {
         plugin: &PluginId,
         method: &str,
         params: &[u8],
+        live: &mut dyn FnMut() -> bool,
     ) -> Result<Result<Vec<u8>, eve_supervise::CallFailure>, eve_supervise::SuperviseError> {
         let mut supervisor = self
             .supervisor
             .lock()
             .expect("coding loadout supervisor lock is not poisoned");
-        supervisor.call(plugin, method, params, std::time::Duration::from_secs(30))
+        // The wait yields: the hook repaints the surface and reads the
+        // keyboard while the child is quiet, and a true answer stops
+        // the call before it ends.
+        let mut control = YieldControl { live };
+        supervisor.call_with_control(
+            plugin,
+            method,
+            params,
+            std::time::Duration::from_secs(30),
+            &mut control,
+        )
+    }
+}
+
+/// The surface's side of a supervised call's wait.
+///
+/// The supervisor asks on every poll; the answer is the surface's:
+/// true means the operator wants the call stopped.
+struct YieldControl<'a> {
+    live: &'a mut dyn FnMut() -> bool,
+}
+
+impl eve_supervise::CallControl for YieldControl<'_> {
+    fn on_yield(&mut self) -> bool {
+        (self.live)()
     }
 }
 

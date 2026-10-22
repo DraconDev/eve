@@ -469,9 +469,28 @@ pub(crate) struct ChatExecutor {
 impl eve_loop::ToolExecutor for ChatExecutor {
     fn execute(
         &mut self,
+        ctx: &eve_loop::ExecutorCtx,
+        name: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, eve_loop::ToolError> {
+        let mut idle = || false;
+        self.execute_with_live(ctx, name, args, &mut idle)
+    }
+
+    /// Executes a call whose wait may yield.
+    ///
+    /// The hook is the surface's half of the yield: it repaints the
+    /// frame and reads the keyboard while a supervised child is
+    /// quiet, and it answers whether the operator wants the call
+    /// stopped. A call that blocks for its whole deadline would
+    /// otherwise hold the turn, and the operator would watch a frame
+    /// that never moves.
+    fn execute_with_live(
+        &mut self,
         _ctx: &eve_loop::ExecutorCtx,
         name: &str,
         args: &[u8],
+        live: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<u8>, eve_loop::ToolError> {
         // Failures clear the display stash first: the session shows
         // `last_output` only on grant, and a failed execution must
@@ -479,7 +498,7 @@ impl eve_loop::ToolExecutor for ChatExecutor {
         self.last_output.borrow_mut().clear();
         self.last_failure.borrow_mut().take();
         self.applied_edits.borrow_mut().clear();
-        let outcome = self.run_call(name, args);
+        let outcome = self.run_call(name, args, live);
         if let Err(error) = &outcome {
             *self.last_failure.borrow_mut() = Some(failure_reason(error));
         }
@@ -492,7 +511,12 @@ impl ChatExecutor {
     ///
     /// Split from [`eve_loop::ToolExecutor::execute`] so the reason a
     /// call failed is recorded in one place, whatever arm refused it.
-    fn run_call(&mut self, name: &str, args: &[u8]) -> Result<Vec<u8>, eve_loop::ToolError> {
+    fn run_call(
+        &mut self,
+        name: &str,
+        args: &[u8],
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<u8>, eve_loop::ToolError> {
         // MCP tools dispatch before the loadout check: their names
         // live in the merged loop catalog (so the gate approves them
         // like any cataloged tool), but no loadout owns them.
@@ -544,7 +568,7 @@ impl ChatExecutor {
                     "coding loadout subprocess is not active",
                 ));
             };
-            match loadout.call(&plugin, name, args) {
+            match loadout.call(&plugin, name, args, live) {
                 Ok(Ok(output)) => {
                     self.calls.borrow_mut().push((name.to_string(), true));
                     *self.last_output.borrow_mut() = output.clone();
@@ -2597,6 +2621,40 @@ impl ChatSession {
         draw(view);
     }
 
+    /// The surface's half of a running call's wait.
+    ///
+    /// A supervised call blocks in a subprocess, and the wait it used
+    /// to take held the whole turn: the frame was drawn once, before
+    /// the call, and the operator watched a row that never moved while
+    /// the child took its time. The wait yields now, and this is what
+    /// it hands the turn back to — the same two lines the provider's
+    /// own heartbeat runs:
+    ///
+    /// - the frame ticks, so the live row's marker moves;
+    /// - the keyboard is read, so a stop pressed now reaches the call
+    ///   the operator is looking at instead of landing on whatever is
+    ///   pending after it.
+    ///
+    /// The answer is the turn's stop latch: true once the operator has
+    /// asked to stop, and the supervisor ends the call with it.
+    ///
+    /// An associated function rather than a method: the call holds a
+    /// borrow of the session's agent loop, so the hook can only reach
+    /// the view and the turn's own fields.
+    fn live_call_hook<'a>(
+        view: &'a mut ChatView,
+        turn_cancel: &'a std::rc::Rc<eve_provider::CancelFlag>,
+        turn_buffer: &'a mut Vec<InputKey>,
+        draw: &'a mut dyn FnMut(&ChatView),
+        pump: &'a mut dyn TurnPump,
+    ) -> impl FnMut() -> bool + 'a {
+        move || {
+            Self::repaint_live(view, &mut *draw);
+            Self::drain_turn_pump(turn_cancel, turn_buffer, &mut *pump);
+            turn_cancel.is_cancelled()
+        }
+    }
+
     /// Ends the run's live state: nothing is running any more.
     fn clear_activity(&mut self) {
         self.view.clear_activity();
@@ -3673,7 +3731,7 @@ impl ChatSession {
         // A line the operator indented by accident is still a command.
         let command = command_line(text);
         if command.starts_with('/') {
-            if self.run_slash(command, &mut draw).quit {
+            if self.run_slash_with_pump(command, &mut draw, pump).quit {
                 return Ok(None);
             }
         } else {
@@ -4707,7 +4765,7 @@ impl ChatSession {
                     self.view.clear_banner();
                     let first_line = self.view.lines().len();
                     let first_call = self.calls.borrow().len();
-                    let result = self.run_slash(&line, draw);
+                    let result = self.run_slash_with_pump(&line, draw, pump);
                     if !result.quit {
                         self.note_dispatch_outcome(first_line, first_call);
                     }
@@ -4794,7 +4852,7 @@ impl ChatSession {
             let first_line = self.view.lines().len();
             let first_call = self.calls.borrow().len();
             if command.starts_with('/') {
-                let result = self.run_slash(command, draw);
+                let result = self.run_slash_with_pump(command, draw, pump);
                 if result.quit {
                     return result;
                 }
@@ -5094,7 +5152,7 @@ impl ChatSession {
             if !self.journal_prompt(text) {
                 return;
             }
-            self.submit_shell(text, command, draw);
+            self.submit_shell(text, command, draw, pump);
             return;
         }
         // Validate mentions before recording the user note. Refused
@@ -5337,7 +5395,7 @@ impl ChatSession {
         }
         if turn_committed && !tool_calls.is_empty() {
             self.pending_model_calls.extend(tool_calls);
-            if self.process_next_model_call(draw) {
+            if self.process_next_model_call(draw, pump) {
                 self.update_status("journal", "committed");
             }
         }
@@ -5360,9 +5418,21 @@ impl ChatSession {
     /// Dispatches the next model plan and reports whether the whole
     /// remaining queue settled without a refusal, failed commit, or
     /// pending approval.
-    fn process_next_model_call(&mut self, draw: &mut dyn FnMut(&ChatView)) -> bool {
+    fn process_next_model_call(
+        &mut self,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> bool {
         if self.pending_tool.is_some() || self.pending_import.is_some() {
             return false;
+        }
+        // A stop pressed while a call ran ends the turn: the plans
+        // behind it never dispatch. The cancelled call is not a failed
+        // call the model gets to work around by running the next one.
+        if self.turn_cancel.is_cancelled() {
+            self.pending_model_calls.clear();
+            self.end_chain();
+            return true;
         }
         let Some(plan) = self.pending_model_calls.pop_front() else {
             return true;
@@ -5391,7 +5461,7 @@ impl ChatSession {
                 success: false,
                 output: cap_result_output(&reason),
             });
-            self.process_next_model_call(draw);
+            self.process_next_model_call(draw, pump);
             return false;
         }
         let detail = model_call_detail(&plan.args);
@@ -5470,8 +5540,8 @@ impl ChatSession {
             return false;
         }
         self.update_status("tool", plan.name.as_str());
-        if self.dispatch_model_plan(&plan.id, &plan.name, &plan.args, draw) {
-            self.process_next_model_call(draw)
+        if self.dispatch_model_plan(&plan.id, &plan.name, &plan.args, draw, pump) {
+            self.process_next_model_call(draw, pump)
         } else {
             // A failed journal/admission turn invalidates the whole
             // un-dispatched suffix. Keep no latent plan that a later
@@ -5493,7 +5563,13 @@ impl ChatSession {
     /// One `!command` escape: a real `tool/shell` call through the
     /// loop's approval gate (never the model). See [`Self::submit_tool`]
     /// for the shared Ask-pause and journaling contract.
-    fn submit_shell(&mut self, text: &str, command: &str, draw: &mut dyn FnMut(&ChatView)) {
+    fn submit_shell(
+        &mut self,
+        text: &str,
+        command: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         let command = command.trim();
         if command.is_empty() {
             self.view
@@ -5506,6 +5582,7 @@ impl ChatSession {
             encode_command(command),
             command.to_string(),
             draw,
+            pump,
         );
     }
 
@@ -5515,7 +5592,13 @@ impl ChatSession {
     /// same gate. The Ask prompt shows the diff; the grant journals
     /// it as the call output. `\\n` sequences decode to newlines so
     /// multi-line anchors survive single-line input.
-    fn submit_edit(&mut self, text: &str, rest: &str, draw: &mut dyn FnMut(&ChatView)) {
+    fn submit_edit(
+        &mut self,
+        text: &str,
+        rest: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         let mut parts = rest.split(" :: ");
         let (Some(path), Some(old), Some(new)) = (parts.next(), parts.next(), parts.next()) else {
             self.view
@@ -5568,7 +5651,7 @@ impl ChatSession {
             json_escape(&edit.new)
         )
         .into_bytes();
-        self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview), draw);
+        self.submit_tool(EDIT_TOOL, args, excerpt_detail(&preview), draw, pump);
     }
 
     /// Reserve provider-originated call ids before any plan can enter
@@ -5712,6 +5795,7 @@ impl ChatSession {
         args: Vec<u8>,
         detail: String,
         draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
     ) {
         use eve_plugin_api::approval::PolicyRule;
         // Sandbox first: refusal precedes approval, so a denied
@@ -5759,7 +5843,7 @@ impl ChatSession {
             self.view.show_permission(name, &detail, true, destructive);
             return;
         }
-        self.dispatch_tool(name, &args, draw);
+        self.dispatch_tool(name, &args, draw, pump);
     }
 
     /// Answers a pending Ask prompt: `y` seeds one approval and
@@ -5798,12 +5882,12 @@ impl ChatSession {
                         .set_approver(Box::new(OneShot { answer: Some(true) }));
                     let committed = if let Some(id) = pending.id.as_deref() {
                         if pending.model_origin {
-                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw)
+                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw, pump)
                         } else {
-                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw)
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw, pump)
                         }
                     } else {
-                        self.dispatch_tool(&pending.name, &pending.args, draw);
+                        self.dispatch_tool(&pending.name, &pending.args, draw, pump);
                         true
                     };
                     // The consult happened under the pin; settle takes it
@@ -5811,7 +5895,7 @@ impl ChatSession {
                     self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
-                            if self.process_next_model_call(draw) {
+                            if self.process_next_model_call(draw, pump) {
                                 self.update_status("journal", "committed");
                             }
                         } else {
@@ -5833,12 +5917,12 @@ impl ChatSession {
                     }));
                     let committed = if let Some(id) = pending.id.as_deref() {
                         if pending.model_origin {
-                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw)
+                            self.dispatch_model_plan(id, &pending.name, &pending.args, draw, pump)
                         } else {
-                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw)
+                            self.dispatch_tool_with_id(id, &pending.name, &pending.args, draw, pump)
                         }
                     } else {
-                        self.dispatch_tool(&pending.name, &pending.args, draw);
+                        self.dispatch_tool(&pending.name, &pending.args, draw, pump);
                         true
                     };
                     // Denial consulted under the pin; the pin comes down
@@ -5846,7 +5930,7 @@ impl ChatSession {
                     self.unpin_prompt_rule(&pending.name, pending.rule_pin);
                     if pending.model_origin {
                         if committed {
-                            if self.process_next_model_call(draw) {
+                            if self.process_next_model_call(draw, pump) {
                                 self.update_status("journal", "committed");
                             }
                         } else {
@@ -5889,7 +5973,7 @@ impl ChatSession {
                     // ends with no follow-up — while the remaining
                     // queue still drains as before.
                     self.end_chain();
-                    if self.process_next_model_call(draw) {
+                    if self.process_next_model_call(draw, pump) {
                         self.update_status("journal", "committed");
                     }
                 }
@@ -5917,7 +6001,13 @@ impl ChatSession {
     /// the cause, and an unjournaled assistant line would diverge
     /// `/diff`. Denials journal the approval record as their own
     /// turn and show it back verbatim so view and journal converge.
-    fn dispatch_tool(&mut self, name: &str, args: &[u8], draw: &mut dyn FnMut(&ChatView)) {
+    fn dispatch_tool(
+        &mut self,
+        name: &str,
+        args: &[u8],
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) {
         // Provider ids live in the same durable call namespace. Keep
         // generated ids clear of a reserved provider id even when it
         // happens to look like the local `call-N` shape.
@@ -5928,7 +6018,7 @@ impl ChatSession {
                 break candidate;
             }
         };
-        self.dispatch_tool_with_id(&call_id, name, args, draw);
+        self.dispatch_tool_with_id(&call_id, name, args, draw, pump);
     }
 
     /// Dispatches one call and reports whether its turn committed.
@@ -5940,6 +6030,7 @@ impl ChatSession {
         name: &str,
         args: &[u8],
         draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
     ) -> bool {
         // Approval records are session-global and have no call-id field;
         // snapshot the log so this dispatch can only attribute the
@@ -5970,7 +6061,22 @@ impl ChatSession {
         self.queue
             .borrow_mut()
             .extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
-        match self.agent_loop.run(now_ms()) {
+        // The call runs in a subprocess, and the wait yields: the frame
+        // ticks and the keyboard is read while the child is quiet. The
+        // same two lines the provider's own heartbeat runs, so a stop
+        // pressed now reaches the call the operator is looking at
+        // instead of landing on whatever is pending after it.
+        let report = {
+            let mut live = Self::live_call_hook(
+                &mut self.view,
+                &self.turn_cancel,
+                &mut self.turn_buffer,
+                draw,
+                pump,
+            );
+            self.agent_loop.run_with_live(now_ms(), &mut live)
+        };
+        match report {
             Ok(report) if report.outcome == Some(RunOutcome::Completed) => report,
             Ok(report) => {
                 self.queue.borrow_mut().clear();
@@ -6164,10 +6270,11 @@ impl ChatSession {
         name: &str,
         args: &[u8],
         draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
     ) -> bool {
         let calls_start = self.calls.borrow().len();
         let approvals_start = self.agent_loop.approval_log().len();
-        if !self.dispatch_tool_with_id(id, name, args, draw) {
+        if !self.dispatch_tool_with_id(id, name, args, draw, pump) {
             return false;
         }
         let verdict = self.calls.borrow().get(calls_start).cloned();
@@ -6393,7 +6500,7 @@ impl ChatSession {
                 return;
             }
             self.pending_model_calls.extend(outcome.tool_calls);
-            if self.process_next_model_call(draw) {
+            if self.process_next_model_call(draw, pump) {
                 self.update_status("journal", "committed");
             }
         }
@@ -6464,7 +6571,26 @@ impl ChatSession {
     /// usual redraw answer. The quit signal travels the same channel
     /// a key uses, so a slash command cannot ask to exit without the
     /// caller seeing it.
+    ///
+    /// A slash line that dispatches a call (`/edit`) gets the idle
+    /// pump: the call it dispatches is a local one, and a local call
+    /// does not wait on a supervised child.
     fn run_slash(&mut self, line: &str, draw: &mut dyn FnMut(&ChatView)) -> KeyResult {
+        let mut idle = NullPump;
+        self.run_slash_with_pump(line, draw, &mut idle)
+    }
+
+    /// Runs one slash line with an explicit input source.
+    ///
+    /// The pump reaches the calls a slash line dispatches, so a
+    /// supervised child that takes its time does not freeze the frame
+    /// and a stop pressed while it runs reaches the call.
+    fn run_slash_with_pump(
+        &mut self,
+        line: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> KeyResult {
         // A slash line never reaches `submit`, so the pending-approval
         // refusal lives here too: a dispatch queued by a slash command
         // while the modal owns the input would otherwise bypass the
@@ -6564,7 +6690,7 @@ impl ChatSession {
             CommandId::Trust => self.cmd_trust(invocation.args.first().map(String::as_str)),
             CommandId::Edit => {
                 let rest = line.strip_prefix("/edit").unwrap_or("").trim_start();
-                self.submit_edit(line, rest, draw);
+                self.submit_edit(line, rest, draw, pump);
             }
             CommandId::Checkpoint => {
                 self.cmd_checkpoint(invocation.args.first().map(String::as_str))
@@ -11670,6 +11796,79 @@ mod tests {
         assert!(
             shown.contains("first"),
             "the first fragment rendered before the cancel: {shown:?}"
+        );
+    }
+
+    /// The surface's half of a running call's wait.
+    ///
+    /// A supervised call blocks in a subprocess, and the wait used to
+    /// hold the whole turn: the frame was drawn once, before the call,
+    /// and the operator watched a live row whose marker never moved
+    /// while the child took its time. The wait yields now, and this
+    /// hook is what it hands the turn back to — the frame ticks, the
+    /// keyboard is read, and a stop pressed there is reported so the
+    /// call can end before it ends.
+    #[test]
+    fn the_live_call_hook_ticks_the_frame_and_reports_a_stop() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        chat.view
+            .set_activity(ActivityPhase::Running, Some("bash/run".to_string()));
+        let clock_before = chat
+            .view
+            .activity()
+            .map(|activity| activity.clock)
+            .expect("the live row is on");
+        let draws = std::cell::Cell::new(0u32);
+        let mut draw = |_: &ChatView| {
+            draws.set(draws.get() + 1);
+        };
+        let cancel = std::rc::Rc::new(eve_provider::CancelFlag::new());
+        let mut buffer: Vec<InputKey> = Vec::new();
+
+        // A quiet keyboard: the frame ticks and nobody asked to stop.
+        {
+            let mut pump = NullPump;
+            let mut live = ChatSession::live_call_hook(
+                &mut chat.view,
+                &cancel,
+                &mut buffer,
+                &mut draw,
+                &mut pump,
+            );
+            assert!(!live(), "a call nobody stopped is not a cancel");
+        }
+        assert!(draws.get() > 0, "the hook repaints the frame");
+        let clock_after = chat
+            .view
+            .activity()
+            .map(|activity| activity.clock)
+            .expect("the live row is on");
+        assert!(
+            clock_after > clock_before,
+            "the live row's marker moves with the frame: {clock_before} -> {clock_after}"
+        );
+
+        // A stop pressed at the keyboard reaches the call.
+        struct OneEsc {
+            polls: usize,
+        }
+        impl TurnPump for OneEsc {
+            fn poll_turn_key(&mut self) -> Option<InputKey> {
+                self.polls += 1;
+                match self.polls {
+                    1 => Some(InputKey::Esc),
+                    _ => None,
+                }
+            }
+        }
+        let mut pump = OneEsc { polls: 0 };
+        let mut live =
+            ChatSession::live_call_hook(&mut chat.view, &cancel, &mut buffer, &mut draw, &mut pump);
+        assert!(live(), "a stop pressed while the call runs is reported");
+        assert!(
+            cancel.is_cancelled(),
+            "the stop sets the turn's latch, so the call's wait sees it"
         );
     }
 
@@ -19439,7 +19638,7 @@ mod tests {
                 args: br#"{"command":"echo nope"}"#.to_vec(),
             });
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         assert_eq!(session.agent_loop.approval_log().len(), approval_before);
         assert!(session.queue.borrow().is_empty());
         assert!(session
@@ -21337,7 +21536,7 @@ mod tests {
             .pending_model_calls
             .push_back(plan("provider-call-b", &second_file, "two", "TWO"));
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         assert_eq!(
             session.view.permission().expect("model edit asks").tool,
             EDIT_TOOL
@@ -21433,7 +21632,7 @@ mod tests {
                 args: br#"{"command":"printf hi"}"#.to_vec(),
             });
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         let row = session.view.tools().first().expect("a tool row");
         assert_eq!(row.name, SHELL_TOOL, "the call is on the strip");
         assert_eq!(
@@ -21542,7 +21741,7 @@ mod tests {
                 args: br#"{"command":"printf model-ask-ran"}"#.to_vec(),
             });
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         let prompt = session.view.permission().expect("model Ask prompts");
         assert_eq!(prompt.tool, SHELL_TOOL);
         let mut noop = |_: &ChatView| {};
@@ -21576,7 +21775,7 @@ mod tests {
                 args: br#"{"command":"printf must-not-run"}"#.to_vec(),
             });
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Char('n')), &mut noop, &mut NullPump);
@@ -21610,7 +21809,7 @@ mod tests {
                 });
         }
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         assert!(session.view.permission().is_some());
         let mut noop = |_: &ChatView| {};
         session.answer_pending_with_pump(special(InputKey::Esc), &mut noop, &mut NullPump);
@@ -21651,7 +21850,7 @@ mod tests {
         }
         session.agent_loop.cancel();
         let mut noop = |_: &ChatView| {};
-        session.process_next_model_call(&mut noop);
+        session.process_next_model_call(&mut noop, &mut NullPump);
         assert!(
             session.pending_model_calls.is_empty(),
             "a non-committed dispatch must not leave latent plans behind"
@@ -21675,7 +21874,7 @@ mod tests {
             .replace("PLACEHOLDER", &file.display().to_string())
             .into_bytes();
         let mut noop = |_: &ChatView| {};
-        session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args, &mut noop);
+        session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args, &mut noop, &mut NullPump);
         assert!(session
             .view
             .lines()
@@ -21687,7 +21886,8 @@ mod tests {
             "cancelled-call",
             EDIT_TOOL,
             &first_args,
-            &mut noop
+            &mut noop,
+            &mut NullPump
         ));
         assert_eq!(
             session.agent_loop.approval_log().len(),
