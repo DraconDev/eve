@@ -70,6 +70,11 @@ sandboxed. The next phases are:
    as a row carrying the tool's name and its arguments, one row per
    call, and the strip keeps the settled summary
    (`docs/design/tui-revival-v0.md`, "the call in the conversation").
+   The row carries what came back, too: the result is collapsed behind
+   a marker that says how many lines are hidden and which key shows
+   them, and `Ctrl+T` expands every result at once. The result is the
+   call's rather than the assistant's, and the line surface's reply
+   falls back to it, so the pipe's bytes do not move.
    The next work
    is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external

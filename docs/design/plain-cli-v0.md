@@ -42,7 +42,10 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
   auto-shown suggestion
   menu under the prompt as a slash command is typed, theme-styled
   settled replies (assistant role), slash-command answers as `▌`
-  system boards, and errors in the error role. Colors come from the
+  system boards, and errors in the error role. A turn that ended on a
+  call settles with that call's result: the output belongs to the call
+  in the transcript, and the reply is still the answer the operator was
+  shown — the same bytes, read from the call's row. Colors come from the
   active theme (`~/.config/eve/styles.toml`, the `/styles` files);
   the line session re-reads it as it paints. Painting is styling of
   the settled text only — content, ordering, and pipe bytes are

@@ -1,7 +1,9 @@
 # Eve vs. the other coding CLIs — a capability comparison
 
-Status: current as of **2026-10-20**, against Eve revision `d755451a`
-and the documentation named below. This compares what a person can
+Status: current as of **2026-10-22**, against Eve revision `d755451a`
+and the documentation named below. The Eve column's tool-output row was
+checked on 2026-10-22 against the shipped binary in this tree; every
+other cell is from the pass dated 2026-10-20. This compares what a person can
 *do*, not how the code is arranged; the architecture comparison
 already exists in [`harnesses.md`](harnesses.md) and
 [`../design/pi-coding-harness-v0.md`](../design/pi-coding-harness-v0.md).
@@ -96,6 +98,7 @@ round of work on Eve landed.
 | `@`-file mentions | yes (`@path` expands on submit) | yes (`@file` as an argument) | yes | yes (`/mention`) | — | — | — |
 | Image input | no | — | yes (`ctrl+v`) | — | yes (`/paste`) | — | — |
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
+| Tool output in the transcript, collapsed with a key to expand it | yes (`ctrl+t` expands the result in the call's row) | yes (`ctrl+o`) | — | — | — | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
 | Queued follow-up while a turn runs | no (neither surface loses what the operator types during a turn — the fullscreen one holds the keys in its pump, the plain one drops its raw-mode guard so the terminal's own line discipline holds the line — and both submit it as the next prompt; what is missing is a queue: nothing shows a pending message, recalls one back into the composer, or steers the running turn with it, and that is T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
@@ -211,7 +214,7 @@ coding session, weighted by how cheap the fix is.
    and answer a pending approval or import — and the code says
    outright that there are no key bindings to list, because the
    terminal owns line discipline. The fullscreen surface's chords
-   (`ctrl+o`, `ctrl+l`, `tab`, `ctrl+d` and `↑/↓`) are named in its
+   (`ctrl+o`, `ctrl+l`, `ctrl+t`, `tab`, `ctrl+d` and `↑/↓`) are named in its
    first paint, and `esc` is in the design doc, but neither surface
    has a printable map. *Cost:* a named-action
    table, a `keybindings.json` in the agent directory, a printable

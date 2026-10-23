@@ -90,6 +90,7 @@ provider, session and theme pickers.
 | `Esc` | Aborts the running turn; closes the topmost overlay. |
 | `Ctrl-L` | The model picker (the same one `/model` opens). |
 | `Ctrl+O` | The help overlay. |
+| `Ctrl+T` | Expands the collapsed tool results, and collapses them again. |
 | `Tab` | Accepts the picked completion. |
 | `↑` / `↓` | Move the completion pick, or recall history. |
 | wheel | Scrolls the transcript. |
@@ -220,12 +221,14 @@ is told a path escaped the plugin root can try something else.
 ### The call in the conversation
 
 A call is part of the conversation, not a strip above it. The transcript
-carries a row per call — the tool's name, and the arguments it was
-given:
+carries a row per call — the tool's name, the arguments it was given,
+and the result that came back:
 
 ```
 call: fs/read  path=README.md
-call: bash/run  command=sleep 8 && printf 'ok\n'
+# Eve
+…
+... (12 more lines, Ctrl+T to expand)
 ```
 
 The strip still carries the settled summary: one row per tool, with the
@@ -235,19 +238,35 @@ the record — one row per call, so two calls to the same tool are two
 rows, in the order they happened, where the operator reads the rest of
 the turn.
 
+The result is collapsed, and the marker says how many lines are hidden
+and which key shows them. Ten lines are shown: enough to recognise what
+came back, few enough that one call does not push the rest of the turn
+off the screen. The chord expands every result at once — one flag for
+the whole transcript, because an operator reads a turn and not a row —
+and collapses them again.
+
+The chord is `Ctrl+T`, and it is deliberately not `Ctrl+O`. The
+reference implementation spends `ctrl+o` on the expansion; this surface
+spends it on the help overlay, the first paint advertises it, and the
+key table names it. Spending it twice would break a contract that
+shipped. The chord moved to `ctrl+t` rather than to `ctrl+g` — which
+the migration map reserves for the external editor — or to an
+Alt-chord, which a terminal delivers as Escape followed by a letter,
+and Escape is the cancel key here.
+
+The result is the call's, not the assistant's: it belongs with the call
+that asked for it. The line surface still prints it when a turn ends on
+a call — the reply is what the operator was shown — so the pipe's bytes
+do not move.
+
 The arguments are named, and bounded the way the approval question
 bounds them: the operator reads the same arguments in both places, and
 a row that carried more than the question did would be a second,
 longer reading of the same fact.
 
-The row is view-local, like the system notes: the journal carries the
-call's name but not its arguments, so a resumed session rebuilds the
-strip's summary rather than these rows.
-
-What the row does not carry yet is the call's own outcome. The strip
-says how it went; Pi puts the result *inside* the call's box, with the
-output collapsed behind a marker and a key that expands it. That is the
-rest of this finding (`docs/reviews/tui-parity-audit.md`, F4).
+The arguments are view-local, like the system notes: the journal carries
+the call's name and its output, so a resumed session rebuilds the row —
+but not the arguments, which the journal does not carry.
 
 ### The approval question
 
