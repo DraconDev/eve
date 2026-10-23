@@ -428,7 +428,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 1877 passed, 0 failed
+cargo test --workspace --locked --offline   # 1879 passed, 0 failed
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done
