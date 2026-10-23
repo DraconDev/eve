@@ -20,7 +20,7 @@ struct BuiltinTheme {
     body: &'static str,
 }
 
-/// The four themes every Eve install ships with.
+/// The five themes every Eve install ships with.
 const BUILTIN_THEMES: &[BuiltinTheme] = &[
     BuiltinTheme {
         name: "default",
@@ -29,6 +29,10 @@ const BUILTIN_THEMES: &[BuiltinTheme] = &[
     BuiltinTheme {
         name: "solarized",
         body: include_str!("../../../dist/themes/solarized.toml"),
+    },
+    BuiltinTheme {
+        name: "github-dark",
+        body: include_str!("../../../dist/themes/github-dark.toml"),
     },
     BuiltinTheme {
         name: "high-contrast",
@@ -160,6 +164,7 @@ pub fn build_theme_palette(
     const DESCRIPTIONS: &[(&str, &str)] = &[
         ("default", "dark semantic roles, the daily look"),
         ("solarized", "warm, muted colors for dim rooms"),
+        ("github-dark", "GitHub-inspired dark, high contrast"),
         ("high-contrast", "bold, bright, accessibility-first"),
         ("mono", "no color, just bold/italic/reverse"),
     ];
@@ -233,6 +238,7 @@ mod tests {
         let names = list_themes(&dir).unwrap();
         assert!(names.contains(&"default".to_string()));
         assert!(names.contains(&"solarized".to_string()));
+        assert!(names.contains(&"github-dark".to_string()));
         assert!(names.contains(&"high-contrast".to_string()));
         assert!(names.contains(&"mono".to_string()));
 
@@ -280,6 +286,7 @@ mod tests {
         let names = vec![
             "default".to_string(),
             "solarized".to_string(),
+            "github-dark".to_string(),
             "high-contrast".to_string(),
             "mono".to_string(),
         ];

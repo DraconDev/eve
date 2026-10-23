@@ -389,6 +389,33 @@ pub struct RolesOverlay {
     pub banner: Option<StyleSpec>,
 }
 
+impl RolesOverlay {
+    /// One `(name, spec)` pair per role, in contract order. A role
+    /// the file did not name is `None`: an inherited colour is a
+    /// colour the theme did not choose, and a theme that names every
+    /// role is the only way to be sure of what it chose.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Option<StyleSpec>)> {
+        [
+            ("assistant", &self.assistant),
+            ("user", &self.user),
+            ("system", &self.system),
+            ("error", &self.error),
+            ("cancelled", &self.cancelled),
+            ("tool_running", &self.tool_running),
+            ("tool_done", &self.tool_done),
+            ("tool_failed", &self.tool_failed),
+            ("call", &self.call),
+            ("approval_prompt", &self.approval_prompt),
+            ("status_strip", &self.status_strip),
+            ("palette_current", &self.palette_current),
+            ("palette_destructive", &self.palette_destructive),
+            ("palette_foreign", &self.palette_foreign),
+            ("banner", &self.banner),
+        ]
+        .into_iter()
+    }
+}
+
 fn parse_bool(role: &str, field: &str, raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" => Ok(true),
