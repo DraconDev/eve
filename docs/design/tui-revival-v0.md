@@ -225,10 +225,12 @@ carries a row per call — the tool's name, the arguments it was given,
 and the result that came back:
 
 ```
-call: fs/read  path=README.md
-# Eve
+call: tool/shell  command=seq 1 14
+$ seq 1 14
+1
+2
 …
-... (12 more lines, Ctrl+T to expand)
+... (6 more lines, Ctrl+T to expand)
 ```
 
 The strip still carries the settled summary: one row per tool, with the
