@@ -394,6 +394,9 @@ fn live_run() -> SessionView {
         ActivityPhase::Running,
         Some("bash/run  sleep 8 && printf 'ok'".to_string()),
     );
+    // The elapsed time is pinned: it is a reading of the frame, and the
+    // capture must not be a race against it.
+    view.set_activity_elapsed(std::time::Duration::from_secs(4));
     view.set_status(StatusSnapshot {
         loadout: "coding".into(),
         provider: "openai".into(),

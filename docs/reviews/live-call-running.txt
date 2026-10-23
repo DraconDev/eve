@@ -24,7 +24,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
 bash/run  sleep 8 && printf 'ok\n'  running
-⠋ running  bash/run  sleep 8 && printf 'ok\n'
+⠋ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -55,7 +55,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
 bash/run  sleep 8 && printf 'ok\n'  running
-⠙ running  bash/run  sleep 8 && printf 'ok\n'
+⠙ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -86,7 +86,7 @@ call: bash/run  command=sleep 8 && printf 'ok\n'
 
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
 bash/run  sleep 8 && printf 'ok\n'  running
-⠹ running  bash/run  sleep 8 && printf 'ok\n'
+⠹ running  bash/run  sleep 8 && printf 'ok\n'  0.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘

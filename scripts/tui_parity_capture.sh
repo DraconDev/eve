@@ -120,6 +120,39 @@ capture_at_marker() {
     return 1
 }
 
+# Capture the pane when the live row shows the named elapsed reading,
+# and append it to the file.
+#
+# The reading moves once a second, so a named reading is on screen for a
+# whole second — long enough to be caught — and it is the same reading
+# on every re-run, which is what keeps the capture byte-for-byte. The
+# reading is whole seconds for the same reason: a reading that carried
+# a fraction would be a different fraction on every repaint.
+#
+#   capture_at_reading <reading> <file> <what>
+capture_at_reading() {
+    reading="$1"
+    out="$2"
+    what="$3"
+    tries=0
+    while [ "$tries" -lt 200 ]; do
+        pane=$(tmux capture-pane -t "$SESSION" -p)
+        case "$pane" in
+            *"$reading"*)
+                {
+                    echo "# $what; the live row read $reading"
+                    printf '%s\n' "$pane"
+                } >> "$out"
+                return 0
+                ;;
+        esac
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    echo "the live row never read $reading" >&2
+    return 1
+}
+
 # A project with a few files, so the path completion has something to
 # complete and the fs/read plan has a file to name.
 mkdir -p "$ROOT/project"
@@ -212,8 +245,10 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-settled.txt"
 # slow — and the live row's clock keeps moving.
 #
 # The three frames are taken at three named clock markers, so the
-# capture shows the clock advancing across them and still writes the
-# same bytes on a re-run.
+# capture shows the clock advancing across them. The live row also
+# carries the phase's elapsed time, and that is a wall-clock reading: a
+# re-run can differ in that one number, which is why the capture that
+# shows the reading counting waits for named readings instead.
 start_surface 8 "$ROOT/quiet"
 tmux send-keys -t "$SESSION" -l "look at the project and run the tests"
 tmux send-keys -t "$SESSION" Enter
@@ -222,6 +257,14 @@ wait_for_paint "streaming"
 for marker in ⠋ ⠙ ⠹; do
     capture_at_marker "$marker" "$OUT/live-provider-silent.txt" "the provider is silent"
 done
+
+# The live row's elapsed time: the frame carries how long the phase
+# has been running, and the reading moves once a second. Two frames
+# taken at named readings show the row counting — and the readings are
+# whole seconds, so a re-run writes the same bytes.
+: > "$OUT/live-provider-elapsed.txt"
+capture_at_reading "2.0s" "$OUT/live-provider-elapsed.txt" "the provider is silent"
+capture_at_reading "4.0s" "$OUT/live-provider-elapsed.txt" "the provider is still silent"
 
 # The line surface's own suggestion menu. It is a different surface
 # from the one above (`eve chat` is the plain prompt loop), so it gets
