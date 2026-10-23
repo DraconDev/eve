@@ -89,9 +89,14 @@ sandboxed. The next phases are:
    (`docs/design/tui-revival-v0.md`, "the run's live state").
    The surface ships a fifth theme now: a GitHub-inspired dark
    high-contrast one, with the palette's own accents for the roles
-   that mean something — blue for a call in flight, green for one
-   that finished, red for one that failed, and the muted grey for
-   the frame's furniture. It is a theme file like any other, so
+   that mean something — the operator's own words wear the accent
+   blue, a call in flight wears it too, one that finished wears the
+   success green, one that failed the danger red, and the frame's
+   furniture stays GitHub's muted grey. Nothing in it is painted a mid
+   grey: the one field that repeats, the operator's own message, sits
+   on GitHub's inset canvas — a step below the page — where a grey
+   slab would have put the frame's dullest colour on the row the
+   operator reads most. It is a theme file like any other, so
    `/styles github-dark` switches to it and every role it names is
    the one the operator sees.
    And the transcript stopped quoting the provider's envelope: the

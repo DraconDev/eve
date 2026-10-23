@@ -403,8 +403,9 @@ The themes ship as files under `dist/themes/`: `default`, `solarized`,
 `high-contrast`, `mono`, and `github-dark` — a dark semantic theme in
 the spirit of GitHub's own dark high-contrast palette, where the
 canvas is the terminal's own ground and the roles that mean something
-carry the palette's accents (blue for a call in flight, green for one
-that finished, red for one that failed). A theme is Eve's own file:
+carry the palette's accents (the operator's own words and a call in
+flight wear the accent blue, one that finished the success green, one
+that failed the danger red). A theme is Eve's own file:
 another product's published colours may be the reference, but what
 ships is the nearest of the terminal's sixteen named colours, and
 every role the renderer knows is named in the file, so no role
