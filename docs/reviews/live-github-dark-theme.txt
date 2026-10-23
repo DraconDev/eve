@@ -2,9 +2,9 @@
 # file (~/.config/eve/styles.toml), captured with the terminal's
 # escape sequences, so the palette is in the bytes: `cat -v` reads
 # them. The frame is the surface, not a rendering of a picture.
-# The operator's message is the block (white on the raised field),
-# the assistant's rows are plain white, the system's are the muted
-# grey, and the tool row carries the palette's own colours.
+# The operator's message is the block (the accent blue on the inset
+# field), the assistant's rows are plain white, the system's are the
+# muted grey, and the tool row carries the palette's own colours.
 ┌ [1meve 0.1.0[0m ───────────────────────────────────────────────────────────────────────────────────────┐
 │ ask how to use or extend Eve — it explains its own features                                      │
 │ [2mmodel  [0mopenai/mock-model is live · /model switches                                               │
@@ -12,8 +12,8 @@
 │ [2m       [0mCtrl+T expand · Ctrl+D leaves · `y`/`n` approves                                          │
 │ [2mnote   [0mEve is not a sandbox — run untrusted repos in a container                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-[1;2m[38;5;15m[48;5;8myou: [0m[38;5;15m[48;5;8ma pasted message, long enough to be a wall
-[2m[49meve: [0m[38;5;15mLet me look at the project first.[39m
+[1;2m[38;5;12m[48;5;0myou: [0m[38;5;12m[48;5;0ma pasted message, long enough to be a wall
+[2m[38;5;15m[49meve: [0m[38;5;15mLet me look at the project first.[39m
 
 [2m[38;5;12mcall: [0m[38;5;12mfs/read  path=README.md[39m
 [2;3m[38;5;7msys: [0;3m[38;5;7mfs/read failed: fs/read refused: -32011 outside-root: path escapes the plugin root[0m
