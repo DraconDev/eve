@@ -399,6 +399,18 @@ So the line session drops that role's background and keeps the weight
 and the colour, and the plain surface's look does not move
 (`docs/design/plain-cli-v0.md`).
 
+The themes ship as files under `dist/themes/`: `default`, `solarized`,
+`high-contrast`, `mono`, and `github-dark` — a dark semantic theme in
+the spirit of GitHub's own dark high-contrast palette, where the
+canvas is the terminal's own ground and the roles that mean something
+carry the palette's accents (blue for a call in flight, green for one
+that finished, red for one that failed). A theme is Eve's own file:
+another product's published colours may be the reference, but what
+ships is the nearest of the terminal's sixteen named colours, and
+every role the renderer knows is named in the file, so no role
+inherits a colour the theme did not choose. `/styles <name>` switches
+to one; the active file is `~/.config/eve/styles.toml`.
+
 ### The approval question
 
 The question reads in words rather than in JSON — `allow bash/run

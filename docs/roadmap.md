@@ -87,6 +87,13 @@ sandboxed. The next phases are:
    number the frame holds cannot disagree. It moves once a second, so a
    row that is working says so without flickering
    (`docs/design/tui-revival-v0.md`, "the run's live state").
+   The surface ships a fifth theme now: a GitHub-inspired dark
+   high-contrast one, with the palette's own accents for the roles
+   that mean something — blue for a call in flight, green for one
+   that finished, red for one that failed, and the muted grey for
+   the frame's furniture. It is a theme file like any other, so
+   `/styles github-dark` switches to it and every role it names is
+   the one the operator sees.
    And the strip has grown a second line: it says where the session is
    and what it has spent — the folder, the branch, the session's name,
    the tokens so far, the cost and the context's fill against the

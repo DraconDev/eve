@@ -32,7 +32,11 @@ acceptance requires before any replicated layout or code lands.
    required at build or runtime.
 2. **No upstream assets.** No Pi glyph set, logo, trademark, color
    scheme file, or prompt text is copied. Eve's named themes remain
-   the only shipped palettes (no new theme files in this goal).
+   the only shipped palettes (no new theme files in this goal). A
+   theme added outside that goal is still Eve's own file: a palette
+   *inspired* by another product's published colours is expressed in
+   the terminal's sixteen named colours, not copied out of that
+   product's file.
 3. **No Pi-data ingestion.** No automatic import, conversion, or
    rewrite of Pi user data, sessions, or configuration is proposed
    or built.
