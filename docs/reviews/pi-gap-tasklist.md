@@ -1,0 +1,874 @@
+# The gap to Pi — a tasklist
+
+**Status:** 2026-10-23, against Eve revision `ca617d20` and the
+installed `@earendil-works/pi-coding-agent` **1.4.0** — the binary the
+operator actually runs (`pi --version` → `1.4.0`).
+
+## What this is
+
+The operator's words: *"better but still need a ton of work we really
+should tasklist against the likes of pi code so we see where we are
+lacking"*.
+
+So: every place where Eve is behind Pi, ranked, each with the fix, the
+cost, the contract it breaks, and **the thing that proves it shipped**.
+This is the tasklist the Sept comparison ranked but never turned into
+work items; it is also the first pass measured against Pi 1.4.0 rather
+than against the 1.3.0-era reading the repo's records carry.
+
+It is a **capability** comparison, so it sits beside
+[`tui-parity-audit.md`](tui-parity-audit.md), which is a **frame**
+comparison (what the surface looks like). Nothing here overlaps the
+audit's F-findings except where it says so, and nothing here changed
+any crate's source to produce it.
+
+### The method
+
+The audit's two rules, unchanged:
+
+- **Pi's side is Pi's own code.** Every "Pi does X" below cites a file
+  and a line in the **1.4.0** install. That install ships `dist/`, so
+  each citation names the `dist/**.js.map` a reader can open *and* the
+  original TypeScript path and line the sourcemap carries in its
+  `sourcesContent`. The line numbers are the original's.
+- **Eve's side is the shipped code and the shipped binary, watched.**
+  Every "Eve does not" below cites the file and line in this tree that
+  proves it, and says what was run.
+
+Two honesty notes about the baseline:
+
+- **The operator does not run stock Pi.** `/home/dracon/.local/bin/pi`
+  is a wrapper that injects three `--import` patches at launch
+  (`pi-preserve-transcript.mjs`, `pi-no-color-query.mjs`,
+  `pi-agent-core-node-export.mjs`). They rewrite the interactive mode's
+  display of a compacted branch and its colour capability queries.
+  None of them touch keybindings, the editor, sessions, extensions or
+  the footer, so every citation below holds for the running binary —
+  but the *rendered transcript* differs from stock 1.4.0.
+- **Pi's slash-command count has three defensible numbers.** 24
+  built-ins in code (`src/core/slash-commands.ts:19-44`), 25 in the
+  docs (the extra is `/llama`, which comes from the bundled llama
+  extension, `src/extensions/llama/index.ts:183`), and 27 handled by
+  the interactive mode if the three undocumented commands count
+  (`/debug`, `/arminsayshi`, `/dementedelves`,
+  `src/modes/interactive/interactive-mode.ts:3277-3291`). This document
+  says which it means each time.
+
+### The baseline moved under the repo's records
+
+The repo's parity plan pins Pi 1.0.4
+(`docs/design/pi-terminal-parity.md`); the Sept comparison read an
+earlier install; the audit re-pinned 1.3.0. **1.4.0 is materially
+larger than any of those readings**, and three of its changes move the
+gaps in this document:
+
+| | the older reading | Pi 1.4.0 |
+|---|---|---|
+| Rebindable key actions | 72 | **90** — 47 `tui.*` (`pi-tui src/keybindings.ts:71-210`) and 43 `app.*` (`src/core/keybindings.ts:25-171`), merged at `src/core/keybindings.ts:180-199` |
+| MCP | "intentionally does not include built-in MCP" | **ships** — a bundled, replaceable built-in extension (`src/extensions/index.ts:13`, `src/extensions/mcp/index.ts:1260`), with core schema and allowlist support (`src/core/mcp-servers.ts`) |
+| Transcript search | not seen | **ships** — `ctrl+shift+f`, "Find in transcript" (`pi-tui src/alt-screen-search.ts:197-201`, `src/tui-alt-screen.ts:741-757`) |
+
+1.4.0 also bundles four extensions Eve has no answer to — `llama.cpp`,
+`codemode`, `tool-search` and `mcp` (`src/extensions/index.ts:7-14`) —
+and documents **virtual models** (`docs/virtual-models.md:3`) and four
+**containerization** methods (`docs/containerization.md:9-14`).
+
+## The verdict, by region
+
+| Region | Where Eve stands against Pi 1.4.0 |
+|---|---|
+| The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
+| The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
+| The commands | **About level on reach, behind on count.** Eve ships 50 commands where Pi ships 24 built-ins — but **19 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
+| The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
+| The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
+| The surfaces | **Behind.** Pi has print, JSON-event and RPC modes over one core; Eve has text-only headless runs. |
+| The extensions | **About level, and Eve is stricter in places.** Both have providers, tools, commands and UI hooks. Eve's conformance rig and its refusal to run plugins as anything but subprocesses are ahead. |
+| The approval prompt | **Ahead.** Pi does not ask before a tool call; Eve's prompt names the call, keeps its risk marker and names the grant's scope. |
+
+## The gaps
+
+Ranked by how often an operator meets the gap in a normal coding
+session, weighted by how cheap the fix is — the September comparison's
+convention, kept so the two documents can be read together.
+
+---
+
+### G1. The composer is a line editor
+
+**What Pi does.** Its editor is a text editor with real text-processing
+semantics. Word-wise motion: `alt+left`, `ctrl+left`, `alt+b` and
+`alt+right`, `ctrl+right`, `alt+f` (`pi-tui src/keybindings.ts:90-97`;
+the motion itself is `src/word-navigation.ts:22` and `:78`). Word and
+line kills: `ctrl+w`/`alt+backspace`, `alt+d`/`alt+delete`, `ctrl+u`,
+`ctrl+k` (`pi-tui src/keybindings.ts:124-139`). A **kill ring** whose
+consecutive kills accumulate into one entry, with `ctrl+y` to yank and
+`alt+y` to pop (`pi-tui src/kill-ring.ts:8-41`,
+`src/components/editor.ts:1998` and `:2013`). **Snapshot undo** on
+`ctrl+-`, popping a deep-cloned state
+(`pi-tui src/undo-stack.ts:7-23`, `src/components/editor.ts:2120`).
+Bracketed paste with CSI-u repair for tmux and a marker for a paste
+over ten lines or a thousand characters
+(`pi-tui src/components/editor.ts:720-744`, `:1267-1277`, `:1298-1316`).
+A prompt history capped at 100 entries
+(`pi-tui src/components/editor.ts:428-438`).
+
+**What Eve does.** The composer's whole key vocabulary is the
+`InputKey` enum: `Char`, `Enter`, `ShiftEnter`, `Esc`, `Tab`, `Up`,
+`Down`, `Backspace`, `Left`, `Right`, `PageUp`, `PageDown`, `WheelUp`,
+`WheelDown`, `Home`, `End`, `ControlC`, `ControlD`, `ControlL`,
+`ControlO`, `ControlT` (`crates/eve-frontend/src/view.rs:10-100`).
+There is no word motion, no kill ring and no undo: the strings
+`kill_ring`, `word_motion`, `yank` and `undo_stack` appear nowhere in
+`crates/`. The line editor has the same ceiling
+(`crates/eve-cli/src/plain.rs`, a byte-wise `Vec<char>` buffer).
+
+**The fix.** Grow the composer's key set into a text editor's: word
+motion, word and line kills, a kill ring with yank and yank-pop, and a
+snapshot undo.
+
+**Cost.** Medium-large. The input layer is two places — the line editor
+(`crates/eve-cli/src/plain.rs`) and the fullscreen surface's key
+handler — and the enum has to grow, not just the handlers.
+
+**The contract it breaks.** None. `InputKey` is transport-neutral
+(`crates/eve-frontend/src/view.rs:1-8`) and the line surface's *bytes*
+are a contract (`docs/design/plain-cli-v0.md`); new chords are
+new gestures, not changed ones.
+
+**Proves it shipped.** A drive-by fixture: `alt+left` crosses a word,
+`ctrl+w` kills it, `ctrl+y` brings it back, `alt+y` brings back the
+one before that, `ctrl+-` undoes the kill — driven through the same
+`handle_key` seam the chords already use, with the draft asserted after
+every step.
+
+---
+
+### G2. The key set is fixed
+
+**What Pi does.** Ninety named actions in one flat registry
+(`pi-tui src/keybindings.ts:71-210`; `src/core/keybindings.ts:25-171`;
+merged `src/core/keybindings.ts:180-199`), read from
+`~/.pi/agent/keybindings.json` (`src/core/keybindings.ts:338-339`).
+A user value of `[]` **disables** an action
+(`pi-tui src/keybindings.ts:265`, `docs/keybindings.md:21-27`).
+`/reload` re-reads the file without a restart
+(`src/modes/interactive/interactive-mode.ts:6458`,
+`src/core/keybindings.ts:343-346`). Two user actions claiming one key
+are recorded as a conflict (`pi-tui src/keybindings.ts:243-268`), and
+`/hotkeys` prints the **resolved** map as a table
+(`src/modes/interactive/interactive-mode.ts:6782-6894`).
+
+**What Eve does.** There is no binding file: `keybindings` appears
+nowhere in `crates/`. `/hotkeys` says the reason outright — *"There are
+no key bindings to list — the terminal owns line discipline"* — and
+lists the **line session's** answers only
+(`crates/eve-cli/src/session.rs:7075`, and its doc comment at
+`:7067-7074`). The fullscreen surface's chords (`ctrl+o`, `ctrl+l`,
+`ctrl+t`, `tab`, `ctrl+d`, `↑/↓`) exist only in the first paint's
+prose; there is no printable map of the effective bindings anywhere.
+
+**The fix.** A named-action table over the chords that exist, a
+`keybindings.json` in the agent directory read with Pi's conventions
+(an empty list disables, `/reload` re-reads, conflicts reported), and
+`/hotkeys` printing the resolved map for **both** surfaces.
+
+**Cost.** Medium. A table, a file, the dispatch that reads it, and the
+printable inventory.
+
+**The contract it breaks.** None — but `/hotkeys`'s current wording is
+load-bearing for the line surface (the terminal owns its line
+discipline, and the session sees only finished lines). The fix adds the
+fullscreen surface's map rather than replacing the line surface's.
+
+**Proves it shipped.** A fixture writes a `keybindings.json` that
+rebinds one chord and disables another, then drives the session and
+asserts the rebind took effect and the disabled action does not fire;
+`/hotkeys`'s output names the resolved key.
+
+---
+
+### G3. The masked key prompt is on the wrong surface
+
+**What Pi does.** `/login` opens an auth-type selector — *"Sign in with
+an account"*, *"Sign in with an API key"* — and then the matching
+dialog inside the terminal application
+(`src/modes/interactive/interactive-mode.ts:5858-5900`, `:6165`
+API-key, `:6311` OAuth; the component is
+`src/modes/interactive/components/login-dialog.ts:12`).
+
+**What Eve does.** The mask lives in the **line** editor
+(`crates/eve-cli/src/plain.rs:328`, `:387`, `:468`). The fullscreen
+surface's `/login` declines and points elsewhere:
+
+> `/login runs in `eve chat`: type /login <provider> and paste the key
+> at the masked prompt (or `eve login <provider>` in a shell)`
+
+(`crates/eve-cli/src/session.rs:6902`)
+
+So the operator who is already in the terminal has to leave it to
+authenticate.
+
+**The fix.** A masked read on the fullscreen surface, so `/login` works
+where the operator is.
+
+**Cost.** Small-to-medium. The fullscreen surface already owns a
+raw-mode editor; it needs one masked read and the `/login` handler to
+stop declining.
+
+**The contract it breaks.** None. A masked read writes no bytes to the
+transcript; the key never reaches the journal or the provider.
+
+**Proves it shipped.** A fixture drives `/login` on the fullscreen
+surface, types a key, and asserts the key is stored, the draft is not
+echoed, and the transcript carries no trace of it.
+
+---
+
+### G4. Nineteen of fifty commands cannot be typed in a session
+
+**What Pi does.** Every built-in is typed in the session: the 24 in
+`BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
+the extension, prompt and skill commands merged into one namespace
+with provenance.
+
+**What Eve does.** The shipped binary's own `--help` prints 50 commands,
+each tagged with a surface. Counted from that output: **19 are
+`surface=argv`, 6 are `surface=argv+session`, 25 are `surface=session`**.
+The 19 argv-only commands are `/plugin`, `/skills`, `/auth`,
+`/logout`, `/models`, `/chat`, `/eval`, `/exec`, `/fleet`, `/goals`,
+`/list`, `/queue`, `/replay`, `/run`, `/tui`, `/usage`, `/version`,
+`/web` and `/worker`.
+
+Some of those are right to be argv-only — `/run` and `/worker` are
+headless surfaces, `/web` is retired, `/chat` and `/tui` *are* the
+surfaces. But `/auth`, `/logout`, `/models`, `/list` and `/usage` are
+things an operator asks for **while a session is open**, and `/skills`
+and `/plugin` manage the very assets a session loads. The registry
+already models the distinction — the `surface` tag is right there in the
+help output — and the session half of it is unimplemented.
+
+**The fix.** Decide each of the 19 and act on the decision: either the
+command becomes `argv+session` and gets a handler, or it says why it
+cannot be one. `/auth` and `/logout` beside `/login` (which already
+works in-session) is the obvious first move.
+
+**Cost.** Medium — one handler per command that earns one, and a
+decision recorded for the rest.
+
+**The contract it breaks.** None. The `surface` tag is already the
+registry's own field (`crates/eve-cli/src/command_registry.rs`); this
+closes the gap between the tag and the behaviour.
+
+**Proves it shipped.** A fixture asserts that every command whose
+registry entry is `argv+session` is reachable by typing it in a
+session, and that the set of `surface=argv` commands is the set the
+registry says it is — so the two cannot drift.
+
+---
+
+### G5. Compaction elides the history instead of summarising it
+
+**What Pi does.** When the context outgrows the window, Pi asks the
+model to write the summary, against a **fixed template**
+(`src/core/compaction/compaction.ts:507-538`): *"Use this EXACT
+format:"* and then `## Goal`, `## Constraints & Preferences`,
+`## Progress`, `## Key Decisions`, `## Next Steps`,
+`## Critical Context`. The budgets are in **tokens against the model's
+real window** — `reserveTokens: 16384`, `keepRecentTokens: 20000`
+(`src/core/settings-defaults.ts:9-13`), the newest `keepRecentTokens`
+kept verbatim and the rest summarised. Branch summarisation is the
+same machinery aimed at an abandoned branch
+(`src/core/compaction/branch-summarization.ts:258`, `:305`).
+
+**What Eve does.** Eve also compacts, and it compacts *at most once per
+committed turn* (`crates/eve-loop/src/lib.rs:360-365`). The mechanism
+is right: a budget admits the most recent fitting suffix
+(`crates/eve-core/src/context.rs:46`, `ContextBudget::select`), and the
+summary is a **protected** event that replaces the covered prefix
+(`crates/eve-loop/src/lib.rs:801`, `:808`).
+
+**The policy is the gap.** `FactualPolicy` is *"no model call, just a
+coverage ledger"* (`crates/eve-cli/src/session.rs:1198-1200`), and what
+it writes is:
+
+> `factual coverage: {n} event(s), {bytes} byte(s); payload detail
+> elided in v0 chat`
+
+(`crates/eve-cli/src/session.rs:1212-1214`)
+
+**The model is told how many bytes it can no longer read, and nothing
+else.** It does not know what it agreed, what it decided, or what it
+was about to do. Pi's summary answers all three.
+
+**The fix is smaller than it looks.** The loop already gathers the
+covered prefix's payload, bounded by the admission cap, and hands it to
+the policy: `.summarize(&candidates, &detail)`
+(`crates/eve-loop/src/lib.rs:871`). `FactualPolicy` simply ignores the
+detail — its parameter is named `_detail`
+(`crates/eve-cli/src/session.rs:1209`). A policy that spends the detail
+it is handed — with a model call and Pi's template — is the fix, and
+the seam is already there.
+
+**Two smaller things ride with it.** Eve's compaction budget is a fixed
+**byte** count, `COMPACT_BUDGET_BYTES = 64 << 10`
+(`crates/eve-cli/src/session.rs:1222`), not the model's window — so it
+compacts far too eagerly for a million-token model and not at all for a
+small one. And the chat-input ceiling is likewise a byte constant
+(`MAX_CHAT_INPUT_BYTES = 1 << 18`, `MAX_CHAT_INPUT_BYTES_EXTENDED =
+1 << 20`, `crates/eve-cli/src/turn.rs:21`, `:33`, `:44`), which is a
+refusal ("input N bytes exceeds context budget M",
+`crates/eve-cli/src/turn.rs:247`) rather than a compaction.
+
+**Cost.** Medium-large, and it is the one gap here that can lose a
+session's meaning rather than its convenience.
+
+**The contract it breaks.** None — the journal keeps every original
+frame; the summary is a *view* over it, exactly as now. But a summary
+that carries the content stops being a "factual coverage" record, and
+the compaction schema (`eve/loop-compact-v0`,
+`crates/eve-loop/src/lib.rs:31-34`) is a wire schema tag — a new
+summary shape needs its own tag, not a silent change of this one.
+
+**Proves it shipped.** A fixture drives a session past the budget and
+asserts the summary the model receives names the goal, the decision and
+the next step — not a byte count — and that the original frames are
+still in the journal afterwards.
+
+---
+
+### G6. No steering, no queued follow-up, no recall
+
+**What Pi does.** `alt+enter` queues a follow-up, `alt+up` pulls the
+queue back into the composer, Enter during a stream steers the running
+turn, and Escape restores the queued messages
+(`src/core/keybindings.ts:67-74`; Pi's own table, `docs/usage.md:33-40`). The RPC
+surface has `steer`, `follow_up` and `clear_queue` for the same thing
+(`docs/rpc-commands.md`).
+
+**What Eve does.** The code is honest about what it has. The turn's
+keys are drained into `turn_buffer` and *"Replayed through
+`handle_input` once the turn settles ... what the operator typed during
+a stream lands exactly where it would have landed had the turn returned
+first. **Queued steering is later work** (pi-terminal-parity T14);
+this is preservation, not a queue"*
+(`crates/eve-cli/src/session.rs:3012-3016`). The `followup` chain in
+the same file (`seed_followup`, `:6324`) is the **model** chaining its
+own follow-up calls, not the operator queueing a message.
+
+So: nothing typed during a turn is lost, and nothing typed during a
+turn can steer it or be recalled.
+
+**The fix.** A visible queue: a pending message the operator can see,
+pull back with a chord, and deliver mid-turn.
+
+**Cost.** Medium, and the repo already has the design target (T14 in
+`docs/design/pi-terminal-parity.md`).
+
+**The contract it breaks.** None — but the queue must be a *view*
+state, not journal state: the journal records what was said, not what
+was pending.
+
+**Proves it shipped.** A fixture types during a running turn, asserts
+the pending message is visible as a queued item, pulls it back into the
+composer, and re-submits it.
+
+---
+
+### G7. The `@`-mention has no picker
+
+**What Pi does.** Typing `@` fuzzy-searches the project's files with
+`fd` — *"Use fd to walk directory tree (fast, respects .gitignore)"*
+(`pi-tui src/autocomplete.ts:145-146`, spawn at `:191`, the suggestions
+at `:756-782`) — and inserts the path (`pi-tui
+src/autocomplete.ts:444-450`).
+
+**What Eve does.** The mention **resolves** — `expand_mentions` strips
+the `@`, resolves the path under the project root, and inlines the
+file. It refuses anything that escapes the project root
+(`crates/eve-cli/src/session.rs:10776-10778`), looks like secret
+material (`:10779-10792`), is a directory (`:10795`) or is binary
+(`:10799-10801`); it truncates a file over 32 KiB
+(`:10802-10803`, `MAX_MENTION_FILE_BYTES` at `:10714`) and refuses the
+turn when the inlined bytes would pass 64 KiB (`:10805-10809`,
+`MAX_MENTION_TOTAL_BYTES` at `:10717`). The mention tokens themselves
+come from `mention_tokens` (`:10868-10893`). That is stricter than
+Pi's.
+
+But there is **no picker**. The completer's token is the raw
+whitespace-delimited word ending at the caret
+(`crates/eve-cli/src/complete.rs:496`), so the `@` is still attached
+when `path_like` asks whether the token is a path
+(`crates/eve-cli/src/complete.rs:440-442`) and when `path_candidates`
+splits it (`crates/eve-cli/src/complete.rs:444-462`):
+
+- `@src/ma` contains a `/`, so it *is* path-like — and then the
+  directory it looks in is literally named `@src`, which does not
+  exist, so it yields nothing.
+- `@ma` has no `/` and no leading `.` or `~`, so it is not path-like
+  at all, and the completer returns nothing.
+
+**Typing `@` and a file name offers no candidates. Ever.**
+
+**The fix.** Strip the `@` the way `mention_tokens` already does, and
+offer the project's files for the remainder — a read-only directory walk
+is enough; `fd` is not required.
+
+**Cost.** Small-to-medium. The resolver, the mention expansion and the
+candidate ranking all exist; the completer just never looks.
+
+**The contract it breaks.** None — a completion candidate is a
+proposal, and the mention's own guards still apply on submit.
+
+**Proves it shipped.** A fixture types `@` plus a partial file name and
+asserts the completion list offers the matching project file with its
+path, and that the inserted text submits as a mention that inlines the
+file.
+
+---
+
+### G8. No session branch
+
+**What Pi does.** The session is an **append-only tree**: every entry
+carries a `parentId` and the file is never rewritten
+(`src/core/session-manager.ts:57-62`, `:1515-1522`, `:1187`), branching
+moves the leaf pointer (`:1579-1583`). From that: `/tree` opens a
+navigator over the entries
+(`src/modes/interactive/interactive-mode.ts:3240-3241`, `:5532-5560`),
+`/fork` starts a new session file from a chosen earlier user message
+(`:3230-3231`, `:5473-5509`), `/clone` duplicates the active branch
+(`:3235-3237`, `:5511-5530`), and navigating to another branch
+**summarises the abandoned one** with the model
+(`src/core/agent-session.ts:4024-4027`, `:4055-4059`, `:4120`).
+
+**What Eve does.** Eve's journal is linear and durable. `/checkpoint`
+and `/restore` take named snapshots of it
+(`crates/eve-cli/src/command_registry.rs`), which is a different
+thing: a snapshot restores, a branch continues from. There is no
+`/tree`, `/fork` or `/clone`, and the words "fork" and "branch" in
+`crates/eve-cli/src/session.rs` are about process forks and the git
+branch, not the session.
+
+**The fix.** A branch is a journal boundary. The journal is
+append-only already, so a branch is a parent pointer on the turn
+markers plus a leaf the operator can move — and the abandoned branch
+needs a summary, exactly as Pi's does.
+
+**Cost.** Large. This is the deepest structural gap in the list.
+
+**The contract it breaks.** None, and it is the one gap that could
+*strengthen* a contract: a branch is more honest than a snapshot,
+because it keeps the abandoned path rather than replacing it.
+
+**Proves it shipped.** A fixture forks from a mid-session turn, makes a
+different turn, and asserts the original path is still reachable, that
+the fork's summary names what the abandoned branch was doing, and that
+`/tree` shows both.
+
+---
+
+### G9. No transcript search
+
+**What Pi does.** `ctrl+shift+f` opens *"Find in transcript"* — a
+literal/regex search over the rendered transcript lines, with
+next/previous/close (`pi-tui src/alt-screen-search.ts:197-201`,
+`src/tui-alt-screen.ts:741-757`, binding `pi-tui
+src/keybindings.ts:192-195`). The alt-screen is the **default**
+renderer (`src/core/settings-defaults.ts:62`), so this is the ordinary
+way an operator searches a conversation.
+
+**What Eve does.** Nothing. There is no search function in
+`crates/eve-cli/src` or `crates/eve-tui/src`; the transcript is drawn
+from a ring the session keeps, and nothing scans it.
+
+**The fix.** A search over the transcript's own lines, opened by a
+chord, with next/previous.
+
+**Cost.** Medium.
+
+**The contract it breaks.** None.
+
+**Proves it shipped.** A fixture searches for a phrase that appears
+twice in a long session and asserts both hits are reachable and the
+match is highlighted.
+
+---
+
+### G10. No machine-readable event stream and no RPC
+
+**What Pi does.** Three non-interactive surfaces over one core: print
+mode, **JSON event mode** and **RPC** with **33 commands**
+(`src/main.ts:112-123` resolves the mode; `src/modes/rpc/rpc-types.ts:20-74`
+declares the 33; `src/modes/rpc/rpc-mode.ts:394-680` dispatches them).
+The RPC set includes `steer`, `follow_up`, `clear_queue`,
+`export_html`, `fork`, `clone`, `get_tree` and `get_entries`
+(`docs/rpc-commands.md`). The docs and the code agree on 33 exactly.
+
+**What Eve does.** `eve exec` and `eve queue run` print text. There is
+no JSON event mode, no RPC surface, and no flag that would select one.
+The only RPC in the tree is the **plugin** protocol
+(`crates/eve-cli/src/main.rs:456`) — that is Eve speaking to its own
+plugins, not an operator-facing surface. The `eve-share` crate's
+signed catalogs are a peer-to-peer file format, not a protocol.
+
+**The fix.** A JSON event stream over the same events the session
+already produces, and then RPC on top of it. The journal is already the
+durable record of every turn, so the events exist — they are simply
+not published.
+
+**Cost.** Medium-large, and it is the most enabling gap in the list:
+it is what makes the others scriptable.
+
+**The contract it breaks.** None — the line surface's *piped bytes*
+are a contract (`docs/design/plain-cli-v0.md`), so the JSON mode must
+be a separate surface, never a mode of the piped one.
+
+**Proves it shipped.** A fixture runs a headless turn with the JSON
+mode and asserts one event per stage — turn start, message, tool call,
+tool result, turn end — with the same facts the journal holds.
+
+---
+
+### G11. No images
+
+**What Pi does.** `ctrl+v` reads an image from the clipboard, writes it
+to a temp file and inserts that path
+(`src/modes/interactive/interactive-mode.ts:3109-3149`, binding
+`src/core/keybindings.ts:75-78`); the terminal renders images inline
+(`docs/settings.md:136-140`).
+
+**What Eve does.** Nothing. There is no image, PNG or clipboard-image
+handling in `crates/eve-cli/src` or `crates/eve-tui/src`.
+
+**The fix.** Attach an image to a turn — paste or `@file` — and let the
+provider receive it as an image part.
+
+**Cost.** Medium, and it needs a provider-side image shape that not
+every provider has.
+
+**The contract it breaks.** None, but a pasted image must be stored
+under the session root with the journal's own atomic-write rules (temp
++ `rename`), never as a temp file that outlives the session.
+
+**Proves it shipped.** A fixture attaches an image, asserts the
+provider receives it as an image part, and asserts the stored file is
+inside the session root and is gone when the session is removed.
+
+---
+
+### G12. No thinking levels
+
+**What Pi does.** Seven levels — `off`, `minimal`, `low`, `medium`,
+`high`, `xhigh`, `max` — default `medium`
+(`src/core/defaults.ts:3-12`), cycled with `shift+tab`
+(`src/core/keybindings.ts:33-36`,
+`src/modes/interactive/interactive-mode.ts:4496`), with per-level token
+budgets and per-model support.
+
+**What Eve does.** Nothing. There is no thinking-level or
+reasoning-effort setting anywhere in `crates/`; the audit's F9 already
+noted this while scoping a different fix.
+
+**The fix.** A thinking level on the model, cycled by a chord, with
+the level visible in the status strip.
+
+**Cost.** Medium, and it waits on a model capability — not every
+provider offers one.
+
+**The contract it breaks.** None.
+
+**Proves it shipped.** A fixture cycles the level and asserts the
+provider request carries it, that the strip names it, and that a model
+without the capability is refused the level rather than sent it.
+
+---
+
+### G13. The external editor
+
+**What Pi does.** `ctrl+g` writes the draft to `prompt.md` in a temp
+directory, stops the TUI, spawns `$VISUAL`/`$EDITOR` with the terminal
+handed over, re-reads the file, and restarts
+(`src/core/keybindings.ts:59-62`,
+`src/modes/interactive/external-editor.ts:15-38`,
+`src/modes/interactive/interactive-mode.ts:4565-4581`).
+
+**What Eve does.** `ctrl+g` is **reserved but not bound** — the
+migration map reserves it for the external editor
+(`crates/eve-frontend/src/view.rs:91-93`), which is why `ctrl+t` was
+chosen for the results chord instead (`view.rs:71-79`).
+
+**The fix.** Bind `ctrl+g`: write the draft out, hand over the
+terminal, read it back.
+
+**Cost.** Small-to-medium, and the repo already has the design target
+(T16 in `docs/design/pi-terminal-parity.md`).
+
+**The contract it breaks.** None, provided the surface restores the
+terminal exactly — and a failed editor must leave the draft untouched.
+
+**Proves it shipped.** A fixture points the editor at a script that
+rewrites the file, asserts the changed text returns to the draft, and
+a second fixture points it at a failing script and asserts the draft
+survives.
+
+---
+
+### G14. Export is JSONL only
+
+**What Pi does.** `/export` writes a **self-contained HTML** file —
+bundled template, CSS and highlighter
+(`src/core/export-html/index.ts:238-282`) — or the raw JSONL when the
+path ends in `.jsonl`
+(`src/modes/interactive/interactive-mode.ts:6493-6509`).
+
+**What Eve does.** `/export` writes the journal as JSONL, atomically
+(temp + rename) — which is the *better* half of Pi's pair, because it
+is Eve's own record rather than a rendering of it. There is no HTML:
+`export_html` and `to_html` appear nowhere in `crates/`.
+
+**The fix.** An HTML export that renders the journal — the same
+rendering the terminal surface draws, in a page.
+
+**Cost.** Small-to-medium, and it is mostly a renderer over facts the
+export already carries.
+
+**The contract it breaks.** None.
+
+**Proves it shipped.** A fixture exports a session to HTML and asserts
+the file is self-contained — no external stylesheet, no script — and
+carries the turns, the tool calls and the approvals.
+
+---
+
+### G15. No settings surface
+
+**What Pi does.** `/settings` opens a settings selector over the same
+values the CLI flags set, with submenus for stepped and simple choices
+(`src/modes/interactive/interactive-mode.ts:4878-4900`,
+`src/modes/interactive/components/settings-selector.ts:468`, and
+`settings-submenu.ts:31`/`:178`).
+
+**What Eve does.** The settings exist and are scattered: `styles.toml`,
+`themes/`, `trust`, `credentials.env`, `history.txt` and the
+`catalog-*.json` files all live in `~/.config/eve/`, and three separate
+commands — `/styles`, `/policy`, `/trust` — each edit one of them.
+There is no `/settings` and no way to see the lot in one place.
+
+**The fix.** A `/settings` surface that shows the effective settings
+and lets the operator change the ones that are safe to change from a
+session.
+
+**Cost.** Medium.
+
+**The contract it breaks.** None — but it must not become a way to
+*write* anything a trust decision covers. `/policy` and `/trust` carry
+their own trust markers, and a settings surface must not launder them.
+
+**Proves it shipped.** A fixture asserts `/settings` shows the active
+theme, the approval policy and the project trust, and that changing
+the theme through it writes the same file `/styles` writes.
+
+---
+
+### G16. A new provider is a code change
+
+**What Pi does.** An extension can register a provider at runtime —
+`pi.registerProvider(name, config)`
+(`src/core/extensions/types.ts:1858-1859`, implemented
+`src/core/extensions/loader.ts:459-467`; the bundled llama extension
+uses it, `src/extensions/llama/index.ts:44`). It can also register a
+**virtual model** that routes each request to a physical model
+(`src/core/extensions/types.ts:1911`, `docs/virtual-models.md:3-45`).
+
+**What Eve does.** `known_providers()` is a static list
+(`crates/eve-provider/src/shapes.rs:121`). A custom **OpenAI-compatible**
+endpoint is already a login argument — `eve login <provider>
+[base-url]` — but a provider that needs its own request shape is a
+change to `crates/eve-provider`. The roadmap already wants this to be
+a config change rather than a migration (EVE-54).
+
+**The fix.** A provider contribution that a local plugin can supply,
+so the request shape travels with the plugin rather than with a
+release.
+
+**Cost.** Large — this is the roadmap's EVE-54, not a terminal-surface
+task.
+
+**The contract it breaks.** None, and the plugin ABI is the right
+seam: the conformance rig already checks a contributed catalog.
+
+**Proves it shipped.** A fixture contributes a provider with its own
+request shape through the plugin path and asserts the request it puts
+on the wire is that provider's shape — without a change to
+`crates/eve-provider`.
+
+---
+
+### G17. The context gauge does not colour as the context fills
+
+**What Pi does.** The footer shows `used%/window` and the gauge turns
+**red above 90%** and **yellow above 70%**
+(`src/modes/interactive/components/footer.ts:198-212`). The footer also
+carries four token counters — `↑input`, `↓output`, `R`cache-read,
+`W`cache-write — a cache-hit-rate chip and a dollar cost
+(`src/modes/interactive/components/footer.ts:181-196`).
+
+**What Eve does.** The gauge exists and is in Pi's shape: a percentage
+of one decimal against the window
+(`crates/eve-frontend/src/view.rs`, `StripState::gauge`), and the
+counters are there too. But the whole strip is painted with **one**
+role — `status_strip` (`crates/eve-tui/src/render.rs:1276`) — so the
+gauge cannot change colour at a threshold.
+
+The cache counters are a step further down, and the reason is not the
+surface: **the numbers do not exist.** Eve's `Usage` carries three
+fields — `prompt_tokens`, `completion_tokens`, `total_tokens` — and no
+cache field at all (`crates/eve-provider/src/provider.rs:171-178`). The
+Anthropic path reads `cache_creation_input_tokens` and
+`cache_read_input_tokens` off the wire and **folds both into the prompt
+count** (`crates/eve-provider/src/shapes.rs:388-408`), so a cache read
+is reported as if it were fresh prompt input. Pi's footer carries all
+four counters plus a cache-hit-rate chip
+(`src/modes/interactive/components/footer.ts:181-186`); Eve can carry
+none of them until the provider layer keeps the numbers apart.
+
+**The fix.** A role for the gauge's threshold states, so the strip can
+warn; and the cache counters, which means keeping the cache tokens
+apart in `Usage` first.
+
+**Cost.** Tiny for the colour; small for the counters, and the counter
+half starts in the provider layer rather than in the terminal.
+
+**The contract it breaks.** None. A new role is a new key in the theme
+file, and the shipped themes carry one. Splitting the cache tokens out
+of `prompt_tokens` changes what `↑` means, so it changes a number the
+operator may already have read — that is a change to report, not a
+silent one.
+
+**Proves it shipped.** A fixture fills the context past 70% and past
+90% and asserts the gauge's style changes at each threshold — and that
+the monochrome theme still reads, because a threshold must never be
+the only signal. A second fixture feeds a provider usage payload with
+cache tokens and asserts the strip reports the cache read separately
+from the prompt input.
+
+---
+
+## One local defect this pass found
+
+Measuring Eve against Pi turned up a bug that has nothing to do with
+Pi: **`eve chat --help` prints nothing and leaves a `--help` directory
+in the working tree.**
+
+The cause is in the argv plumbing. `resolve_argv` recognises `--help`
+and `-h` only as the *first* token — that is how the global `eve
+--help` works (`crates/eve-cli/src/command_registry.rs:437-444`). After
+a command name, `--help` is just another positional, and `eve chat`
+takes its first positional as the **session root**
+(`crates/eve-cli/src/main.rs:122-128`). So the flag becomes a
+directory name, the session scaffolding is written inside it, the loop
+runs with no terminal and exits, and the operator is left with an
+unexplained `--help` directory holding `goals/`, `segments/` and two
+lock files.
+
+Every argv command that takes a path positional has the same shape.
+The fix belongs to the argv contract rather than to one command — a
+leading dash in a path position is a flag, not a path — so it is
+queued on its own (`queueOrder` 34) rather than folded into a
+parity gap.
+
+---
+
+## Not gaps — divergent by policy, or already ahead
+
+These are differences, not deficits. They are listed so nobody
+"fixes" them by accident.
+
+- **Hosted sharing.** Pi's `/share` uploads a secret GitHub gist
+  (`src/modes/interactive/interactive-mode.ts` — the `/share` handler).
+  Eve ships signed local tool catalogs (`eve-share`, `eve share
+  export|import|verify`) and no network distribution, ever
+  (`AGENTS.md`).
+- **A package manager.** Pi installs npm and git packages
+  (`docs/packages.md`). Eve has no registry, by policy.
+- **MCP.** Pi 1.4.0 ships MCP as a bundled, replaceable built-in
+  extension (`src/extensions/index.ts:13`,
+  `src/extensions/mcp/index.ts:1260`), configured from
+  `~/.pi/agent/mcp.json` and a trusted `.pi/mcp.json`
+  (`docs/mcp.md:32`). Eve has `eve-mcp` and `/mcp` in core — **parity,
+  not a gap**, and the "Pi has no MCP" line in the September record is
+  retracted below.
+- **Plan mode, sub-agents, to-dos, permission popups.** Pi omits all
+  four; Eve has the bounded fan-out (`eve-fanout`), the goal ledger
+  (`eve-goals`), the approval prompt and the policy.
+- **Hooks.** Eve's `eve-hooks` and `eve-tasks` exist but the shipped
+  binary does not dispatch them yet (roadmap EVE-65). A real gap, but
+  an internal one, not a gap against Pi.
+- **The approval prompt.** Ahead, as the audit found: Pi does not ask
+  before a tool call.
+
+## Not a gap against Pi — a gap against the field
+
+**No shell completion script.** The workspace has **no clap at all**:
+`argv` is hand-parsed (`crates/eve-cli/src/main.rs:93`), so there is
+no `clap_complete` and no machine-readable command specification to
+generate a script from. Codex (`codex completion zsh`) and Goose
+(`goose completion bash`) ship one. This is not a Pi gap — Pi does not
+ship one either — but it is the cheapest visible win in the field
+comparison, and it needs the argv spec to be lifted out of the
+hand-rolled parser first.
+
+## Record corrections
+
+The comparison's rule: *"Where a row here and that record disagree,
+the code decides and the record is corrected"* — so the corrections are
+listed here rather than folded into the findings.
+
+1. **Pi has MCP in 1.4.0.** `docs/research/cli-capability-comparison.md`
+   lists Pi's MCP as "yes" and the audit's baseline reading of the
+   older install says Pi deliberately omits it. Both are right about
+   different installs. Against **1.4.0**, MCP ships as a bundled
+   built-in extension (`src/extensions/index.ts:13`). The
+   "intentionally does not include" sentence exists in **neither** the
+   1.4.0 `docs/usage.md` nor anywhere in the 1.4.0 `docs/` tree.
+2. **The rebindable-action count is 90, not 72.** The older reading
+   counted 72 actions; 1.4.0 registers 47 `tui.*` and 43 `app.*`
+   (`pi-tui src/keybindings.ts:71-210`,
+   `src/core/keybindings.ts:25-171`). The gap G2 is therefore **wider**
+   than the September record said, not narrower.
+3. **The slash-command count has three answers.** 24 in code, 25
+   documented (the extra is `/llama`, from the bundled extension), 27
+   handled by the interactive mode if the three undocumented commands
+   count. Any doc that says "Pi has N slash commands" must say which.
+4. **`docs/research/cli-capability-comparison.md`'s compaction row does
+   not exist.** That document compares the field and never mentions
+   compaction; G5 is a gap the September pass did not see at all, and
+   it is the one that can lose a session's meaning.
+5. **The roadmap's Pi picture is a September picture.** It calls Pi
+   "the orchestration bar" for subagents, skills, hooks and
+   checkpoints — the harness-level comparison. 1.4.0 is materially
+   larger on the *terminal* side (transcript search, 90 actions, MCP,
+   four bundled extensions, virtual models, containerization), which is
+   where this document sits.
+
+## What the queue holds now
+
+The nine frame findings from the TUI audit keep their place
+(`queueOrder` 8–16). This document's seventeen gaps take
+`queueOrder` 17–33, in the order they are ranked above — so the
+queue's head is still the audit's F6, and the capability work sits
+behind it, ranked among itself. The local defect this pass found takes
+`queueOrder` 34.
+
+Every item carries a contract of the same shape the audit's items do:
+an objective that says what the surface should do, and a verification
+contract that says what proves it.
+
+And the tasklist polices itself: `crates/eve-cli/tests/pi_gap_claims.rs`
+reads this document's own numbers — the registry's size, the three
+surface counts and the names of the argv-only commands — and checks
+them against the registry, so a command added and this document left
+alone fails the suite rather than misleading an operator. The check
+proves itself against a copy of the document carrying a number the
+registry does not have.

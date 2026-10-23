@@ -279,6 +279,62 @@ coding session, weighted by how cheap the fix is.
    checkpoint ledger and a durable journal, so a branch is a journal
    boundary rather than a file copy.
 
+These five are now queue items with contracts of their own, and the
+ranking above has been re-measured against Pi **1.4.0** — the version
+the operator actually runs — in
+[`../reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md),
+which carries seventeen ranked gaps and one queue item each
+(`queueOrder` 17–33). That pass is a capability comparison against Pi
+alone; this one is a field comparison, and the two agree on the head of
+the list.
+
+### Record corrections (Pi 1.4.0, 2026-10-23)
+
+This document's own rule is that *"where a row here and that record
+disagree, the code decides and the record is corrected"*, so the
+corrections are listed rather than folded into the rows above. All of
+them are about Pi's side; the Eve column is unchanged.
+
+1. **MCP is in Pi, and the "no built-in MCP" reading is retracted.**
+   The Pi column's "yes" is right, but for a newer reason than this
+   document gives: against **1.4.0**, MCP ships as a bundled,
+   replaceable built-in extension (`src/extensions/index.ts:13`,
+   `src/extensions/mcp/index.ts:1260`), configured from
+   `~/.pi/agent/mcp.json` and a trusted `.pi/mcp.json`
+   (`docs/mcp.md:32`). The phrase *"intentionally does not include"*
+   appears in neither 1.4.0's `docs/usage.md` nor anywhere in its
+   `docs/` tree. Eve's `eve-mcp` and `/mcp` are therefore **parity**,
+   not an advantage — and the older reading of Pi as MCP-free is
+   withdrawn.
+2. **The rebindable-action count is 90, not 72.** 1.4.0 registers 47
+   `tui.*` actions (`pi-tui src/keybindings.ts:71-210`) and 43 `app.*`
+   (`src/core/keybindings.ts:25-171`), merged at
+   `src/core/keybindings.ts:180-199`. The keybinding gap is **wider**
+   than this document's ranking says, not narrower.
+3. **Pi's slash-command count has three defensible answers** — 24
+   built-ins in code (`src/core/slash-commands.ts:19-44`), 25
+   documented (the extra is `/llama`, from the bundled extension,
+   `src/extensions/llama/index.ts:183`), and 27 handled by the
+   interactive mode if the three undocumented commands count
+   (`src/modes/interactive/interactive-mode.ts:3277-3291`). Any cell
+   that says "Pi has N commands" must say which.
+4. **Pi 1.4.0 has transcript search**, bound to `ctrl+shift+f`
+   ("Find in transcript", `pi-tui src/alt-screen-search.ts:197-201`,
+   `src/tui-alt-screen.ts:741-757`). The alt-screen is the **default**
+   renderer (`src/core/settings-defaults.ts:62`), so this is the
+   ordinary way an operator searches a conversation. The transcript
+   search gap below stands, and the field's other members should be
+   re-read for the same feature before this row is trusted.
+5. **A gap this comparison missed entirely: compaction.** Eve compacts
+   and Pi compacts, so the row looks like parity — but Eve's policy
+   makes no model call and elides the covered prefix's payload
+   (`crates/eve-cli/src/session.rs:1198-1213`), so the model is left
+   knowing only how many bytes it can no longer read, while Pi's
+   summary names the goal, the decisions and the next steps
+   (`src/core/compaction/compaction.ts:507-538`). This is the one gap
+   in the field comparison that can lose a session's meaning rather
+   than its convenience, and it is G5 in the tasklist.
+
 ## What this comparison is not
 
 It is not a claim that Eve should become Claude Code. Claude Code's

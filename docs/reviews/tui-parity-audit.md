@@ -18,6 +18,14 @@ crate's source (`git diff --stat 4ef463a7..HEAD -- 'crates/*/src/'` is
 empty), and the suite and the gates are exactly as green as they were
 before it.
 
+**This audit is about the frame.** What the surface *can do* — the
+editor, the keys, the commands, the context window, the session's
+shape — is a separate comparison, and it now has one:
+[`pi-gap-tasklist.md`](pi-gap-tasklist.md), measured against the same
+harness at Pi 1.4.0, with seventeen ranked gaps and a queue item each
+(`queueOrder` 17–33). The two documents do not overlap: this one says
+what the frame looks like, that one says what it can do.
+
 ### The method
 
 Two rules, both from the repo's own records:
@@ -428,7 +436,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 1879 passed, 0 failed
+cargo test --workspace --locked --offline   # 1882 passed, 0 failed
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done

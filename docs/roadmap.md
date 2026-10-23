@@ -183,6 +183,32 @@ editor in the composer; rebindable keys read from an agent-directory
 shell completion script; and session forking, which for Eve is a
 journal boundary rather than a file copy.
 
+### The gap to Pi, measured against the version that runs
+
+The ranking above is the September reading, and it is a comparison
+against a **field**. Since then the gap to Pi itself has been measured
+against the Pi the operator actually runs — **1.4.0**
+(`pi --version`) — in
+[`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md).
+It carries seventeen ranked gaps and **one queue item each**
+(`queueOrder` 17–33, behind the TUI audit's nine). Three findings
+change the picture:
+
+- **The gap to Pi is wider than the September record says.** Pi 1.4.0
+  registers **90** rebindable key actions (47 `tui.*`, 43 `app.*`),
+  not the 72 an earlier reading counted; and it ships transcript
+  search (`ctrl+shift+f`), which the record never saw.
+- **MCP is parity, not an advantage.** Pi 1.4.0 bundles MCP as a
+  built-in extension, so Eve's `eve-mcp` matches it rather than
+  beating it. The old "Pi has no MCP" reading is retracted.
+- **A gap the field comparison missed: compaction.** Both compact, so
+  the row looked like parity — but Eve's compaction policy makes no
+  model call and elides the covered history's payload, so the model is
+  left knowing only how many bytes it can no longer read, while Pi's
+  summary names the goal, the decisions and the next steps. It is the
+  one gap here that can lose a session's meaning rather than its
+  convenience.
+
 ## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)
 
 - **EVE-52 (done): provider auth + model catalog.** Key storage
