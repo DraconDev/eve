@@ -5287,7 +5287,27 @@ impl ChatSession {
                 if mention.truncated { ", truncated" } else { "" }
             ));
         }
-        let context = format!("{}{}", self.docs_prefix(), expanded.text);
+        // The provider-bound context is two things: the operator's
+        // request, and the project docs Eve injects above it. They are
+        // not the same kind of thing, and the echo has to tell them
+        // apart.
+        //
+        // The request is what the operator asked for — the line with
+        // its `@mentions` expanded — so it is quoted back. The docs
+        // are context Eve adds on its own, and the envelope that
+        // carries them (`<project-docs>`, `<doc name=…>`) is wire
+        // syntax for the provider, not something the operator wrote
+        // or should have to read. Quoting the whole context verbatim
+        // put that markup in the transcript, and the journal with it,
+        // so a resumed session replayed it too: the operator's own
+        // turn came back wrapped in a project's AGENTS.md.
+        //
+        // The loaded set is still reported — `/docs` names it, with
+        // sizes and truncation flags — and it still reaches the
+        // provider in full. The transcript is a conversation, not an
+        // inventory of what Eve put in the request.
+        let request = expanded.text;
+        let context = format!("{}{}", self.docs_prefix(), request);
         // Draw here: the provider's first token can be seconds away,
         // and until it arrives the frame would still show the draft in
         // the composer — as if the line had never been sent.
@@ -5401,7 +5421,9 @@ impl ChatSession {
                 }
             }
             None => (
-                format!("echo: {context} (run `eve login` for live chat)"),
+                // The echo quotes the request, not the provider's
+                // envelope: see the note where the context is built.
+                format!("echo: {request} {ECHO_TAIL}"),
                 None,
                 Vec::new(),
             ),
@@ -5456,7 +5478,11 @@ impl ChatSession {
             Ok(report) if report.outcome == Some(RunOutcome::Completed) => {
                 if self.live.is_none() {
                     self.view.begin_assistant();
-                    self.view.append_chunk(&reply);
+                    // The transcript shows the conversation, not the
+                    // provider's wire syntax: the echo is stripped of
+                    // the envelope here and on the replay, so the two
+                    // paths agree.
+                    self.view.append_chunk(&strip_provider_envelope(&reply));
                 }
                 for (name, ok) in self.calls.borrow().iter() {
                     self.view.set_tool(
@@ -9902,6 +9928,61 @@ fn replay_tool_label(payload: &[u8], call: &str) -> String {
         .unwrap_or_else(|| call.to_string())
 }
 
+/// The echo fallback's tail: the pointer that says no provider
+/// answered this turn. It lives here, in one place, because the replay
+/// has to recognise an older echo by its shape — the prefix and this
+/// tail together are what say "this line is a fallback, not a model's
+/// answer".
+const ECHO_TAIL: &str = "(run `eve login` for live chat)";
+
+/// The provider's envelope, stripped out of a replayed turn.
+///
+/// The envelope — `<project-docs>` around the docs Eve injected, and a
+/// `<doc name="...">` fence around each one — is wire syntax for the
+/// provider, not conversation. A turn that no provider answered used
+/// to echo its whole provider-bound context back, so the envelope came
+/// back with it: the operator's transcript showed markup they never
+/// typed, and the journal recorded it, so a resumed session replayed it
+/// too.
+///
+/// The echo no longer produces the envelope, and this strips it out of
+/// the older journals that hold one. The journal keeps its bytes — the
+/// record is the record — and the transcript shows the conversation.
+///
+/// The strip is narrow on purpose. Only a line that is an echo in
+/// shape is rewritten, only the envelope at the head of its context is
+/// removed, and a model that answers with markup of its own is left
+/// alone.
+fn strip_provider_envelope(text: &str) -> String {
+    const PREFIX: &str = "echo: ";
+    const OPEN: &str = "<project-docs>";
+    const CLOSE: &str = "</project-docs>";
+    let Some(rest) = text.strip_prefix(PREFIX) else {
+        return text.to_string();
+    };
+    let Some(body) = rest.strip_suffix(ECHO_TAIL) else {
+        return text.to_string();
+    };
+    let Some(start) = body.find(OPEN) else {
+        return text.to_string();
+    };
+    let Some(end) = body[start..].find(CLOSE).map(|at| start + at + CLOSE.len()) else {
+        return text.to_string();
+    };
+    // The envelope belongs at the head of the context. Anywhere else
+    // it is the operator's own text, and their words are not ours to
+    // cut.
+    if !body[..start].trim().is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(PREFIX);
+    out.push_str(&body[..start]);
+    out.push_str(body[end..].trim_start_matches('\n'));
+    out.push_str(ECHO_TAIL);
+    out
+}
+
 /// Shared journal-to-view projection (EVE-67): `/resume` and session
 /// open converge through this one path. Assistant messages rebuild the
 /// transcript; a call's own output joins the call's row, which the
@@ -9963,7 +10044,10 @@ fn rebuild_view_from_journal(
                     Some(&row) => view.attach_result(row, &text),
                     None => {
                         view.begin_assistant();
-                        view.append_chunk(&text);
+                        // An older echo carries the provider's envelope
+                        // in the journal; the transcript does not show
+                        // wire syntax, so the replay drops it.
+                        view.append_chunk(&strip_provider_envelope(&text));
                     }
                 }
             }
@@ -19464,6 +19548,18 @@ mod tests {
         );
     }
 
+    /// The project docs feed the *provider-bound* context, and the
+    /// operator's transcript carries none of them.
+    ///
+    /// Two things are asserted here, and they are different things. The
+    /// docs reach the provider in full: the prefix carries every
+    /// document, fenced, in the documented order. And the transcript
+    /// carries none of it, because the envelope that wraps the docs
+    /// (`<project-docs>`, `<doc name=…>`) is wire syntax for the
+    /// provider — quoting it back verbatim put the markup in the
+    /// transcript, and the journal with it, so a resumed session
+    /// replayed a project's `AGENTS.md` at the operator as if they had
+    /// typed it.
     #[test]
     fn project_docs_load_into_context() {
         let dir = scratch();
@@ -19481,6 +19577,14 @@ mod tests {
                 .any(|line| line.contains("AGENTS.md") && line.contains("EVE.md")),
             "docs listed: {systems:?}"
         );
+        // The provider-bound context carries the docs, fenced.
+        let prefix = session.docs_prefix();
+        assert!(
+            prefix.contains("use tabs always")
+                && prefix.contains("be brief")
+                && prefix.contains("<project-docs>"),
+            "docs feed context: {prefix:?}"
+        );
         type_line(&mut session, "hi");
         let assistant: Vec<&str> = session
             .view
@@ -19490,10 +19594,109 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect();
         assert!(
-            assistant.iter().any(|text| text.contains("use tabs always")
-                && text.contains("be brief")
-                && text.contains("<project-docs>")),
-            "docs feed context: {assistant:?}"
+            assistant.iter().any(|text| text.contains("hi")),
+            "the request is echoed: {assistant:?}"
+        );
+        assert!(
+            !assistant.iter().any(|text| text.contains("<project-docs>")
+                || text.contains("</doc>")
+                || text.contains("use tabs always")),
+            "the transcript carries no provider envelope: {assistant:?}"
+        );
+    }
+
+    /// The transcript never carries the provider's envelope — not the
+    /// live one, and not the one a resumed session replays.
+    ///
+    /// The journal is why this needs a test of its own. The echo was
+    /// journalled as the turn's answer, so a session resumed after an
+    /// unlogged turn opened on a wall of the project's `AGENTS.md`
+    /// wrapped in `<project-docs>` tags: the operator's own turn,
+    /// answered with markup they never typed. A clean live transcript
+    /// does not prove a clean replay — the journal is a second copy.
+    #[test]
+    fn the_transcript_never_carries_the_providers_envelope() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::write(project.join("AGENTS.md"), "use tabs always").expect("agents writes");
+        let live: Vec<String> = {
+            let mut session = session(&dir, None);
+            session.project_dir = project.to_path_buf();
+            session.refresh_project_docs();
+            type_line(&mut session, "hi there");
+            session
+                .view
+                .lines()
+                .iter()
+                .map(|line| line.text.clone())
+                .collect()
+        };
+        for line in &live {
+            assert!(
+                !line.contains("<project-docs>") && !line.contains("</doc>"),
+                "the live transcript carries no envelope: {live:?}"
+            );
+        }
+        // The journal is what a resumed session replays, so it has to
+        // be clean too.
+        let reopened = session(&dir, None);
+        let replayed: Vec<String> = reopened
+            .view
+            .lines()
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
+        for line in &replayed {
+            assert!(
+                !line.contains("<project-docs>") && !line.contains("</doc>"),
+                "the replayed transcript carries no envelope: {replayed:?}"
+            );
+        }
+        assert!(
+            replayed.iter().any(|line| line.contains("hi there")),
+            "the request itself is still replayed: {replayed:?}"
+        );
+    }
+
+    /// An older echo carried the provider's envelope in the journal,
+    /// because it quoted the whole provider-bound context. The replay
+    /// strips it — the journal keeps its bytes, the transcript does not
+    /// show wire syntax — and the strip touches nothing else.
+    ///
+    /// The negatives matter as much as the positive: a model that
+    /// answers with markup of its own is left alone, an echo with no
+    /// envelope is left alone, and an envelope that is not at the head
+    /// of the context is left alone, because that one would be the
+    /// operator's own words.
+    #[test]
+    fn an_older_echo_replays_without_the_providers_envelope() {
+        let old = "echo: <project-docs>\n<doc name=\"AGENTS.md\">use tabs always</doc>\n</project-docs>\n\nhello there (run `eve login` for live chat)";
+        assert_eq!(
+            strip_provider_envelope(old),
+            "echo: hello there (run `eve login` for live chat)",
+            "the envelope is gone and the request is not"
+        );
+        // A model's own answer is not an echo, and is not rewritten.
+        let answer = "the docs say <project-docs> is a wrapper</project-docs>";
+        assert_eq!(
+            strip_provider_envelope(answer),
+            answer,
+            "a model's markup is the model's"
+        );
+        // An echo with no envelope is already clean.
+        let clean = "echo: hello there (run `eve login` for live chat)";
+        assert_eq!(
+            strip_provider_envelope(clean),
+            clean,
+            "an echo with no envelope is left alone"
+        );
+        // An envelope that is not at the head of the context is the
+        // operator's own text, and their words are not ours to cut.
+        let spoken = "echo: ask about <project-docs> please (run `eve login` for live chat)";
+        assert_eq!(
+            strip_provider_envelope(spoken),
+            spoken,
+            "the operator's own markup is left alone"
         );
     }
 
@@ -19700,9 +19903,16 @@ mod tests {
             .filter(|line| line.role == Role::Assistant)
             .map(|line| line.text.as_str())
             .collect();
+        // The fresh bytes reach the provider. The transcript does not
+        // carry them: the echo quotes the request, not the context.
+        let prefix = session.docs_prefix();
         assert!(
-            assistant.iter().any(|text| text.contains("version two!!")),
-            "fresh bytes in context: {assistant:?}"
+            prefix.contains("version two!!"),
+            "fresh bytes in context: {prefix:?}"
+        );
+        assert!(
+            !assistant.iter().any(|text| text.contains("version two!!")),
+            "the transcript carries no doc bytes: {assistant:?}"
         );
     }
 
@@ -19733,13 +19943,21 @@ mod tests {
             .filter(|line| line.role == Role::Assistant)
             .map(|line| line.text.as_str())
             .collect();
+        // The truncation marker, the cut tail and the skipped binary
+        // file are facts of the provider-bound context: that is where
+        // the docs live, and where the budgets apply.
+        let prefix = capped.docs_prefix();
         assert!(
-            assistant
+            prefix.contains("truncated to 16 KiB")
+                && !prefix.contains("TAIL-MARKER")
+                && !prefix.contains("EVE.md"),
+            "truncate marker, no tail, binary skipped: {prefix:?}"
+        );
+        assert!(
+            !assistant
                 .iter()
-                .any(|text| text.contains("truncated to 16 KiB")
-                    && !text.contains("TAIL-MARKER")
-                    && !text.contains("EVE.md")),
-            "truncate marker, no tail, binary skipped: {assistant:?}"
+                .any(|text| text.contains("truncated to 16 KiB") || text.contains("TAIL-MARKER")),
+            "the transcript carries none of it: {assistant:?}"
         );
         let empty = scratch();
         let bare_dir = scratch();
