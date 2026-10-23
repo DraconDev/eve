@@ -171,7 +171,11 @@ Top to bottom, recomputed every frame from the live area:
 1. Transcript (flex): role-tagged lines (`you:` / `eve:` / `sys:`),
    oldest-first, pinned to the latest line unless the user scrolled.
    Wrapped continuation rows render bare text at column 0 — only the
-   first row of a line carries its tag.
+   first row of a line carries its tag. The operator's rows are a
+   block: they are painted on a background that reaches the right
+   margin, so a long message is a region rather than a wall of tagged
+   text, and the assistant's rows stay plain
+   (`docs/design/tui-revival-v0.md`, "the operator's message").
 2. Tool strip (auto, hidden when empty): one row per tool call,
    `name status` with `pending|running|done|failed`.
 3. Banner (1 line, hidden when empty): `error: …` or `cancelled …`.

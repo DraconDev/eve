@@ -75,6 +75,12 @@ sandboxed. The next phases are:
    them, and `Ctrl+T` expands every result at once. The result is the
    call's rather than the assistant's, and the line surface's reply
    falls back to it, so the pipe's bytes do not move.
+   The operator's own message is a block too: it is painted on a field
+   that reaches the right margin, so a long message is a region rather
+   than a wall of tagged text, and the two speakers are told apart by
+   shape rather than by colour — at a monochrome terminal as well, where
+   the shipped theme's reversal carries what a background cannot
+   (`docs/design/tui-revival-v0.md`, "the operator's message").
    The next work
    is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external

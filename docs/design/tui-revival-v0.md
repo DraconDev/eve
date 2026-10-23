@@ -270,6 +270,47 @@ The arguments are view-local, like the system notes: the journal carries
 the call's name and its output, so a resumed session rebuilds the row —
 but not the arguments, which the journal does not carry.
 
+### The operator's message
+
+The operator's own message is a block, not a tag. The rows it wraps
+across are painted on a background that reaches the right margin, so a
+pasted file or a long instruction is a *region* the operator can pick
+out of the transcript by its shape — and the tag on the first row says
+nothing about the rows under it. The assistant's rows stay plain: the
+two are told apart by shape, not by hue.
+
+The reference implementation paints the operator's message on a
+background and leaves the assistant's plain, and the two are told apart
+by shape rather than by position or by hue. The tag stays here anyway:
+the layout contract pins role-tagged lines (`you:` / `eve:` / `sys:`),
+and the block is an addition to that, not a replacement for it. The
+continuation rows stay bare text at column 0 — the block is a field,
+not an indent.
+
+The difference has to survive a monochrome terminal, because a
+background is a colour and a colour says nothing there. Two things
+survive: the weight the operator's rows have always carried, and a
+reversal, which the terminal renders by swapping the two — so the
+operator's message becomes a filled block and the assistant's stays
+plain text. The shipped monochrome theme (`dist/themes/mono.toml`) takes
+that route, `reverse` rather than a background, and the golden frame
+`crates/eve-tui/tests/golden/monochrome.snap` is the transcript drawn
+with that theme: the operator's row is a reversed band to the margin,
+the assistant's row is plain, and no cell in the frame carries a
+colour.
+
+The background belongs to the theme, not to the renderer. The role table
+carries it (`user = { bold = true, fg = "lightyellow", bg = "darkgray" }`),
+an operator turns it off with `user = { bg = "reset" }`, and the row
+painter pads a row to the margin only for a role that paints a region —
+a background that is not the terminal's own default, or a reversal.
+
+The line surface has no transcript region to fill: the operator's role
+paints the prompt there, and a prompt is a label rather than a message.
+So the line session drops that role's background and keeps the weight
+and the colour, and the plain surface's look does not move
+(`docs/design/plain-cli-v0.md`).
+
 ### The approval question
 
 The question reads in words rather than in JSON — `allow bash/run

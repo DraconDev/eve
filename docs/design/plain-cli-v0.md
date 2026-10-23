@@ -49,7 +49,11 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
   active theme (`~/.config/eve/styles.toml`, the `/styles` files);
   the line session re-reads it as it paints. Painting is styling of
   the settled text only — content, ordering, and pipe bytes are
-  unchanged, and no escape reaches a non-terminal. On a terminal,
+  unchanged, and no escape reaches a non-terminal. The operator's role
+  paints the prompt here, and a prompt is a label rather than a message,
+  so the line session drops that role's background: a background fills a
+  region, and the line surface has no transcript to fill
+  (`docs/design/tui-revival-v0.md`, "the operator's message"). On a terminal,
   `/login <provider>` also lives in chat: the driver prompts for the key
   masked (never a command argument, never journaled or historied), stores
   it in the 0600 credential store, and attaches the provider to the
