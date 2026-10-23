@@ -1067,10 +1067,11 @@ fn clock_marker(clock: u64) -> &'static str {
 /// are what says a run is live at all — and the subject is the detail
 /// a narrow frame loses.
 ///
-/// The row does not carry a duration. The duration is the run's
-/// elapsed time, and the frame does not read a clock: it counts its
-/// own repaints. So a duration is not a reading of this frame yet
-/// (see `docs/design/tui-revival-v0.md`).
+/// The row carries the phase's elapsed time too: how long this step
+/// has been running. It is the frame's own reading of it (see
+/// [`eve_frontend::view::Activity::elapsed`]), so the number on the
+/// screen and the number the frame holds cannot disagree — and the
+/// driver owns the clock, so the renderer never reaches for one.
 fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1081,13 +1082,20 @@ fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Role
     let marker = clock_marker(activity.clock);
     let phase = activity.phase.word();
     let subject = activity.subject.as_deref().unwrap_or("");
+    let elapsed = format_elapsed(activity.elapsed);
     let width = usize::from(area.width);
-    // The marker and the phase are the row's fixed part: they say a
-    // run is live at all, so they never give up columns. The subject
-    // gives up columns rather than the phase: the phase is two words,
-    // and a row that says "running" without saying what is running has
-    // thrown away the half that answers the question.
-    let head_room = width.saturating_sub(display_width(marker) + 1);
+    // The marker, the phase and the elapsed are the row's fixed part:
+    // they say a run is live at all, and for how long, so they never
+    // give up columns. The subject gives up columns rather than the
+    // phase: the phase is two words, and a row that says "running"
+    // without saying what is running has thrown away the half that
+    // answers the question.
+    //
+    // The elapsed time comes last, the way the reference implementation
+    // writes its timing: after the thing it times, not in the middle
+    // of it.
+    let fixed = display_width(marker) + 1 + display_width(&elapsed) + 4;
+    let head_room = width.saturating_sub(fixed);
     let phase = if head_room == 0 {
         String::new()
     } else {
@@ -1118,7 +1126,37 @@ fn draw_activity(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Role
     if !subject.is_empty() {
         spans.push(Span::raw(format!("  {subject}")));
     }
+    if !elapsed.is_empty() {
+        spans.push(Span::raw("  "));
+        // The elapsed time is a reading, not a state: it is muted like
+        // the marker, so the phase stays the word the eye lands on.
+        spans.push(Span::styled(
+            elapsed,
+            roles.system.resolve(Style::default()),
+        ));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// An elapsed time as Pi writes it: `4.2s` below a minute, then `1m
+/// 30s` and `2h 3m 4s`.
+///
+/// The reference implementation writes its durations this way
+/// (`formatToolDuration`), and the live row writes its reading the
+/// same way. The reading the frame carries is whole seconds, so it
+/// reads `4.0s`; the form itself is the reference's.
+fn format_elapsed(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    if seconds < 60.0 {
+        return format!("{seconds:.1}s");
+    }
+    let total = elapsed.as_secs();
+    let minutes = total / 60;
+    let remainder = total % 60;
+    if minutes < 60 {
+        return format!("{minutes}m {remainder}s");
+    }
+    format!("{}h {}m {}s", minutes / 60, minutes % 60, remainder)
 }
 
 /// The live row's text, cut to `width` columns at a word boundary.

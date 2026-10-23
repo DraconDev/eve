@@ -2606,6 +2606,10 @@ impl ChatSession {
     /// records and a phase the row shows are never two answers to the
     /// same question.
     fn publish_activity(&mut self, phase: ActivityPhase, subject: Option<String>) {
+        // The phase starts here, so the elapsed time starts here too:
+        // the question the row answers is how long *this* step has been
+        // running.
+        self.phase_started.set(Some(std::time::Instant::now()));
         self.view.set_activity(phase, subject);
     }
 
@@ -2618,12 +2622,48 @@ impl ChatSession {
     /// like a wedged one, because the frame was drawn only when the
     /// run had something to say.
     ///
+    /// The elapsed time moves with it, once a second: the frame carries
+    /// the phase's own reading of how long it has been running, and the
+    /// driver is the only layer that reads a clock.
+    ///
     /// An associated function rather than a method: the streaming
     /// callbacks hold a borrow of the session's provider, so they can
     /// only reach the view and the turn's own fields.
-    fn repaint_live(view: &mut ChatView, draw: &mut dyn FnMut(&ChatView)) {
+    fn repaint_live(
+        view: &mut ChatView,
+        phase_started: &std::cell::Cell<Option<std::time::Instant>>,
+        draw: &mut dyn FnMut(&ChatView),
+    ) {
         view.tick_activity();
+        Self::publish_elapsed(view, phase_started);
         draw(view);
+    }
+
+    /// Pushes the phase's elapsed time into the frame.
+    ///
+    /// The reading moves once a second, the way the reference
+    /// implementation's one-second timer does. A number that changed
+    /// on every repaint would be a flicker rather than a reading, and
+    /// the frame is repainted many times a second while a run is live.
+    ///
+    /// The reading is whole seconds, so the number on the screen is the
+    /// same number every time that second is shown: a reading that
+    /// carried a fraction would carry a different fraction on every
+    /// repaint, and the tenth of a second it carried would be the
+    /// tenth of a second the repaint happened to land on.
+    fn publish_elapsed(
+        view: &mut ChatView,
+        phase_started: &std::cell::Cell<Option<std::time::Instant>>,
+    ) {
+        let Some(start) = phase_started.get() else {
+            return;
+        };
+        let elapsed = std::time::Duration::from_secs(start.elapsed().as_secs());
+        let current = view.live_activity().map(|activity| activity.elapsed);
+        if current == Some(elapsed) {
+            return;
+        }
+        view.set_activity_elapsed(elapsed);
     }
 
     /// The surface's half of a running call's wait.
@@ -2648,13 +2688,14 @@ impl ChatSession {
     /// the view and the turn's own fields.
     fn live_call_hook<'a>(
         view: &'a mut ChatView,
+        phase_started: &'a std::cell::Cell<Option<std::time::Instant>>,
         turn_cancel: &'a std::rc::Rc<eve_provider::CancelFlag>,
         turn_buffer: &'a mut Vec<InputKey>,
         draw: &'a mut dyn FnMut(&ChatView),
         pump: &'a mut dyn TurnPump,
     ) -> impl FnMut() -> bool + 'a {
         move || {
-            Self::repaint_live(view, &mut *draw);
+            Self::repaint_live(view, phase_started, &mut *draw);
             Self::drain_turn_pump(turn_cancel, turn_buffer, &mut *pump);
             turn_cancel.is_cancelled()
         }
@@ -2662,6 +2703,7 @@ impl ChatSession {
 
     /// Ends the run's live state: nothing is running any more.
     fn clear_activity(&mut self) {
+        self.phase_started.set(None);
         self.view.clear_activity();
     }
 
@@ -2769,6 +2811,16 @@ struct PendingFanout {
 
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
+    /// When the current live phase began.
+    ///
+    /// The session owns the clock: the driver is the only layer that
+    /// reads a wall clock, and the frame's elapsed time is a reading
+    /// this session pushes in when it draws. A cell rather than a
+    /// plain field because the repaint paths reach the view and the
+    /// turn's own fields, not the session — the same bargain
+    /// `turn_buffer` keeps — and the phase's start has to be readable
+    /// from all of them.
+    phase_started: std::cell::Cell<Option<std::time::Instant>>,
     queue: Rc<RefCell<VecDeque<ProviderEvent>>>,
     agent_loop: AgentLoop<QueueProvider, ChatExecutor>,
     live: Option<LiveProvider>,
@@ -3121,6 +3173,7 @@ impl ChatSession {
         view.set_palette_commands(palette_commands);
         let mut session = Self {
             view,
+            phase_started: std::cell::Cell::new(None),
             queue,
             agent_loop,
             live,
@@ -5198,7 +5251,7 @@ impl ChatSession {
                     &mut |event| match event {
                         super::turn::TurnEvent::Fragment(fragment) => {
                             self.view.append_chunk(fragment);
-                            Self::repaint_live(&mut self.view, draw);
+                            Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             // Input stays live while the stream holds
                             // the turn: Escape sets the cancel latch
                             // the adapter checks between reads, and any
@@ -5211,7 +5264,7 @@ impl ChatSession {
                             // reset the line so the retry repaints
                             // clean instead of duplicating them.
                             self.view.restart_assistant();
-                            Self::repaint_live(&mut self.view, draw);
+                            Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                         }
                         super::turn::TurnEvent::Heartbeat => {
@@ -5223,7 +5276,7 @@ impl ChatSession {
                             // the next fragment. The turn's own text is
                             // untouched: a heartbeat is not a fragment
                             // and not a retry.
-                            Self::repaint_live(&mut self.view, draw);
+                            Self::repaint_live(&mut self.view, &self.phase_started, draw);
                             Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                         }
                     },
@@ -6075,6 +6128,7 @@ impl ChatSession {
         let report = {
             let mut live = Self::live_call_hook(
                 &mut self.view,
+                &self.phase_started,
                 &self.turn_cancel,
                 &mut self.turn_buffer,
                 draw,
@@ -6401,19 +6455,19 @@ impl ChatSession {
                 &mut |event| match event {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
-                        Self::repaint_live(&mut self.view, draw);
+                        Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                     super::turn::TurnEvent::Retry => {
                         self.view.restart_assistant();
-                        Self::repaint_live(&mut self.view, draw);
+                        Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                     super::turn::TurnEvent::Heartbeat => {
                         // The provider is quiet: the frame ticks and the
                         // keyboard is read, so a stop pressed while the
                         // model thinks reaches the turn.
-                        Self::repaint_live(&mut self.view, draw);
+                        Self::repaint_live(&mut self.view, &self.phase_started, draw);
                         Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
                     }
                 },
@@ -11893,6 +11947,7 @@ mod tests {
             let mut pump = NullPump;
             let mut live = ChatSession::live_call_hook(
                 &mut chat.view,
+                &chat.phase_started,
                 &cancel,
                 &mut buffer,
                 &mut draw,
@@ -11925,8 +11980,14 @@ mod tests {
             }
         }
         let mut pump = OneEsc { polls: 0 };
-        let mut live =
-            ChatSession::live_call_hook(&mut chat.view, &cancel, &mut buffer, &mut draw, &mut pump);
+        let mut live = ChatSession::live_call_hook(
+            &mut chat.view,
+            &chat.phase_started,
+            &cancel,
+            &mut buffer,
+            &mut draw,
+            &mut pump,
+        );
         assert!(live(), "a stop pressed while the call runs is reported");
         assert!(
             cancel.is_cancelled(),

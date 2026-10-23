@@ -171,7 +171,7 @@ fn states() -> Vec<State> {
         },
         State {
             name: "activity",
-            intent: "the run's live state: the phase, what it acts on, and the clock's marker",
+            intent: "the run's live state: the phase, what it acts on, the clock's marker and how long the phase has run",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
@@ -183,6 +183,10 @@ fn states() -> Vec<State> {
                     Some("bash/run  cargo test --workspace".to_string()),
                     0,
                 );
+                // The elapsed time is pinned for the same reason the
+                // clock is: it is a reading of the frame, and a golden
+                // that carries it must not race it.
+                view.set_activity_elapsed(std::time::Duration::from_secs(4));
                 view
             },
             width: None,
@@ -190,7 +194,7 @@ fn states() -> Vec<State> {
         },
         State {
             name: "activity-narrow",
-            intent: "the live state at 60 columns: the subject gives up columns, the clock does not",
+            intent: "the live state at 60 columns: the subject gives up columns, the clock and the elapsed time do not",
             build: || {
                 let mut view = SessionView::new();
                 view.push_user("run the tests");
@@ -199,6 +203,10 @@ fn states() -> Vec<State> {
                     Some("bash/run  cargo test --workspace".to_string()),
                     0,
                 );
+                // The elapsed time is pinned for the same reason the
+                // clock is: it is a reading of the frame, and a golden
+                // that carries it must not race it.
+                view.set_activity_elapsed(std::time::Duration::from_secs(4));
                 view
             },
             width: Some(60),

@@ -994,6 +994,18 @@ pub struct Activity {
     /// something to say cannot: a provider that takes ten seconds to
     /// answer looks exactly like a wedged one.
     pub clock: u64,
+    /// How long the current phase has been running.
+    ///
+    /// This is the frame's own reading of the elapsed time, pushed in
+    /// by the driver when the frame is drawn: the driver owns the
+    /// clock, and the frame owns the reading. A duration read anywhere
+    /// else would be a second reading of the same fact, free to
+    /// disagree with the frame.
+    ///
+    /// It is zero while the phase is new, and it starts again with
+    /// every phase: the question is how long *this* step has been
+    /// running, not how long the run has.
+    pub elapsed: std::time::Duration,
 }
 
 /// The phase a run is in.
@@ -2551,7 +2563,20 @@ impl SessionView {
             phase,
             subject,
             clock,
+            elapsed: std::time::Duration::ZERO,
         });
+    }
+
+    /// Publishes how long the current phase has been running.
+    ///
+    /// The driver owns the clock and pushes the reading in when it
+    /// draws the frame, so the frame carries one reading of the
+    /// elapsed time and the renderer never has to reach for a second
+    /// one. A phase that is not live has no elapsed time to publish.
+    pub fn set_activity_elapsed(&mut self, elapsed: std::time::Duration) {
+        if let Some(activity) = self.activity.as_mut() {
+            activity.elapsed = elapsed;
+        }
     }
 
     /// Advances the live row's clock.
