@@ -71,6 +71,41 @@ fn a_pinned_clock_is_kept() {
     assert_eq!(view.activity().expect("a live run").clock, 8);
 }
 
+/// The view carries the phase's elapsed time, and a new phase starts
+/// it again.
+///
+/// The elapsed time is the frame's own reading of how long the current
+/// step has been running. It is carried here rather than read at draw
+/// time because a duration read anywhere else would be a second
+/// reading of the same fact, free to disagree with the frame.
+#[test]
+fn the_live_state_carries_the_phase_s_elapsed_time() {
+    let mut view = SessionView::new();
+    view.set_activity(
+        ActivityPhase::Streaming,
+        Some("openai/mock-model".to_string()),
+    );
+    assert_eq!(
+        view.activity().expect("a live run").elapsed,
+        std::time::Duration::ZERO,
+        "a phase starts at zero: it has been running for no time yet"
+    );
+    view.set_activity_elapsed(std::time::Duration::from_millis(4200));
+    assert_eq!(
+        view.activity().expect("a live run").elapsed,
+        std::time::Duration::from_millis(4200),
+        "the driver pushes the reading in"
+    );
+    // The next phase is a different question: how long *this* step has
+    // been running, not how long the run has.
+    view.set_activity(ActivityPhase::Running, Some("bash/run".to_string()));
+    assert_eq!(
+        view.activity().expect("a live run").elapsed,
+        std::time::Duration::ZERO,
+        "a new phase starts its own elapsed time"
+    );
+}
+
 /// An idle surface has no live state, and no clock to advance.
 #[test]
 fn an_idle_surface_has_no_live_state() {

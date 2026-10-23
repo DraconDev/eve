@@ -12989,6 +12989,44 @@ mod tests {
         );
     }
 
+    /// The frame carries the phase's elapsed time, and the reading
+    /// moves once a second.
+    ///
+    /// The driver owns the clock and pushes the reading into the frame
+    /// when it draws, so the number on the screen and the number the
+    /// frame holds cannot disagree. The reading moves once a second
+    /// rather than on every repaint: the frame is repainted many
+    /// times a second while a run is live, and a number that changed
+    /// that often would be a flicker rather than a reading.
+    #[test]
+    fn the_frame_carries_the_phase_s_elapsed_time() {
+        let mut view = ChatView::new();
+        view.set_activity(
+            ActivityPhase::Streaming,
+            Some("openai/mock-model".to_string()),
+        );
+
+        // A repaint inside the same second leaves the reading alone.
+        let started = std::cell::Cell::new(Some(std::time::Instant::now()));
+        ChatSession::publish_elapsed(&mut view, &started);
+        assert_eq!(
+            view.activity().expect("a live run").elapsed,
+            Duration::ZERO,
+            "the reading does not move inside the same second"
+        );
+
+        // A phase that has been running for four seconds says so.
+        let started = std::cell::Cell::new(Some(
+            std::time::Instant::now() - Duration::from_millis(4200),
+        ));
+        ChatSession::publish_elapsed(&mut view, &started);
+        assert_eq!(
+            view.activity().expect("a live run").elapsed,
+            Duration::from_secs(4),
+            "the reading says how long it has run, to the second"
+        );
+    }
+
     /// Serves one connection that never answers: the peer a provider
     /// fixture reaches while the model is thinking.
     ///

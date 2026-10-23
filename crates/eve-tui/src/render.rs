@@ -1694,6 +1694,43 @@ mod tests {
         );
     }
 
+    /// The live row carries how long the phase has been running.
+    ///
+    /// The duration is the answer to "is it stuck?", and it is the
+    /// frame's own reading of it: the driver pushes the elapsed time
+    /// into the frame and the row reads it from there, so the number
+    /// on the screen and the number the frame holds cannot disagree.
+    #[test]
+    fn the_live_row_carries_the_phase_s_elapsed_time() {
+        let mut view = view_with_a_turn();
+        view.set_activity(
+            ActivityPhase::Running,
+            Some("bash/run  cargo test --workspace".to_string()),
+        );
+        view.set_activity_elapsed(std::time::Duration::from_secs(4));
+        let text = text_of(&draw_view(&view, 80, 24));
+        assert!(
+            text.contains("4.0s"),
+            "the live row says how long the phase has been running: {text}"
+        );
+    }
+
+    /// The elapsed time is written the way the reference implementation
+    /// writes its durations.
+    #[test]
+    fn an_elapsed_time_is_written_the_way_the_reference_writes_it() {
+        assert_eq!(
+            format_elapsed(std::time::Duration::from_millis(4200)),
+            "4.2s"
+        );
+        assert_eq!(format_elapsed(std::time::Duration::from_secs(59)), "59.0s");
+        assert_eq!(format_elapsed(std::time::Duration::from_secs(90)), "1m 30s");
+        assert_eq!(
+            format_elapsed(std::time::Duration::from_secs(7384)),
+            "2h 3m 4s"
+        );
+    }
+
     /// The tool strip says what the call acted on, and why it failed.
     #[test]
     fn the_tool_strip_names_the_subject_and_the_reason() {
