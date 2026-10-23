@@ -25,6 +25,7 @@ mod paint;
 mod plain;
 mod plugin;
 mod queue;
+mod repo;
 mod session;
 mod share;
 mod tui;
@@ -2805,8 +2806,74 @@ fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::Overl
     let Ok(doc) = eve_provider::parse_json_floats(body) else {
         return rates;
     };
-    let eve_provider::JVal::Obj(top) = &doc else {
-        return rates;
+    for (id, meta) in registry_models(provider, &doc) {
+        if rates.len() >= 1024 {
+            break;
+        }
+        let cost = meta.get("cost").unwrap_or(&eve_provider::JVal::Null);
+        let Some(input) = cost.get("input").and_then(|n| n.as_f64()) else {
+            continue;
+        };
+        let Some(output) = cost.get("output").and_then(|n| n.as_f64()) else {
+            continue;
+        };
+        let (Some(prompt), Some(completion)) = (
+            dollars_per_million_to_micro(input),
+            dollars_per_million_to_micro(output),
+        ) else {
+            continue;
+        };
+        rates.push(eve_provider::OverlayRate {
+            id,
+            prompt_per_million_micro: prompt,
+            completion_per_million_micro: completion,
+        });
+    }
+    rates
+}
+
+/// The registry's context windows for one provider: an exact model id
+/// with the window its context must fit.
+///
+/// The registry publishes the window beside the price, under the
+/// model's `limit`. A model without one yields nothing — an unknown
+/// window is a missing fact, never a guess.
+fn extract_overlay_windows(provider: &str, body: &[u8]) -> Vec<eve_provider::OverlayWindow> {
+    let mut windows = Vec::new();
+    let Ok(doc) = eve_provider::parse_json_floats(body) else {
+        return windows;
+    };
+    for (id, meta) in registry_models(provider, &doc) {
+        if windows.len() >= 1024 {
+            break;
+        }
+        let Some(context) = meta.get("limit").and_then(|limit| limit.get("context")) else {
+            continue;
+        };
+        let Some(tokens) = context.as_u64() else {
+            continue;
+        };
+        if tokens == 0 {
+            continue;
+        }
+        windows.push(eve_provider::OverlayWindow {
+            id,
+            context_tokens: tokens,
+        });
+    }
+    windows
+}
+
+/// The registry's model rows for one provider, as `(id, meta)` pairs.
+///
+/// The provider key is matched the way the overlay's rows are keyed:
+/// flattened, lowercased, with `grok` folding into `xai`.
+fn registry_models<'a>(
+    provider: &str,
+    doc: &'a eve_provider::JVal,
+) -> Vec<(String, &'a eve_provider::JVal)> {
+    let eve_provider::JVal::Obj(top) = doc else {
+        return Vec::new();
     };
     let flat: String = provider
         .chars()
@@ -2818,6 +2885,7 @@ fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::Overl
     } else {
         flat
     };
+    let mut rows = Vec::new();
     for (key, section) in top {
         let flat_key: String = key
             .chars()
@@ -2834,33 +2902,13 @@ fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::Overl
             continue;
         };
         for (id, meta) in entries {
-            if rates.len() >= 1024 {
-                break;
-            }
             if id.is_empty() || id.len() > 256 {
                 continue;
             }
-            let cost = meta.get("cost").unwrap_or(&eve_provider::JVal::Null);
-            let Some(input) = cost.get("input").and_then(|n| n.as_f64()) else {
-                continue;
-            };
-            let Some(output) = cost.get("output").and_then(|n| n.as_f64()) else {
-                continue;
-            };
-            let (Some(prompt), Some(completion)) = (
-                dollars_per_million_to_micro(input),
-                dollars_per_million_to_micro(output),
-            ) else {
-                continue;
-            };
-            rates.push(eve_provider::OverlayRate {
-                id: id.clone(),
-                prompt_per_million_micro: prompt,
-                completion_per_million_micro: completion,
-            });
+            rows.push((id.clone(), meta));
         }
     }
-    rates
+    rows
 }
 
 /// Writes the pricing overlay beside the catalog cache
@@ -2868,8 +2916,15 @@ fn extract_overlay_rates(provider: &str, body: &[u8]) -> Vec<eve_provider::Overl
 /// every cost-bearing fetch, so a provider that stops
 /// publishing costs keeps its last overlay until a fetch with
 /// costs replaces it — rows are keyed by exact id and only
-/// ever shadow the static table for those ids.
-fn write_pricing_overlay(provider: &str, url: &str, rates: &[eve_provider::OverlayRate]) {
+/// ever shadow the static table for those ids. The file also
+/// carries the registry's context windows, so the strip can say
+/// how full the context is.
+fn write_pricing_overlay(
+    provider: &str,
+    url: &str,
+    rates: &[eve_provider::OverlayRate],
+    windows: &[eve_provider::OverlayWindow],
+) {
     let path = session::pricing_path(provider);
     let mut body = format!(
         "{{\"source\":{},\"fetched_at\":{},\"rates\":{{",
@@ -2885,6 +2940,14 @@ fn write_pricing_overlay(provider: &str, url: &str, rates: &[eve_provider::Overl
             ":{{\"prompt\":{},\"completion\":{}}}",
             rate.prompt_per_million_micro, rate.completion_per_million_micro
         ));
+    }
+    body.push_str("},\"windows\":{");
+    for (index, window) in windows.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str(&eve_provider::esc(&window.id));
+        body.push_str(&format!(":{}", window.context_tokens));
     }
     body.push_str("}}");
     if let Some(parent) = path.parent() {
@@ -2971,9 +3034,15 @@ fn run_registry_models(provider: &str, url: &str, force_refresh: bool) {
                     });
                     session::write_catalog_meta(provider, now_unix_secs(), url);
                     let rates = extract_overlay_rates(provider, &response.body);
-                    if !rates.is_empty() {
-                        write_pricing_overlay(provider, url, &rates);
-                        eprintln!("{} price row(s) from registry", rates.len());
+                    let windows = extract_overlay_windows(provider, &response.body);
+                    if !rates.is_empty() || !windows.is_empty() {
+                        write_pricing_overlay(provider, url, &rates, &windows);
+                        if !rates.is_empty() {
+                            eprintln!("{} price row(s) from registry", rates.len());
+                        }
+                        if !windows.is_empty() {
+                            eprintln!("{} context window(s) from registry", windows.len());
+                        }
                     }
                     for id in &ids {
                         println!("{id}");
@@ -3260,8 +3329,8 @@ mod login_tests {
 #[cfg(test)]
 mod registry_tests {
     use super::{
-        dollars_per_million_to_micro, extract_overlay_rates, parse_registry_ids,
-        registry_cache_fresh, registry_url, select_live_provider, session,
+        dollars_per_million_to_micro, extract_overlay_rates, extract_overlay_windows,
+        parse_registry_ids, registry_cache_fresh, registry_url, select_live_provider, session,
     };
 
     #[test]

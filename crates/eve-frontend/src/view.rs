@@ -1037,6 +1037,193 @@ pub enum Banner {
     Cancelled(String),
 }
 
+/// The strip's second line: where the session is, what it is called,
+/// and what the run has spent so far.
+///
+/// The identity line says *who* the session is talking to (trust,
+/// policy, the live pair). This line says *where* it is and *what it
+/// has cost*: the folder and its branch, the session's name, the
+/// tokens billed so far, the cost so far, and the context's fill
+/// against the model's window.
+///
+/// Every field drops out when its fact is unknown — an unknown fact
+/// leaves no bare label behind — and the line drops whole fields
+/// before it clips a word, the way the identity line does.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StripState {
+    /// The folder the session is working in, `~`-shortened.
+    pub folder: String,
+    /// The git branch that folder is on, when it is a repository.
+    pub branch: String,
+    /// The session's own name, when it has one.
+    pub session: String,
+    /// Prompt tokens billed so far.
+    pub tokens_in: u64,
+    /// Completion tokens billed so far.
+    pub tokens_out: u64,
+    /// Cost billed so far, in micro-USD.
+    pub cost_micro: u64,
+    /// The tokens the model was last given: the context's own size.
+    pub context_used: u64,
+    /// The model's context window, when the catalog knows it.
+    pub context_window: Option<u64>,
+}
+
+impl StripState {
+    /// True when the state line has no fact to say.
+    pub fn is_empty(&self) -> bool {
+        self.ranked_fields().is_empty()
+    }
+
+    /// The state line's fields in display order, each with the rank
+    /// that says how long it survives a narrow strip.
+    ///
+    /// The display order is the reference implementation's: where it
+    /// is, what it is called, then what it has spent. The ranks are
+    /// the drop order — the spend goes first, because a narrow strip
+    /// should still say *where* it is.
+    fn ranked_fields(&self) -> Vec<(u8, String)> {
+        let mut fields: Vec<(u8, String)> = Vec::new();
+        if !self.folder.is_empty() {
+            fields.push((5, self.folder.clone()));
+        }
+        if !self.branch.is_empty() {
+            fields.push((4, format!("({})", self.branch)));
+        }
+        if !self.session.is_empty() {
+            fields.push((3, self.session.clone()));
+        }
+        if let Some(tokens) = token_pair(self.tokens_in, self.tokens_out) {
+            fields.push((2, tokens));
+        }
+        if self.cost_micro > 0 {
+            fields.push((1, format_dollars(self.cost_micro)));
+        }
+        if let Some(gauge) = self.gauge() {
+            fields.push((0, gauge));
+        }
+        fields
+    }
+
+    /// The state line's wording, whole: what `/status` and the export
+    /// print alongside the identity line.
+    pub fn line(&self) -> String {
+        self.ranked_fields()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// The state line at `width`: whole fields drop, in rank order,
+    /// before anything clips.
+    pub fn line_fit(&self, width: usize) -> String {
+        let fields = self.ranked_fields();
+        if fields.is_empty() {
+            return String::new();
+        }
+        let keep = vec![true; fields.len()];
+        let line = fit_fields(&fields, &keep, width);
+        // The folder is the last field to go: when it is alone and
+        // still too wide, it shortens from the head, because a path's
+        // tail is the part that names the project.
+        let folder_is_alone = fields[0].0 == 5 && line == fields[0].1;
+        if folder_is_alone && display_width(&line) > width {
+            return shorten_folder(&fields[0].1, width);
+        }
+        line
+    }
+
+    /// The context's fill against the model's window, in the
+    /// reference implementation's shape: a percentage of one decimal
+    /// and the window it fills.
+    ///
+    /// The gauge needs both halves: a context with no window to fill
+    /// says nothing, so it drops out rather than print a bare
+    /// percentage.
+    fn gauge(&self) -> Option<String> {
+        let window = self.context_window?;
+        if window == 0 {
+            return None;
+        }
+        // Tenths of a percent, rounded half-up, the way a rounding
+        // formatter would.
+        let tenths = (self.context_used.saturating_mul(1000) + window / 2) / window;
+        Some(format!(
+            "{}.{}%/{}",
+            tenths / 10,
+            tenths % 10,
+            format_tokens(window)
+        ))
+    }
+}
+
+/// The tokens billed so far, in the reference implementation's shapes:
+/// `↑` for what went in, `↓` for what came back, and no arrow at all
+/// for a side that billed nothing.
+fn token_pair(tokens_in: u64, tokens_out: u64) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if tokens_in > 0 {
+        parts.push(format!("↑{}", format_tokens(tokens_in)));
+    }
+    if tokens_out > 0 {
+        parts.push(format!("↓{}", format_tokens(tokens_out)));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// A token count in the reference implementation's wording: whole
+/// numbers below a thousand, one decimal below ten thousand, whole
+/// thousands below a million, and so on up to millions.
+fn format_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 10_000 {
+        return format!("{:.1}k", tokens as f64 / 1_000.0);
+    }
+    if tokens < 1_000_000 {
+        return format!("{}k", tokens / 1_000);
+    }
+    if tokens < 10_000_000 {
+        return format!("{:.1}M", tokens as f64 / 1_000_000.0);
+    }
+    format!("{}M", tokens / 1_000_000)
+}
+
+/// The cost so far in dollars, to three decimals: the reference
+/// implementation's precision, and the same unit.
+fn format_dollars(cost_micro: u64) -> String {
+    format!("${:.3}", cost_micro as f64 / 1_000_000.0)
+}
+
+/// A path that fits `width`, shortened from the head: a path's tail
+/// names the project, and its head is the part the operator knows.
+///
+/// A dropped head is marked with an ellipsis rather than dropped
+/// silently — `Dev/eve` reads as a different path than `…/eve` does.
+fn shorten_folder(folder: &str, width: usize) -> String {
+    if display_width(folder) <= width {
+        return folder.to_string();
+    }
+    let mut tail = folder;
+    loop {
+        let Some((_head, rest)) = tail.split_once('/') else {
+            // The last segment: there is nothing left to drop.
+            return tail.to_string();
+        };
+        tail = rest;
+        let candidate = format!("…/{tail}");
+        if display_width(&candidate) <= width {
+            return candidate;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StatusSnapshot {
     pub loadout: String,
@@ -1047,6 +1234,9 @@ pub struct StatusSnapshot {
     pub phase: String,
     pub status: String,
     pub hints: String,
+    /// The strip's second line: where the session is and what it has
+    /// spent.
+    pub state: StripState,
 }
 
 impl StatusSnapshot {
@@ -1128,41 +1318,51 @@ impl StatusSnapshot {
         // hints are keybinds the first paint already advertises, and
         // putting any of them in the strip would be the same "wall
         // of status text" the operator reported.
-        let mut keep: Vec<bool> = fields.iter().map(|(_, text)| is_cap_field(text)).collect();
+        let keep: Vec<bool> = fields.iter().map(|(_, text)| is_cap_field(text)).collect();
         // Within the cap, drop the lowest-rank kept field, then
         // re-check fit, until the survivors fit or only the live
-        // pair remains. `drop_index` returns the next kept field's
-        // index in display order (which is the same as rank order
-        // within the cap: state(1), trust(3), policy(4), pair(6)
-        // — state is not a cap, so within the cap the order is
-        // trust(3) -> policy(4) -> pair(6)).
-        let drop_index = |keep: &[bool]| -> Option<usize> {
-            fields
-                .iter()
-                .enumerate()
-                .find(|(index, _)| keep[*index])
-                .map(|(index, _)| index)
-        };
-        loop {
-            let line = fields
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| keep[*index])
-                .map(|(_, (_, text))| text.clone())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if display_width(&line) <= width {
-                return line;
-            }
-            if keep.iter().filter(|kept| **kept).count() <= 1 {
-                return line;
-            }
-            if let Some(index) = drop_index(&keep) {
-                keep[index] = false;
-            } else {
-                return line;
-            }
+        // pair remains. The cap's ranks are trust(3) -> policy(4) ->
+        // pair(6), so the rank order and the display order are the
+        // same order: the pair is the last field standing.
+        fit_fields(&fields, &keep, width)
+    }
+}
+
+/// The fitted line: the kept fields, joined with `·`, with whole
+/// fields dropped — lowest rank first — until the survivors fit.
+///
+/// One writer serves both of the strip's lines: the identity line and
+/// the state line differ only in which fields they carry and in their
+/// ranks, never in how a width turns into a line. A field is never
+/// clipped: a line that cannot fit drops a field instead, and the
+/// lone survivor prints whole (identity outranks brevity).
+fn fit_fields(fields: &[(u8, String)], keep: &[bool], width: usize) -> String {
+    let mut keep = keep.to_vec();
+    loop {
+        let line = fields
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| keep[*index])
+            .map(|(_, (_, text))| text.clone())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if display_width(&line) <= width {
+            return line;
         }
+        if keep.iter().filter(|kept| **kept).count() <= 1 {
+            return line;
+        }
+        // The lowest rank is the first to go.
+        let Some(index) = keep
+            .iter()
+            .enumerate()
+            .filter(|(_, kept)| **kept)
+            .min_by_key(|(index, _)| fields[*index].0)
+            .map(|(index, _)| index)
+        else {
+            return line;
+        };
+        keep[index] = false;
     }
 }
 
@@ -3031,6 +3231,16 @@ impl SessionView {
             out.push_str("status: ");
             push_plain(&mut out, &status.line());
             out.push('\n');
+            // The strip's second line, when it has a fact to say. The
+            // export carries what the screen shows, so the three
+            // surfaces cannot disagree about where the session is or
+            // what it has spent.
+            let state = status.state.line();
+            if !state.is_empty() {
+                out.push_str("state: ");
+                push_plain(&mut out, &state);
+                out.push('\n');
+            }
         }
         if !self.tools.is_empty() {
             out.push_str("tools:\n");
@@ -3542,13 +3752,23 @@ mod export_tests {
             phase: "run".into(),
             status: "streaming".into(),
             hints: String::new(),
+            state: StripState {
+                folder: "~/Dev/eve".into(),
+                branch: "main".into(),
+                session: "parity".into(),
+                tokens_in: 12_300,
+                tokens_out: 4_500,
+                cost_micro: 12_000,
+                context_used: 12_300,
+                context_window: Some(200_000),
+            },
         });
         view
     }
 
     /// The export is exactly what it says it is: the tagged transcript,
-    /// then the status line, then `tools:`, then the banner, then the
-    /// permission ask.
+    /// then the status line, then the strip's state line, then `tools:`,
+    /// then the banner, then the permission ask.
     ///
     /// Asserted as one string rather than by `contains`, because a
     /// `contains` test passes for an export that has everything and in the
@@ -3560,6 +3780,7 @@ mod export_tests {
             "you: what does the export do?\n\
              eve: it gives you the source back.\n\
              status: loadout default · trust trusted · policy ask · run streaming · local/none\n\
+             state: ~/Dev/eve · (main) · parity · ↑12k ↓4.5k · $0.012 · 6.2%/200k\n\
              tools:\n\
              shell done\n\
              read running\n\
@@ -3582,6 +3803,7 @@ mod export_tests {
             phase: "run".into(),
             status: "idle".into(),
             hints: "/help".into(),
+            ..StatusSnapshot::default()
         };
         assert_eq!(
             full.line(),
@@ -3771,6 +3993,14 @@ mod export_tests {
                 phase: String::new(),
                 status: String::new(),
                 hints: String::new(),
+                // The state line is a seventh text-carrying section and
+                // it goes through the same scanner.
+                state: StripState {
+                    folder: source.into(),
+                    branch: source.into(),
+                    session: source.into(),
+                    ..StripState::default()
+                },
             });
 
             let exported = view.copy_text();

@@ -7,8 +7,8 @@ mod provider;
 mod shapes;
 
 pub use cost::{
-    cost_estimate_usd_micro, overlay_price, parse_overlay, OverlayRate, PricingOverlay,
-    PRICING_OVERLAY_VERSION, PRICING_VERSION,
+    cost_estimate_usd_micro, overlay_price, overlay_window, parse_overlay, OverlayRate,
+    OverlayWindow, PricingOverlay, PRICING_OVERLAY_VERSION, PRICING_VERSION,
 };
 pub use json::{esc, parse as parse_json, parse_floats as parse_json_floats, JVal, JsonError};
 pub use openai::{

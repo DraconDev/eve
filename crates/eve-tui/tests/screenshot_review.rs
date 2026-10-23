@@ -111,6 +111,7 @@ fn brand_block_first_paint() -> SessionView {
         phase: "startup".into(),
         status: "ready".into(),
         hints: "/help · y/n approvals".into(),
+        ..StatusSnapshot::default()
     });
     view
 }
@@ -140,6 +141,7 @@ fn previous_first_paint() -> SessionView {
         phase: "startup".into(),
         status: "ready".into(),
         hints: "/help · y/n approvals".into(),
+        ..StatusSnapshot::default()
     });
     view.push_user("what can I do here?");
     view.set_palette_commands(vec![PaletteCommand::new(
@@ -184,6 +186,7 @@ fn long_resumed_session() -> SessionView {
         phase: "input".into(),
         status: "receiving".into(),
         hints: "/help · y/n approvals".into(),
+        ..StatusSnapshot::default()
     });
     view
 }
@@ -406,6 +409,7 @@ fn live_run() -> SessionView {
         phase: "tool".into(),
         status: "bash/run".into(),
         hints: "/help · y/n approvals".into(),
+        ..StatusSnapshot::default()
     });
     view
 }
@@ -438,6 +442,7 @@ fn settled_run() -> SessionView {
         phase: "tool".into(),
         status: "fs/read".into(),
         hints: "/help · y/n approvals".into(),
+        ..StatusSnapshot::default()
     });
     view
 }

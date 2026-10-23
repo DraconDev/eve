@@ -1253,11 +1253,19 @@ fn draw_banner(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
     );
 }
 
-/// One status line at the very bottom while the session publishes a
-/// snapshot, hidden otherwise. The snapshot's fitted `line_fit` is
-/// the wording at this width — whole fields drop before mid-word
-/// clips — and the role is only the paint. Full wording lives on
-/// `/status` and the export, where no width exists.
+/// The status strip at the very bottom while the session publishes a
+/// snapshot, hidden otherwise.
+///
+/// The strip has two lines. The identity line is the bottom row: the
+/// live pair stays rightmost, at the bottom-right of the screen, where
+/// it is today. The state line sits above it and says where the
+/// session is and what it has spent — and it appears only when it has
+/// a fact to say, so the strip never grows into a blank row.
+///
+/// Each line's fitted `line_fit` is the wording at this width — whole
+/// fields drop before mid-word clips — and the role is only the paint.
+/// Full wording lives on `/status` and the export, where no width
+/// exists.
 fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if area.height == 0 {
         return;
@@ -1265,13 +1273,30 @@ fn draw_status(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles)
     let Some(status) = view.status() else {
         return;
     };
+    let style = roles.status_strip.resolve(Style::default());
+    let width = usize::from(area.width);
+    // The identity line is the strip's bottom row.
+    let identity = Rect {
+        y: area.y + area.height - 1,
+        height: 1,
+        ..area
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            status.line_fit(usize::from(area.width)),
-            roles.status_strip.resolve(Style::default()),
-        ))),
-        area,
+        Paragraph::new(Line::from(Span::styled(status.line_fit(width), style))),
+        identity,
     );
+    // The state line is the row above it.
+    if area.height >= 2 {
+        let text = status.state.line_fit(width);
+        if !text.is_empty() {
+            let state = Rect {
+                y: area.y,
+                height: 1,
+                ..area
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), state);
+        }
+    }
 }
 
 /// The bordered composer. Its height is already the caller's decision
@@ -1500,7 +1525,7 @@ mod tests {
     use crate::styles::{NamedColor, StyleSpec};
     use eve_frontend::view::{
         ActivityPhase, CommandPalette, HelpEntry, InputKey, PaletteAction, PaletteCommand,
-        StatusSnapshot, ToolStatus,
+        StatusSnapshot, StripState, ToolStatus,
     };
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -2099,6 +2124,7 @@ mod tests {
             phase: "run".into(),
             status: "idle".into(),
             hints: String::new(),
+            ..StatusSnapshot::default()
         });
         assert!(
             role_repaints(&status, |roles| roles.status_strip = loud()),

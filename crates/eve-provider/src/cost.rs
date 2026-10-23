@@ -124,6 +124,21 @@ pub struct OverlayRate {
     pub completion_per_million_micro: u64,
 }
 
+/// One registry-supplied context window: an exact model id with the
+/// window its context must fit.
+///
+/// The registry publishes a window beside the price. Eve reads it so
+/// the strip can say how full the context is; a model the registry
+/// does not cover has an unknown window, which is a missing fact
+/// rather than a guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayWindow {
+    /// Exact model id, matched case-insensitively.
+    pub id: String,
+    /// The model's context window, in tokens.
+    pub context_tokens: u64,
+}
+
 /// Registry pricing overlay: exact-id rows shadowing the static
 /// table. Decoded from the `pricing-<provider>.json` file `eve
 /// models` writes on cost-bearing registry fetches; unknown or
@@ -133,49 +148,66 @@ pub struct OverlayRate {
 pub struct PricingOverlay {
     /// Exact-id rows, first match wins.
     pub rates: Vec<OverlayRate>,
+    /// Exact-id context windows, first match wins.
+    pub windows: Vec<OverlayWindow>,
 }
 
 impl PricingOverlay {
     /// True when no rows are stored.
     pub fn is_empty(&self) -> bool {
-        self.rates.is_empty()
+        self.rates.is_empty() && self.windows.is_empty()
     }
 }
 
 /// Decodes an overlay file
-/// (`{"rates":{"<id>":{"prompt":P,"completion":C},…}}`, integers
-/// only). Extra fields are ignored; anything malformed yields an
-/// empty overlay — a stale or hand-edited pricing file must
-/// degrade to static pricing, never fail the turn.
+/// (`{"rates":{"<id>":{"prompt":P,"completion":C},…},
+/// "windows":{"<id>":N}}`, integers only). Extra fields are ignored;
+/// anything malformed yields an empty overlay — a stale or
+/// hand-edited pricing file must degrade to static pricing, never
+/// fail the turn. The two tables are independent: a file may carry
+/// prices without windows, or windows without prices.
 pub fn parse_overlay(body: &[u8]) -> PricingOverlay {
     let mut overlay = PricingOverlay::default();
     let Ok(doc) = crate::json::parse(body) else {
         return overlay;
     };
-    let Some(rates) = doc.get("rates") else {
-        return overlay;
-    };
-    let crate::json::JVal::Obj(entries) = rates else {
-        return overlay;
-    };
-    for (id, row) in entries {
-        if overlay.rates.len() >= super::MAX_MODELS_LISTED {
-            break;
+    if let Some(crate::json::JVal::Obj(entries)) = doc.get("rates") {
+        for (id, row) in entries {
+            if overlay.rates.len() >= super::MAX_MODELS_LISTED {
+                break;
+            }
+            let Some(prompt) = row.get("prompt").and_then(|n| n.as_u64()) else {
+                continue;
+            };
+            let Some(completion) = row.get("completion").and_then(|n| n.as_u64()) else {
+                continue;
+            };
+            if id.is_empty() || id.len() > 256 {
+                continue;
+            }
+            overlay.rates.push(OverlayRate {
+                id: id.clone(),
+                prompt_per_million_micro: prompt,
+                completion_per_million_micro: completion,
+            });
         }
-        let Some(prompt) = row.get("prompt").and_then(|n| n.as_u64()) else {
-            continue;
-        };
-        let Some(completion) = row.get("completion").and_then(|n| n.as_u64()) else {
-            continue;
-        };
-        if id.is_empty() || id.len() > 256 {
-            continue;
+    }
+    if let Some(crate::json::JVal::Obj(entries)) = doc.get("windows") {
+        for (id, window) in entries {
+            if overlay.windows.len() >= super::MAX_MODELS_LISTED {
+                break;
+            }
+            let Some(tokens) = window.as_u64() else {
+                continue;
+            };
+            if id.is_empty() || id.len() > 256 {
+                continue;
+            }
+            overlay.windows.push(OverlayWindow {
+                id: id.clone(),
+                context_tokens: tokens,
+            });
         }
-        overlay.rates.push(OverlayRate {
-            id: id.clone(),
-            prompt_per_million_micro: prompt,
-            completion_per_million_micro: completion,
-        });
     }
     overlay
 }
@@ -193,6 +225,17 @@ pub fn overlay_price(model: &str, usage: &Usage, overlay: &PricingOverlay) -> Op
         rate.prompt_per_million_micro,
         rate.completion_per_million_micro,
     ))
+}
+
+/// The model's context window from the overlay, when the registry
+/// published one for it. `None` when the overlay does not cover the
+/// model: an unknown window is a missing fact, never a guess.
+pub fn overlay_window(model: &str, overlay: &PricingOverlay) -> Option<u64> {
+    overlay
+        .windows
+        .iter()
+        .find(|window| window.id.eq_ignore_ascii_case(model))
+        .map(|window| window.context_tokens)
 }
 
 #[cfg(test)]

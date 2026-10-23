@@ -29,9 +29,11 @@ pub struct Regions {
     /// when it is not.
     pub activity: Rect,
     pub input: Rect,
-    /// One status row at the very bottom when the session published a
-    /// snapshot, zero rows otherwise. It is first from the bottom so
-    /// the composer keeps its anchor above the strip.
+    /// The status strip at the very bottom when the session published a
+    /// snapshot, zero rows otherwise: one row for the identity line,
+    /// and a second for the state line when the state has a fact to
+    /// say. It is first from the bottom so the composer keeps its
+    /// anchor above the strip.
     pub status: Rect,
 }
 
@@ -758,8 +760,15 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     // The status strip is the bottom-most row and only exists while a
     // snapshot is published: popping it first keeps the composer
     // anchored in the same place whether the strip is there or not,
-    // and a quiet view keeps every row for the transcript.
-    let status_height = u16::from(u8::from(view.status().is_some())).min(remaining);
+    // and a quiet view keeps every row for the transcript. The strip
+    // takes a second row for its state line only when the state has a
+    // fact to say — an empty state line must not cost the transcript a
+    // row.
+    let status_rows = u16::from(u8::from(view.status().is_some()))
+        + u16::from(u8::from(
+            view.status().is_some_and(|status| !status.state.is_empty()),
+        ));
+    let status_height = status_rows.min(remaining);
     remaining -= status_height;
     row -= status_height;
     let status = Rect {
@@ -883,7 +892,7 @@ pub(crate) fn shares_a_cell(one: Rect, other: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eve_frontend::view::ToolStatus;
+    use eve_frontend::view::{StatusSnapshot, StripState, ToolStatus};
 
     fn area(height: u16) -> Rect {
         Rect {

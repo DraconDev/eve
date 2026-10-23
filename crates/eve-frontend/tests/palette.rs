@@ -741,6 +741,7 @@ fn the_status_line_is_dense_and_puts_the_live_pair_last() {
         phase: "idle".to_string(),
         status: "running".to_string(),
         hints: "press ? for help".to_string(),
+        ..StatusSnapshot::default()
     };
     assert_eq!(
         full.line(),
@@ -781,6 +782,7 @@ fn the_status_line_is_dense_and_puts_the_live_pair_last() {
         phase: String::new(),
         status: String::new(),
         hints: "no loadout resolved".to_string(),
+        ..StatusSnapshot::default()
     };
     assert_eq!(
         hints_only.line(),
@@ -812,6 +814,7 @@ fn the_status_line_fits_narrow_terminals_by_dropping_fields() {
         phase: "startup".to_string(),
         status: "ready".to_string(),
         hints: "/help · y/n approvals".to_string(),
+        ..StatusSnapshot::default()
     };
     // The cap is the priority subset (model, policy, trust) — the
     // same three fields at any width, with the live pair rightmost.

@@ -10,7 +10,7 @@ use crate::loadout::{self, ActiveLoadout, LoadoutName, LoadoutStatus};
 use eve_cli::command_registry::{CommandId, CommandRegistry};
 use eve_frontend::view::{
     ActivityPhase, Banner, InputKey, PaletteAction, PaletteCommand, Role, SessionView as ChatView,
-    StartBlock, StatusSnapshot, ToolStatus,
+    StartBlock, StatusSnapshot, StripState, ToolStatus,
 };
 use eve_loop::{AgentLoop, CallUsage, LoopConfig, ProviderEvent, RunOutcome, USER_NOTE_SCHEMA};
 use eve_plugin_api::approval::{PolicyRule, ToolCatalog};
@@ -2756,7 +2756,30 @@ impl ChatSession {
             phase: phase.to_string(),
             status: status.to_string(),
             hints: "/help · y/n approvals".to_string(),
+            // The strip's second line: where the session is and what
+            // it has spent. Each fact is the session's own reading —
+            // the folder and the branch from the working tree, the
+            // spend from the rounds that were billed.
+            state: StripState {
+                folder: crate::repo::short_folder(&self.project_dir),
+                branch: self.branch.clone(),
+                session: self.name.clone(),
+                tokens_in: self.usage.prompt,
+                tokens_out: self.usage.completion,
+                cost_micro: self.usage.cost_micro,
+                context_used: self.usage.context_used,
+                context_window: self.context_window,
+            },
         });
+    }
+
+    /// Re-reads the live model's context window: a model switch
+    /// changes the window the gauge fills against.
+    fn refresh_context_window(&mut self) {
+        self.context_window = self
+            .live
+            .as_ref()
+            .and_then(|live| model_context_window(&live.name, &live.model));
     }
 }
 
@@ -2954,6 +2977,20 @@ pub(crate) struct ChatSession {
     /// ships with `/name` itself, so a fresh process starts with an
     /// empty name and the surface contract stays honest.
     name: String,
+    /// What the session has spent so far, for the strip's state line.
+    usage: SessionUsage,
+    /// The branch that folder is on, for the strip's state line.
+    ///
+    /// A reading, not a watch: it is refreshed when the session opens
+    /// and when a turn starts, so a branch the operator switches
+    /// mid-turn shows up on the next turn rather than the next frame.
+    branch: String,
+    /// The live model's context window, when the catalog knows it.
+    ///
+    /// The gauge needs both halves — a context with no window to fill
+    /// says nothing — so this is `None` until the registry publishes
+    /// one for the live model.
+    context_window: Option<u64>,
     /// Provider-facing schemas derived from the same merged catalog
     /// passed to the durable approval gate.
     tool_defs: Vec<eve_provider::ToolDef>,
@@ -3169,6 +3206,13 @@ impl ChatSession {
         let contrib = Self::build_contrib_index(&project_dir);
         let mut palette_commands = palette_commands;
         palette_commands.extend(contrib.palette_commands());
+        // The strip's state line says where the session is: the branch
+        // it is on. (The folder is the project dir, read at publish
+        // time — it is a string operation, not a reading.)
+        let branch = crate::repo::branch(&project_dir).unwrap_or_default();
+        let context_window = live
+            .as_ref()
+            .and_then(|live| model_context_window(&live.name, &live.model));
         let mut view = ChatView::new();
         view.set_palette_commands(palette_commands);
         let mut session = Self {
@@ -3209,6 +3253,9 @@ impl ChatSession {
             contrib,
             loadout_status,
             name: String::new(),
+            usage: SessionUsage::default(),
+            branch,
+            context_window,
             tool_defs,
             mcp,
             share,
@@ -3284,6 +3331,10 @@ impl ChatSession {
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
                     session.model_call_ids = stats.call_ids;
                     session.model_call_ids_complete = !stats.incomplete;
+                    // The spend so far comes back with the transcript:
+                    // a resumed session has already paid for the
+                    // rounds the journal holds.
+                    session.usage = stats.usage;
                     if stats.incomplete {
                         session.view.push_system(
                             "journal replay included a recovered torn tail; model tool calls remain paused until the journal is repaired",
@@ -3744,6 +3795,9 @@ impl ChatSession {
             (Some(live), Some(model)) if state.provider.as_deref() == Some(live.name.as_str()) => {
                 if live.model != model {
                     self.live.as_mut().expect("live checked").model = model.clone();
+                    // A restored model is a new model: the gauge fills
+                    // against that model's context window.
+                    self.refresh_context_window();
                     let n = format!("restored model: {model}");
                     push(&mut notices, n);
                 }
@@ -5214,6 +5268,10 @@ impl ChatSession {
             return;
         }
         self.refresh_project_docs();
+        // The branch is a reading, refreshed at the turn's boundary:
+        // a branch the operator switched mid-turn shows up on the
+        // next turn rather than the next frame.
+        self.branch = crate::repo::branch(&self.project_dir).unwrap_or_default();
         self.update_status("input", "receiving");
         // The run is live from here: the live row says so, so a
         // provider that takes its time is visibly working rather than
@@ -5387,6 +5445,9 @@ impl ChatSession {
         // One journaled turn per submitted line.
         let mut queued = vec![ProviderEvent::TextChunk(reply.as_bytes().to_vec())];
         if let Some(record) = billed {
+            // The round was billed: the spend is a fact of the call,
+            // not of the journal write that follows it.
+            self.usage.add(&record);
             queued.push(ProviderEvent::Usage(record));
         }
         queued.extend([ProviderEvent::TurnEnd, ProviderEvent::RunEnd]);
@@ -6504,6 +6565,9 @@ impl ChatSession {
                 attempts: outcome.attempts,
                 pricing_version,
             };
+            // The follow-up round was billed: the spend is a fact of
+            // the call, not of the journal write that follows it.
+            self.usage.add(&round_usage);
             self.queue.borrow_mut().extend(
                 [ProviderEvent::TextChunk(outcome.text.as_bytes().to_vec())]
                     .into_iter()
@@ -7855,8 +7919,18 @@ impl ChatSession {
     }
 
     fn cmd_status(&mut self) {
-        if let Some(status) = self.view.status() {
-            self.view.push_system(&format!("status: {}", status.line()));
+        // Both of the strip's lines: the identity line and the state
+        // line, in the wording the screen shows but without a width to
+        // fit them to.
+        let lines = self
+            .view
+            .status()
+            .map(|status| (status.line(), status.state.line()));
+        if let Some((line, state)) = lines {
+            self.view.push_system(&format!("status: {line}"));
+            if !state.is_empty() {
+                self.view.push_system(&format!("state: {state}"));
+            }
         }
         self.view.push_system(&self.posture_line());
     }
@@ -8491,6 +8565,9 @@ impl ChatSession {
             adapter,
         });
         self.live_failure = None;
+        // A new live pair is a new model: the gauge fills against that
+        // model's window.
+        self.refresh_context_window();
         self.update_status("session", "ready");
         Ok(format!(
             "{provider}: logged in · model {model} is live (/model switches, /model save keeps it)"
@@ -8674,6 +8751,9 @@ impl ChatSession {
                 ""
             }
         ));
+        // A new model is a new window: the gauge fills against that
+        // model's context window, not the one it replaced.
+        self.refresh_context_window();
         self.update_status("session", "ready");
         self.persist_ui_state();
     }
@@ -9751,6 +9831,39 @@ impl ChatSession {
     }
 }
 
+/// What the session has spent so far.
+///
+/// Seeded from the journal at open — a resumed session has spent
+/// already — and accumulated per round. The strip's state line says
+/// it as the tokens so far and the cost so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SessionUsage {
+    /// Prompt tokens billed so far.
+    prompt: u64,
+    /// Completion tokens billed so far.
+    completion: u64,
+    /// Cost billed so far, in micro-USD.
+    cost_micro: u64,
+    /// The tokens the model was last given: the context's own size.
+    ///
+    /// A reading of the last round, not a sum: the context is what
+    /// the model was handed most recently, and it grows with the
+    /// conversation rather than accumulating.
+    context_used: u64,
+}
+
+impl SessionUsage {
+    /// Adds one billed round.
+    fn add(&mut self, billed: &CallUsage) {
+        self.prompt = self.prompt.saturating_add(billed.prompt_tokens);
+        self.completion = self.completion.saturating_add(billed.completion_tokens);
+        if let Some(micro) = billed.cost_usd_micro {
+            self.cost_micro = self.cost_micro.saturating_add(micro);
+        }
+        self.context_used = billed.prompt_tokens;
+    }
+}
+
 /// Rebuilt-transcript statistics for resume notices.
 struct RebuildStats {
     users: usize,
@@ -9768,6 +9881,9 @@ struct RebuildStats {
     /// valid prefix while still hiding an unknown call-id frame, so the
     /// provider-call namespace must remain fail-closed.
     incomplete: bool,
+    /// What the replayed rounds billed, so a resumed session's strip
+    /// says the tokens and the cost it has already spent.
+    usage: SessionUsage,
 }
 
 fn call_seq(name: &str) -> Option<u64> {
@@ -9812,6 +9928,7 @@ fn rebuild_view_from_journal(
         max_call_seq: 0,
         call_ids: BTreeSet::new(),
         incomplete: false,
+        usage: SessionUsage::default(),
     };
     let mut admitted: BTreeMap<String, String> = BTreeMap::new();
     let mut call_rows: BTreeMap<String, usize> = BTreeMap::new();
@@ -9914,8 +10031,17 @@ fn rebuild_view_from_journal(
                     settled.insert(call);
                 }
             }
-            // Billing facts (`eve usage` reads these).
-            eve_core::EventKind::Usage => {}
+            // Billing facts (`eve usage` reads these). The strip's
+            // state line says what the session has spent, and the
+            // replay that rebuilds the transcript already walks these
+            // records — so the spend comes back with the transcript
+            // instead of costing a second replay.
+            eve_core::EventKind::Usage => {
+                let payload = String::from_utf8_lossy(&event.payload);
+                if let Some(billed) = eve_loop::CallUsage::parse(&payload) {
+                    stats.usage.add(&billed);
+                }
+            }
         }
         true
     })
@@ -10102,6 +10228,17 @@ fn round_cost_micro(
             eve_provider::PRICING_VERSION,
         ),
     }
+}
+
+/// The live model's context window, when the registry published one.
+///
+/// `None` when the overlay does not cover the model: an unknown
+/// window is a missing fact, never a guess. The gauge needs both
+/// halves, so the strip says nothing about the context until the
+/// catalog knows the window.
+fn model_context_window(provider: &str, model: &str) -> Option<u64> {
+    let overlay = read_pricing_overlay(provider);
+    eve_provider::overlay_window(model, &overlay)
 }
 
 /// Catalog freshness record: when a registry fetch last wrote

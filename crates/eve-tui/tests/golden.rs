@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use eve_frontend::view::{
     ActivityPhase, CompletionCandidate, HelpEntry, PaletteCommand, SessionView, StatusSnapshot,
-    ToolStatus,
+    StripState, ToolStatus,
 };
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -91,6 +91,13 @@ fn startup_view() -> SessionView {
         phase: "startup".into(),
         status: "ready".into(),
         hints: "/help · y/n approvals".into(),
+        // The strip's second line: a fresh session still knows where
+        // it is.
+        state: StripState {
+            folder: "~/Dev/eve".into(),
+            branch: "main".into(),
+            ..StripState::default()
+        },
     });
     view
 }
@@ -361,10 +368,53 @@ fn states() -> Vec<State> {
                     phase: "run".into(),
                     status: "streaming".into(),
                     hints: String::new(),
+                    state: strip_state(),
                 });
                 view
             },
             width: None,
+            roles: None,
+        },
+        State {
+            name: "strip",
+            intent: "the strip's two lines: the identity line and the state line, with every fact the state carries",
+            build: || {
+                let mut view = SessionView::new();
+                view.set_status(StatusSnapshot {
+                    loadout: "coding".into(),
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    trust: "undecided".into(),
+                    policy: "allow+destructive-ask".into(),
+                    phase: "run".into(),
+                    status: "streaming".into(),
+                    hints: String::new(),
+                    state: strip_state(),
+                });
+                view
+            },
+            width: None,
+            roles: None,
+        },
+        State {
+            name: "strip-narrow",
+            intent: "the same strip at 60 columns: the spend goes before the place does",
+            build: || {
+                let mut view = SessionView::new();
+                view.set_status(StatusSnapshot {
+                    loadout: "coding".into(),
+                    provider: "openai".into(),
+                    model: "gpt-4o".into(),
+                    trust: "undecided".into(),
+                    policy: "allow+destructive-ask".into(),
+                    phase: "run".into(),
+                    status: "streaming".into(),
+                    hints: String::new(),
+                    state: strip_state(),
+                });
+                view
+            },
+            width: Some(60),
             roles: None,
         },
         State {
@@ -381,6 +431,24 @@ fn states() -> Vec<State> {
             roles: Some(monochrome_roles),
         },
     ]
+}
+
+/// The state line's facts, every one of them present.
+///
+/// The strip's second line carries six facts, and each one drops out
+/// when it is unknown. A fixture with all six is what pins the
+/// wording; the empty ones are pinned by the unit tests.
+fn strip_state() -> StripState {
+    StripState {
+        folder: "~/Dev/eve".into(),
+        branch: "main".into(),
+        session: "parity".into(),
+        tokens_in: 12_300,
+        tokens_out: 4_500,
+        cost_micro: 12_000,
+        context_used: 12_300,
+        context_window: Some(200_000),
+    }
 }
 
 /// The shipped monochrome theme, as the renderer sees it.
