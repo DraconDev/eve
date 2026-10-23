@@ -250,8 +250,15 @@ impl Roles {
             fg: Some(color),
             ..StyleSpec::blank()
         };
-        let bold = StyleSpec {
+        // The operator's own message is a block, not a tag: it is
+        // painted on a background, so a long message is a region the
+        // operator can pick out of the transcript by its shape rather
+        // than by reading the tag on its first row. The weight stays
+        // as well, because a weight is what survives a monochrome
+        // terminal, where a background does not.
+        let user = StyleSpec {
             bold: Some(true),
+            bg: Some(NamedColor::DarkGray),
             ..StyleSpec::blank()
         };
         let reverse = StyleSpec {
@@ -260,7 +267,7 @@ impl Roles {
         };
         Self {
             assistant: StyleSpec::blank(),
-            user: bold,
+            user,
             system: fg(NamedColor::DarkGray),
             error: fg(NamedColor::LightRed),
             cancelled: fg(NamedColor::Yellow),
@@ -917,5 +924,33 @@ mod tests {
                 "mono {name} kept a background: {spec:?}"
             );
         }
+    }
+
+    /// The monochrome theme still tells the two speakers apart, and it
+    /// does it with an attribute rather than a colour.
+    ///
+    /// A background is a colour: at a terminal with no colour, a
+    /// background says nothing. The one thing that still says
+    /// something is a reversal, because the terminal swaps the two and
+    /// the operator's message becomes a filled block.
+    #[test]
+    fn the_mono_theme_tells_the_operator_from_the_assistant_by_attribute() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_mono_theme());
+        assert!(errors.is_empty(), "the mono theme parses: {errors:?}");
+        let merged = Roles::defaults().merged_with_overlay(overlay);
+        assert_eq!(
+            merged.user.reverse,
+            Some(true),
+            "the operator's row is the block: {merged:?}"
+        );
+        assert_eq!(
+            merged.user.bold,
+            Some(true),
+            "and keeps its weight: {merged:?}"
+        );
+        assert_eq!(
+            merged.assistant.reverse, None,
+            "the assistant's row is not a block: {merged:?}"
+        );
     }
 }

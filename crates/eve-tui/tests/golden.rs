@@ -60,6 +60,9 @@ struct State {
     /// The width to draw at, when the state is about a size rather than
     /// about a view. `None` is the golden size.
     width: Option<u16>,
+    /// The role table to draw with, when the state is about the roles
+    /// rather than about the view. `None` is the default table.
+    roles: Option<fn() -> Roles>,
 }
 
 /// The default first paint: the start card a fresh root with no login
@@ -102,18 +105,21 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "startup",
             intent: "first paint: one summary line, the grouped strip, the composer hint",
             build: startup_view,
             width: None,
+            roles: None,
         },
         State {
             name: "startup-narrow",
             intent: "first paint at 60 columns: the strip drops hints, liveness, and trust before identity and policy",
             build: startup_view,
             width: Some(60),
+            roles: None,
         },
         State {
             name: "streaming",
@@ -126,6 +132,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "completion",
@@ -141,6 +148,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "tool",
@@ -159,6 +167,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "activity",
@@ -177,6 +186,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "activity-narrow",
@@ -192,6 +202,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: Some(60),
+            roles: None,
         },
         State {
             name: "error",
@@ -205,6 +216,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "approval",
@@ -216,6 +228,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "palette",
@@ -228,6 +241,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "markdown",
@@ -241,6 +255,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "help",
@@ -252,6 +267,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "help-narrow",
@@ -262,6 +278,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: Some(30),
+            roles: None,
         },
         State {
             name: "help-scrolled",
@@ -276,6 +293,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "diff",
@@ -291,6 +309,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "diff-narrow",
@@ -301,6 +320,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: Some(24),
+            roles: None,
         },
         State {
             name: "diff-unchanged",
@@ -311,6 +331,7 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
         },
         State {
             name: "status",
@@ -336,8 +357,45 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
+            roles: None,
+        },
+        State {
+            name: "monochrome",
+            intent: "the two roles told apart by shape at a monochrome terminal: the operator's message is a reversed band, the assistant's row is plain",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("a pasted message, long enough to be a wall");
+                view.begin_assistant();
+                view.append_chunk("the answer");
+                view
+            },
+            width: None,
+            roles: Some(monochrome_roles),
         },
     ]
+}
+
+/// The shipped monochrome theme, as the renderer sees it.
+///
+/// This is the table the operator gets at a terminal with no colour:
+/// `dist/themes/mono.toml`, read from the workspace rather than
+/// restated here, so the golden pins the theme that ships and not a
+/// table that merely resembles it. A colour that leaked into this
+/// theme would show up here as a colour on the frame.
+fn monochrome_roles() -> Roles {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("dist")
+        .join("themes")
+        .join("mono.toml");
+    let body = fs::read_to_string(&path).expect("the shipped mono theme is readable");
+    let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&body);
+    assert!(
+        errors.is_empty(),
+        "the shipped mono theme parses: {errors:?}"
+    );
+    Roles::defaults().merged_with_overlay(overlay)
 }
 
 /// A small command reference with the shapes that matter: a heading
@@ -446,10 +504,15 @@ fn draw(view: &SessionView) -> Buffer {
 }
 
 fn draw_at(view: &SessionView, width: u16, height: u16) -> Buffer {
+    draw_at_with(view, width, height, &Roles::defaults())
+}
+
+/// Draw a view at a size with a role table of the fixture's choosing.
+fn draw_at_with(view: &SessionView, width: u16, height: u16, roles: &Roles) -> Buffer {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area(), &Roles::defaults()))
+        .draw(|frame| draw_in(frame, view, frame.area(), roles))
         .expect("the frame draws");
     terminal.backend().buffer().clone()
 }
@@ -610,7 +673,11 @@ fn every_named_state_matches_its_golden() {
     let mut failures = Vec::new();
     for state in states() {
         let (width, height) = (state.width.unwrap_or(WIDTH), HEIGHT);
-        let drawn = encode(&draw_at(&(state.build)(), width, height));
+        let roles = match state.roles {
+            Some(make) => make(),
+            None => Roles::defaults(),
+        };
+        let drawn = encode(&draw_at_with(&(state.build)(), width, height, &roles));
         let path = golden_path(state.name);
         if updating {
             fs::create_dir_all(golden_dir()).expect("the golden directory is created");

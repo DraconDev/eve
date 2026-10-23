@@ -15,17 +15,40 @@ use eve_frontend::view::{start_card_rows, StartBlock};
 /// One role's ANSI codes (e.g. `1;91`), empty for "plain".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Role {
-    codes: String,
+    /// The codes that style the text: the weight, then the colour.
+    codes: Vec<String>,
+    /// The background code, kept apart from the rest.
+    background: Option<String>,
 }
 
 impl Role {
     /// Wrap text in this role's styling, resetting afterwards.
     /// A plain role returns the text untouched.
     pub(crate) fn wrap(&self, text: &str) -> String {
-        if self.codes.is_empty() {
-            text.to_string()
-        } else {
-            format!("\u{1b}[{}m{text}\u{1b}[0m", self.codes)
+        if self.codes.is_empty() && self.background.is_none() {
+            return text.to_string();
+        }
+        let mut codes = self.codes.join(";");
+        if let Some(background) = &self.background {
+            if !codes.is_empty() {
+                codes.push(';');
+            }
+            codes.push_str(background);
+        }
+        format!("\u{1b}[{codes}m{text}\u{1b}[0m")
+    }
+
+    /// The same role without its background.
+    ///
+    /// A background fills a *region*: it is the field the fullscreen
+    /// surface paints the operator's message on. The line surface has
+    /// no region to fill — the operator's role paints the prompt label
+    /// there, and a prompt is a label, not a message — so the role
+    /// keeps its weight and its colour and drops the field.
+    pub(crate) fn without_background(&self) -> Role {
+        Role {
+            codes: self.codes.clone(),
+            background: None,
         }
     }
 }
@@ -54,7 +77,9 @@ impl Palette {
     }
 
     /// The shipped default theme's transcript roles
-    /// (`dist/themes/default.toml`).
+    /// (`dist/themes/default.toml`), with the operator's background
+    /// dropped: the line surface paints the prompt with that role, and
+    /// the prompt is a label rather than a message region.
     pub(crate) fn defaults() -> Self {
         Self {
             user: role_from(&[("bold", "true"), ("fg", "lightyellow")]),
@@ -67,7 +92,11 @@ impl Palette {
     fn apply(&mut self, roles: &[(String, Role)]) {
         for (name, role) in roles {
             match name.as_str() {
-                "user" => self.user = role.clone(),
+                // The operator's role paints the prompt here, so its
+                // background — the field the fullscreen surface paints
+                // the message on — is dropped. Every other role paints
+                // settled text and keeps the whole theme.
+                "user" => self.user = role.clone().without_background(),
                 "assistant" => self.assistant = role.clone(),
                 "system" => self.system = role.clone(),
                 "error" => self.error = role.clone(),
@@ -110,6 +139,7 @@ pub(crate) fn parse_roles(text: &str) -> Vec<(String, Role)> {
 
 fn role_from(pairs: &[(&str, &str)]) -> Role {
     let mut codes: Vec<String> = Vec::new();
+    let mut background: Option<String> = None;
     for (key, value) in pairs {
         match *key {
             "bold" if *value == "true" => codes.push("1".to_string()),
@@ -124,15 +154,13 @@ fn role_from(pairs: &[(&str, &str)]) -> Role {
             }
             "bg" => {
                 if let Some(code) = color_code(value, true) {
-                    codes.push(code);
+                    background = Some(code);
                 }
             }
             _ => {}
         }
     }
-    Role {
-        codes: codes.join(";"),
-    }
+    Role { codes, background }
 }
 
 /// Named theme color to its ANSI code; `reset` is the terminal
@@ -260,6 +288,34 @@ mod tests {
     fn malformed_theme_lines_never_break_parsing() {
         let roles = parse_roles("nonsense\nassistant = nope\nweird = { fg = \"red\" }\n");
         assert_eq!(roles.len(), 1, "only the braced role parses: {roles:?}");
+    }
+
+    /// The line surface has no region to fill. The operator's role
+    /// paints the prompt here, and a prompt is a label rather than a
+    /// message, so the theme's background — the field the fullscreen
+    /// surface paints the operator's message on — is dropped and the
+    /// prompt keeps the weight and the colour it always had.
+    #[test]
+    fn the_operator_role_drops_the_background_the_theme_gives_it() {
+        let roles =
+            parse_roles("user = { bold = true, fg = \"lightyellow\", bg = \"darkgray\" }\n");
+        let mut palette = Palette::defaults();
+        palette.apply(&roles);
+        assert_eq!(
+            palette.user.wrap("x"),
+            "\u{1b}[1;93mx\u{1b}[0m",
+            "the prompt keeps its weight and its colour and drops the field"
+        );
+        // Another role's background is the theme's own business and is
+        // kept: the error banner is a field the operator reads.
+        let roles = parse_roles("error = { bold = true, fg = \"lightred\", bg = \"red\" }\n");
+        let mut palette = Palette::defaults();
+        palette.apply(&roles);
+        assert_eq!(
+            palette.error.wrap("x"),
+            "\u{1b}[1;91;41mx\u{1b}[0m",
+            "another role keeps the whole theme"
+        );
     }
 
     #[test]

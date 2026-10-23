@@ -798,9 +798,42 @@ fn entry_rows(entry: &ChatLine, width: u16, roles: &Roles) -> Vec<Line<'static>>
     }
     #[cfg(test)]
     crate::test_counting::note_rows(rows.len());
+    // A role that paints a region paints a *block*: the panel reaches
+    // the right margin, so the operator's message reads as a region and
+    // not as a run of coloured words that happens to end where the text
+    // ends. The roles that paint no region are left alone — a pad in
+    // the terminal's own colours is a pad.
+    let block = paints_a_block(style);
     rows.into_iter()
-        .map(|spans| Line::from(spans).style(style))
+        .map(|spans| {
+            let mut line = Line::from(spans).style(style);
+            if block {
+                let used: usize = line.spans.iter().map(|span| span.width()).sum();
+                let pad = width.saturating_sub(used);
+                if pad > 0 {
+                    // The pad wears the row's own style: the line's
+                    // style reaches every span it owns, so the field
+                    // is the same field the text is on.
+                    line.spans.push(Span::raw(" ".repeat(pad)));
+                }
+            }
+            line
+        })
         .collect()
+}
+
+/// Whether a role's style paints a *region*: a filled field the reader
+/// can pick out by its shape rather than by reading a tag.
+///
+/// A background is a region when it is a colour. The terminal's own
+/// default (`reset`) is no paint at all, and a row padded with it
+/// would be padded in the colours of the page. A reversal is a region
+/// even without a colour, because the terminal swaps the two — which is
+/// the only shape a monochrome terminal still has.
+fn paints_a_block(style: Style) -> bool {
+    let filled = style.bg.is_some_and(|bg| bg != Color::Reset);
+    let reversed = style.add_modifier.contains(Modifier::REVERSED);
+    filled || reversed
 }
 
 /// The rows `text` occupies, with the style runs mapped onto them.
@@ -2032,6 +2065,159 @@ mod tests {
             role_repaints(&models, |roles| roles.palette_destructive = loud()),
             "the palette_destructive role paints the destructive model row"
         );
+    }
+
+    /// The operator's message is a block, not a tag: the row is filled
+    /// to the right margin, so a long message is a region the operator
+    /// can pick out by its shape rather than by reading the tag on its
+    /// first row. The assistant's row stays plain — a pad in the
+    /// terminal's own colours is a pad.
+    #[test]
+    fn the_operator_message_is_a_block_and_the_assistants_row_is_not() {
+        let mut view = SessionView::new();
+        view.push_user("a pasted file");
+        view.begin_assistant();
+        view.append_chunk("the answer");
+        let buffer = draw_view(&view, 80, 24);
+        let user = row_with(&buffer, "you: a pasted file");
+        let assistant = row_with(&buffer, "eve: the answer");
+
+        // The operator's row is filled to the last column: the block
+        // reaches the margin, so the region is the shape of the whole
+        // row and not the length of the message.
+        let filled = (0..buffer.area.width)
+            .filter(|x| buffer[(*x, user)].style().bg == Some(Color::DarkGray))
+            .count();
+        assert_eq!(
+            filled,
+            usize::from(buffer.area.width),
+            "the operator's row is filled to the margin: {filled} of {} cells",
+            buffer.area.width
+        );
+        // The assistant's row paints no field at all: it ends where its
+        // text ends, and the space after it is the terminal's own.
+        // "No field" means no background the terminal did not start
+        // with — the buffer's own ground is `reset`, and a row that
+        // kept it is a row that painted nothing.
+        let painted = (0..buffer.area.width)
+            .filter(|x| {
+                buffer[(*x, assistant)]
+                    .style()
+                    .bg
+                    .is_some_and(|bg| bg != Color::Reset)
+            })
+            .count();
+        assert_eq!(
+            painted, 0,
+            "the assistant's row paints no field: {painted} cells carry one"
+        );
+    }
+
+    /// A terminal with no colour at all: every slot of every role is
+    /// the terminal's own default, and the only things left are the
+    /// attributes.
+    ///
+    /// The operator's role keeps the weight and takes the reversal,
+    /// which is the shape a monochrome terminal can still show — a
+    /// background is a colour, and this table has none.
+    fn monochrome_roles() -> Roles {
+        let blank = StyleSpec {
+            fg: Some(NamedColor::Reset),
+            bg: Some(NamedColor::Reset),
+            ..StyleSpec::blank()
+        };
+        let mut roles = Roles::defaults();
+        roles.assistant = blank.clone();
+        roles.user = StyleSpec {
+            bold: Some(true),
+            reverse: Some(true),
+            ..blank.clone()
+        };
+        roles.system = blank.clone();
+        roles.error = blank.clone();
+        roles.cancelled = blank.clone();
+        roles.tool_running = blank.clone();
+        roles.tool_done = blank.clone();
+        roles.tool_failed = blank.clone();
+        roles.call = blank.clone();
+        roles.approval_prompt = blank.clone();
+        roles.status_strip = blank.clone();
+        roles.palette_current = blank.clone();
+        roles.palette_destructive = blank.clone();
+        roles.palette_foreign = blank.clone();
+        roles.banner = blank;
+        roles
+    }
+
+    /// The two roles are told apart with no colour anywhere: the
+    /// operator's message is a reversed band that reaches the margin,
+    /// the assistant's row is plain. A frame that only told them apart
+    /// by hue would show two identical rows here.
+    #[test]
+    fn the_two_roles_differ_without_a_colour() {
+        let mut view = SessionView::new();
+        view.push_user("a pasted file");
+        view.begin_assistant();
+        view.append_chunk("the answer");
+        let buffer = draw_with(&view, &monochrome_roles());
+        let user = row_with(&buffer, "you: a pasted file");
+        let assistant = row_with(&buffer, "eve: the answer");
+
+        // No cell carries a colour: the whole table is the terminal's
+        // own defaults, so anything that tells the rows apart is an
+        // attribute.
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let style = buffer[(x, y)].style();
+                assert!(
+                    style.fg.is_none_or(|fg| fg == Color::Reset)
+                        && style.bg.is_none_or(|bg| bg == Color::Reset),
+                    "row {y} column {x} carries a colour: {style:?}"
+                );
+            }
+        }
+
+        assert!(
+            row_has(&buffer, user, Modifier::REVERSED),
+            "the operator's row is reversed: a shape, not a hue"
+        );
+        assert!(
+            !row_has(&buffer, assistant, Modifier::REVERSED),
+            "the assistant's row is not reversed"
+        );
+        assert!(
+            row_has(&buffer, user, Modifier::BOLD),
+            "the operator's row keeps its weight"
+        );
+        assert!(
+            !row_has(&buffer, assistant, Modifier::BOLD),
+            "the assistant's row carries no weight"
+        );
+        // And the shape: the operator's row is a band to the margin,
+        // the assistant's ends with its text.
+        let band = (0..buffer.area.width)
+            .filter(|x| {
+                buffer[(*x, user)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+            })
+            .count();
+        assert_eq!(
+            band,
+            usize::from(buffer.area.width),
+            "the operator's row is a band to the margin: {band} of {} cells",
+            buffer.area.width
+        );
+        let plain = (0..buffer.area.width)
+            .filter(|x| {
+                buffer[(*x, assistant)]
+                    .style()
+                    .add_modifier
+                    .contains(Modifier::REVERSED)
+            })
+            .count();
+        assert_eq!(plain, 0, "the assistant's row is not a band");
     }
 
     #[test]

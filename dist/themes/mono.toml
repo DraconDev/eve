@@ -19,7 +19,11 @@
 # inherited colour is a coloured row in a monochrome theme.
 
 # Transcript
-user = { bold = true, fg = "reset", bg = "reset" }
+# The operator's message is a block here too, and the only attribute a
+# monochrome terminal still has is reverse: a background is a colour,
+# and this theme has none. The reversed block is the shape that says
+# "this is yours" when the hue says nothing at all.
+user = { bold = true, reverse = true, fg = "reset", bg = "reset" }
 assistant = { fg = "reset", bg = "reset" }
 system = { italic = true, dim = true, fg = "reset", bg = "reset" }
 # The call's row is part of the transcript, so it is named here too:

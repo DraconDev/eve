@@ -5,6 +5,11 @@
 # thing that uses reverse, because it must grab attention above
 # anything else on screen.
 #
+# The operator's own message is the one exception: it is painted on a
+# background, because it is a block and not a tag. A long message is a
+# region the operator picks out of the transcript by its shape, and
+# the tag on its first row says nothing about the rows under it.
+#
 # Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
 # Colors: black red green yellow blue magenta cyan white gray darkgray
@@ -19,8 +24,10 @@
 # Transcript — user lines pop, assistant is clean white, system is
 # clearly secondary. The bold on user is what tells you "this is
 # yours" at a glance; the italic on system tells you "this is
-# machine noise, not a reply".
-user = { bold = true, fg = "lightyellow" }
+# machine noise, not a reply". The user line's background is what
+# makes a long message a block: without it, two long messages sit
+# next to each other and are told apart by a colour alone.
+user = { bold = true, fg = "lightyellow", bg = "darkgray" }
 assistant = { fg = "white" }
 system = { italic = true, fg = "gray" }
 

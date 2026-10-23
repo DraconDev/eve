@@ -2,7 +2,9 @@
 # in a dim room. Base hues borrowed from Ethan Schoonover's palette.
 
 # Transcript
-user = { bold = true, fg = "lightyellow" }
+# The operator's message is a block: the background is what tells it
+# from the assistant's when both are long.
+user = { bold = true, fg = "lightyellow", bg = "darkgray" }
 assistant = { fg = "gray" }
 system = { italic = true, fg = "darkgray" }
 

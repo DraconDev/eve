@@ -4,7 +4,10 @@
 # anything else on screen.
 
 # Transcript
-user = { bold = true, fg = "white" }
+# The operator's message is a block: a background reads at a glance
+# where a colour alone does not, and a monochrome terminal still has
+# the bold.
+user = { bold = true, fg = "white", bg = "darkgray" }
 assistant = { bold = true, fg = "lightyellow" }
 system = { bold = true, italic = true, fg = "lightcyan" }
 
