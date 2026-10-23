@@ -87,6 +87,14 @@ sandboxed. The next phases are:
    number the frame holds cannot disagree. It moves once a second, so a
    row that is working says so without flickering
    (`docs/design/tui-revival-v0.md`, "the run's live state").
+   And the strip has grown a second line: it says where the session is
+   and what it has spent — the folder, the branch, the session's name,
+   the tokens so far, the cost and the context's fill against the
+   model's window — while the identity line stays the strip's bottom
+   row, so the model stays rightmost where it was. An unknown fact
+   leaves no label behind, and a narrow strip drops whole fields: the
+   spend goes before the place does
+   (`docs/design/tui-revival-v0.md`, "the strip's two lines").
    The next work
    is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external

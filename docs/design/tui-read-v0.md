@@ -2,8 +2,8 @@
 
 > **Status:** the read path returns to the TUI with the chat surface
 > (`tui-chat-v0.md`), under the same pivot and the same honesty: the
-> `eve-tui` crate is in the tree and carries this contract — 72 tests and
-> 14 golden frames — and `eve tui` is a command that runs it. Sections
+> `eve-tui` crate is in the tree and carries this contract — 129 tests and
+> 22 golden frames — and `eve tui` is a command that runs it. Sections
 > below mark a claim `Shipped` where this surface carries it and name the
 > functions that carry the rest; claimed-and-open work is queued in
 > `tui-claim-loop.md`, and what is deliberately left unclaimed is labelled
@@ -434,9 +434,9 @@ operations the contract names instead.
 is the tag there, do the counts agree, does the window land on the right
 rows — and a question is answered by looking for something, so a frame can
 be wrong in a place nobody thought to look for. The golden gate asks the
-other kind: *is this frame exactly this frame*. Eight named states —
+other kind: *is this frame exactly this frame*. Twenty-two named states —
 `empty`, `streaming`, `tool`, `error`, `approval`, `palette`, `markdown`,
-and `status`, which carries every strip at once — are rendered at 80x24
+and `status`, which carries every strip at once, among them — are rendered
 through `TestBackend` and compared cell for cell against
 `crates/eve-tui/tests/golden/*.snap`.
 

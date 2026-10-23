@@ -164,6 +164,15 @@ operator. It could not even say that *something* was happening: a
 provider that takes ten seconds to answer left the frame frozen on
 the operator's own draft.
 
+**Amended — the strip is identity *and* state.** The decision that the
+strip is identity has been widened: the strip's cap has grown a second
+line, and the strip now says where the session is and what it has
+spent as well as who it is talking to ("The strip's two lines" below).
+A run's phase is still neither identity nor state — it changes every
+few seconds and it is about the run, not the session — so it stays on
+the live line, where the frame's clock already says that something is
+happening.
+
 The live line is the answer, and it is drawn at every phase change:
 the turn's start, the turn settling, a call's start, the follow-up
 round. A pending approval prompt is the state while it is up — it
@@ -211,6 +220,70 @@ live reading is whole seconds, so it reads `4.0s`. The settled call's
 own duration is a separate thing and a separate item
 (`docs/reviews/tui-parity-audit.md`, F8); it is measured once, when the
 call settles, and it keeps the fraction.
+
+### The strip's two lines
+
+The strip is identity — trust, policy, the live pair — and it is also
+state. The cap has grown a second line, and the strip now says where
+the session is and what it has spent, as well as who it is talking to.
+
+```
+~/Dev/eve · (main) · parity · ↑12k ↓4.5k · $0.012 · 6.2%/200k
+trust undecided · policy allow+destructive-ask · openai/gpt-4o
+```
+
+The identity line is the strip's **bottom** row and the state line is
+the row above it. The live pair therefore stays rightmost, and stays
+where it was: the bottom-right of the screen, the way the reference
+implementation puts the model at the bottom-right of its footer.
+
+The state line is the reference implementation's footer in its shapes:
+the folder with the branch in parentheses, the session's name, the
+tokens in and out, the cost, and the context as a percentage of the
+window it fills. The tokens are the reference implementation's token
+shapes (`123`, `1.2k`, `123k`, `1.2M`) and the cost is its precision
+(`$0.012`).
+
+Every fact on the state line is a *reading*, and an unknown fact leaves
+no label behind: the folder drops when there is no folder, the branch
+when the working tree is not a repository, the session when it has no
+name, the tokens and the cost before the first billed round, and the
+gauge when the catalog does not know the model's window. The gauge
+needs both halves — a context with no window to fill says nothing —
+and the window comes from the registry's own row for the model: the
+overlay `eve models` writes carries the registry's prices *and* its
+limits, and a model the registry does not cover has no window rather
+than a guessed one.
+
+The spend is the session's own: the tokens and the cost are summed
+from the rounds that were billed, seeded from the journal when a
+session is reopened, so a resumed session says what it has already
+paid for. The context's size is the last billed round's prompt — the
+context is what the model was handed most recently, and it grows with
+the conversation rather than accumulating.
+
+A narrow strip drops whole fields, in the reference implementation's
+order: the spend goes first, because a narrow strip should still say
+*where* it is. The folder is the last field to go, and when it is
+alone and still too wide it shortens from the head — a path's tail
+names the project, and a dropped head is marked with an ellipsis
+rather than dropped silently (`Dev/eve` reads as a different path than
+`…/eve` does).
+
+The strip takes a second row only when the state has a fact to say: an
+empty state line must not cost the transcript a row. When it does
+take the row, the composer moves up one row with it — the strip is
+below the composer, so a taller strip is a shorter conversation, and
+that cost is the price of saying where the session is.
+
+**The branch is a reading, not a watch.** The reference implementation
+watches the working tree's `HEAD` and redraws when it changes; Eve
+reads `HEAD` when the session opens and when a turn starts. A branch
+the operator switches mid-turn shows up on the next turn, not the next
+frame. The read is the file, not a `git` subprocess, so a refresh
+costs one small read and never a fork, and a worktree — whose `.git`
+is a pointer to the real git directory — is followed rather than
+guessed at.
 
 ### What each call acted on
 
@@ -366,6 +439,18 @@ on a machine they do not own.
   idle frame draws no live line, a tool row carries its subject and
   its reason, and the approval question keeps its risk marker at
   80 columns.
+- The strip's two lines are asserted where they live: the state
+  line's wording and its fitting in `crates/eve-frontend/src/view.rs`
+  (every fact drops out when it is unknown, and a narrow strip drops
+  whole fields — the spend before the place), the strip's second row
+  in `crates/eve-tui/src/layout.rs` (and only when the state has
+  something to say), the two rows in the renderer's own fixture, and
+  the golden frames `crates/eve-tui/tests/golden/strip.snap` and
+  `strip-narrow.snap`. The session's own readings are asserted in
+  `crates/eve-cli/src/session.rs`: a billed round's tokens reach the
+  strip, a reopened session still says what it spent, and the branch
+  is read from the working tree's own `HEAD`
+  (`crates/eve-cli/src/repo.rs`).
 - The view model's own facts are asserted where they live, in
   `crates/eve-frontend/tests/activity.rs`: the live state, the
   prompt that hides it, the subject and the reason on a tool row.

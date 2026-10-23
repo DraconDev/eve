@@ -428,7 +428,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 1846 passed, 0 failed
+cargo test --workspace --locked --offline   # 1872 passed, 0 failed
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done
@@ -447,9 +447,14 @@ The audit's own pass changed no crate's source — `git diff --stat
 225fd78e..4ef463a7 -- 'crates/*/src/'` is empty — and added no test that
 the suite runs. The fixes that came after it did change the crates, and
 they came with their own tests: the transcript's row painter and the
-role table (`crates/eve-tui/src/render.rs`, `crates/eve-tui/src/styles.rs`)
-and the line surface's palette (`crates/eve-cli/src/paint.rs`). The
-crate files the audit itself touched are
+role table (`crates/eve-tui/src/render.rs`, `crates/eve-tui/src/styles.rs`),
+the line surface's palette (`crates/eve-cli/src/paint.rs`), and the
+strip's state line — the snapshot's new `StripState`
+(`crates/eve-frontend/src/view.rs`), the session's publisher
+(`crates/eve-cli/src/session.rs`), the working tree's branch reader
+(`crates/eve-cli/src/repo.rs`) and the registry overlay's context
+windows (`crates/eve-provider/src/cost.rs`). The crate files the audit
+itself touched are
 `crates/eve-tui/tests/screenshot_review.rs`, where the `#[ignore]`-marked
 writers stand beside the goldens (the suite reports that binary as
 `5 passed, 13 ignored`), and

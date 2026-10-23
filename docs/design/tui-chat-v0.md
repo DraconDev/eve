@@ -62,16 +62,16 @@
 > line and not the history. Details and fixtures live in `tui-read-v0.md`.
 >
 > **Shipped:** copy-friendly export. `copy_text()` returns the tagged
-> source lines, a `status:` line, a `tools:` section, and the banner and
-> permission lines, with no wrap artifacts and no ANSI — the last enforced
-> in the export itself, since a plugin's output reaches the view through a
-> pipe. Details and fixtures are in `tui-read-v0.md`.
+> source lines, a `status:` line, a `state:` line, a `tools:` section, and
+> the banner and permission lines, with no wrap artifacts and no ANSI —
+> the last enforced in the export itself, since a plugin's output reaches
+> the view through a pipe. Details and fixtures are in `tui-read-v0.md`.
 >
-> **Shipped:** the golden gate — eight named states (`empty`,
+> **Shipped:** the golden gate — twenty-two named states (`empty`,
 > `streaming`, `tool`, `error`, `approval`, `palette`, `markdown`,
-> `status`) compared cell for cell, glyph *and* style, against committed
-> snapshots through `TestBackend`, with no TTY anywhere. Details are in
-> `tui-read-v0.md`.
+> `status`, among them) compared cell for cell, glyph *and* style, against
+> committed snapshots through `TestBackend`, with no TTY anywhere. Details
+> are in `tui-read-v0.md`.
 >
 > **Shipped:** the diff view — `/diff` opens a panel over the
 > transcript showing every edit this session applied, coloured by the diff
