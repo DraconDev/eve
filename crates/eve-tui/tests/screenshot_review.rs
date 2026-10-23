@@ -25,7 +25,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eve_frontend::view::{
     ActivityPhase, CompletionCandidate, PaletteCommand, Role, SessionView, StatusSnapshot,
@@ -192,12 +192,37 @@ fn long_resumed_session() -> SessionView {
 }
 
 fn render_at(view: &SessionView, height: u16) -> Buffer {
+    render_at_with_roles(view, height, &Roles::defaults())
+}
+
+/// The same frame, painted with another theme's roles: a theme is a
+/// role table, and a picture of a theme is a frame painted with it.
+fn render_at_with_roles(view: &SessionView, height: u16, roles: &Roles) -> Buffer {
     let backend = TestBackend::new(WIDTH, height);
     let mut terminal = Terminal::new(backend).expect("a test backend opens without a TTY");
     terminal
-        .draw(|frame| draw_in(frame, view, frame.area(), &Roles::defaults()))
+        .draw(|frame| draw_in(frame, view, frame.area(), roles))
         .expect("the frame draws");
     terminal.backend().buffer().clone()
+}
+
+/// The shipped theme, as the renderer sees it: the theme file read
+/// from the workspace rather than restated here, so the picture is
+/// the theme that ships.
+fn shipped_theme_roles(name: &str) -> Roles {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("dist")
+        .join("themes")
+        .join(format!("{name}.toml"));
+    let body = fs::read_to_string(&path).expect("the shipped theme is readable");
+    let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&body);
+    assert!(
+        errors.is_empty(),
+        "the shipped {name} theme parses: {errors:?}"
+    );
+    Roles::defaults().merged_with_overlay(overlay)
 }
 
 /// One cell as plain text: `x\ty\tfg\trgb_fg\tbg\trgb_bg\tsymbol`.
@@ -324,8 +349,13 @@ fn output_path(name: &str) -> PathBuf {
 }
 
 fn render_to_tsv(name: &str, view: &SessionView, height: u16) {
+    render_to_tsv_with_roles(name, view, height, &Roles::defaults());
+}
+
+/// The same frame written out, painted with another theme's roles.
+fn render_to_tsv_with_roles(name: &str, view: &SessionView, height: u16, roles: &Roles) {
     let area = Rect::new(0, 0, WIDTH, height);
-    let buffer = render_at(view, height);
+    let buffer = render_at_with_roles(view, height, roles);
     let path = output_path(name);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("docs/reviews/ exists");
@@ -576,6 +606,31 @@ fn settled_run_expanded_to_tsv() {
         "settled-run-expanded",
         &settled_run_expanded(),
         HEIGHT_FRESH,
+    );
+}
+
+/// The GitHub-inspired dark theme, on a transcript with the three
+/// voices and a tool row: the operator's message is a block on the
+/// raised field, the assistant's row is plain white, the system's is
+/// the muted grey, and the tool row carries the palette's blue.
+fn github_dark_theme() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("a pasted message, long enough to be a wall");
+    view.begin_assistant();
+    view.append_chunk("the answer, in plain white on the canvas");
+    view.push_system("a system line, in the muted grey");
+    view.set_tool("shell", ToolStatus::Done);
+    view
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn github_dark_theme_to_tsv() {
+    render_to_tsv_with_roles(
+        "github-dark-theme",
+        &github_dark_theme(),
+        HEIGHT_FRESH,
+        &shipped_theme_roles("github-dark"),
     );
 }
 
