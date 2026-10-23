@@ -383,6 +383,13 @@ mod tests {
     /// ships, so a future `fg = "reset"` dropped from any one role
     /// fails here before it can ship a `mono` that is no longer
     /// monochrome.
+    ///
+    /// The count is the loader's own: every role the theme format
+    /// knows is named, and each one resets both of its colours. The
+    /// stronger half — that the file names *every* role the renderer
+    /// knows, so an unnamed role cannot inherit a colour — belongs to
+    /// the renderer, which is where the role table lives
+    /// (`crates/eve-tui/src/styles.rs`).
     #[test]
     fn the_mono_theme_names_reset_on_every_role() {
         let theme = BUILTIN_THEMES
@@ -391,7 +398,7 @@ mod tests {
             .expect("mono ships");
         let (roles, problems) = parse_role_overlay(theme.body);
         assert!(problems.is_empty(), "mono has parse problems: {problems:?}");
-        assert_eq!(roles.len(), 14, "mono names all fourteen roles: {roles:?}");
+        assert_eq!(roles.len(), 15, "mono names all fifteen roles: {roles:?}");
         for (role, entry) in &roles {
             assert_eq!(
                 entry.fg.as_deref(),

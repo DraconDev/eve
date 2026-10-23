@@ -876,4 +876,46 @@ mod tests {
         // skipped, not silently absorbed.
         assert_eq!(merged.error, defaults.error);
     }
+
+    /// The shipped monochrome theme, read from the workspace rather
+    /// than restated here, so the check pins the file that ships.
+    fn shipped_mono_theme() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("dist")
+            .join("themes")
+            .join("mono.toml");
+        std::fs::read_to_string(&path).expect("the shipped mono theme is readable")
+    }
+
+    /// The monochrome theme leaves no colour anywhere, and it does that
+    /// by naming *every* role the renderer knows.
+    ///
+    /// A role the theme does not name inherits the default table's
+    /// colours, and an inherited colour is a coloured row in a
+    /// monochrome session — the `call` row was exactly that, invisible
+    /// to a check that only looked at the roles the file did name. So
+    /// the check goes through the merge, the same path the renderer
+    /// takes, and asks every role of the merged table to hold no
+    /// colour: a role added to the renderer fails here until the theme
+    /// names it too.
+    #[test]
+    fn the_mono_theme_leaves_no_colour_anywhere() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_mono_theme());
+        assert!(errors.is_empty(), "the mono theme parses: {errors:?}");
+        let merged = Roles::defaults().merged_with_overlay(overlay);
+        for (name, spec) in merged.iter() {
+            assert_eq!(
+                spec.fg,
+                Some(NamedColor::Reset),
+                "mono {name} kept a colour: {spec:?}"
+            );
+            assert_eq!(
+                spec.bg,
+                Some(NamedColor::Reset),
+                "mono {name} kept a background: {spec:?}"
+            );
+        }
+    }
 }

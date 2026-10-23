@@ -14,12 +14,17 @@
 #
 # Every role below therefore names `fg = "reset"` explicitly, and
 # `bg = "reset"` too, so a future color added to the default table
-# cannot leak into this theme.
+# cannot leak into this theme. Every role is named: a role this file
+# does not mention inherits the default table's colour, and an
+# inherited colour is a coloured row in a monochrome theme.
 
 # Transcript
 user = { bold = true, fg = "reset", bg = "reset" }
 assistant = { fg = "reset", bg = "reset" }
 system = { italic = true, dim = true, fg = "reset", bg = "reset" }
+# The call's row is part of the transcript, so it is named here too:
+# left unnamed it would inherit the default table's cyan.
+call = { fg = "reset", bg = "reset" }
 
 # Feedback banners
 error = { bold = true, underline = true, fg = "reset", bg = "reset" }
