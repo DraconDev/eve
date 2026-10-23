@@ -207,9 +207,10 @@ how long the run has.
 
 The duration is written the way the reference implementation writes its
 durations: `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`. The
-live reading is whole seconds, so it reads `4.0s`; the settled call's
-own duration keeps the fraction
-(`docs/reviews/tui-parity-audit.md`, F8).
+live reading is whole seconds, so it reads `4.0s`. The settled call's
+own duration is a separate thing and a separate item
+(`docs/reviews/tui-parity-audit.md`, F8); it is measured once, when the
+call settles, and it keeps the fraction.
 
 ### What each call acted on
 
