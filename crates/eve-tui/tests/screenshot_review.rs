@@ -67,7 +67,7 @@ fn fresh_first_paint() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_palette_commands(vec![PaletteCommand::new(
@@ -407,6 +407,55 @@ fn live_run() -> SessionView {
     view
 }
 
+/// A frame after the turn settled: the call's row carries the result
+/// that came back, collapsed behind a marker that names how many
+/// lines are hidden and the key that shows them.
+///
+/// The pair the audit's F4 row asks for: the collapsed frame, and the
+/// same frame after the chord.
+fn settled_run() -> SessionView {
+    let mut view = SessionView::new();
+    view.push_user("read NOTES.md and tell me what it says");
+    view.begin_assistant();
+    view.append_chunk("Reading the notes.\n");
+    // The result joins the call's row: what came back belongs with
+    // the call that asked for it, in the order it happened.
+    let row = view.push_call("fs/read", "path=NOTES.md");
+    view.attach_result(row, &notes());
+    view.push_system("[approval fs/read: Granted — for this session]");
+    view.begin_assistant();
+    view.append_chunk("The notes say the release trains on Thursdays.\n");
+    view.set_tool_detail("fs/read", ToolStatus::Done, "NOTES.md", "");
+    view.set_status(StatusSnapshot {
+        loadout: "coding".into(),
+        provider: "openai".into(),
+        model: "mock-model".into(),
+        trust: "undecided".into(),
+        policy: "allow+destructive-ask".into(),
+        phase: "tool".into(),
+        status: "fs/read".into(),
+        hints: "/help · y/n approvals".into(),
+    });
+    view
+}
+
+/// The same frame after the chord: the result is shown whole.
+fn settled_run_expanded() -> SessionView {
+    let mut view = settled_run();
+    view.toggle_results();
+    view
+}
+
+/// The notes the read returned: fourteen lines, so the collapsed row
+/// hides four of them and the marker says so.
+fn notes() -> String {
+    let mut text = String::new();
+    for index in 1..=14 {
+        text.push_str(&format!("note line {index}\n"));
+    }
+    text
+}
+
 /// The composer with a draft in it, the completion list open under
 /// the caret, the command palette, and the approval prompt — the four
 /// states the parity audit cites (docs/reviews/tui-parity-audit.md).
@@ -508,6 +557,22 @@ fn live_run_to_tsv() {
 
 #[test]
 #[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn settled_run_to_tsv() {
+    render_to_tsv("settled-run", &settled_run(), HEIGHT_FRESH);
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
+fn settled_run_expanded_to_tsv() {
+    render_to_tsv(
+        "settled-run-expanded",
+        &settled_run_expanded(),
+        HEIGHT_FRESH,
+    );
+}
+
+#[test]
+#[ignore = "writes docs/reviews/*.tsv; run with --ignored --nocapture"]
 fn long_resumed_session_to_tsv() {
     render_to_tsv(
         "long-resumed-session",
@@ -541,7 +606,7 @@ fn folded_resume() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_pending_resume_fold(0);
@@ -564,7 +629,7 @@ fn short_resume() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_pending_resume_fold(0);
@@ -644,6 +709,65 @@ fn the_live_run_frame_shows_the_call_with_its_arguments() {
     assert!(
         call_row.contains("path=README.md"),
         "the row carries the arguments it was given: {call_row:?}"
+    );
+}
+
+/// The transcript's golden frame shows a collapsed result with its
+/// marker.
+///
+/// The result belongs to the call: the row carries the name, the
+/// arguments, and what came back, with a marker that says how many
+/// lines are hidden and which key shows them.
+#[test]
+fn the_settled_frame_shows_the_collapsed_result_with_its_marker() {
+    let buffer = render_at(&settled_run(), HEIGHT_FRESH);
+    let rows: Vec<String> = (0..HEIGHT_FRESH)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    let marker = rows
+        .iter()
+        .find(|row| row.contains("more lines"))
+        .expect("the collapsed result carries its marker");
+    assert!(
+        marker.contains("4 more lines"),
+        "the marker counts the lines it hides: {marker:?}"
+    );
+    assert!(
+        marker.contains("Ctrl+T to expand"),
+        "the marker names the key that shows them: {marker:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("note line 1")),
+        "the preview is shown: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("note line 14")),
+        "the hidden lines are hidden: {rows:?}"
+    );
+}
+
+/// The chord shows the whole result, and the frame says so.
+#[test]
+fn the_chord_shows_the_whole_result() {
+    let buffer = render_at(&settled_run_expanded(), HEIGHT_FRESH);
+    let rows: Vec<String> = (0..HEIGHT_FRESH)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        rows.iter().any(|row| row.contains("note line 14")),
+        "the expanded row shows every line: {rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("more lines")),
+        "nothing is hidden when the row is expanded: {rows:?}"
     );
 }
 

@@ -79,6 +79,27 @@ pub enum InputKey {
     /// Not a quit, and not a picker: it opens the help overlay over
     /// whatever is on screen, closable with Esc or Enter.
     ControlO,
+    /// Ctrl+T: the results chord — it expands the collapsed tool
+    /// results, and collapses them again.
+    ///
+    /// The reference implementation spends `ctrl+o` on this, and this
+    /// surface cannot: `ctrl+o` is the help overlay's chord here, it
+    /// is advertised in the first paint, and the key table names it.
+    /// Spending it twice would break a contract that shipped, so the
+    /// chord moved.
+    ///
+    /// It moved to `ctrl+t` rather than to `ctrl+g` (which the
+    /// migration map reserves for the external editor) or to an
+    /// Alt-chord (which a terminal delivers as Escape followed by a
+    /// letter, and Escape is the cancel key here). `ctrl+t` is bound
+    /// to nothing on this surface, and the reference implementation
+    /// spends it on a thinking level — a thing this surface has no
+    /// part of.
+    ///
+    /// A distinct variant for the same reason as [`Self::ControlO`]:
+    /// the view answers it, and a `Char('t')` is an ordinary letter
+    /// that belongs in a draft.
+    ControlT,
 }
 
 /// How many rows one wheel notch moves the transcript.
@@ -549,6 +570,13 @@ impl CommandPalette {
             // operator is filtering. Escape closes, and the chord
             // applies again on the composer underneath.
             InputKey::ControlO => PaletteAction::Ignored,
+            // Ctrl+T is the results chord, and an open palette is the
+            // modal top: the rows the operator is filtering are not
+            // the transcript's results, and expanding them under the
+            // palette would redraw rows nobody is reading. Escape
+            // closes, and the chord applies again on the composer
+            // underneath.
+            InputKey::ControlT => PaletteAction::Ignored,
             InputKey::PageUp | InputKey::PageDown | InputKey::Home | InputKey::End => {
                 PaletteAction::Ignored
             }
@@ -805,6 +833,70 @@ impl ToolStatus {
 pub struct ChatLine {
     pub role: Role,
     pub text: String,
+}
+
+/// How many lines of a call's result the collapsed row shows.
+///
+/// Ten, and the number the reference implementation shows: enough of
+/// the output to recognise what came back, few enough that one call
+/// does not push the rest of the turn off the screen.
+pub const RESULT_PREVIEW_LINES: usize = 10;
+
+/// The chord that expands a collapsed result, as the marker and the
+/// first paint write it.
+pub const RESULT_CHORD: &str = "Ctrl+T";
+
+/// The marker a collapsed result ends with: how many lines are hidden,
+/// and the key that shows them.
+///
+/// The count is in the marker because "some output was cut" is not a
+/// fact an operator can act on — "twelve lines are hidden, and this is
+/// the key" is.
+fn result_marker(hidden: usize) -> String {
+    format!("... ({hidden} more lines, {RESULT_CHORD} to expand)")
+}
+
+/// The text a call's row draws: its header, and its result in the
+/// shape the toggle asks for.
+///
+/// Collapsed, the result is a preview and a marker; expanded, it is
+/// the whole thing and no marker, because nothing is hidden any more.
+/// A result that fits the preview outright is shown whole either way —
+/// a marker that says "0 more lines" would be a marker about nothing.
+///
+/// The trailing newline a shell leaves behind is not a row of its own,
+/// so it does not become one here.
+fn result_row_text(header: &str, result: &str, expanded: bool) -> String {
+    let body = result.trim_end_matches('\n');
+    if body.is_empty() {
+        return header.to_string();
+    }
+    if expanded {
+        return format!("{header}\n{body}");
+    }
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.len() <= RESULT_PREVIEW_LINES {
+        return format!("{header}\n{body}");
+    }
+    let shown = lines[..RESULT_PREVIEW_LINES].join("\n");
+    let hidden = lines.len() - RESULT_PREVIEW_LINES;
+    format!("{header}\n{shown}\n{}", result_marker(hidden))
+}
+
+/// One call's settled result, kept beside the transcript row it
+/// belongs to.
+///
+/// The row draws the result *collapsed* — a preview and a marker — so
+/// the whole result has to be kept somewhere: the chord redraws the
+/// row from it, and the line surface's reply is read from it.
+#[derive(Debug, Clone)]
+struct CallResult {
+    /// The transcript row the result belongs to.
+    row: usize,
+    /// The call's own header: the tool's name and its arguments.
+    header: String,
+    /// The result the executor produced, whole.
+    text: String,
 }
 
 /// A journal resume recorded at open, waiting for frame geometry.
@@ -1184,6 +1276,21 @@ pub struct SessionView {
     /// with the conversation instead of standing over it.
     start: Option<StartBlock>,
     tools: Vec<ToolRow>,
+    /// The settled results of the calls in the transcript.
+    ///
+    /// One entry per call that settled with output, in the order the
+    /// calls happened. The transcript row carries the drawn text — the
+    /// preview and its marker, or the whole result — and this keeps
+    /// the whole result, so the chord can redraw the row either way
+    /// without asking the executor again.
+    results: Vec<CallResult>,
+    /// Whether the results are drawn expanded.
+    ///
+    /// One flag for every result, like the reference implementation's
+    /// single `toolOutputExpanded`: an operator reads a turn, and the
+    /// collapsed and expanded readings of the same turn differ
+    /// everywhere or nowhere, not row by row.
+    results_expanded: bool,
     /// What the run is doing right now, if a run is live.
     ///
     /// `None` when the surface is idle: the row is the run's state,
@@ -1542,6 +1649,8 @@ impl Default for SessionView {
             lines: Vec::new(),
             start: None,
             tools: Vec::new(),
+            results: Vec::new(),
+            results_expanded: false,
             activity: None,
             banner: None,
             permission: None,
@@ -1917,6 +2026,12 @@ impl SessionView {
         // the same reason: moving the pick changes neither the draft
         // nor the caret, so without them the popup would not redraw
         // and the highlight would stay where it was.
+        //
+        // The results flag is in the tuple because the chord that
+        // flips it changes nothing else about the view — the draft,
+        // the caret and the scroll are all exactly as they were — and
+        // a frame that did not redraw would leave the operator looking
+        // at the collapsed result they just asked to see.
         let before = (
             self.input.len(),
             self.cursor,
@@ -1925,6 +2040,7 @@ impl SessionView {
             self.history_cursor,
             self.completion.selected,
             self.completion.candidates.len(),
+            self.results_expanded,
         );
         match key {
             InputKey::Char(character) => {
@@ -2088,6 +2204,19 @@ impl SessionView {
                 // navigation letter and leave the draft alone.
                 self.pending = None;
             }
+            InputKey::ControlT => {
+                // The results chord is the view's own: the results
+                // live here, and the flag that says whether they are
+                // drawn expanded is a fact about this view. The
+                // session's share of the key is to redraw.
+                //
+                // The half-armed navigation letter is cleared for the
+                // same reason as everywhere else: a `k` waiting behind
+                // the chord would take the next letter typed as a
+                // gesture.
+                self.pending = None;
+                self.toggle_results();
+            }
         }
         // The redraw answer is "did the view change", which is what a
         // frame has to be redrawn for. A scroll the history cannot
@@ -2105,6 +2234,7 @@ impl SessionView {
                 self.history_cursor,
                 self.completion.selected,
                 self.completion.candidates.len(),
+                self.results_expanded,
             )
     }
 
@@ -2491,10 +2621,15 @@ impl SessionView {
     /// summary — one row per tool — and this is the record: one row
     /// per call, so two calls to the same tool are two rows.
     ///
+    /// The row's index is returned, because the result that settles
+    /// the call belongs to this row: the caller holds the index until
+    /// the call settles and hands it back with the output
+    /// ([`Self::attach_result`]).
+    ///
     /// The row is view-local, like the system notes: the journal
     /// carries the call's name but not its arguments, so a resumed
     /// session rebuilds the strip's summary rather than these rows.
-    pub fn push_call(&mut self, name: &str, arguments: &str) {
+    pub fn push_call(&mut self, name: &str, arguments: &str) -> usize {
         self.re_stick();
         self.bump_revision(self.lines.len());
         let text = if arguments.is_empty() {
@@ -2506,6 +2641,147 @@ impl SessionView {
             role: Role::Call,
             text,
         });
+        self.lines.len() - 1
+    }
+
+    /// Attaches a settled result to the call row at `row`.
+    ///
+    /// The result joins the call's row: the row carries the call's
+    /// name and arguments *and* the output that came back, collapsed
+    /// behind a marker that names how many lines are hidden and the
+    /// key that shows them.
+    ///
+    /// A row that is not a call row, or a call row that already
+    /// carries a result, is refused: the output belongs to one call,
+    /// and a second one would be a second answer to the same
+    /// question.
+    pub fn attach_result(&mut self, row: usize, result: &str) {
+        let Some(line) = self.lines.get(row) else {
+            return;
+        };
+        if line.role != Role::Call || self.results.iter().any(|entry| entry.row == row) {
+            return;
+        }
+        let header = line.text.clone();
+        self.results.push(CallResult {
+            row,
+            header,
+            text: result.to_string(),
+        });
+        self.draw_result(row);
+    }
+
+    /// Draws the result at `row` in the shape the toggle asks for.
+    fn draw_result(&mut self, row: usize) {
+        let Some(entry) = self.results.iter().find(|entry| entry.row == row) else {
+            return;
+        };
+        let text = result_row_text(&entry.header, &entry.text, self.results_expanded);
+        let Some(line) = self.lines.get_mut(row) else {
+            return;
+        };
+        if line.text == text {
+            return;
+        }
+        line.text = text;
+        // The row's text changed, so the rows it occupies changed
+        // with it: the scroll bound counts drawn rows, and a bound
+        // that still counts the collapsed shape would clip the
+        // expanded one.
+        self.bump_revision(row);
+    }
+
+    /// Expands every collapsed result, or collapses them again.
+    ///
+    /// One flag for every result: the operator reads a turn, and the
+    /// collapsed and expanded readings of the same turn differ
+    /// everywhere or nowhere.
+    pub fn toggle_results(&mut self) {
+        self.results_expanded = !self.results_expanded;
+        let rows: Vec<usize> = self.results.iter().map(|entry| entry.row).collect();
+        for row in rows {
+            self.draw_result(row);
+        }
+    }
+
+    /// Whether the results are drawn expanded.
+    pub fn results_expanded(&self) -> bool {
+        self.results_expanded
+    }
+
+    /// The text of the result that joined the call row at `row`.
+    ///
+    /// The row draws the result collapsed or expanded; this is the
+    /// result itself, whole — what the executor produced. It is what
+    /// the journal frames, so it is what the journal is compared
+    /// against.
+    pub fn result_text_at(&self, row: usize) -> Option<&str> {
+        self.results
+            .iter()
+            .find(|entry| entry.row == row)
+            .map(|entry| entry.text.as_str())
+    }
+
+    /// The text of the most recent settled result, for the reply the
+    /// line surface prints.
+    ///
+    /// `since` is the transcript row the turn started at: a reply
+    /// must never echo an earlier turn's result, the same rule the
+    /// assistant lines follow.
+    ///
+    /// The text is the executor's own, whole and untrimmed — the
+    /// bytes the pipe has always printed are the bytes the executor
+    /// produced.
+    pub fn last_result_text(&self, since: usize) -> Option<&str> {
+        self.results
+            .iter()
+            .rev()
+            .find(|entry| entry.row >= since)
+            .map(|entry| entry.text.as_str())
+    }
+
+    /// The reply a turn that recorded these lines settles with.
+    ///
+    /// The assistant's own text is the answer. A turn that ended on
+    /// a call has no assistant text of its own, and the call's result
+    /// is what the operator was shown — so the result answers, in the
+    /// order the transcript put it in. A slash read reports through a
+    /// system line, and the approval note that trails a call's output
+    /// is not an answer at all.
+    ///
+    /// `since` is the transcript row the turn started at: a reply
+    /// must never echo an earlier turn's result, the same rule the
+    /// assistant lines follow.
+    pub fn settled_reply(&self, since: usize) -> Option<String> {
+        let lines = self.lines.get(since..).unwrap_or_default();
+        lines
+            .iter()
+            .rev()
+            .find(|line| line.role == Role::Assistant)
+            .map(|line| line.text.clone())
+            .or_else(|| self.last_result_text(since).map(str::to_string))
+            .or_else(|| {
+                lines
+                    .iter()
+                    .rev()
+                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
+                    .map(|line| line.text.clone())
+            })
+    }
+
+    /// Whether the turn that recorded these lines recorded an answer
+    /// at all.
+    ///
+    /// The same three shapes the reply is drawn from: the assistant's
+    /// text, a call's result, or a slash read's system line. A turn
+    /// that ended on a call recorded an answer — the output the
+    /// operator was shown — even though it has no assistant line.
+    pub fn recorded_since(&self, since: usize) -> bool {
+        let lines = self.lines.get(since..).unwrap_or_default();
+        lines.iter().any(|line| {
+            line.role == Role::Assistant
+                || (line.role == Role::System && !line.text.starts_with("[approval "))
+        }) || self.last_result_text(since).is_some()
     }
 
     pub fn begin_assistant(&mut self) {
@@ -2669,6 +2945,10 @@ impl SessionView {
         self.re_stick();
         self.lines.clear();
         self.tools.clear();
+        // The results belong to the rows they were attached to, and
+        // the rows are gone: a result that outlived its row would be
+        // a reply the transcript no longer shows.
+        self.results.clear();
         self.banner = None;
         self.pending_resume = None;
         self.resume_fold = None;
@@ -2680,6 +2960,10 @@ impl SessionView {
             return false;
         };
         self.lines.truncate(index);
+        // The results of the rows that were cut go with them: a
+        // result whose row is gone would answer a question the
+        // transcript no longer asks.
+        self.results.retain(|entry| entry.row < index);
         // The fold described the opened resume, not edited history: an
         // undo that cuts into the folded range would leave the frame
         // counts proof-less, so the fold goes with the rewrite. A

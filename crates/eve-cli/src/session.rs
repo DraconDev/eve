@@ -2988,7 +2988,7 @@ impl Surface {
                 "type to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl+D to leave · `y`/`n` approves"
             }
             Self::Fullscreen => {
-                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+D leaves · `y`/`n` approves"
+                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves"
             }
         }
     }
@@ -3790,19 +3790,14 @@ impl ChatSession {
             self.note_run_failure();
             return Err(reason);
         }
-        // Never echo an earlier turn as this turn's result.
-        let lines = self.view.lines().get(first_line..).unwrap_or_default();
-        let reply = lines
-            .iter()
-            .rev()
-            .find(|line| line.role == Role::Assistant)
-            .or_else(|| {
-                lines
-                    .iter()
-                    .rev()
-                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
-            })
-            .map(|line| line.text.clone())
+        // Never echo an earlier turn as this turn's result. The rule
+        // is the view's, because both surfaces ask it: the
+        // assistant's text is the answer, a turn that ended on a call
+        // answers with that call's result, and a slash read answers
+        // with its system line.
+        let reply = self
+            .view
+            .settled_reply(first_line)
             .ok_or_else(|| "no result recorded; use /help for supported commands".to_string())?;
         Ok(Some(reply))
     }
@@ -3848,12 +3843,11 @@ impl ChatSession {
             return Some(reason);
         }
         // Never echo an earlier turn as this turn's result: the
-        // answer has to come from the lines this turn recorded.
-        let lines = self.view.lines().get(first_line..).unwrap_or_default();
-        let recorded = lines.iter().rev().any(|line| {
-            line.role == Role::Assistant
-                || (line.role == Role::System && !line.text.starts_with("[approval "))
-        });
+        // answer has to come from the lines this turn recorded. A
+        // call's result counts — it is the transcript's own record of
+        // what the turn produced, and a turn that ended on a call is
+        // not an empty turn.
+        let recorded = self.view.recorded_since(first_line);
         (!recorded).then(|| "no result recorded; use /help for supported commands".to_string())
     }
 
@@ -3915,19 +3909,13 @@ impl ChatSession {
         }
         // Turns answer via assistant lines; slash reads (`/docs`,
         // bare `/model`) report via system lines. Assistant wins
-        // because approval records trail tool output as system.
-        let lines = self.view.lines();
-        lines
-            .iter()
-            .rev()
-            .find(|line| line.role == Role::Assistant)
-            .or_else(|| {
-                lines
-                    .iter()
-                    .rev()
-                    .find(|line| line.role == Role::System && !line.text.starts_with("[approval "))
-            })
-            .map(|line| line.text.clone())
+        // because approval records trail tool output as system. A
+        // turn that ended on a call has no assistant line of its own,
+        // and the call's result is what the operator was shown — so
+        // the result answers, between the two. The rule is the
+        // view's, because the line surface asks the same one.
+        self.view
+            .settled_reply(0)
             .ok_or_else(|| "no reply recorded".to_string())
     }
 
@@ -6055,7 +6043,7 @@ impl ChatSession {
         // tool — and this is the record: one row per call, so two
         // calls to the same tool are two rows.
         let arguments = crate::callargs::detail(args, CALL_ARGS_MAX).unwrap_or_default();
-        self.view.push_call(name, &arguments);
+        let row = self.view.push_call(name, &arguments);
         self.publish_activity(
             ActivityPhase::Running,
             Some(Self::call_label(name, &subject)),
@@ -6123,8 +6111,17 @@ impl ChatSession {
                     return true;
                 }
                 let output = String::from_utf8_lossy(&output).into_owned();
-                self.view.begin_assistant();
-                self.view.append_chunk(&output);
+                // The result joins the call's row: what came back
+                // belongs with the call that asked for it, in the
+                // order it happened, where the operator reads the
+                // rest of the turn. The row carries it collapsed,
+                // behind a marker that names how many lines are
+                // hidden and the key that shows them.
+                //
+                // The line surface reads the same text for its
+                // reply, so the pipe's bytes do not move: the
+                // output is the output, wherever it is read from.
+                self.view.attach_result(row, &output);
                 self.view.push_system(&format!(
                     "[approval {name}: {:?} — {}]",
                     record.decision, record.detail
@@ -7692,7 +7689,16 @@ impl ChatSession {
     /// honest "I did the thing you asked, here is the answer" shape).
     fn cmd_copy(&mut self) {
         use std::io::IsTerminal as _;
-        let Some(text) = self.view.last_assistant_text() else {
+        // The last answer the operator saw: the assistant's text, or —
+        // for a turn that ended on a call — the call's result, which
+        // is what the transcript showed last. The result is not an
+        // assistant line any more (it lives in the call's row), but it
+        // is still the thing the operator was reading.
+        let Some(text) = self
+            .view
+            .last_assistant_text()
+            .or_else(|| self.view.last_result_text(0).map(str::to_string))
+        else {
             self.view.push_system("copy: no assistant message yet");
             return;
         };
@@ -9591,8 +9597,17 @@ impl ChatSession {
             .view
             .lines()
             .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.clone())
+            .enumerate()
+            .filter_map(|(row, line)| match line.role {
+                Role::Assistant => Some(line.text.clone()),
+                // A call's output is the transcript's record of what
+                // came back, and the journal frames it as a message —
+                // so it is compared, not skipped. The row's own text
+                // is the header and the drawn result; the journal
+                // carries the result alone.
+                Role::Call => self.view.result_text_at(row).map(str::to_string),
+                _ => None,
+            })
             .collect();
         Ok(ViewJournalDiff { shown, journaled })
     }
@@ -9712,10 +9727,11 @@ fn replay_tool_label(payload: &[u8], call: &str) -> String {
 }
 
 /// Shared journal-to-view projection (EVE-67): `/resume` and session
-/// open converge through this one path. Assistant messages
-/// (including granted tool output, which the live view paints as
-/// assistant lines), user-prompt notes, and compaction summaries
-/// rebuild the transcript; the tool strip restores from
+/// open converge through this one path. Assistant messages rebuild the
+/// transcript; a call's own output joins the call's row, which the
+/// admission frame opens, so a resumed session reads like the session
+/// that was recorded. User-prompt notes and compaction summaries
+/// rebuild the transcript too; the tool strip restores from
 /// admission/settle pairs with outcomes read through the core
 /// terminal codec. Turn markers are loop bookkeeping (skipped);
 /// unknown customs stay system lines; usage frames stay billing
@@ -9738,6 +9754,7 @@ fn rebuild_view_from_journal(
         incomplete: false,
     };
     let mut admitted: BTreeMap<String, String> = BTreeMap::new();
+    let mut call_rows: BTreeMap<String, usize> = BTreeMap::new();
     let mut settled: HashSet<String> = HashSet::new();
     eve_core::segments::replay_session_dir(&root.join("segments"), session, |item| {
         let eve_core::journal::ReplayItem::Record(record) = item else {
@@ -9749,8 +9766,29 @@ fn rebuild_view_from_journal(
         match event.kind {
             eve_core::EventKind::Message => {
                 stats.turns += 1;
-                view.begin_assistant();
-                view.append_chunk(&String::from_utf8_lossy(&event.payload));
+                // A message frame with a call id is that call's
+                // *output*; one without is the assistant's text. The
+                // live view puts the output in the call's row, and
+                // the replay puts it in the same row: a resumed
+                // session has to read like the session that was
+                // recorded, or the transcript is two documents.
+                //
+                // An output whose admission is missing has no row to
+                // join, so it stays an assistant line — the honest
+                // answer for a frame that says what came back and
+                // not what asked for it.
+                let text = String::from_utf8_lossy(&event.payload);
+                match event
+                    .call
+                    .as_ref()
+                    .and_then(|call| call_rows.get(call.as_str()))
+                {
+                    Some(&row) => view.attach_result(row, &text),
+                    None => {
+                        view.begin_assistant();
+                        view.append_chunk(&text);
+                    }
+                }
             }
             eve_core::EventKind::Custom => {
                 let text = String::from_utf8_lossy(&event.payload);
@@ -9778,6 +9816,12 @@ fn rebuild_view_from_journal(
                     }
                     let label = replay_tool_label(&event.payload, &call);
                     view.set_tool(&label, ToolStatus::Running);
+                    // The call is a row in the transcript, as it is in
+                    // the live view. The journal carries the tool's
+                    // name but not its arguments, so the replayed row
+                    // carries the name alone.
+                    let row = view.push_call(&label, "");
+                    call_rows.insert(call.clone(), row);
                     admitted.insert(call, label);
                 }
             }
@@ -10656,6 +10700,7 @@ fn shell_args_codec_accepts_only_the_command_object_and_not_its_neighbours() {
 mod tests {
     use super::*;
     use eve_cli::command_registry::{CommandError, InvocationSource};
+    use eve_frontend::view::{RESULT_CHORD, RESULT_PREVIEW_LINES};
     use std::io::Read as _;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
@@ -11198,11 +11243,9 @@ mod tests {
             "answering clears the prompt"
         );
         assert!(
-            !assistant_lines(&denied)
-                .iter()
-                .any(|line| line.contains("must-not-run")),
+            denied.view.last_result_text(0).is_none(),
             "a denied call never ran: {:?}",
-            assistant_lines(&denied)
+            denied.view.lines()
         );
         server.join().expect("server drains");
 
@@ -11233,11 +11276,12 @@ mod tests {
             "the prompt is answered either way"
         );
         assert!(
-            assistant_lines(&allowed)
-                .iter()
-                .any(|line| line.contains("must-not-run")),
+            allowed
+                .view
+                .last_result_text(0)
+                .is_some_and(|text| text.contains("[exit 0]")),
             "an allowed call is dispatched: {:?}",
-            assistant_lines(&allowed)
+            allowed.view.lines()
         );
         server.join().expect("server drains");
     }
@@ -12263,6 +12307,21 @@ mod tests {
             .lines()
             .iter()
             .filter(|line| line.role == Role::System)
+            .map(|line| line.text.as_str())
+            .collect()
+    }
+
+    /// The transcript's call rows, with the results that joined them.
+    ///
+    /// A call's output belongs to the call: the row carries the name,
+    /// the arguments, and what came back. The tests that read a
+    /// call's output read the call's row.
+    fn call_rows(session: &ChatSession) -> Vec<&str> {
+        session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Call)
             .map(|line| line.text.as_str())
             .collect()
     }
@@ -19678,10 +19737,10 @@ mod tests {
         assert!(
             session
                 .view
-                .lines()
-                .iter()
-                .any(|line| line.role == Role::Assistant && line.text.contains("hi")),
-            "contained shell runs"
+                .last_result_text(0)
+                .is_some_and(|text| text.contains("hi")),
+            "contained shell runs: {:?}",
+            session.view.lines()
         );
         type_line(&mut session, "/edit /etc/hostname :: x :: y");
         assert!(
@@ -20108,9 +20167,8 @@ mod tests {
         assert!(
             reopened
                 .view
-                .lines()
-                .iter()
-                .any(|line| line.role == Role::Assistant && line.text.contains("grant-again")),
+                .last_result_text(0)
+                .is_some_and(|text| text.contains("grant-again")),
             "escape ran: {:?}",
             reopened.view.lines()
         );
@@ -20812,20 +20870,14 @@ mod tests {
         let mut session = session(&dir, None);
         type_line(&mut session, "!printf 'shell-says-hi'");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant.iter().any(|text| text.contains("shell-says-hi")),
-            "shell output shown: {assistant:?}"
+            shown.iter().any(|text| text.contains("shell-says-hi")),
+            "shell output shown: {shown:?}"
         );
         assert!(
-            assistant.iter().any(|text| text.contains("[exit 0]")),
-            "verdict line present: {assistant:?}"
+            shown.iter().any(|text| text.contains("[exit 0]")),
+            "verdict line present: {shown:?}"
         );
         type_line(&mut session, "/diff");
         assert!(
@@ -20844,22 +20896,16 @@ mod tests {
         let mut session = session(&dir, None);
         type_line(&mut session, "!echo boom >&2; exit 3");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant.iter().any(|text| text.contains("[exit 3]")),
-            "exit code journaled: {assistant:?}"
+            shown.iter().any(|text| text.contains("[exit 3]")),
+            "exit code journaled: {shown:?}"
         );
         assert!(
-            assistant
+            shown
                 .iter()
                 .any(|text| text.contains("[stderr]") && text.contains("boom")),
-            "stderr labeled and kept: {assistant:?}"
+            "stderr labeled and kept: {shown:?}"
         );
     }
 
@@ -20872,18 +20918,16 @@ mod tests {
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!seq 1 100");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
+        // The executor's own output, whole: the row draws it
+        // collapsed, and the marker that says what was cut is at the
+        // end of it.
+        let text = session
             .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+            .last_result_text(0)
+            .expect("the escape answered");
         assert!(
-            assistant
-                .iter()
-                .any(|text| text.contains("truncated at 64 bytes")),
-            "cap marker present: {assistant:?}"
+            text.contains("truncated at 64 bytes"),
+            "cap marker present: {text:?}"
         );
     }
 
@@ -20914,18 +20958,12 @@ mod tests {
         session.shell_limits.borrow_mut().cap = 64;
         type_line(&mut session, "!yes");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
+        // The executor's own output, whole: the row draws it
+        // collapsed, and the payload is what the cap is about.
+        let text = session
             .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
-        let text = assistant
-            .iter()
-            .find(|text| text.contains("$ yes"))
-            .copied()
-            .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"));
+            .last_result_text(0)
+            .expect("the escape answered");
 
         assert!(
             !text.contains("timed out"),
@@ -20988,18 +21026,12 @@ mod tests {
         // margin is on the side that matters.
         let started = std::time::Instant::now();
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
+        // The executor's own output, whole: the row draws it
+        // collapsed, and the verdict is what the kill is about.
+        let text = session
             .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
-        let text = assistant
-            .iter()
-            .find(|text| text.starts_with("$ echo pid=$$;"))
-            .copied()
-            .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"));
+            .last_result_text(0)
+            .expect("the escape answered");
         assert!(
             text.contains("timed out"),
             "the escape really took the kill path, or this proves nothing: {text:?}"
@@ -21102,18 +21134,12 @@ mod tests {
             // how the host echoes it back.
             type_line(&mut session, &format!("!echo ran {command}"));
             type_line(&mut session, "y");
-            let assistant: Vec<&str> = session
+            // The executor's own output, whole: the row draws it
+            // collapsed, and the excerpt is the first line of it.
+            session
                 .view
-                .lines()
-                .iter()
-                .filter(|line| line.role == Role::Assistant)
-                .map(|line| line.text.as_str())
-                .collect();
-            assistant
-                .iter()
-                .find(|text| text.starts_with("$ echo ran "))
-                .copied()
-                .unwrap_or_else(|| panic!("the escape answered: {assistant:?}"))
+                .last_result_text(0)
+                .unwrap_or_else(|| panic!("the escape answered"))
                 .to_string()
         };
 
@@ -21237,28 +21263,23 @@ mod tests {
         // 2 * cap + 2048 admission bound. No cap is lowered here.
         type_line(&mut session, "!seq 1 2000");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
+        // The executor's own output, whole: the row draws it
+        // collapsed, and the marker is at the end of it.
+        let text = session
             .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+            .last_result_text(0)
+            .expect("the escape answered");
         assert!(
-            assistant
-                .iter()
-                .any(|text| text.contains(&format!("truncated at {SHELL_OUTPUT_MAX} bytes"))),
-            "the output is truncated at the shipped cap, so it was executed rather than refused: {assistant:?}"
+            text.contains(&format!("truncated at {SHELL_OUTPUT_MAX} bytes")),
+            "the output is truncated at the shipped cap, so it was executed rather than refused: {text:?}"
         );
         assert!(
-            !assistant
-                .iter()
-                .any(|text| text.contains("refused") || text.contains("denied")),
-            "a call the admission bound was sized for must not be refused by it: {assistant:?}"
+            !text.contains("refused") && !text.contains("denied"),
+            "a call the admission bound was sized for must not be refused by it: {text:?}"
         );
         assert!(
-            assistant.iter().any(|text| text.contains("2000")),
-            "the tail of the output survived, so the cap kept the head: {assistant:?}"
+            text.contains("2000"),
+            "the tail of the output survived, so the cap kept the head: {text:?}"
         );
     }
 
@@ -21270,20 +21291,14 @@ mod tests {
         session.shell_limits.borrow_mut().timeout = std::time::Duration::from_millis(200);
         type_line(&mut session, "!echo partial-line; sleep 30");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant.iter().any(|text| text.contains("timed out")),
-            "timeout verdict present: {assistant:?}"
+            shown.iter().any(|text| text.contains("timed out")),
+            "timeout verdict present: {shown:?}"
         );
         assert!(
-            assistant.iter().any(|text| text.contains("partial-line")),
-            "pre-kill output kept: {assistant:?}"
+            shown.iter().any(|text| text.contains("partial-line")),
+            "pre-kill output kept: {shown:?}"
         );
     }
 
@@ -21303,16 +21318,10 @@ mod tests {
             &mut session,
             &format!("/edit {} :: alpha :: allowed-run", file.display()),
         );
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant.iter().any(|text| text.contains("allowed-run")),
-            "output shown: {assistant:?}"
+            shown.iter().any(|text| text.contains("allowed-run")),
+            "output shown: {shown:?}"
         );
         let log = session.agent_loop.approval_log();
         assert_eq!(log.len(), 1, "exactly one audit row: {log:?}");
@@ -21407,9 +21416,8 @@ mod tests {
         assert_eq!(session.view.palette_query(), "");
         assert!(session
             .view
-            .lines()
-            .iter()
-            .any(|line| line.role == Role::Assistant && line.text.contains("priority")));
+            .last_result_text(0)
+            .is_some_and(|text| text.contains("priority")));
     }
 
     /// `n` refuses through the gate: the denial records
@@ -21454,16 +21462,10 @@ mod tests {
         type_line(&mut session, "/policy ask");
         type_line(&mut session, "!printf 'ask-yes'");
         type_line(&mut session, "y");
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant.iter().any(|text| text.contains("ask-yes")),
-            "approved escape ran: {assistant:?}"
+            shown.iter().any(|text| text.contains("ask-yes")),
+            "approved escape ran: {shown:?}"
         );
         type_line(&mut session, "!printf 'ask-cached'");
         assert!(
@@ -21761,9 +21763,8 @@ mod tests {
         assert!(session.view.permission().is_none());
         assert!(session
             .view
-            .lines()
-            .iter()
-            .any(|line| line.role == Role::Assistant && line.text.contains("model-ask-ran")));
+            .last_result_text(0)
+            .is_some_and(|text| text.contains("model-ask-ran")));
         assert!(session.view.lines().iter().any(|line| {
             line.role == Role::System && line.text.contains("[approval tool/shell")
         }));
@@ -21843,6 +21844,123 @@ mod tests {
         );
     }
 
+    /// A call's result joins the call's row: what came back belongs
+    /// with the call that asked for it, collapsed behind a marker that
+    /// names how many lines are hidden and the key that shows them.
+    #[test]
+    fn a_settled_call_joins_its_result_to_the_calls_row() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        let mut noop = |_: &ChatView| {};
+        session.dispatch_tool_with_id(
+            "call-result",
+            SHELL_TOOL,
+            br#"{"command":"printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\n'"}"#,
+            &mut noop,
+            &mut NullPump,
+        );
+        let rows: Vec<&str> = session
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::Call)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(rows.len(), 1, "one call, one row: {rows:?}");
+        assert!(
+            rows[0].contains("a\nb\nc\n"),
+            "the row carries the result that came back: {rows:?}"
+        );
+        // The shell's own output frames the run — the echoed command,
+        // the stream, the verdict — so the hidden count is counted
+        // from the result the executor produced, not assumed.
+        let result = session.view.last_result_text(0).expect("the call's result");
+        let hidden = result.trim_end_matches('\n').lines().count() - RESULT_PREVIEW_LINES;
+        assert!(
+            rows[0].ends_with(&format!(
+                "... ({hidden} more lines, {RESULT_CHORD} to expand)"
+            )),
+            "the marker names the hidden lines and the key that shows them: {rows:?}"
+        );
+        assert!(
+            !session
+                .view
+                .lines()
+                .iter()
+                .any(|line| line.role == Role::Assistant),
+            "the result is the call's, not an assistant line: {:?}",
+            session.view.lines()
+        );
+    }
+
+    /// The chord expands the collapsed result and collapses it again,
+    /// and the frame redraws both times: a frame that did not redraw
+    /// would leave the operator looking at the collapsed result they
+    /// just asked to see.
+    #[test]
+    fn ctrl_t_expands_the_collapsed_result_and_collapses_it_again() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        session.agent_loop.set_approval_default(PolicyRule::Allow);
+        session
+            .agent_loop
+            .set_approval_tool_rule(SHELL_TOOL, PolicyRule::Allow);
+        let mut noop = |_: &ChatView| {};
+        session.dispatch_tool_with_id(
+            "call-result",
+            SHELL_TOOL,
+            br#"{"command":"printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\n'"}"#,
+            &mut noop,
+            &mut NullPump,
+        );
+        let collapsed = session
+            .view
+            .lines()
+            .iter()
+            .find(|line| line.role == Role::Call)
+            .expect("the call's row")
+            .text
+            .clone();
+
+        let mut noop = |_: &ChatView| {};
+        let result = session.handle_key(InputKey::ControlT, &mut noop);
+        assert!(result.redraw, "the chord redraws the frame");
+        let expanded = session
+            .view
+            .lines()
+            .iter()
+            .find(|line| line.role == Role::Call)
+            .expect("the call's row")
+            .text
+            .clone();
+        assert_ne!(expanded, collapsed, "the chord changed the row");
+        assert!(
+            expanded.contains("m\nn"),
+            "the expanded row shows every line: {expanded:?}"
+        );
+        assert!(
+            !expanded.contains("more lines"),
+            "nothing is hidden when the row is expanded: {expanded:?}"
+        );
+
+        let mut noop = |_: &ChatView| {};
+        let result = session.handle_key(InputKey::ControlT, &mut noop);
+        assert!(result.redraw, "the chord redraws the frame again");
+        let recollapsed = session
+            .view
+            .lines()
+            .iter()
+            .find(|line| line.role == Role::Call)
+            .expect("the call's row")
+            .text
+            .clone();
+        assert_eq!(recollapsed, collapsed, "the chord collapses the row again");
+    }
+
     /// Esc cancels only the current model plan; a later plan remains
     /// pending and can still be answered explicitly.
     #[test]
@@ -21877,10 +21995,16 @@ mod tests {
             .view
             .lines()
             .iter()
-            .filter(|line| line.role == Role::Assistant)
+            .filter(|line| line.role == Role::Call)
             .map(|line| line.text.as_str())
             .collect();
-        assert!(text.iter().any(|line| line.contains("second-may-run")));
+        assert!(
+            session
+                .view
+                .last_result_text(0)
+                .is_some_and(|text| text.contains("second-may-run")),
+            "the approved plan ran: {text:?}"
+        );
         assert!(!text.iter().any(|line| line.contains("first-must-not-run")));
     }
 
@@ -21930,9 +22054,8 @@ mod tests {
         session.dispatch_tool_with_id("old-call", EDIT_TOOL, &first_args, &mut noop, &mut NullPump);
         assert!(session
             .view
-            .lines()
-            .iter()
-            .any(|line| line.role == Role::Assistant && line.text.contains("after")));
+            .last_result_text(0)
+            .is_some_and(|text| text.contains("after")));
         let approval_count = session.agent_loop.approval_log().len();
         session.agent_loop.cancel();
         assert!(!session.dispatch_tool_with_id(
@@ -22093,9 +22216,8 @@ mod tests {
         assert!(
             session
                 .view
-                .lines()
-                .iter()
-                .any(|line| line.role == Role::Assistant && line.text.contains("gated-hi")),
+                .last_result_text(0)
+                .is_some_and(|text| text.contains("gated-hi")),
             "grant runs the command"
         );
         type_line(&mut session, "!echo cached-hi");
@@ -22372,18 +22494,12 @@ mod tests {
             "line1\nLINE2\nline3\n",
             "anchor replaced exactly once"
         );
-        let assistant: Vec<&str> = session
-            .view
-            .lines()
-            .iter()
-            .filter(|line| line.role == Role::Assistant)
-            .map(|line| line.text.as_str())
-            .collect();
+        let shown = call_rows(&session);
         assert!(
-            assistant
+            shown
                 .iter()
                 .any(|text| text.contains("-line2") && text.contains("+LINE2")),
-            "unified diff journaled and shown: {assistant:?}"
+            "unified diff journaled and shown: {shown:?}"
         );
         type_line(&mut session, "/diff");
         assert!(
@@ -25291,13 +25407,13 @@ mod tests {
         assert_eq!(bodies.lock().expect("reads").len(), 2);
         drop(live);
         let mut reopened = session(&dir, None);
-        let count = assistant_lines(&reopened)
+        let count = call_rows(&reopened)
             .iter()
             .filter(|line| line.contains("hi"))
             .count();
         assert_eq!(count, 1, "tool output replays exactly once");
         resume_here(&mut reopened);
-        let count = assistant_lines(&reopened)
+        let count = call_rows(&reopened)
             .iter()
             .filter(|line| line.contains("hi"))
             .count();

@@ -70,6 +70,7 @@ fn input_key(key: KeyEvent) -> Option<InputKey> {
         KeyCode::Char('d') if control => Some(InputKey::ControlD),
         KeyCode::Char('l') if control => Some(InputKey::ControlL),
         KeyCode::Char('o') if control => Some(InputKey::ControlO),
+        KeyCode::Char('t') if control => Some(InputKey::ControlT),
         // The two chords the view already names in another shape.
         KeyCode::Char('a') if control => Some(InputKey::Home),
         KeyCode::Char('e') if control => Some(InputKey::End),
