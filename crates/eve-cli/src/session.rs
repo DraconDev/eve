@@ -6012,6 +6012,12 @@ impl ChatSession {
             }
         };
         self.dispatch_tool_with_id(&call_id, name, args, draw, pump);
+        // The run's live state ends with the run. A host call that has
+        // settled is not running any more, and a row that still says
+        // "running" over a strip that says "done" is a frame that
+        // lies about the state of the thing it is describing. (The
+        // model's own path clears its state when the round ends.)
+        self.clear_activity();
     }
 
     /// Dispatches one call and reports whether its turn committed.
@@ -21624,6 +21630,22 @@ mod tests {
         assert!(
             session.view.activity().is_none(),
             "the state is gone when the run is over"
+        );
+    }
+
+    /// A host call that has settled ends the run's live state too: the
+    /// escape is a run of its own, and a row that still says "running"
+    /// over a strip that says "done" is a frame that lies.
+    #[test]
+    fn a_settled_shell_escape_ends_the_runs_live_state() {
+        let dir = scratch();
+        let mut session = session(&dir, None);
+        type_line(&mut session, "!printf 'escape-done'");
+        type_line(&mut session, "y");
+        assert!(
+            session.view.activity().is_none(),
+            "the state is gone when the call is over: {:?}",
+            session.view.activity()
         );
     }
 
