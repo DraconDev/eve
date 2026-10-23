@@ -21,7 +21,21 @@ is first-party content.
 - Load order is fixed: `AGENTS.md` first, `CLAUDE.md` second,
   `EVE.md` third; each becomes one fenced `<doc name="...">` block
   inside a single `<project-docs>` prefix on every provider-bound
-  turn (and the echo fallback, which quotes its context verbatim).
+  turn. **The echo fallback quotes the request, not the context.**
+  This doc previously said the echo "quotes its context verbatim",
+  and that put the envelope in the operator's transcript: `<project-docs>`,
+  `<doc name="...">` and `</doc>` are wire syntax for the provider, and
+  the project they carry came back wrapped in them. Worse, the echo is
+  journalled as the turn's answer, so a session resumed after an
+  unlogged turn replayed a project's whole `AGENTS.md` at the operator
+  as markup they never typed. The docs still reach the provider in
+  full — the prefix is unchanged, and the budgets below apply to it —
+  and `/docs` still names the live set; the transcript is a
+  conversation, not an inventory of what Eve put in the request. **The
+  replay strips the envelope out of an older journal too**, so a
+  session recorded before the fix does not open on a wall of a
+  project's `AGENTS.md`: the journal keeps its bytes (the record is
+  the record) and the transcript shows the conversation.
 - Budgets: 16 KiB per file (`DOC_FILE_MAX`) with a
   `[... truncated to 16 KiB]` marker; 48 KiB total
   (`DOC_TOTAL_MAX`). **Three full files do *not* fit exactly** — this

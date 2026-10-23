@@ -94,6 +94,12 @@ sandboxed. The next phases are:
    the frame's furniture. It is a theme file like any other, so
    `/styles github-dark` switches to it and every role it names is
    the one the operator sees.
+   And the transcript stopped quoting the provider's envelope: the
+   echo fallback answers with the operator's own request, not with
+   the `<project-docs>` markup and the project's `AGENTS.md` that
+   Eve puts in the request — those are the model's context, not the
+   operator's words, and a resumed session replays them clean too
+   (`docs/design/project-docs-v0.md`).
    And the strip has grown a second line: it says where the session is
    and what it has spent — the folder, the branch, the session's name,
    the tokens so far, the cost and the context's fill against the
