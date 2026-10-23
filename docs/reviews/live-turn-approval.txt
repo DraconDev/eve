@@ -20,11 +20,11 @@ sys: fs/read failed: fs/read refused: -32011 outside-root: path escapes the plug
 
 
 
-
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
 bash/run  sleep 8 && printf 'ok\n'  pending
 y allow for this session / n deny: allow bash/run command=sleep 8 && printf 'ok\n'? [destructive]
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/project · (main) · ↑412 ↓88
 trust undecided · policy allow+destructive-ask · openai/mock-model

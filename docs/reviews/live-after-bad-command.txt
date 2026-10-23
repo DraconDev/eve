@@ -22,9 +22,9 @@
 
 
 
-
 error: unknown session command "mo" (did you mean h, mcp, copy)
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/project · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model

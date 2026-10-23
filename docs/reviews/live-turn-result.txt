@@ -22,9 +22,9 @@ sys: [approval tool/shell: AllowedByAsk — approver allowed]
 
 
 
-
 tool/shell  seq 1 14  done
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/settled · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model

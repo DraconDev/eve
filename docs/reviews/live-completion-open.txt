@@ -19,7 +19,6 @@
 
 
 
-
 ┌ completions — ↑/↓ pick · Tab accept ─────────────────────────────────────────────────────────────┐
 │/model   show or switch the active model (across authed providers)                                │
 │/import  replace the view with the contents of a JSONL file inside the session root (y/n)         │
@@ -27,4 +26,5 @@
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │/mo                                                                                               │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/project · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model

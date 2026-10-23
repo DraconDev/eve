@@ -153,24 +153,41 @@ capture_at_reading() {
     return 1
 }
 
-# A project with a few files, so the path completion has something to
-# complete and the fs/read plan has a file to name.
-mkdir -p "$ROOT/project"
-printf 'hello project\n' > "$ROOT/project/README.md"
+# A project the surface can be opened in: a folder with a file in it,
+# so the path completion has something to complete and the fs/read
+# plan has a file to name, and a branch, so the strip's state line has
+# one to say.
+#
+# The projects live under the capture's fake home, so the folder the
+# strip shows reads `~/<name>` on every run: the capture root is a
+# random directory, and a capture that carried the random path would
+# differ on every re-run.
+make_project() {
+    name="$1"
+    dir="$ROOT/home/$name"
+    mkdir -p "$dir"
+    printf 'hello project\n' > "$dir/README.md"
+    # A real repository, so the branch the strip reads is a real
+    # branch: the reader follows the working tree's own HEAD.
+    if command -v git >/dev/null 2>&1; then
+        git -C "$dir" init -q -b main
+    fi
+}
+
+# The first project: the one the turn and the calls happen in.
+make_project project
 
 # A second project, for the capture that wants a fresh session: the
 # restored transcript of the earlier surfaces would fill the picture
 # with history, and the point of that capture is the one row that
 # moves.
-mkdir -p "$ROOT/quiet"
-printf 'hello project\n' > "$ROOT/quiet/README.md"
+make_project quiet
 
 # A third, for the capture that wants a settled call in a fresh
 # session: the earlier surfaces' exchanges are journalled in their own
 # roots, and a resumed frame would carry that history into the
 # picture.
-mkdir -p "$ROOT/settled"
-printf 'hello project\n' > "$ROOT/settled/README.md"
+make_project settled
 
 # The credential store and the model cache live beside each other: the
 # catalog the picker reads is `catalog-<provider>.json` next to the
@@ -183,7 +200,7 @@ printf '{"ids":["mock-model"]}\n' > "$ROOT/catalog-openai.json"
 start_surface() {
     # start_surface [provider-delay] [project-dir]
     start_provider "${1:-0}"
-    dir="${2:-$ROOT/project}"
+    dir="${2:-$ROOT/home/project}"
     tmux kill-session -t "$SESSION" 2>/dev/null || true
     tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$dir" \
         -e HOME="$ROOT/home" \
@@ -249,7 +266,7 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-settled.txt"
 # carries the phase's elapsed time, and that is a wall-clock reading: a
 # re-run can differ in that one number, which is why the capture that
 # shows the reading counting waits for named readings instead.
-start_surface 8 "$ROOT/quiet"
+start_surface 8 "$ROOT/home/quiet"
 tmux send-keys -t "$SESSION" -l "look at the project and run the tests"
 tmux send-keys -t "$SESSION" Enter
 wait_for_paint "streaming"
@@ -273,7 +290,7 @@ capture_at_reading "4.0s" "$OUT/live-provider-elapsed.txt" "the provider is stil
 start_line_surface() {
     start_provider
     tmux kill-session -t "$SESSION" 2>/dev/null || true
-    tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$ROOT/project" \
+    tmux new-session -d -s "$SESSION" -x 100 -y 30 -c "$ROOT/home/project" \
         -e HOME="$ROOT/home" \
         -e EVE_CREDENTIALS_FILE="$ROOT/credentials.env" \
         -e EVE_PROVIDER_OPENAI_API_KEY=key \
@@ -300,7 +317,7 @@ tmux capture-pane -t "$SESSION" -p > "$OUT/live-line-menu.txt"
 # capture that follows it in the same root would open on a resumed
 # session instead of the fresh one it is meant to show.
 tmux kill-session -t "$SESSION" 2>/dev/null || true
-start_surface 0 "$ROOT/settled"
+start_surface 0 "$ROOT/home/settled"
 tmux send-keys -t "$SESSION" -l "!seq 1 14"
 tmux send-keys -t "$SESSION" Enter
 wait_for_paint "y allow for this session"

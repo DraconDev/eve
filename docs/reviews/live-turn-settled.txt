@@ -21,10 +21,10 @@ sys: bash/run failed: plugin eve-bash: call "c-1" was cancelled
 
 
 
-
 fs/read  README.md  failed: fs/read refused: -32011 outside-root: path escapes the plugin root
 bash/run  sleep 8 && printf 'ok\n'  failed: plugin eve-bash: call "c-1" was cancelled
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/project · (main) · ↑412 ↓88
 trust undecided · policy allow+destructive-ask · openai/mock-model

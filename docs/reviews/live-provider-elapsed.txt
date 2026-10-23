@@ -23,11 +23,11 @@ eve:
 
 
 
-
 ⠸ streaming  mock-model  2.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/quiet · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model
 # the provider is still silent; the live row read 4.0s
 ┌ eve 0.1.0 ───────────────────────────────────────────────────────────────────────────────────────┐
@@ -54,9 +54,9 @@ eve:
 
 
 
-
 ⠦ streaming  mock-model  4.0s
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Ask anything…  ·  / for commands  ·  Enter to send                                                │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+~/quiet · (main)
 trust undecided · policy allow+destructive-ask · openai/mock-model
