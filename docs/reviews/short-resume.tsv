@@ -350,49 +350,49 @@
 27	4	Rs	-	Rs	-		r
 28	4	Rs	-	Rs	-		l
 29	4	Rs	-	Rs	-		+
-30	4	Rs	-	Rs	-		D
+30	4	Rs	-	Rs	-		T
 31	4	Rs	-	Rs	-		 
-32	4	Rs	-	Rs	-		l
-33	4	Rs	-	Rs	-		e
-34	4	Rs	-	Rs	-		a
-35	4	Rs	-	Rs	-		v
-36	4	Rs	-	Rs	-		e
-37	4	Rs	-	Rs	-		s
+32	4	Rs	-	Rs	-		e
+33	4	Rs	-	Rs	-		x
+34	4	Rs	-	Rs	-		p
+35	4	Rs	-	Rs	-		a
+36	4	Rs	-	Rs	-		n
+37	4	Rs	-	Rs	-		d
 38	4	Rs	-	Rs	-		 
 39	4	Rs	-	Rs	-		·
 40	4	Rs	-	Rs	-		 
-41	4	Rs	-	Rs	-		`
-42	4	Rs	-	Rs	-		y
-43	4	Rs	-	Rs	-		`
-44	4	Rs	-	Rs	-		/
-45	4	Rs	-	Rs	-		`
-46	4	Rs	-	Rs	-		n
-47	4	Rs	-	Rs	-		`
-48	4	Rs	-	Rs	-		 
-49	4	Rs	-	Rs	-		a
-50	4	Rs	-	Rs	-		p
-51	4	Rs	-	Rs	-		p
-52	4	Rs	-	Rs	-		r
-53	4	Rs	-	Rs	-		o
-54	4	Rs	-	Rs	-		v
-55	4	Rs	-	Rs	-		e
-56	4	Rs	-	Rs	-		s
-57	4	Rs	-	Rs	-		 
-58	4	Rs	-	Rs	-		 
-59	4	Rs	-	Rs	-		 
-60	4	Rs	-	Rs	-		 
-61	4	Rs	-	Rs	-		 
-62	4	Rs	-	Rs	-		 
-63	4	Rs	-	Rs	-		 
+41	4	Rs	-	Rs	-		C
+42	4	Rs	-	Rs	-		t
+43	4	Rs	-	Rs	-		r
+44	4	Rs	-	Rs	-		l
+45	4	Rs	-	Rs	-		+
+46	4	Rs	-	Rs	-		D
+47	4	Rs	-	Rs	-		 
+48	4	Rs	-	Rs	-		l
+49	4	Rs	-	Rs	-		e
+50	4	Rs	-	Rs	-		a
+51	4	Rs	-	Rs	-		v
+52	4	Rs	-	Rs	-		e
+53	4	Rs	-	Rs	-		s
+54	4	Rs	-	Rs	-		 
+55	4	Rs	-	Rs	-		·
+56	4	Rs	-	Rs	-		 
+57	4	Rs	-	Rs	-		`
+58	4	Rs	-	Rs	-		y
+59	4	Rs	-	Rs	-		`
+60	4	Rs	-	Rs	-		/
+61	4	Rs	-	Rs	-		`
+62	4	Rs	-	Rs	-		n
+63	4	Rs	-	Rs	-		`
 64	4	Rs	-	Rs	-		 
-65	4	Rs	-	Rs	-		 
-66	4	Rs	-	Rs	-		 
-67	4	Rs	-	Rs	-		 
-68	4	Rs	-	Rs	-		 
-69	4	Rs	-	Rs	-		 
-70	4	Rs	-	Rs	-		 
-71	4	Rs	-	Rs	-		 
-72	4	Rs	-	Rs	-		 
+65	4	Rs	-	Rs	-		a
+66	4	Rs	-	Rs	-		p
+67	4	Rs	-	Rs	-		p
+68	4	Rs	-	Rs	-		r
+69	4	Rs	-	Rs	-		o
+70	4	Rs	-	Rs	-		v
+71	4	Rs	-	Rs	-		e
+72	4	Rs	-	Rs	-		s
 73	4	Rs	-	Rs	-		 
 74	4	Rs	-	Rs	-		 
 75	4	Rs	-	Rs	-		 
@@ -640,86 +640,86 @@
 77	7	Rs	-	Rs	-		 
 78	7	Rs	-	Rs	-		 
 79	7	Rs	-	Rs	-		 
-0	8	Rs	-	Rs	-	B,D	y
-1	8	Rs	-	Rs	-	B,D	o
-2	8	Rs	-	Rs	-	B,D	u
-3	8	Rs	-	Rs	-	B,D	:
-4	8	Rs	-	Rs	-	B,D	 
-5	8	Rs	-	Rs	-	B	q
-6	8	Rs	-	Rs	-	B	u
-7	8	Rs	-	Rs	-	B	e
-8	8	Rs	-	Rs	-	B	s
-9	8	Rs	-	Rs	-	B	t
-10	8	Rs	-	Rs	-	B	i
-11	8	Rs	-	Rs	-	B	o
-12	8	Rs	-	Rs	-	B	n
-13	8	Rs	-	Rs	-	B	 
-14	8	Rs	-	Rs	-	B	0
-15	8	Rs	-	Rs	-		 
-16	8	Rs	-	Rs	-		 
-17	8	Rs	-	Rs	-		 
-18	8	Rs	-	Rs	-		 
-19	8	Rs	-	Rs	-		 
-20	8	Rs	-	Rs	-		 
-21	8	Rs	-	Rs	-		 
-22	8	Rs	-	Rs	-		 
-23	8	Rs	-	Rs	-		 
-24	8	Rs	-	Rs	-		 
-25	8	Rs	-	Rs	-		 
-26	8	Rs	-	Rs	-		 
-27	8	Rs	-	Rs	-		 
-28	8	Rs	-	Rs	-		 
-29	8	Rs	-	Rs	-		 
-30	8	Rs	-	Rs	-		 
-31	8	Rs	-	Rs	-		 
-32	8	Rs	-	Rs	-		 
-33	8	Rs	-	Rs	-		 
-34	8	Rs	-	Rs	-		 
-35	8	Rs	-	Rs	-		 
-36	8	Rs	-	Rs	-		 
-37	8	Rs	-	Rs	-		 
-38	8	Rs	-	Rs	-		 
-39	8	Rs	-	Rs	-		 
-40	8	Rs	-	Rs	-		 
-41	8	Rs	-	Rs	-		 
-42	8	Rs	-	Rs	-		 
-43	8	Rs	-	Rs	-		 
-44	8	Rs	-	Rs	-		 
-45	8	Rs	-	Rs	-		 
-46	8	Rs	-	Rs	-		 
-47	8	Rs	-	Rs	-		 
-48	8	Rs	-	Rs	-		 
-49	8	Rs	-	Rs	-		 
-50	8	Rs	-	Rs	-		 
-51	8	Rs	-	Rs	-		 
-52	8	Rs	-	Rs	-		 
-53	8	Rs	-	Rs	-		 
-54	8	Rs	-	Rs	-		 
-55	8	Rs	-	Rs	-		 
-56	8	Rs	-	Rs	-		 
-57	8	Rs	-	Rs	-		 
-58	8	Rs	-	Rs	-		 
-59	8	Rs	-	Rs	-		 
-60	8	Rs	-	Rs	-		 
-61	8	Rs	-	Rs	-		 
-62	8	Rs	-	Rs	-		 
-63	8	Rs	-	Rs	-		 
-64	8	Rs	-	Rs	-		 
-65	8	Rs	-	Rs	-		 
-66	8	Rs	-	Rs	-		 
-67	8	Rs	-	Rs	-		 
-68	8	Rs	-	Rs	-		 
-69	8	Rs	-	Rs	-		 
-70	8	Rs	-	Rs	-		 
-71	8	Rs	-	Rs	-		 
-72	8	Rs	-	Rs	-		 
-73	8	Rs	-	Rs	-		 
-74	8	Rs	-	Rs	-		 
-75	8	Rs	-	Rs	-		 
-76	8	Rs	-	Rs	-		 
-77	8	Rs	-	Rs	-		 
-78	8	Rs	-	Rs	-		 
-79	8	Rs	-	Rs	-		 
+0	8	Rs	-	Dg	-	B,D	y
+1	8	Rs	-	Dg	-	B,D	o
+2	8	Rs	-	Dg	-	B,D	u
+3	8	Rs	-	Dg	-	B,D	:
+4	8	Rs	-	Dg	-	B,D	 
+5	8	Rs	-	Dg	-	B	q
+6	8	Rs	-	Dg	-	B	u
+7	8	Rs	-	Dg	-	B	e
+8	8	Rs	-	Dg	-	B	s
+9	8	Rs	-	Dg	-	B	t
+10	8	Rs	-	Dg	-	B	i
+11	8	Rs	-	Dg	-	B	o
+12	8	Rs	-	Dg	-	B	n
+13	8	Rs	-	Dg	-	B	 
+14	8	Rs	-	Dg	-	B	0
+15	8	Rs	-	Dg	-	B	 
+16	8	Rs	-	Dg	-	B	 
+17	8	Rs	-	Dg	-	B	 
+18	8	Rs	-	Dg	-	B	 
+19	8	Rs	-	Dg	-	B	 
+20	8	Rs	-	Dg	-	B	 
+21	8	Rs	-	Dg	-	B	 
+22	8	Rs	-	Dg	-	B	 
+23	8	Rs	-	Dg	-	B	 
+24	8	Rs	-	Dg	-	B	 
+25	8	Rs	-	Dg	-	B	 
+26	8	Rs	-	Dg	-	B	 
+27	8	Rs	-	Dg	-	B	 
+28	8	Rs	-	Dg	-	B	 
+29	8	Rs	-	Dg	-	B	 
+30	8	Rs	-	Dg	-	B	 
+31	8	Rs	-	Dg	-	B	 
+32	8	Rs	-	Dg	-	B	 
+33	8	Rs	-	Dg	-	B	 
+34	8	Rs	-	Dg	-	B	 
+35	8	Rs	-	Dg	-	B	 
+36	8	Rs	-	Dg	-	B	 
+37	8	Rs	-	Dg	-	B	 
+38	8	Rs	-	Dg	-	B	 
+39	8	Rs	-	Dg	-	B	 
+40	8	Rs	-	Dg	-	B	 
+41	8	Rs	-	Dg	-	B	 
+42	8	Rs	-	Dg	-	B	 
+43	8	Rs	-	Dg	-	B	 
+44	8	Rs	-	Dg	-	B	 
+45	8	Rs	-	Dg	-	B	 
+46	8	Rs	-	Dg	-	B	 
+47	8	Rs	-	Dg	-	B	 
+48	8	Rs	-	Dg	-	B	 
+49	8	Rs	-	Dg	-	B	 
+50	8	Rs	-	Dg	-	B	 
+51	8	Rs	-	Dg	-	B	 
+52	8	Rs	-	Dg	-	B	 
+53	8	Rs	-	Dg	-	B	 
+54	8	Rs	-	Dg	-	B	 
+55	8	Rs	-	Dg	-	B	 
+56	8	Rs	-	Dg	-	B	 
+57	8	Rs	-	Dg	-	B	 
+58	8	Rs	-	Dg	-	B	 
+59	8	Rs	-	Dg	-	B	 
+60	8	Rs	-	Dg	-	B	 
+61	8	Rs	-	Dg	-	B	 
+62	8	Rs	-	Dg	-	B	 
+63	8	Rs	-	Dg	-	B	 
+64	8	Rs	-	Dg	-	B	 
+65	8	Rs	-	Dg	-	B	 
+66	8	Rs	-	Dg	-	B	 
+67	8	Rs	-	Dg	-	B	 
+68	8	Rs	-	Dg	-	B	 
+69	8	Rs	-	Dg	-	B	 
+70	8	Rs	-	Dg	-	B	 
+71	8	Rs	-	Dg	-	B	 
+72	8	Rs	-	Dg	-	B	 
+73	8	Rs	-	Dg	-	B	 
+74	8	Rs	-	Dg	-	B	 
+75	8	Rs	-	Dg	-	B	 
+76	8	Rs	-	Dg	-	B	 
+77	8	Rs	-	Dg	-	B	 
+78	8	Rs	-	Dg	-	B	 
+79	8	Rs	-	Dg	-	B	 
 0	9	Rs	-	Rs	-	D	e
 1	9	Rs	-	Rs	-	D	v
 2	9	Rs	-	Rs	-	D	e
@@ -800,86 +800,86 @@
 77	9	Rs	-	Rs	-		 
 78	9	Rs	-	Rs	-		 
 79	9	Rs	-	Rs	-		 
-0	10	Rs	-	Rs	-	B,D	y
-1	10	Rs	-	Rs	-	B,D	o
-2	10	Rs	-	Rs	-	B,D	u
-3	10	Rs	-	Rs	-	B,D	:
-4	10	Rs	-	Rs	-	B,D	 
-5	10	Rs	-	Rs	-	B	q
-6	10	Rs	-	Rs	-	B	u
-7	10	Rs	-	Rs	-	B	e
-8	10	Rs	-	Rs	-	B	s
-9	10	Rs	-	Rs	-	B	t
-10	10	Rs	-	Rs	-	B	i
-11	10	Rs	-	Rs	-	B	o
-12	10	Rs	-	Rs	-	B	n
-13	10	Rs	-	Rs	-	B	 
-14	10	Rs	-	Rs	-	B	1
-15	10	Rs	-	Rs	-		 
-16	10	Rs	-	Rs	-		 
-17	10	Rs	-	Rs	-		 
-18	10	Rs	-	Rs	-		 
-19	10	Rs	-	Rs	-		 
-20	10	Rs	-	Rs	-		 
-21	10	Rs	-	Rs	-		 
-22	10	Rs	-	Rs	-		 
-23	10	Rs	-	Rs	-		 
-24	10	Rs	-	Rs	-		 
-25	10	Rs	-	Rs	-		 
-26	10	Rs	-	Rs	-		 
-27	10	Rs	-	Rs	-		 
-28	10	Rs	-	Rs	-		 
-29	10	Rs	-	Rs	-		 
-30	10	Rs	-	Rs	-		 
-31	10	Rs	-	Rs	-		 
-32	10	Rs	-	Rs	-		 
-33	10	Rs	-	Rs	-		 
-34	10	Rs	-	Rs	-		 
-35	10	Rs	-	Rs	-		 
-36	10	Rs	-	Rs	-		 
-37	10	Rs	-	Rs	-		 
-38	10	Rs	-	Rs	-		 
-39	10	Rs	-	Rs	-		 
-40	10	Rs	-	Rs	-		 
-41	10	Rs	-	Rs	-		 
-42	10	Rs	-	Rs	-		 
-43	10	Rs	-	Rs	-		 
-44	10	Rs	-	Rs	-		 
-45	10	Rs	-	Rs	-		 
-46	10	Rs	-	Rs	-		 
-47	10	Rs	-	Rs	-		 
-48	10	Rs	-	Rs	-		 
-49	10	Rs	-	Rs	-		 
-50	10	Rs	-	Rs	-		 
-51	10	Rs	-	Rs	-		 
-52	10	Rs	-	Rs	-		 
-53	10	Rs	-	Rs	-		 
-54	10	Rs	-	Rs	-		 
-55	10	Rs	-	Rs	-		 
-56	10	Rs	-	Rs	-		 
-57	10	Rs	-	Rs	-		 
-58	10	Rs	-	Rs	-		 
-59	10	Rs	-	Rs	-		 
-60	10	Rs	-	Rs	-		 
-61	10	Rs	-	Rs	-		 
-62	10	Rs	-	Rs	-		 
-63	10	Rs	-	Rs	-		 
-64	10	Rs	-	Rs	-		 
-65	10	Rs	-	Rs	-		 
-66	10	Rs	-	Rs	-		 
-67	10	Rs	-	Rs	-		 
-68	10	Rs	-	Rs	-		 
-69	10	Rs	-	Rs	-		 
-70	10	Rs	-	Rs	-		 
-71	10	Rs	-	Rs	-		 
-72	10	Rs	-	Rs	-		 
-73	10	Rs	-	Rs	-		 
-74	10	Rs	-	Rs	-		 
-75	10	Rs	-	Rs	-		 
-76	10	Rs	-	Rs	-		 
-77	10	Rs	-	Rs	-		 
-78	10	Rs	-	Rs	-		 
-79	10	Rs	-	Rs	-		 
+0	10	Rs	-	Dg	-	B,D	y
+1	10	Rs	-	Dg	-	B,D	o
+2	10	Rs	-	Dg	-	B,D	u
+3	10	Rs	-	Dg	-	B,D	:
+4	10	Rs	-	Dg	-	B,D	 
+5	10	Rs	-	Dg	-	B	q
+6	10	Rs	-	Dg	-	B	u
+7	10	Rs	-	Dg	-	B	e
+8	10	Rs	-	Dg	-	B	s
+9	10	Rs	-	Dg	-	B	t
+10	10	Rs	-	Dg	-	B	i
+11	10	Rs	-	Dg	-	B	o
+12	10	Rs	-	Dg	-	B	n
+13	10	Rs	-	Dg	-	B	 
+14	10	Rs	-	Dg	-	B	1
+15	10	Rs	-	Dg	-	B	 
+16	10	Rs	-	Dg	-	B	 
+17	10	Rs	-	Dg	-	B	 
+18	10	Rs	-	Dg	-	B	 
+19	10	Rs	-	Dg	-	B	 
+20	10	Rs	-	Dg	-	B	 
+21	10	Rs	-	Dg	-	B	 
+22	10	Rs	-	Dg	-	B	 
+23	10	Rs	-	Dg	-	B	 
+24	10	Rs	-	Dg	-	B	 
+25	10	Rs	-	Dg	-	B	 
+26	10	Rs	-	Dg	-	B	 
+27	10	Rs	-	Dg	-	B	 
+28	10	Rs	-	Dg	-	B	 
+29	10	Rs	-	Dg	-	B	 
+30	10	Rs	-	Dg	-	B	 
+31	10	Rs	-	Dg	-	B	 
+32	10	Rs	-	Dg	-	B	 
+33	10	Rs	-	Dg	-	B	 
+34	10	Rs	-	Dg	-	B	 
+35	10	Rs	-	Dg	-	B	 
+36	10	Rs	-	Dg	-	B	 
+37	10	Rs	-	Dg	-	B	 
+38	10	Rs	-	Dg	-	B	 
+39	10	Rs	-	Dg	-	B	 
+40	10	Rs	-	Dg	-	B	 
+41	10	Rs	-	Dg	-	B	 
+42	10	Rs	-	Dg	-	B	 
+43	10	Rs	-	Dg	-	B	 
+44	10	Rs	-	Dg	-	B	 
+45	10	Rs	-	Dg	-	B	 
+46	10	Rs	-	Dg	-	B	 
+47	10	Rs	-	Dg	-	B	 
+48	10	Rs	-	Dg	-	B	 
+49	10	Rs	-	Dg	-	B	 
+50	10	Rs	-	Dg	-	B	 
+51	10	Rs	-	Dg	-	B	 
+52	10	Rs	-	Dg	-	B	 
+53	10	Rs	-	Dg	-	B	 
+54	10	Rs	-	Dg	-	B	 
+55	10	Rs	-	Dg	-	B	 
+56	10	Rs	-	Dg	-	B	 
+57	10	Rs	-	Dg	-	B	 
+58	10	Rs	-	Dg	-	B	 
+59	10	Rs	-	Dg	-	B	 
+60	10	Rs	-	Dg	-	B	 
+61	10	Rs	-	Dg	-	B	 
+62	10	Rs	-	Dg	-	B	 
+63	10	Rs	-	Dg	-	B	 
+64	10	Rs	-	Dg	-	B	 
+65	10	Rs	-	Dg	-	B	 
+66	10	Rs	-	Dg	-	B	 
+67	10	Rs	-	Dg	-	B	 
+68	10	Rs	-	Dg	-	B	 
+69	10	Rs	-	Dg	-	B	 
+70	10	Rs	-	Dg	-	B	 
+71	10	Rs	-	Dg	-	B	 
+72	10	Rs	-	Dg	-	B	 
+73	10	Rs	-	Dg	-	B	 
+74	10	Rs	-	Dg	-	B	 
+75	10	Rs	-	Dg	-	B	 
+76	10	Rs	-	Dg	-	B	 
+77	10	Rs	-	Dg	-	B	 
+78	10	Rs	-	Dg	-	B	 
+79	10	Rs	-	Dg	-	B	 
 0	11	Rs	-	Rs	-	D	e
 1	11	Rs	-	Rs	-	D	v
 2	11	Rs	-	Rs	-	D	e
