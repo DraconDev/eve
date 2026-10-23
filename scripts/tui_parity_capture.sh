@@ -132,6 +132,13 @@ printf 'hello project\n' > "$ROOT/project/README.md"
 mkdir -p "$ROOT/quiet"
 printf 'hello project\n' > "$ROOT/quiet/README.md"
 
+# A third, for the capture that wants a settled call in a fresh
+# session: the earlier surfaces' exchanges are journalled in their own
+# roots, and a resumed frame would carry that history into the
+# picture.
+mkdir -p "$ROOT/settled"
+printf 'hello project\n' > "$ROOT/settled/README.md"
+
 # The credential store and the model cache live beside each other: the
 # catalog the picker reads is `catalog-<provider>.json` next to the
 # credentials file, and a live provider with no cached model is
@@ -238,5 +245,24 @@ start_line_surface
 tmux send-keys -t "$SESSION" -l "/"
 wait_for_paint "▌"
 tmux capture-pane -t "$SESSION" -p > "$OUT/live-line-menu.txt"
+
+# A call that settles, and the frame that shows what came back in the
+# call's own row: the shell escape runs in-process, and its output is
+# longer than the collapsed row shows, so the row carries the marker
+# that says how many lines are hidden and which key shows them. This
+# is the frame F4 asks for, read off the shipped binary rather than
+# off a fixture.
+#
+# It runs last on purpose: the escape's exchange is journalled, and a
+# capture that follows it in the same root would open on a resumed
+# session instead of the fresh one it is meant to show.
+tmux kill-session -t "$SESSION" 2>/dev/null || true
+start_surface 0 "$ROOT/settled"
+tmux send-keys -t "$SESSION" -l "!seq 1 14"
+tmux send-keys -t "$SESSION" Enter
+wait_for_paint "y allow for this session"
+tmux send-keys -t "$SESSION" -l "y"
+sleep 1
+tmux capture-pane -t "$SESSION" -p > "$OUT/live-turn-result.txt"
 
 echo "captured into $OUT"
