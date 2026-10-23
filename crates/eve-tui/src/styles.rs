@@ -953,6 +953,133 @@ mod tests {
         }
     }
 
+    /// The shipped GitHub-inspired theme, read from the workspace
+    /// rather than restated here, so the check pins the file that
+    /// ships.
+    fn shipped_github_dark_theme() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("dist")
+            .join("themes")
+            .join("github-dark.toml");
+        std::fs::read_to_string(&path).expect("the shipped github-dark theme is readable")
+    }
+
+    /// The GitHub-inspired dark theme names every role the renderer
+    /// knows.
+    ///
+    /// A role the file does not mention inherits the default table's
+    /// colour, and an inherited colour is a colour the theme did not
+    /// choose — the same failure the monochrome theme's check found on
+    /// the `call` row. The check asks the *overlay* rather than the
+    /// merged table: a merged role always has a colour, and the
+    /// question is which file it came from.
+    #[test]
+    fn the_github_dark_theme_names_every_role_the_renderer_knows() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_github_dark_theme());
+        assert!(
+            errors.is_empty(),
+            "the github-dark theme parses: {errors:?}"
+        );
+        for (name, spec) in overlay.iter() {
+            assert!(
+                spec.is_some(),
+                "github-dark does not name {name}, so it would inherit the default table's colour"
+            );
+        }
+    }
+
+    /// The GitHub-inspired theme's own pairs: dark text on the bright
+    /// fields, bright text on the raised ones. The pairs are what the
+    /// file promises — a bright field with bright text is the trap the
+    /// high-contrast theme already documents — so a future edit that
+    /// dropped a colour would fail here before it could ship an
+    /// approval prompt that disappeared into its background.
+    #[test]
+    fn the_github_dark_theme_keeps_its_pairs_legible() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_github_dark_theme());
+        assert!(
+            errors.is_empty(),
+            "the github-dark theme parses: {errors:?}"
+        );
+        let merged = Roles::defaults().merged_with_overlay(overlay);
+        // A role that names no background has none: the default
+        // table gives most roles no background either, and the
+        // banner's own field is applied when the banner is painted,
+        // not here.
+        let pairs: &[(&str, NamedColor, Option<NamedColor>)] = &[
+            ("user", NamedColor::White, Some(NamedColor::DarkGray)),
+            ("assistant", NamedColor::White, None),
+            ("system", NamedColor::Gray, None),
+            ("call", NamedColor::LightBlue, None),
+            ("error", NamedColor::LightRed, None),
+            ("cancelled", NamedColor::Yellow, None),
+            ("tool_running", NamedColor::LightBlue, None),
+            ("tool_done", NamedColor::LightGreen, None),
+            ("tool_failed", NamedColor::LightRed, None),
+            (
+                "approval_prompt",
+                NamedColor::Black,
+                Some(NamedColor::LightYellow),
+            ),
+            ("status_strip", NamedColor::Gray, None),
+            (
+                "palette_current",
+                NamedColor::Black,
+                Some(NamedColor::LightBlue),
+            ),
+            (
+                "palette_destructive",
+                NamedColor::Black,
+                Some(NamedColor::LightRed),
+            ),
+            ("palette_foreign", NamedColor::Gray, None),
+            ("banner", NamedColor::White, Some(NamedColor::DarkGray)),
+        ];
+        for (role, fg, bg) in pairs {
+            let spec = merged
+                .iter()
+                .find(|(name, _)| name == role)
+                .map(|(_, spec)| spec.clone())
+                .unwrap_or_else(|| panic!("{role} is missing from the merged table"));
+            assert_eq!(spec.fg, Some(*fg), "{role} fg: {spec:?}");
+            assert_eq!(spec.bg, *bg, "{role} bg: {spec:?}");
+        }
+    }
+
+    /// The two roles that must clear the default table's `reverse`
+    /// really do: the overlay merges per-field, so an omitted key
+    /// inherits the default's `reverse` and the row comes out
+    /// swapped.
+    #[test]
+    fn the_github_dark_theme_clears_the_inherited_reversal() {
+        let (overlay, errors) = parse_overlay_with_errors(&shipped_github_dark_theme());
+        assert!(
+            errors.is_empty(),
+            "the github-dark theme parses: {errors:?}"
+        );
+        let merged = Roles::defaults().merged_with_overlay(overlay);
+        assert_eq!(
+            merged.approval_prompt.reverse,
+            Some(false),
+            "the approval prompt is a field, not a swapped row: {:?}",
+            merged.approval_prompt
+        );
+        assert_eq!(
+            merged.palette_current.reverse,
+            Some(false),
+            "the selected palette row is a field, not a swapped row: {:?}",
+            merged.palette_current
+        );
+        assert_eq!(
+            merged.palette_destructive.reverse,
+            Some(false),
+            "the destructive row is a field too: {:?}",
+            merged.palette_destructive
+        );
+    }
+
     /// The monochrome theme still tells the two speakers apart, and it
     /// does it with an attribute rather than a colour.
     ///

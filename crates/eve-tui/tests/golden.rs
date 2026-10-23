@@ -428,7 +428,21 @@ fn states() -> Vec<State> {
                 view
             },
             width: None,
-            roles: Some(monochrome_roles),
+            roles: Some(|| shipped_theme_roles("mono")),
+        },
+        State {
+            name: "github-dark",
+            intent: "the GitHub-inspired dark theme on a real transcript: the operator's message is a block on the raised field, the assistant's row is plain white, the system's is the muted grey",
+            build: || {
+                let mut view = SessionView::new();
+                view.push_user("a pasted message, long enough to be a wall");
+                view.begin_assistant();
+                view.append_chunk("the answer");
+                view.push_system("a system line, in the muted grey");
+                view
+            },
+            width: None,
+            roles: Some(|| shipped_theme_roles("github-dark")),
         },
     ]
 }
@@ -451,25 +465,26 @@ fn strip_state() -> StripState {
     }
 }
 
-/// The shipped monochrome theme, as the renderer sees it.
+/// The shipped theme, as the renderer sees it.
 ///
-/// This is the table the operator gets at a terminal with no colour:
-/// `dist/themes/mono.toml`, read from the workspace rather than
-/// restated here, so the golden pins the theme that ships and not a
-/// table that merely resembles it. A colour that leaked into this
-/// theme would show up here as a colour on the frame.
-fn monochrome_roles() -> Roles {
+/// This is the table the operator gets at the terminal: the theme
+/// file, read from the workspace rather than restated here, so the
+/// golden pins the theme that ships and not a table that merely
+/// resembles it. A colour that leaked into the monochrome theme
+/// would show up here as a colour on the frame, and a colour the
+/// GitHub-inspired theme does not carry would show up here too.
+fn shipped_theme_roles(name: &str) -> Roles {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("dist")
         .join("themes")
-        .join("mono.toml");
-    let body = fs::read_to_string(&path).expect("the shipped mono theme is readable");
+        .join(format!("{name}.toml"));
+    let body = fs::read_to_string(&path).expect("the shipped theme is readable");
     let (overlay, errors) = eve_tui::styles::parse_overlay_with_errors(&body);
     assert!(
         errors.is_empty(),
-        "the shipped mono theme parses: {errors:?}"
+        "the shipped {name} theme parses: {errors:?}"
     );
     Roles::defaults().merged_with_overlay(overlay)
 }

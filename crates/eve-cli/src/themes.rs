@@ -343,6 +343,52 @@ mod tests {
         }
     }
 
+    /// The GitHub-inspired dark theme names every role the renderer
+    /// knows, so no role inherits a colour the theme did not choose.
+    /// The count is the renderer role table's: fifteen.
+    #[test]
+    fn the_github_dark_theme_names_every_role() {
+        let theme = BUILTIN_THEMES
+            .iter()
+            .find(|theme| theme.name == "github-dark")
+            .expect("github-dark ships");
+        let (roles, problems) = parse_role_overlay(theme.body);
+        assert!(
+            problems.is_empty(),
+            "github-dark has parse problems: {problems:?}"
+        );
+        assert_eq!(
+            roles.len(),
+            15,
+            "github-dark names all fifteen roles: {roles:?}"
+        );
+    }
+
+    /// The picker says what each shipped theme is, so the row is more
+    /// than a name.
+    #[test]
+    fn the_picker_describes_the_shipped_themes() {
+        let names: Vec<String> = BUILTIN_THEMES
+            .iter()
+            .map(|theme| theme.name.to_string())
+            .collect();
+        let entries = build_theme_palette(&names, "github-dark");
+        let github = entries
+            .iter()
+            .find(|entry| entry.name == "github-dark")
+            .expect("github-dark in palette");
+        assert_eq!(github.category, "current");
+        assert_eq!(github.summary, "currently active");
+        let other = entries
+            .iter()
+            .find(|entry| entry.name == "default")
+            .expect("default in palette");
+        assert_eq!(
+            other.summary, "dark semantic roles, the daily look",
+            "a shipped theme says what it is"
+        );
+    }
+
     /// The high-contrast theme keeps its warning states legible:
     /// black-on-yellow for `cancelled`, black-on-cyan for
     /// `tool_running`, white-on-red for `error` / `tool_failed` /
