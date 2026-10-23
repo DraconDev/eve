@@ -1999,6 +1999,43 @@ mod tests {
         );
     }
 
+    /// The strip has two lines: the state line above the identity
+    /// line, and the live pair stays rightmost on the bottom row.
+    ///
+    /// The order is the point: the identity line is the strip's bottom
+    /// row, so the model stays where it was — the bottom-right of the
+    /// screen — and the state line is the row above it.
+    #[test]
+    fn the_strip_draws_the_state_line_above_the_identity_line() {
+        let mut view = SessionView::new();
+        view.set_status(StatusSnapshot {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            trust: "trusted".into(),
+            policy: "ask".into(),
+            state: StripState {
+                folder: "~/Dev/eve".into(),
+                branch: "main".into(),
+                ..StripState::default()
+            },
+            ..StatusSnapshot::default()
+        });
+        let buffer = draw_view(&view, 80, 24);
+        let text = text_of(&buffer);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            rows[22].trim_end(),
+            "~/Dev/eve · (main)",
+            "the state line is the strip's top row: {:?}",
+            rows[22]
+        );
+        assert!(
+            rows[23].contains("openai/gpt-4o"),
+            "the live pair stays rightmost on the strip's bottom row: {:?}",
+            rows[23]
+        );
+    }
+
     /// Draw with an explicit role table: `draw_view` bakes in the
     /// defaults, and a role test needs both sides of the comparison.
     fn draw_with(view: &SessionView, roles: &Roles) -> Buffer {

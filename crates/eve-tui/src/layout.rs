@@ -945,6 +945,46 @@ mod tests {
         assert_eq!(regions.transcript.y, 0);
     }
 
+    /// The strip takes a second row for its state line — and only
+    /// when the state has a fact to say. An empty state line must not
+    /// cost the transcript a row.
+    #[test]
+    fn the_strip_takes_a_second_row_only_for_a_state_that_says_something() {
+        let mut view = SessionView::new();
+        view.set_status(StatusSnapshot {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            ..StatusSnapshot::default()
+        });
+        let quiet = regions(area(24), &view);
+        assert_eq!(
+            quiet.status.height, 1,
+            "a snapshot with no state is still one row"
+        );
+        assert_eq!(quiet.transcript.height, 20);
+
+        view.set_status(StatusSnapshot {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            state: StripState {
+                folder: "~/Dev/eve".into(),
+                ..StripState::default()
+            },
+            ..StatusSnapshot::default()
+        });
+        let loud = regions(area(24), &view);
+        assert_eq!(
+            loud.status.height, 2,
+            "a state with a fact takes the strip's second row"
+        );
+        assert_eq!(loud.status.y, 22, "the strip is still the bottom two rows");
+        assert_eq!(
+            loud.transcript.height, 19,
+            "the transcript gives up the row the state line took"
+        );
+        assert_eq!(loud.rows(), 24, "and nothing overlaps or is lost");
+    }
+
     #[test]
     fn a_tall_draft_grows_the_input_and_takes_from_the_transcript() {
         let mut view = SessionView::new();

@@ -25746,6 +25746,131 @@ mod tests {
         drop(reopened);
     }
 
+    /// The strip's state line says what the session has spent: the
+    /// tokens the billed round cost, and the context's own size.
+    ///
+    /// The reading is the session's, not the ledger's: the round was
+    /// billed, so the strip says so, and it says it in the shape the
+    /// reference implementation's footer uses.
+    #[test]
+    fn the_strip_state_line_carries_the_spend_of_the_round_that_was_billed() {
+        let dir = scratch();
+        let (base_url, _bodies, server) = script_server(vec![sse_tool_turn_with_usage(
+            "on it",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+            11,
+            7,
+        )]);
+        let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+        let _project = bare_project(&mut live);
+        live.apply_policy_rule(PolicyRule::Ask);
+        type_line(&mut live, "run it");
+        server.join().expect("server drains");
+
+        // The round was billed, so the strip carries the spend.
+        let status = live.view.status().expect("a status");
+        assert_eq!(status.state.tokens_in, 11, "prompt tokens so far");
+        assert_eq!(status.state.tokens_out, 7, "completion tokens so far");
+        assert_eq!(
+            status.state.context_used, 11,
+            "the context's size is the last round's prompt"
+        );
+        assert!(
+            status.state.line().contains("↑11 ↓7"),
+            "the state line says the spend: {:?}",
+            status.state.line()
+        );
+        // The cost of an unlisted model is unknown, not zero: the field
+        // drops out rather than claim a free round.
+        assert_eq!(
+            status.state.cost_micro, 0,
+            "an unpriced model costs nothing the strip can say"
+        );
+        assert!(
+            !status.state.line().contains('$'),
+            "and the cost field drops out: {:?}",
+            status.state.line()
+        );
+    }
+
+    /// A reopened session has spent already: the strip's spend comes
+    /// back with the transcript, from the journal the replay already
+    /// walks.
+    #[test]
+    fn a_reopened_session_still_says_what_it_spent() {
+        let dir = scratch();
+        let (base_url, _bodies, server) = script_server(vec![sse_tool_turn_with_usage(
+            "on it",
+            "call_1",
+            SHELL_TOOL,
+            "{\"command\":\"printf hi\"}",
+            11,
+            7,
+        )]);
+        {
+            let mut live = session(&dir, Some(mock_live_on("m1", &base_url)));
+            let _project = bare_project(&mut live);
+            live.apply_policy_rule(PolicyRule::Ask);
+            type_line(&mut live, "run it");
+            server.join().expect("server drains");
+        }
+        let reopened = session(&dir, None);
+        let status = reopened.view.status().expect("a status");
+        assert_eq!(
+            status.state.tokens_in, 11,
+            "the reopened session says the tokens it already spent"
+        );
+        assert_eq!(
+            status.state.tokens_out, 7,
+            "and the completion tokens with them"
+        );
+        drop(reopened);
+    }
+
+    /// The branch is read from the working tree's own `HEAD`: the
+    /// strip says where the session is, and a repository's branch is
+    /// part of where.
+    #[test]
+    fn the_strip_state_line_says_the_branch_the_working_tree_is_on() {
+        let dir = scratch();
+        let project = scratch();
+        std::fs::create_dir_all(project.join(".git")).expect("git dir");
+        std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD writes");
+        let mut live = session(&dir, None);
+        live.project_dir = project.clone();
+        // The turn's boundary is where the branch is re-read.
+        live.branch = crate::repo::branch(&project).unwrap_or_default();
+        live.update_status("run", "streaming");
+        let status = live.view.status().expect("a status");
+        assert_eq!(status.state.branch, "main");
+        assert!(
+            status.state.line().contains("(main)"),
+            "the state line says the branch: {:?}",
+            status.state.line()
+        );
+    }
+
+    /// A folder that is not a repository has no branch: the field
+    /// drops out rather than print an empty pair of parentheses.
+    #[test]
+    fn a_folder_outside_a_repository_has_no_branch_to_say() {
+        let dir = scratch();
+        let project = scratch();
+        let mut live = session(&dir, None);
+        live.project_dir = project.clone();
+        live.branch = crate::repo::branch(&project).unwrap_or_default();
+        live.update_status("run", "streaming");
+        let status = live.view.status().expect("a status");
+        assert_eq!(status.state.branch, "");
+        assert!(
+            !status.state.line().contains("()"),
+            "no empty parentheses: {:?}",
+            status.state.line()
+        );
+    }
+
     #[test]
     fn an_interrupted_line_keeps_the_usage_it_already_spent() {
         // Round 0 answers with a tool call, so the line opens a follow-up

@@ -83,3 +83,57 @@ fn read_head(folder: &Path) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("eve-repo-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[test]
+    fn a_branch_is_read_from_head_without_a_git_subprocess() {
+        let dir = scratch("branch");
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/strip\n")
+            .expect("HEAD writes");
+        assert_eq!(branch(&dir).as_deref(), Some("feature/strip"));
+    }
+
+    #[test]
+    fn a_detached_head_is_not_a_branch_name() {
+        let dir = scratch("detached");
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        std::fs::write(dir.join(".git/HEAD"), "9f2b1c4d\n").expect("HEAD writes");
+        assert_eq!(branch(&dir).as_deref(), Some("detached"));
+    }
+
+    #[test]
+    fn a_worktree_follows_its_gitdir_pointer() {
+        let dir = scratch("worktree");
+        let real = dir.join("repo.git");
+        std::fs::create_dir_all(&real).expect("git dir");
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD writes");
+        std::fs::write(dir.join(".git"), "gitdir: repo.git\n").expect("pointer writes");
+        assert_eq!(branch(&dir).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_folder_outside_a_repository_has_no_branch() {
+        let dir = scratch("plain");
+        assert_eq!(branch(&dir), None);
+    }
+
+    #[test]
+    fn the_home_directory_is_shortened() {
+        let home = std::env::var_os("HOME").expect("a home");
+        let home = PathBuf::from(home);
+        assert_eq!(short_folder(&home), "~");
+        assert_eq!(short_folder(&home.join("Dev/eve")), "~/Dev/eve");
+        assert_eq!(short_folder(Path::new("/tmp/elsewhere")), "/tmp/elsewhere");
+    }
+}

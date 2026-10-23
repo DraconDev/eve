@@ -4236,6 +4236,190 @@ mod line_fit_tests {
 }
 
 #[cfg(test)]
+mod strip_state_tests {
+    use super::{display_width, StripState};
+
+    /// Every fact the state line can carry, all of them present.
+    fn full() -> StripState {
+        StripState {
+            folder: "~/Dev/eve".into(),
+            branch: "main".into(),
+            session: "parity".into(),
+            tokens_in: 12_300,
+            tokens_out: 4_500,
+            cost_micro: 12_000,
+            context_used: 12_300,
+            context_window: Some(200_000),
+        }
+    }
+
+    /// The state line says every fact it knows, in the reference
+    /// implementation's shapes: the branch in parentheses, the tokens
+    /// with their arrows, the cost in dollars, and the context as a
+    /// percentage of the window it fills.
+    #[test]
+    fn the_state_line_carries_every_fact_it_knows() {
+        assert_eq!(
+            full().line(),
+            "~/Dev/eve · (main) · parity · ↑12k ↓4.5k · $0.012 · 6.2%/200k"
+        );
+    }
+
+    /// An unknown fact leaves no label behind: the strip's rule for
+    /// the identity line is the strip's rule for the state line.
+    #[test]
+    fn an_unknown_fact_leaves_no_label_behind() {
+        let empty = StripState::default();
+        assert_eq!(empty.line(), "");
+        assert!(empty.is_empty());
+
+        // One fact at a time: each is the whole line when it is the
+        // only one there is.
+        let folder = StripState {
+            folder: "~/Dev/eve".into(),
+            ..StripState::default()
+        };
+        assert_eq!(folder.line(), "~/Dev/eve");
+        let branch = StripState {
+            branch: "main".into(),
+            ..StripState::default()
+        };
+        assert_eq!(branch.line(), "(main)");
+        let tokens = StripState {
+            tokens_in: 900,
+            ..StripState::default()
+        };
+        assert_eq!(tokens.line(), "↑900");
+        let cost = StripState {
+            cost_micro: 12_000,
+            ..StripState::default()
+        };
+        assert_eq!(cost.line(), "$0.012");
+    }
+
+    /// The gauge needs both halves: a context with no window to fill
+    /// says nothing, so it drops out rather than print a bare
+    /// percentage.
+    #[test]
+    fn the_gauge_needs_both_halves() {
+        let no_window = StripState {
+            context_used: 12_300,
+            ..StripState::default()
+        };
+        assert_eq!(
+            no_window.line(),
+            "",
+            "a context with no window says nothing"
+        );
+
+        let zero_window = StripState {
+            context_used: 12_300,
+            context_window: Some(0),
+            ..StripState::default()
+        };
+        assert_eq!(zero_window.line(), "", "a zero window is not a window");
+
+        let full_context = StripState {
+            context_used: 200_000,
+            context_window: Some(200_000),
+            ..StripState::default()
+        };
+        assert_eq!(full_context.line(), "100.0%/200k");
+    }
+
+    /// A narrow strip keeps the place and drops the spend: the
+    /// reference implementation's footer keeps the folder and the
+    /// branch on its own line and truncates the stats.
+    #[test]
+    fn the_state_line_drops_the_spend_before_the_place() {
+        let state = full();
+        // The whole line is 61 columns.
+        assert_eq!(display_width(&state.line()), 61);
+        // At 60 the gauge goes first.
+        assert_eq!(
+            state.line_fit(60),
+            "~/Dev/eve · (main) · parity · ↑12k ↓4.5k · $0.012"
+        );
+        // At 48 the cost goes with it.
+        assert_eq!(
+            state.line_fit(48),
+            "~/Dev/eve · (main) · parity · ↑12k ↓4.5k"
+        );
+        // At 39 the tokens go next.
+        assert_eq!(state.line_fit(39), "~/Dev/eve · (main) · parity");
+        // At 26 the session name goes, and the branch stays.
+        assert_eq!(state.line_fit(26), "~/Dev/eve · (main)");
+        // At 17 the branch goes and the folder is alone.
+        assert_eq!(state.line_fit(17), "~/Dev/eve");
+    }
+
+    /// A field is dropped whole: the state line never clips a word.
+    #[test]
+    fn the_state_line_drops_whole_fields() {
+        const FIELDS: [&str; 6] = [
+            "~/Dev/eve",
+            "(main)",
+            "parity",
+            "↑12k ↓4.5k",
+            "$0.012",
+            "6.2%/200k",
+        ];
+        let state = full();
+        for width in 0..=80 {
+            let fitted = state.line_fit(width);
+            for part in fitted.split(" · ") {
+                assert!(
+                    FIELDS.contains(&part) || part == "…/eve" || part == "eve",
+                    "at width {width} a field was clipped: {part:?} in {fitted:?}"
+                );
+            }
+            if width >= 3 {
+                assert!(
+                    display_width(&fitted) <= width,
+                    "at width {width} the line does not fit: {fitted:?}"
+                );
+            }
+        }
+    }
+
+    /// The folder is the last field to go, and when it is alone it
+    /// shortens from the head: a path's tail names the project.
+    #[test]
+    fn the_folder_shortens_from_the_head_when_it_is_alone() {
+        let state = StripState {
+            folder: "~/Dev/eve".into(),
+            ..StripState::default()
+        };
+        assert_eq!(state.line_fit(8), "…/eve");
+        assert_eq!(state.line_fit(3), "eve");
+    }
+
+    /// The token counts are written in the reference implementation's
+    /// shapes: whole numbers below a thousand, one decimal below ten
+    /// thousand, whole thousands below a million.
+    #[test]
+    fn the_token_counts_are_written_in_the_reference_shapes() {
+        let tokens = |in_: u64, out: u64| {
+            StripState {
+                tokens_in: in_,
+                tokens_out: out,
+                ..StripState::default()
+            }
+            .line()
+        };
+        assert_eq!(tokens(999, 0), "↑999");
+        assert_eq!(tokens(1_000, 0), "↑1.0k");
+        assert_eq!(tokens(9_999, 0), "↑10.0k");
+        assert_eq!(tokens(12_300, 4_500), "↑12k ↓4.5k");
+        assert_eq!(tokens(123_400, 0), "↑123k");
+        assert_eq!(tokens(1_234_000, 0), "↑1.2M");
+        assert_eq!(tokens(12_340_000, 0), "↑12M");
+        // One side billing nothing leaves no arrow for it.
+        assert_eq!(tokens(0, 42), "↓42");
+    }
+}
+
+#[cfg(test)]
 mod diff_view_tests {
     use super::DiffView;
 

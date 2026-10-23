@@ -335,4 +335,41 @@ mod tests {
         assert!(overlay(r#"{"rates":{"":{"prompt":1,"completion":2}}}"#).is_empty());
         assert!(overlay(r#"{}"#).is_empty());
     }
+
+    /// The overlay carries the registry's context windows beside its
+    /// prices: the gauge needs a window to fill, and the registry is
+    /// where the window is published.
+    #[test]
+    fn the_overlay_carries_the_context_windows() {
+        let over = overlay(
+            r#"{"rates":{"gpt-4o":{"prompt":1,"completion":2}},"windows":{"gpt-4o":128000}}"#,
+        );
+        assert_eq!(overlay_window("gpt-4o", &over), Some(128_000));
+        // Exact ids, case-insensitively, like the price rows.
+        assert_eq!(overlay_window("GPT-4O", &over), Some(128_000));
+        // A model the registry does not cover has an unknown window:
+        // a missing fact, never a guess.
+        assert_eq!(overlay_window("some-other-model", &over), None);
+    }
+
+    /// The two tables are independent: prices without windows, and
+    /// windows without prices, both decode.
+    #[test]
+    fn the_windows_and_the_prices_are_independent_tables() {
+        let priced = overlay(r#"{"rates":{"gpt-4o":{"prompt":1,"completion":2}}}"#);
+        assert_eq!(overlay_window("gpt-4o", &priced), None);
+        let windowed = overlay(r#"{"windows":{"gpt-4o":128000}}"#);
+        assert_eq!(overlay_window("gpt-4o", &windowed), Some(128_000));
+        let full = usage(1_000_000, 1_000_000);
+        assert_eq!(overlay_price("gpt-4o", &full, &windowed), None);
+    }
+
+    /// A malformed window row is skipped, not guessed at.
+    #[test]
+    fn a_malformed_window_row_is_skipped() {
+        let over = overlay(r#"{"windows":{"gpt-4o":"lots","other":0}}"#);
+        assert_eq!(overlay_window("gpt-4o", &over), None);
+        // A zero window is a number but not a window: it is skipped.
+        assert_eq!(overlay_window("other", &over), Some(0));
+    }
 }

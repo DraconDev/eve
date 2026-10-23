@@ -3404,6 +3404,26 @@ mod registry_tests {
     }
 
     #[test]
+    fn the_context_windows_come_from_the_registry_limits() {
+        let doc = br#"{"zai":{"models":{
+            "glm-5":{"cost":{"input":1.0,"output":2.0},"limit":{"context":200000,"output":8192}},
+            "glm-nolimit":{"cost":{"input":1.0,"output":2.0}},
+            "glm-zero":{"limit":{"context":0}},
+            "glm-strlimit":{"limit":{"context":"lots"}}
+        }}}"#;
+        let windows = extract_overlay_windows("zai", doc);
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_eq!(windows[0].id, "glm-5");
+        assert_eq!(windows[0].context_tokens, 200_000);
+        // A model with no limit, a zero limit, and a limit that is not
+        // a number have no window: an unknown window is a missing
+        // fact, never a guess.
+        // Other envelopes and providers yield nothing, never an error.
+        assert!(extract_overlay_windows("ghost", doc).is_empty());
+        assert!(extract_overlay_windows("zai", b"nope").is_empty());
+    }
+
+    #[test]
     fn cache_freshness_math() {
         // Inside the TTL: fresh. Boundary and past: stale.
         assert!(registry_cache_fresh(1000, 900, 200));
