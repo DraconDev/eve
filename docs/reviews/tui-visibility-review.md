@@ -173,17 +173,31 @@ y allow for this session / n deny: allow bash/run command=sleep 8 && printf 'ok\
 
 ### What the live row does not carry
 
-**A duration.** The frame's clock counts the frame's own repaints; it
-is not a reading of elapsed time. So a duration is still not in the
-frame, and a duration read anywhere else would be a second reading of
+**A duration — no longer.** The frame's clock counts the frame's own
+repaints; it is not a reading of elapsed time. So a duration was not in
+the frame, and a duration read anywhere else would be a second reading of
 the same fact, free to disagree with the frame. (The frame does
 refresh on a clock now — the provider's read yields, the supervisor's
 response wait yields, and the live row's marker moves while the model
 thinks or a child works (`docs/design/provider-v0.md`, "the read
 yields"; `docs/design/subprocess-supervision-v0.md`, "the wait
-yields") — so what is missing is the elapsed time, not the ticking.)
+yields") — so what was missing is the elapsed time, not the ticking.)
 The phase names the state, which is the part the operator cannot work
 out for themselves.
+
+The elapsed time is in the frame now, and the refusal's reason is the
+reason it went in that way: the **driver** owns the clock and pushes
+the reading into the frame when it draws, so the frame carries one
+reading of the elapsed time and the row reads that reading rather than
+reaching for a second one
+(`docs/design/tui-revival-v0.md`, "the run's live state"). The reading
+moves once a second — the frame is repainted many times a second while
+a run is live, and a number that changed that often would be a flicker
+rather than a reading — and it is whole seconds, so the number on the
+screen is the same number every time that second is shown.
+
+The phase says what is happening; the reading says how long it has
+been happening, which is the other half of "is it stuck?".
 
 ### What the plain surface does not gain
 

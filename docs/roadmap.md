@@ -81,6 +81,12 @@ sandboxed. The next phases are:
    shape rather than by colour — at a monochrome terminal as well, where
    the shipped theme's reversal carries what a background cannot
    (`docs/design/tui-revival-v0.md`, "the operator's message").
+   And the live row says how long the phase has been running: the
+   elapsed time is the frame's own reading of it, pushed in by the
+   driver that owns the clock, so the number on the screen and the
+   number the frame holds cannot disagree. It moves once a second, so a
+   row that is working says so without flickering
+   (`docs/design/tui-revival-v0.md`, "the run's live state").
    The next work
    is the reference implementation's remaining conveniences over the same
    terminal-neutral model — a word-wise editor, the `ctrl+g` external

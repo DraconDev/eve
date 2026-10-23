@@ -188,14 +188,28 @@ its time costs the surface a repaint too, and a stop pressed while it
 runs reaches the call (`docs/design/subprocess-supervision-v0.md`,
 "the wait yields").
 
-**No duration yet.** The clock counts repaints; it is not a reading
-of elapsed time. So the live line still carries no duration: the
-number a duration needs — how long this phase has been running — is
-not in the frame yet, and a duration read anywhere else would be a
-second reading of the same fact, free to disagree with the frame. The
-duration arrives when the frame carries the phase's own elapsed time,
-and it is a separate piece of work (`docs/reviews/tui-parity-audit.md`,
-F2's second half).
+**The duration.** The live line carries how long the current phase
+has been running: `streaming  mock-model  4.0s`. It is the frame's own
+reading of the elapsed time — the driver owns the clock and pushes the
+reading into the frame when it draws, so the frame carries one reading
+and the row reads that reading rather than reaching for a second one
+(`docs/reviews/tui-visibility-review.md`, "What the live row does not
+carry"). The clock counts repaints; the duration counts seconds, and
+the two say different things: the clock says the frame is working, and
+the duration says how long the operator has been waiting.
+
+The reading moves once a second, the way the reference implementation's
+one-second timer does, and it is whole seconds: the frame is repainted
+many times a second while a run is live, and a number that changed
+that often would be a flicker rather than a reading. A phase starts its
+own reading — the question is how long *this* step has been running, not
+how long the run has.
+
+The duration is written the way the reference implementation writes its
+durations: `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`. The
+live reading is whole seconds, so it reads `4.0s`; the settled call's
+own duration keeps the fraction
+(`docs/reviews/tui-parity-audit.md`, F8).
 
 ### What each call acted on
 
