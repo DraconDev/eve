@@ -1009,7 +1009,7 @@ mod tests {
         // banner's own field is applied when the banner is painted,
         // not here.
         let pairs: &[(&str, NamedColor, Option<NamedColor>)] = &[
-            ("user", NamedColor::White, Some(NamedColor::DarkGray)),
+            ("user", NamedColor::LightBlue, Some(NamedColor::Black)),
             ("assistant", NamedColor::White, None),
             ("system", NamedColor::Gray, None),
             ("call", NamedColor::LightBlue, None),
@@ -1035,7 +1035,7 @@ mod tests {
                 Some(NamedColor::LightRed),
             ),
             ("palette_foreign", NamedColor::Gray, None),
-            ("banner", NamedColor::White, Some(NamedColor::DarkGray)),
+            ("banner", NamedColor::White, Some(NamedColor::Black)),
         ];
         for (role, fg, bg) in pairs {
             let spec = merged

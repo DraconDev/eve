@@ -9,10 +9,13 @@
 # role below is the nearest of them.
 #
 # The canvas is the terminal's own ground — nothing paints it — so
-# every role is a bright foreground on it. The only fields are the
-# ones that must read as a field: the operator's message (a block, not
-# a tag), the banner, the approval question and the palette's selected
-# row.
+# every role is a bright foreground on it. The fields are the ones that
+# must read as a field, and they are the colours, not the greys: the
+# operator's message (a block, not a tag), the approval question, and
+# the palette's selected and destructive rows. The operator's field is
+# GitHub's *inset* canvas, a step below the page, not a mid grey: a
+# grey band would put the frame's dullest colour on the one row that
+# repeats.
 #
 # Grammar: one `role = { key = value, ... }` per line.
 # Keys: bold, italic, dim, underline, reverse (true/false), fg, bg.
@@ -29,17 +32,24 @@
 # not mention inherits the default table's colour, and an inherited
 # colour is a colour this theme did not choose.
 
-# Transcript — the operator's text is white on the raised field, the
-# assistant's is white on the canvas, and the system's is GitHub's
-# muted grey: the three are told apart by shape and by weight, not by
-# hue. The operator's background is what makes a long message a block:
-# without it, two long messages sit next to each other and are told
-# apart by a colour alone.
-user = { bold = true, fg = "white", bg = "darkgray" }
+# Transcript — the operator's own words wear GitHub's accent, the
+# assistant's are the plain foreground, and the system's are GitHub's
+# muted grey: the three are told apart by hue and by weight, and the
+# operator's message is still a block, because the field under it is
+# there even where the colour would do.
+#
+# The field is GitHub's *inset* canvas, not a grey slab: black on a
+# dark ground is a step below the canvas, the way GitHub's own user
+# panel is a step below its page. A mid grey would read as grey —
+# the transcript would be a wall of it — and the operator's message
+# is the one row that repeats.
+user = { bold = true, fg = "lightblue", bg = "black" }
 assistant = { fg = "white" }
 system = { italic = true, fg = "gray" }
 # The call's row is part of the transcript, so it is named here too:
-# left unnamed it would inherit the default table's cyan.
+# left unnamed it would inherit the default table's cyan. The accent
+# marks what is interactive: a call in flight, and the operator's own
+# words.
 call = { fg = "lightblue" }
 
 # Feedback banners — danger red and attention yellow, both on the
@@ -78,5 +88,8 @@ palette_destructive = { reverse = false, bold = true, fg = "black", bg = "lightr
 # Foreign rows stay quiet with plain grey instead of disappearing.
 palette_foreign = { fg = "gray" }
 
-# Generic banner base — the raised field both banner variants sit on.
-banner = { bold = true, fg = "white", bg = "darkgray" }
+# Generic banner base — the inset field both banner variants sit on,
+# the same one the operator's message sits on. The colour is what says
+# which notice it is: the danger red or the attention yellow, over the
+# frame's own ground.
+banner = { bold = true, fg = "white", bg = "black" }
