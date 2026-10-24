@@ -62,6 +62,7 @@ fn fleet_runs_on_imported_catalog() {
         &dir,
         &FleetSpec {
             sessions: 2,
+            concurrency: 2,
             turns_each: 8,
             tools,
             scripts: vec![call_script("shared-echo"), call_script("shared-echo")],
@@ -97,6 +98,7 @@ fn fleet_tampered_import_runs_local_only() {
         &dir,
         &FleetSpec {
             sessions: 2,
+            concurrency: 2,
             turns_each: 8,
             tools: vec!["local-only".to_string()],
             scripts: vec![call_script("shared-echo"), call_script("shared-echo")],

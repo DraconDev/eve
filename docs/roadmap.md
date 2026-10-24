@@ -240,11 +240,21 @@ fix, and the tasklist has been re-ranked to match:
    that promotes a worker that needs a human into an interactive
    session without leaving the table. Shipped: `eve fleet status
    --table` renders one aligned row per worker with its state
-   (`running`, `verifying`, `waiting-for-human`, `done`, `failed`),
-   and `eve fleet promote` opens the session that worker actually ran
-   — its own root, its own journal. What remains is the live half: the
-   rows are written when a worker finishes, so a worker that is still
-   running is not yet in the table.
+   (`queued`, `running`, `verifying`, `waiting-for-human`, `done`,
+   `failed`), and `eve fleet promote` opens the session that worker
+   actually ran — its own root, its own journal. The table is **live**:
+   every session is a row from the first moment, and `eve fleet run`
+   writes the rows file as the fleet moves, so a supervisor in another
+   shell watches the fleet it has now and not only the workers that
+   have finished.
+4. **A bounded fleet** — the pool width is the lever that turns "how
+   many agents can I run" from a question about the machine's memory
+   into a question about the operator's patience. Shipped:
+   `--concurrency` is how many workers may run at once; the briefs
+   queue and a worker takes the next one when it finishes, so the
+   fleet's resident cost is the pool's and not the session count's.
+   What remains is the worktree half: each brief wants its own
+   worktree, so a hundred agents do not fight over one `.git`.
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

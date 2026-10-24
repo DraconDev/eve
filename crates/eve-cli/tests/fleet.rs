@@ -91,6 +91,93 @@ fn fleet_status_on_a_virgin_dir_fails_loudly() {
     assert!(stderr.contains("fleet status: read"), "{stderr}");
 }
 
+/// The pool is the fleet's memory, and the operator sets it.
+///
+/// A fleet of a hundred agents is a hundred agents' worth of resident
+/// bytes when every one of them is open at once. `--concurrency` is
+/// the lever: the briefs queue and a worker takes the next one when it
+/// finishes.
+#[test]
+fn the_fleet_runs_with_a_bounded_pool() {
+    let dir = scratch("pool").join("fleet");
+    let dir_arg = dir.display().to_string();
+    let (ok, stdout, stderr) = run(
+        &[
+            "fleet",
+            "run",
+            "--dir",
+            &dir_arg,
+            "--sessions",
+            "4",
+            "--concurrency",
+            "1",
+        ],
+        &dir,
+    );
+    assert!(ok, "a bounded pool runs: {stdout} {stderr}");
+    // Every brief still ran: the pool bounds what is open at once, not
+    // what the fleet does.
+    for session in ["s-0", "s-1", "s-2", "s-3"] {
+        assert!(stdout.contains(session), "every brief ran: {stdout}");
+    }
+    assert!(
+        stdout.contains("state=done"),
+        "and every worker finished: {stdout}"
+    );
+
+    // The pool has its own bounds, refused before anything is written.
+    for count in ["0", "65"] {
+        let (ok, stdout, stderr) = run(
+            &["fleet", "run", "--dir", &dir_arg, "--concurrency", count],
+            &dir,
+        );
+        assert!(!ok, "concurrency={count} refuses: {stdout} {stderr}");
+        assert!(stderr.contains("--concurrency must be"), "{stderr}");
+    }
+}
+
+/// The rows are the fleet now, not only the workers that finished.
+///
+/// A queued worker — a brief the pool has not reached yet — is a row
+/// of its own, and it is **not** a failure: the table has to tell the
+/// operator which briefs are still waiting.
+#[test]
+fn a_queued_worker_is_a_row_and_not_a_failure() {
+    let dir = scratch("queued").join("fleet");
+    let dir_arg = dir.display().to_string();
+    // One worker, three briefs: the pool cannot open them all.
+    let (ok, stdout, stderr) = run(
+        &[
+            "fleet",
+            "run",
+            "--dir",
+            &dir_arg,
+            "--sessions",
+            "3",
+            "--concurrency",
+            "1",
+        ],
+        &dir,
+    );
+    assert!(ok, "the fleet runs: {stdout} {stderr}");
+
+    // The status file carries a row per session, and the states are
+    // the ones the fleet knows: a brief that has not had its turn is
+    // queued, and the counts for a worker the fleet cannot see are
+    // absent rather than zero.
+    let (ok, rows, stderr) = run(&["fleet", "status", "--dir", &dir_arg], &dir);
+    assert!(ok, "the rows render: {rows} {stderr}");
+    assert_eq!(
+        rows.lines().filter(|line| line.contains("state=")).count(),
+        3,
+        "one row per session: {rows}"
+    );
+    assert!(
+        !rows.contains("state=failed"),
+        "a queued worker is not a failure: {rows}"
+    );
+}
+
 /// The viewport: one row per worker, with the state that says what
 /// the operator should do next.
 #[test]

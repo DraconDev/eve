@@ -1078,7 +1078,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // into, and status reads persisted rows, not a journal.
             CommandSurface::Argv,
             "run a headless fleet of sessions; render its text rows",
-            "eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>",
+            "eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>",
         ),
         spec(
             CommandId::Cancel,

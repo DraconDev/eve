@@ -18,6 +18,9 @@ fn work_script(tool: &str) -> Vec<ScriptEvent> {
 fn spec(sessions: usize, tools: &[&str], tool: &str) -> FleetSpec {
     FleetSpec {
         sessions,
+        // The pool is as wide as the fleet: the fixtures want every
+        // session running at once.
+        concurrency: sessions,
         turns_each: 8,
         tools: tools.iter().map(|name| name.to_string()).collect(),
         scripts: (0..sessions).map(|_| work_script(tool)).collect(),
@@ -84,6 +87,7 @@ fn fleet_refuses_out_of_bound_session_counts() {
     let script = work_script("echo");
     let zero = FleetSpec {
         sessions: 0,
+        concurrency: 1,
         turns_each: 8,
         tools: tools.clone(),
         scripts: vec![script.clone()],
@@ -91,11 +95,37 @@ fn fleet_refuses_out_of_bound_session_counts() {
     assert!(spawn(&dir, &zero).is_err(), "zero sessions refused");
     let huge = FleetSpec {
         sessions: 65,
+        concurrency: 1,
         turns_each: 8,
-        tools,
-        scripts: vec![script],
+        tools: tools.clone(),
+        scripts: vec![script.clone()],
     };
     assert!(spawn(&dir, &huge).is_err(), "65 sessions refused");
+    // The pool has its own bounds: a fleet with no workers never runs,
+    // and a pool wider than the cap is a fleet that opens more than it
+    // should.
+    let no_workers = FleetSpec {
+        sessions: 2,
+        concurrency: 0,
+        turns_each: 8,
+        tools: tools.clone(),
+        scripts: vec![script.clone(), script.clone()],
+    };
+    assert!(
+        spawn(&dir, &no_workers).is_err(),
+        "a pool with no workers refused"
+    );
+    let wide_pool = FleetSpec {
+        sessions: 2,
+        concurrency: 65,
+        turns_each: 8,
+        tools,
+        scripts: vec![script.clone(), script.clone()],
+    };
+    assert!(
+        spawn(&dir, &wide_pool).is_err(),
+        "a pool wider than the cap refused"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -169,6 +199,7 @@ fn a_worker_whose_call_waited_for_a_human_reads_waiting_for_a_human() {
     ]];
     let spec = FleetSpec {
         sessions: 1,
+        concurrency: 1,
         turns_each: 8,
         tools: vec!["fleet/exec".to_string()],
         scripts,
@@ -211,6 +242,7 @@ fn a_worker_that_ran_out_of_turns_reads_verifying() {
     ]];
     let spec = FleetSpec {
         sessions: 1,
+        concurrency: 1,
         turns_each: 2,
         tools: vec!["fleet/echo".to_string()],
         scripts,
@@ -274,6 +306,92 @@ fn a_fleet_whose_briefs_do_not_match_its_workers_is_refused() {
     assert!(
         refusal.contains("briefs"),
         "the refusal names the briefs: {refusal:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The fleet's rows are the fleet *now*, not only the workers that
+/// happen to be running.
+///
+/// A pool is wider than one worker as often as not, and the briefs
+/// that have not had their turn are **queued** — a state of their
+/// own, not a failure and not a run. Every session is a row from the
+/// first moment, and the row says which of the three it is.
+#[test]
+fn every_session_is_a_row_from_the_start_and_a_queued_one_is_not_a_failure() {
+    let dir = scratch("queued");
+    let mut bounded = spec(4, &["echo"], "echo");
+    // One worker, four briefs: the fleet cannot open them all at
+    // once, which is the whole point of a pool.
+    bounded.concurrency = 1;
+    let (handle, mut observer) = spawn(&dir, &bounded).expect("spawn");
+    let queued = observer.poll();
+    assert_eq!(
+        queued.len(),
+        4,
+        "every session is a row before any worker starts: {queued:?}"
+    );
+    for report in &queued {
+        assert_eq!(
+            report.state(),
+            eve_fleet::WorkerState::Queued,
+            "a brief with no worker is queued: {report:?}"
+        );
+        assert!(
+            !report.counts_known(),
+            "and it has no counts to report: {report:?}"
+        );
+    }
+    handle.join();
+    let finished = observer.poll();
+    assert_eq!(finished.len(), 4, "still one row per session: {finished:?}");
+    for report in &finished {
+        assert_eq!(
+            report.state(),
+            eve_fleet::WorkerState::Done,
+            "every brief ran to the end: {report:?}"
+        );
+        assert!(
+            report.counts_known(),
+            "and the counts are known: {report:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The pool bounds what is open at once.
+///
+/// A fleet of a hundred agents is a hundred agents' worth of resident
+/// bytes when every one of them is open. The pool is the lever: the
+/// briefs queue and a worker takes the next one when it finishes.
+#[test]
+fn the_pool_bounds_the_workers_that_run_at_once() {
+    let dir = scratch("pool");
+    let mut bounded = spec(6, &["echo"], "echo");
+    bounded.concurrency = 2;
+    let (handle, mut observer) = spawn(&dir, &bounded).expect("spawn");
+    // While the fleet runs, no more than the pool's width may be
+    // running at once. The rows say which are running, so the widest
+    // running set is a fact the observer can answer.
+    let mut widest = 0;
+    for _ in 0..200 {
+        let rows = observer.poll();
+        let running = rows
+            .iter()
+            .filter(|row| row.state() == eve_fleet::WorkerState::Running)
+            .count();
+        widest = widest.max(running);
+        if handle.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    handle.join();
+    let rows = observer.poll();
+    assert_eq!(rows.len(), 6, "one row per session: {rows:?}");
+    assert!(
+        widest <= 2,
+        "the pool bounds the running workers: {widest} were running at once"
     );
     std::fs::remove_dir_all(&dir).ok();
 }

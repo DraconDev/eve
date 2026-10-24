@@ -6,10 +6,17 @@
 //! provider, and an echo executor. Sessions report home over an mpsc
 //! channel; a session that fails to open reports [`SessionReport`]
 //! with `opened: false` instead of wedging the observer.
+//!
+//! The workers are a **pool**, not one thread per session: the briefs
+//! queue and a worker takes the next one when it finishes, so the
+//! fleet's resident cost is the pool's and not the session count's.
+//! That is the difference between a fleet of a hundred agents and a
+//! machine that can hold a hundred agents.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use eve_core::ids::PluginId;
@@ -48,6 +55,19 @@ pub enum ScriptEvent {
 pub struct FleetSpec {
     /// Session count, capped at [`MAX_SESSIONS`].
     pub sessions: usize,
+    /// How many workers may run at once, capped at [`MAX_SESSIONS`].
+    ///
+    /// A fleet's memory is its pool's memory: sixty-four workers open
+    /// at once are sixty-four agents' worth of resident bytes at the
+    /// same moment, which is the thing a machine cannot hold. The
+    /// briefs queue instead, and a worker takes the next one when it
+    /// finishes — so the fleet's cost is the pool's cost, not the
+    /// session count's.
+    ///
+    /// The width is a cap, not a demand: a fleet of four with a pool
+    /// of eight runs four, and a pool wider than the fleet is the
+    /// fleet's own width.
+    pub concurrency: usize,
     /// Turn budget per session.
     pub turns_each: u32,
     /// Tool names every session commits.
@@ -69,6 +89,13 @@ pub struct FleetSpec {
 /// operator should do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerState {
+    /// The worker has not had its turn yet: the pool is full.
+    ///
+    /// A fleet with a pool has more briefs than workers, and a brief
+    /// that has not started is not a worker that failed. The two are
+    /// different rows, and a table that cannot tell them apart is a
+    /// table the operator cannot act on.
+    Queued,
     /// The run has not finished yet.
     Running,
     /// The run stopped without delivering a completed result — out of
@@ -90,6 +117,7 @@ impl WorkerState {
     /// The stable wire word for the state.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Running => "running",
             Self::Verifying => "verifying",
             Self::WaitingForHuman => "waiting-for-human",
@@ -128,8 +156,11 @@ impl SessionReport {
     /// is **verifying** — the work is unfinished and unproven, which
     /// is not the same as broken.
     pub fn state(&self) -> WorkerState {
-        if !self.opened || self.error.is_some() {
+        if self.error.is_some() {
             return WorkerState::Failed;
+        }
+        if !self.opened {
+            return WorkerState::Queued;
         }
         if self.calls_denied > 0 {
             return WorkerState::WaitingForHuman;
@@ -140,22 +171,54 @@ impl SessionReport {
             Some(_) => WorkerState::Verifying,
         }
     }
+
+    /// Whether the fleet knows this worker's counts yet.
+    ///
+    /// A queued worker has done nothing and a running worker has done
+    /// something the fleet cannot see, so a count of zero for either
+    /// is a false zero. The counts are known once the run has an
+    /// outcome, and they are known to be whatever the loop reported
+    /// before it stopped when the run broke.
+    pub fn counts_known(&self) -> bool {
+        self.outcome.is_some() || self.error.is_some()
+    }
 }
 
 /// The single observer over every fleet session.
 pub struct FleetObserver {
     _private: (),
     rx: Receiver<SessionReport>,
+    /// The latest report per session, in session order.
+    ///
+    /// A worker reports three times — queued, running, and its
+    /// outcome — so the observer keeps the latest of each rather than
+    /// the stream. What a caller wants is the fleet's rows, not its
+    /// history.
+    latest: Vec<SessionReport>,
 }
 
 impl FleetObserver {
-    /// Drains every report that has arrived; never blocks.
+    /// The fleet's current rows, one per session, in session order;
+    /// never blocks.
+    ///
+    /// The rows are the fleet as it is now: a session that has not
+    /// had its turn yet is **queued**, one that is running says so,
+    /// and one that has finished carries its outcome. A caller that
+    /// wants to know what changed can compare two polls.
     pub fn poll(&mut self) -> Vec<SessionReport> {
-        let mut out = Vec::new();
         while let Ok(report) = self.rx.try_recv() {
-            out.push(report);
+            match self
+                .latest
+                .iter_mut()
+                .find(|row| row.session == report.session)
+            {
+                Some(row) => *row = report,
+                None => self.latest.push(report),
+            }
         }
-        out
+        self.latest
+            .sort_by(|left, right| left.session.cmp(&right.session));
+        self.latest.clone()
     }
 }
 
@@ -185,6 +248,16 @@ impl FleetHandle {
         for thread in self.threads {
             let _ = thread.join();
         }
+    }
+
+    /// Whether every worker has finished.
+    ///
+    /// A caller that watches a fleet needs to know when the last brief
+    /// is done without blocking on the join: the rows are a view of
+    /// the fleet, and a view that only appears after the last worker
+    /// stops is not a view of a running fleet.
+    pub fn is_finished(&self) -> bool {
+        self.threads.iter().all(|thread| thread.is_finished())
     }
 }
 
@@ -263,17 +336,6 @@ fn session_catalog(tools: &[String]) -> Result<ToolCatalog, String> {
         })
         .collect();
     ToolCatalog::build(&registry, descriptors).map_err(|e| format!("catalog: {e}"))
-}
-
-fn run_one(
-    spec: &FleetSpec,
-    root: PathBuf,
-    name: String,
-    script: Vec<ScriptEvent>,
-    tx: Sender<SessionReport>,
-) {
-    let report = run_one_inner(spec, &root, &name, &script);
-    let _ = tx.send(report);
 }
 
 fn run_one_inner(
@@ -387,15 +449,28 @@ fn to_session_report(name: &str, report: RunReport) -> SessionReport {
     }
 }
 
-/// Spawns the fleet: one thread per session, one observer for all of
-/// them. Session `i` is named `s-{i}` under `dir` and runs its own
-/// brief — `spec.scripts[i]`. Returns the join handle plus the
-/// observer; reports arrive as sessions finish.
+/// Spawns the fleet: a bounded pool of workers over a queue of
+/// briefs, and one observer for all of them. Session `i` is named
+/// `s-{i}` under `dir` and runs its own brief — `spec.scripts[i]`.
+///
+/// Returns the join handle plus the observer. Reports arrive as the
+/// fleet moves: every session is **queued** before the first worker
+/// starts, **running** when its worker picks it up, and carries its
+/// outcome when it finishes. The observer therefore sees a fleet, not
+/// a set of workers that happen to be running.
 pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver), String> {
     if spec.sessions == 0 || spec.sessions > MAX_SESSIONS {
         return Err(format!(
             "fleet sessions {} outside 1..={}",
             spec.sessions, MAX_SESSIONS
+        ));
+    }
+    // A pool with no workers is a fleet that never runs, and a pool
+    // wider than the cap is a fleet that opens more than it should.
+    if spec.concurrency == 0 || spec.concurrency > MAX_SESSIONS {
+        return Err(format!(
+            "fleet concurrency {} outside 1..={}",
+            spec.concurrency, MAX_SESSIONS
         ));
     }
     // One brief per worker: a fleet that repeats a brief is a fixture
@@ -410,21 +485,58 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("fleet dir: {e}"))?;
     let (tx, rx) = mpsc::channel();
-    let mut threads = Vec::with_capacity(spec.sessions);
-    for i in 0..spec.sessions {
+    // Every session exists as a row before any worker starts: the
+    // loop opens (never creates) its journal dir, so every root is
+    // created here, and a missing dir can never read as an open
+    // failure mid-run.
+    for index in 0..spec.sessions {
+        std::fs::create_dir_all(dir.join(format!("s-{index}")))
+            .map_err(|e| format!("fleet root s-{index}: {e}"))?;
+    }
+    // And every session is queued before any worker starts, so the
+    // table is a view of the fleet rather than of the workers that
+    // happen to be running.
+    for index in 0..spec.sessions {
+        let _ = tx.send(queued_report(&format!("s-{index}")));
+    }
+    // The briefs queue: the pool takes from it, and a worker that
+    // finishes takes the next one. The fleet's resident cost is the
+    // pool's, not the session count's.
+    let briefs: Vec<(usize, Vec<ScriptEvent>)> = spec
+        .scripts
+        .iter()
+        .enumerate()
+        .map(|(index, script)| (index, script.clone()))
+        .collect();
+    let queue = Arc::new(Mutex::new(briefs));
+    let workers = spec.concurrency.min(spec.sessions);
+    let mut threads = Vec::with_capacity(workers);
+    for worker in 0..workers {
         let spec = spec.clone();
         let tx = tx.clone();
-        let root = dir.join(format!("s-{i}"));
-        // The loop opens (never creates) its journal dir: every root
-        // exists before any thread starts, so a missing dir can never
-        // read as an open failure mid-run.
-        std::fs::create_dir_all(&root).map_err(|e| format!("fleet root s-{i}: {e}"))?;
-        let name = format!("s-{i}");
-        let script = spec.scripts[i].clone();
+        let queue = Arc::clone(&queue);
+        let dir = dir.to_path_buf();
         threads.push(
             std::thread::Builder::new()
-                .name(name.clone())
-                .spawn(move || run_one(&spec, root, name, script, tx))
+                .name(format!("fleet-{worker}"))
+                .spawn(move || {
+                    loop {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .pop();
+                        let Some((index, script)) = next else {
+                            break;
+                        };
+                        let name = format!("s-{index}");
+                        let root = dir.join(&name);
+                        // The worker is running: the table says so
+                        // before it finishes.
+                        let _ = tx.send(running_report(&name));
+                        let report = run_one_inner(&spec, &root, &name, &script);
+                        let _ = tx.send(report);
+                    }
+                })
                 .map_err(|e| format!("spawn: {e}"))?,
         );
     }
@@ -434,6 +546,45 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
             threads,
             _private: (),
         },
-        FleetObserver { rx, _private: () },
+        FleetObserver {
+            rx,
+            latest: Vec::new(),
+            _private: (),
+        },
     ))
+}
+
+/// A session that has not had its turn yet.
+///
+/// The pool is full, which is not a failure and not a run: the row
+/// says queued and carries no counts, because nothing has happened in
+/// it to count.
+fn queued_report(name: &str) -> SessionReport {
+    SessionReport {
+        session: name.to_string(),
+        opened: false,
+        outcome: None,
+        turns_completed: 0,
+        calls_settled: 0,
+        calls_failed: 0,
+        calls_denied: 0,
+        error: None,
+    }
+}
+
+/// A session whose worker has started and has not finished.
+///
+/// Its counts are the ones the fleet cannot see yet, so the row shows
+/// none rather than a zero it would be inventing.
+fn running_report(name: &str) -> SessionReport {
+    SessionReport {
+        session: name.to_string(),
+        opened: true,
+        outcome: None,
+        turns_completed: 0,
+        calls_settled: 0,
+        calls_failed: 0,
+        calls_denied: 0,
+        error: None,
+    }
 }

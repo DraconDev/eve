@@ -29,6 +29,14 @@ use eve_fleet::{FleetSpec, RunOutcome, ScriptEvent, SessionReport, WorkerState};
 /// Session count when `--sessions` is absent: enough to show the
 /// observer multiplexing, small enough to stay instant.
 const DEFAULT_SESSIONS: usize = 4;
+/// How many workers may run at once when `--concurrency` is absent.
+///
+/// The pool is the fleet's memory: a hundred workers open at once are
+/// a hundred agents' worth of resident bytes at the same moment, and
+/// that is the thing a machine cannot hold. The default is the
+/// default session count, so the small fleet nobody asked to be
+/// bounded still runs the way it always did.
+const DEFAULT_CONCURRENCY: usize = 4;
 /// Turn budget per session when `--turns` is absent.
 const DEFAULT_TURNS: u32 = 4;
 /// Fixture tool every session commits when `--tools` is absent.
@@ -36,7 +44,7 @@ const DEFAULT_TOOL: &str = "fleet/echo";
 /// Persisted rows beside the `s-{i}` session roots.
 const STATUS_FILE: &str = "fleet-status.tsv";
 
-const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>";
+const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>";
 
 /// What one invocation of `eve fleet` is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +76,8 @@ pub(crate) struct Plan {
     pub(crate) dir: PathBuf,
     /// Session count (`run` only).
     pub(crate) sessions: usize,
+    /// How many workers may run at once (`run` only).
+    pub(crate) concurrency: usize,
     /// Turn budget per session (`run` only).
     pub(crate) turns: u32,
     /// Fixture tool names every session commits (`run` only).
@@ -93,6 +103,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut positional: Vec<String> = Vec::new();
     let mut dir: Option<String> = None;
     let mut sessions = DEFAULT_SESSIONS;
+    let mut concurrency = DEFAULT_CONCURRENCY;
     let mut turns = DEFAULT_TURNS;
     let mut tools: Option<Vec<String>> = None;
     let mut table = false;
@@ -132,6 +143,24 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                 if sessions == 0 || sessions > eve_fleet::MAX_SESSIONS {
                     return Err(format!(
                         "--sessions must be 1..={}; {USAGE}",
+                        eve_fleet::MAX_SESSIONS
+                    ));
+                }
+            }
+            "--concurrency" => {
+                if verb != Verb::Run {
+                    return Err(format!("--concurrency does not apply to status; {USAGE}"));
+                }
+                index += 1;
+                let Some(count) = args.get(index) else {
+                    return Err(format!("--concurrency needs a count; {USAGE}"));
+                };
+                concurrency = count
+                    .parse()
+                    .map_err(|_| format!("--concurrency needs a number; {USAGE}"))?;
+                if concurrency == 0 || concurrency > eve_fleet::MAX_SESSIONS {
+                    return Err(format!(
+                        "--concurrency must be 1..={}; {USAGE}",
                         eve_fleet::MAX_SESSIONS
                     ));
                 }
@@ -201,6 +230,7 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
         verb,
         dir: PathBuf::from(dir),
         sessions,
+        concurrency,
         turns,
         tools: tools.unwrap_or_else(|| vec![DEFAULT_TOOL.to_string()]),
         table,
@@ -235,6 +265,12 @@ fn parse_outcome(word: &str) -> Result<Option<RunOutcome>, String> {
 /// The row carries the worker's **state** — the one word that says
 /// what the operator should do next — beside the counters.
 pub(crate) fn render_row(report: &SessionReport) -> String {
+    let state = report.state();
+    // A queued worker has not had its turn yet: the pool is full,
+    // which is not a failure and not a run.
+    if state == WorkerState::Queued {
+        return format!("{} queued state={}", report.session, state.as_str());
+    }
     if !report.opened {
         return format!(
             "{} NOT-OPENED state={} error={}",
@@ -243,15 +279,23 @@ pub(crate) fn render_row(report: &SessionReport) -> String {
             report.error.as_deref().unwrap_or("unknown")
         );
     }
+    // The counts are the fleet's to know or not to know: a worker
+    // that is still running has done calls the fleet cannot see, and
+    // a zero for those is a number the table would be inventing.
+    let counts = if report.counts_known() {
+        format!(
+            "turns={} settled={} failed={} denied={}",
+            report.turns_completed, report.calls_settled, report.calls_failed, report.calls_denied
+        )
+    } else {
+        "turns=- settled=- failed=- denied=-".to_string()
+    };
     format!(
-        "{} opened outcome={} state={} turns={} settled={} failed={} denied={}",
+        "{} opened outcome={} state={} {}",
         report.session,
         outcome_word(&report.outcome),
-        report.state().as_str(),
-        report.turns_completed,
-        report.calls_settled,
-        report.calls_failed,
-        report.calls_denied
+        state.as_str(),
+        counts
     )
 }
 
@@ -269,7 +313,10 @@ pub(crate) fn render_table(reports: &[SessionReport], dir: &Path) -> String {
     let mut rows: Vec<[String; 7]> = Vec::with_capacity(reports.len());
     for report in reports {
         let state = report.state();
-        let note = if !report.opened {
+        let note = if state == WorkerState::Queued {
+            // Nothing to say about a worker that has not started.
+            "-".to_string()
+        } else if !report.opened {
             report
                 .error
                 .clone()
@@ -283,13 +330,23 @@ pub(crate) fn render_table(reports: &[SessionReport], dir: &Path) -> String {
         } else {
             report.error.clone().unwrap_or_else(|| "-".to_string())
         };
+        // The counts are "-" while the fleet cannot see them: a
+        // running worker has done calls the table has no count for,
+        // and a zero there would be a number the table invented.
+        let count = |value: u32| {
+            if report.counts_known() {
+                value.to_string()
+            } else {
+                "-".to_string()
+            }
+        };
         rows.push([
             report.session.clone(),
             state.as_str().to_string(),
-            report.turns_completed.to_string(),
-            report.calls_settled.to_string(),
-            report.calls_failed.to_string(),
-            report.calls_denied.to_string(),
+            count(report.turns_completed),
+            count(report.calls_settled),
+            count(report.calls_failed),
+            count(report.calls_denied),
             note,
         ]);
     }
@@ -537,6 +594,7 @@ fn smoke_script(tools: &[String]) -> Vec<ScriptEvent> {
 fn run_fleet(plan: &Plan) -> i32 {
     let spec = FleetSpec {
         sessions: plan.sessions,
+        concurrency: plan.concurrency,
         turns_each: plan.turns,
         tools: plan.tools.clone(),
         // One brief per worker. The fixture's brief is the same for
@@ -554,9 +612,29 @@ fn run_fleet(plan: &Plan) -> i32 {
             return 2;
         }
     };
+    // The rows are a view of the fleet *while it runs*: the status
+    // file is written as the fleet moves, so a supervisor watching
+    // from another shell sees the workers it has now — queued,
+    // running, waiting — and not only the ones that will be left when
+    // the last brief finishes.
+    let mut previous: Vec<SessionReport> = Vec::new();
+    loop {
+        let rows = observer.poll();
+        if rows != previous {
+            previous = rows.clone();
+            if let Err(error) = persist_reports(&plan.dir, &rows) {
+                eprintln!("{error}");
+                return 1;
+            }
+        }
+        if handle.is_finished() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     handle.join();
+    // The fleet's last word, after every worker has stopped.
     let mut reports = observer.poll();
-    // poll() drains arrival order; rows render in session order.
     reports.sort_by(|a, b| a.session.cmp(&b.session));
     if let Err(error) = persist_reports(&plan.dir, &reports) {
         eprintln!("{error}");

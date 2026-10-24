@@ -145,18 +145,40 @@ code (`share_round_trips_export_verify_and_import`,
 ## Operator surface (`eve fleet run|status|promote`)
 
 The library spawns and observes; the CLI is the operator's hands.
-`eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]`
+`eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b]`
 spawns the fleet (default 4 sessions, 4 turns each, one `fleet/echo`
-fixture tool), joins every session thread, persists each
-`SessionReport` as a row in `<dir>/fleet-status.tsv`, and prints the
-same rows plus a summary line. `eve fleet status --dir <dir>`
-re-reads the persisted rows without touching a journal — an
-inspection never materialises a fleet. Exit 0 is every session
-opened clean, 1 is a run with a failure (or a read that failed), 2
-is a refusal that wrote nothing. Covered end to end with no
-frontend code
+fixture tool), watches it while it runs, persists each `SessionReport`
+as a row in `<dir>/fleet-status.tsv`, and prints the same rows plus a
+summary line. `eve fleet status --dir <dir>` re-reads the persisted
+rows without touching a journal — an inspection never materialises a
+fleet. Exit 0 is every session opened clean, 1 is a run with a failure
+(or a read that failed), 2 is a refusal that wrote nothing. Covered end
+to end with no frontend code
 (`fleet_run_renders_one_row_per_session_and_status_replays_them`
 plus refusal and virgin-dir negatives).
+
+### The pool
+
+`--concurrency` is how many workers may run at once. The briefs queue
+and a worker takes the next one when it finishes, so the fleet's
+resident cost is the **pool's** and not the session count's.
+
+That is the whole point of the flag. A fleet of a hundred agents is a
+hundred agents' worth of resident bytes when every one of them is open
+at the same moment, and that is the thing a machine cannot hold. The
+pool is the lever that turns "how many agents can I run" from a
+question about the machine's memory into a question about the
+operator's patience.
+
+The width is a cap, not a demand: a fleet of four with a pool of eight
+runs four, and a pool wider than the fleet is the fleet's own width.
+A pool of zero is refused — a fleet with no workers is a fleet that
+never runs — and so is a pool wider than `MAX_SESSIONS`.
+
+What is still missing is the other half of the same problem: each
+brief wants **its own worktree**, so a hundred agents do not fight
+over one `.git` and its `index.lock`. That is the next slice, and the
+pool is what makes it affordable to add.
 
 ### The state machine
 
@@ -167,6 +189,7 @@ next. `SessionReport::state()` derives it:
 | --- | --- |
 | `failed` | the session never opened, or the run broke |
 | `waiting-for-human` | a call the policy asked about went unanswered — in a headless fleet, nobody answers, so the worker is left waiting for a person |
+| `queued` | the brief has not had its turn yet — the pool is full. This is not a failure and not a run |
 | `running` | the run has not finished yet |
 | `done` | the run completed |
 | `verifying` | the run stopped without delivering — out of turns, out of budget, or cancelled. The work is unfinished and unproven, which is not the same as broken |
@@ -174,6 +197,22 @@ next. `SessionReport::state()` derives it:
 The order of the answers is the order of the operator's questions: a
 denial outranks the run's own completion, because the denial is the
 thing that needs a person even when the turn ended.
+
+### The rows are the fleet now
+
+Every session is a row from the first moment: **queued** before a
+worker picks it up, **running** while it runs, and carrying its
+outcome when it finishes. `FleetObserver::poll()` returns the fleet's
+current rows — one per session, the latest of each — so a caller
+watches a fleet rather than a stream of events it has to fold.
+
+`eve fleet run` writes `<dir>/fleet-status.tsv` as the fleet moves, so
+a supervisor in another shell sees the workers it has now and not only
+the ones that will be left when the last brief finishes.
+
+The counters are `-` while the fleet cannot see them. A running worker
+has done calls the fleet has no count for, and a zero there would be a
+number the table invented: absent is not zero.
 
 ### The viewport
 
@@ -215,13 +254,22 @@ needs a human, so the operator never leaves the viewport to find it.
   worker reads `done` and a broken one `failed`
   (`a_finished_worker_reads_done_and_a_broken_one_reads_failed`); and
   a fleet whose briefs do not match its workers is refused
-  (`a_fleet_whose_briefs_do_not_match_its_workers_is_refused`).
+  (`a_fleet_whose_briefs_do_not_match_its_workers_is_refused`); every
+  session is a row from the start and a brief with no worker is
+  **queued**, not failed
+  (`every_session_is_a_row_from_the_start_and_a_queued_one_is_not_a_failure`);
+  and the pool bounds the workers that run at once
+  (`the_pool_bounds_the_workers_that_run_at_once`).
 - `crates/eve-cli/tests/fleet.rs` — the shipped binary: the viewport
   shows one row per worker with its state
   (`the_fleet_table_shows_one_row_per_worker_with_its_state`), and
   promotion opens the session the worker actually ran — its own root,
   with its own journal
-  (`promoting_a_worker_opens_the_session_it_actually_ran`).
+  (`promoting_a_worker_opens_the_session_it_actually_ran`); the fleet
+  runs with a bounded pool and the pool's own bounds are refused
+  (`the_fleet_runs_with_a_bounded_pool`), and a queued worker is a row
+  and not a failure
+  (`a_queued_worker_is_a_row_and_not_a_failure`).
 - `crates/eve-cli/src/fleet.rs` — the argv grammar: `--table` belongs
   to `status` and a session to `promote`
   (`plan_takes_a_table_only_for_status_and_a_session_only_for_promote`),
