@@ -3,6 +3,12 @@
 //! binary. Only ever runs those three verbs with lock-free,
 //! pager-free, prompt-free flags; approval-before-dispatch is the
 //! boundary. See `docs/design/git-plugin-v0.md`.
+//!
+//! The crate also owns the **worktree** side of git
+//! ([`worktree`]): one working tree per agent, so a hundred agents do
+//! not fight over one `.git` and its `index.lock`. That side is a
+//! library the CLI drives, not a plugin method: a session does not get
+//! to make worktrees for itself.
 
 use eve_plugin_api::approval::{ParamField, ParamKind, ParamSchema, ToolDescriptor};
 use eve_plugin_api::registry::{Contribution, ContributionKind, PluginManifest};
@@ -16,6 +22,8 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub mod worktree;
 
 /// Methods served by this plugin.
 pub const METHODS: [&str; 3] = ["git/status", "git/diff", "git/log"];
@@ -381,7 +389,12 @@ fn start_held(
 /// run until the child exited, which is exactly what the deadline waits
 /// for. The status wait and the pumps are then bounded rather than joined,
 /// so no surviving helper can hold the call open.
-fn run_git(git: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, RpcError> {
+pub(crate) fn run_git(
+    git: &Path,
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, RpcError> {
     let mut command = std::process::Command::new(git);
     // Held across spawn (see `start_held`): the binding outlives
     // `spawn` below, so the child enters the checked directory

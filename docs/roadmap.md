@@ -264,8 +264,11 @@ fix, and the tasklist has been re-ranked to match:
    `--concurrency` is how many workers may run at once; the briefs
    queue and a worker takes the next one when it finishes, so the
    fleet's resident cost is the pool's and not the session count's.
-   What remains is the worktree half: each brief wants its own
-   worktree, so a hundred agents do not fight over one `.git`.
+   What remains is the fleet *using* it: `eve worktree add|list|merge|remove`
+   gives each agent its own working tree beside the repository, on its own
+   `eve/<name>` branch, and merges the work back — safely, or not at all. The
+   pool's workers are scripted fixtures that never touch a repository, so they
+   have nothing to isolate yet.
 5. **A separated draft** — what the operator types while a run works
    is visible while they type it, and `Enter` hands it to a bounded
    queue that belongs to the running turn. A message past the bound is
@@ -290,6 +293,16 @@ fix, and the tasklist has been re-ranked to match:
    token, so a session that restarts does not deliver the same message
    twice, and a message it never delivered is still owed. A steered message
    is a prompt, never a command. (`docs/design/steer-inbox-v0.md`.)
+7. **One working tree per agent** — a hundred agents on one repository do not
+   merely overwrite each other's files; they contend for the same index, the
+   same `.git/index.lock` and the same branch, and the contention shows up as
+   an agent's commit failing for a reason that has nothing to do with the
+   agent's work. Shipped: `eve worktree add|list|merge|remove` gives each
+   agent its own working tree **beside** the repository (a directory inside it
+   is untracked noise in its own status), on its own `eve/<name>` branch, and
+   merges the work back — refused before it starts over uncommitted changes,
+   aborted and named when it conflicts, so the repository is left as it was
+   found. (`docs/design/worktree-v0.md.`)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

@@ -7608,6 +7608,10 @@ impl ChatSession {
             // inside the session it would steer is a category error: the
             // session cannot steer itself from the inside.
             | CommandId::Steer
+            // A worktree is made *for* a session, before it starts.
+            // Typing `/worktree` inside a live session is a category
+            // error: the session it would prepare is the one running.
+            | CommandId::Worktree
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -15757,7 +15761,7 @@ mod tests {
             vec![
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
                 "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
-                "web", "worker"
+                "web", "worker", "worktree"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \

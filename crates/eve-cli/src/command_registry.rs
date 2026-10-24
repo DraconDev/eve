@@ -102,6 +102,10 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "a steer speaks to *another* session's run; the supervisor lives at a shell: run `eve steer` there",
     ),
     (
+        CommandId::Worktree,
+        "a worktree is made for a session, by the supervisor that owns it; the session it is made for is the thing being set up, so it is made at a shell: run `eve worktree` there",
+    ),
+    (
         CommandId::Exec,
         "a one-shot headless turn from inside a live session is a category error: run `eve exec` at a shell",
     ),
@@ -230,6 +234,7 @@ pub enum CommandId {
     Queue,
     Events,
     Steer,
+    Worktree,
     Mcp,
     Share,
 }
@@ -287,6 +292,7 @@ impl CommandId {
             Self::Queue => "queue",
             Self::Events => "events",
             Self::Steer => "steer",
+            Self::Worktree => "worktree",
             Self::Mcp => "mcp",
             Self::Share => "share",
         }
@@ -1164,6 +1170,17 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve steer --dir <session-root> --session <id> <message>",
         ),
         spec(
+            CommandId::Worktree,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a worktree is made *for* a session
+            // that has not started yet, and a session cannot make its
+            // own working tree from the inside.
+            CommandSurface::Argv,
+            "give an agent its own working tree, so agents do not fight over one repository",
+            "eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]",
+        ),
+        spec(
             CommandId::Mcp,
             &[],
             CommandCategory::Session,
@@ -1300,6 +1317,14 @@ fn spec(
         // it is addressed to and by nobody else.
         CommandId::Steer => (
             "--dir <session-root> --session <id> <message>",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and not destructive to the repository: a worktree
+        // adds a working tree beside it and a branch under `eve/`, and
+        // the merge it offers is refused rather than forced.
+        CommandId::Worktree => (
+            "<add|list|merge|remove> [--project <dir>] [--name <name>]",
             CommandTrust::Builtin,
             false,
         ),
@@ -1607,7 +1632,7 @@ mod tests {
             [
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
                 "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
-                "web", "worker",
+                "web", "worker", "worktree",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

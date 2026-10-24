@@ -33,6 +33,7 @@ mod steer;
 mod stop;
 mod tui;
 mod turn;
+mod worktree;
 
 use eve_cli::command_registry::{CommandError, CommandId, CommandRegistry, InvocationSource};
 use std::path::Path;
@@ -88,6 +89,7 @@ fn usage() -> ! {
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]");
     eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]");
     eprintln!("       eve steer --dir <session-root> --session <id> <message>");
+    eprintln!("       eve worktree <add|list|merge|remove> [--project <dir>] [--name <name>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
     eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
     eprintln!("prompt loop when it is not on a terminal); `eve chat` is the plain loop by name");
@@ -307,6 +309,7 @@ fn main() {
         CommandId::Queue => queue::run(args.collect()),
         CommandId::Events => events::run(args.collect()),
         CommandId::Steer => steer::run(args.collect()),
+        CommandId::Worktree => worktree::run(args.collect()),
         CommandId::Fleet => fleet::run(args.collect()),
         CommandId::Fanout => {
             let rest: Vec<String> = args.collect();

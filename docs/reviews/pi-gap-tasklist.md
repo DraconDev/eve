@@ -79,7 +79,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve ships 52 commands where Pi ships 24 built-ins — but **20 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The commands | **About level on reach, behind on count.** Eve ships 53 commands where Pi ships 24 built-ins — but **21 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -150,10 +150,10 @@ spawned only for the ~10% that fail or need a person.
 | 1 | **G10** the event stream *(landed — read and write)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, and `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working. What is left of G10 is **RPC on top of it** — a general command surface over a live session, which is Pi's shape rather than Eve's. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
-| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
+| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. **The worktree half has landed**: `eve worktree add\|list\|merge\|remove` gives each agent its own working tree beside the repository, on its own `eve/<name>` branch, and merges the work back — safely, or not at all. What remains is the *journal* half: a session's own history forked into another (`/tree`, `/fork`). |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
 | 6 | **G6** steering and the queued follow-up *(new — landed)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. What remains is the queue's own visible row. |
-| 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. What remains is the **worktree** half: each brief wants its own worktree, so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). |
+| 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. The **worktree** half has landed as a mechanism — `eve worktree` gives a worker its own working tree, so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). What remains is the fleet *using* it: the fleet's workers are scripted fixtures that never touch a repository, so the pool has nothing to isolate yet. |
 | 8 | **G16** a contributed provider | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. |
 | 9 | **G5** compaction summarises | a worker that forgets its own decision is a worker that repeats it. |
 | 10 and below | **G1–G3, G7, G9, G11–G15, G17** | real, and worth doing — but they are *single-session ergonomics*, and they are not the bottleneck. |
@@ -365,20 +365,20 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty of fifty-two commands cannot be typed in a session
+### G4. Twenty-one of fifty-three commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 52 commands,
-each tagged with a surface. Counted from that output: **20 are
+**What Eve does.** The shipped binary's own `--help` prints 53 commands,
+each tagged with a surface. Counted from that output: **21 are
 `surface=argv`, 7 are `surface=argv+session`, 25 are `surface=session`**.
-The 20 argv-only commands are `/plugin`, `/skills`, `/auth`,
+The 21 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
 `/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/tui`,
-`/version`, `/web` and `/worker`.
+`/version`, `/web`, `/worker` and `/worktree`.
 
 **Landed, first slice.** Every argv-only command now carries a
 **recorded decision** — why it cannot be typed in a session and where
@@ -396,9 +396,9 @@ ledger and the session form reads *this* session's own — the one the
 operator is looking at when they ask what it has cost.
 
 The rest are decided, not excused. `/run`, `/worker`, `/exec`,
-`/queue`, `/fleet`, `/events`, `/steer`, `/replay` and `/eval` drive
-*another* session or journal, and typing them inside a live one is a
-category error. `/goals`, `/models` and `/list` have an in-session form
+`/queue`, `/fleet`, `/events`, `/steer`, `/worktree`, `/replay` and
+`/eval` drive *another* session or journal, and typing them inside a
+live one is a category error. `/goals`, `/models` and `/list` have an in-session form
 already (`/goal`, `/model`, `/resume`), and the shell form does
 something the session's cannot — the goal ledger's repair path, a
 named provider's catalogue, an arbitrary segments directory.
