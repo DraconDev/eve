@@ -231,6 +231,13 @@ fix, and the tasklist has been re-ranked to match:
    views of a journal, never a second truth
    (`docs/design/headless-queue-run-v0.md`,
    `docs/design/session-event-stream-v0.md`).
+   The **live half** ships too: `eve events --follow` keeps the stream
+   open and prints what the session journals as it runs. It tails the
+   journal — the only channel across the process boundary, and the
+   truthful one — waits rather than failing on a torn head, and asks
+   the journal's *shape* before every read, so an idle session costs a
+   listing and a stat per segment rather than a replay of its whole
+   history. That is what makes watching a hundred sessions affordable.
 2. **Per-worker memory** — the diagnostic that says which runtime is
    actually costing the gigabytes. Shipped: a settled queue item
    carries the resident bytes of the tree that ran it, measured through

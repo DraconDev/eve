@@ -128,16 +128,20 @@ path; web presentation state is a projection, not a second event source.
 
 ## The byte projection (`eve events`)
 
-`eve events --dir <session-root> --session <id> [--after <sequence>]`
-writes one JSON object per event, one line each, over exactly the
-`FrontendEvent`s `Session::replay` projects: the kinds above, the
-`sequence`, the `call`, and the payload in the journal's own base64.
-The schema tag is `eve/session-events-v0`.
+`eve events --dir <session-root> --session <id> [--after <sequence>]
+[--follow]` writes one JSON object per event, one line each, over
+exactly the `FrontendEvent`s `Session::replay` projects: the kinds
+above, the `sequence`, the `call`, and the payload in the journal's own
+base64. The schema tag is `eve/session-events-v0`.
 
 It is the CLI's only byte surface for a session's record, and it adds
 nothing to the contract: the contract is *what* a consumer may read,
 the projection is *how* it reads it, and `--after` is the same resync
 point the contract's `ResyncCursor` owns, named on the command line.
+`--follow` keeps the same projection open and prints what the journal
+gains, so a supervisor watches a session as it runs; it tails the
+journal, because the spine is in-process and the journal file is the
+only channel across the process boundary.
 See `docs/design/session-event-stream-v0.md`.
 
 ## Compatibility promise

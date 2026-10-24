@@ -12,14 +12,28 @@
 //! The headless run that produces the journal is the shipped
 //! `eve run --headless`, which uses a scripted provider: no network,
 //! no credential, no model.
+//!
+//! The follow half (`--follow`) is the same stream, followed: the
+//! journal is written while the follower is already watching, so the
+//! assertions are about *timing* — that a line reaches the consumer
+//! because the session journalled it, not because the follower
+//! happened to start afterwards.
 
 use eve_core::journal::ReplayItem;
-use eve_core::SessionId;
+use eve_core::quota::QuotaConfig;
+use eve_core::segments::{LockedSegmentWriter, SegmentConfig};
+use eve_core::writer::WriteMode;
+use eve_core::{
+    encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
+};
 use eve_frontend::events_json::event_to_json;
 use eve_frontend::headless::HeadlessRunner;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 fn eve() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_eve"))
@@ -272,4 +286,419 @@ fn a_refused_read_reads_nothing() {
     let output = events(&dir, &root, "bad\"id", &[]);
     assert_eq!(output.status.code(), Some(2), "a bad session id refuses");
     assert_eq!(stdout_of(&output), "", "a refusal writes no stream");
+}
+
+// ---------------------------------------------------------------------------
+// The follow half: the same stream, followed.
+// ---------------------------------------------------------------------------
+
+/// How long a follower may take to print a line the journal already
+/// holds. Long enough for a loaded machine, short enough that a
+/// broken follower fails the test instead of hanging it.
+const FOLLOW_WAIT: Duration = Duration::from_secs(20);
+
+/// A follower running as a child process, with its stdout collected
+/// line by line as it prints them.
+struct Follower {
+    child: Child,
+    lines: Receiver<String>,
+    stderr: Receiver<String>,
+}
+
+impl Follower {
+    /// The next line the follower prints, or `None` if it printed
+    /// nothing within `wait`.
+    fn next_line(&self, wait: Duration) -> Option<String> {
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    /// Interrupts the follower and waits for it to end.
+    ///
+    /// The interrupt is the documented stop condition: the stream has
+    /// no "session ended" event, so Ctrl-C is how a follow ends. The
+    /// workspace `unsafe_code = "forbid"` lint stops the test from
+    /// calling `libc::kill` directly, so the signal is delivered by a
+    /// one-shot shell child and the test process stays a clean
+    /// observer.
+    fn interrupt(&mut self) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            let target = self.child.id();
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -INT {target}"))
+                .status()
+                .expect("kill -INT runs");
+        }
+        self.child.wait().expect("the follower ends")
+    }
+
+    /// The follower's stderr, read once it has ended.
+    fn stderr_text(&self) -> String {
+        self.stderr
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_default()
+    }
+}
+
+/// Spawns `eve events --follow` with a short poll interval, and
+/// collects its stdout and stderr on their own threads so a test can
+/// read a line the moment it is printed.
+fn spawn_follower(cwd: &Path, root: &Path, session: &str, extra: &[&str]) -> Follower {
+    let mut command = Command::new(eve());
+    command
+        .current_dir(cwd)
+        .arg("events")
+        .arg("--dir")
+        .arg(root)
+        .arg("--session")
+        .arg(session)
+        .args(extra)
+        .arg("--follow")
+        .arg("--poll-ms")
+        .arg("20")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.env("EVE_CREDENTIALS_FILE", cwd.join("no-credentials.env"));
+    let mut child = command.spawn().expect("eve events --follow spawns");
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout_pipe).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let (stderr_tx, stderr) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if std::io::BufReader::new(stderr_pipe)
+            .read_to_string(&mut text)
+            .is_ok()
+        {
+            let _ = stderr_tx.send(text);
+        }
+    });
+    Follower {
+        child,
+        lines,
+        stderr,
+    }
+}
+
+/// Opens the session's journal the way the session itself does, so a
+/// test can journal records while a follower is watching.
+fn journal(root: &Path, session: &SessionId) -> LockedSegmentWriter {
+    LockedSegmentWriter::create_or_recover_with_quota(
+        &root.join("segments"),
+        session.clone(),
+        WriteMode::Strict,
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 1 << 20,
+        },
+    )
+    .expect("the writer opens")
+    .0
+}
+
+/// One journalled message.
+fn message(session: &SessionId, seq: u64, text: &str) -> EventEnvelope {
+    EventEnvelope {
+        session: session.clone(),
+        branch: BranchId::new("b").expect("a usable branch"),
+        sequence: Sequence::new(seq).expect("a usable sequence"),
+        parent: if seq > 1 {
+            Some(Sequence::new(seq - 1).expect("a usable sequence"))
+        } else {
+            None
+        },
+        kind: EventKind::Message,
+        call: None,
+        plugin: None,
+        schema: SchemaVersion::V0,
+        payload: text.as_bytes().to_vec(),
+    }
+}
+
+/// The live half: a follower already watching a session prints what
+/// that session journals, while it runs.
+#[test]
+fn a_follower_prints_what_the_session_journals_while_it_watches() {
+    let dir = scratch("follow");
+    let root = dir.join("sess");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let session = SessionId::new("s-follow").expect("a usable id");
+
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+
+    // The session journals while the follower is already watching.
+    let mut writer = journal(&root, &session);
+    for (index, text) in ["one", "two", "three"].iter().enumerate() {
+        let event = message(&session, index as u64 + 1, text);
+        writer
+            .append(&encode_envelope(&event).into_bytes())
+            .expect("append works");
+    }
+    drop(writer);
+
+    let mut lines = Vec::new();
+    while lines.len() < 3 {
+        match follower.next_line(FOLLOW_WAIT) {
+            Some(line) => lines.push(line),
+            None => break,
+        }
+    }
+    assert_eq!(
+        lines,
+        contract_lines(&root, &session),
+        "the follower prints the journal, in order, as it is journalled"
+    );
+
+    // And the interrupt ends it: the stream has no "session ended"
+    // event, so Ctrl-C is the stop condition.
+    let status = follower.interrupt();
+    assert!(status.success(), "the follower exits 0 on the interrupt");
+}
+
+/// A follower attached before the session it watches exists waits for
+/// it, the way `tail -f` waits for a file to appear.
+#[test]
+fn a_follower_waits_for_a_root_that_has_not_started() {
+    let dir = scratch("follow-wait");
+    let root = dir.join("sess");
+    // The root does not exist yet.
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        follower
+            .child
+            .try_wait()
+            .expect("the follower is alive")
+            .is_none(),
+        "the follower waits for a root that has not started"
+    );
+
+    let status = follower.interrupt();
+    assert!(status.success(), "the follower exits 0 on the interrupt");
+    let stderr = follower.stderr_text();
+    assert!(
+        stderr.contains("waiting for"),
+        "the follower says what it waits for: {stderr}"
+    );
+}
+
+/// The resync point applies to the live half too: a follower that
+/// already holds a prefix prints only what comes after it.
+#[test]
+fn a_follower_resumes_from_the_sequence_it_is_given() {
+    let dir = scratch("follow-after");
+    let root = dir.join("sess");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let session = SessionId::new("s-follow").expect("a usable id");
+    let mut writer = journal(&root, &session);
+    for (index, text) in ["one", "two", "three", "four"].iter().enumerate() {
+        let event = message(&session, index as u64 + 1, text);
+        writer
+            .append(&encode_envelope(&event).into_bytes())
+            .expect("append works");
+    }
+    drop(writer);
+
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &["--after", "2"]);
+    let mut lines = Vec::new();
+    while lines.len() < 2 {
+        match follower.next_line(FOLLOW_WAIT) {
+            Some(line) => lines.push(line),
+            None => break,
+        }
+    }
+    let whole = contract_lines(&root, &session);
+    assert_eq!(lines, whole[2..].to_vec(), "the tail is the rest, in order");
+    assert_eq!(lines.len(), 2, "the tail is what comes after the cursor");
+    assert!(
+        lines.iter().all(|line| !line.contains("\"sequence\":1,")),
+        "nothing at or below the cursor is printed: {lines:?}"
+    );
+
+    follower.interrupt();
+}
+
+/// A follower on a root that never ran does not invent a journal and
+/// does not exit on its own: it waits, and it creates nothing.
+#[test]
+fn a_follower_creates_nothing_and_says_nothing() {
+    let dir = scratch("follow-empty");
+    let root = dir.join("sess");
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        follower.next_line(Duration::from_millis(100)).is_none(),
+        "a follower with nothing to say says nothing on stdout"
+    );
+
+    let status = follower.interrupt();
+    assert!(status.success(), "the follower exits 0 on the interrupt");
+
+    assert!(
+        !root.exists(),
+        "watching a root creates nothing: {:?}",
+        std::fs::read_dir(dir)
+            .expect("the parent reads")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A torn head is not a failure: the writer's tail may still be
+/// moving, so the follower waits for the repair and reads the journal
+/// once it is whole again.
+#[test]
+fn a_follower_waits_for_a_torn_head_and_reads_the_repaired_journal() {
+    let dir = scratch("follow-torn");
+    let root = dir.join("sess");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let session = SessionId::new("s-follow").expect("a usable id");
+    let mut writer = journal(&root, &session);
+    writer
+        .append(&encode_envelope(&message(&session, 1, "one")).into_bytes())
+        .expect("append works");
+    drop(writer);
+
+    // The writer dies mid-frame: the head is torn.
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("segments").join("seg-000001.evej"))
+            .expect("the segment opens");
+        file.write_all(b"\x00\x00\x00\x10truncated!!")
+            .expect("the tear is written");
+        file.sync_all().expect("the tear is durable");
+    }
+
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        follower
+            .child
+            .try_wait()
+            .expect("the follower is alive")
+            .is_none(),
+        "a torn head does not end the follow"
+    );
+
+    // The writer repairs the tail, and the journal reads again.
+    let writer = journal(&root, &session);
+    drop(writer);
+
+    // The repaired journal carries a recovery notice before its
+    // records, so the follower prints the notice and then the record.
+    let expected = contract_lines(&root, &session);
+    assert!(
+        expected.len() >= 2,
+        "the repair is visible as a notice: {expected:?}"
+    );
+    let mut lines = Vec::new();
+    while lines.len() < expected.len() {
+        match follower.next_line(FOLLOW_WAIT) {
+            Some(line) => lines.push(line),
+            None => break,
+        }
+    }
+    assert_eq!(
+        lines, expected,
+        "the follower reads the repaired journal, notice and all"
+    );
+
+    let status = follower.interrupt();
+    assert!(status.success(), "the follower exits 0 on the interrupt");
+    let stderr = follower.stderr_text();
+    assert!(
+        stderr.contains("torn"),
+        "the follower says why it is waiting: {stderr}"
+    );
+}
+
+/// The bounded page is not the end: a follower pages through a session
+/// that holds more events than one page holds.
+///
+/// This is the guard for the paging bug: the follower skips the read
+/// when the journal's shape has not moved, so a page that was cut
+/// short by the bound — not by the journal — has to force the next
+/// read, or the rest of the session would never arrive.
+#[test]
+fn a_follower_pages_through_a_session_longer_than_one_page() {
+    let dir = scratch("follow-page");
+    let root = dir.join("sess");
+    std::fs::create_dir_all(&root).expect("the root exists");
+    let session = SessionId::new("s-follow").expect("a usable id");
+
+    // A relaxed writer, so four thousand appends cost one flush
+    // instead of four thousand durable ones: the fixture is about the
+    // reader's paging, not about the writer's durability.
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover_with_quota(
+        &root.join("segments"),
+        session.clone(),
+        WriteMode::Relaxed(eve_core::writer::RelaxedLimits {
+            max_bytes: 1 << 20,
+            max_records: 1 << 20,
+        }),
+        SegmentConfig {
+            max_segment_bytes: 8 << 20,
+        },
+        QuotaConfig {
+            budget_bytes: 8 << 20,
+        },
+    )
+    .expect("the writer opens");
+    let total = eve_frontend::MAX_REPLAY_EVENTS + 1;
+    for index in 0..total {
+        let event = message(&session, index as u64 + 1, "x");
+        writer
+            .append(&encode_envelope(&event).into_bytes())
+            .expect("append works");
+    }
+    writer.commit().expect("the journal commits");
+    drop(writer);
+
+    let mut follower = spawn_follower(&dir, &root, "s-follow", &[]);
+    let mut lines = Vec::new();
+    while lines.len() < total {
+        match follower.next_line(FOLLOW_WAIT) {
+            Some(line) => lines.push(line),
+            None => break,
+        }
+    }
+    assert_eq!(
+        lines.len(),
+        total,
+        "the follower pages past the bound: {} of {total}",
+        lines.len()
+    );
+    assert!(
+        lines[0].contains("\"sequence\":1,"),
+        "the first line is the first event: {}",
+        lines[0]
+    );
+    assert!(
+        lines[total - 1].contains(&format!("\"sequence\":{total},")),
+        "the last line is the last event: {}",
+        lines[total - 1]
+    );
+
+    follower.interrupt();
 }

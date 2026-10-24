@@ -82,7 +82,7 @@ fn usage() -> ! {
     eprintln!("       eve goals cursor [session-root] [--json]");
     eprintln!("       eve goals quarantine [session-root]");
     eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]");
-    eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>]");
+    eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
     eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
     eprintln!("prompt loop when it is not on a terminal); `eve chat` is the plain loop by name");

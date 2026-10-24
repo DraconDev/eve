@@ -1143,7 +1143,7 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // the very thing a supervisor is watching from outside.
             CommandSurface::Argv,
             "read a session's journal as a machine-readable event stream",
-            "eve events --dir <session-root> --session <id> [--after <sequence>]",
+            "eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]",
         ),
         spec(
             CommandId::Mcp,

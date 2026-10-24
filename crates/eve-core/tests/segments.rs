@@ -1,7 +1,9 @@
 //! Segment rollover keeps every acknowledged byte and replays incrementally.
 use eve_core::envelope::MAX_ENVELOPE_BYTES;
 use eve_core::journal::{Journal, JournalError, ReplayItem};
-use eve_core::segments::{LockedSegmentWriter, SegmentConfig, MIN_SEGMENT_BYTES};
+use eve_core::segments::{
+    segment_set_shape, LockedSegmentWriter, SegmentConfig, MIN_SEGMENT_BYTES,
+};
 use eve_core::writer::{Ack, RelaxedLimits, WriteMode, WriterError};
 use eve_core::{
     encode_envelope, BranchId, EventEnvelope, EventKind, SchemaVersion, Sequence, SessionId,
@@ -1734,5 +1736,59 @@ fn live_session_in_dir_answers_the_newest_session_not_the_first_sorted_one() {
         live_session_in_dir(&set_dir).map(|id| id.as_str().to_string()),
         Some("s-m2".to_string()),
         "the live session is the one most recently written, not the first sorted"
+    );
+}
+
+/// The change detector: a follower asks the shape of a segment set
+/// before it reads, so an idle session costs a stat per segment rather
+/// than a replay of its whole history.
+#[test]
+fn the_shape_of_a_segment_set_changes_when_the_writer_appends() {
+    let root = dir("shape");
+    let set_dir = root.join("set.segments");
+
+    // A root that has not run yet is an empty shape, not an error: a
+    // supervisor may watch a root that starts later.
+    assert!(
+        segment_set_shape(&set_dir)
+            .expect("a missing directory is not a failure")
+            .is_empty(),
+        "a root that has not started holds nothing"
+    );
+
+    let (mut writer, _) = LockedSegmentWriter::create_or_recover(
+        &set_dir,
+        session(),
+        WriteMode::Strict,
+        // A roomy segment, so the append grows the head rather than
+        // rolling over: the shape change under test is the growth.
+        SegmentConfig {
+            max_segment_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    writer.append(&raw(1)).unwrap();
+    let first = segment_set_shape(&set_dir).expect("the shape reads");
+    assert_eq!(first.len(), 1, "one segment: {first:?}");
+    assert_eq!(first[0].index, 1, "the first segment is seg-000001");
+    assert!(first[0].bytes > 0, "the segment holds bytes");
+
+    // Nothing moved: the shape is the same, so a follower reads
+    // nothing and costs a stat.
+    assert_eq!(
+        segment_set_shape(&set_dir).expect("the shape reads"),
+        first,
+        "an unwritten journal has the same shape"
+    );
+
+    // The writer appends: the shape moves.
+    writer.append(&raw(2)).unwrap();
+    let second = segment_set_shape(&set_dir).expect("the shape reads");
+    assert_ne!(second, first, "an append changes the shape");
+    assert!(
+        second[0].bytes > first[0].bytes,
+        "the segment grew: {:?} then {:?}",
+        first[0].bytes,
+        second[0].bytes
     );
 }

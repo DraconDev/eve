@@ -184,6 +184,13 @@ the substrate and nothing else can be built on a view of it:
   `payload`), pages the bounded replay, and takes `--after <sequence>`
   as the resync point. It **reads and creates nothing** — a supervisor
   polls it with `--after` and gets exactly the events it has not seen.
+- `eve events --follow` is the **live half**: the same projection,
+  kept open, so a supervisor watches a session as it runs. It tails the
+  journal (the only cross-process channel, and the truthful one), it
+  waits rather than failing on a torn head, and it asks the journal's
+  *shape* before every read so an idle session costs a listing and a
+  stat per segment instead of a replay of its whole history — which is
+  what makes a hundred watched sessions affordable.
 - A settled queue item carries the **resident bytes of the tree that
   ran it** — the agent process and everything it spawned, measured
   through `eve-observe` — so "which of my thirty workers is costing the
@@ -197,10 +204,12 @@ the substrate and nothing else can be built on a view of it:
   and the table's note column carries that command for the worker
   waiting on a person.
 
-What is left of G10: the **live** half of the single-session stream
-(the CLI session does not publish to the spine, so `eve events` is
-today a catch-up projection a supervisor polls), and then RPC on top
-of it.
+What is left of G10: **RPC on top of it**. The live half of the
+single-session stream has landed — `eve events --follow` tails the
+journal and prints what the session journals as it runs, so a
+supervisor watches a session instead of polling it, and an idle
+session costs a stat per segment rather than a replay of its whole
+history.
 
 ## The gaps
 
@@ -659,9 +668,25 @@ The **second slice** is the session's own journal: `eve events --dir
 <session-root>` projects it as NDJSON with a `sequence` per event,
 pages the bounded replay, and takes `--after <sequence>` as the
 resync point. It is the catch-up half — it reads and creates nothing,
-and a supervisor polls it. What is left is the **live** half (the CLI
-session does not publish to the spine, so there is nothing to tail
-yet) and then RPC on top of it.
+and a supervisor polls it.
+
+The **live half** ships too: `eve events --follow` keeps reading and
+prints what the journal gains, so a supervisor watches a session as it
+runs. It tails the **journal**, not the spine: the spine is in-process,
+so a separate `eve events` cannot join it, and the journal file is the
+only channel across the process boundary — and the truthful one, since
+the follower prints the durable record and never a frame the writer
+has not committed. Four rules make it a follower rather than a poll
+loop: a **torn head is not a failure** (the writer's tail may still be
+moving, so the follower waits for the repair); **nothing new means no
+read** (the journal's *shape* — each segment's length and mtime — is
+compared before every read, so an idle session costs a listing and a
+stat per segment instead of a replay of its whole history, which is what
+makes watching a hundred sessions affordable); a **root that has not
+started yet is waited for**, the way `tail -f` waits for a file to
+appear; and the **interrupt is the stop condition**, because the
+stream has no "session ended" kind. What is left of G10 is then **RPC
+on top of it**.
 
 **The fix.** A JSON event stream over the same events the session
 already produces, and then RPC on top of it. The journal is already the

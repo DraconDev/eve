@@ -19,7 +19,7 @@ sanctions.
 ## The command
 
 ```
-eve events --dir <session-root> --session <id> [--after <sequence>]
+eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]
 ```
 
 - `--dir` is a **session root** — the same root `--session-root` names
@@ -31,6 +31,13 @@ eve events --dir <session-root> --session <id> [--after <sequence>]
 - `--after` is the **resync point**: the stream holds the events
   *above* that sequence and nothing at or below it. A supervisor that
   has seen a prefix resumes from where it stopped.
+- `--follow` is the **live half**: the command keeps reading and
+  prints what the journal gains, instead of reading it once. It is the
+  same projection of the same journal — a follower holds no truth of
+  its own.
+- `--poll-ms` is how often a follower looks, in milliseconds (default
+  100, between 1 and 60000). It needs `--follow`; without a follower
+  it would do nothing, so it is refused.
 
 Exit 0 is a stream read, 1 is a read that failed, 2 is a refusal that
 read nothing.
@@ -82,6 +89,48 @@ progress stops the paging rather than spinning.
 `--after` is the same mechanism from the other end: it names the
 sequence a consumer already holds, and the stream starts there.
 
+## The live half: `--follow`
+
+The catch-up half reads what the journal holds *now*. The live half
+keeps reading, so a supervisor watches a session **as it runs** instead
+of polling it from outside. It is the same projection of the same
+journal: the follower holds no truth of its own, and every line it
+prints is a record the journal holds.
+
+Four rules make it a follower and not a poll loop.
+
+**A torn head is not a failure.** The writer's last frame may still be
+moving under its writer, so a reader retries after the writer repairs
+it rather than declaring the prefix dead
+(`eve_core::segments::replay_session_dir`). The follower waits, says
+on stderr that the head is torn, and reads again once the journal is
+whole. The cursor never moves backwards, so nothing is lost and nothing
+is printed twice.
+
+**Nothing new means no read.** Before every read the follower asks the
+journal's **shape** — each segment's length and modification time
+(`eve_core::segments::segment_set_shape`). A directory listing and a
+stat per segment is not a replay of the session's whole history, so an
+idle session costs a supervisor almost nothing: a hundred watched
+sessions cost a hundred listings, not a hundred replays. The shape is
+read *before* the journal, so a writer that appends while the read
+runs leaves the shape changed and the next poll reads again rather than
+trusting a shape that is already stale.
+
+**A root that has not started yet is waited for.** A supervisor may
+attach before the session it watches exists. `tail -f` waits for a
+file to appear; so does the follower, and it says on stderr which root
+it is waiting for.
+
+**The interrupt is the stop condition.** The stream has no "session
+ended" kind — the journal's kinds are `message`, `call-admitted`,
+`call-settled`, `usage`, `custom` — so Ctrl-C is how a follow ends.
+The follower exits 0 with everything it has read, and the interrupt is
+noticed within 25 ms even when the poll interval is a minute.
+
+The follower is **read-only**, exactly like the catch-up half: it takes
+no session lock, writes no segment, and creates no directory.
+
 ## Reading creates nothing
 
 `eve events` opens the journal read-only. It takes no session lock,
@@ -107,10 +156,12 @@ stays pure NDJSON in every case.
   request/response surface, not a wire contract between processes that
   can be relied on to stay shaped. The schema tag names the projection,
   not a promise about a future one.
-- **Not a live feed.** This is the **catch-up** half: it reads what the
-  journal holds *now*. The CLI session does not publish to the spine,
-  so there is nothing to tail yet; a live half needs the session's
-  write path to publish, and that is named work, not a mode flag.
+- **Not a live feed of the spine.** `--follow` is live the way `tail -f`
+  is live: it tails the journal the session already writes. The spine is
+  in-process, so a separate `eve events` could not join it — the
+  journal file is the only channel across the process boundary, and it
+  is the truthful one: the follower prints the durable record, never a
+  frame the writer has not committed.
 - **Not a second truth.** The journal is the record. This is the
   observation of it.
 
@@ -127,3 +178,17 @@ stays pure NDJSON in every case.
   stderr, and leaves the root untouched.
 - `a_refused_read_reads_nothing` — a missing or unusable session id is
   a refusal, and a refusal writes no stream.
+- `a_follower_prints_what_the_session_journals_while_it_watches` — the
+  live half prints the journal as the session writes it, in order, and
+  the interrupt ends it with exit 0.
+- `a_follower_waits_for_a_root_that_has_not_started` — a follower
+  attached before the session exists waits for it and says so.
+- `a_follower_waits_for_a_torn_head_and_reads_the_repaired_journal` —
+  a torn head is not a failure: the follower waits for the writer's
+  repair and then reads the journal, notice and all.
+- `a_follower_resumes_from_the_sequence_it_is_given` — `--after` is
+  the resync point for the live half too.
+- `a_follower_creates_nothing_and_says_nothing` — watching a root
+  writes nothing into it.
+- `the_shape_of_a_segment_set_changes_when_the_writer_appends` — the
+  change detector the follower asks before it reads.

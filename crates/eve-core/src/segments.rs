@@ -370,6 +370,62 @@ fn round_earmark(bytes: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// One segment file's on-disk shape: how long it is and when it last
+/// changed.
+///
+/// Length alone is not a change detector: a torn tail is repaired by
+/// truncation and the repaired file can be written back to the same
+/// length, so the modification time is read as well. Together they
+/// change whenever the writer appends, seals, rolls over, or repairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentShape {
+    /// 1-based dense file number (`seg-{index:06}.evej`).
+    pub index: u32,
+    /// On-disk length in bytes.
+    pub bytes: u64,
+    /// Last modification time, when the filesystem reports one.
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// The shape of a segment set: one entry per segment file, in index
+/// order.
+///
+/// Reading the shape stats the files and never opens them, so a
+/// follower can ask "has anything moved?" without paying for a replay.
+/// That is what makes watching many sessions at once affordable: an
+/// idle session costs one stat per segment rather than a full read of
+/// its journal.
+///
+/// A directory that does not exist is an **empty shape**, not an
+/// error: a root that has not run yet holds nothing, and a supervisor
+/// may watch a root that starts later.
+pub fn segment_set_shape(dir: &Path) -> Result<Vec<SegmentShape>, WriterError> {
+    let mut shapes = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(shapes),
+        Err(error) => return Err(WriterError::Io(error)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(index) = parse_segment_index(name) else {
+            continue;
+        };
+        let metadata = entry.metadata()?;
+        shapes.push(SegmentShape {
+            index,
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+    }
+    shapes.sort_by_key(|shape| shape.index);
+    Ok(shapes)
+}
+
 /// Lock-free read-only replay of a session directory (EVE-20 frontend
 /// reads). Dense-order validation is identical to writer open: gaps and
 /// missing starts refuse; base-relative continuations thread across
