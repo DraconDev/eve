@@ -103,6 +103,18 @@ const CALL_ARGS_MAX: usize = PERMISSION_DETAIL_MAX;
 /// the threshold is turns rather than rendered rows.
 const RESUME_COMPACT_NUDGE_ROWS: usize = 20;
 
+/// How many messages may wait for a turn to settle.
+///
+/// The queue is bounded because a run that cannot end would otherwise
+/// collect messages forever: an operator who keeps typing into a stuck
+/// run would grow the session without limit, and a session that grows
+/// without limit is the memory problem the fleet's pool exists to
+/// avoid.
+const MAX_PENDING_MESSAGES: usize = 16;
+/// How many bytes may wait for a turn to settle, across the whole
+/// queue.
+const MAX_PENDING_BYTES: usize = 64 << 10;
+
 /// Displayed command excerpt cap: the rendered `$ command` line
 /// truncates here so executor output always fits the admission
 /// bound no matter how long the typed line was.
@@ -2556,6 +2568,117 @@ impl ChatSession {
         self.agent_loop.reset_cancel();
     }
 
+    /// Submits one line, exactly as the `Enter` key would.
+    ///
+    /// The queue delivers its messages through here, so a message the
+    /// operator wrote during a run is submitted by the same code a
+    /// typed line is: the same journal, the same history, the same
+    /// dispatch and the same outcome check. One path, so a queued
+    /// message cannot be a second kind of turn.
+    fn submit_line(
+        &mut self,
+        text: String,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> KeyResult {
+        // A submission can change what the completer would offer
+        // next — a `/model` switch, a new checkpoint, a new
+        // session — so the cached snapshot goes now and the next
+        // line builds a fresh one.
+        self.completion_context_cache = None;
+        self.completion = None;
+        // Plain prompts and `!` shell escapes land in the
+        // composer history; slash commands do not, because they
+        // are dispatches and the palette is the faster path
+        // back to a known one. The view owns the bounded
+        // buffer and the recall cursor; the session just feeds
+        // it the lines it actually submitted.
+        if !command_line(&text).starts_with('/') {
+            self.view.push_history(text.clone());
+        }
+        let command = command_line(&text);
+        // The turn's own span: the lines and the tool calls it
+        // records, and the banner it may raise. The banner is
+        // cleared first so the check below sees this turn's
+        // error and not an earlier one - a banner that outlived
+        // its turn would make every later turn look failed.
+        self.view.clear_banner();
+        let first_line = self.view.lines().len();
+        let first_call = self.calls.borrow().len();
+        if command.starts_with('/') {
+            let result = self.run_slash_with_pump(command, draw, pump);
+            if result.quit {
+                return result;
+            }
+        } else {
+            self.submit_with_pump(&text, draw, pump);
+        }
+        // The one rule both surfaces ask: a failed tool call, a
+        // banner that reported an error or a cancellation, or no
+        // result recorded. The line surface asks it in
+        // `prompt_turn`; this surface asks it here, and both
+        // answers come from the same check.
+        self.note_dispatch_outcome(first_line, first_call);
+        if self.settle_turn(draw, pump) {
+            return KeyResult::QUIT;
+        }
+        KeyResult::redraw()
+    }
+
+    /// What happens when a turn settles.
+    ///
+    /// A chord typed while the turn ran still leaves the surface, and
+    /// the messages the operator wrote while the turn ran now run too.
+    ///
+    /// The chord comes first: the operator asked to leave, and a
+    /// message they wrote before that is not a reason to stay. Returns
+    /// whether the surface should quit, so the quit survives the
+    /// delivery.
+    fn settle_turn(&mut self, draw: &mut dyn FnMut(&ChatView), pump: &mut dyn TurnPump) -> bool {
+        if self.replay_turn_buffer(draw, pump) {
+            return true;
+        }
+        self.deliver_pending_messages(draw, pump)
+    }
+
+    /// Delivers the messages the operator queued while a turn was
+    /// working, in the order they were queued.
+    ///
+    /// The queue is the follow-up half of the steering story: a
+    /// message waits for the run to settle and then runs, so the
+    /// operator's next instruction is never lost and never races the
+    /// run it was written for. Returns whether a delivered message
+    /// quit the surface, so the quit survives the delivery.
+    fn deliver_pending_messages(
+        &mut self,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> bool {
+        // A chord typed during the turn outranks the messages waiting
+        // behind it: the operator asked to leave, and the messages are
+        // not a reason to stay.
+        if !self.turn_buffer.is_empty() {
+            return false;
+        }
+        // A pending approval owns the keyboard: a message cannot be
+        // submitted while one is unanswered, so the queue waits for it
+        // rather than losing the message.
+        if self.pending_tool.is_some() || self.pending_import.is_some() {
+            return false;
+        }
+        if self.pending_messages.is_empty() {
+            return false;
+        }
+        let queued = std::mem::take(&mut self.pending_messages);
+        for text in queued {
+            let result = self.submit_line(text, draw, pump);
+            if result.quit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Drain one round of pending input keys from the turn pump.
     ///
     /// Called after every streamed fragment (and every retry), so input
@@ -2564,10 +2687,19 @@ impl ChatSession {
     /// checks between reads, and the read blocked behind a silent server
     /// times out on the idle deadline and settles through the existing
     /// cancelled path (`cancel_wins`), exactly as if the flag had been
-    /// set before the turn started. Every other key is stashed in
-    /// `turn_buffer` for post-turn replay — dropping type-ahead would
-    /// regress the OS-buffered behavior the pump replaced, and queuing
-    /// it as steering is T14 work, not this seam's.
+    /// set before the turn started.
+    ///
+    /// The operator's *text* goes to the composer, not to a blind
+    /// buffer: the draft is separated from the execution, so what the
+    /// operator types while the run works is visible while they type
+    /// it. `Enter` hands the draft to the queue, and the message waits
+    /// for the turn to settle — the follow-up half of T14. The
+    /// steering half (a message that reaches the running turn) needs a
+    /// seam the loop does not have yet, and this is not it.
+    ///
+    /// The quit chords stay in `turn_buffer` and are replayed after the
+    /// turn: a chord typed during a run must still leave the surface,
+    /// and a queued message must not swallow it.
     ///
     /// Split out as an associated function (rather than a `&mut self`
     /// method) so the streaming callbacks — which already hold `&mut`
@@ -2575,16 +2707,96 @@ impl ChatSession {
     /// borrowing the whole session a second time.
     fn drain_turn_pump(
         turn_cancel: &std::rc::Rc<eve_provider::CancelFlag>,
+        view: &mut ChatView,
+        pending: &mut Vec<String>,
         turn_buffer: &mut Vec<InputKey>,
         pump: &mut dyn TurnPump,
     ) {
         while let Some(key) = pump.poll_turn_key() {
-            if key == InputKey::Esc {
-                turn_cancel.cancel();
-            } else {
-                turn_buffer.push(key);
+            match key {
+                InputKey::Esc => {
+                    turn_cancel.cancel();
+                    // The operator took back control, so the messages
+                    // they wrote while the run worked are handed back
+                    // rather than fired at a moment they did not
+                    // choose.
+                    Self::restore_pending_messages(view, pending);
+                }
+                InputKey::Char(character) => view.insert_char(character),
+                InputKey::Backspace => view.backspace(),
+                InputKey::Enter => Self::queue_pending_message(view, pending),
+                InputKey::ControlC | InputKey::ControlD => turn_buffer.push(key),
+                _ => {}
             }
         }
+    }
+
+    /// Gives the queued messages back to the composer.
+    ///
+    /// The messages are joined with a blank line and put ahead of what
+    /// is already in the composer, so the operator edits one text
+    /// rather than a list. The reference implementation restores its
+    /// queued messages the same way.
+    fn restore_pending_messages(view: &mut ChatView, pending: &mut Vec<String>) {
+        if pending.is_empty() {
+            return;
+        }
+        let queued = pending.join("\n\n");
+        pending.clear();
+        let current = view.take_input();
+        let combined = if current.trim().is_empty() {
+            queued
+        } else {
+            format!("{queued}\n\n{current}")
+        };
+        for character in combined.chars() {
+            if character == '\n' {
+                view.insert_newline();
+            } else {
+                view.insert_char(character);
+            }
+        }
+    }
+
+    /// Hands the composer's draft to the queue and clears the draft.
+    ///
+    /// The message waits for the run to settle. The queue is bounded:
+    /// a run that cannot end would otherwise collect messages forever,
+    /// and a queue with no bound is a memory leak with a user interface.
+    ///
+    /// A message the queue refuses comes back to the composer: the
+    /// operator's words are not the queue's to lose, and a refusal that
+    /// ate the draft would leave the operator with nothing to retry
+    /// with.
+    fn queue_pending_message(view: &mut ChatView, pending: &mut Vec<String>) {
+        let text = view.take_input();
+        if text.trim().is_empty() {
+            return;
+        }
+        let queued = pending.iter().map(String::len).sum::<usize>() + text.len();
+        if pending.len() >= MAX_PENDING_MESSAGES || queued > MAX_PENDING_BYTES {
+            // The draft comes back, character by character: the
+            // operator's text is theirs.
+            for character in text.chars() {
+                view.insert_char(character);
+            }
+            view.show_error(&format!(
+                "queue full: at most {MAX_PENDING_MESSAGES} messages and {MAX_PENDING_BYTES} bytes may wait for a turn"
+            ));
+            return;
+        }
+        let count = pending.len() + 1;
+        pending.push(text);
+        // The line says what is waiting, not only how much: a queue
+        // the operator cannot read is a queue they cannot trust.
+        let waiting = pending.last().map(String::as_str).unwrap_or_default();
+        let first_line = waiting.lines().next().unwrap_or_default();
+        let excerpt: String = first_line.chars().take(72).collect();
+        view.push_system(&format!(
+            "queued: {count} message{} wait{} for the turn to settle — {excerpt}",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "s" } else { "" },
+        ));
     }
 
     /// Replay keys stashed by [`Self::drain_turn_pump`] while a turn
@@ -2701,13 +2913,14 @@ impl ChatSession {
         view: &'a mut ChatView,
         phase_started: &'a std::cell::Cell<Option<std::time::Instant>>,
         turn_cancel: &'a std::rc::Rc<eve_provider::CancelFlag>,
+        pending: &'a mut Vec<String>,
         turn_buffer: &'a mut Vec<InputKey>,
         draw: &'a mut dyn FnMut(&ChatView),
         pump: &'a mut dyn TurnPump,
     ) -> impl FnMut() -> bool + 'a {
         move || {
             Self::repaint_live(view, phase_started, &mut *draw);
-            Self::drain_turn_pump(turn_cancel, turn_buffer, &mut *pump);
+            Self::drain_turn_pump(turn_cancel, view, pending, turn_buffer, &mut *pump);
             turn_cancel.is_cancelled()
         }
     }
@@ -3018,14 +3231,26 @@ pub(crate) struct ChatSession {
     /// chain in place; the answer resumes or ends it.
     followup: Option<FollowupChain>,
     /// Keys drained from the [`TurnPump`] while a turn streams, in order.
-    /// The terminal used to queue type-ahead in the OS buffer while a
-    /// turn blocked `event::read`; now the pump drains it, so the
-    /// session holds it instead. Replayed through `handle_input` once
-    /// the turn settles (see `replay_turn_buffer`): what the operator
-    /// typed during a stream lands exactly where it would have landed
-    /// had the turn returned first. Queued steering is later work
-    /// (pi-terminal-parity T14); this is preservation, not a queue.
+    ///
+    /// Only the chords that mean "leave" live here now: the terminal
+    /// used to queue type-ahead in the OS buffer while a turn blocked
+    /// `event::read`, and the pump drains it, so the session holds the
+    /// chords instead. Replayed through `handle_input` once the turn
+    /// settles (see `replay_turn_buffer`): a chord typed during a
+    /// stream still leaves the surface.
     turn_buffer: Vec<InputKey>,
+    /// Messages the operator wrote while a turn was working, waiting
+    /// for it to settle.
+    ///
+    /// The draft is separated from the execution: what the operator
+    /// types during a run is visible in the composer while they type
+    /// it, and `Enter` hands it here. The queue is bounded
+    /// ([`MAX_PENDING_MESSAGES`], [`MAX_PENDING_BYTES`]) because a run
+    /// that cannot end would otherwise collect messages forever.
+    ///
+    /// Steering — a message that reaches the *running* turn — is later
+    /// work: the loop has no seam for it yet (pi-terminal-parity T14).
+    pending_messages: Vec<String>,
     /// Provider cancel for the turn in flight, set by a cancel (the CLI
     /// cancel path and Ctrl-C both land there). A turn used to build its
     /// own flag, so a cancel could not reach an in-flight stream: one
@@ -3272,6 +3497,7 @@ impl ChatSession {
             share,
             followup: None,
             turn_buffer: Vec::new(),
+            pending_messages: Vec::new(),
             turn_cancel: std::rc::Rc::new(eve_provider::CancelFlag::new()),
             fanout_stop: eve_fanout::StopFlag::new(),
             pending_fanout: None,
@@ -4938,48 +5164,7 @@ impl ChatSession {
             if text.trim().is_empty() {
                 return KeyResult::NOTHING;
             }
-            // A submission can change what the completer would offer
-            // next — a `/model` switch, a new checkpoint, a new
-            // session — so the cached snapshot goes now and the next
-            // line builds a fresh one.
-            self.completion_context_cache = None;
-            self.completion = None;
-            // Plain prompts and `!` shell escapes land in the
-            // composer history; slash commands do not, because they
-            // are dispatches and the palette is the faster path
-            // back to a known one. The view owns the bounded
-            // buffer and the recall cursor; the session just feeds
-            // it the lines it actually submitted.
-            if !command_line(&text).starts_with('/') {
-                self.view.push_history(text.clone());
-            }
-            let command = command_line(&text);
-            // The turn's own span: the lines and the tool calls it
-            // records, and the banner it may raise. The banner is
-            // cleared first so the check below sees this turn's
-            // error and not an earlier one - a banner that outlived
-            // its turn would make every later turn look failed.
-            self.view.clear_banner();
-            let first_line = self.view.lines().len();
-            let first_call = self.calls.borrow().len();
-            if command.starts_with('/') {
-                let result = self.run_slash_with_pump(command, draw, pump);
-                if result.quit {
-                    return result;
-                }
-            } else {
-                self.submit_with_pump(&text, draw, pump);
-            }
-            // The one rule both surfaces ask: a failed tool call, a
-            // banner that reported an error or a cancellation, or no
-            // result recorded. The line surface asks it in
-            // `prompt_turn`; this surface asks it here, and both
-            // answers come from the same check.
-            self.note_dispatch_outcome(first_line, first_call);
-            if self.replay_turn_buffer(draw, pump) {
-                return KeyResult::QUIT;
-            }
-            return KeyResult::redraw();
+            return self.submit_line(text, draw, pump);
         }
         if key == InputKey::Esc {
             // Bare `Esc` is the T04 no-op ... unless a fan-out is
@@ -5241,12 +5426,32 @@ impl ChatSession {
     /// after every fragment (see [`Self::drain_turn_pump`]), so Escape
     /// aborts the stream and type-ahead survives in `turn_buffer` for
     /// post-turn replay. [`Self::submit`] passes [`NullPump`].
+    /// Submits one line and runs it to its end, then settles.
+    ///
+    /// The settle runs on every path out of the turn: a cancelled or
+    /// failed turn is still a turn that ended, and the messages the
+    /// operator wrote while it ran are still waiting. Returns whether
+    /// the surface should quit.
     pub(crate) fn submit_with_pump(
         &mut self,
         text: &str,
         draw: &mut dyn FnMut(&ChatView),
         pump: &mut dyn TurnPump,
-    ) {
+    ) -> bool {
+        let quit = self.run_turn_with_pump(text, draw, pump);
+        if self.settle_turn(draw, pump) {
+            return true;
+        }
+        quit
+    }
+
+    /// The turn itself, without the settle that follows it.
+    fn run_turn_with_pump(
+        &mut self,
+        text: &str,
+        draw: &mut dyn FnMut(&ChatView),
+        pump: &mut dyn TurnPump,
+    ) -> bool {
         // The keyboard path routes every key to a pending approval until it
         // settles (`handle_input`), but a direct `submit` call must refuse
         // too: a prompt submitted while a model plan awaits approval would
@@ -5262,20 +5467,20 @@ impl ChatSession {
                 "an approval is pending; answer it before submitting another line".to_string()
             };
             self.view.show_error(&reason);
-            return;
+            return false;
         }
         self.begin_turn();
         if let Some(command) = command_line(text).strip_prefix('!') {
             if command.trim().is_empty() {
                 self.view
                     .show_error("empty escape: `!command` runs a shell command");
-                return;
+                return false;
             }
             if !self.journal_prompt(text) {
-                return;
+                return false;
             }
             self.submit_shell(text, command, draw, pump);
-            return;
+            return false;
         }
         // Validate mentions before recording the user note. Refused
         // input must not become durable transcript history.
@@ -5283,11 +5488,11 @@ impl ChatSession {
             Ok(expanded) => expanded,
             Err(error) => {
                 self.view.show_error(&error);
-                return;
+                return false;
             }
         };
         if !self.journal_prompt(text) {
-            return;
+            return false;
         }
         self.refresh_project_docs();
         // The branch is a reading, refreshed at the turn's boundary:
@@ -5357,7 +5562,13 @@ impl ChatSession {
                             // the adapter checks between reads, and any
                             // other key waits in `turn_buffer` for
                             // post-turn replay.
-                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                            Self::drain_turn_pump(
+                                &self.turn_cancel,
+                                &mut self.view,
+                                &mut self.pending_messages,
+                                &mut self.turn_buffer,
+                                pump,
+                            );
                         }
                         super::turn::TurnEvent::Retry => {
                             // Failed attempt painted partial tokens;
@@ -5365,7 +5576,13 @@ impl ChatSession {
                             // clean instead of duplicating them.
                             self.view.restart_assistant();
                             Self::repaint_live(&mut self.view, &self.phase_started, draw);
-                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                            Self::drain_turn_pump(
+                                &self.turn_cancel,
+                                &mut self.view,
+                                &mut self.pending_messages,
+                                &mut self.turn_buffer,
+                                pump,
+                            );
                         }
                         super::turn::TurnEvent::Heartbeat => {
                             // The provider is quiet. The turn is still
@@ -5377,7 +5594,13 @@ impl ChatSession {
                             // untouched: a heartbeat is not a fragment
                             // and not a retry.
                             Self::repaint_live(&mut self.view, &self.phase_started, draw);
-                            Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                            Self::drain_turn_pump(
+                                &self.turn_cancel,
+                                &mut self.view,
+                                &mut self.pending_messages,
+                                &mut self.turn_buffer,
+                                pump,
+                            );
                         }
                     },
                 ) {
@@ -5408,7 +5631,7 @@ impl ChatSession {
                             .show_cancelled("turn cancelled: nothing was journaled");
                         self.update_status("provider", "cancelled");
                         self.persist_ui_state();
-                        return;
+                        return false;
                     }
                     Err(eve_provider::ProviderError::Refused(reason)) => {
                         // A blocked or filtered answer is a content
@@ -5429,7 +5652,7 @@ impl ChatSession {
                         self.update_status("provider", "blocked");
                         self.clear_activity();
                         self.persist_ui_state();
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         self.note_provider_failure(&error);
@@ -5438,7 +5661,7 @@ impl ChatSession {
                         self.update_status("provider", "failed");
                         self.clear_activity();
                         self.persist_ui_state();
-                        return;
+                        return false;
                     }
                 }
             }
@@ -5568,6 +5791,7 @@ impl ChatSession {
             self.clear_activity();
         }
         self.persist_ui_state();
+        false
     }
 
     /// Dispatches the next model plan and reports whether the whole
@@ -6142,10 +6366,10 @@ impl ChatSession {
         // A `y` answer banks a session grant: persist it now, while
         // `n`/Esc persist idempotently.
         self.persist_ui_state();
-        // Type-ahead drained while the unblocked chain streamed lands
-        // now that the chain settles; a replayed quit propagates so a
-        // chord typed during the chain still leaves the surface.
-        self.replay_turn_buffer(draw, pump)
+        // The chain settled: the chords typed while it ran still leave
+        // the surface, and the messages the operator wrote while it ran
+        // now wait no longer.
+        self.settle_turn(draw, pump)
     }
 
     /// Dispatches one tool call as a `ToolCall` turn and presents the
@@ -6239,6 +6463,7 @@ impl ChatSession {
                 &mut self.view,
                 &self.phase_started,
                 &self.turn_cancel,
+                &mut self.pending_messages,
                 &mut self.turn_buffer,
                 draw,
                 pump,
@@ -6565,19 +6790,37 @@ impl ChatSession {
                     super::turn::TurnEvent::Fragment(fragment) => {
                         self.view.append_chunk(fragment);
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
-                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                        Self::drain_turn_pump(
+                            &self.turn_cancel,
+                            &mut self.view,
+                            &mut self.pending_messages,
+                            &mut self.turn_buffer,
+                            pump,
+                        );
                     }
                     super::turn::TurnEvent::Retry => {
                         self.view.restart_assistant();
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
-                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                        Self::drain_turn_pump(
+                            &self.turn_cancel,
+                            &mut self.view,
+                            &mut self.pending_messages,
+                            &mut self.turn_buffer,
+                            pump,
+                        );
                     }
                     super::turn::TurnEvent::Heartbeat => {
                         // The provider is quiet: the frame ticks and the
                         // keyboard is read, so a stop pressed while the
                         // model thinks reaches the turn.
                         Self::repaint_live(&mut self.view, &self.phase_started, draw);
-                        Self::drain_turn_pump(&self.turn_cancel, &mut self.turn_buffer, pump);
+                        Self::drain_turn_pump(
+                            &self.turn_cancel,
+                            &mut self.view,
+                            &mut self.pending_messages,
+                            &mut self.turn_buffer,
+                            pump,
+                        );
                     }
                 },
             );
@@ -12232,6 +12475,7 @@ mod tests {
         };
         let cancel = std::rc::Rc::new(eve_provider::CancelFlag::new());
         let mut buffer: Vec<InputKey> = Vec::new();
+        let mut pending: Vec<String> = Vec::new();
 
         // A quiet keyboard: the frame ticks and nobody asked to stop.
         {
@@ -12240,6 +12484,7 @@ mod tests {
                 &mut chat.view,
                 &chat.phase_started,
                 &cancel,
+                &mut pending,
                 &mut buffer,
                 &mut draw,
                 &mut pump,
@@ -12275,6 +12520,7 @@ mod tests {
             &mut chat.view,
             &chat.phase_started,
             &cancel,
+            &mut pending,
             &mut buffer,
             &mut draw,
             &mut pump,
@@ -13042,6 +13288,32 @@ mod tests {
         }
     }
 
+    /// A pump that types a word and then presses `Enter`: the
+    /// operator writing a message while the run works.
+    struct TypeThenEnter {
+        polls: usize,
+        typed: usize,
+        entered: bool,
+    }
+
+    impl TurnPump for TypeThenEnter {
+        fn poll_turn_key(&mut self) -> Option<InputKey> {
+            self.polls += 1;
+            // "queued", one character at a time, and then Enter.
+            let word: Vec<char> = "queued".chars().collect();
+            if self.typed < word.len() {
+                let character = word[self.typed];
+                self.typed += 1;
+                return Some(InputKey::Char(character));
+            }
+            if !self.entered {
+                self.entered = true;
+                return Some(InputKey::Enter);
+            }
+            None
+        }
+    }
+
     /// A live provider whose idle-read deadline is short enough for a
     /// test but far above loopback latency, so a silent server always
     /// trips the deadline deterministically.
@@ -13129,7 +13401,8 @@ mod tests {
     /// `Esc`. The fragments must render, `Esc` must abort the stalled
     /// read through the cancel latch (not hang on the socket), the
     /// settlement must be exactly one cancelled turn with nothing
-    /// billed, the type-ahead must survive in `turn_buffer`, and the
+    /// billed, the type-ahead must survive *in the composer* — the
+    /// operator can see what they typed while the run worked — and the
     /// next turn must run clean (latch hygiene).
     #[test]
     fn input_aborts_a_stalled_stream_while_fragments_render() {
@@ -13168,9 +13441,15 @@ mod tests {
             "both fragments rendered while the pump drained: {shown:?}"
         );
         assert_eq!(
-            chat.turn_buffer,
-            vec![InputKey::Char('x')],
-            "Esc was consumed as the abort; type-ahead survives for replay"
+            chat.view.input(),
+            "x",
+            "Esc was consumed as the abort; the type-ahead is in the composer, \
+             where the operator can see it"
+        );
+        assert!(
+            chat.turn_buffer.is_empty(),
+            "and the key buffer holds only the chords that mean leave: {:?}",
+            chat.turn_buffer
         );
         let billed = crate::summarize_usage(&dir).expect("usage summarizes");
         assert_eq!(
@@ -13213,6 +13492,131 @@ mod tests {
             billed.turns, 1,
             "exactly one settlement journaled usage — the aborted turn billed nothing, the completed turn billed once: {} turn(s)",
             billed.turns
+        );
+    }
+
+    /// The draft is separated from the execution: what the operator
+    /// types while a run works is visible while they type it.
+    ///
+    /// The type-ahead used to land in a blind key buffer, so the
+    /// operator typed into a composer that showed nothing and could
+    /// not tell whether the surface had heard them. The text goes to
+    /// the composer now, and the composer is the frame.
+    #[test]
+    fn what_the_operator_types_during_a_run_is_in_the_composer() {
+        let dir = scratch();
+        let base_url = stall_server();
+        let mut chat = session(&dir, Some(mock_live_idle("m1", &base_url, 100)));
+        let mut pump = ScriptPump {
+            polls: 0,
+            round: 0,
+            x_given: false,
+            esc_given: false,
+        };
+        chat.submit_with_pump("hi", &mut |_| {}, &mut pump);
+        assert_eq!(
+            chat.view.input(),
+            "x",
+            "the typed character is in the composer, not in a blind buffer"
+        );
+    }
+
+    /// A message written while a run works waits for it, and runs
+    /// after.
+    ///
+    /// `Enter` hands the draft to the queue. The queue is the
+    /// follow-up half of the steering story: the message waits for the
+    /// turn to settle and then runs, so the operator's next
+    /// instruction is never lost and never races the run it was
+    /// written for.
+    #[test]
+    fn a_message_written_during_a_run_waits_for_it_and_runs_after() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(2);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        let mut pump = TypeThenEnter {
+            polls: 0,
+            typed: 0,
+            entered: false,
+        };
+        chat.submit_with_pump("hi", &mut |_| {}, &mut pump);
+        server.join().expect("the server drains");
+        assert!(
+            chat.pending_messages.is_empty(),
+            "the queue was delivered when the turn settled: {:?}",
+            chat.pending_messages
+        );
+        // The message the operator wrote during the run ran as a turn
+        // of its own: the transcript carries both the line they
+        // submitted first and the one they queued behind it.
+        let spoken: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(
+            spoken,
+            vec!["hi", "queued"],
+            "the queued message ran after the turn it waited for: {spoken:?}"
+        );
+    }
+
+    /// The queue is bounded, and a message it refuses comes back.
+    ///
+    /// A run that cannot end would otherwise collect messages
+    /// forever: an operator who keeps typing into a stuck run would
+    /// grow the session without limit. The refusal hands the draft
+    /// back — the operator's words are not the queue's to lose.
+    #[test]
+    fn the_queue_is_bounded_and_a_refused_message_comes_back() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut pending: Vec<String> = Vec::new();
+        for index in 0..MAX_PENDING_MESSAGES {
+            chat.view.insert_char('x');
+            ChatSession::queue_pending_message(&mut chat.view, &mut pending);
+            assert_eq!(pending.len(), index + 1, "the message is queued");
+        }
+        // One too many: the queue refuses it and gives the draft back.
+        chat.view.insert_char('y');
+        ChatSession::queue_pending_message(&mut chat.view, &mut pending);
+        assert_eq!(
+            pending.len(),
+            MAX_PENDING_MESSAGES,
+            "the queue is bounded: {:?}",
+            pending.len()
+        );
+        assert_eq!(
+            chat.view.input(),
+            "y",
+            "and the refused message is the operator's again"
+        );
+        assert!(chat.view.banner().is_some(), "with a reason on screen");
+    }
+
+    /// A cancelled turn hands the queued messages back.
+    ///
+    /// The operator took back control, so the messages they wrote
+    /// while the run worked are handed back rather than fired at a
+    /// moment they did not choose. The reference implementation joins
+    /// its queued messages with a blank line and puts them ahead of
+    /// what is already in the editor; this does the same.
+    #[test]
+    fn a_cancelled_turn_hands_the_queued_messages_back() {
+        let mut view = ChatView::new();
+        view.insert_char('k');
+        let mut pending = vec!["first".to_string(), "second".to_string()];
+        ChatSession::restore_pending_messages(&mut view, &mut pending);
+        assert!(
+            pending.is_empty(),
+            "the queue is empty: the messages are the operator's again"
+        );
+        assert_eq!(
+            view.input(),
+            "first\n\nsecond\n\nk",
+            "joined with a blank line and ahead of what was already typed"
         );
     }
 

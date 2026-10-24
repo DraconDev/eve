@@ -255,6 +255,14 @@ fix, and the tasklist has been re-ranked to match:
    fleet's resident cost is the pool's and not the session count's.
    What remains is the worktree half: each brief wants its own
    worktree, so a hundred agents do not fight over one `.git`.
+5. **A separated draft** — what the operator types while a run works
+   is visible while they type it, and `Enter` hands it to a bounded
+   queue that waits for the turn to settle and then runs it. A message
+   past the bound is refused and handed back; a cancelled turn hands
+   the queued messages back to the composer. What remains is steering
+   proper — a message that reaches the *running* turn — which needs a
+   seam the loop does not have yet
+   (`docs/design/pi-terminal-parity.md`, T14).
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
