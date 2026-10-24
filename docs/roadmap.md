@@ -253,7 +253,11 @@ fix, and the tasklist has been re-ranked to match:
    every session is a row from the first moment, and `eve fleet run`
    writes the rows file as the fleet moves, so a supervisor in another
    shell watches the fleet it has now and not only the workers that
-   have finished.
+   have finished. The viewport can be watched too:
+   `eve fleet status --table --follow` repaints the table in place as
+   the fleet moves — and appends each changed table on a pipe, where an
+   escape would break a contract — and it ends on the fleet's own
+   `done` marker rather than waiting to be interrupted.
 4. **A bounded fleet** — the pool width is the lever that turns "how
    many agents can I run" from a question about the machine's memory
    into a question about the operator's patience. Shipped:

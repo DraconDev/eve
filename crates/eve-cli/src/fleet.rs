@@ -20,9 +20,17 @@
 //!   over an mpsc channel to the run process; persisting them is
 //!   what lets a later `status` — possibly in another process —
 //!   render the same rows.
+//!
+//! `status --follow` is that last rule read continuously: the rows
+//! file is the fleet's record and the fleet writes it as it runs, so
+//! the viewport can be watched rather than re-read by hand. It ends
+//! on the fleet's own `done` marker, and it paints in place only on a
+//! terminal — a piped stdout is a script.
 
+use crate::stop::{install_sigint, nap, StopFlag};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use eve_fleet::{FleetSpec, RunOutcome, ScriptEvent, SessionReport, WorkerState};
 
@@ -44,7 +52,23 @@ const DEFAULT_TOOL: &str = "fleet/echo";
 /// Persisted rows beside the `s-{i}` session roots.
 const STATUS_FILE: &str = "fleet-status.tsv";
 
-const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>";
+/// The marker line the fleet writes once every worker has stopped.
+///
+/// The rows file is the fleet's record, and the marker is the fleet's
+/// own word that it is over. A follower that has to guess that from
+/// the states is guessing; a follower that reads the marker knows.
+const DONE_MARKER: &str = "# eve fleet status: done";
+
+/// How often the follower looks at the rows file, in milliseconds.
+const DEFAULT_POLL_MS: u64 = 100;
+
+/// The floor: a follower that spins is a follower that burns the machine.
+const MIN_POLL_MS: u64 = 1;
+
+/// The ceiling: past a minute the viewport is a poll, not a follow.
+const MAX_POLL_MS: u64 = 60_000;
+
+const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--concurrency C] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>] | eve fleet promote --dir <dir> <session>";
 
 /// What one invocation of `eve fleet` is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +109,10 @@ pub(crate) struct Plan {
     /// Render the aligned viewport rather than the key/value rows
     /// (`status` only).
     pub(crate) table: bool,
+    /// Follow the fleet's rows as the fleet moves (`status` only).
+    pub(crate) follow: bool,
+    /// How often the follower looks, in milliseconds (`status` only).
+    pub(crate) poll_ms: u64,
     /// The worker to promote (`promote` only).
     pub(crate) session: Option<String>,
 }
@@ -107,6 +135,8 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut turns = DEFAULT_TURNS;
     let mut tools: Option<Vec<String>> = None;
     let mut table = false;
+    let mut follow = false;
+    let mut poll_ms: Option<u64> = None;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -118,6 +148,33 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
                     return Err(format!("--table given twice; {USAGE}"));
                 }
                 table = true;
+            }
+            "--follow" => {
+                if verb != Verb::Status {
+                    return Err(format!("--follow does not apply here; {USAGE}"));
+                }
+                if follow {
+                    return Err(format!("--follow given twice; {USAGE}"));
+                }
+                follow = true;
+            }
+            "--poll-ms" => {
+                if verb != Verb::Status {
+                    return Err(format!("--poll-ms does not apply here; {USAGE}"));
+                }
+                index += 1;
+                let Some(raw) = args.get(index) else {
+                    return Err(format!("--poll-ms needs a number; {USAGE}"));
+                };
+                let value = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("--poll-ms needs a number; {USAGE}"))?;
+                if !(MIN_POLL_MS..=MAX_POLL_MS).contains(&value) {
+                    return Err(format!(
+                        "--poll-ms must be between {MIN_POLL_MS} and {MAX_POLL_MS}; {USAGE}"
+                    ));
+                }
+                poll_ms = Some(value);
             }
             "--dir" => {
                 index += 1;
@@ -234,6 +291,8 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
         turns,
         tools: tools.unwrap_or_else(|| vec![DEFAULT_TOOL.to_string()]),
         table,
+        follow,
+        poll_ms: poll_ms.unwrap_or(DEFAULT_POLL_MS),
         session,
     })
 }
@@ -474,7 +533,11 @@ fn split_fields(line: &str) -> Result<Vec<String>, String> {
 /// Encodes reports as tab-separated rows: session, opened, outcome,
 /// turns, settled, failed, denied, error. The error is escaped, so a
 /// session failure naming a weird path can never break the parse.
-fn encode_reports(reports: &[SessionReport]) -> String {
+///
+/// The `done` marker is the fleet's last word: it is written only by
+/// the final write, after every worker has stopped, so a follower
+/// knows the fleet is over without inferring it from the states.
+fn encode_reports(reports: &[SessionReport], done: bool) -> String {
     let mut text = String::from("# eve fleet status: session\\topened\\toutcome\\tturns\\tsettled\\tfailed\\tdenied\\terror\n");
     for report in reports {
         text.push_str(&format!(
@@ -489,6 +552,10 @@ fn encode_reports(reports: &[SessionReport]) -> String {
             escape(report.error.as_deref().unwrap_or(""))
         ));
     }
+    if done {
+        text.push_str(DONE_MARKER);
+        text.push('\n');
+    }
     text
 }
 
@@ -497,9 +564,16 @@ fn parse_number(word: &str, what: &str) -> Result<u32, String> {
         .map_err(|_| format!("fleet status: bad {what} {word:?}"))
 }
 
-fn decode_reports(text: &str) -> Result<Vec<SessionReport>, String> {
+/// Decodes the rows file: the reports it holds, and whether the fleet
+/// said it was done.
+fn decode_reports(text: &str) -> Result<(Vec<SessionReport>, bool), String> {
     let mut reports = Vec::new();
+    let mut done = false;
     for (index, line) in text.lines().enumerate() {
+        if line == DONE_MARKER {
+            done = true;
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -528,7 +602,7 @@ fn decode_reports(text: &str) -> Result<Vec<SessionReport>, String> {
             error: if error.is_empty() { None } else { Some(error) },
         });
     }
-    Ok(reports)
+    Ok((reports, done))
 }
 
 fn status_path(dir: &Path) -> PathBuf {
@@ -538,9 +612,13 @@ fn status_path(dir: &Path) -> PathBuf {
 /// Persists rows atomically (exclusive sibling temp + rename): a
 /// killed run never leaves a half status file, and `status` reads a
 /// complete write or nothing.
-fn persist_reports(dir: &Path, reports: &[SessionReport]) -> Result<(), String> {
+///
+/// The `done` marker rides the final write only: while the fleet runs,
+/// the file holds the rows and no verdict, so a follower knows the
+/// fleet is still going.
+fn persist_reports(dir: &Path, reports: &[SessionReport], done: bool) -> Result<(), String> {
     let path = status_path(dir);
-    let text = encode_reports(reports);
+    let text = encode_reports(reports, done);
     let pid = std::process::id();
     for attempt in 0..100 {
         let tmp = path.with_extension(format!("{pid}-{attempt}.tmp"));
@@ -622,7 +700,7 @@ fn run_fleet(plan: &Plan) -> i32 {
         let rows = observer.poll();
         if rows != previous {
             previous = rows.clone();
-            if let Err(error) = persist_reports(&plan.dir, &rows) {
+            if let Err(error) = persist_reports(&plan.dir, &rows, false) {
                 eprintln!("{error}");
                 return 1;
             }
@@ -633,10 +711,11 @@ fn run_fleet(plan: &Plan) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     handle.join();
-    // The fleet's last word, after every worker has stopped.
+    // The fleet's last word, after every worker has stopped: the rows
+    // and the marker that says the fleet is over.
     let mut reports = observer.poll();
     reports.sort_by(|a, b| a.session.cmp(&b.session));
-    if let Err(error) = persist_reports(&plan.dir, &reports) {
+    if let Err(error) = persist_reports(&plan.dir, &reports, true) {
         eprintln!("{error}");
         return 1;
     }
@@ -663,7 +742,7 @@ fn run_status(plan: &Plan) -> i32 {
         }
     };
     match decode_reports(&text) {
-        Ok(reports) => {
+        Ok((reports, _done)) => {
             if plan.table {
                 println!("{}", render_table(&reports, &plan.dir));
             } else {
@@ -676,6 +755,98 @@ fn run_status(plan: &Plan) -> i32 {
             1
         }
     }
+}
+
+/// The live viewport: the fleet's rows as the fleet moves.
+///
+/// The rows file is the fleet's record and the fleet writes it as it
+/// runs, so the viewport can be *watched* rather than re-read by
+/// hand. On a terminal the table is repainted in place — that is what
+/// a viewport is. On a pipe each changed table is appended instead,
+/// because a piped stdout is a script and a script must not be handed
+/// a screen full of escapes.
+///
+/// The fleet's own marker ends the watch: the rows file says `done`
+/// once every worker has stopped, so the follower ends by itself. The
+/// interrupt is the other way out, and it ends the watch the same way:
+/// a viewport the operator has walked away from should not keep the
+/// terminal.
+fn run_status_follow(plan: &Plan) -> i32 {
+    let path = status_path(&plan.dir);
+    let stop = StopFlag::new();
+    install_sigint(&stop);
+    let interval = Duration::from_millis(plan.poll_ms);
+    let terminal = std::io::stdout().is_terminal();
+    let mut shown: Option<String> = None;
+    let mut painted = 0usize;
+    let mut said_waiting = false;
+    loop {
+        if stop.stopped() {
+            return 0;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let (reports, done) = match decode_reports(&text) {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return 1;
+                    }
+                };
+                if shown.as_deref() != Some(text.as_str()) {
+                    shown = Some(text);
+                    let view = if plan.table {
+                        render_table(&reports, &plan.dir)
+                    } else {
+                        render_report(&reports)
+                    };
+                    paint_viewport(&view, terminal, &mut painted);
+                }
+                if done {
+                    return 0;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A fleet that has not started yet: the rows file is
+                // not there, and the operator is watching for it. The
+                // note says so once, not once a poll.
+                if !said_waiting {
+                    said_waiting = true;
+                    eprintln!("fleet status: waiting for {}", path.display());
+                }
+            }
+            Err(error) => {
+                eprintln!("fleet status: read {}: {error}", path.display());
+                return 1;
+            }
+        }
+        nap(&stop, interval);
+    }
+}
+
+/// Paints the viewport: repainted in place on a terminal, appended on
+/// a pipe.
+///
+/// The repaint moves the cursor back over the rows the last paint
+/// wrote, so the table updates where it is instead of scrolling past.
+///
+/// The sequences are written out rather than taken from a terminal
+/// crate: the terminal *crate* belongs to the fullscreen driver, and a
+/// shell view is not that driver. The line surface paints the
+/// completion menu the same way, for the same reason — a surface that
+/// owns a few rows of the terminal owns those two sequences.
+fn paint_viewport(view: &str, terminal: bool, painted: &mut usize) {
+    if !terminal {
+        println!("{view}");
+        return;
+    }
+    if *painted > 0 {
+        // Back over the rows the last paint wrote, then clear what is
+        // below them.
+        print!("\u{1b}[{painted}A\r\u{1b}[J");
+    }
+    println!("{view}");
+    *painted = view.lines().count();
 }
 
 /// The worker's own root, and the journal it actually ran.
@@ -754,7 +925,13 @@ pub(crate) fn run(args: Vec<String>) -> ! {
     };
     let code = match plan.verb {
         Verb::Run => run_fleet(&plan),
-        Verb::Status => run_status(&plan),
+        Verb::Status => {
+            if plan.follow {
+                run_status_follow(&plan)
+            } else {
+                run_status(&plan)
+            }
+        }
         Verb::Promote => run_promote(&plan),
     };
     std::process::exit(code);
@@ -790,6 +967,46 @@ mod tests {
         assert_eq!(parsed.session.as_deref(), Some("s-0"));
         let table = plan(&args(&["status", "--dir", "f", "--table"])).expect("parses");
         assert!(table.table, "the table flag is carried");
+    }
+
+    /// The live viewport: `--follow` belongs to `status`, and the poll
+    /// interval is the follower's own.
+    #[test]
+    fn a_follow_belongs_to_the_status_verb_and_carries_its_interval() {
+        let parsed = plan(&args(&["status", "--dir", "f", "--follow"])).expect("parses");
+        assert!(parsed.follow, "the follow flag is carried");
+        assert_eq!(parsed.poll_ms, DEFAULT_POLL_MS, "the default interval");
+        let timed = plan(&args(&[
+            "status",
+            "--dir",
+            "f",
+            "--follow",
+            "--poll-ms",
+            "50",
+        ]))
+        .expect("parses");
+        assert_eq!(timed.poll_ms, 50);
+        assert!(plan(&args(&["run", "--dir", "f", "--follow"])).is_err());
+        assert!(plan(&args(&["promote", "--dir", "f", "--follow", "s-0"])).is_err());
+        assert!(plan(&args(&["status", "--dir", "f", "--follow", "--follow"])).is_err());
+        assert!(plan(&args(&[
+            "status",
+            "--dir",
+            "f",
+            "--follow",
+            "--poll-ms",
+            "0"
+        ]))
+        .is_err());
+        assert!(plan(&args(&[
+            "status",
+            "--dir",
+            "f",
+            "--follow",
+            "--poll-ms",
+            "x"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -862,10 +1079,33 @@ mod tests {
             // Tabs, newlines, and backslashes in errors must survive.
             error: Some("open: weird\tpath\nwith\\both".to_string()),
         }];
-        let decoded = decode_reports(&encode_reports(&reports)).expect("round trips");
+        let (decoded, done) =
+            decode_reports(&encode_reports(&reports, false)).expect("round trips");
         assert_eq!(decoded, reports);
+        assert!(!done, "a running fleet's rows say nothing about the end");
         assert!(decode_reports("s-0\t1\tCompleted\t1\t0\t0\t0\n").is_err());
         assert!(decode_reports("s-0\t2\tCompleted\t1\t0\t0\t0\t\n").is_err());
         assert!(decode_reports("s-0\t1\tExploded\t1\t0\t0\t0\t\n").is_err());
+    }
+
+    /// The fleet's last word: the marker rides the final write only,
+    /// and a follower reads it as the fleet saying it is over.
+    #[test]
+    fn the_done_marker_says_the_fleet_is_over_and_only_the_last_write_carries_it() {
+        let reports = vec![SessionReport {
+            session: "s-0".to_string(),
+            opened: true,
+            outcome: Some(RunOutcome::Completed),
+            turns_completed: 1,
+            calls_settled: 1,
+            calls_failed: 0,
+            calls_denied: 0,
+            error: None,
+        }];
+        let (decoded, done) = decode_reports(&encode_reports(&reports, true)).expect("round trips");
+        assert_eq!(decoded, reports, "the rows survive the marker");
+        assert!(done, "the final write says the fleet is over");
+        let (_, running) = decode_reports(&encode_reports(&reports, false)).expect("round trips");
+        assert!(!running, "a live write says nothing about the end");
     }
 }

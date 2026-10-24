@@ -254,3 +254,80 @@ fn promoting_a_worker_opens_the_session_it_actually_ran() {
     assert!(!ok, "an unknown worker refuses");
     assert!(stderr.contains("no worker"), "{stderr}");
 }
+
+/// The live viewport: a follower watches the fleet's rows as the
+/// fleet writes them, and ends when the fleet says it is over.
+///
+/// The follower starts first, because a supervisor may attach to a
+/// fleet that has not started yet. The fleet's own marker ends the
+/// watch, so the follower exits by itself rather than waiting for an
+/// interrupt.
+#[test]
+fn a_fleet_status_follower_watches_the_fleet_and_ends_when_it_is_done() {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = scratch("follow").join("fleet");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let dir_arg = dir.display().to_string();
+
+    let follower = Command::new(eve())
+        .args([
+            "fleet",
+            "status",
+            "--dir",
+            &dir_arg,
+            "--table",
+            "--follow",
+            "--poll-ms",
+            "20",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the follower spawns");
+
+    // The follower must not outlive the test: the wait is bounded, so
+    // a follower that never ends fails here instead of hanging.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(follower.wait_with_output());
+    });
+
+    let (ok, stdout, stderr) = run(
+        &["fleet", "run", "--dir", &dir_arg, "--sessions", "3"],
+        &dir,
+    );
+    assert!(ok, "the fleet runs: {stdout} {stderr}");
+
+    let output = rx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("the follower ends when the fleet is done");
+    let output = output.expect("the follower ends");
+    assert!(
+        output.status.success(),
+        "the follower exits 0: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("WORKER"),
+        "the follower painted the table: {text}"
+    );
+    for session in ["s-0", "s-1", "s-2"] {
+        assert!(
+            text.contains(session),
+            "the follower shows {session}: {text}"
+        );
+    }
+    assert!(
+        text.contains("done"),
+        "the final table shows the workers finished: {text}"
+    );
+    // A piped stdout is a script: no escape may reach it.
+    assert!(
+        !text.contains('\u{1b}'),
+        "the piped follower writes no escape: {text:?}"
+    );
+}

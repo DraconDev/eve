@@ -27,14 +27,13 @@
 //!   still the same projection of the same journal — a follower holds
 //!   no truth of its own.
 
+use crate::stop::{install_sigint, nap, StopFlag};
 use eve_core::segments::SegmentShape;
 use eve_core::{Sequence, SessionId};
 use eve_frontend::events_json::event_to_json;
 use eve_frontend::headless::HeadlessRunner;
 use eve_frontend::HostError;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]";
@@ -49,10 +48,6 @@ const MIN_POLL_MS: u64 = 1;
 
 /// The ceiling: past a minute the stream is a poll, not a follow.
 const MAX_POLL_MS: u64 = 60_000;
-
-/// How long a follower sleeps between checks of the stop flag. The poll
-/// interval may be long; the interrupt must not wait for it.
-const STOP_SLICE_MS: u64 = 25;
 
 /// What one invocation of `eve events` is asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,64 +333,6 @@ fn follow(plan: &Plan) -> Result<(), String> {
                 return Err(format!("events: read {}: {error}", segments.display()));
             }
         }
-    }
-}
-
-/// The follower's stop flag: raised by the interrupt handler, read by
-/// the loop.
-#[derive(Debug, Clone, Default)]
-struct StopFlag(Arc<AtomicBool>);
-
-impl StopFlag {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn raise(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    fn stopped(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-/// Installs the SIGINT handler that ends a follow.
-///
-/// The handler raises the local stop flag instead of killing the
-/// process, so the follower ends at the next check and exits 0 with
-/// everything it has read. It runs on its own thread because the
-/// `Signals` iterator blocks on `read`.
-fn install_sigint(stop: &StopFlag) {
-    let stop = stop.clone();
-    match signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
-        Ok(mut signals) => {
-            std::thread::Builder::new()
-                .name("eve-events-sigint".into())
-                .spawn(move || {
-                    // The first signal is what we want; later ones are
-                    // no-ops, because the flag is idempotent and the
-                    // iterator stays open until the process exits.
-                    if signals.forever().next().is_some() {
-                        stop.raise();
-                    }
-                })
-                .ok();
-        }
-        Err(error) => eprintln!(
-            "events: cannot install SIGINT handler: {error}; Ctrl-C will exit the process instead of ending the follow"
-        ),
-    }
-}
-
-/// Sleeps between polls, in slices, so an interrupt is noticed
-/// promptly even when the poll interval is long.
-fn nap(stop: &StopFlag, interval: Duration) {
-    let slice = Duration::from_millis(STOP_SLICE_MS).min(interval);
-    let mut left = interval;
-    while !left.is_zero() && !stop.stopped() {
-        std::thread::sleep(slice.min(left));
-        left = left.saturating_sub(slice);
     }
 }
 

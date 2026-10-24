@@ -222,6 +222,27 @@ the shape a hundred workers need: one line each, the state in a
 column of its own. The rows (`eve fleet status --dir <dir>`) keep the
 key/value form and carry `state=` beside the counters.
 
+`eve fleet status --dir <dir> --table --follow` makes that viewport
+**live**: the rows file is the fleet's record and the fleet writes it
+as it runs, so the table can be watched rather than re-read by hand.
+On a terminal it is repainted in place — the cursor goes back over the
+rows the last paint wrote, so the table updates where it is instead of
+scrolling past. On a pipe each changed table is appended instead,
+because a piped stdout is a script and a script must not be handed a
+screen full of escapes.
+
+The watch ends on the fleet's own word: the rows file carries a `done`
+marker once every worker has stopped, so the follower ends by itself
+rather than waiting for an interrupt that would be the operator's only
+other way out. A fleet that has not started yet is waited for, the way
+`eve events --follow` waits for a root that has not appeared.
+
+`docs/reviews/live-fleet-viewport.txt` is one frame of the live
+viewport, taken from the shipped binary on a real terminal: a worker
+that finished with its counts, a worker still running, one still
+queued, and one waiting for a human — with the command that opens it
+in the `NOTE` column.
+
 The table shows no memory column, and that is honest: the fleet's
 workers are threads of one process, so the tree's resident bytes are
 the fleet's, not a worker's. The per-worker number belongs to the
@@ -269,7 +290,10 @@ needs a human, so the operator never leaves the viewport to find it.
   runs with a bounded pool and the pool's own bounds are refused
   (`the_fleet_runs_with_a_bounded_pool`), and a queued worker is a row
   and not a failure
-  (`a_queued_worker_is_a_row_and_not_a_failure`).
+  (`a_queued_worker_is_a_row_and_not_a_failure`); the live viewport
+  watches a fleet that starts after it and ends when the fleet says it
+  is over
+  (`a_fleet_status_follower_watches_the_fleet_and_ends_when_it_is_done`).
 - `crates/eve-cli/src/fleet.rs` — the argv grammar: `--table` belongs
   to `status` and a session to `promote`
   (`plan_takes_a_table_only_for_status_and_a_session_only_for_promote`),

@@ -29,6 +29,7 @@ mod queue;
 mod repo;
 mod session;
 mod share;
+mod stop;
 mod tui;
 mod turn;
 
@@ -43,7 +44,9 @@ fn usage() -> ! {
     eprintln!("       eve usage [session-root]");
     eprintln!("       eve fanout <session-root> <workers> <task words...>");
     eprintln!("       eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]");
-    eprintln!("       eve fleet status --dir <dir> [--table]");
+    eprintln!(
+        "       eve fleet status --dir <dir> [--table] [--follow] [--poll-ms <milliseconds>]"
+    );
     eprintln!("       eve fleet promote --dir <dir> <session>");
     eprintln!("       eve worker --session-root <dir> --session <id>");
     eprintln!("       eve login <provider> [base-url] < key.txt");
