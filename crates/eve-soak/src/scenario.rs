@@ -454,13 +454,14 @@ pub fn run_scenario(scenario: Scenario) -> ScenarioReport {
     let storage = snapshot_storage(&root, scenario.quota_budget, 0)
         .map(|s| {
             format!(
-                "segments={} recovery={} locks={} snapshots={} temp={} caches={} reserved={}",
+                "segments={} recovery={} locks={} snapshots={} temp={} caches={} inbox={} reserved={}",
                 s.bytes.segments,
                 s.bytes.recovery,
                 s.bytes.locks,
                 s.bytes.snapshots,
                 s.bytes.temp,
                 s.bytes.caches,
+                s.bytes.inbox,
                 s.reserved_bytes,
             )
         })

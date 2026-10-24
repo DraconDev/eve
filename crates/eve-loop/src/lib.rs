@@ -37,6 +37,14 @@ pub const COMPACTION_SCHEMA: &str = "eve/loop-compact-v0";
 /// the user transcript line so a resumed view converges with what
 /// the killed session showed.
 pub const USER_NOTE_SCHEMA: &str = "eve/chat-user-v0";
+/// Journal/wire schema tag for a message that arrived from outside
+/// the session — a supervisor's steer, carried in the session's inbox
+/// (`docs/design/steer-inbox-v0.md`). The payload is the delivery
+/// token, a newline, and then the text: the token has no newline in
+/// it, so the text is the rest of the frame. The token is the receipt
+/// — a session that restarts reads it back and does not deliver the
+/// same message twice.
+pub const STEER_NOTE_SCHEMA: &str = "eve/chat-steer-v0";
 /// Largest turn-marker payload the loop will write or parse.
 pub const MAX_TURN_MARKER_BYTES: usize = 128;
 /// Provenance stamped on turn markers. The journal requires plugin
@@ -1113,6 +1121,24 @@ impl<P: Provider, E: ToolExecutor> AgentLoop<P, E> {
     /// the journal cannot prove.
     pub fn append_note(&mut self, payload: &[u8]) -> Result<(), WriterError> {
         self.append_custom(USER_NOTE_SCHEMA, payload.to_vec())
+    }
+
+    /// Journals a message that arrived from outside the session — a
+    /// supervisor's steer, carried in the session's inbox.
+    ///
+    /// The note carries the message's **token** as well as its text:
+    /// the token is the receipt. A session that restarts reads the
+    /// journal, learns which tokens it has already delivered, and does
+    /// not deliver them twice — while a message that was never
+    /// delivered is still owed, because nothing in the journal says
+    /// otherwise.
+    ///
+    /// The payload is the schema, the token, and then the text: the
+    /// token has no newline in it, so the text is the rest of the
+    /// frame.
+    pub fn append_steer_note(&mut self, token: &str, text: &str) -> Result<(), WriterError> {
+        let payload = format!("{token}\n{text}");
+        self.append_custom(STEER_NOTE_SCHEMA, payload.into_bytes())
     }
 
     fn append_custom(&mut self, schema: &str, payload: Vec<u8>) -> Result<(), WriterError> {

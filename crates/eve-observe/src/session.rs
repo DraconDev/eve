@@ -59,7 +59,8 @@ pub fn snapshot_storage(
         .saturating_add(usage.locks)
         .saturating_add(usage.snapshots)
         .saturating_add(usage.temp)
-        .saturating_add(usage.caches);
+        .saturating_add(usage.caches)
+        .saturating_add(usage.inbox);
     let reserved_bytes = ledger.total().saturating_sub(on_disk);
     let (files, bytes) = count_by_category(root).map_err(|error| error.to_string())?;
     // The two walks must agree, and this is the check that says so — a

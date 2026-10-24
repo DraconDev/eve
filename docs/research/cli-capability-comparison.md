@@ -17,7 +17,7 @@ competitor was installed or run.
 - **Eve** — the shipped binary in this tree and the code behind it.
   The key set was read from the session's key handler and the line
   editor, the command set from `crates/eve-cli/src/command_registry.rs`
-  (fifty-one commands in seven groups, counted on 2026-10-24), the
+  (fifty-two commands in seven groups, counted on 2026-10-24), the
   provider list from `crates/eve-provider/src/shapes.rs` (nineteen
   names: openai, anthropic, gemini, deepseek, xai, groq, mistral,
   openrouter, together, fireworks, cerebras, moonshot, minimax, qwen,

@@ -461,7 +461,7 @@ readable as evidence rather than as an absence:
 ### The gates
 
 ```sh
-cargo test --workspace --locked --offline   # 1950 passed, 0 failed
+cargo test --workspace --locked --offline   # 1974 tests
 for gate in fmt check clippy msrv lints; do
     bash scripts/verify.sh "$gate"
 done
@@ -475,6 +475,15 @@ takes longer than that on a host under heavy load (the load average
 here was 163), so the aggregate run is killed at the ceiling while the
 suite itself passes when it is run directly. The ceiling is a host-speed
 fact, not a red test.
+
+The count is the suite's size, not a promise that a loaded machine
+never trips a timing-sensitive fixture. Under a heavy load average
+(50–85 here) one or two of them fire per run and each passes in
+isolation: `eve-mcp`'s 500 ms stdio timeout, `eve-skills`' broken pipe
+and the exec lock it poisons, `eve-plugin-wasm`'s fuel-bounded
+cancellation, `eve-bash`'s in-flight cancel. They are timing fixtures
+in crates the work under test does not touch, and saying so here is
+cheaper than a reader wondering whether the count was rounded.
 
 The audit's own pass changed no crate's source — `git diff --stat
 225fd78e..4ef463a7 -- 'crates/*/src/'` is empty — and added no test that

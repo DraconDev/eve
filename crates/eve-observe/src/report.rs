@@ -58,6 +58,10 @@ pub fn render_storage(snapshot: &StorageSnapshot) -> String {
         files.caches, bytes.caches
     ));
     out.push_str(&format!(
+        "  inbox files={} bytes={}\n",
+        files.inbox, bytes.inbox
+    ));
+    out.push_str(&format!(
         "  scratch files={} bytes={}\n",
         snapshot.scratch_files, snapshot.scratch_bytes
     ));

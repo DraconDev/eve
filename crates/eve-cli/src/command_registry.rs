@@ -98,6 +98,10 @@ pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
         "the event stream reads *another* session's record; the supervisor lives at a shell: run `eve events` there",
     ),
     (
+        CommandId::Steer,
+        "a steer speaks to *another* session's run; the supervisor lives at a shell: run `eve steer` there",
+    ),
+    (
         CommandId::Exec,
         "a one-shot headless turn from inside a live session is a category error: run `eve exec` at a shell",
     ),
@@ -225,6 +229,7 @@ pub enum CommandId {
     Goals,
     Queue,
     Events,
+    Steer,
     Mcp,
     Share,
 }
@@ -281,6 +286,7 @@ impl CommandId {
             Self::Goals => "goals",
             Self::Queue => "queue",
             Self::Events => "events",
+            Self::Steer => "steer",
             Self::Mcp => "mcp",
             Self::Share => "share",
         }
@@ -1146,6 +1152,18 @@ fn builtin_specs() -> Vec<CommandSpec> {
             "eve events --dir <session-root> --session <id> [--after <sequence>] [--follow] [--poll-ms <milliseconds>]",
         ),
         spec(
+            CommandId::Steer,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: a steer is a message sent to a
+            // session that is already running, and the session that
+            // would run it is the very thing a supervisor is watching
+            // from outside.
+            CommandSurface::Argv,
+            "send a message into a session that is already running",
+            "eve steer --dir <session-root> --session <id> <message>",
+        ),
+        spec(
             CommandId::Mcp,
             &[],
             CommandCategory::Session,
@@ -1274,6 +1292,14 @@ fn spec(
         ),
         CommandId::Events => (
             "--dir <session-root> --session <id> [--after <sequence>]",
+            CommandTrust::Builtin,
+            false,
+        ),
+        // Builtin, and not destructive: the inbox is the session's own
+        // channel, and a message written into it is read by the session
+        // it is addressed to and by nobody else.
+        CommandId::Steer => (
+            "--dir <session-root> --session <id> <message>",
             CommandTrust::Builtin,
             false,
         ),
@@ -1580,8 +1606,8 @@ mod tests {
             argv_only,
             [
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "version", "web",
-                "worker",
+                "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
+                "web", "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

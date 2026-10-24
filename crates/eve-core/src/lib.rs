@@ -21,6 +21,7 @@ pub mod envelope;
 pub mod errors;
 pub mod export;
 pub mod ids;
+pub mod inbox;
 pub mod journal;
 pub mod lock;
 pub mod quota;

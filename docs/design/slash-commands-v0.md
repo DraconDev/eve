@@ -241,7 +241,7 @@ execution — approval is not executability
 ## The surfaces, decided
 
 A command is either typed in a session or run at a shell, and the
-registry says which (`surface`). Nineteen of the fifty-one are
+registry says which (`surface`). Twenty of the fifty-two are
 argv-only, and every one of them now carries a **recorded decision**:
 why it cannot be typed in a session, and where the same thing lives.
 The decisions are one table —
@@ -260,9 +260,9 @@ longer argv-only, both fail the suite.
 The decisions are not one kind of decision:
 
 - **Category errors.** `/run`, `/worker`, `/exec`, `/queue`,
-  `/fleet`, `/events`, `/replay` and `/eval` drive *another* session
-  or journal. Typing them inside a live one would drive the session
-  that is watching it.
+  `/fleet`, `/events`, `/steer`, `/replay` and `/eval` drive
+  *another* session or journal. Typing them inside a live one would
+  drive the session that is watching it.
 - **An in-session form already exists.** `/goals` beside `/goal`,
   `/models` beside `/model`, `/list` beside `/resume`: the session's
   form acts on the session it is in, and the shell form does what

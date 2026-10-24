@@ -537,18 +537,24 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
     )
     .unwrap();
     // `CategoryUsage::total` is private, so the whole-root figure is
-    // reconstructed from the six public fields. Summing them is also the
+    // reconstructed from the seven public fields. Summing them is also the
     // point: it makes any category that is charged twice, or not at all,
     // visible against the per-file costs below.
     let sum = |usage: CategoryUsage| {
-        usage.segments + usage.recovery + usage.locks + usage.snapshots + usage.temp + usage.caches
+        usage.segments
+            + usage.recovery
+            + usage.locks
+            + usage.snapshots
+            + usage.temp
+            + usage.caches
+            + usage.inbox
     };
     let usage = ledger.usage();
     assert_eq!(sum(usage), 0, "an empty session root is charged nothing");
 
     // One file per documented class, each of a distinct size so a
     // mis-charged class cannot accidentally produce the right number.
-    let files: [(&str, &[u8]); 7] = [
+    let files: [(&str, &[u8]); 8] = [
         ("seg-000001.evej", &[7u8; 11]),
         ("session.evej.recovery", &[8u8; 23]),
         ("session.evej.lock", &[9u8; 37]),
@@ -559,6 +565,10 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
         // that reaches the `.tmp` arm at all, and without it that arm is
         // dead code as far as any test is concerned.
         ("rollover.tmp", &[13u8; 113]),
+        // The steer inbox: a supervisor's channel into a running
+        // session. It is core-managed and durable, so it has a category
+        // of its own rather than borrowing `caches`.
+        (eve_core::inbox::INBOX_FILE, &[14u8; 127]),
     ];
     for (name, bytes) in files {
         std::fs::write(dir.join(name), bytes).expect("fixture file written");
@@ -608,8 +618,22 @@ fn the_session_root_scan_charges_each_file_class_to_its_own_category() {
          suffix, and neither scratch kind is one"
     );
     assert_eq!(
+        after.inbox,
+        usage.inbox + cost(127),
+        "the steer inbox charges to inbox, its own category: it is durable, \
+         and a swept inbox is a lost instruction"
+    );
+    assert_eq!(
         sum(after),
-        sum(usage) + cost(11) + cost(23) + cost(37) + cost(53) + cost(71) + cost(97) + cost(113),
+        sum(usage)
+            + cost(11)
+            + cost(23)
+            + cost(37)
+            + cost(53)
+            + cost(71)
+            + cost(97)
+            + cost(113)
+            + cost(127),
         "the categories account for the whole root and nothing is double \
          counted or dropped"
     );

@@ -278,6 +278,18 @@ fix, and the tasklist has been re-ranked to match:
    composer so they can be edited and sent again, without stopping the
    run.
    (`docs/design/pi-terminal-parity.md`, T14.)
+6. **A supervisor that can speak** — the write side of the tower. The
+   session's own queue lives in the session's memory, so a supervisor in
+   another shell could watch a run but never say anything to it. Shipped:
+   `eve steer --dir <session-root> --session <id> <message>` writes into an
+   addressed, append-only **inbox** in the session root
+   (`<root>/steer.inbox`), and the running session reads it while the turn
+   runs: a message that arrives mid-turn rides the follow-up chain's next
+   model request, so the model sees it while the turn is still working. The
+   journal is the **receipt** — the delivery is recorded with the message's
+   token, so a session that restarts does not deliver the same message
+   twice, and a message it never delivered is still owed. A steered message
+   is a prompt, never a command. (`docs/design/steer-inbox-v0.md`.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

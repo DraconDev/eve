@@ -2666,12 +2666,34 @@ impl ChatSession {
         if self.pending_tool.is_some() || self.pending_import.is_some() {
             return false;
         }
-        if self.pending_messages.is_empty() {
+        if self.pending_messages.is_empty() && self.steer.queued.is_empty() {
             return false;
         }
         let queued = std::mem::take(&mut self.pending_messages);
         for text in queued {
             let result = self.submit_line(text, draw, pump);
+            if result.quit {
+                return true;
+            }
+        }
+        // The supervisor's messages follow the operator's: the
+        // operator's queue is the session's primary one, and a
+        // supervisor's line joins the turn that comes next rather than
+        // taking the turn the operator's own message was going to run.
+        let steered = std::mem::take(&mut self.steer.queued);
+        for message in steered {
+            self.journal_steer_token = Some(message.token.clone());
+            let result = self.submit_line(message.text.clone(), draw, pump);
+            // The turn took the token into the journal, or it never
+            // started. A turn that never started owes the message: it
+            // goes back in the queue rather than being dropped on the
+            // floor, and the journal — which has no receipt for it —
+            // still says it was never delivered.
+            if self.journal_steer_token.take().is_some() {
+                self.steer.queued.push(message);
+                self.view
+                    .show_error("steered message not run; it waits for the next turn");
+            }
             if result.quit {
                 return true;
             }
@@ -2711,10 +2733,19 @@ impl ChatSession {
     fn drain_turn_pump(
         turn_cancel: &std::rc::Rc<eve_provider::CancelFlag>,
         view: &mut ChatView,
-        pending: &mut Vec<String>,
-        turn_buffer: &mut Vec<InputKey>,
+        state: &mut TurnState<'_>,
         pump: &mut dyn TurnPump,
     ) {
+        // A supervisor's message that arrives while the turn runs is
+        // taken here, so the turn that is already working carries it.
+        // The inbox is read on every fragment, so the read is gated on
+        // the file having grown — a busy turn costs a stat, not a
+        // replay.
+        let poll = state.steer.poll();
+        for line in &poll.refused {
+            view.show_error(line);
+        }
+        state.steer.queued.extend(poll.taken);
         while let Some(key) = pump.poll_turn_key() {
             match key {
                 InputKey::Esc => {
@@ -2723,18 +2754,18 @@ impl ChatSession {
                     // they wrote while the run worked are handed back
                     // rather than fired at a moment they did not
                     // choose.
-                    Self::restore_pending_messages(view, pending);
+                    Self::restore_pending_messages(view, state.pending);
                 }
                 InputKey::RecallQueue => {
                     // The recall takes the queue back without stopping
                     // the run: the operator wants to edit what they
                     // wrote, not to end the work.
-                    Self::recall_pending_messages(view, pending);
+                    Self::recall_pending_messages(view, state.pending);
                 }
                 InputKey::Char(character) => view.insert_char(character),
                 InputKey::Backspace => view.backspace(),
-                InputKey::Enter => Self::queue_pending_message(view, pending),
-                InputKey::ControlC | InputKey::ControlD => turn_buffer.push(key),
+                InputKey::Enter => Self::queue_pending_message(view, state.pending),
+                InputKey::ControlC | InputKey::ControlD => state.buffer.push(key),
                 _ => {}
             }
         }
@@ -2830,6 +2861,27 @@ impl ChatSession {
         ));
     }
 
+    /// Reads the steer inbox and takes the messages addressed to this
+    /// session.
+    ///
+    /// The messages are taken, not delivered: the journal is the
+    /// receipt, and it is written when a turn carries them. A message
+    /// refused here — a command rather than a prompt — is said so by
+    /// name, because a supervisor that cannot see why its message was
+    /// dropped will send it again.
+    fn poll_steer_inbox(&mut self) -> SteerPoll {
+        // The channel follows the session: the inbox belongs to the
+        // root, and the messages are addressed to the session.
+        self.steer.path = eve_core::inbox::inbox_path(&self.root);
+        self.steer.session = self.agent_loop.session_id().as_str().to_string();
+        let poll = self.steer.poll();
+        for line in &poll.refused {
+            self.view.show_error(line);
+        }
+        self.steer.queued.extend(poll.taken.iter().cloned());
+        poll
+    }
+
     /// Hands the queued messages to the running turn.
     ///
     /// A message the operator wrote while the turn ran belongs to that
@@ -2850,7 +2902,10 @@ impl ChatSession {
     ///
     /// Returns how many messages the turn took.
     fn steer_running_turn(&mut self) -> usize {
-        if self.pending_messages.is_empty() || self.followup.is_none() {
+        if self.pending_messages.is_empty() && self.steer.queued.is_empty() {
+            return 0;
+        }
+        if self.followup.is_none() {
             return 0;
         }
         let messages = std::mem::take(&mut self.pending_messages);
@@ -2876,11 +2931,47 @@ impl ChatSession {
             }
             self.view.push_user(text);
         }
-        self.view.push_system(&format!(
-            "steered into the running turn: {count} message{} — {excerpt}",
-            if count == 1 { "" } else { "s" },
-        ));
-        count
+        if count > 0 {
+            self.view.push_system(&format!(
+                "steered into the running turn: {count} message{} — {excerpt}",
+                if count == 1 { "" } else { "s" },
+            ));
+        }
+        // The supervisor's own messages ride the same request. They are
+        // the operator's words as far as the model is concerned, and
+        // they carry the delivery token the journal is the receipt of —
+        // so a session that restarts does not deliver them twice.
+        let steered = std::mem::take(&mut self.steer.queued);
+        let steered_count = steered.len();
+        let steered_excerpt: String = steered
+            .first()
+            .map(|message| message.text.lines().next().unwrap_or_default())
+            .unwrap_or_default()
+            .chars()
+            .take(72)
+            .collect();
+        for message in &steered {
+            if !self.journal_steer_note(&message.token, &message.text) {
+                self.view.show_error("steering message not journaled");
+                continue;
+            }
+            if let Some(chain) = self.followup.as_mut() {
+                chain.history.push(eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::User,
+                    content: message.text.clone(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            self.view.push_user(&message.text);
+        }
+        if steered_count > 0 {
+            self.view.push_system(&format!(
+                "steered from outside the session: {steered_count} message{} — {steered_excerpt}",
+                if steered_count == 1 { "" } else { "s" },
+            ));
+        }
+        count + steered_count
     }
 
     /// Replay keys stashed by [`Self::drain_turn_pump`] while a turn
@@ -2997,14 +3088,13 @@ impl ChatSession {
         view: &'a mut ChatView,
         phase_started: &'a std::cell::Cell<Option<std::time::Instant>>,
         turn_cancel: &'a std::rc::Rc<eve_provider::CancelFlag>,
-        pending: &'a mut Vec<String>,
-        turn_buffer: &'a mut Vec<InputKey>,
+        state: &'a mut TurnState<'a>,
         draw: &'a mut dyn FnMut(&ChatView),
         pump: &'a mut dyn TurnPump,
     ) -> impl FnMut() -> bool + 'a {
         move || {
             Self::repaint_live(view, phase_started, &mut *draw);
-            Self::drain_turn_pump(turn_cancel, view, pending, turn_buffer, &mut *pump);
+            Self::drain_turn_pump(turn_cancel, view, state, &mut *pump);
             turn_cancel.is_cancelled()
         }
     }
@@ -3140,8 +3230,158 @@ struct PendingFanout {
     handle: std::thread::JoinHandle<Result<eve_fanout::FanoutReport, String>>,
 }
 
+/// One message that arrived from outside the session.
+///
+/// A supervisor's message, carried in the session's inbox
+/// (`docs/design/steer-inbox-v0.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Steered {
+    /// The delivery token: the receipt the journal keeps.
+    token: String,
+    /// The text the supervisor wrote.
+    text: String,
+}
+
+/// The session's steer channel: the reader's place in the inbox, and
+/// the messages waiting on it.
+#[derive(Debug, Clone, Default)]
+struct SteerChannel {
+    /// The inbox file: `<root>/steer.inbox`.
+    ///
+    /// It follows the session's root: a `/new` or a `/resume` moves
+    /// the root, and a channel left pointing at the old root would read
+    /// another session's inbox.
+    path: PathBuf,
+    /// The session the messages are addressed to.
+    session: String,
+    /// How far the reader has read: the byte offset of the next
+    /// unread line.
+    ///
+    /// The offset moves when a line is *taken*, not when it is
+    /// delivered, so a message that is taken and then cancelled is
+    /// still owed to the session — the journal has no receipt for it,
+    /// and a session that restarts reads it again.
+    offset: u64,
+    /// The tokens already taken: this run's, plus the ones the
+    /// journal records.
+    ///
+    /// The journal's tokens are seeded at open, which is what makes a
+    /// message delivered exactly once across a restart.
+    seen: BTreeSet<String>,
+    /// The messages taken from the inbox and not yet delivered.
+    queued: Vec<Steered>,
+}
+
+/// The session's mutable turn state, borrowed together.
+///
+/// The operator's queue, the steer channel and the key buffer are the
+/// three things a running turn's callbacks reach, and they are always
+/// reached together. Bundling them keeps the callback's signature
+/// honest, and it leaves the borrow checker with one struct to reason
+/// about instead of six separate borrows.
+struct TurnState<'a> {
+    /// The messages the operator queued while the turn ran.
+    pending: &'a mut Vec<String>,
+    /// The steer channel: the supervisor's channel, and the messages
+    /// waiting on it.
+    steer: &'a mut SteerChannel,
+    /// The keys the operator typed while the turn ran.
+    buffer: &'a mut Vec<InputKey>,
+}
+
+/// What one poll of the inbox found.
+#[derive(Debug, Clone, Default)]
+struct SteerPoll {
+    /// The messages addressed to this session, ready to be carried
+    /// into a turn.
+    taken: Vec<Steered>,
+    /// The lines that say a message was refused, and why.
+    refused: Vec<String>,
+}
+
+impl SteerChannel {
+    /// Reads the inbox and takes the messages addressed to this
+    /// session.
+    ///
+    /// The messages are *taken*, not delivered: the journal is the
+    /// receipt, and it is written when a turn carries them. A token the
+    /// journal already carries is skipped, so a session that restarts
+    /// does not deliver the same message twice — and a message that was
+    /// never delivered is still owed, because nothing in the journal
+    /// says otherwise.
+    ///
+    /// Nothing new means no read: the inbox's length is compared with
+    /// the reader's offset first, so a busy turn does not re-read the
+    /// file on every fragment. A file that has been replaced (shorter
+    /// than the offset) is read from its start, because the journal's
+    /// receipt — not the file's shape — decides what was already
+    /// delivered.
+    fn poll(&mut self) -> SteerPoll {
+        let mut poll = SteerPoll::default();
+        let path = self.path.clone();
+        let session = self.session.clone();
+        // Nothing new means no read: the file's length is compared
+        // with the reader's offset, so a busy turn costs a stat per
+        // fragment rather than a replay of the file. The comparison is
+        // equality, not "no more than": a file that is *shorter* than
+        // the offset has been replaced, and it is read from its start.
+        let length = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if length == self.offset {
+            return poll;
+        }
+        let (messages, offset) = match eve_core::inbox::read_from(&path, self.offset) {
+            Ok(read) => read,
+            // A read that failed is not a lost message: the offset has
+            // not moved, so the next poll reads the same lines again.
+            Err(_) => return poll,
+        };
+        self.offset = offset;
+        for message in messages {
+            if message.session != session {
+                continue;
+            }
+            if !self.seen.insert(message.token.clone()) {
+                continue;
+            }
+            // A steered message is a prompt. A slash command or a shell
+            // escape written by another process is not something the
+            // session runs on a message's say-so: the operator's own
+            // line is the operator's authority, and a supervisor's line
+            // is an instruction, not a command.
+            if message.text.starts_with('/') || message.text.starts_with('!') {
+                poll.refused.push(format!(
+                    "steered message ignored (a steered message is a prompt, not a command): {}",
+                    message.text.lines().next().unwrap_or_default()
+                ));
+                continue;
+            }
+            poll.taken.push(Steered {
+                token: message.token,
+                text: message.text,
+            });
+        }
+        poll
+    }
+}
+
 pub(crate) struct ChatSession {
     pub(crate) view: ChatView,
+    /// The session's steer channel: the channel a supervisor steers this
+    /// session through, and the messages waiting on it.
+    ///
+    /// The messages are a queue of their own, not the operator's. A
+    /// supervisor's message is not the operator's text: it is not
+    /// recalled into the composer and not handed back when a turn is
+    /// cancelled. It waits for the turn that can carry it, and the
+    /// journal is the receipt of that delivery.
+    steer: SteerChannel,
+    /// The delivery token of the line the next turn is about to run,
+    /// when that line came from the steer inbox rather than from the
+    /// operator.
+    ///
+    /// The token rides into the journal note, and the journal note is
+    /// how a session that restarts knows a message was delivered.
+    journal_steer_token: Option<String>,
     /// When the current live phase began.
     ///
     /// The session owns the clock: the driver is the only layer that
@@ -3537,6 +3777,8 @@ impl ChatSession {
         view.set_palette_commands(palette_commands);
         let mut session = Self {
             view,
+            steer: SteerChannel::default(),
+            journal_steer_token: None,
             phase_started: std::cell::Cell::new(None),
             queue,
             agent_loop,
@@ -3649,6 +3891,14 @@ impl ChatSession {
             let root = session.root.clone();
             match rebuild_view_from_journal(&mut session.view, &root, &loop_id) {
                 Ok(stats) => {
+                    // The journal's steer notes are the receipts: a
+                    // message the journal already carries was
+                    // delivered, and a session that restarts must not
+                    // deliver it again.
+                    session
+                        .steer
+                        .seen
+                        .extend(stats.steered_tokens.iter().cloned());
                     session.next_call = session.next_call.max(stats.max_call_seq.saturating_add(1));
                     session.model_call_ids = stats.call_ids;
                     session.model_call_ids_complete = !stats.incomplete;
@@ -5492,6 +5742,34 @@ impl ChatSession {
         self.handle_input_with_pump(key, draw, pump)
     }
 
+    /// Journals a steered message as the user note it is, with the
+    /// delivery token the journal is the receipt of.
+    ///
+    /// The note is written when the message is *delivered*, not when it
+    /// is taken: a message that was taken and then cancelled is still
+    /// owed to the session, and a journal that said otherwise would
+    /// have dropped it.
+    fn journal_steer_note(&mut self, token: &str, text: &str) -> bool {
+        if let Err(error) = self.agent_loop.append_steer_note(token, text) {
+            self.view
+                .show_error(&format!("steering message not journaled: {error}"));
+            return false;
+        }
+        true
+    }
+
+    /// Journals the prompt the turn is about to run.
+    ///
+    /// The operator's own line is a user note. A steered message is the
+    /// same note with its delivery token attached, and the token is how
+    /// a session that restarts knows the message was delivered.
+    fn journal_turn_prompt(&mut self, text: &str) -> bool {
+        match self.journal_steer_token.take() {
+            Some(token) => self.journal_steer_note(&token, text),
+            None => self.journal_prompt(text),
+        }
+    }
+
     /// One submitted user line: `!` escapes run locally and journal
     /// their bounded output; `@path` mentions expand into context
     /// under budget; otherwise live turns stream visible tokens and
@@ -5564,13 +5842,16 @@ impl ChatSession {
             return false;
         }
         self.begin_turn();
+        // A supervisor's message that arrived while the session was
+        // idle is taken here, so the turn that starts now can carry it.
+        self.poll_steer_inbox();
         if let Some(command) = command_line(text).strip_prefix('!') {
             if command.trim().is_empty() {
                 self.view
                     .show_error("empty escape: `!command` runs a shell command");
                 return false;
             }
-            if !self.journal_prompt(text) {
+            if !self.journal_turn_prompt(text) {
                 return false;
             }
             self.submit_shell(text, command, draw, pump);
@@ -5585,7 +5866,7 @@ impl ChatSession {
                 return false;
             }
         };
-        if !self.journal_prompt(text) {
+        if !self.journal_turn_prompt(text) {
             return false;
         }
         self.refresh_project_docs();
@@ -5659,8 +5940,11 @@ impl ChatSession {
                             Self::drain_turn_pump(
                                 &self.turn_cancel,
                                 &mut self.view,
-                                &mut self.pending_messages,
-                                &mut self.turn_buffer,
+                                &mut TurnState {
+                                    pending: &mut self.pending_messages,
+                                    steer: &mut self.steer,
+                                    buffer: &mut self.turn_buffer,
+                                },
                                 pump,
                             );
                         }
@@ -5673,8 +5957,11 @@ impl ChatSession {
                             Self::drain_turn_pump(
                                 &self.turn_cancel,
                                 &mut self.view,
-                                &mut self.pending_messages,
-                                &mut self.turn_buffer,
+                                &mut TurnState {
+                                    pending: &mut self.pending_messages,
+                                    steer: &mut self.steer,
+                                    buffer: &mut self.turn_buffer,
+                                },
                                 pump,
                             );
                         }
@@ -5691,8 +5978,11 @@ impl ChatSession {
                             Self::drain_turn_pump(
                                 &self.turn_cancel,
                                 &mut self.view,
-                                &mut self.pending_messages,
-                                &mut self.turn_buffer,
+                                &mut TurnState {
+                                    pending: &mut self.pending_messages,
+                                    steer: &mut self.steer,
+                                    buffer: &mut self.turn_buffer,
+                                },
                                 pump,
                             );
                         }
@@ -6553,12 +6843,16 @@ impl ChatSession {
         // pressed now reaches the call the operator is looking at
         // instead of landing on whatever is pending after it.
         let report = {
+            let mut state = TurnState {
+                pending: &mut self.pending_messages,
+                steer: &mut self.steer,
+                buffer: &mut self.turn_buffer,
+            };
             let mut live = Self::live_call_hook(
                 &mut self.view,
                 &self.phase_started,
                 &self.turn_cancel,
-                &mut self.pending_messages,
-                &mut self.turn_buffer,
+                &mut state,
                 draw,
                 pump,
             );
@@ -6895,8 +7189,11 @@ impl ChatSession {
                         Self::drain_turn_pump(
                             &self.turn_cancel,
                             &mut self.view,
-                            &mut self.pending_messages,
-                            &mut self.turn_buffer,
+                            &mut TurnState {
+                                pending: &mut self.pending_messages,
+                                steer: &mut self.steer,
+                                buffer: &mut self.turn_buffer,
+                            },
                             pump,
                         );
                     }
@@ -6906,8 +7203,11 @@ impl ChatSession {
                         Self::drain_turn_pump(
                             &self.turn_cancel,
                             &mut self.view,
-                            &mut self.pending_messages,
-                            &mut self.turn_buffer,
+                            &mut TurnState {
+                                pending: &mut self.pending_messages,
+                                steer: &mut self.steer,
+                                buffer: &mut self.turn_buffer,
+                            },
                             pump,
                         );
                     }
@@ -6919,8 +7219,11 @@ impl ChatSession {
                         Self::drain_turn_pump(
                             &self.turn_cancel,
                             &mut self.view,
-                            &mut self.pending_messages,
-                            &mut self.turn_buffer,
+                            &mut TurnState {
+                                pending: &mut self.pending_messages,
+                                steer: &mut self.steer,
+                                buffer: &mut self.turn_buffer,
+                            },
                             pump,
                         );
                     }
@@ -7301,6 +7604,10 @@ impl ChatSession {
             // is a category error too — and the shell is where a
             // supervisor lives.
             | CommandId::Events
+            // A steer speaks to *another* session's run. Typing `/steer`
+            // inside the session it would steer is a category error: the
+            // session cannot steer itself from the inside.
+            | CommandId::Steer
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -10322,6 +10629,12 @@ struct RebuildStats {
     /// valid prefix while still hiding an unknown call-id frame, so the
     /// provider-call namespace must remain fail-closed.
     incomplete: bool,
+    /// The delivery tokens of the steered messages the journal records.
+    ///
+    /// A token here is a message that was delivered: the journal is the
+    /// receipt, so a session that restarts does not deliver those
+    /// messages a second time.
+    steered_tokens: BTreeSet<String>,
     /// What the replayed rounds billed, so a resumed session's strip
     /// says the tokens and the cost it has already spent.
     usage: SessionUsage,
@@ -10424,6 +10737,7 @@ fn rebuild_view_from_journal(
         max_call_seq: 0,
         call_ids: BTreeSet::new(),
         incomplete: false,
+        steered_tokens: BTreeSet::new(),
         usage: SessionUsage::default(),
     };
     let mut admitted: BTreeMap<String, String> = BTreeMap::new();
@@ -10474,6 +10788,20 @@ fn rebuild_view_from_journal(
                 {
                     stats.users += 1;
                     view.push_user(note);
+                } else if let Some(body) = text
+                    .strip_prefix(eve_loop::STEER_NOTE_SCHEMA)
+                    .and_then(|body| body.strip_prefix('\n'))
+                {
+                    // A steered message: the token is the receipt, and
+                    // the message is a user line like any other — the
+                    // supervisor's words are the operator's words as
+                    // far as the transcript is concerned.
+                    let (token, message) = body.split_once('\n').unwrap_or((body, ""));
+                    if !token.is_empty() {
+                        stats.steered_tokens.insert(token.to_string());
+                    }
+                    stats.users += 1;
+                    view.push_user(message);
                 } else if text.starts_with(eve_loop::COMPACTION_SCHEMA) {
                     stats.summaries += 1;
                     let header = text.lines().nth(1).unwrap_or("");
@@ -12582,12 +12910,16 @@ mod tests {
         // A quiet keyboard: the frame ticks and nobody asked to stop.
         {
             let mut pump = NullPump;
+            let mut state = TurnState {
+                pending: &mut pending,
+                steer: &mut chat.steer,
+                buffer: &mut buffer,
+            };
             let mut live = ChatSession::live_call_hook(
                 &mut chat.view,
                 &chat.phase_started,
                 &cancel,
-                &mut pending,
-                &mut buffer,
+                &mut state,
                 &mut draw,
                 &mut pump,
             );
@@ -12618,12 +12950,16 @@ mod tests {
             }
         }
         let mut pump = OneEsc { polls: 0 };
+        let mut state = TurnState {
+            pending: &mut pending,
+            steer: &mut chat.steer,
+            buffer: &mut buffer,
+        };
         let mut live = ChatSession::live_call_hook(
             &mut chat.view,
             &chat.phase_started,
             &cancel,
-            &mut pending,
-            &mut buffer,
+            &mut state,
             &mut draw,
             &mut pump,
         );
@@ -13750,6 +14086,191 @@ mod tests {
         assert!(
             journalled.contains(&"do it differently"),
             "the journal holds the steered message: {journalled:?}"
+        );
+    }
+
+    /// A supervisor's message reaches the running turn.
+    ///
+    /// The message arrives in the session's inbox — another process
+    /// wrote it there — and the turn that is already working carries
+    /// it: the chain's next model request is where it belongs, so the
+    /// model sees it while the turn is still running.
+    #[test]
+    fn a_supervisors_message_reaches_the_running_turn() {
+        let dir = scratch();
+        let (url, bodies, server) = capture_server(1);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        // A turn that is still running: the chain is alive and waits
+        // for its next round.
+        assert!(
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            "the chain seeds"
+        );
+        // The supervisor writes into the inbox, from outside.
+        let session_id = chat.agent_loop.session_id().as_str().to_string();
+        let inbox = eve_core::inbox::inbox_path(&chat.root);
+        eve_core::inbox::append(
+            &inbox,
+            &eve_core::inbox::SteerMessage {
+                token: "t-supervisor-1".to_string(),
+                session: session_id,
+                text: "stop and do the other thing instead".to_string(),
+            },
+        )
+        .expect("the message is written");
+
+        let poll = chat.poll_steer_inbox();
+        assert_eq!(poll.taken.len(), 1, "the message is taken: {poll:?}");
+        chat.maybe_follow_up_with_pump(&mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(seen.len(), 1, "the chain made one request: {seen:?}");
+        assert!(
+            seen[0].contains("stop and do the other thing instead"),
+            "the running turn's request carries the supervisor's message: {}",
+            seen[0]
+        );
+
+        // The transcript carries it: the supervisor's words are the
+        // operator's words as far as the conversation is concerned.
+        let spoken: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            spoken.contains(&"stop and do the other thing instead"),
+            "the transcript carries the steered message: {spoken:?}"
+        );
+    }
+
+    /// The journal is the receipt: a message the journal already
+    /// carries is not delivered twice.
+    ///
+    /// A session that restarts reads its journal, learns which
+    /// messages it has already delivered, and does not deliver them
+    /// again — and a message it never delivered is still owed.
+    #[test]
+    fn the_journal_is_the_receipt_of_a_delivered_message() {
+        let dir = scratch();
+        let (url, _bodies, server) = capture_server(1);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        assert!(
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            "the chain seeds"
+        );
+        let session_id = chat.agent_loop.session_id().as_str().to_string();
+        let inbox = eve_core::inbox::inbox_path(&chat.root);
+        let message = eve_core::inbox::SteerMessage {
+            token: "t-receipt-1".to_string(),
+            session: session_id,
+            text: "do it this way".to_string(),
+        };
+        eve_core::inbox::append(&inbox, &message).expect("the message is written");
+
+        // The first delivery: the message is taken and carried.
+        let poll = chat.poll_steer_inbox();
+        assert_eq!(poll.taken.len(), 1, "the message is taken");
+        chat.maybe_follow_up_with_pump(&mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        // The journal holds the note, with its token.
+        let mut rebuilt = ChatView::new();
+        let stats = rebuild_view_from_journal(
+            &mut rebuilt,
+            &chat.root,
+            &chat.agent_loop.session_id().clone(),
+        )
+        .expect("the journal replays");
+        assert!(
+            stats.steered_tokens.contains("t-receipt-1"),
+            "the journal carries the delivery token: {:?}",
+            stats.steered_tokens
+        );
+        let journalled: Vec<&str> = rebuilt
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            journalled.contains(&"do it this way"),
+            "the journal holds the steered message: {journalled:?}"
+        );
+
+        // A second poll takes nothing: the token is already seen.
+        let again = chat.poll_steer_inbox();
+        assert!(
+            again.taken.is_empty(),
+            "a message already taken is not taken twice: {again:?}"
+        );
+    }
+
+    /// A message addressed to another session is not this session's.
+    #[test]
+    fn a_message_addressed_to_another_session_is_left_alone() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let inbox = eve_core::inbox::inbox_path(&chat.root);
+        eve_core::inbox::append(
+            &inbox,
+            &eve_core::inbox::SteerMessage {
+                token: "t-other-1".to_string(),
+                session: "s-someone-else".to_string(),
+                text: "not for you".to_string(),
+            },
+        )
+        .expect("the message is written");
+        let poll = chat.poll_steer_inbox();
+        assert!(
+            poll.taken.is_empty(),
+            "another session's message is not taken: {poll:?}"
+        );
+        assert!(
+            chat.steer.queued.is_empty(),
+            "and it is not queued: {:?}",
+            chat.steer.queued
+        );
+    }
+
+    /// A steered message is a prompt, never a command.
+    ///
+    /// A slash command or a shell escape written by another process is
+    /// not something the session runs on a message's say-so. The
+    /// refusal is visible: a supervisor that cannot see why its
+    /// message was dropped will send it again.
+    #[test]
+    fn a_steered_command_is_refused_by_name() {
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let session_id = chat.agent_loop.session_id().as_str().to_string();
+        let inbox = eve_core::inbox::inbox_path(&chat.root);
+        for (token, text) in [("t-cmd-1", "/quit"), ("t-cmd-2", "!rm -rf /")] {
+            eve_core::inbox::append(
+                &inbox,
+                &eve_core::inbox::SteerMessage {
+                    token: token.to_string(),
+                    session: session_id.clone(),
+                    text: text.to_string(),
+                },
+            )
+            .expect("the message is written");
+        }
+        let poll = chat.poll_steer_inbox();
+        assert!(poll.taken.is_empty(), "a command is not a prompt: {poll:?}");
+        assert_eq!(
+            poll.refused.len(),
+            2,
+            "both are refused by name: {:?}",
+            poll.refused
+        );
+        assert!(
+            poll.refused[0].contains("a steered message is a prompt, not a command"),
+            "the refusal says why: {:?}",
+            poll.refused
         );
     }
 
@@ -15235,8 +15756,8 @@ mod tests {
             argv_only,
             vec![
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "version", "web",
-                "worker"
+                "models", "plugin", "queue", "replay", "run", "skills", "steer", "tui", "version",
+                "web", "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \

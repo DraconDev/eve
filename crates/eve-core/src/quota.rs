@@ -2,7 +2,8 @@
 //!
 //! One finite [`QuotaConfig::budget_bytes`] covers every core-managed byte:
 //! segments, recovery sidecars, locks, snapshots, temporary files, caches,
-//! per-file metadata, allocation overhead, and outstanding reservations.
+//! the steer inbox, per-file metadata, allocation overhead, and outstanding
+//! reservations.
 //! [`QuotaLedger::scan`] classifies the whole root (crash leftovers
 //! included); unknown files refuse the open so strangers cannot silently
 //! break the budget promise. Overhead is a fixed deterministic rule
@@ -44,9 +45,10 @@ pub struct CategoryUsage {
     pub snapshots: u64,
     pub temp: u64,
     pub caches: u64,
+    pub inbox: u64,
 }
 
-/// Which of the six accounted categories one file belongs to.
+/// Which of the seven accounted categories one file belongs to.
 ///
 /// The category set is the single point of truth shared by the ledger
 /// walk ([`QuotaLedger::refresh`]) and every harness that mirrors it,
@@ -59,6 +61,7 @@ pub enum Category {
     Snapshots,
     Temp,
     Caches,
+    Inbox,
 }
 
 impl CategoryUsage {
@@ -75,6 +78,7 @@ impl CategoryUsage {
             Category::Snapshots => &mut self.snapshots,
             Category::Temp => &mut self.temp,
             Category::Caches => &mut self.caches,
+            Category::Inbox => &mut self.inbox,
         };
         *slot = slot.saturating_add(files.saturating_add(bytes));
     }
@@ -86,6 +90,7 @@ impl CategoryUsage {
             .saturating_add(self.snapshots)
             .saturating_add(self.temp)
             .saturating_add(self.caches)
+            .saturating_add(self.inbox)
     }
 }
 
@@ -131,6 +136,12 @@ pub fn classify_name(name: &str) -> Result<Category, WriterError> {
         Ok(Category::Snapshots)
     } else if name.ends_with(".cache") {
         Ok(Category::Caches)
+    } else if name == crate::inbox::INBOX_FILE {
+        // The steer inbox: a supervisor's channel into a running
+        // session, held in the session root. It is core-managed and
+        // durable, so it is accounted for like one — and it is not a
+        // cache: a swept inbox is a lost instruction.
+        Ok(Category::Inbox)
     } else {
         Err(WriterError::Journal(JournalError::Corrupt(
             "foreign file in session root",

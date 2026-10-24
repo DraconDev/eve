@@ -34,6 +34,9 @@ The accounted set is everything under the session root:
 - snapshots old and new (`snap-*`), snapshot scratch (`*.tmp`), and reserved
   snapshot output not yet written;
 - rollover/snapshot temporary files and projection/index caches;
+- the steer inbox (`steer.inbox`), the channel a supervisor steers a running
+  session through: core-managed and durable, so it is accounted for like the
+  rest of the root, and never a cache — a swept inbox is a lost instruction;
 - per-file metadata and allocation overhead (below);
 - outstanding reservations for admitted-but-unsettled work.
 

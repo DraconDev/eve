@@ -161,7 +161,13 @@ pub fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+/// Standard base64, with padding — the decoder for [`b64_encode`].
+///
+/// Public because it is *the* text-to-byte encoding: a reader that
+/// decodes one stream must decode the next the same way. The decoder
+/// is strict — a non-canonical encoding is refused rather than
+/// accepted — so a decoded value has exactly one encoding.
+pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let raw = text.as_bytes();
     let pad = raw.iter().rev().take_while(|&&b| b == b'=').count();
     let body = &raw[..raw.len() - pad];

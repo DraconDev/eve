@@ -79,7 +79,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve ships 51 commands where Pi ships 24 built-ins — but **19 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The commands | **About level on reach, behind on count.** Eve ships 52 commands where Pi ships 24 built-ins — but **20 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -147,7 +147,7 @@ spawned only for the ~10% that fail or need a person.
 
 | rank | item | why it moves |
 | --- | --- | --- |
-| 1 | **G10** the event stream | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. |
+| 1 | **G10** the event stream *(landed — read and write)* | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. **Shipped:** `eve events` projects a session's journal as NDJSON, `--follow` tails it live, and `eve steer` writes into the session's inbox so a supervisor can speak to a run that is already working. What is left of G10 is **RPC on top of it** — a general command surface over a live session, which is Pi's shape rather than Eve's. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
 | 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
@@ -204,12 +204,27 @@ the substrate and nothing else can be built on a view of it:
   and the table's note column carries that command for the worker
   waiting on a person.
 
+- `eve steer --dir <session-root> --session <id> <message>` is the
+  **write side**: a supervisor's message into a session that is already
+  running. The channel is an addressed, append-only **inbox** in the
+  session root (`<root>/steer.inbox`), and the running session reads it
+  while the turn runs: a message that arrives mid-turn rides the
+  follow-up chain's next model request, so the model sees it while the
+  turn is still working. The journal is the **receipt** — the delivery
+  is recorded with the message's token, so a session that restarts does
+  not deliver the same message twice, and a message it never delivered
+  is still owed. A steered message is a **prompt, not a command**: a
+  slash command or a shell escape written by another process is refused
+  by name. The inbox is core-managed, so the quota ledger gives it a
+  category of its own — a swept inbox is a lost instruction.
+
 What is left of G10: **RPC on top of it**. The live half of the
 single-session stream has landed — `eve events --follow` tails the
 journal and prints what the session journals as it runs, so a
 supervisor watches a session instead of polling it, and an idle
 session costs a stat per segment rather than a replay of its whole
-history.
+history — and the write side has landed with it, so the supervisor can
+speak to the session as well as watch it.
 
 ## The gaps
 
@@ -350,19 +365,19 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Nineteen of fifty-one commands cannot be typed in a session
+### G4. Twenty of fifty-two commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 51 commands,
-each tagged with a surface. Counted from that output: **19 are
+**What Eve does.** The shipped binary's own `--help` prints 52 commands,
+each tagged with a surface. Counted from that output: **20 are
 `surface=argv`, 7 are `surface=argv+session`, 25 are `surface=session`**.
-The 19 argv-only commands are `/plugin`, `/skills`, `/auth`,
+The 20 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
-`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/tui`,
+`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/steer`, `/tui`,
 `/version`, `/web` and `/worker`.
 
 **Landed, first slice.** Every argv-only command now carries a
@@ -381,9 +396,9 @@ ledger and the session form reads *this* session's own — the one the
 operator is looking at when they ask what it has cost.
 
 The rest are decided, not excused. `/run`, `/worker`, `/exec`,
-`/queue`, `/fleet`, `/events`, `/replay` and `/eval` drive *another*
-session or journal, and typing them inside a live one is a category
-error. `/goals`, `/models` and `/list` have an in-session form
+`/queue`, `/fleet`, `/events`, `/steer`, `/replay` and `/eval` drive
+*another* session or journal, and typing them inside a live one is a
+category error. `/goals`, `/models` and `/list` have an in-session form
 already (`/goal`, `/model`, `/resume`), and the shell form does
 something the session's cannot — the goal ledger's repair path, a
 named provider's catalogue, an arbitrary segments directory.
@@ -697,8 +712,28 @@ stat per segment instead of a replay of its whole history, which is what
 makes watching a hundred sessions affordable); a **root that has not
 started yet is waited for**, the way `tail -f` waits for a file to
 appear; and the **interrupt is the stop condition**, because the
-stream has no "session ended" kind. What is left of G10 is then **RPC
-on top of it**.
+stream has no "session ended" kind.
+
+The **write side** ships now too: `eve steer --dir <session-root>
+--session <id> <message>` sends a message into a session that is
+already running, which is the operator-facing half of Pi's RPC `steer`
+and `follow_up` commands without a new protocol. The channel is an
+**addressed, append-only inbox** in the session root (`<root>/steer.inbox`),
+and the running session reads it while the turn runs: a message that
+arrives mid-turn rides the follow-up chain's next model request, so the
+model sees it while the turn is still working. The rules are the
+inbox's own: an append is one whole line (two supervisors writing at
+once produce two whole messages), a torn tail is not a message, and
+**the journal is the receipt** — the delivery is recorded as a note
+carrying the message's token, so a session that restarts does not
+deliver the same message twice and a message it never delivered is
+still owed. The inbox is core-managed: the quota ledger gives it a
+category of its own, because a swept inbox is a lost instruction. The
+contract is in `docs/design/steer-inbox-v0.md`.
+
+What is left of G10 is then **RPC on top of it**: the plugin protocol's
+own surface is unchanged, and a general command surface over a live
+session is still Pi's shape rather than Eve's.
 
 **The fix.** A JSON event stream over the same events the session
 already produces, and then RPC on top of it. The journal is already the
