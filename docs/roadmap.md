@@ -209,6 +209,39 @@ change the picture:
   one gap here that can lose a session's meaning rather than its
   convenience.
 
+### The adjustment: scale first
+
+The ranking above answers "where is Eve behind Pi in a coding session".
+That is not the operator's workload. The real one is **a hundred
+autonomous agents on one machine**, and the machine struggles at
+thirty to fifty — the goal engine is already solved (that is Eve), and
+the bottleneck is the **gigabytes per active agent**, not the
+interface.
+
+Both conversations the operator pointed at agree on the shape of the
+fix, and the tasklist has been re-ranked to match:
+
+1. **The event stream** — the substrate. A hundred headless workers
+   with no way to say what they are doing is a hundred processes to
+   poll. Shipped for the queue: `eve queue run --events <path>` writes
+   one JSON object per record, one line each, as the run journals it.
+   Shipped for a session: `eve events --dir <session-root> --session
+   <id> [--after <sequence>]` writes the session's own durable record
+   in the same grammar, with `--after` as the resync point. Both are
+   views of a journal, never a second truth
+   (`docs/design/headless-queue-run-v0.md`,
+   `docs/design/session-event-stream-v0.md`).
+2. **Per-worker memory** — the diagnostic that says which runtime is
+   actually costing the gigabytes. `eve-observe` already measures a
+   process tree; it has to become a per-worker number in the stream.
+3. **One fleet viewport** — a row per worker with its state, and a key
+   that promotes a worker that needs a human into an interactive
+   session without leaving the table.
+
+The full re-ranking, with the conversations' own numbers, is in
+[`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
+under "The adjustment: scale first, not ergonomics".
+
 ## Phase 1 — Providers are real (EVE-53–EVE-55, EVE-52 done)
 
 - **EVE-52 (done): provider auth + model catalog.** Key storage
