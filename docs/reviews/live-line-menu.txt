@@ -1,18 +1,18 @@
 ╭─ eve 0.1.0 ──────────────────────────────────────────────────────────────────────────────────────╮
 │ ask how to use or extend Eve — it explains its own features                                      │
-│ model  openai/mock-model is live · /model switches                                               │
-│ keys   type to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl+D to leave ·      │
-│        `y`/`n` approves                                                                          │
+│ model  no provider yet — run `eve login <provider>` for a real AI                                │
+│ keys   type to prompt · / commands · Tab completes · ↑ history · Esc interrupts a turn · /quit   │
+│        or Ctrl+D to leave · `y`/`n` approves                                                     │
 │ note   Eve is not a sandbox — run untrusted repos in a container                                 │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 eve> /
-▌ /cancel      /checkpoint  /compact     /continue    /copy        /diff        /docs
-▌ /edit        /export      /fanout      /goal        /h           /help        /hotkeys
-▌ /import      /loadout     /login       /mcp         /model       /name        /new
-▌ /policy      /quit        /reload      /restore     /resume      /session     /share
-▌ … +7 more
-
-
+┌ commands · 28 of 36 ──────────────────────────────────────────────────────────────────┐
+│ /cancel      /checkpoint  /compact     /continue    /copy        /diff        /docs   │
+│ /edit        /export      /fanout      /goal        /h           /help        /hotkeys│
+│ /import      /loadout     /login       /mcp         /model       /name        /new    │
+│ /policy      /quit        /reload      /restore     /resume      /session     /share  │
+│ … +8 more                                                                             │
+└───────────────────────────────────────────────────────────────────────────────────────┘
 
 
 

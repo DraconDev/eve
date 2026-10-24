@@ -376,13 +376,21 @@ impl Editor {
         }
     }
 
-    /// The suggestion menu for the current buffer, as plain text
-    /// rows laid out in aligned columns. Typing `/mo` must *show*
-    /// the options, not wait for Tab: this renders under the
-    /// prompt on every redraw. Only slash lines auto-show;
-    /// ordinary prompts stay clean (Tab still completes paths
-    /// and arguments anywhere). Styling lives in `redraw`; this
-    /// stays plain text so the layout is unit-testable.
+    /// The suggestion menu for the current buffer, as a titled,
+    /// bordered block of aligned columns.
+    ///
+    /// Typing `/mo` must *show* the options, not wait for Tab: this
+    /// renders under the prompt on every redraw. Only slash lines
+    /// auto-show; ordinary prompts stay clean (Tab still completes
+    /// paths and arguments anywhere).
+    ///
+    /// The block is framed and titled because a bare list of names
+    /// reads as part of whatever frame is above it — on screen it was
+    /// a column of names with no hint that it was a menu, no title,
+    /// and no count. The fullscreen surface's list says all three in
+    /// its border, and this says them the same way. Styling lives in
+    /// `redraw`; this stays plain text so the layout is
+    /// unit-testable.
     fn suggestion_rows(&self, context: &CompletionContext) -> Vec<String> {
         if self.mask {
             return Vec::new();
@@ -416,9 +424,14 @@ impl Editor {
             .max()
             .unwrap_or(0);
         let column = widest + 2;
-        let columns = ((self.width.saturating_sub(4)) / column.max(1)).max(1);
+        // The block's frame costs three columns of the width — the
+        // left border, its space and the right border — so the
+        // candidates get the rest. The count is what the operator
+        // reads first: a menu that shows seven names and says
+        // nothing about how many there are looks complete.
+        let columns = ((self.width.saturating_sub(7)) / column.max(1)).max(1);
         let shown = (columns * MAX_ROWS).min(all.len());
-        let mut rows: Vec<String> = all[..shown]
+        let mut content: Vec<String> = all[..shown]
             .chunks(columns)
             .map(|chunk| {
                 let mut row = String::new();
@@ -432,8 +445,31 @@ impl Editor {
             })
             .collect();
         if all.len() > shown {
-            rows.push(format!("… +{} more", all.len() - shown));
+            content.push(format!("… +{} more", all.len() - shown));
         }
+        // The title names the menu and says how many candidates there
+        // are; the border says the block is a block.
+        let title = format!("commands · {shown} of {}", all.len());
+        // The title always has a rule between it and the corner: a
+        // title that touches the frame reads as a border that ran out.
+        let text_area = content
+            .iter()
+            .map(|row| display_width(row))
+            .max()
+            .unwrap_or(0)
+            .max(display_width(&title) + 1);
+        let mut rows = Vec::with_capacity(content.len() + 2);
+        rows.push(format!(
+            "┌ {title} {}┐",
+            "─".repeat(text_area - display_width(&title) - 1)
+        ));
+        for row in &content {
+            rows.push(format!(
+                "│ {row}{}│",
+                " ".repeat(text_area - display_width(row))
+            ));
+        }
+        rows.push(format!("└{}┘", "─".repeat(text_area + 1)));
         rows
     }
 
@@ -474,11 +510,13 @@ impl Editor {
             .map_err(|e| format!("write prompt: {e}"))?;
         self.clear_list(diagnostics)?;
         for row in &rows {
-            // Bar in the user role, text in the system role: the
-            // menu reads as a hint surface, never as output.
-            let bar = self.paint.user.wrap("▌");
+            // The block is drawn in the system role, the way the
+            // fullscreen surface's list is: the candidates are not the
+            // operator's words, and the frame is what marks them as a
+            // menu now — the bar that used to do that is the frame's
+            // own edge.
             let styled = self.paint.system.wrap(row);
-            write!(diagnostics, "\r\n\u{1b}[K{bar} {styled}")
+            write!(diagnostics, "\r\n\u{1b}[K{styled}")
                 .map_err(|e| format!("write candidates: {e}"))?;
         }
         if !rows.is_empty() {
@@ -1362,8 +1400,18 @@ mod tests {
         assert_eq!(line, EditedLine::Line("/mo".into()));
         let shown = String::from_utf8(diagnostics).unwrap();
         assert!(
-            shown.contains('▌') && shown.contains("/model") && shown.contains("/models"),
+            shown.contains("/model") && shown.contains("/models"),
             "options render as a menu under the prompt without Tab: {shown:?}"
+        );
+        // The menu is a titled, bordered block that says how many
+        // candidates there are: a bare list of names reads as part of
+        // whatever frame is above it.
+        assert!(
+            shown.contains('┌')
+                && shown.contains("commands")
+                && shown.contains('│')
+                && shown.contains('└'),
+            "the menu is a titled block: {shown:?}"
         );
     }
 

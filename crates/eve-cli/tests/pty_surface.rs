@@ -614,15 +614,21 @@ fn typing_a_slash_command_shows_options_without_tab() {
             script: &[Step::Type("/mo")],
             env: &[],
             teardown: Teardown::Keep,
-            wait_for: &[Evidence::once("▌")],
+            wait_for: &[Evidence::once("┌")],
         },
     );
     let pane = run.screen.join("\n");
     assert!(
         run.screen
             .iter()
-            .any(|line| line.contains('▌') && line.contains("/model")),
-        "options appear as a menu under the prompt as the command is typed:\n{pane}"
+            .any(|line| line.contains("┌") && line.contains("commands")),
+        "the menu is a titled block:\n{pane}"
+    );
+    assert!(
+        run.screen
+            .iter()
+            .any(|line| line.contains('│') && line.contains("/model")),
+        "the candidates are inside the block:\n{pane}"
     );
 }
 

@@ -42,7 +42,14 @@ is in-tree at `crates/eve-tui` and a shipped binary uses it again.
   auto-shown suggestion
   menu under the prompt as a slash command is typed, theme-styled
   settled replies (assistant role), slash-command answers as `▌`
-  system boards, and errors in the error role. A turn that ended on a
+  system boards, and errors in the error role. The suggestion menu is a
+  **titled, bordered block**: a top border carrying the name and the
+  count (`commands · 28 of 36`), the candidates inside it, and a
+  closing rule — a bare list of names reads on screen as part of
+  whatever frame is above it, and a menu that shows eight names
+  without saying how many there are looks complete. The block is
+  terminal-only, like the rest of this layer, so no piped byte
+  moves. A turn that ended on a
   call settles with that call's result: the output belongs to the call
   in the transcript, and the reply is still the answer the operator was
   shown — the same bytes, read from the call's row. Colors come from the
