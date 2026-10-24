@@ -302,7 +302,8 @@ fix, and the tasklist has been re-ranked to match:
    is untracked noise in its own status), on its own `eve/<name>` branch, and
    merges the work back — refused before it starts over uncommitted changes,
    aborted and named when it conflicts, so the repository is left as it was
-   found. (`docs/design/worktree-v0.md.`)
+   found. `eve fanout --worktrees` gives each of a fan-out's workers its own
+   tree, named after the worker's own identity. (`docs/design/worktree-v0.md.`)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

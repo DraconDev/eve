@@ -390,7 +390,21 @@ fn run_fanout(args: &[String]) {
         Ok(count) if count >= 1 => count,
         _ => usage(),
     };
-    let task = args[2..].join(" ");
+    // `--worktrees` is the one word of the task that is a flag: each
+    // worker gets its own working tree, so a hundred workers do not
+    // fight over one repository's index, its lock file and its branch.
+    // It is taken out of the task rather than being a separate
+    // argument, because the task is the rest of the line.
+    let mut worktrees = false;
+    let mut words: Vec<&str> = Vec::new();
+    for word in &args[2..] {
+        if *word == "--worktrees" {
+            worktrees = true;
+            continue;
+        }
+        words.push(word);
+    }
+    let task = words.join(" ");
     if task.trim().is_empty() {
         usage();
     }
@@ -436,11 +450,17 @@ fn run_fanout(args: &[String]) {
             "eve fanout: cannot install SIGINT handler: {error}; Ctrl-C will exit the process instead of cancelling the run"
         ),
     }
-    let report =
-        fanout::run(root, &launch, &fanout::specs(count, &task), &stop).unwrap_or_else(|error| {
-            eprintln!("eve fanout: {error}");
-            std::process::exit(1);
-        });
+    let report = fanout::run(
+        root,
+        &launch,
+        &fanout::specs(count, &task),
+        &stop,
+        worktrees,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("eve fanout: {error}");
+        std::process::exit(1);
+    });
     for line in fanout::report_lines(&report) {
         println!("{line}");
     }
@@ -471,6 +491,7 @@ fn run_worker(args: &[String]) {
 
     let mut session_root: Option<String> = None;
     let mut session: Option<String> = None;
+    let mut worktree: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -489,6 +510,18 @@ fn run_worker(args: &[String]) {
                     std::process::exit(2);
                 };
                 session = Some(value.clone());
+            }
+            "--worktree" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("eve worker: --worktree needs a name");
+                    std::process::exit(2);
+                };
+                if worktree.is_some() {
+                    eprintln!("eve worker: --worktree given twice");
+                    std::process::exit(2);
+                }
+                worktree = Some(value.clone());
             }
             other => {
                 eprintln!("eve worker: unknown argument {other:?}");
@@ -515,6 +548,14 @@ fn run_worker(args: &[String]) {
             root.display()
         );
         std::process::exit(2);
+    }
+    // The worker's own working tree, when it was given one: the worker
+    // works in it and journals in its own root, so the two never have to
+    // be the same place. The tree is made *before* the session opens —
+    // it is the session's working directory, not something the session
+    // makes for itself.
+    if let Some(name) = worktree {
+        worktree::enter(&name);
     }
     let live = discover_live(None).unwrap_or_else(|error| {
         eprintln!("{error}");

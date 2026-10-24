@@ -108,6 +108,7 @@ pub fn run(
     launch: &WorkerLaunch,
     workers: &[WorkerSpec],
     stop: &StopFlag,
+    worktrees: bool,
 ) -> Result<FanoutReport, String> {
     let program = WorkerProgram::new(launch.program.clone(), launch.args.clone())
         .map_err(|error| error.to_string())?;
@@ -135,7 +136,9 @@ pub fn run(
     // that lost its stamp (deleted or unreadable journal): that reads
     // as a refusal, never depth 0.
     let depth = read_stamped_depth(root)?;
-    let mut fanout = Fanout::new(root, parent, program, session_config()).with_depth(depth);
+    let mut config = session_config();
+    config.worktrees = worktrees;
+    let mut fanout = Fanout::new(root, parent, program, config).with_depth(depth);
     fanout.run(workers, stop).map_err(|error| error.to_string())
 }
 

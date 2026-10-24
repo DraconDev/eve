@@ -356,6 +356,20 @@ pub struct FanoutConfig {
     pub supervise: SuperviseConfig,
     /// How long a cancelled child gets to exit before it is killed.
     pub cancel_grace: Duration,
+    /// Whether each worker gets its own git worktree.
+    ///
+    /// Two workers in one repository do not merely overwrite each
+    /// other's files: they contend for the same index, the same
+    /// `.git/index.lock` and the same branch, and the contention shows
+    /// up as a worker's commit failing for a reason that has nothing
+    /// to do with its work.
+    ///
+    /// The worktree is named after the worker's own identity, so the
+    /// tree a worker works in is the tree its branch lives on and the
+    /// tree that is merged back. The fan-out does not make the
+    /// worktrees: the worker does, in the directory it is started in,
+    /// before its session opens.
+    pub worktrees: bool,
 }
 
 impl Default for FanoutConfig {
@@ -369,6 +383,7 @@ impl Default for FanoutConfig {
             journal: JournalConfig::default(),
             supervise: SuperviseConfig::default(),
             cancel_grace: Duration::from_secs(1),
+            worktrees: false,
         }
     }
 }
@@ -833,6 +848,15 @@ impl Fanout {
         args.push(self.worker_root(child).display().to_string());
         args.push("--session".to_string());
         args.push(child.as_str().to_string());
+        if self.config.worktrees {
+            // The worktree is named after the worker's own identity, so
+            // the tree the worker works in is the tree its branch lives
+            // on and the tree that is merged back. The worker makes it
+            // in the directory it is started in, before its session
+            // opens.
+            args.push("--worktree".to_string());
+            args.push(child.as_str().to_string());
+        }
         args
     }
 }
@@ -1272,6 +1296,59 @@ impl ChildRuntime for SettledRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker that was told to use worktrees is told to make one,
+    /// named after its own identity.
+    ///
+    /// The name is the worker's own, so the tree the worker works in is
+    /// the tree its branch lives on and the tree that is merged back —
+    /// and two workers of one fan-out never share a tree.
+    #[test]
+    fn a_worker_with_worktrees_is_named_after_its_own_identity() {
+        let root = std::env::temp_dir().join("eve-fanout-worktree-args");
+        let program = WorkerProgram::new("/bin/true", vec!["worker".to_string()])
+            .expect("the program is absolute");
+        let mut config = FanoutConfig::default();
+        config.worktrees = true;
+        let fanout = Fanout::new(
+            &root,
+            SessionId::new("parent").expect("a session id"),
+            program,
+            config,
+        );
+        let child = SessionId::new("worker-w1-1").expect("a session id");
+        let args = fanout.worker_args(&child);
+        let worktree = args
+            .iter()
+            .position(|arg| arg == "--worktree")
+            .expect("the worker is told to make a worktree");
+        assert_eq!(
+            args.get(worktree + 1).map(String::as_str),
+            Some("worker-w1-1"),
+            "and the tree is named after the worker: {args:?}"
+        );
+    }
+
+    /// Without the flag, the worker's arguments are the ones it always
+    /// had: a worktree is opt-in, never a surprise.
+    #[test]
+    fn a_worker_without_worktrees_is_asked_for_nothing_new() {
+        let root = std::env::temp_dir().join("eve-fanout-plain-args");
+        let program = WorkerProgram::new("/bin/true", vec!["worker".to_string()])
+            .expect("the program is absolute");
+        let fanout = Fanout::new(
+            &root,
+            SessionId::new("parent").expect("a session id"),
+            program,
+            FanoutConfig::default(),
+        );
+        let child = SessionId::new("worker-w1-1").expect("a session id");
+        let args = fanout.worker_args(&child);
+        assert!(
+            !args.iter().any(|arg| arg == "--worktree"),
+            "no worktree is asked for: {args:?}"
+        );
+    }
 
     #[test]
     fn a_brief_round_trips_bytes_that_look_like_a_header() {

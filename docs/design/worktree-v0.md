@@ -82,9 +82,25 @@ cd /repo-worktrees/s-1
 eve chat /journals/s-1                            # the journal is elsewhere
 ```
 
-The fan-out is the case this is for: `eve fanout` starts N workers,
-and without a worktree each of them works in the same directory, in
-the same repository, on the same branch. With one, they do not.
+The **worker** is the same shape, and it is the one that matters at
+scale: `eve worker --session-root <root> --session <id> --worktree
+<name>` makes the tree and then works in it. The tree is made *before*
+the session opens — it is the session's working directory, not
+something the session makes for itself — and the worker says where it
+works, because "where did my agent's work go" is a question the answer
+should already be on the record.
+
+The **fan-out** is the case this is for. `eve fanout <root> <workers>
+--worktrees <task>` gives each worker its own tree, named after the
+worker's own identity — so the tree a worker works in is the tree its
+branch lives on, the tree `eve worktree merge` merges back, and two
+workers of one fan-out never share a tree. Without it, N workers work
+in the same directory, in the same repository, on the same branch, and
+the contention shows up as a worker's commit failing for a reason that
+has nothing to do with the worker's work.
+
+The same flag is available inside a session: `/fanout <workers>
+--worktrees <task>`.
 
 ## What it is not
 

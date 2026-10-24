@@ -338,6 +338,58 @@ fn a_name_that_could_be_a_path_is_refused() {
 }
 
 #[test]
+fn a_worker_works_in_its_own_worktree() {
+    // The worker's half of the isolation: a worker that was given a
+    // worktree works in it, so two workers do not share an index, a
+    // lock file, or a branch.
+    let repo = init_repo("worker");
+    let root = workspace("worker-root").join("worker-w1-1");
+    std::fs::create_dir_all(&root).expect("the worker root");
+
+    let mut command = Command::new(eve());
+    command
+        .current_dir(&repo)
+        .arg("worker")
+        .arg("--session-root")
+        .arg(&root)
+        .arg("--session")
+        .arg("worker-w1-1")
+        .arg("--worktree")
+        .arg("worker-w1-1")
+        .stdin(std::process::Stdio::null());
+    let output = command.output().expect("eve worker runs");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("working in"),
+        "the worker says where it works: {stderr}"
+    );
+    assert!(
+        stderr.contains("repo-worktrees/worker-w1-1"),
+        "and the tree is the worker's own: {stderr}"
+    );
+
+    // The tree is git's, on the worker's own branch.
+    let worktrees = git_worktrees(&repo);
+    assert_eq!(
+        worktrees.len(),
+        2,
+        "git lists both worktrees: {worktrees:?}"
+    );
+    assert!(
+        branches(&repo).contains(&"eve/worker-w1-1".to_string()),
+        "and the branch is the worker's own: {:?}",
+        branches(&repo)
+    );
+    // The journal stays in the worker's own root: the tree the agent
+    // works in and the place its transcript lives are different
+    // places, on purpose.
+    assert!(
+        root.join("segments").is_dir(),
+        "the transcript is in the worker's root, not in the tree"
+    );
+}
+
+#[test]
 fn a_directory_that_is_not_a_repository_is_refused() {
     let plain = workspace("plain").join("not-a-repo");
     std::fs::create_dir_all(&plain).expect("dir");

@@ -2489,6 +2489,7 @@ impl ChatSession {
         count: usize,
         task: &str,
         launch: crate::fanout::WorkerLaunch,
+        worktrees: bool,
     ) -> Result<(), String> {
         let root = self.root().to_path_buf();
         let stop = self.set_fanout_stop(eve_fanout::StopFlag::new());
@@ -2505,7 +2506,7 @@ impl ChatSession {
         let stop_for_thread = stop.clone();
         let handle = std::thread::Builder::new()
             .name("eve-fanout".into())
-            .spawn(move || crate::fanout::run(&root, &launch, &specs, &stop_for_thread))
+            .spawn(move || crate::fanout::run(&root, &launch, &specs, &stop_for_thread, worktrees))
             .map_err(|error| format!("fan-out: cannot start worker thread: {error}"))?;
         self.pending_fanout = Some(PendingFanout { stop, handle });
         Ok(())
@@ -9079,6 +9080,21 @@ impl ChatSession {
                 return;
             }
         };
+        // `--worktrees` is the one word of the task that is a flag: each
+        // worker gets its own working tree, so a hundred workers do not
+        // fight over one repository's index, its lock file and its
+        // branch. It is taken out of the task rather than being a
+        // separate argument, because the task is the rest of the line.
+        let mut worktrees = false;
+        let mut words: Vec<&str> = Vec::new();
+        for word in task.split_whitespace() {
+            if word == "--worktrees" {
+                worktrees = true;
+                continue;
+            }
+            words.push(word);
+        }
+        let task = words.join(" ");
         if count > eve_fanout::MAX_WORKERS {
             self.view.show_error(&format!(
                 "fan-out of {count} workers exceeds the cap of {}; run several fan-outs",
@@ -9104,7 +9120,7 @@ impl ChatSession {
                 return;
             }
         };
-        if let Err(error) = self.start_fanout(count, task, launch) {
+        if let Err(error) = self.start_fanout(count, &task, launch, worktrees) {
             self.view.show_error(&error);
         }
     }
@@ -26015,6 +26031,7 @@ mod tests {
             &launch,
             &crate::fanout::specs(1, "task"),
             &eve_fanout::StopFlag::new(),
+            false,
         )
         .expect_err("a stamp-less worker refuses");
         assert!(
@@ -26046,6 +26063,7 @@ mod tests {
             &launch,
             &crate::fanout::specs(1, "task"),
             &eve_fanout::StopFlag::new(),
+            false,
         )
         .expect("a stamped worker proceeds");
         assert_eq!(
@@ -26072,6 +26090,7 @@ mod tests {
             &launch,
             &crate::fanout::specs(1, "task"),
             &eve_fanout::StopFlag::new(),
+            false,
         )
         .expect_err("a worker stamped at the cap refuses");
         assert!(

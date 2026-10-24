@@ -192,6 +192,55 @@ pub fn worktree_path(repository: &Path, name: &str) -> Result<PathBuf, WorktreeE
     Ok(worktree_dir(repository)?.join(name))
 }
 
+/// The repository the worktrees live beside: the one that owns the
+/// object store.
+///
+/// This is not always the working tree the caller is standing in. A
+/// worktree has its own toplevel but shares the main repository's
+/// objects, and the worktrees of a set belong together — so the set is
+/// placed beside the **common** repository, not beside whichever
+/// worktree the caller happens to be in.
+pub fn common_repository(
+    git: &Path,
+    project: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, WorktreeError> {
+    let output = match crate::run_git(
+        git,
+        project,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        timeout,
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            if error.message.starts_with("not-a-repo:") {
+                return Err(WorktreeError::Refused(format!(
+                    "{} is not inside a git repository",
+                    project.display()
+                )));
+            }
+            return Err(error.into());
+        }
+    };
+    let common = String::from_utf8_lossy(&output).trim().to_string();
+    if common.is_empty() {
+        return Err(WorktreeError::Refused(format!(
+            "{} is not inside a repository",
+            project.display()
+        )));
+    }
+    let common = PathBuf::from(common);
+    // A working tree's common directory is `<root>/.git`; a bare
+    // repository's is the repository itself.
+    match common.file_name().and_then(|name| name.to_str()) {
+        Some(".git") => Ok(common
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(common.clone())),
+        _ => Ok(common),
+    }
+}
+
 /// The repository's working tree root — where its `.git` lives.
 ///
 /// The project a caller names may be a directory *inside* the

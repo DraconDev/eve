@@ -156,7 +156,7 @@ pub(crate) fn run(args: Vec<String>) -> ! {
             std::process::exit(2);
         }
     };
-    let repository = match worktree::repository_root(&git, &project_of(&plan), GIT_TIMEOUT) {
+    let repository = match worktree::common_repository(&git, &project_of(&plan), GIT_TIMEOUT) {
         Ok(root) => root,
         Err(error) => fail(error),
     };
@@ -215,6 +215,57 @@ fn project_of(plan: &Plan) -> PathBuf {
         | Plan::Merge { project, .. }
         | Plan::Remove { project, .. } => project.clone(),
     }
+}
+
+/// Makes the worktree of that name and moves this process into it.
+///
+/// This is the worker's half of the isolation: a worker that was given
+/// a worktree works in it, so two workers do not share an index, a
+/// lock file, or a branch. The tree is made **before** the session
+/// opens — it is the session's working directory, not something the
+/// session makes for itself — and the move is the process's own, so
+/// every path the session resolves afterwards is inside the tree.
+///
+/// The worktree's name is the worker's own identity, so the tree a
+/// worker works in is the tree that worker's branch lives on and the
+/// tree `eve worktree merge` merges back.
+pub(crate) fn enter(name: &str) {
+    let git = match crate::loadout::resolve_git_binary() {
+        Ok(git) => git,
+        Err(error) => {
+            eprintln!("eve worker: {error}");
+            std::process::exit(2);
+        }
+    };
+    let project = std::env::current_dir().unwrap_or_else(|error| {
+        eprintln!("eve worker: cannot read the working directory: {error}");
+        std::process::exit(2);
+    });
+    let repository = match worktree::common_repository(&git, &project, GIT_TIMEOUT) {
+        Ok(repository) => repository,
+        Err(error) => {
+            eprintln!("eve worker: {error}");
+            std::process::exit(2);
+        }
+    };
+    let added = match worktree::add(&git, &repository, name, GIT_TIMEOUT) {
+        Ok(added) => added,
+        Err(error) => {
+            eprintln!("eve worker: {error}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = std::env::set_current_dir(&added.path) {
+        eprintln!(
+            "eve worker: cannot work in {}: {error}",
+            added.path.display()
+        );
+        std::process::exit(2);
+    }
+    // The tree the worker works in is said out loud: the supervisor
+    // reads the worker's stderr, and "where did my agent's work go"
+    // is a question the answer should already be on the record.
+    eprintln!("worktree: working in {}", added.path.display());
 }
 
 /// The worktrees, one aligned row each.
