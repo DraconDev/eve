@@ -2692,10 +2692,13 @@ impl ChatSession {
     /// The operator's *text* goes to the composer, not to a blind
     /// buffer: the draft is separated from the execution, so what the
     /// operator types while the run works is visible while they type
-    /// it. `Enter` hands the draft to the queue, and the message waits
-    /// for the turn to settle — the follow-up half of T14. The
-    /// steering half (a message that reaches the running turn) needs a
-    /// seam the loop does not have yet, and this is not it.
+    /// it. `Enter` hands the draft to the queue, and the message
+    /// belongs to the running turn: a turn that can carry it — a
+    /// follow-up chain is alive — takes it into its next model
+    /// request, so the model sees it mid-turn rather than after it
+    /// (the steering half of T14). A turn that ends without carrying
+    /// it leaves it waiting for the next turn, which is the follow-up
+    /// half.
     ///
     /// The quit chords stay in `turn_buffer` and are replayed after the
     /// turn: a chord typed during a run must still leave the surface,
@@ -2793,10 +2796,62 @@ impl ChatSession {
         let first_line = waiting.lines().next().unwrap_or_default();
         let excerpt: String = first_line.chars().take(72).collect();
         view.push_system(&format!(
-            "queued: {count} message{} wait{} for the turn to settle — {excerpt}",
+            "queued: {count} message{} for the running turn — {excerpt}",
             if count == 1 { "" } else { "s" },
-            if count == 1 { "s" } else { "" },
         ));
+    }
+
+    /// Hands the queued messages to the running turn.
+    ///
+    /// A message the operator wrote while the turn ran belongs to that
+    /// turn. When the turn can carry it — a follow-up chain is alive,
+    /// so the turn still has a model request to come — the message
+    /// rides that request: the model sees it mid-turn, and it is
+    /// steering rather than a message for later. A turn that ends
+    /// without a chain cannot carry it, and the message stays queued
+    /// for the next turn.
+    ///
+    /// The message is journalled as the user note it is, so the
+    /// transcript, the journal and the provider's conversation agree
+    /// about what the operator said. The note goes in before the
+    /// chain's next request is built, and only then: a message
+    /// injected while the chain's tool results were still missing
+    /// would put a user turn between an assistant's calls and their
+    /// results, which is not a request any provider accepts.
+    ///
+    /// Returns how many messages the turn took.
+    fn steer_running_turn(&mut self) -> usize {
+        if self.pending_messages.is_empty() || self.followup.is_none() {
+            return 0;
+        }
+        let messages = std::mem::take(&mut self.pending_messages);
+        let count = messages.len();
+        let excerpt: String = messages
+            .first()
+            .map(|text| text.lines().next().unwrap_or_default())
+            .unwrap_or_default()
+            .chars()
+            .take(72)
+            .collect();
+        for text in &messages {
+            if !self.journal_prompt(text) {
+                self.view.show_error("steering message not journaled");
+            }
+            if let Some(chain) = self.followup.as_mut() {
+                chain.history.push(eve_provider::ChatMessage {
+                    role: eve_provider::ChatRole::User,
+                    content: text.clone(),
+                    tool_call_id: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            self.view.push_user(text);
+        }
+        self.view.push_system(&format!(
+            "steered into the running turn: {count} message{} — {excerpt}",
+            if count == 1 { "" } else { "s" },
+        ));
+        count
     }
 
     /// Replay keys stashed by [`Self::drain_turn_pump`] while a turn
@@ -6734,12 +6789,20 @@ impl ChatSession {
         pump: &mut dyn TurnPump,
     ) {
         loop {
-            let Some(chain) = self.followup.as_ref() else {
-                return;
-            };
+            // A pending plan owns the history: the chain's tool results
+            // are not in yet, so a message injected now would land
+            // between an assistant's calls and their results. The
+            // message waits for the round that can carry it.
             if !self.pending_model_calls.is_empty() || self.pending_tool.is_some() {
                 return;
             }
+            // The operator's messages, written while the turn ran,
+            // belong to the running turn: the chain's next request
+            // carries them, so the model sees them mid-turn.
+            self.steer_running_turn();
+            let Some(chain) = self.followup.as_ref() else {
+                return;
+            };
             // Take what the round needs, then release the borrow: the bound
             // and detach paths end the chain, which needs the field itself.
             let rounds = chain.rounds;
@@ -13560,6 +13623,73 @@ mod tests {
             spoken,
             vec!["hi", "queued"],
             "the queued message ran after the turn it waited for: {spoken:?}"
+        );
+    }
+
+    /// Steering: a message the operator writes while a turn runs
+    /// reaches the running turn.
+    ///
+    /// The turn here is a follow-up chain — the shape a turn takes when
+    /// the model asks for tools and the turn continues. The message is
+    /// the operator's mid-run instruction, and the chain's next model
+    /// request is where it belongs: the model sees it while the turn
+    /// is still running, not after it. A turn that cannot carry it
+    /// leaves it queued, which is the case above.
+    #[test]
+    fn a_message_written_during_a_run_reaches_the_running_turn() {
+        let dir = scratch();
+        let (url, bodies, server) = capture_server(1);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        // A turn that is still running: the chain is alive and waits
+        // for its next round.
+        assert!(
+            chat.seed_followup("m1", "the context", "the reply", &[], "m1"),
+            "the chain seeds"
+        );
+        chat.pending_messages.push("do it differently".to_string());
+        chat.maybe_follow_up_with_pump(&mut |_| {}, &mut NullPump);
+        server.join().expect("the server drains");
+
+        let seen = bodies.lock().expect("records");
+        assert_eq!(seen.len(), 1, "the chain made one request: {seen:?}");
+        assert!(
+            seen[0].contains("do it differently"),
+            "the running turn's request carries the message: {}",
+            seen[0]
+        );
+
+        // And the operator sees where their message went: it is a user
+        // line in the transcript, not a silent handover.
+        let spoken: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            spoken.contains(&"do it differently"),
+            "the transcript carries the steered message: {spoken:?}"
+        );
+
+        // The journal holds the note too: the durable record says what
+        // the operator said, not only what the model was told.
+        let mut rebuilt = ChatView::new();
+        rebuild_view_from_journal(
+            &mut rebuilt,
+            &chat.root,
+            &chat.agent_loop.session_id().clone(),
+        )
+        .expect("the journal replays");
+        let journalled: Vec<&str> = rebuilt
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            journalled.contains(&"do it differently"),
+            "the journal holds the steered message: {journalled:?}"
         );
     }
 

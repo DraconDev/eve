@@ -264,12 +264,14 @@ fix, and the tasklist has been re-ranked to match:
    worktree, so a hundred agents do not fight over one `.git`.
 5. **A separated draft** — what the operator types while a run works
    is visible while they type it, and `Enter` hands it to a bounded
-   queue that waits for the turn to settle and then runs it. A message
-   past the bound is refused and handed back; a cancelled turn hands
-   the queued messages back to the composer. What remains is steering
-   proper — a message that reaches the *running* turn — which needs a
-   seam the loop does not have yet
-   (`docs/design/pi-terminal-parity.md`, T14).
+   queue that belongs to the running turn. A message past the bound is
+   refused and handed back; a cancelled turn hands the queued messages
+   back to the composer. When the turn can carry the message — a
+   follow-up chain is alive — the message rides that turn's next model
+   request and the model sees it mid-turn: **steering**. A turn that
+   ends without carrying it runs the message as the next turn, which
+   is the follow-up.
+   (`docs/design/pi-terminal-parity.md`, T14.)
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)

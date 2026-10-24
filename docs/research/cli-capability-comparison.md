@@ -100,7 +100,7 @@ round of work on Eve landed.
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Tool output in the transcript, collapsed with a key to expand it | yes (`ctrl+t` expands the result in the call's row) | yes (`ctrl+o`) | — | — | — | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | no (neither surface loses what the operator types during a turn — the fullscreen one holds the keys in its pump, the plain one drops its raw-mode guard so the terminal's own line discipline holds the line — and both submit it as the next prompt; what is missing is a queue: nothing shows a pending message, recalls one back into the composer, or steers the running turn with it, and that is T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Queued follow-up while a turn runs | yes (what the operator types during a run is visible in the composer; `Enter` hands it to a bounded queue that belongs to the running turn — a turn that can carry the message takes it into its next model request, so the model sees it mid-turn, and a turn that ends without one runs it as the next turn; a message past the bound is refused and handed back, and a cancelled turn hands the queued messages back to the composer. What is missing is the queue's visible row and the recall chord — T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
 Two things stand out in Eve's column. The **completion list is better
@@ -230,25 +230,28 @@ coding session, weighted by how cheap the fix is.
    Goose (`goose completion bash`) ship one; Eve does not, so `eve
    <tab>` at a shell prompt does nothing. *Cost:* an hour, and the
    cheapest visible win in this list.
-5. **No images, no transcript search, no queued follow-up, and no
-   picker for `@` mentions.** The mention itself is not a gap: Eve
-   expands `@path` on the submit path and names what it included. What
-   is missing is the picker — the completion list completes a plain
-   path, not the path under an `@` — and images, transcript search
-   and a queued follow-up are absent altogether. What the operator
-   types during a turn is not lost, on either surface: the fullscreen
-   one holds the keys in its pump and replays them when the turn ends
-   (`crates/eve-cli/src/session.rs`), and the plain one drops its
-   raw-mode guard before the turn, so the terminal's own line
+5. **No images, no transcript search, and no picker for `@` mentions.**
+   The mention itself is not a gap: Eve expands `@path` on the submit
+   path and names what it included. What is missing is the picker — the
+   completion list completes a plain path, not the path under an `@` —
+   and images and transcript search are absent altogether. What the
+   operator types during a turn is not lost, on either surface: the
+   fullscreen one holds the keys in its pump and replays them when the
+   turn ends (`crates/eve-cli/src/session.rs`), and the plain one drops
+   its raw-mode guard before the turn, so the terminal's own line
    discipline holds the line and the loop reads and submits it as the
-   next prompt (`crates/eve-cli/src/plain.rs`). What is missing is
-   the *queue*: the pending message is not shown as a queued item,
-   it cannot be recalled back into the composer once typed, and
-   nothing lets the operator steer the running turn with it. That is
-   target work, not a shipped feature (T14 in
-   `../design/pi-terminal-parity.md`). Each missing item is a real
-   convenience the others have, and each is a feature rather than a
-   fix.
+   next prompt (`crates/eve-cli/src/plain.rs`). The fullscreen
+   surface's *queue* now ships: what the operator types during a run
+   is visible in the composer, `Enter` hands it to a bounded queue that
+   belongs to the running turn, and a turn that can carry the message
+   takes it into its next model request — so the model sees it
+   mid-turn — while a turn that ends without one runs it as the next
+   turn. A message past the bound is refused and handed back, and a
+   cancelled turn hands the queued messages back to the composer (T14 in
+   `../design/pi-terminal-parity.md`). What is still missing is the
+   queue's *visible row* and the recall chord. Each missing item is a
+   real convenience the others have, and each is a feature rather than
+   a fix.
 6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's
