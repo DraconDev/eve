@@ -10,6 +10,7 @@
 use crate::layout::{
     display_width, entry_row_count, entry_text_width, regions, tag_for, transcript_rows_readonly,
     wrap_row_text, wrap_row_text_ranges, wrap_row_text_with_caret, wrapped_rows, Regions,
+    MAX_COMPLETION_ROWS,
 };
 use crate::styles::Roles;
 use eve_frontend::view::{ChatLine, CommandPalette, DiffLine, Role, SessionView};
@@ -33,9 +34,10 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_activity(frame, view, areas.activity, roles);
     draw_input(frame, view, areas.input, roles);
     draw_status(frame, view, areas.status, roles);
-    // The completion list sits just above the composer and over the
-    // transcript's last rows, so it is drawn after them.
-    draw_completion(frame, view, areas.transcript, roles);
+    // The completion list has rows of its own, directly below the
+    // composer: it never covers the transcript. The layout gave it
+    // those rows, so it draws into them and not over anything else.
+    draw_completion(frame, view, areas.completion, roles);
     // Last, so it lands over everything: the palette is modal, and a box
     // drawn under the composer would be a box the operator cannot read.
     //
@@ -47,21 +49,16 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
     draw_palette(frame, view, areas.transcript, roles);
 }
 
-/// How many candidate rows the completion list shows at once.
-///
-/// A list longer than the screen is a list nobody reads, and the
-/// rows nearest the caret are the ones the operator is choosing
-/// between. Eight is enough to see the shape of the answer.
-const MAX_COMPLETION_ROWS: usize = 8;
-
 /// The completion list: the candidates for the token the caret is in.
 ///
-/// Drawn just above the composer, over the transcript's last rows — a
-/// dropdown, the way the reference implementation's editor draws its
-/// own. The list is anchored to the bottom of the region so the row
-/// the operator picked is the one nearest the caret, and the window
-/// scrolls with the pick: a list whose pick is off-screen is a pick
-/// nobody can see they made.
+/// Drawn in rows of its own, directly below the composer — the way the
+/// reference implementation's editor draws its own list, after its
+/// bottom border. The list never covers the conversation: the layout
+/// takes its rows out of the transcript's share, so the lines the
+/// operator was reading are still on screen while the list is open.
+///
+/// The window scrolls with the pick: a list whose pick is off-screen is
+/// a pick nobody can see they made.
 ///
 /// Every row says what the candidate is. A column of names with no
 /// word about them is a list the operator has to decode, and the
@@ -74,10 +71,18 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     if candidates.is_empty() {
         return;
     }
+    // The region is the list's height: the border takes two of its
+    // rows and the candidates take the rest. A frame too small for the
+    // whole list shows fewer candidates rather than drawing over the
+    // composer or the conversation.
+    let body = usize::from(area.height.saturating_sub(2));
+    if body == 0 {
+        return;
+    }
     let selected = view
         .completion_selected_index()
         .min(candidates.len().saturating_sub(1));
-    let height = candidates.len().min(MAX_COMPLETION_ROWS);
+    let height = candidates.len().min(MAX_COMPLETION_ROWS).min(body);
     // The window shows the pick: the list scrolls so the picked row is
     // the last one, nearest the caret.
     let first = selected.saturating_sub(height.saturating_sub(1));
@@ -118,9 +123,14 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         .unwrap_or(u16::MAX)
         .saturating_add(2)
         .min(area.height);
+    // The box hugs its content at the top of its region: the region
+    // sits below the composer, so its first row is the one nearest the
+    // caret. A frame too small for the whole list leaves the rows it
+    // could not give the box empty rather than stretching the border
+    // around three candidates.
     let box_area = Rect {
         x: area.x,
-        y: area.y + area.height.saturating_sub(box_height),
+        y: area.y,
         width: area.width,
         height: box_height,
     };

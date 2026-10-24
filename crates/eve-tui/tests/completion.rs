@@ -11,6 +11,7 @@ use eve_tui::render::draw_in;
 use eve_tui::styles::Roles;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
 
@@ -132,15 +133,73 @@ fn a_long_list_scrolls_so_the_pick_stays_visible() {
     );
 }
 
+/// The list has rows of its own: the conversation the operator was
+/// reading is still on screen while the list is open.
+///
+/// The list used to be drawn over the transcript's last rows, so the
+/// lines under the cursor vanished exactly when they were worth
+/// reading. It takes its rows out of the transcript's share now, and
+/// the transcript shrinks to make room — the list never covers a line.
+#[test]
+fn the_list_covers_no_line_of_the_conversation() {
+    let mut view = SessionView::new();
+    view.push_user("the question the operator was reading");
+    view.insert_char('/');
+    view.set_completion_candidates(candidates(3));
+
+    let area = Rect::new(0, 0, WIDTH, HEIGHT);
+    let regions = eve_tui::layout::regions(area, &view);
+    assert!(
+        regions.completion.height > 0,
+        "the list has rows of its own: {regions:?}"
+    );
+    assert!(
+        !shares_a_cell(regions.transcript, regions.completion),
+        "the list is not drawn over the transcript: {regions:?}"
+    );
+    assert!(
+        regions.completion.y >= regions.input.y + regions.input.height,
+        "and it sits below the composer: {regions:?}"
+    );
+
+    let buffer = draw(&view);
+    let rows: Vec<String> = (0..buffer.area.height).map(|y| row(&buffer, y)).collect();
+    let line = rows
+        .iter()
+        .position(|line| line.contains("the question the operator was reading"))
+        .expect("the conversation is still on screen");
+    let list = rows
+        .iter()
+        .position(|line| line.contains("completions"))
+        .expect("the list is on screen");
+    assert!(
+        line < list,
+        "the conversation is above the list, not under it: {rows:?}"
+    );
+}
+
+/// Whether two rectangles have a cell in common.
+///
+/// The crate's own predicate is test-only and private, and this is the
+/// one question the fixture has to ask about the two regions.
+fn shares_a_cell(one: Rect, other: Rect) -> bool {
+    if one.width == 0 || one.height == 0 || other.width == 0 || other.height == 0 {
+        return false;
+    }
+    let columns = one.x < other.x + other.width && other.x < one.x + one.width;
+    let rows = one.y < other.y + other.height && other.y < one.y + one.height;
+    columns && rows
+}
+
 /// A tiny terminal draws the list without panicking and without
 /// oversubscribing its rows.
 ///
-/// The list is drawn over the transcript, and the transcript is the
-/// region that gives way under pressure, so a terminal one row tall
-/// is the case where the list has nowhere to go. A frame that drew
-/// past its own area would write over the composer or the status
-/// strip, and one that divided by a zero-height region would not
-/// draw at all.
+/// The list takes its rows out of the transcript's share, and the
+/// transcript is the region that gives way under pressure, so a
+/// terminal one row tall is the case where the list has nowhere to
+/// go. A frame that drew past its own area would write over the
+/// composer or the status strip, and one that divided by a
+/// zero-height region would not draw at all.
 #[test]
 fn a_tiny_terminal_draws_the_list_without_panicking() {
     for (width, height) in [

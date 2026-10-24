@@ -29,6 +29,15 @@ pub struct Regions {
     /// when it is not.
     pub activity: Rect,
     pub input: Rect,
+    /// The completion list's own rows, directly below the composer.
+    ///
+    /// Zero rows when the list is closed. The list never covers the
+    /// transcript: when it is open it takes its rows out of the
+    /// transcript's share, and the transcript shrinks to make room. A
+    /// list drawn over the conversation hides the lines the operator
+    /// was reading, and the lines they were reading are why they
+    /// opened the list.
+    pub completion: Rect,
     /// The status strip at the very bottom when the session published a
     /// snapshot, zero rows otherwise: one row for the identity line,
     /// and a second for the state line when the state has a fact to
@@ -46,8 +55,34 @@ impl Regions {
             + self.banner.height
             + self.activity.height
             + self.input.height
+            + self.completion.height
             + self.status.height
     }
+}
+
+/// How many candidate rows the completion list shows at once.
+///
+/// A list longer than the screen is a list nobody reads, and the
+/// rows nearest the caret are the ones the operator is choosing
+/// between. Eight is enough to see the shape of the answer.
+pub const MAX_COMPLETION_ROWS: usize = 8;
+
+/// The rows the completion list takes, border included.
+///
+/// One function for the layout and the renderer: the layout hands the
+/// list its rows and the renderer fills them, and two copies of this
+/// number would drift into a list that draws outside its own region —
+/// over the composer, or over the transcript it was promised not to
+/// cover.
+///
+/// Zero when the list is closed. A closed list is not a list with no
+/// candidates; it is no list, and it costs the transcript nothing.
+pub fn completion_list_height(view: &SessionView) -> u16 {
+    if !view.completion_is_open() {
+        return 0;
+    }
+    let rows = view.completion_candidates().len().min(MAX_COMPLETION_ROWS);
+    u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX)
 }
 
 /// Input is bordered, so it needs at least three rows to be legible:
@@ -744,18 +779,26 @@ pub const fn overlay_body_height(height: u16) -> u16 {
     height.saturating_sub(2)
 }
 
-/// Splits the frame bottom-up: the status strip first when a snapshot
-/// is published, then input, then the permission hint, then the banner,
-/// then the tool strip, and the transcript takes what is left over.
+/// Splits the frame into the regions the surface draws: the status
+/// strip first when a snapshot is published, then the completion list
+/// when one is open, then input, then the permission hint, then the
+/// banner, then the tool strip, and the transcript takes what is left
+/// over.
 ///
-/// The order is the priority order from the contract. Under pressure
-/// the transcript is what gives way — never the actionable words.
+/// The heights are decided in the contract's priority order — strip,
+/// composer, live state, approval, banner, tool strip, transcript —
+/// and then placed in the order the frame stacks them. The two orders
+/// are not the same, and the difference is the completion list: it
+/// sits directly below the composer, the way the reference
+/// implementation's editor draws its own list after its bottom border,
+/// but it wins its rows last. Under pressure the transcript is what
+/// gives way — never the actionable words, and never the composer the
+/// list is a list for.
 pub fn regions(area: Rect, view: &SessionView) -> Regions {
     // Bottom-up: the composer is the last thing on screen and the
     // transcript the first, so the cursor is where the operator's hand
     // already is.
     let mut remaining = area.height;
-    let mut row = area.y + area.height;
 
     // The status strip is the bottom-most row and only exists while a
     // snapshot is published: popping it first keeps the composer
@@ -770,13 +813,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         ));
     let status_height = status_rows.min(remaining);
     remaining -= status_height;
-    row -= status_height;
-    let status = Rect {
-        x: area.x,
-        y: row,
-        width: area.width,
-        height: status_height,
-    };
 
     // Input grows with a wrapped draft; it is never truncated while the
     // transcript still has rows to yield.
@@ -786,13 +822,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         .max(INPUT_MIN_ROWS);
     let input_height = wanted.min(remaining);
     remaining -= input_height;
-    row -= input_height;
-    let input = Rect {
-        x: area.x,
-        y: row,
-        width: area.width,
-        height: input_height,
-    };
 
     // The run's live state sits directly above the composer: it is the
     // line that changes while the run changes, and the composer's
@@ -800,13 +829,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
     // row only when there is a state to show.
     let activity_height = u16::from(u8::from(view.activity().is_some())).min(remaining);
     remaining -= activity_height;
-    row -= activity_height;
-    let activity = Rect {
-        x: area.x,
-        y: row,
-        width: area.width,
-        height: activity_height,
-    };
 
     // The approval question takes the rows it needs: a question cut off
     // before its risk marker says the opposite of what it means, and
@@ -821,6 +843,58 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         None => 0,
     };
     remaining -= permission_height;
+
+    let banner_height = u16::from(u8::from(view.banner().is_some())).min(remaining);
+    remaining -= banner_height;
+
+    // A tool row per call, clamped to what the frame has left.
+    let tool_rows = u16::try_from(view.tools().len()).unwrap_or(u16::MAX);
+    let tools_height = tool_rows.min(remaining);
+    remaining -= tools_height;
+
+    // What is left is the transcript's share, and the completion list
+    // takes its rows out of that share. The list is the one region
+    // that comes and goes with the operator's typing, so it is the
+    // first thing to go when the frame is small — and the only thing
+    // that may take a row from the conversation.
+    let completion_height = completion_list_height(view).min(remaining);
+    remaining -= completion_height;
+
+    // Now place, bottom-up, in the order the frame stacks them.
+    let mut row = area.y + area.height;
+
+    row -= status_height;
+    let status = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: status_height,
+    };
+
+    row -= completion_height;
+    let completion = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: completion_height,
+    };
+
+    row -= input_height;
+    let input = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: input_height,
+    };
+
+    row -= activity_height;
+    let activity = Rect {
+        x: area.x,
+        y: row,
+        width: area.width,
+        height: activity_height,
+    };
+
     row -= permission_height;
     let permission = Rect {
         x: area.x,
@@ -829,8 +903,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         height: permission_height,
     };
 
-    let banner_height = u16::from(u8::from(view.banner().is_some())).min(remaining);
-    remaining -= banner_height;
     row -= banner_height;
     let banner = Rect {
         x: area.x,
@@ -839,10 +911,6 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         height: banner_height,
     };
 
-    // A tool row per call, clamped to what the frame has left.
-    let tool_rows = u16::try_from(view.tools().len()).unwrap_or(u16::MAX);
-    let tools_height = tool_rows.min(remaining);
-    remaining -= tools_height;
     row -= tools_height;
     let tools = Rect {
         x: area.x,
@@ -865,6 +933,7 @@ pub fn regions(area: Rect, view: &SessionView) -> Regions {
         banner,
         activity,
         input,
+        completion,
         status,
     }
 }
@@ -892,7 +961,7 @@ pub(crate) fn shares_a_cell(one: Rect, other: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eve_frontend::view::{StatusSnapshot, StripState, ToolStatus};
+    use eve_frontend::view::{CompletionCandidate, StatusSnapshot, StripState, ToolStatus};
 
     fn area(height: u16) -> Rect {
         Rect {
@@ -911,6 +980,18 @@ mod tests {
         view.set_tool("bash", ToolStatus::Running);
         view.show_error("tool execution failed");
         view.show_permission("shell", "rm -rf /tmp/x", true, true);
+        view
+    }
+
+    /// Every region in play at once, the completion list open among
+    /// them — the only view in which the list's own rows exist.
+    fn view_with_everything_and_a_list() -> SessionView {
+        let mut view = view_with_everything();
+        view.insert_char('/');
+        view.set_completion_candidates(vec![
+            CompletionCandidate::new("/model", "switch the live model"),
+            CompletionCandidate::new("/models", "list the cached catalogs"),
+        ]);
         view
     }
 
@@ -1064,7 +1145,7 @@ mod tests {
     /// implied by the other.
     #[test]
     fn no_two_regions_share_a_cell_at_any_size() {
-        let view = view_with_everything();
+        let view = view_with_everything_and_a_list();
         for height in 0..=8u16 {
             for width in [0u16, 1, 2, 3, 79, 80, 200] {
                 // A non-zero origin too: a layout that computed rows
@@ -1084,7 +1165,10 @@ mod tests {
                             ("tools", found.tools),
                             ("permission", found.permission),
                             ("banner", found.banner),
+                            ("activity", found.activity),
                             ("input", found.input),
+                            ("completion", found.completion),
+                            ("status", found.status),
                         ];
                         for (name, rect) in &all {
                             assert!(
@@ -1108,6 +1192,114 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The completion list takes its rows out of the transcript and
+    /// never out of the words above it.
+    ///
+    /// The list used to be drawn over the transcript's last rows, so the
+    /// lines the operator was reading disappeared exactly when they
+    /// were worth reading. It has rows of its own now, directly below
+    /// the composer, and the transcript shrinks to make room — while
+    /// the composer, the live state, the approval question, the banner
+    /// and the tool strip keep theirs.
+    #[test]
+    fn the_completion_list_takes_its_rows_from_the_transcript() {
+        let mut view = view_with_everything();
+        let without = regions(area(24), &view);
+        view.insert_char('/');
+        view.set_completion_candidates(vec![
+            CompletionCandidate::new("/model", "switch the live model"),
+            CompletionCandidate::new("/models", "list the cached catalogs"),
+        ]);
+        let with = regions(area(24), &view);
+        assert_eq!(
+            with.completion.height, 4,
+            "two candidates and the list's two border rows"
+        );
+        assert_eq!(
+            with.transcript.height + with.completion.height,
+            without.transcript.height,
+            "the transcript gave exactly the rows the list took"
+        );
+        assert_eq!(
+            with.input.y + with.input.height,
+            with.completion.y,
+            "the list sits directly below the composer"
+        );
+        assert_eq!(
+            with.input.height, without.input.height,
+            "the composer keeps its rows"
+        );
+        assert_eq!(
+            with.activity.height, without.activity.height,
+            "and so does the live state"
+        );
+        assert_eq!(
+            with.permission.height, without.permission.height,
+            "and the approval question"
+        );
+        assert_eq!(with.banner.height, without.banner.height, "and the banner");
+        assert_eq!(
+            with.tools.height, without.tools.height,
+            "and the tool strip"
+        );
+        assert_eq!(with.rows(), 24, "and nothing overlaps or is lost");
+    }
+
+    /// A closed list costs the transcript nothing.
+    #[test]
+    fn a_closed_completion_list_takes_no_rows() {
+        let mut view = view_with_everything();
+        let without = regions(area(24), &view);
+        view.insert_char('/');
+        let with = regions(area(24), &view);
+        assert_eq!(with.completion.height, 0, "no candidates, no list");
+        assert_eq!(
+            with.transcript.height, without.transcript.height,
+            "and the transcript keeps every row"
+        );
+    }
+
+    /// The transcript's scroll bound follows the list.
+    ///
+    /// The window is shorter while the list is open, so the history
+    /// reaches back further for the same conversation — the bound is
+    /// measured against the rows the transcript actually has, and the
+    /// list's rows are not the transcript's rows.
+    #[test]
+    fn the_scroll_bound_follows_the_list() {
+        // A conversation longer than the window, or the bound is zero
+        // either way and the assertion would pass for the wrong
+        // reason.
+        let mut view = SessionView::new();
+        for turn in 0..40 {
+            view.push_user(&format!("question {turn}"));
+            view.begin_assistant();
+            view.append_chunk(&format!("answer {turn}"));
+        }
+        let without = fit_scroll(&mut view, area(24));
+        let bound_without = view.max_scroll();
+        assert!(
+            bound_without > 0,
+            "the history reaches back at all: {bound_without}"
+        );
+        view.insert_char('/');
+        view.set_completion_candidates(vec![
+            CompletionCandidate::new("/model", "switch the live model"),
+            CompletionCandidate::new("/models", "list the cached catalogs"),
+        ]);
+        let with = fit_scroll(&mut view, area(24));
+        assert!(
+            with.transcript.height < without.transcript.height,
+            "the window is shorter while the list is open"
+        );
+        assert!(
+            view.max_scroll() > bound_without,
+            "and the history reaches further back for it: {} against {}",
+            view.max_scroll(),
+            bound_without
+        );
     }
 
     /// The input and the banner keep their rows; the transcript is what

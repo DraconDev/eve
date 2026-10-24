@@ -179,11 +179,27 @@ Top to bottom, recomputed every frame from the live area:
 2. Tool strip (auto, hidden when empty): one row per tool call,
    `name status` with `pending|running|done|failed`.
 3. Banner (1 line, hidden when empty): `error: …` or `cancelled …`.
-4. Input (3 minimum, bordered): current prompt draft with a visible
+4. Approval (auto, hidden when empty): the question and its risk
+   marker, in as many rows as the question wraps to.
+5. Activity (1 line, hidden when empty): the run's live state, the row
+   directly above the composer.
+6. Input (3 minimum, bordered): current prompt draft with a visible
    caret, drawn at the view's char index by display width; the box grows
    with a wrapped draft — input is never truncated while the transcript
    still has rows to yield, and the caret goes with the text when the
    draft wraps onto a second row.
+7. Completion list (auto, hidden when closed): the candidates for the
+   token the caret is in, in rows of their own **directly below the
+   composer** — the way the reference implementation's editor draws its
+   own list, after its bottom border. The list never covers the
+   transcript: it takes its rows out of the transcript's share, and the
+   transcript shrinks to make room. The lines the operator was reading
+   are the reason the list is worth opening, so they stay on screen
+   while it is open. Its height is one function
+   (`completion_list_height`) shared by the layout that gives it rows
+   and the renderer that fills them.
+8. Status strip (0–2 lines, hidden when empty): the identity line, and
+   a state line when the state has a fact to say.
 
 Below ~8 rows the transcript may hit zero height; input and banner
 keep theirs. Every region is a pure function of view state + area, and
@@ -194,7 +210,12 @@ a tall draft grows the input at the transcript's expense
 pressure it is the transcript that yields rather than the actionable
 words (`under_pressure_the_transcript_gives_way_never_the_actionable_words`;
 degenerate areas are asserted never to panic or oversubscribe in
-`degenerate_areas_never_panic_or_oversubscribe`). Widths go through
+`degenerate_areas_never_panic_or_oversubscribe`). The completion list
+is held to the same rule, one step further down: it takes its rows
+from the transcript and from nothing else
+(`the_completion_list_takes_its_rows_from_the_transcript`), and it
+covers no line of the conversation
+(`the_list_covers_no_line_of_the_conversation`). Widths go through
 `unicode-width` display columns, never bytes or chars
 (`display_width_is_columns_not_bytes_or_chars`), and the height count is
 the same wrap the renderer draws with

@@ -171,7 +171,7 @@ fragment is no longer within a few lines of its anchor.
   (`docs/design/plain-cli-v0.md`), so the paragraph claiming a live tmux
   mouse-flag reading is gone; the pty gate now proves the prompt loop
   instead, corrected: "line session never enables mouse reporting"
-- [x] `docs/design/tui-chat-v0.md:296` — "Init/restore are the only
+- [x] `docs/design/tui-chat-v0.md:317` — "Init/restore are the only
   crossterm calls outside event polling" — the driver half of that
   sentence is retired with the terminal surface
   (`docs/design/plain-cli-v0.md`): no polling call remains for init and
@@ -179,7 +179,7 @@ fragment is no longer within a few lines of its anchor.
   active CLI names no terminal crate at all, held by the renamed
   boundary fixture, corrected:
   "the active CLI names no terminal crate at all"
-- [x] `docs/design/tui-chat-v0.md:206` — "exposes push-only mutation" —
+- [x] `docs/design/tui-chat-v0.md:226` — "exposes push-only mutation" —
   the state-transition section promises each mutator is O(chars) or
   O(1). The counters measured a *frame*, not a mutation, so nothing
   measured what the sentence promises. `append_chunk`'s re-count is now
