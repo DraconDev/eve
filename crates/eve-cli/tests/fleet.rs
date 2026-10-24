@@ -90,3 +90,80 @@ fn fleet_status_on_a_virgin_dir_fails_loudly() {
     assert!(!ok, "no run yet fails: {stdout} {stderr}");
     assert!(stderr.contains("fleet status: read"), "{stderr}");
 }
+
+/// The viewport: one row per worker, with the state that says what
+/// the operator should do next.
+#[test]
+fn the_fleet_table_shows_one_row_per_worker_with_its_state() {
+    let dir = scratch("table").join("fleet");
+    let dir_arg = dir.display().to_string();
+    let (ok, stdout, stderr) = run(
+        &["fleet", "run", "--dir", &dir_arg, "--sessions", "3"],
+        &dir,
+    );
+    assert!(ok, "fleet run succeeds: {stdout} {stderr}");
+
+    let (ok, table, stderr) = run(&["fleet", "status", "--dir", &dir_arg, "--table"], &dir);
+    assert!(ok, "the table renders: {table} {stderr}");
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(
+        lines[0].starts_with("WORKER"),
+        "the table names its columns: {table}"
+    );
+    assert!(
+        lines[0].contains("STATE"),
+        "the state is a column of its own: {table}"
+    );
+    // One row per worker, and no more.
+    assert_eq!(lines.len(), 4, "a header and three workers: {table}");
+    for (index, session) in ["s-0", "s-1", "s-2"].iter().enumerate() {
+        let row = lines[index + 1];
+        assert!(row.starts_with(session), "one row per worker: {row}");
+        assert!(
+            row.contains("done"),
+            "the finished worker reads done: {row}"
+        );
+    }
+
+    // The rows still carry the state beside the counters.
+    let (ok, rows, _) = run(&["fleet", "status", "--dir", &dir_arg], &dir);
+    assert!(ok, "the rows render: {rows}");
+    assert!(rows.contains("state=done"), "{rows}");
+}
+
+/// Promotion opens the session the worker actually ran.
+///
+/// The worker's own root is the session's journal — not a new root
+/// that would look like the same worker and carry none of its
+/// history.
+#[test]
+fn promoting_a_worker_opens_the_session_it_actually_ran() {
+    let dir = scratch("promote").join("fleet");
+    let dir_arg = dir.display().to_string();
+    let (ok, stdout, stderr) = run(
+        &["fleet", "run", "--dir", &dir_arg, "--sessions", "2"],
+        &dir,
+    );
+    assert!(ok, "fleet run succeeds: {stdout} {stderr}");
+
+    let (ok, promoted, stderr) = run(&["fleet", "promote", "--dir", &dir_arg, "s-1"], &dir);
+    assert!(ok, "promotion resolves: {promoted} {stderr}");
+    let worker_root = dir.join("s-1");
+    assert!(
+        promoted.contains(&worker_root.display().to_string()),
+        "the promotion names the worker's own root: {promoted}"
+    );
+    assert!(
+        worker_root.join("segments").is_dir(),
+        "and that root holds the journal the worker ran"
+    );
+    assert!(
+        !promoted.contains("s-0"),
+        "the promotion names the worker asked for: {promoted}"
+    );
+
+    // A worker that does not exist is refused, loudly.
+    let (ok, _, stderr) = run(&["fleet", "promote", "--dir", &dir_arg, "s-9"], &dir);
+    assert!(!ok, "an unknown worker refuses");
+    assert!(stderr.contains("no worker"), "{stderr}");
+}

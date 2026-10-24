@@ -43,17 +43,65 @@ pub enum ScriptEvent {
     RunEnd,
 }
 
-/// What the fleet runs: identical scripts, isolated sessions.
+/// What the fleet runs: isolated sessions, one brief each.
 #[derive(Debug, Clone)]
 pub struct FleetSpec {
     /// Session count, capped at [`MAX_SESSIONS`].
     pub sessions: usize,
     /// Turn budget per session.
     pub turns_each: u32,
-    /// Tool names the fixture plugin commits in every session.
+    /// Tool names every session commits.
     pub tools: Vec<String>,
-    /// Provider script, cloned per session.
-    pub script: Vec<ScriptEvent>,
+    /// One provider script per session, in session order.
+    ///
+    /// A fleet is a fleet because its workers do **different** things:
+    /// one brief each, so a table of the fleet shows one row per task
+    /// rather than the same task N times. The count must match
+    /// `sessions` — a fleet that quietly repeats a brief is a fixture
+    /// pretending to be a fleet.
+    pub scripts: Vec<Vec<ScriptEvent>>,
+}
+
+/// What one worker is doing, as the fleet can see it.
+///
+/// The vocabulary is the operator's, not the loop's: a hundred
+/// workers need one word per row, and the word has to say what the
+/// operator should do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerState {
+    /// The run has not finished yet.
+    Running,
+    /// The run stopped without delivering a completed result — out of
+    /// turns, out of budget, or cancelled. The work is unfinished and
+    /// unproven, so someone has to look at it.
+    Verifying,
+    /// A call the policy asked about went unanswered. In a headless
+    /// fleet nobody answers, so the worker is left **waiting for a
+    /// human** — the state the fleet table exists to show, because it
+    /// is the one a person can unblock.
+    WaitingForHuman,
+    /// The run completed.
+    Done,
+    /// The session never opened, or the run broke.
+    Failed,
+}
+
+impl WorkerState {
+    /// The stable wire word for the state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::WaitingForHuman => "waiting-for-human",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Whether this state is the one a person can unblock.
+    pub const fn needs_a_human(self) -> bool {
+        matches!(self, Self::WaitingForHuman)
+    }
 }
 
 /// Per-session outcome, mirroring the loop's [`RunReport`].
@@ -67,6 +115,31 @@ pub struct SessionReport {
     pub calls_failed: u32,
     pub calls_denied: u32,
     pub error: Option<String>,
+}
+
+impl SessionReport {
+    /// The worker's state, as the fleet can see it.
+    ///
+    /// The order of the answers is the order of the operator's
+    /// questions. A worker that hit a call the policy asked about is
+    /// **waiting for a human** even when its turn ended: the denial
+    /// is the thing that needs a person, and it outranks the run's
+    /// own completion. A worker whose run stopped without delivering
+    /// is **verifying** — the work is unfinished and unproven, which
+    /// is not the same as broken.
+    pub fn state(&self) -> WorkerState {
+        if !self.opened || self.error.is_some() {
+            return WorkerState::Failed;
+        }
+        if self.calls_denied > 0 {
+            return WorkerState::WaitingForHuman;
+        }
+        match self.outcome {
+            None => WorkerState::Running,
+            Some(RunOutcome::Completed) => WorkerState::Done,
+            Some(_) => WorkerState::Verifying,
+        }
+    }
 }
 
 /// The single observer over every fleet session.
@@ -192,12 +265,23 @@ fn session_catalog(tools: &[String]) -> Result<ToolCatalog, String> {
     ToolCatalog::build(&registry, descriptors).map_err(|e| format!("catalog: {e}"))
 }
 
-fn run_one(spec: &FleetSpec, root: PathBuf, name: String, tx: Sender<SessionReport>) {
-    let report = run_one_inner(spec, &root, &name);
+fn run_one(
+    spec: &FleetSpec,
+    root: PathBuf,
+    name: String,
+    script: Vec<ScriptEvent>,
+    tx: Sender<SessionReport>,
+) {
+    let report = run_one_inner(spec, &root, &name, &script);
     let _ = tx.send(report);
 }
 
-fn run_one_inner(spec: &FleetSpec, root: &Path, name: &str) -> SessionReport {
+fn run_one_inner(
+    spec: &FleetSpec,
+    root: &Path,
+    name: &str,
+    script: &[ScriptEvent],
+) -> SessionReport {
     let blank = SessionReport {
         session: name.to_string(),
         opened: false,
@@ -216,8 +300,7 @@ fn run_one_inner(spec: &FleetSpec, root: &Path, name: &str) -> SessionReport {
             return report;
         }
     };
-    let events: VecDeque<ProviderEvent> = spec
-        .script
+    let events: VecDeque<ProviderEvent> = script
         .iter()
         .map(|event| match event {
             ScriptEvent::Text(text) => ProviderEvent::TextChunk(text.as_bytes().to_vec()),
@@ -257,7 +340,12 @@ fn run_one_inner(spec: &FleetSpec, root: &Path, name: &str) -> SessionReport {
             budget_bytes: 1 << 20,
         },
         catalog,
-        ApprovalPolicy::new(PolicyRule::Allow),
+        // The destructive gate is armed, so a worker that reaches for
+        // an execution-shaped tool asks first. Nobody answers in a
+        // headless fleet, so the call is denied and the worker is left
+        // **waiting for a human** — the state the fleet table exists
+        // to show.
+        ApprovalPolicy::new(PolicyRule::Allow).with_destructive_gate(true),
         LoopConfig {
             max_turns: spec.turns_each,
             max_turn_bytes: 1 << 20,
@@ -300,13 +388,24 @@ fn to_session_report(name: &str, report: RunReport) -> SessionReport {
 }
 
 /// Spawns the fleet: one thread per session, one observer for all of
-/// them. Session `i` is named `s-{i}` under `dir`. Returns the join
-/// handle plus the observer; reports arrive as sessions finish.
+/// them. Session `i` is named `s-{i}` under `dir` and runs its own
+/// brief — `spec.scripts[i]`. Returns the join handle plus the
+/// observer; reports arrive as sessions finish.
 pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver), String> {
     if spec.sessions == 0 || spec.sessions > MAX_SESSIONS {
         return Err(format!(
             "fleet sessions {} outside 1..={}",
             spec.sessions, MAX_SESSIONS
+        ));
+    }
+    // One brief per worker: a fleet that repeats a brief is a fixture
+    // pretending to be a fleet, and the table it produces would be N
+    // copies of one row.
+    if spec.scripts.len() != spec.sessions {
+        return Err(format!(
+            "fleet briefs {} do not match its {} sessions",
+            spec.scripts.len(),
+            spec.sessions
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("fleet dir: {e}"))?;
@@ -321,10 +420,11 @@ pub fn spawn(dir: &Path, spec: &FleetSpec) -> Result<(FleetHandle, FleetObserver
         // read as an open failure mid-run.
         std::fs::create_dir_all(&root).map_err(|e| format!("fleet root s-{i}: {e}"))?;
         let name = format!("s-{i}");
+        let script = spec.scripts[i].clone();
         threads.push(
             std::thread::Builder::new()
                 .name(name.clone())
-                .spawn(move || run_one(&spec, root, name, tx))
+                .spawn(move || run_one(&spec, root, name, script, tx))
                 .map_err(|e| format!("spawn: {e}"))?,
         );
     }

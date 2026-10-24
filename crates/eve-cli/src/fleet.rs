@@ -21,9 +21,10 @@
 //!   what lets a later `status` — possibly in another process —
 //!   render the same rows.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use eve_fleet::{FleetSpec, RunOutcome, ScriptEvent, SessionReport};
+use eve_fleet::{FleetSpec, RunOutcome, ScriptEvent, SessionReport, WorkerState};
 
 /// Session count when `--sessions` is absent: enough to show the
 /// observer multiplexing, small enough to stay instant.
@@ -35,7 +36,7 @@ const DEFAULT_TOOL: &str = "fleet/echo";
 /// Persisted rows beside the `s-{i}` session roots.
 const STATUS_FILE: &str = "fleet-status.tsv";
 
-const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] | eve fleet status --dir <dir>";
+const USAGE: &str = "usage: eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b] | eve fleet status --dir <dir> [--table] | eve fleet promote --dir <dir> <session>";
 
 /// What one invocation of `eve fleet` is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,8 @@ pub(crate) enum Verb {
     Run,
     /// Re-read persisted rows without touching a journal.
     Status,
+    /// Open a worker's own session, in that worker's own journal.
+    Promote,
 }
 
 impl Verb {
@@ -51,6 +54,7 @@ impl Verb {
         match word {
             "run" => Some(Self::Run),
             "status" => Some(Self::Status),
+            "promote" => Some(Self::Promote),
             _ => None,
         }
     }
@@ -68,6 +72,11 @@ pub(crate) struct Plan {
     pub(crate) turns: u32,
     /// Fixture tool names every session commits (`run` only).
     pub(crate) tools: Vec<String>,
+    /// Render the aligned viewport rather than the key/value rows
+    /// (`status` only).
+    pub(crate) table: bool,
+    /// The worker to promote (`promote` only).
+    pub(crate) session: Option<String>,
 }
 
 /// `eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]`
@@ -86,9 +95,19 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
     let mut sessions = DEFAULT_SESSIONS;
     let mut turns = DEFAULT_TURNS;
     let mut tools: Option<Vec<String>> = None;
+    let mut table = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
+            "--table" => {
+                if verb != Verb::Status {
+                    return Err(format!("--table does not apply here; {USAGE}"));
+                }
+                if table {
+                    return Err(format!("--table given twice; {USAGE}"));
+                }
+                table = true;
+            }
             "--dir" => {
                 index += 1;
                 let Some(dir_arg) = args.get(index) else {
@@ -160,9 +179,18 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
         }
         index += 1;
     }
-    if !positional.is_empty() {
-        return Err(USAGE.to_string());
-    }
+    // `promote` names the worker; every other verb takes none.
+    let session = if verb == Verb::Promote {
+        match positional.len() {
+            1 => Some(positional[0].clone()),
+            _ => return Err(format!("fleet promote needs one session; {USAGE}")),
+        }
+    } else {
+        if !positional.is_empty() {
+            return Err(USAGE.to_string());
+        }
+        None
+    };
     // The fleet dir is always explicit: a run journals N sessions
     // under it, and a default would scatter `s-{i}` roots wherever
     // the operator happened to stand.
@@ -175,6 +203,8 @@ pub(crate) fn plan(args: &[String]) -> Result<Plan, String> {
         sessions,
         turns,
         tools: tools.unwrap_or_else(|| vec![DEFAULT_TOOL.to_string()]),
+        table,
+        session,
     })
 }
 
@@ -201,23 +231,101 @@ fn parse_outcome(word: &str) -> Result<Option<RunOutcome>, String> {
 
 /// One text row per session: pixels never enter, fleet mode is
 /// headless by construction.
+///
+/// The row carries the worker's **state** — the one word that says
+/// what the operator should do next — beside the counters.
 pub(crate) fn render_row(report: &SessionReport) -> String {
     if !report.opened {
         return format!(
-            "{} NOT-OPENED error={}",
+            "{} NOT-OPENED state={} error={}",
             report.session,
+            WorkerState::Failed.as_str(),
             report.error.as_deref().unwrap_or("unknown")
         );
     }
     format!(
-        "{} opened outcome={} turns={} settled={} failed={} denied={}",
+        "{} opened outcome={} state={} turns={} settled={} failed={} denied={}",
         report.session,
         outcome_word(&report.outcome),
+        report.state().as_str(),
         report.turns_completed,
         report.calls_settled,
         report.calls_failed,
         report.calls_denied
     )
+}
+
+/// The viewport: one aligned row per worker, and nothing else.
+///
+/// This is the shape a hundred workers need — one line each, the
+/// state in a fixed column, and the command that promotes the worker
+/// that needs a person. The worker that needs a human is the one the
+/// operator can promote, and promoting it opens **that worker's own
+/// journal**, not a new session.
+pub(crate) fn render_table(reports: &[SessionReport], dir: &Path) -> String {
+    let headers = [
+        "WORKER", "STATE", "TURNS", "SETTLED", "FAILED", "DENIED", "NOTE",
+    ];
+    let mut rows: Vec<[String; 7]> = Vec::with_capacity(reports.len());
+    for report in reports {
+        let state = report.state();
+        let note = if !report.opened {
+            report
+                .error
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        } else if state.needs_a_human() {
+            format!(
+                "eve fleet promote --dir {} {}",
+                dir.display(),
+                report.session
+            )
+        } else {
+            report.error.clone().unwrap_or_else(|| "-".to_string())
+        };
+        rows.push([
+            report.session.clone(),
+            state.as_str().to_string(),
+            report.turns_completed.to_string(),
+            report.calls_settled.to_string(),
+            report.calls_failed.to_string(),
+            report.calls_denied.to_string(),
+            note,
+        ]);
+    }
+    let mut widths: [usize; 7] = [0; 7];
+    for (index, header) in headers.iter().enumerate() {
+        widths[index] = header.len();
+    }
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(cell.len());
+        }
+    }
+    let render = |cells: &[String; 7]| -> String {
+        let mut line = String::new();
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                line.push(' ');
+            }
+            if index + 1 == cells.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(cell);
+                for _ in cell.len()..widths[index] {
+                    line.push(' ');
+                }
+            }
+        }
+        line
+    };
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    let header_cells: [String; 7] = std::array::from_fn(|index| headers[index].to_string());
+    lines.push(render(&header_cells));
+    for row in &rows {
+        lines.push(render(row));
+    }
+    lines.join("\n")
 }
 
 /// Rows in session order plus one summary line: opened count,
@@ -431,7 +539,13 @@ fn run_fleet(plan: &Plan) -> i32 {
         sessions: plan.sessions,
         turns_each: plan.turns,
         tools: plan.tools.clone(),
-        script: smoke_script(&plan.tools),
+        // One brief per worker. The fixture's brief is the same for
+        // every worker today; the fleet still holds one script per
+        // session, because a fleet that repeats a brief is a fixture
+        // pretending to be a fleet.
+        scripts: (0..plan.sessions)
+            .map(|_| smoke_script(&plan.tools))
+            .collect(),
     };
     let (handle, mut observer) = match eve_fleet::spawn(&plan.dir, &spec) {
         Ok(fleet) => fleet,
@@ -472,11 +586,78 @@ fn run_status(plan: &Plan) -> i32 {
     };
     match decode_reports(&text) {
         Ok(reports) => {
-            println!("{}", render_report(&reports));
+            if plan.table {
+                println!("{}", render_table(&reports, &plan.dir));
+            } else {
+                println!("{}", render_report(&reports));
+            }
             0
         }
         Err(error) => {
             eprintln!("{error}");
+            1
+        }
+    }
+}
+
+/// The worker's own root, and the journal it actually ran.
+///
+/// Promotion opens the session a worker ran, in that worker's own
+/// journal — never a new session in a new root, which would look like
+/// the same worker and carry none of its history.
+fn worker_root(dir: &Path, session: &str) -> Result<PathBuf, String> {
+    let root = dir.join(session);
+    if !root.is_dir() {
+        return Err(format!(
+            "fleet promote: no worker {session:?} under {}",
+            dir.display()
+        ));
+    }
+    if !root.join("segments").is_dir() {
+        return Err(format!(
+            "fleet promote: {session:?} ran nothing: no journal under {}",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+/// Promotes a worker: opens its own session, in its own journal.
+///
+/// A piped stdout is a script, and a script must not be dropped into
+/// an interactive session, so the piped form prints the command
+/// instead of running it. The command is the promotion.
+fn run_promote(plan: &Plan) -> i32 {
+    let Some(session) = plan.session.as_deref() else {
+        eprintln!("fleet promote: a session is required; {USAGE}");
+        return 2;
+    };
+    let root = match worker_root(&plan.dir, session) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    if !std::io::stdout().is_terminal() {
+        println!("eve chat {}", root.display());
+        return 0;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("fleet promote: {error}");
+            return 1;
+        }
+    };
+    match std::process::Command::new(exe)
+        .arg("chat")
+        .arg(&root)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("fleet promote: {error}");
             1
         }
     }
@@ -496,6 +677,7 @@ pub(crate) fn run(args: Vec<String>) -> ! {
     let code = match plan.verb {
         Verb::Run => run_fleet(&plan),
         Verb::Status => run_status(&plan),
+        Verb::Promote => run_promote(&plan),
     };
     std::process::exit(code);
 }
@@ -515,6 +697,21 @@ mod tests {
         assert!(plan(&args(&["run"])).is_err());
         assert!(plan(&args(&["status"])).is_err());
         assert!(plan(&args(&["run", "--dir", "f", "--dir", "g"])).is_err());
+    }
+
+    #[test]
+    fn plan_takes_a_table_only_for_status_and_a_session_only_for_promote() {
+        assert!(plan(&args(&["status", "--dir", "f", "--table"])).is_ok());
+        assert!(plan(&args(&["run", "--dir", "f", "--table"])).is_err());
+        assert!(plan(&args(&["promote", "--dir", "f", "--table", "s-0"])).is_err());
+        assert!(plan(&args(&["promote", "--dir", "f"])).is_err());
+        assert!(plan(&args(&["promote", "--dir", "f", "s-0", "s-1"])).is_err());
+        assert!(plan(&args(&["status", "--dir", "f", "s-0"])).is_err());
+        let parsed = plan(&args(&["promote", "--dir", "f", "s-0"])).expect("parses");
+        assert_eq!(parsed.verb, Verb::Promote);
+        assert_eq!(parsed.session.as_deref(), Some("s-0"));
+        let table = plan(&args(&["status", "--dir", "f", "--table"])).expect("parses");
+        assert!(table.table, "the table flag is carried");
     }
 
     #[test]
@@ -567,8 +764,10 @@ mod tests {
             },
         ];
         let text = render_report(&reports);
-        assert!(text.contains("s-0 opened outcome=Completed turns=1 settled=1 failed=0 denied=0"));
-        assert!(text.contains("s-1 NOT-OPENED error=open: lock held"));
+        assert!(text.contains(
+            "s-0 opened outcome=Completed state=done turns=1 settled=1 failed=0 denied=0"
+        ));
+        assert!(text.contains("s-1 NOT-OPENED state=failed error=open: lock held"));
         assert!(text.contains("fleet: 1/2 opened"));
     }
 

@@ -22,8 +22,17 @@ over an mpsc channel:
   calls_failed, calls_denied, outcome }` mirrors the loop's
   `RunReport` plus the session name — pixels never enter: fleet mode
   is headless by construction.
+- **One brief per worker.** `FleetSpec` holds `scripts: Vec<Vec<ScriptEvent>>` —
+  one provider script per session, in session order — and `spawn`
+  refuses a fleet whose briefs do not match its workers. A fleet that
+  repeats one brief is a fixture pretending to be a fleet, and the
+  table it produces would be N copies of a single row.
+- **The destructive gate is armed.** A worker that reaches for an
+  execution-shaped tool asks first, and nobody answers in a headless
+  fleet, so the call is denied and the worker is left **waiting for a
+  human** — the state the fleet table exists to show.
 - Bounds: `MAX_SESSIONS = 64` per fleet, per-session `max_turns` from
-  the spec, one provider script cloned per session.
+  the spec, one provider script per session.
   **A session that cannot start is reported, but through
   `SessionReport.error` beside `opened: false` — not as an outcome
   variant.** `outcome` carries only the loop's `RunOutcome`
@@ -133,7 +142,7 @@ code (`share_round_trips_export_verify_and_import`,
 `share_verify_refuses_an_unknown_signer`,
 `share_import_stages_verified_tools_and_refuses_the_rest`).
 
-## Operator surface (`eve fleet run|status`)
+## Operator surface (`eve fleet run|status|promote`)
 
 The library spawns and observes; the CLI is the operator's hands.
 `eve fleet run --dir <dir> [--sessions N] [--turns M] [--tools a,b]`
@@ -148,3 +157,73 @@ is a refusal that wrote nothing. Covered end to end with no
 frontend code
 (`fleet_run_renders_one_row_per_session_and_status_replays_them`
 plus refusal and virgin-dir negatives).
+
+### The state machine
+
+One word per worker, and the word says what the operator should do
+next. `SessionReport::state()` derives it:
+
+| state | when |
+| --- | --- |
+| `failed` | the session never opened, or the run broke |
+| `waiting-for-human` | a call the policy asked about went unanswered — in a headless fleet, nobody answers, so the worker is left waiting for a person |
+| `running` | the run has not finished yet |
+| `done` | the run completed |
+| `verifying` | the run stopped without delivering — out of turns, out of budget, or cancelled. The work is unfinished and unproven, which is not the same as broken |
+
+The order of the answers is the order of the operator's questions: a
+denial outranks the run's own completion, because the denial is the
+thing that needs a person even when the turn ended.
+
+### The viewport
+
+`eve fleet status --dir <dir> --table` renders **one aligned row per
+worker** — `WORKER STATE TURNS SETTLED FAILED DENIED NOTE` — which is
+the shape a hundred workers need: one line each, the state in a
+column of its own. The rows (`eve fleet status --dir <dir>`) keep the
+key/value form and carry `state=` beside the counters.
+
+The table shows no memory column, and that is honest: the fleet's
+workers are threads of one process, so the tree's resident bytes are
+the fleet's, not a worker's. The per-worker number belongs to the
+queue's stream, where each item records the tree that ran it, and to
+a fleet that runs each worker in its own process.
+
+### Promotion
+
+`eve fleet promote --dir <dir> <session>` opens the session the
+worker actually ran — **that worker's own root**, and therefore its
+own journal, never a new session in a new root that would look like
+the same worker and carry none of its history. A root that does not
+exist, or that ran nothing (no journal under it), is refused.
+
+A piped stdout is a script, and a script must not be dropped into an
+interactive session, so the piped form prints the command (`eve chat
+<root>`) instead of running it. On a terminal it runs it.
+
+The table's `NOTE` column carries that command for the worker that
+needs a human, so the operator never leaves the viewport to find it.
+
+## Where the proof lives
+
+- `crates/eve-fleet/tests/fleet.rs` — the state machine: a worker whose
+  asked call went unanswered reads `waiting-for-human`, and the denial
+  outranks the run's own completion
+  (`a_worker_whose_call_waited_for_a_human_reads_waiting_for_a_human`);
+  a worker that ran out of turns reads `verifying`, not `failed`
+  (`a_worker_that_ran_out_of_turns_reads_verifying`); a finished
+  worker reads `done` and a broken one `failed`
+  (`a_finished_worker_reads_done_and_a_broken_one_reads_failed`); and
+  a fleet whose briefs do not match its workers is refused
+  (`a_fleet_whose_briefs_do_not_match_its_workers_is_refused`).
+- `crates/eve-cli/tests/fleet.rs` — the shipped binary: the viewport
+  shows one row per worker with its state
+  (`the_fleet_table_shows_one_row_per_worker_with_its_state`), and
+  promotion opens the session the worker actually ran — its own root,
+  with its own journal
+  (`promoting_a_worker_opens_the_session_it_actually_ran`).
+- `crates/eve-cli/src/fleet.rs` — the argv grammar: `--table` belongs
+  to `status` and a session to `promote`
+  (`plan_takes_a_table_only_for_status_and_a_session_only_for_promote`),
+  and the rows carry the state
+  (`rows_render_opened_unopened_and_summary`).

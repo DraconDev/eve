@@ -149,7 +149,7 @@ spawned only for the ~10% that fail or need a person.
 | --- | --- | --- |
 | 1 | **G10** the event stream | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. |
 | 2 | **N1** per-worker memory telemetry *(new — landed)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve measured a process tree (`eve-observe`); it is now a per-worker number in the stream: a settled item carries the resident bytes of the tree that ran it, absent when that tree could not be measured. |
-| 3 | **N2** the fleet table *(new)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". |
+| 3 | **N2** the fleet table *(new — landed, first slice)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, and `eve fleet promote` opens the session that worker actually ran. What remains is the **live** half — the fleet's rows are written when a worker finishes, so a running worker is not yet in the table. |
 | 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
 | 6 | **G6** steering and the queued follow-up | Gemini's *"inject a steering prompt into its stdin queue"*. |
@@ -189,6 +189,13 @@ the substrate and nothing else can be built on a view of it:
   through `eve-observe` — so "which of my thirty workers is costing the
   machine" is answerable from the stream. The number is **absent**
   when the tree could not be measured: absent is not zero.
+- `eve fleet status --table` renders the **viewport**: one aligned row
+  per worker, with the state that says what the operator should do
+  next (`running`, `verifying`, `waiting-for-human`, `done`,
+  `failed`). `eve fleet promote --dir <dir> <session>` opens the
+  session that worker actually ran — its own root, its own journal —
+  and the table's note column carries that command for the worker
+  waiting on a person.
 
 What is left of G10: the **live** half of the single-session stream
 (the CLI session does not publish to the spine, so `eve events` is

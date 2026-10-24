@@ -238,7 +238,13 @@ fix, and the tasklist has been re-ranked to match:
    tree could not be measured.
 3. **One fleet viewport** — a row per worker with its state, and a key
    that promotes a worker that needs a human into an interactive
-   session without leaving the table.
+   session without leaving the table. Shipped: `eve fleet status
+   --table` renders one aligned row per worker with its state
+   (`running`, `verifying`, `waiting-for-human`, `done`, `failed`),
+   and `eve fleet promote` opens the session that worker actually ran
+   — its own root, its own journal. What remains is the live half: the
+   rows are written when a worker finishes, so a worker that is still
+   running is not yet in the table.
 
 The full re-ranking, with the conversations' own numbers, is in
 [`docs/reviews/pi-gap-tasklist.md`](../reviews/pi-gap-tasklist.md)
