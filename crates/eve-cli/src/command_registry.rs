@@ -63,6 +63,110 @@ impl CommandSurface {
     }
 }
 
+/// Why each argv-only command cannot be typed in a session, and where
+/// to run it instead.
+///
+/// This is the decision record. Every argv-only command has an entry,
+/// so an operator who types one in a session is told *why* it cannot
+/// be one and *where* the same thing lives — rather than being told
+/// only that it is unavailable. The fixture below pins the entries
+/// against the registry's own surface tags: a command promoted to the
+/// session surface without losing its entry, or an entry left behind
+/// for a command that is no longer argv-only, fails the suite.
+///
+/// The decisions are not all the same kind. Some commands drive
+/// *another* session, and typing them inside a live one is a category
+/// error. Some have an in-session form already (`/goal`, `/model`,
+/// `/resume`), and the shell form does something the session's cannot.
+/// Some are the shell's business outright — a credential store, an
+/// install, an approval.
+pub const ARGV_ONLY_DECISIONS: &[(CommandId, &str)] = &[
+    (
+        CommandId::Auth,
+        "provider credentials are the shell's business: run `eve auth check` there",
+    ),
+    (
+        CommandId::Chat,
+        "a chat is started at a shell, not from inside one: run `eve chat` there",
+    ),
+    (
+        CommandId::Eval,
+        "an eval drives its own sessions: run `eve eval run` at a shell",
+    ),
+    (
+        CommandId::Events,
+        "the event stream reads *another* session's record; the supervisor lives at a shell: run `eve events` there",
+    ),
+    (
+        CommandId::Exec,
+        "a one-shot headless turn from inside a live session is a category error: run `eve exec` at a shell",
+    ),
+    (
+        CommandId::Fleet,
+        "a fleet owns its session roots and journals them headless: run `eve fleet status` at a shell",
+    ),
+    (
+        CommandId::Goals,
+        "`/goal` is this session's own ledger; the shell form also repairs a ledger that will not open: run `eve goals status` at a shell",
+    ),
+    (
+        CommandId::List,
+        "`/resume` is this session's picker; the shell form lists any segments directory: run `eve list` at a shell",
+    ),
+    (
+        CommandId::Logout,
+        "a credential is removed at a shell, never from the session using it: run `eve logout <provider>` there",
+    ),
+    (
+        CommandId::Models,
+        "`/model` is this session's picker, over the provider it holds; the shell form lists any provider's catalogue: run `eve models` at a shell",
+    ),
+    (
+        CommandId::Plugin,
+        "plugin management approves builds and mutates the local install: run `eve plugin` at a shell",
+    ),
+    (
+        CommandId::Queue,
+        "a queue run drives sessions headless with no human in the loop: run `eve queue status` at a shell",
+    ),
+    (
+        CommandId::Replay,
+        "replaying a session's record from inside a live session is a category error: run `eve replay` at a shell",
+    ),
+    (
+        CommandId::Run,
+        "a headless run owns the session it journals: run `eve run --headless` at a shell",
+    ),
+    (
+        CommandId::Skills,
+        "skills install and run scripts, and the install is the shell's: run `eve skills` at a shell",
+    ),
+    (
+        CommandId::Tui,
+        "a terminal cannot be opened from inside one: run `eve tui` at a shell",
+    ),
+    (
+        CommandId::Version,
+        "the start card already names the version: run `eve version` at a shell",
+    ),
+    (
+        CommandId::Web,
+        "the web surface is retired and has no shell form to run",
+    ),
+    (
+        CommandId::Worker,
+        "a worker is what a fan-out starts; typing one here would start a child nobody holds a handle to: run `eve worker` at a shell",
+    ),
+];
+
+/// The decision recorded for an argv-only command, if there is one.
+pub fn argv_only_decision(id: CommandId) -> Option<&'static str> {
+    ARGV_ONLY_DECISIONS
+        .iter()
+        .find(|(entry, _)| *entry == id)
+        .map(|(_, text)| *text)
+}
+
 /// Stable command identifiers. A handler dispatches on this enum,
 /// never on an unvalidated string comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -407,10 +511,14 @@ impl CommandRegistry {
             return Err(CommandError::Unavailable {
                 id,
                 source,
-                guidance: if source == InvocationSource::Argv {
-                    "use it from an interactive session"
-                } else {
-                    "run it as an eve subcommand"
+                guidance: match source {
+                    InvocationSource::Argv => "use it from an interactive session",
+                    // The decision, not a shrug: an operator who typed
+                    // an argv-only command in a session is told why it
+                    // cannot be one and where the same thing lives.
+                    InvocationSource::Session => {
+                        argv_only_decision(id).unwrap_or("run it as an eve subcommand")
+                    }
                 },
             });
         }
@@ -657,7 +765,11 @@ fn builtin_specs() -> Vec<CommandSpec> {
             CommandId::Usage,
             &[],
             CommandCategory::Session,
-            CommandSurface::Argv,
+            // Both surfaces on purpose: the shell form reads any
+            // session root's ledger, and the session form reads *this*
+            // session's own — the one the operator is looking at when
+            // they ask what it has cost.
+            CommandSurface::Both,
             "show session usage",
             "eve usage [session-root]",
         ),
@@ -1358,6 +1470,101 @@ mod tests {
     /// "command is not available in an interactive session". `/exec` is
     /// now argv-only, and this test pins the complete split so the
     /// surface cannot drift back without a conscious edit here.
+    /// Every argv-only command has a recorded decision, and no other
+    /// command has one.
+    ///
+    /// The decision is what an operator reads when they type the
+    /// command in a session, so a command with no entry would leave
+    /// them with a shrug. And an entry for a command that is *not*
+    /// argv-only would be a stale decision: it would name a shell
+    /// command for something that now works in a session. Both
+    /// directions are pinned, against the registry's own surface tags.
+    #[test]
+    fn every_argv_only_command_says_why_it_cannot_be_typed_in_a_session() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        let argv_only: Vec<CommandId> = registry
+            .specs
+            .values()
+            .filter(|spec| spec.surface == CommandSurface::Argv)
+            .map(|spec| spec.id)
+            .collect();
+        let decided: Vec<CommandId> = ARGV_ONLY_DECISIONS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            decided.len(),
+            argv_only.len(),
+            "every argv-only command has exactly one decision, and no other command has one"
+        );
+        for id in &argv_only {
+            assert!(
+                decided.contains(id),
+                "{} is argv-only and has no recorded decision",
+                id.as_str()
+            );
+        }
+        for (id, text) in ARGV_ONLY_DECISIONS {
+            assert!(
+                argv_only.contains(id),
+                "{} carries a decision but is not argv-only",
+                id.as_str()
+            );
+            assert!(
+                text.contains("shell"),
+                "{} names where the command lives: {text}",
+                id.as_str()
+            );
+        }
+    }
+
+    /// The session's refusal for an argv-only command is the decision.
+    ///
+    /// The generic "run it as an eve subcommand" is what an operator
+    /// used to get, which told them nothing about *why* the command
+    /// cannot be typed here or where the same thing lives.
+    #[test]
+    fn a_session_refusal_carries_the_command_s_decision() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        for spec in registry.specs.values() {
+            if spec.surface != CommandSurface::Argv {
+                continue;
+            }
+            let error = registry
+                .resolve_id(spec.canonical, InvocationSource::Session)
+                .expect_err("an argv-only command does not resolve in a session");
+            let CommandError::Unavailable { guidance, .. } = &error else {
+                panic!("{} refused with the wrong error", spec.canonical);
+            };
+            assert_eq!(
+                Some(*guidance),
+                argv_only_decision(spec.id),
+                "{} refuses with its recorded decision",
+                spec.canonical
+            );
+            assert!(
+                !guidance.contains("run it as an eve subcommand"),
+                "{} must not refuse with the generic guidance",
+                spec.canonical
+            );
+        }
+    }
+
+    /// A command the registry marks for both surfaces resolves in a
+    /// session, so a promoted command is reachable by typing it.
+    #[test]
+    fn every_both_surface_command_resolves_in_a_session() {
+        let registry = CommandRegistry::builtins().expect("builtins build");
+        for spec in registry.specs.values() {
+            if spec.surface != CommandSurface::Both {
+                continue;
+            }
+            assert_eq!(
+                registry.resolve_id(spec.canonical, InvocationSource::Session),
+                Ok(spec.id),
+                "{} is marked for both surfaces and must resolve in a session",
+                spec.canonical
+            );
+        }
+    }
+
     #[test]
     fn the_command_surface_split_is_pinned_so_the_session_help_never_advertises_a_refusal() {
         let registry = CommandRegistry::builtins().expect("builtins build");
@@ -1373,8 +1580,8 @@ mod tests {
             argv_only,
             [
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
-                "web", "worker",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "version", "web",
+                "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

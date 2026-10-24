@@ -237,3 +237,48 @@ execution — approval is not executability
 - Journaling user lines (so `/resume` restores both sides) and
   mid-session model switching with catalog refresh are EVE-67 and
   EVE-60 scope respectively.
+
+## The surfaces, decided
+
+A command is either typed in a session or run at a shell, and the
+registry says which (`surface`). Nineteen of the fifty-one are
+argv-only, and every one of them now carries a **recorded decision**:
+why it cannot be typed in a session, and where the same thing lives.
+The decisions are one table —
+`ARGV_ONLY_DECISIONS` in `crates/eve-cli/src/command_registry.rs` —
+and the session's refusal *is* that decision, so an operator who
+types `/queue` inside a session is told that a queue run drives
+sessions headless with no human in the loop, and that `eve queue
+status` is where to look, rather than being told only that the
+command is unavailable.
+
+A fixture pins the table against the registry's own surface tags, in
+both directions: a command promoted to the session surface without
+losing its entry, and an entry left behind for a command that is no
+longer argv-only, both fail the suite.
+
+The decisions are not one kind of decision:
+
+- **Category errors.** `/run`, `/worker`, `/exec`, `/queue`,
+  `/fleet`, `/events`, `/replay` and `/eval` drive *another* session
+  or journal. Typing them inside a live one would drive the session
+  that is watching it.
+- **An in-session form already exists.** `/goals` beside `/goal`,
+  `/models` beside `/model`, `/list` beside `/resume`: the session's
+  form acts on the session it is in, and the shell form does what
+  the session's cannot — the goal ledger's repair path, a named
+  provider's catalogue, an arbitrary segments directory.
+- **The shell's business outright.** `/auth`, `/logout`, `/skills`
+  and `/plugin`: a credential store, an install, an approval.
+- **The surfaces themselves.** `/chat` and `/tui` *are* the surfaces,
+  `/web` is retired, and `/version` is on the start card.
+
+One command was **promoted** rather than excused: `/usage` is
+`argv+session`, because the shell form reads any session root's
+ledger and the session form reads *this* session's own — the one the
+operator is looking at when they ask what it has cost.
+
+The proofs are `every_argv_only_command_says_why_it_cannot_be_typed_in_a_session`,
+`a_session_refusal_carries_the_command_s_decision` and
+`every_both_surface_command_resolves_in_a_session`, all in
+`crates/eve-cli/src/command_registry.rs`.

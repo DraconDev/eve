@@ -6871,6 +6871,7 @@ impl ChatSession {
                 self.cmd_share(rest);
             }
             CommandId::Cancel => self.cmd_cancel(),
+            CommandId::Usage => self.cmd_usage(),
             CommandId::Restore => self.cmd_restore(invocation.args.first().map(String::as_str)),
             CommandId::Compact => self.cmd_compact(),
             CommandId::Resume => self.cmd_resume(invocation.raw_tail.as_deref()),
@@ -6908,7 +6909,6 @@ impl ChatSession {
             CommandId::Web
             | CommandId::Chat
             | CommandId::Exec
-            | CommandId::Usage
             | CommandId::Auth
             | CommandId::Logout
             | CommandId::Models
@@ -7947,6 +7947,48 @@ impl ChatSession {
             saved.len(),
             parts.join("; ")
         ));
+    }
+
+    /// `/usage`: this session's own usage ledger.
+    ///
+    /// The same summary `eve usage` prints for a root, over the
+    /// session's own journal — the one the operator is looking at when
+    /// they ask what it has cost. A root that cannot be replayed says
+    /// so rather than reporting zeros as success.
+    fn cmd_usage(&mut self) {
+        let root = self.root.clone();
+        match crate::summarize_usage(&root) {
+            Ok(ledger) => {
+                self.view.push_system(&format!(
+                    "billed turns: {} (prompt {}, completion {}, total {})",
+                    ledger.turns, ledger.prompt, ledger.completion, ledger.total
+                ));
+                self.view.push_system(&format!(
+                    "estimated cost: ${:.6}",
+                    ledger.cost_micro as f64 / 1_000_000.0
+                ));
+                self.view
+                    .push_system(&format!("provider latency ms: {}", ledger.latency_ms));
+                if ledger.unpriced > 0 {
+                    self.view.push_system(&format!(
+                        "unpriced turns (no estimate row): {}",
+                        ledger.unpriced
+                    ));
+                }
+                for (model, (turns, tokens)) in &ledger.by_model {
+                    self.view.push_system(&format!(
+                        "model {model}: {turns} turn(s), {tokens} token(s)"
+                    ));
+                }
+                if ledger.skipped > 0 {
+                    self.view.push_system(&format!(
+                        "skipped corrupt usage records: {}",
+                        ledger.skipped
+                    ));
+                }
+            }
+            Err(error) => self.view.show_error(&error),
+        }
     }
 
     fn cmd_status(&mut self) {
@@ -14500,15 +14542,15 @@ mod tests {
         session_only.sort();
         assert_eq!(
             both,
-            vec!["fanout", "help", "login", "mcp", "resume", "share"],
+            vec!["fanout", "help", "login", "mcp", "resume", "share", "usage"],
             "exactly these resolve from a shell and inside a session"
         );
         assert_eq!(
             argv_only,
             vec![
                 "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
-                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
-                "web", "worker"
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "version", "web",
+                "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \

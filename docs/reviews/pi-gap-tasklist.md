@@ -79,7 +79,7 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve ships 51 commands where Pi ships 24 built-ins — but **20 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The commands | **About level on reach, behind on count.** Eve ships 51 commands where Pi ships 24 built-ins — but **19 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
@@ -341,7 +341,7 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Twenty of fifty-one commands cannot be typed in a session
+### G4. Nineteen of fifty-one commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
@@ -349,24 +349,41 @@ the extension, prompt and skill commands merged into one namespace
 with provenance.
 
 **What Eve does.** The shipped binary's own `--help` prints 51 commands,
-each tagged with a surface. Counted from that output: **20 are
-`surface=argv`, 6 are `surface=argv+session`, 25 are `surface=session`**.
-The 20 argv-only commands are `/plugin`, `/skills`, `/auth`,
+each tagged with a surface. Counted from that output: **19 are
+`surface=argv`, 7 are `surface=argv+session`, 25 are `surface=session`**.
+The 19 argv-only commands are `/plugin`, `/skills`, `/auth`,
 `/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
-`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/tui`, `/usage`,
+`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/tui`,
 `/version`, `/web` and `/worker`.
 
-Some of those are right to be argv-only — `/run` and `/worker` are
-headless surfaces, `/events` is a supervisor's view of a session's
-journal and belongs outside the session it reads, `/web` is retired,
-`/chat` and `/tui` *are* the surfaces. But `/auth`, `/logout`,
-`/models`, `/list` and `/usage` are
-things an operator asks for **while a session is open**, and `/skills`
-and `/plugin` manage the very assets a session loads. The registry
-already models the distinction — the `surface` tag is right there in the
-help output — and the session half of it is unimplemented.
+**Landed, first slice.** Every argv-only command now carries a
+**recorded decision** — why it cannot be typed in a session and where
+the same thing lives — and the session's refusal *is* that decision
+rather than a shrug. The decisions live in one table
+(`ARGV_ONLY_DECISIONS`, `crates/eve-cli/src/command_registry.rs`), and
+a fixture pins the table against the registry's own surface tags: a
+command promoted to the session surface without losing its entry, or
+an entry left behind for a command that is no longer argv-only, fails
+the suite.
 
-**The fix.** Decide each of the 20 and act on the decision: either the
+One command was **promoted** rather than excused: `/usage` is now
+`argv+session`, because the shell form reads any session root's
+ledger and the session form reads *this* session's own — the one the
+operator is looking at when they ask what it has cost.
+
+The rest are decided, not excused. `/run`, `/worker`, `/exec`,
+`/queue`, `/fleet`, `/events`, `/replay` and `/eval` drive *another*
+session or journal, and typing them inside a live one is a category
+error. `/goals`, `/models` and `/list` have an in-session form
+already (`/goal`, `/model`, `/resume`), and the shell form does
+something the session's cannot — the goal ledger's repair path, a
+named provider's catalogue, an arbitrary segments directory.
+`/auth`, `/logout`, `/skills` and `/plugin` are the shell's business
+outright: a credential store, an install, an approval. `/chat` and
+`/tui` *are* the surfaces, `/web` is retired, and `/version` is on
+the start card.
+
+**The fix.** Decide each of the 19 and act on the decision: either the
 command becomes `argv+session` and gets a handler, or it says why it
 cannot be one. `/auth` and `/logout` beside `/login` (which already
 works in-session) is the obvious first move.

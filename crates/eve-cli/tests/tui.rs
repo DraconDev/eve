@@ -149,7 +149,8 @@ fn the_tui_surface_is_discoverable_from_help_and_the_registry() {
     let typed = session.output().expect("eve runs");
     let refusal = String::from_utf8_lossy(&typed.stderr);
     assert!(
-        refusal.contains("unavailable on session") && refusal.contains("eve subcommand"),
-        "the session surface refuses an argv-only command by name: {refusal:?}"
+        refusal.contains("unavailable on session") && refusal.contains("eve tui"),
+        "the session surface refuses an argv-only command by name, and says where it \
+         lives: {refusal:?}"
     );
 }

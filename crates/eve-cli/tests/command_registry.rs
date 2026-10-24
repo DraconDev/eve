@@ -58,9 +58,11 @@ fn help_exposes_argument_surface_trust_and_destructive_markers() {
 /// than reusing argv's.
 ///
 /// Both halves are checked here, each naming the surface to use
-/// instead, and the wording is checked exactly because it is built from
-/// a surface field at runtime — the literal appears nowhere in the
-/// source, so nothing else pins it.
+/// instead. The session half names it in the operator's words: the
+/// command's recorded decision, so the refusal says *where* the same
+/// thing lives. The wording is checked exactly because it is built
+/// from the decision table at runtime — the literal appears nowhere in
+/// the source, so nothing else pins it.
 #[test]
 fn a_wrong_surface_command_names_the_other_surface_on_both_sides() {
     let registry = CommandRegistry::builtins().expect("built-in registry");
@@ -77,14 +79,17 @@ fn a_wrong_surface_command_names_the_other_surface_on_both_sides() {
 
     // The same mismatch seen from the other side, which the argv
     // fixture cannot reach: a session given an argv-only command.
+    // The session side carries that command's **recorded decision** —
+    // why it cannot be typed here and where the same thing lives — so
+    // an operator is not told only that the command is unavailable.
     let on_session = registry
         .resolve_session("/version")
         .expect_err("version is argv-only");
     assert_eq!(
         on_session.to_string(),
-        "command /version is unavailable on session: run it as an eve subcommand",
-        "the session side names argv in its own words rather than reusing \
-         the argv message"
+        "command /version is unavailable on session: the start card already names the \
+         version: run `eve version` at a shell",
+        "the session side names argv in its own words, and says where the command lives"
     );
 
     // Neither message suggests close names: a wrong surface is not a
@@ -129,7 +134,10 @@ fn both_surfaces_report_stable_unknown_and_unavailable_errors() {
         Err(CommandError::Unavailable {
             id: CommandId::Chat,
             source: InvocationSource::Session,
-            guidance: "run it as an eve subcommand",
+            // The recorded decision, not the generic wording: an
+            // operator who typed `/chat` inside a session is told
+            // where a chat is started.
+            guidance: "a chat is started at a shell, not from inside one: run `eve chat` there",
         })
     );
 }
