@@ -3074,10 +3074,10 @@ impl Surface {
     fn gestures(self) -> &'static str {
         match self {
             Self::Plain => {
-                "type to prompt · / commands · Tab completes · ↑ history · /quit or Ctrl+D to leave · `y`/`n` approves"
+                "type to prompt · / commands · Tab completes · ↑ history · Esc interrupts a turn · /quit or Ctrl+D to leave · `y`/`n` approves"
             }
             Self::Fullscreen => {
-                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves"
+                "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves"
             }
         }
     }
@@ -7086,6 +7086,7 @@ impl ChatSession {
             "  /quit, or Ctrl-D on an empty line — leave the loop (status 0)".to_string(),
             "  Tab — complete the slash command or argument being typed (interactive terminal only)".to_string(),
             "  ↑/↓ — recall earlier prompts from prompt history (interactive terminal only)".to_string(),
+            "  Esc — interrupt a running turn; the turn settles as interrupted".to_string(),
             "  Ctrl-C — stop the process; the journal recovers the session on reopen".to_string(),
         ];
         let tool_marker = if tool_open { " [PENDING]" } else { "" };
@@ -18789,6 +18790,7 @@ mod tests {
             "/ commands",
             "Tab completes",
             "↑ history",
+            "Esc interrupts a turn",
             "/quit",
             "`y`",
             "`n`",
@@ -18802,6 +18804,13 @@ mod tests {
         assert!(
             keys_line.contains("type to prompt"),
             "the line names submitting: {keys_line:?}"
+        );
+        // The one key that stops a turn has to be on the line that
+        // teaches the surface's keys: a first paint that names every
+        // key but the interrupt teaches the operator to wait.
+        assert!(
+            keys_line.contains("Esc interrupts a turn"),
+            "the line names the interrupt: {keys_line:?}"
         );
     }
 

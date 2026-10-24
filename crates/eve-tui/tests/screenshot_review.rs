@@ -67,7 +67,7 @@ fn fresh_first_paint() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_palette_commands(vec![PaletteCommand::new(
@@ -669,7 +669,7 @@ fn folded_resume() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_pending_resume_fold(0);
@@ -692,7 +692,7 @@ fn short_resume() -> SessionView {
     view.set_start(eve_frontend::view::start_block(
         &format!("eve {}", env!("CARGO_PKG_VERSION")),
         "no provider yet — run `eve login <provider>` for a real AI".to_string(),
-        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Ctrl+D leaves · `y`/`n` approves".to_string(),
+        "type to prompt · / commands · Tab completes · ↑/↓ pick · Ctrl+L model · Ctrl+O help · Ctrl+T expand · Esc interrupts a turn · Ctrl+D leaves · `y`/`n` approves".to_string(),
         "Eve is not a sandbox — run untrusted repos in a container",
     ));
     view.set_pending_resume_fold(0);
