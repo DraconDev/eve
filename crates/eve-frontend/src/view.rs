@@ -124,6 +124,22 @@ pub struct CompletionCandidate {
     /// One line about what the candidate is: the command's summary,
     /// the model's provider, whether a path is a file or a directory.
     pub detail: String,
+    /// The registry's compact argument hint, when the candidate takes
+    /// one: `?`, `<session-root>`, `<provider>`.
+    ///
+    /// Empty when the candidate takes nothing, and empty for the
+    /// candidates that are not commands at all — a provider, a model, a
+    /// path. The hint is a fact about the command, and it comes from
+    /// the registry rather than from a second place that could
+    /// disagree with it.
+    pub argument_hint: String,
+    /// Where the candidate came from, when that is not the default.
+    ///
+    /// Empty for the registry's own commands: a command that needs no
+    /// tag is one of ours, and a tag on every row would be noise. A
+    /// contributed command carries its scope, so a plugin's command is
+    /// never mistaken for one of the built-ins.
+    pub source: String,
 }
 
 impl CompletionCandidate {
@@ -132,6 +148,24 @@ impl CompletionCandidate {
         Self {
             text: text.into(),
             detail: detail.into(),
+            argument_hint: String::new(),
+            source: String::new(),
+        }
+    }
+
+    /// A candidate that also says what it takes and where it came
+    /// from.
+    pub fn sourced(
+        text: impl Into<String>,
+        detail: impl Into<String>,
+        argument_hint: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            detail: detail.into(),
+            argument_hint: argument_hint.into(),
+            source: source.into(),
         }
     }
 }
@@ -147,6 +181,13 @@ impl CompletionCandidate {
 struct CompletionPopup {
     candidates: Vec<CompletionCandidate>,
     selected: usize,
+    /// The list is open and nothing matched.
+    ///
+    /// An empty list is not the same answer as a closed one: a closed
+    /// list says nothing, and a list that matched nothing has to say
+    /// so, or the operator is left wondering whether the surface heard
+    /// them at all.
+    no_match: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1926,7 +1967,16 @@ impl SessionView {
 
     /// Whether the completion popup has anything to show.
     pub fn completion_is_open(&self) -> bool {
-        !self.completion.candidates.is_empty()
+        !self.completion.candidates.is_empty() || self.completion.no_match
+    }
+
+    /// Whether the popup is open because nothing matched.
+    ///
+    /// The two are different answers: a list of candidates is a list
+    /// to pick from, and a list that matched nothing is a fact about
+    /// what the operator typed.
+    pub fn completion_is_no_match(&self) -> bool {
+        self.completion.no_match
     }
 
     /// The candidate the operator has picked.
@@ -1948,6 +1998,19 @@ impl SessionView {
     pub fn set_completion_candidates(&mut self, candidates: Vec<CompletionCandidate>) {
         self.completion.candidates = candidates;
         self.completion.selected = 0;
+        self.completion.no_match = false;
+    }
+
+    /// Open the popup with nothing in it, to say that nothing
+    /// matched.
+    ///
+    /// The candidates go, and the fact comes: a popup that is open and
+    /// empty is the one state that tells the operator the surface
+    /// heard them and had nothing to offer.
+    pub fn set_completion_no_match(&mut self) {
+        self.completion.candidates.clear();
+        self.completion.selected = 0;
+        self.completion.no_match = true;
     }
 
     /// Take the popup down.

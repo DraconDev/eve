@@ -60,15 +60,15 @@ pub(crate) fn draw(frame: &mut Frame, view: &SessionView, areas: Regions, roles:
 /// The window scrolls with the pick: a list whose pick is off-screen is
 /// a pick nobody can see they made.
 ///
-/// Every row says what the candidate is. A column of names with no
-/// word about them is a list the operator has to decode, and the
+/// Every row says what the candidate is, what it takes, and — where
+/// that is not the default — where it came from. A column of names with
+/// no word about them is a list the operator has to decode, and the
 /// whole point of offering a candidate is that it is the right one.
+/// The title says how far down the list the pick is, because a list of
+/// thirty-six with eight rows on screen does not otherwise say how
+/// much of it is left.
 fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Roles) {
     if !view.completion_is_open() || area.height == 0 || area.width == 0 {
-        return;
-    }
-    let candidates = view.completion_candidates();
-    if candidates.is_empty() {
         return;
     }
     // The region is the list's height: the border takes two of its
@@ -79,6 +79,33 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     if body == 0 {
         return;
     }
+    if view.completion_is_no_match() {
+        // The one answer with no candidates in it: the surface heard
+        // the operator and had nothing to offer. Saying so is the
+        // difference between a list that is empty and a surface that
+        // is broken.
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no matching commands ",
+                roles
+                    .system
+                    .resolve(Style::default())
+                    .add_modifier(Modifier::DIM),
+            )))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" completions "),
+            ),
+            area,
+        );
+        return;
+    }
+    let candidates = view.completion_candidates();
+    if candidates.is_empty() {
+        return;
+    }
     let selected = view
         .completion_selected_index()
         .min(candidates.len().saturating_sub(1));
@@ -86,21 +113,27 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
     // The window shows the pick: the list scrolls so the picked row is
     // the last one, nearest the caret.
     let first = selected.saturating_sub(height.saturating_sub(1));
-    // The descriptions start in one column, so the list can be read
-    // down instead of across. The width is taken over the whole
-    // list rather than the visible window: a column that ends
-    // wherever the longest visible name happened to end would move
-    // every time the window scrolls, and a list whose second column
-    // moves is a list the operator has to read one row at a time.
-    // The cap keeps one long model name from pushing the
-    // descriptions off the edge.
+    // The columns start in one place, so the list can be read down
+    // instead of across. The widths are taken over the whole list
+    // rather than the visible window: a column that ends wherever the
+    // longest visible name happened to end would move every time the
+    // window scrolls, and a list whose second column moves is a list
+    // the operator has to read one row at a time. The caps keep one
+    // long model name from pushing the descriptions off the edge.
     const NAME_COLUMN: usize = 24;
+    const HINT_COLUMN: usize = 12;
     let name_width = candidates
         .iter()
         .map(|candidate| candidate.text.chars().count())
         .max()
         .unwrap_or(0)
         .min(NAME_COLUMN);
+    let hint_width = candidates
+        .iter()
+        .map(|candidate| candidate.argument_hint.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(HINT_COLUMN);
     let mut rows: Vec<Line<'static>> = Vec::new();
     for (index, candidate) in candidates.iter().enumerate().skip(first).take(height) {
         let picked = index == selected;
@@ -109,13 +142,30 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         } else {
             roles.system.resolve(Style::default())
         };
+        let dim = Style::default().add_modifier(Modifier::DIM);
         let mut spans = vec![Span::styled(candidate.text.clone(), text_style)];
-        if !candidate.detail.is_empty() {
-            let pad = name_width.saturating_sub(candidate.text.chars().count());
-            spans.push(Span::styled(
-                format!("{}  {}", " ".repeat(pad), candidate.detail),
-                Style::default().add_modifier(Modifier::DIM),
-            ));
+        let pad = name_width.saturating_sub(candidate.text.chars().count());
+        spans.push(Span::styled(format!("{}  ", " ".repeat(pad)), text_style));
+        // The hint is the command's own column: what it takes is a
+        // fact about the command, and the description is a sentence
+        // about it. The hint comes from the registry, so the list and
+        // the palette cannot disagree about what a command takes.
+        if hint_width > 0 {
+            let hint = candidate.argument_hint.as_str();
+            spans.push(Span::styled(hint.to_string(), dim));
+            let hint_pad = hint_width.saturating_sub(hint.chars().count());
+            spans.push(Span::styled(format!("{}  ", " ".repeat(hint_pad)), dim));
+        }
+        // The source tag names where the candidate came from, and only
+        // where that is not the default: a command that needs no tag is
+        // one of ours, and a tag on every row would be noise.
+        let detail = if candidate.source.is_empty() {
+            candidate.detail.clone()
+        } else {
+            format!("[{}] {}", candidate.source, candidate.detail)
+        };
+        if !detail.is_empty() {
+            spans.push(Span::styled(detail, dim));
         }
         rows.push(Line::from(spans));
     }
@@ -135,12 +185,17 @@ fn draw_completion(frame: &mut Frame, view: &SessionView, area: Rect, roles: &Ro
         height: box_height,
     };
     frame.render_widget(Clear, box_area);
+    // The title says how far down the list the pick is. A list of
+    // thirty-six with eight rows on screen does not otherwise say how
+    // much of it is left, and the pick's position is the one number
+    // the operator cannot see.
+    let title = format!(
+        " completions · {}/{} — ↑/↓ pick · Tab accept ",
+        selected + 1,
+        candidates.len()
+    );
     frame.render_widget(
-        Paragraph::new(rows).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" completions — ↑/↓ pick · Tab accept "),
-        ),
+        Paragraph::new(rows).block(Block::default().borders(Borders::ALL).title(title)),
         box_area,
     );
 }

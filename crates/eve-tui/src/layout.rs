@@ -81,7 +81,13 @@ pub fn completion_list_height(view: &SessionView) -> u16 {
     if !view.completion_is_open() {
         return 0;
     }
-    let rows = view.completion_candidates().len().min(MAX_COMPLETION_ROWS);
+    // A list that matched nothing has one row to say so, and a list
+    // that matched something has a row per candidate.
+    let rows = if view.completion_is_no_match() {
+        1
+    } else {
+        view.completion_candidates().len().min(MAX_COMPLETION_ROWS)
+    };
     u16::try_from(rows.saturating_add(2)).unwrap_or(u16::MAX)
 }
 

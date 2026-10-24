@@ -84,6 +84,20 @@ pub(crate) struct Candidate {
     /// in" or "3 models" turns the same list into a decision, and
     /// the line costs one string per source.
     pub detail: String,
+    /// The registry's compact argument hint, when the candidate is a
+    /// command that takes one.
+    ///
+    /// Empty for every candidate that is not a command: a provider, a
+    /// model, a path, a session. The hint belongs to the command and
+    /// comes from the registry, so the list and the palette cannot
+    /// disagree about what a command takes.
+    pub argument_hint: String,
+    /// Where the candidate came from, when that is not the default.
+    ///
+    /// Empty for the registry's own commands. A contributed command
+    /// carries its scope, so a plugin's command is never mistaken for
+    /// one of the built-ins.
+    pub source: String,
 }
 
 impl Candidate {
@@ -92,6 +106,8 @@ impl Candidate {
         Self {
             text: text.into(),
             detail: String::new(),
+            argument_hint: String::new(),
+            source: String::new(),
         }
     }
 
@@ -100,6 +116,24 @@ impl Candidate {
         Self {
             text: text.into(),
             detail: detail.into(),
+            argument_hint: String::new(),
+            source: String::new(),
+        }
+    }
+
+    /// A candidate that also says what it takes and where it came
+    /// from.
+    pub(crate) fn sourced(
+        text: impl Into<String>,
+        detail: impl Into<String>,
+        argument_hint: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            detail: detail.into(),
+            argument_hint: argument_hint.into(),
+            source: source.into(),
         }
     }
 }
@@ -145,6 +179,14 @@ pub(crate) struct CompletionContext {
 pub(crate) struct Completion {
     pub start: usize,
     pub candidates: Vec<Candidate>,
+    /// The token had a source and nothing matched it.
+    ///
+    /// False for a position with no source at all — an ordinary word
+    /// is not a token, and a word with no candidates is not a failed
+    /// match. True only where the operator named something the
+    /// completer knows about and nothing answered, which is the one
+    /// case where the surface has to say so rather than show nothing.
+    pub no_match: bool,
 }
 
 /// How well a candidate matches what was typed. Lower sorts first.
@@ -271,10 +313,15 @@ pub(crate) fn candidates(ctx: &CompletionContext, line: &str, cursor: usize) -> 
             let all: Vec<Candidate> = ranked
                 .into_iter()
                 .map(|candidate| {
-                    Candidate::described(format!("/{}", candidate.text), candidate.detail)
+                    Candidate::sourced(
+                        format!("/{}", candidate.text),
+                        candidate.detail.clone(),
+                        candidate.argument_hint.clone(),
+                        candidate.source.clone(),
+                    )
                 })
                 .collect();
-            return Some(finish(start, all));
+            return Some(finish_named(start, all));
         }
         if path_like(token) {
             let found = path_candidates(ctx, token);
@@ -377,7 +424,22 @@ fn finish(start: usize, candidates: Vec<Candidate>) -> Completion {
     Completion {
         start,
         candidates: unique,
+        no_match: false,
     }
+}
+
+/// The same, for a token that named something: an empty result here
+/// is a failed match, not an absent source.
+///
+/// Only the command position says so. An argument with no candidates
+/// — a `/model` with no models, a `/mcp` with no servers — is a
+/// position with nothing in it, and telling the operator "no matching
+/// commands" about their argument would be a sentence about the wrong
+/// thing.
+fn finish_named(start: usize, candidates: Vec<Candidate>) -> Completion {
+    let mut completion = finish(start, candidates);
+    completion.no_match = completion.candidates.is_empty();
+    completion
 }
 
 /// The fixed values a command's argument accepts, each saying which

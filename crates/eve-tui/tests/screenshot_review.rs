@@ -513,9 +513,19 @@ fn completion_list_open() -> SessionView {
         view.insert_char(character);
     }
     view.set_completion_candidates(vec![
-        CompletionCandidate::new("/model", "show or switch the active model"),
-        CompletionCandidate::new("/models", "list the cached model catalogs"),
-        CompletionCandidate::new("/mcp", "manage the MCP servers"),
+        CompletionCandidate::sourced(
+            "/model",
+            "show or switch the active model",
+            "<provider/model>",
+            "",
+        ),
+        CompletionCandidate::sourced("/models", "list the cached model catalogs", "", ""),
+        CompletionCandidate::sourced(
+            "/owner/thing",
+            "do the contributed thing",
+            "<args>",
+            "project",
+        ),
     ]);
     view
 }

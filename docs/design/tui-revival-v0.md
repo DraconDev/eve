@@ -69,6 +69,30 @@ provider, session and theme pickers.
   down rather than across: a second column that starts wherever the
   first name happened to end is a second column the operator has to
   find on every row.
+- **Every candidate says what it takes, and where it came from.** A
+  command's row carries the registry's argument hint in its own
+  column — `?`, `<provider/model>`, `<session-root>` — and a
+  candidate that is not one of the built-ins carries its scope as a
+  tag in front of its description (`[project]`). The hint comes from
+  the registry, so the list and the palette cannot disagree about
+  what a command takes; the tag is there because a plugin's command
+  and one of ours must never look alike. A candidate that is one of
+  ours carries no tag: a tag on every row is noise.
+- **The title says how far down the list the pick is** — `completions
+  · 5/36`. A list of thirty-six with eight rows on screen does not
+  otherwise say how much of it is left, and the pick's position is
+  the one number the operator cannot see.
+- **A token that matched nothing says so.** The list opens with one
+  row — `no matching commands` — rather than not opening at all. The
+  surface heard the operator and had nothing to offer; a list that is
+  simply absent leaves them to wonder whether the keystroke landed.
+  Only a *named* token says so: an argument position with nothing in
+  it is not a failed match, and saying "no matching commands" about
+  an argument would be a sentence about the wrong thing.
+- **The list has rows of its own**, directly below the composer, and
+  the transcript shrinks to make room: the lines the operator was
+  reading are the reason the list is worth opening
+  (`docs/design/tui-chat-v0.md`, "Layout (80x24 contract)").
 - **Up and down move the pick** while the list is open, and recall
   history when it is closed. **Tab accepts** the picked candidate.
   **Enter keeps its own meaning** — it submits — so a draft is never

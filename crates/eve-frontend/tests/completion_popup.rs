@@ -46,6 +46,37 @@ fn the_popup_starts_closed_and_opens_with_the_first_candidate_picked() {
 }
 
 #[test]
+fn a_list_that_matched_nothing_is_open_and_says_so() {
+    let mut view = SessionView::new();
+    assert!(!view.completion_is_open(), "nothing to show yet");
+    assert!(!view.completion_is_no_match(), "and no claim about a match");
+
+    view.set_completion_no_match();
+    assert!(
+        view.completion_is_open(),
+        "the popup is open: the operator has to be told something"
+    );
+    assert!(view.completion_is_no_match(), "and it is a failed match");
+    assert!(
+        view.completion_candidates().is_empty(),
+        "with nothing in it to pick"
+    );
+    assert!(view.completion_selected().is_none(), "so nothing is picked");
+}
+
+#[test]
+fn a_new_list_closes_the_failed_match() {
+    let mut view = SessionView::new();
+    view.set_completion_no_match();
+    view.set_completion_candidates(vec![candidate("/quit", "leave the session")]);
+    assert!(
+        !view.completion_is_no_match(),
+        "a list of candidates is not a failed match"
+    );
+    assert!(view.completion_is_open(), "and the popup is open");
+}
+
+#[test]
 fn a_new_list_picks_the_first_candidate_again() {
     let mut view = with_candidates();
     view.move_completion_selection(2);

@@ -2306,21 +2306,32 @@ impl ChatSession {
         // catalog a model id came from.
         let mut commands: Vec<crate::complete::Candidate> = Vec::new();
         for spec in self.commands.session_specs() {
-            commands.push(crate::complete::Candidate::described(
+            commands.push(crate::complete::Candidate::sourced(
                 spec.canonical.to_string(),
                 spec.summary,
+                spec.argument_hint,
+                "",
             ));
-            commands.extend(
-                spec.aliases
-                    .iter()
-                    .map(|alias| crate::complete::Candidate::described(*alias, spec.summary)),
-            );
+            commands.extend(spec.aliases.iter().map(|alias| {
+                crate::complete::Candidate::sourced(*alias, spec.summary, spec.argument_hint, "")
+            }));
         }
         let contrib = if self.contrib_allowed() {
             self.contrib
                 .palette_commands()
                 .into_iter()
-                .map(|row| crate::complete::Candidate::described(row.name, row.summary))
+                .map(|row| {
+                    // A contributed row carries its scope: it is the one
+                    // candidate that is not one of ours, and a list
+                    // that cannot say so is a list the operator has to
+                    // read the name of to place.
+                    crate::complete::Candidate::sourced(
+                        row.name,
+                        row.summary,
+                        row.argument_hint,
+                        row.trust,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -5111,9 +5122,11 @@ impl ChatSession {
                     .candidates
                     .iter()
                     .map(|candidate| {
-                        eve_frontend::view::CompletionCandidate::new(
+                        eve_frontend::view::CompletionCandidate::sourced(
                             candidate.text.clone(),
                             candidate.detail.clone(),
+                            candidate.argument_hint.clone(),
+                            candidate.source.clone(),
                         )
                     })
                     .collect();
@@ -5128,6 +5141,15 @@ impl ChatSession {
                     self.view
                         .set_completion_candidates(self.completion_shown.clone());
                 }
+            }
+            // The token named something and nothing answered: the list
+            // opens empty and says so, rather than the surface
+            // showing nothing and leaving the operator to guess
+            // whether it heard them.
+            Some(completion) if completion.no_match => {
+                self.completion = None;
+                self.completion_shown.clear();
+                self.view.set_completion_no_match();
             }
             _ => {
                 self.completion = None;
@@ -19035,6 +19057,72 @@ mod tests {
             chat.view.input(),
             expected,
             "Tab replaced the token with the candidate the pick was on"
+        );
+    }
+
+    /// The completion row carries the registry's argument hint.
+    ///
+    /// The hint is a fact about the command, and the registry is the
+    /// only place that knows it — the same fact the palette row shows.
+    /// A list that showed the command's name and nothing else would
+    /// leave the operator guessing what it takes.
+    #[test]
+    fn the_completion_row_carries_the_registrys_argument_hint() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        chat.set_palette_on_slash(false);
+        for character in "/mode".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        let candidate = chat
+            .view
+            .completion_candidates()
+            .iter()
+            .find(|candidate| candidate.text == "/model")
+            .expect("the command is offered");
+        let registry_hint = chat
+            .commands
+            .spec(eve_cli::command_registry::CommandId::Model)
+            .map(|spec| spec.argument_hint.to_string())
+            .expect("the registry knows the command");
+        assert!(
+            !registry_hint.is_empty(),
+            "and the registry has a hint to give: {registry_hint}"
+        );
+        assert_eq!(
+            candidate.argument_hint, registry_hint,
+            "the list shows the registry's hint, not one of its own"
+        );
+    }
+
+    /// A token that names something and matches nothing says so.
+    ///
+    /// The surface heard the operator and had nothing to offer. A list
+    /// that is simply absent leaves them to wonder whether the
+    /// keystroke landed at all.
+    #[test]
+    fn a_token_that_matches_nothing_says_so() {
+        let _guard = ENV_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = scratch();
+        let mut chat = session(&dir, None);
+        let mut draw = |_: &ChatView| {};
+        chat.set_palette_on_slash(false);
+        for character in "/zzzznotacommand".chars() {
+            chat.handle_key_with_pump(InputKey::Char(character), &mut draw, &mut NullPump);
+        }
+        assert!(
+            chat.view.completion_is_open(),
+            "the list is open: the token named something"
+        );
+        assert!(
+            chat.view.completion_is_no_match(),
+            "and nothing answered it"
+        );
+        assert!(
+            chat.view.completion_candidates().is_empty(),
+            "so there is nothing to pick"
         );
     }
 

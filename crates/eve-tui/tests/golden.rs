@@ -143,14 +143,24 @@ fn states() -> Vec<State> {
         },
         State {
             name: "completion",
-            intent: "the completion list under the caret: the candidates, the pick, and what each one says",
+            intent: "the completion list under the caret: the candidates, the pick, the argument hint, and where the candidate came from",
             build: || {
                 let mut view = SessionView::new();
                 view.insert_char('/');
                 view.set_completion_candidates(vec![
-                    CompletionCandidate::new("/model", "switch the live model"),
-                    CompletionCandidate::new("/models", "list the cached catalogs"),
-                    CompletionCandidate::new("/mcp", "manage MCP servers"),
+                    CompletionCandidate::sourced(
+                        "/model",
+                        "switch the live model",
+                        "<provider/model>",
+                        "",
+                    ),
+                    CompletionCandidate::sourced("/models", "list the cached catalogs", "", ""),
+                    CompletionCandidate::sourced(
+                        "/owner/thing",
+                        "do the contributed thing",
+                        "<args>",
+                        "project",
+                    ),
                 ]);
                 view
             },

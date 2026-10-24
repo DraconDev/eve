@@ -133,6 +133,87 @@ fn a_long_list_scrolls_so_the_pick_stays_visible() {
     );
 }
 
+/// The row says what the candidate takes, and where it came from.
+///
+/// The argument hint is the registry's — the same fact the palette row
+/// shows — and the source tag names the scope of a candidate that is
+/// not one of the built-ins. A list of names and nothing else is a
+/// list the operator has to decode.
+#[test]
+fn the_row_carries_the_argument_hint_and_the_source() {
+    let mut view = SessionView::new();
+    view.insert_char('/');
+    view.set_completion_candidates(vec![
+        CompletionCandidate::sourced("/model", "switch the live model", "<provider/model>", ""),
+        CompletionCandidate::sourced(
+            "/owner/thing",
+            "do the contributed thing",
+            "<args>",
+            "project",
+        ),
+    ]);
+
+    let buffer = draw(&view);
+    let frame = text(&buffer);
+    assert!(
+        frame.contains("<provider/model>"),
+        "the row says what the command takes: {frame}"
+    );
+    assert!(
+        frame.contains("[project]"),
+        "and the contributed candidate says where it came from: {frame}"
+    );
+    assert!(
+        frame.contains("do the contributed thing"),
+        "and still says what it does: {frame}"
+    );
+}
+
+/// The title says how far down the list the pick is.
+///
+/// A list of thirty-six with eight rows on screen does not otherwise
+/// say how much of it is left, and the pick's position is the one
+/// number the operator cannot see.
+#[test]
+fn the_title_says_where_the_pick_is() {
+    let mut view = view_with(candidates(12));
+    let buffer = draw(&view);
+    assert!(
+        text(&buffer).contains("1/12"),
+        "the first pick of twelve says so: {}",
+        text(&buffer)
+    );
+    view.move_completion_selection(4);
+    let buffer = draw(&view);
+    assert!(
+        text(&buffer).contains("5/12"),
+        "and the pick moved with it: {}",
+        text(&buffer)
+    );
+}
+
+/// A list that matched nothing says so.
+///
+/// The surface heard the operator and had nothing to offer. A list
+/// that is simply absent leaves them to wonder whether the keystroke
+/// landed at all.
+#[test]
+fn a_list_that_matched_nothing_says_so() {
+    let mut view = SessionView::new();
+    view.insert_char('/');
+    view.set_completion_no_match();
+    let buffer = draw(&view);
+    let frame = text(&buffer);
+    assert!(
+        frame.contains("no matching commands"),
+        "the list says it matched nothing: {frame}"
+    );
+    assert!(
+        frame.contains("completions"),
+        "and it is still the list: {frame}"
+    );
+}
+
 /// The list has rows of its own: the conversation the operator was
 /// reading is still on screen while the list is open.
 ///
