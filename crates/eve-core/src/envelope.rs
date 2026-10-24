@@ -133,7 +133,13 @@ pub const MAX_ENVELOPE_BYTES: usize = 1_048_576;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn b64_encode(data: &[u8]) -> String {
+/// Standard base64, with padding.
+///
+/// Public because it is *the* byte-to-text encoding: the envelope
+/// wire form below and every crate that projects an event onto a byte
+/// transport must encode a payload the same way, or a consumer that
+/// decoded one stream could not decode the next.
+pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)

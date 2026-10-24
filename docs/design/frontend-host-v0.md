@@ -31,6 +31,15 @@ read.
   frontend process; the contract promises shape and order, not
   secrecy from the reader.
 
+One byte projection of this contract now ships: `eve events`, a
+session's journal as one JSON object per line
+(`docs/design/session-event-stream-v0.md`). It is a **projection, not
+a contract version** — it adds no member to `FrontendEvent`, renames
+no wire tag, and changes no `CONTRACT_VERSION`. The byte-transport
+clause above still holds: the *types* do not imply a transport. The
+transport that exists is named, carries its own schema tag, and is
+derived from the contract's own projection rather than from the types.
+
 ## Handshake and capabilities
 
 - `CONTRACT_VERSION: u32 = 2`. Version 2 adds the `tui` frontend kind;
@@ -116,6 +125,20 @@ Empty (not yet written) directories read as empty history.
 drives the same cursor and reducer paths a second frontend does).
 The CLI web adapter and replay command use the same canonical journal
 path; web presentation state is a projection, not a second event source.
+
+## The byte projection (`eve events`)
+
+`eve events --dir <session-root> --session <id> [--after <sequence>]`
+writes one JSON object per event, one line each, over exactly the
+`FrontendEvent`s `Session::replay` projects: the kinds above, the
+`sequence`, the `call`, and the payload in the journal's own base64.
+The schema tag is `eve/session-events-v0`.
+
+It is the CLI's only byte surface for a session's record, and it adds
+nothing to the contract: the contract is *what* a consumer may read,
+the projection is *how* it reads it, and `--after` is the same resync
+point the contract's `ResyncCursor` owns, named on the command line.
+See `docs/design/session-event-stream-v0.md`.
 
 ## Compatibility promise
 

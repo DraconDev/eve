@@ -15,6 +15,9 @@ use eve_core::resync::ResyncCursor;
 use eve_core::segments::replay_session_dir;
 
 pub mod contrib;
+/// The session event stream's wire form: one projected event per line
+/// of JSON, for a consumer that is not the journal decoder.
+pub mod events_json;
 pub mod headless;
 
 /// The shared presentation-neutral view model: the session state every

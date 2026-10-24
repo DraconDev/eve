@@ -120,6 +120,7 @@ pub enum CommandId {
     Eval,
     Goals,
     Queue,
+    Events,
     Mcp,
     Share,
 }
@@ -175,6 +176,7 @@ impl CommandId {
             Self::Eval => "eval",
             Self::Goals => "goals",
             Self::Queue => "queue",
+            Self::Events => "events",
             Self::Mcp => "mcp",
             Self::Share => "share",
         }
@@ -1018,7 +1020,18 @@ fn builtin_specs() -> Vec<CommandSpec> {
             // an operator or a script watching from outside it.
             CommandSurface::Argv,
             "run a queue of headless turns, or read back each outcome",
-            "eve queue run <queue-file> [--session-root <dir>] [--name <queue>]; eve queue status [session-root] [--name <queue>] [--json]",
+            "eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]; eve queue status [session-root] [--name <queue>] [--json]",
+        ),
+        spec(
+            CommandId::Events,
+            &[],
+            CommandCategory::Session,
+            // Argv-only on purpose: the stream is a read of another
+            // session's record, and the session that would run it is
+            // the very thing a supervisor is watching from outside.
+            CommandSurface::Argv,
+            "read a session's journal as a machine-readable event stream",
+            "eve events --dir <session-root> --session <id> [--after <sequence>]",
         ),
         spec(
             CommandId::Mcp,
@@ -1143,7 +1156,12 @@ fn spec(
         // existing approval policy — the queue adds ordering and a
         // journal, not new authority.
         CommandId::Queue => (
-            "<run|status> [queue-file|session-root] [--session-root <dir>] [--name <queue>] [--json]",
+            "<run|status> [queue-file|session-root] [--session-root <dir>] [--name <queue>] [--events <path>] [--json]",
+            CommandTrust::Builtin,
+            false,
+        ),
+        CommandId::Events => (
+            "--dir <session-root> --session <id> [--after <sequence>]",
             CommandTrust::Builtin,
             false,
         ),
@@ -1354,9 +1372,9 @@ mod tests {
         assert_eq!(
             argv_only,
             [
-                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "logout", "models",
-                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
-                "worker",
+                "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
+                "web", "worker",
             ],
             "the argv-only set is exact: a command added here must have a \
              session-side handler, and flipping one in must update this \

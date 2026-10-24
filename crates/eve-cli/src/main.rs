@@ -15,6 +15,7 @@
 mod callargs;
 mod command_contrib;
 mod complete;
+mod events;
 mod fanout;
 mod fleet;
 mod goals;
@@ -79,7 +80,8 @@ fn usage() -> ! {
     eprintln!("       eve goals progress [session-root] [--json]");
     eprintln!("       eve goals cursor [session-root] [--json]");
     eprintln!("       eve goals quarantine [session-root]");
-    eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>]");
+    eprintln!("       eve queue run <queue-file> [--session-root <dir>] [--name <queue>] [--events <path>]");
+    eprintln!("       eve events --dir <session-root> --session <id> [--after <sequence>]");
     eprintln!("       eve queue status [session-root] [--name <queue>] [--json]");
     eprintln!("With no subcommand, eve opens the fullscreen terminal surface (and the plain");
     eprintln!("prompt loop when it is not on a terminal); `eve chat` is the plain loop by name");
@@ -297,6 +299,7 @@ fn main() {
         CommandId::Share => share::run(args.collect()),
         CommandId::Goals => goals::run(args.collect()),
         CommandId::Queue => queue::run(args.collect()),
+        CommandId::Events => events::run(args.collect()),
         CommandId::Fleet => fleet::run(args.collect()),
         CommandId::Fanout => {
             let rest: Vec<String> = args.collect();

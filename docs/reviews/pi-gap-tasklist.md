@@ -79,13 +79,116 @@ and documents **virtual models** (`docs/virtual-models.md:3`) and four
 |---|---|
 | The composer | **Well behind.** Pi's editor is a text editor — word-wise motion, word and line kills, a kill ring, snapshot undo, bracketed paste, a 100-entry history. Eve's is a line editor with a handful of chords. |
 | The keys | **Well behind.** Pi has 90 named actions, a `keybindings.json`, a disable convention, conflict detection and `/hotkeys` printing the *resolved* map. Eve has no binding file and no printable map of its own chords. |
-| The commands | **About level on reach, behind on count.** Eve ships 50 commands where Pi ships 24 built-ins — but **19 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
+| The commands | **About level on reach, behind on count.** Eve ships 51 commands where Pi ships 24 built-ins — but **20 of Eve's are argv-only**, so a third of the registry cannot be typed in a session. |
 | The context window | **Behind, and behind in the way that hurts.** Both compact. Pi asks the model to write the summary; Eve's policy throws the detail away and leaves a byte count. |
 | The turn | **Behind.** Pi steers a running turn and queues a follow-up. Eve preserves what was typed and replays it after the turn ends — the code says so itself. |
 | The session | **Behind on branching, ahead on durability.** Pi's session is a tree that can fork and clone; Eve's journal is linear but is replayable, auditable and exportable. |
 | The surfaces | **Behind.** Pi has print, JSON-event and RPC modes over one core; Eve has text-only headless runs. |
 | The extensions | **About level, and Eve is stricter in places.** Both have providers, tools, commands and UI hooks. Eve's conformance rig and its refusal to run plugins as anything but subprocesses are ahead. |
 | The approval prompt | **Ahead.** Pi does not ask before a tool call; Eve's prompt names the call, keeps its risk marker and names the grant's scope. |
+
+## The adjustment: scale first, not ergonomics
+
+The ranking below was written against **a normal coding session**. The
+operator's actual workload is not a normal coding session: it is
+**a hundred autonomous agents on one machine**, and the machine
+struggles at thirty to fifty. That changes the order, so the order
+changed.
+
+The operator's own words, from the conversation they asked me to read:
+
+> *"i already have the goals too lets assume that to be a solved
+> problem like you can eaisly loop for ex, the problem is that its done
+> with tuis and after liek 30-50 perhaps sooner with guis we choke it
+> doesnt scale i cap memory wven with zram, ok not cap but struggle"*
+
+So: **the goal engine is already solved** — that is Eve — and the
+bottleneck is elsewhere. Both conversations agree on where.
+
+**ChatGPT's conclusion:** *"The thing to optimize is GiB per active
+autonomous coding agent — not how fast you can interact with agents,
+how many terminal panes you can navigate, or how cleverly you schedule
+goals."* Going from 40 agents to 100 on the same memory budget needs a
+**60% reduction in effective RAM per agent**, and it warns that the
+obvious move is not the effective one:
+
+| transition | RAM reduction | assessment |
+| --- | --- | --- |
+| heavy coding GUI → headless CLI | 30–80% | potentially huge |
+| AI coding TUI → the *same agent* headless | 0–20% | usually modest |
+| heavy TUI agent → a lightweight CLI implementation | 20–60% | potentially major |
+| independent processes → a shared server/runtime | 10–50% | very implementation-dependent |
+| headless CLI + shared tooling + a lean runtime | 30–70% | **the most promising combination** |
+
+And what to build: *"a small service whose only job is to run and
+manage your existing autonomous coding loops efficiently"* — launch,
+resume, isolate, observe, restart, with memory telemetry and resource
+limits. *"Not an orchestrator for goals. Not another TUI."*
+
+**Gemini's conclusion:** the same shape, with the numbers and the two
+primitives that make it real. Its efficiency matrix puts
+**headless pool + lazy PTY** at **18.1× human throughput and ~92% less
+RAM** against 100 open TUIs, and names the two pieces that do it:
+
+1. **A structured state hook** — the worker emits its state transitions,
+   so the orchestrator knows *why* a session needs a human without
+   polling it. Gemini's framing: *"This gives Terhub instant,
+   zero-polling awareness of why a session needs you."*
+2. **A headless queue subcommand** — a hundred targets, bounded
+   concurrency, live progress into one table, and **no terminal pane
+   unless a task exits non-zero or asks for input**.
+
+Plus the two mechanisms underneath: a **state reducer** over the JSON
+events (`RUNNING`, `VERIFYING`, `WAITING_FOR_HUMAN`, `DONE`, `FAILED`)
+with bounded ring buffers, and **lazy PTY promotion** — a PTY is
+spawned only for the ~10% that fail or need a person.
+
+### What that does to the ranking
+
+| rank | item | why it moves |
+| --- | --- | --- |
+| 1 | **G10** the event stream | the substrate for everything else: the state reducer, the fleet table and an external orchestrator all consume it. Nothing above it can be built without it. |
+| 2 | **N1** per-worker memory telemetry *(new)* | *"the most useful next diagnostic would be knowing your total physical RAM and which actual coding agents make up those 30–50 instances."* Eve already measures a process tree (`eve-observe`); it must become a per-worker number in the stream. |
+| 3 | **N2** the fleet table *(new)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". |
+| 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
+| 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
+| 6 | **G6** steering and the queued follow-up | Gemini's *"inject a steering prompt into its stdin queue"*. |
+| 7 | **N3** a bounded-concurrency fleet *(new)* | `eve fleet` today is a scripted fixture that opens every session at once. The real runner needs a pool width and its own worktree per item — Gemini's warning that a hundred agents against one `.git` die on `.git/index.lock` is the same fact. |
+| 8 | **G16** a contributed provider | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. |
+| 9 | **G5** compaction summarises | a worker that forgets its own decision is a worker that repeats it. |
+| 10 and below | **G1–G3, G7, G9, G11–G15, G17** | real, and worth doing — but they are *single-session ergonomics*, and they are not the bottleneck. |
+
+The frame findings (F6–F13) keep their place at the head of the queue:
+they are cheap, they are specified, and they do not compete for the
+same machine. **The capability work behind them has been re-ordered**,
+and the three new items are the ones the conversations added that this
+list did not have.
+
+### What has already landed
+
+The event stream — G10's first slice — is **shipped**, because it is
+the substrate and nothing else can be built on a view of it:
+
+- `eve queue run --events <path>` writes **one JSON object per record,
+  one line each**, as the run journals it. `-` is stdout; with the
+  stream on stdout the human report moves to stderr, so a pipe into
+  `jq` sees NDJSON and nothing else.
+- The stream is a **view of the journal, never a second truth**: the
+  sink fires *after* the commit, so a consumer is never told about a
+  transition the journal does not hold, and the end-to-end test
+  asserts the stream and the journal agree record for record.
+- A refused run writes **no** stream at all.
+- `eve events --dir <session-root>` is the **catch-up half** of the
+  single-session stream: it projects a session's journal as the same
+  one-object-per-line NDJSON (`schema`, `sequence`, `kind`, `call`,
+  `payload`), pages the bounded replay, and takes `--after <sequence>`
+  as the resync point. It **reads and creates nothing** — a supervisor
+  polls it with `--after` and gets exactly the events it has not seen.
+
+What is left of G10: the **live** half of the single-session stream
+(the CLI session does not publish to the spine, so `eve events` is
+today a catch-up projection a supervisor polls), and then RPC on top
+of it.
 
 ## The gaps
 
@@ -226,30 +329,32 @@ echoed, and the transcript carries no trace of it.
 
 ---
 
-### G4. Nineteen of fifty commands cannot be typed in a session
+### G4. Twenty of fifty-one commands cannot be typed in a session
 
 **What Pi does.** Every built-in is typed in the session: the 24 in
 `BUILTIN_SLASH_COMMANDS` (`src/core/slash-commands.ts:19-44`), plus
 the extension, prompt and skill commands merged into one namespace
 with provenance.
 
-**What Eve does.** The shipped binary's own `--help` prints 50 commands,
-each tagged with a surface. Counted from that output: **19 are
+**What Eve does.** The shipped binary's own `--help` prints 51 commands,
+each tagged with a surface. Counted from that output: **20 are
 `surface=argv`, 6 are `surface=argv+session`, 25 are `surface=session`**.
-The 19 argv-only commands are `/plugin`, `/skills`, `/auth`,
-`/logout`, `/models`, `/chat`, `/eval`, `/exec`, `/fleet`, `/goals`,
-`/list`, `/queue`, `/replay`, `/run`, `/tui`, `/usage`, `/version`,
-`/web` and `/worker`.
+The 20 argv-only commands are `/plugin`, `/skills`, `/auth`,
+`/logout`, `/models`, `/chat`, `/eval`, `/events`, `/exec`, `/fleet`,
+`/goals`, `/list`, `/queue`, `/replay`, `/run`, `/tui`, `/usage`,
+`/version`, `/web` and `/worker`.
 
 Some of those are right to be argv-only — `/run` and `/worker` are
-headless surfaces, `/web` is retired, `/chat` and `/tui` *are* the
-surfaces. But `/auth`, `/logout`, `/models`, `/list` and `/usage` are
+headless surfaces, `/events` is a supervisor's view of a session's
+journal and belongs outside the session it reads, `/web` is retired,
+`/chat` and `/tui` *are* the surfaces. But `/auth`, `/logout`,
+`/models`, `/list` and `/usage` are
 things an operator asks for **while a session is open**, and `/skills`
 and `/plugin` manage the very assets a session loads. The registry
 already models the distinction — the `surface` tag is right there in the
 help output — and the session half of it is unimplemented.
 
-**The fix.** Decide each of the 19 and act on the decision: either the
+**The fix.** Decide each of the 20 and act on the decision: either the
 command becomes `argv+session` and gets a handler, or it says why it
 cannot be one. `/auth` and `/logout` beside `/login` (which already
 works in-session) is the obvious first move.
@@ -511,6 +616,23 @@ The only RPC in the tree is the **plugin** protocol
 (`crates/eve-cli/src/main.rs:456`) — that is Eve speaking to its own
 plugins, not an operator-facing surface. The `eve-share` crate's
 signed catalogs are a peer-to-peer file format, not a protocol.
+
+**Landed, first slice.** The queue's event stream ships:
+`eve queue run --events <path>` writes one JSON object per record, one
+line each, as the run journals it (`-` is stdout; the human report
+moves to stderr so a pipe into `jq` sees NDJSON and nothing else). The
+sink fires after the commit, so the stream is a view of the journal and
+never a second truth; a refused run writes no stream at all. The
+contract is in `docs/design/headless-queue-run-v0.md` ("The event
+stream").
+
+The **second slice** is the session's own journal: `eve events --dir
+<session-root>` projects it as NDJSON with a `sequence` per event,
+pages the bounded replay, and takes `--after <sequence>` as the
+resync point. It is the catch-up half — it reads and creates nothing,
+and a supervisor polls it. What is left is the **live** half (the CLI
+session does not publish to the spine, so there is nothing to tail
+yet) and then RPC on top of it.
 
 **The fix.** A JSON event stream over the same events the session
 already produces, and then RPC on top of it. The journal is already the
@@ -856,10 +978,11 @@ listed here rather than folded into the findings.
 
 The nine frame findings from the TUI audit keep their place
 (`queueOrder` 8–16). This document's seventeen gaps take
-`queueOrder` 17–33, in the order they are ranked above — so the
-queue's head is still the audit's F6, and the capability work sits
-behind it, ranked among itself. The local defect this pass found takes
-`queueOrder` 34.
+`queueOrder` 17–37 **in the scale ranking above**, not the ergonomic
+one — so the queue's head is still the audit's F6, and the capability
+work behind it now starts with the event stream, the worker's own
+memory, and the fleet table. Three items the conversations added
+(`N1`–`N3`) sit inside that block, and the local defect takes 37.
 
 Every item carries a contract of the same shape the audit's items do:
 an objective that says what the surface should do, and a verification

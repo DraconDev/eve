@@ -6929,6 +6929,11 @@ impl ChatSession {
             // A fleet owns its session roots and journals them headless;
             // typing `/fleet` inside a live session is a category error.
             | CommandId::Fleet
+            // The event stream reads *another* session's record. Reading
+            // your own journal from inside the session that is writing it
+            // is a category error too — and the shell is where a
+            // supervisor lives.
+            | CommandId::Events
             | CommandId::Version => {
                 self.view
                     .show_error("command is not available in an interactive session");
@@ -14501,9 +14506,9 @@ mod tests {
         assert_eq!(
             argv_only,
             vec![
-                "auth", "chat", "eval", "exec", "fleet", "goals", "list", "logout", "models",
-                "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version", "web",
-                "worker"
+                "auth", "chat", "eval", "events", "exec", "fleet", "goals", "list", "logout",
+                "models", "plugin", "queue", "replay", "run", "skills", "tui", "usage", "version",
+                "web", "worker"
             ],
             "`chat` is here, not in both: it is the retired-TUI compatibility \
              command and exists to be typed at a shell, and `exec` is here \
