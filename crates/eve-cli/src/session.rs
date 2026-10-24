@@ -2725,6 +2725,12 @@ impl ChatSession {
                     // choose.
                     Self::restore_pending_messages(view, pending);
                 }
+                InputKey::RecallQueue => {
+                    // The recall takes the queue back without stopping
+                    // the run: the operator wants to edit what they
+                    // wrote, not to end the work.
+                    Self::recall_pending_messages(view, pending);
+                }
                 InputKey::Char(character) => view.insert_char(character),
                 InputKey::Backspace => view.backspace(),
                 InputKey::Enter => Self::queue_pending_message(view, pending),
@@ -2761,6 +2767,25 @@ impl ChatSession {
         }
     }
 
+    /// The recall: the queued messages come back to the composer, and
+    /// the composer says so.
+    ///
+    /// The queue is not editable where it sits, so a message the
+    /// operator wants to change has to come back first. The run keeps
+    /// going: this chord is about the operator's text, not about the
+    /// work.
+    fn recall_pending_messages(view: &mut ChatView, pending: &mut Vec<String>) {
+        if pending.is_empty() {
+            return;
+        }
+        let count = pending.len();
+        Self::restore_pending_messages(view, pending);
+        view.push_system(&format!(
+            "recalled {count} message{} into the composer",
+            if count == 1 { "" } else { "s" },
+        ));
+    }
+
     /// Hands the composer's draft to the queue and clears the draft.
     ///
     /// The message waits for the run to settle. The queue is bounded:
@@ -2791,13 +2816,17 @@ impl ChatSession {
         let count = pending.len() + 1;
         pending.push(text);
         // The line says what is waiting, not only how much: a queue
-        // the operator cannot read is a queue they cannot trust.
+        // the operator cannot read is a queue they cannot trust. It
+        // also names the chord that takes the queue back, because the
+        // moment the operator needs it is the moment they queued
+        // something.
         let waiting = pending.last().map(String::as_str).unwrap_or_default();
         let first_line = waiting.lines().next().unwrap_or_default();
         let excerpt: String = first_line.chars().take(72).collect();
         view.push_system(&format!(
-            "queued: {count} message{} for the running turn — {excerpt}",
+            "queued: {count} message{} for the running turn — alt+up takes {} back — {excerpt}",
             if count == 1 { "" } else { "s" },
+            if count == 1 { "it" } else { "them" },
         ));
     }
 
@@ -5073,6 +5102,16 @@ impl ChatSession {
             // A pending call owns the keyboard, so only an answer (or a
             // chord that leaves) changes anything; every other key is
             // swallowed here rather than reaching the composer.
+            return KeyResult::redraw();
+        }
+        // The recall: the queued messages come back to the composer.
+        // It is answered here rather than in the view, because the
+        // queue is the session's and not the composer's: the view
+        // knows what the operator typed, not what is waiting for the
+        // turn to settle.
+        if key == InputKey::RecallQueue {
+            Self::recall_pending_messages(&mut self.view, &mut self.pending_messages);
+            draw(&self.view);
             return KeyResult::redraw();
         }
         // The idle path: Ctrl-D leaves, and Ctrl-C clears the draft
@@ -13377,6 +13416,27 @@ mod tests {
         }
     }
 
+    /// A pump that types a word, presses `Enter`, and then presses the
+    /// recall chord: the operator queues a message and then asks for
+    /// it back.
+    struct TypeThenEnterThenRecall {
+        inner: TypeThenEnter,
+        recalled: bool,
+    }
+
+    impl TurnPump for TypeThenEnterThenRecall {
+        fn poll_turn_key(&mut self) -> Option<InputKey> {
+            if let Some(key) = self.inner.poll_turn_key() {
+                return Some(key);
+            }
+            if !self.recalled {
+                self.recalled = true;
+                return Some(InputKey::RecallQueue);
+            }
+            None
+        }
+    }
+
     /// A live provider whose idle-read deadline is short enough for a
     /// test but far above loopback latency, so a silent server always
     /// trips the deadline deterministically.
@@ -13748,6 +13808,75 @@ mod tests {
             "first\n\nsecond\n\nk",
             "joined with a blank line and ahead of what was already typed"
         );
+    }
+
+    /// The recall: a queued message comes back to the composer, and
+    /// the run keeps going.
+    ///
+    /// The queue is not editable where it sits, so a message the
+    /// operator wants to change has to come back first. The chord
+    /// that does it must not stop the work: cancelling is `Esc`'s
+    /// job, and a chord that quietly ended the run would be a worse
+    /// surprise than the one it replaces.
+    #[test]
+    fn the_recall_chord_hands_the_queued_messages_back_without_stopping_the_run() {
+        let dir = scratch();
+        // One turn, one request: the recalled message never runs, so
+        // there is no second turn to serve.
+        let (url, _bodies, server) = capture_server(1);
+        let mut chat = session(&dir, Some(mock_live_on("m1", &url)));
+        let mut pump = TypeThenEnterThenRecall {
+            inner: TypeThenEnter {
+                polls: 0,
+                typed: 0,
+                entered: false,
+            },
+            recalled: false,
+        };
+        chat.submit_with_pump("hi", &mut |_| {}, &mut pump);
+        server.join().expect("the server drains");
+
+        assert!(
+            chat.pending_messages.is_empty(),
+            "the queue is empty again: the message was recalled, not sent: {:?}",
+            chat.pending_messages
+        );
+        assert_eq!(
+            chat.view.input(),
+            "queued",
+            "the recalled message is in the composer, editable: {:?}",
+            chat.view.input()
+        );
+        // And it never ran: the transcript carries the line the
+        // operator submitted first, and the recalled message only as
+        // the draft they can now change.
+        let spoken: Vec<&str> = chat
+            .view
+            .lines()
+            .iter()
+            .filter(|line| line.role == Role::User)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(
+            spoken,
+            vec!["hi"],
+            "the recalled message was never sent: {spoken:?}"
+        );
+        // The run was not stopped: the turn finished on its own and
+        // the model answered.
+        let answered = chat
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.role == Role::Assistant && line.text.contains("ok"));
+        assert!(answered, "the turn ran to its end: the run was not stopped");
+        // And the operator is told what happened.
+        let said = chat
+            .view
+            .lines()
+            .iter()
+            .any(|line| line.text.contains("recalled 1 message"));
+        assert!(said, "the recall says what it did");
     }
 
     /// The frame ticks while the provider is silent, and the keyboard

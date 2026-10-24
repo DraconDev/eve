@@ -100,7 +100,7 @@ round of work on Eve landed.
 | Shell escapes (`!`) | yes | — | yes | yes | yes (`/run`) | — | — |
 | Tool output in the transcript, collapsed with a key to expand it | yes (`ctrl+t` expands the result in the call's row) | yes (`ctrl+o`) | — | — | — | — | — |
 | Transcript search | no | yes (`ctrl+shift+f`) | — | — | — | — | — |
-| Queued follow-up while a turn runs | yes (what the operator types during a run is visible in the composer; `Enter` hands it to a bounded queue that belongs to the running turn — a turn that can carry the message takes it into its next model request, so the model sees it mid-turn, and a turn that ends without one runs it as the next turn; a message past the bound is refused and handed back, and a cancelled turn hands the queued messages back to the composer. What is missing is the queue's visible row and the recall chord — T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
+| Queued follow-up while a turn runs | yes (what the operator types during a run is visible in the composer; `Enter` hands it to a bounded queue that belongs to the running turn — a turn that can carry the message takes it into its next model request, so the model sees it mid-turn, and a turn that ends without one runs it as the next turn; a message past the bound is refused and handed back, a cancelled turn hands the queued messages back to the composer, and `Alt+Up` recalls them into the composer without stopping the run. What is missing is the queue's visible row — T14 in `../design/pi-terminal-parity.md`) | yes (`alt+enter`) | — | yes (`tab`) | — | — | — |
 | Shortcut help in the app | no (the first paint names the chords; `ctrl+o` opens the command reference) | yes (`/hotkeys`) | yes (`?`) | — | — | — | — |
 
 Two things stand out in Eve's column. The **completion list is better
@@ -246,12 +246,13 @@ coding session, weighted by how cheap the fix is.
    belongs to the running turn, and a turn that can carry the message
    takes it into its next model request — so the model sees it
    mid-turn — while a turn that ends without one runs it as the next
-   turn. A message past the bound is refused and handed back, and a
-   cancelled turn hands the queued messages back to the composer (T14 in
+   turn. A message past the bound is refused and handed back, a
+   cancelled turn hands the queued messages back to the composer, and
+   `Alt+Up` recalls them into the composer so they can be edited
+   without stopping the run (T14 in
    `../design/pi-terminal-parity.md`). What is still missing is the
-   queue's *visible row* and the recall chord. Each missing item is a
-   real convenience the others have, and each is a feature rather than
-   a fix.
+   queue's *visible row*. Each missing item is a real convenience the
+   others have, and each is a feature rather than a fix.
 6. **No hosted surfaces.** No web, desktop, IDE or cloud. That is the
    offline-first thesis and a deliberate non-goal, but it costs reach:
    Claude Code's users work from a phone and a browser, and Codex's

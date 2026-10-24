@@ -274,7 +274,9 @@ fix, and the tasklist has been re-ranked to match:
    follow-up chain is alive — the message rides that turn's next model
    request and the model sees it mid-turn: **steering**. A turn that
    ends without carrying it runs the message as the next turn, which
-   is the follow-up.
+   is the follow-up. `Alt+Up` **recalls** the queued messages into the
+   composer so they can be edited and sent again, without stopping the
+   run.
    (`docs/design/pi-terminal-parity.md`, T14.)
 
 The full re-ranking, with the conversations' own numbers, is in

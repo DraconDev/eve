@@ -152,7 +152,7 @@ spawned only for the ~10% that fail or need a person.
 | 3 | **N2** the fleet table *(new — landed)* | one viewport, one row per worker, the state machine, and the key that promotes a worker into an interactive session. Gemini's "air-traffic control tower". Shipped: `eve fleet status --table` renders one aligned row per worker with its state, `eve fleet promote` opens the session that worker actually ran, and the table is **live** — every session is a row from the first moment (queued, running, waiting), and `eve fleet run` writes the rows file as the fleet moves, so a supervisor in another shell watches the fleet it has now. The viewport itself can be watched now too: `eve fleet status --table --follow` repaints the table in place as the fleet moves (and appends the changed tables on a pipe, where an escape would be a contract broken), and it ends on the fleet's own `done` marker rather than waiting to be interrupted. |
 | 4 | **G8** session branch | a hundred agents on one repository need worktree isolation and merge orchestration. Without a branch, "fork a task" is not expressible. |
 | 5 | **G4** the argv-only commands | at scale the shell *is* the control plane: `eve fleet status`, `eve goals status`, `eve queue status` must be reachable. |
-| 6 | **G6** steering and the queued follow-up *(new — landed)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. What remains is the queue's own visible row. |
+| 6 | **G6** steering and the queued follow-up *(new — landed)* | Gemini's *"inject a steering prompt into its stdin queue"*. Shipped: the draft is separated from the execution, so what the operator types while a run works is visible while they type it; `Enter` hands it to a bounded queue that belongs to the running turn; a message past the bound is refused and handed back; a cancelled turn hands the queued messages back to the composer. **A message written during a run belongs to that run**: when the turn can carry it — a follow-up chain is alive — the message rides that turn's next model request and the model sees it mid-turn, which is steering, and the message is journalled as the user note it is. A turn that ends without carrying it runs the message as the next turn, which is the follow-up. The **recall** (`Alt+Up`, the reference implementation's `app.message.dequeue`) hands the queued messages back to the composer so they can be edited and sent again, without stopping the run — cancelling is `Esc`'s job. What remains is the queue's own visible row. |
 | 7 | **N3** a bounded-concurrency fleet *(new — landed, first slice)* | `eve fleet` today is a scripted fixture that opens every session at once. Shipped: `--concurrency` is the pool width, the briefs queue, and a worker takes the next one when it finishes — so the fleet's resident cost is the pool's and not the session count's. What remains is the **worktree** half: each brief wants its own worktree, so a hundred agents do not fight over one `.git` and its `index.lock` (Gemini's warning, and the same fact as G8). |
 | 8 | **G16** a contributed provider | the runtime-adapter layer: a hundred workers must be able to run different harnesses, not just different endpoints. |
 | 9 | **G5** compaction summarises | a worker that forgets its own decision is a worker that repeats it. |
@@ -502,8 +502,9 @@ goes: a message written during a run is carried by that chain's next
 model request when the chain is alive, so the model sees it mid-turn.
 
 So: nothing typed during a turn is lost, a message typed during a turn
-reaches the running turn when the turn can carry it, and a turn that
-cannot leaves it queued for the next one.
+reaches the running turn when the turn can carry it, a turn that cannot
+leaves it queued for the next one, and the queued messages can be pulled
+back into the composer with `Alt+Up` without stopping the run.
 
 **The fix.** A visible queue: a pending message the operator can see,
 pull back with a chord, and deliver mid-turn. The delivery and the
@@ -522,8 +523,11 @@ blind buffer), `a_message_written_during_a_run_waits_for_it_and_runs_after`
 (a turn that cannot carry the message runs it as the next turn),
 `a_message_written_during_a_run_reaches_the_running_turn` (a turn that
 can carries the message into its next model request, so the model sees
-it mid-turn, and the journal holds the note), `the_queue_is_bounded_and_a_refused_message_comes_back`
-and `a_cancelled_turn_hands_the_queued_messages_back`.
+it mid-turn, and the journal holds the note), `the_queue_is_bounded_and_a_refused_message_comes_back`,
+`a_cancelled_turn_hands_the_queued_messages_back`, and
+`the_recall_chord_hands_the_queued_messages_back_without_stopping_the_run`
+(the recall brings the queue back to the composer and leaves the run
+going).
 
 ---
 

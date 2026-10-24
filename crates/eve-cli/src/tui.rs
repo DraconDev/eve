@@ -65,6 +65,7 @@ fn load_roles() -> eve_tui::styles::Roles {
 fn input_key(key: KeyEvent) -> Option<InputKey> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::Char('c') if control => Some(InputKey::ControlC),
         KeyCode::Char('d') if control => Some(InputKey::ControlD),
@@ -75,6 +76,10 @@ fn input_key(key: KeyEvent) -> Option<InputKey> {
         KeyCode::Char('a') if control => Some(InputKey::Home),
         KeyCode::Char('e') if control => Some(InputKey::End),
         KeyCode::Char(character) if !control => Some(InputKey::Char(character)),
+        // Alt+Up is the recall: the queued messages come back to the
+        // composer. The reference implementation spends the same chord
+        // on it, and a plain `Up` still moves the caret.
+        KeyCode::Up if alt => Some(InputKey::RecallQueue),
         KeyCode::Enter if shift => Some(InputKey::ShiftEnter),
         KeyCode::Enter => Some(InputKey::Enter),
         // Shift+Tab is the same key: the completion list has one
@@ -193,4 +198,36 @@ pub(crate) fn run(chat: &mut ChatSession) -> Result<bool, String> {
     }
     guard.restore();
     Ok(!chat.run_failed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chords the surface names, so a terminal that reports them
+    /// differently still means the same thing.
+    ///
+    /// The recall is the one that has to be pinned: `Up` alone moves
+    /// the caret in the composer, and `Alt+Up` hands the queued
+    /// messages back. A mapping that lost the modifier would turn a
+    /// recall into a cursor key, and the operator's queue would be
+    /// unreachable.
+    #[test]
+    fn the_recall_chord_is_alt_up_and_a_bare_up_still_moves_the_caret() {
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)),
+            Some(InputKey::RecallQueue),
+            "alt+up is the recall"
+        );
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            Some(InputKey::Up),
+            "a bare up is still the caret"
+        );
+        assert_eq!(
+            input_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT)),
+            Some(InputKey::Up),
+            "a shifted up is still the caret"
+        );
+    }
 }

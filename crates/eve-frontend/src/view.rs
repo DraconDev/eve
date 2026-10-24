@@ -65,6 +65,24 @@ pub enum InputKey {
     /// Ctrl+C/Ctrl+D, and an accidental Ctrl+L opens a picker the T04
     /// routing already makes Escape closable.
     ControlL,
+    /// Alt+Up: the queued messages come back to the composer.
+    ///
+    /// A message the operator wrote during a run is queued, and a
+    /// queued message is not editable — the operator cannot fix a
+    /// half-thought they have already sent. This chord hands the
+    /// queue back to the composer so it can be edited and sent
+    /// again, which is what the reference implementation spends the
+    /// same chord on (`app.message.dequeue`).
+    ///
+    /// It does not stop the run: cancelling is `Esc`'s job, and a
+    /// chord that quietly ended the work would be a worse surprise
+    /// than the one it replaces.
+    ///
+    /// A distinct variant rather than a modifier flag on `Up`,
+    /// because the distinction is dispatch-time: the session answers
+    /// it, and an `Up` with ALT stripped is an ordinary cursor key
+    /// that belongs in the composer.
+    RecallQueue,
     /// Ctrl+O: the help overlay's chord.
     ///
     /// The references spend a chord on showing what the surface has
@@ -641,6 +659,10 @@ impl CommandPalette {
             // composer's Tab from completing a token underneath a
             // list the operator is still reading.
             InputKey::Tab => PaletteAction::Ignored,
+            // The recall is about the session's queue, and the palette
+            // is the modal top: a chord aimed at the queue has nothing
+            // to do with the command list the operator is reading.
+            InputKey::RecallQueue => PaletteAction::Ignored,
         }
     }
 
@@ -2491,6 +2513,13 @@ impl SessionView {
                 // gesture.
                 self.pending = None;
                 self.toggle_results();
+            }
+            InputKey::RecallQueue => {
+                // The recall is the session's: the queue is not a
+                // fact about this view. The view's share of the key
+                // is to leave the draft alone — the session puts the
+                // recalled text into the composer itself.
+                self.pending = None;
             }
         }
         // The redraw answer is "did the view change", which is what a
